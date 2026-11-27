@@ -1035,6 +1035,9 @@ pub struct SimConfig {
     /// freshness rule (`locks-core-stall-backup-unfresh` must find a
     /// violation).
     pub lock_lane_ignores_freshness: bool,
+    /// Test-only non-vacuity: the node never answers `Control::LockIdle`
+    /// (the oracle's bound on it must still find that on a running node).
+    pub swallow_lock_idle: bool,
     /// Test-only non-vacuity: a recall does not close the slot of its
     /// generation (the transition R1's rule 2 requires), so a renewal
     /// answered off the core after the recall began extends the window
@@ -1560,6 +1563,7 @@ impl Default for SimConfig {
                 LaneLoopKind::Sleeping
             },
             lock_lane_ignores_freshness: false,
+            swallow_lock_idle: false,
             skip_close_on_recall: false,
             strict_commit: false,
             strict_commit_exempt: None,
@@ -6300,6 +6304,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         lock_lane: cfg.lock_lane,
         lane_loop: cfg.lane_loop,
         lock_lane_ignores_freshness: cfg.lock_lane_ignores_freshness,
+        swallow_lock_idle: cfg.swallow_lock_idle,
         skip_close_on_recall: cfg.skip_close_on_recall,
         oracles: oracles.clone(),
         rebuild_stub: cfg.rebuild_stub,

@@ -329,6 +329,11 @@ pub struct Shared {
     /// after its last event, and the urgent lane the lane's registrations
     /// go to.
     busy_since: AtomicI64,
+    /// Test-only non-vacuity (`SimConfig::swallow_lock_idle`): a
+    /// `Control::LockIdle` is never delivered, and its answer channel is kept
+    /// open here (a dropped one reads as a death).
+    swallow_lock_idle: bool,
+    swallowed: Mutex<Vec<oneshot::Sender<Result<ControlOk, String>>>>,
     /// When the lane thread's next tick is due, and the last freeze it saw
     /// end (the daemon's `OffCore::beat_due` / `beat_freeze`): a paused
     /// process skips its ticks, and the driver, waking first, reads the
@@ -532,6 +537,8 @@ pub struct NodeEnv {
     pub lane_loop: super::run::LaneLoopKind,
     /// See `SimConfig::lock_lane_ignores_freshness`.
     pub lock_lane_ignores_freshness: bool,
+    /// See `SimConfig::swallow_lock_idle`.
+    pub swallow_lock_idle: bool,
     /// See `SimConfig::skip_close_on_recall`.
     pub skip_close_on_recall: bool,
     /// Plan 43 C0: the commit-rule oracles' shared plumbing.
@@ -803,6 +810,8 @@ impl NodeHandle {
             cut_on_answer: Mutex::new(None),
             landed: Mutex::new(Vec::new()),
             busy_since: AtomicI64::new(0),
+            swallow_lock_idle: env.swallow_lock_idle,
+            swallowed: Mutex::new(Vec::new()),
             beat_due: AtomicI64::new(0),
             beat_freeze: AtomicU64::new(0),
             granted_ttl: Mutex::new(HashMap::new()),
@@ -1173,6 +1182,10 @@ impl NodeHandle {
 
     pub fn control(&self, req: Control) -> oneshot::Receiver<Result<ControlOk, String>> {
         let (tx, rx) = oneshot::channel();
+        if self.shared.swallow_lock_idle && matches!(req, Control::LockIdle { .. }) {
+            self.shared.swallowed.lock().unwrap().push(tx);
+            return rx;
+        }
         let op = OpId(self.shared.next_control.fetch_add(1, Ordering::SeqCst));
         self.shared.controls.lock().unwrap().insert(op, tx);
         let _ = self.tx.send(Event::Control { op, req });
@@ -1266,6 +1279,12 @@ impl NodeHandle {
             .lock()
             .unwrap()
             .is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// Whether a stalled step holds this node's driver now
+    /// (`Shared::busy_since`).
+    pub fn stalled(&self) -> bool {
+        self.shared.busy_since.load(Ordering::SeqCst) != 0
     }
 
     /// Whether a pause holds this node's event loop now (its view is the

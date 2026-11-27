@@ -19345,6 +19345,51 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
     }
 }
 
+/// FX-LK: the oracle's 10 s bound on `Control::LockIdle` is the node's running
+/// time. A clock-mix pause (2.3 to 2.9 s) and the label's 8 s stalled step
+/// together outlast 10 s of wall time, and the core answers on its first step
+/// after them: not an unanswered control. Fail-before on the three labels, seeds
+/// 946 and 1838.
+#[test]
+fn a_lock_idle_answer_waits_out_the_nodes_own_pause_and_stall() {
+    for seed in [946u64, 1838] {
+        for (label, cfg) in [
+            (
+                "locks-core-stall-backup-long",
+                locks_core_stall_backup_long_config(),
+            ),
+            (
+                "locks-core-stall-backup-long-beats",
+                locks_core_stall_backup_long_beats_config(),
+            ),
+            (
+                "locks-core-stall-backup-long-slow-lease",
+                locks_core_stall_backup_long_slow_lease_config(),
+            ),
+        ] {
+            run_seed(seed, cfg).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        }
+    }
+}
+
+/// FX-LK, the oracle keeps its teeth: a node that runs and never answers
+/// `Control::LockIdle` is found, on any seed.
+#[test]
+fn a_lock_idle_never_answered_on_a_running_node_still_fails() {
+    for seed in [21u64, 946] {
+        let e = run_seed(
+            seed,
+            SimConfig {
+                swallow_lock_idle: true,
+                ..locks_core_stall_backup_long_config()
+            },
+        )
+        .expect_err("a swallowed LockIdle must fail the run");
+        assert!(e.contains("LockIdle"), "seed {seed}: {e}");
+        assert!(e.contains("unanswered"), "seed {seed}: {e}");
+    }
+}
+
 /// `long-backup` seed 1063: a lone root's acknowledged unlink, rolled back
 /// by its successor's takeover (the excuse `Lone` is for), was replayed by
 /// rid and refused `ENOENT` by the successor; that answer, of an outcome the

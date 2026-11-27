@@ -842,17 +842,29 @@ async fn await_control(
     node: NodeId,
     inc: u32,
     deadline_ms: u64,
+    credit_own_downtime: bool,
     mut rx: tokio::sync::oneshot::Receiver<Result<ControlOk, String>>,
 ) -> Awaited {
+    let mut deadline_ms = deadline_ms;
+    let mut last_ms = cluster.env.clock.elapsed_ms();
     loop {
         match tokio::time::timeout(Duration::from_millis(100), &mut rx).await {
             Ok(Ok(r)) => return Awaited::Answer(r),
             Ok(Err(_)) => return Awaited::Died,
             Err(_) => {
-                if same(cluster, node, inc).is_none() {
+                let Some(h) = same(cluster, node, inc) else {
                     return Awaited::Died;
+                };
+                let now_ms = cluster.env.clock.elapsed_ms();
+                // A node a fault holds (paused by a clock-mix fault, or
+                // inside a stalled core step) cannot answer: that time is
+                // not the core's to account for, the bound is its running
+                // time. A node that runs and never answers still runs out.
+                if credit_own_downtime && (h.paused() || h.stalled()) {
+                    deadline_ms += now_ms.saturating_sub(last_ms);
                 }
-                if cluster.env.clock.elapsed_ms() > deadline_ms {
+                last_ms = now_ms;
+                if now_ms > deadline_ms {
                     return Awaited::Late;
                 }
             }
@@ -954,7 +966,7 @@ async fn upgrade_lock(
                     blocking: true,
                     waited_ms: clock.elapsed_ms().saturating_sub(t0),
                 });
-                match await_control(cluster, node, inc, deadline, rx).await {
+                match await_control(cluster, node, inc, deadline, false, rx).await {
                     Awaited::Answer(Ok(ControlOk::Lock(LockAnswer::Granted { position }))) => {
                         h.meta.session().raise_observed(position);
                     }
@@ -1132,7 +1144,7 @@ pub async fn client_lock(
                     blocking: step.blocking,
                     waited_ms,
                 });
-                let answer = await_control(&cluster, node, inc, deadline, rx).await;
+                let answer = await_control(&cluster, node, inc, deadline, false, rx).await;
                 let answer = match answer {
                     Awaited::Answer(a) => a,
                     Awaited::Died => {
@@ -1588,7 +1600,7 @@ pub async fn client_lock(
         ghost.count(|c| c.idle_sent += 1);
         let rx = h.control(Control::LockIdle { ino });
         let deadline = clock.elapsed_ms() + 10_000;
-        if let Awaited::Late = await_control(&cluster, node, inc, deadline, rx).await {
+        if let Awaited::Late = await_control(&cluster, node, inc, deadline, true, rx).await {
             failures.lock().unwrap().push(format!(
                 "lock client t{thread} on node {node}: Control::LockIdle on {ino:#x} unanswered"
             ));
