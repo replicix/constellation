@@ -13046,8 +13046,8 @@ fn regression_a_usable_root_ends_the_released_stream_a_gate_appended_seed_2734()
     });
 }
 
-/// Sim artefact, pinned: seed 1841 of `locks-stall-step-delegated` under slow
-/// lease reads. The lock client entered its critical section, then waited up
+/// Sim artefact, pinned: seed 36 of `locks-stall-step-delegated` under slow
+/// lease reads (re-pinned from 1841, whose position wait stopped timing out when FX-NA/FX-LK moved the schedule). The lock client entered its critical section, then waited up
 /// to 2 s for the session watermark; the stalled root's shipping lapsed its
 /// grant meanwhile, another node legitimately took the lock, and the client
 /// was judged on an I/O it never did. Production `View::read` checks the
@@ -13055,14 +13055,14 @@ fn regression_a_usable_root_ends_the_released_stream_a_gate_appended_seed_2734()
 /// only then enters. The run must still time out a position wait and fence an
 /// I/O, or the pin would pass vacuously.
 #[test]
-fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_1841() {
+fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_36() {
     let cfg = SimConfig {
         lease_reads: SLOW_LEASE_READS,
         ..locks_stall_step_delegated_config()
     };
-    let report = run_seed(1841, cfg).unwrap_or_else(|e| {
+    let report = run_seed(36, cfg).unwrap_or_else(|e| {
         panic!(
-            "locks-stall-step-delegated seed 1841: {e}\n  replay with \
+            "locks-stall-step-delegated seed 36: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-stall-step-delegated \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
@@ -23775,8 +23775,8 @@ fn the_lone_delegate_control_fails_the_oracles() {
 
 /// (Seeds of 0 to 2,999 that do: 623, 767, 889, 939, 1128, 1247, ...)
 const I5_FAR_PLACEMENT_SEEDS: &[u64] = &[623, 889, 939];
-/// (Of 0 to 599: 151, 173, 291, 303, 338, 416, 467, 489, 496, 502.)
-const I5_LONG_DELEGATED_SEEDS: &[u64] = &[151, 236, 278];
+/// (Of 0 to 599, after FX-NA/FX-LK moved the schedule: 151, 236, 432, 467, 489, 496, 502.)
+const I5_LONG_DELEGATED_SEEDS: &[u64] = &[151, 236, 432];
 
 /// Plan 46 M1.3 step 7 (D-e): `far-placement` with the sim's idle tracker, so
 /// a far holder that goes quiet releases its (whole) sticky stream and the
