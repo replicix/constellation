@@ -19311,6 +19311,40 @@ fn slow_lease_reads_are_dated_as_served() {
     }
 }
 
+/// FX-NA: a sticky holder whose root view is stale reads the lease when the
+/// root it names refuses its stream or renewal (or a resume comes from another
+/// node), instead of waiting for an op of its own to be redirected. With the
+/// idle release on (`AUTHORITY_SIM_STICKY_IDLE_MS=1200`) these seeds never
+/// finished a client's ops: the holder streamed to a deposed root for 530 s
+/// (1096) or until the end of the run (75, 1144).
+#[test]
+fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
+    let idle = |cfg: SimConfig| SimConfig {
+        sticky_idle_ms: Some(1200),
+        ..cfg
+    };
+    for (label, seed, cfg) in [
+        ("sticky-s4-merge", 75u64, sticky_s4_merge_config()),
+        (
+            "sticky-s4-root-restart",
+            1144,
+            sticky_s4_root_restart_config(),
+        ),
+        (
+            "sticky-root-designee-inbox",
+            1096,
+            sticky_root_designee_inbox_config(),
+        ),
+        (
+            "sticky-root-designee-inbox-skew",
+            1096,
+            sticky_root_designee_inbox_skew_config(),
+        ),
+    ] {
+        run_seed(seed, idle(cfg)).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+    }
+}
+
 /// `long-backup` seed 1063: a lone root's acknowledged unlink, rolled back
 /// by its successor's takeover (the excuse `Lone` is for), was replayed by
 /// rid and refused `ENOENT` by the successor; that answer, of an outcome the

@@ -46442,6 +46442,144 @@ fn a_resume_from_the_root_streams_the_rows_at_once_through_a_refusal_backoff() {
     assert_eq!(h.core.stats.deleg_stream_resumes, 1);
 }
 
+/// FX-NA: the `LeaseGet` requests in `out`.
+fn lease_gets(out: &[Action]) -> Vec<OpId> {
+    s3_ops(out)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, S3Op::LeaseGet))
+        .map(|(op, _)| op)
+        .collect()
+}
+
+/// FX-NA: the answer of the lease object, held by `holder`, to read `op`.
+fn lease_read_answer(h: &mut Harness, op: OpId, holder: NodeId) -> Vec<Action> {
+    let body = lease_of(holder, 1, h.now.0 + 30_000);
+    h.step(Event::S3 {
+        op,
+        result: S3Result::LeaseGet(Ok(Some((body, tag())))),
+    })
+}
+
+fn refused_ack(from: NodeId, req: OpId, round: u64) -> Event {
+    Event::Peer {
+        from,
+        msg: PeerMsg::DelegateStreamAck {
+            req,
+            gen: 7,
+            round,
+            through: 0,
+            committed: 0,
+            refused: true,
+            archive_bound: false,
+        },
+    }
+}
+
+/// FX-NA rule 1: the root a delegate names refuses its batch (it is not
+/// the lease holder any more): the delegate reads the lease, and the rows go
+/// to the holder the object names.
+#[test]
+fn a_root_that_refuses_a_stream_batch_is_checked_against_the_lease() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    let out = h.step(refused_ack(1, req, round));
+    let reads = lease_gets(&out);
+    assert_eq!(reads.len(), 1, "no lease read after the refusal: {out:?}");
+    // The lease names node 2: the stream goes there, not back to node 1.
+    lease_read_answer(&mut h, reads[0], 2);
+    let mut to_new_root = None;
+    for _ in 0..40 {
+        h.advance(250);
+        let out = poke(&mut h);
+        assert!(stream_batch(&out, 1).is_none(), "sent to the old root");
+        if let Some(b) = stream_batch(&out, 2) {
+            to_new_root = Some(b);
+            break;
+        }
+    }
+    assert!(to_new_root.is_some(), "the rows never reached the new root");
+}
+
+/// FX-NA rule 1, the cleared holder: with no cached holder the root is the
+/// older lease object this node last saw, and its refusal reads the lease.
+#[test]
+fn a_refusal_by_the_root_a_cleared_cache_fell_back_to_reads_the_lease() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.core.lease.cached_holder = None;
+    h.core.lease.last_seen = Some(lease_of(1, 1, h.now.0 + 30_000));
+    assert_eq!(h.core.holder_root(), Some(1), "the fallback names node 1");
+    h.advance(10);
+    let out = h.step(refused_ack(1, req, round));
+    assert_eq!(lease_gets(&out).len(), 1, "no lease read: {out:?}");
+}
+
+/// FX-NA rule 1, renewals: an answer of `ttl_ms` 0 from the root reads the
+/// lease.
+#[test]
+fn a_root_that_refuses_a_renewal_is_checked_against_the_lease() {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.lease.cached_holder = Some(1);
+    let _dir = delegated_to_me(&h.meta, 3);
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    let req = renew_req(&out, 7).expect("no renewal on install");
+    h.advance(5);
+    let out = h.step(renewed(&h, req, 7, 0));
+    let reads = lease_gets(&out);
+    assert_eq!(reads.len(), 1, "no lease read after the refusal: {out:?}");
+    lease_read_answer(&mut h, reads[0], 2);
+    assert_eq!(h.core.holder_root(), Some(2));
+}
+
+/// FX-NA rule 2: a resume from a node that is not this delegate's root
+/// reads the lease; it is not taken as the root on the sender's word.
+#[test]
+fn a_resume_from_another_node_reads_the_lease_and_is_not_adopted() {
+    let (mut h, _dir) = streaming_delegate();
+    h.advance(10);
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::DelegateStreamResume { gen: 7 },
+    });
+    let reads = lease_gets(&out);
+    assert_eq!(reads.len(), 1, "no lease read after the resume: {out:?}");
+    assert_eq!(h.core.stats.deleg_stream_resumes_stale, 1);
+    assert_eq!(h.core.holder_root(), Some(1), "adopted the sender's word");
+    lease_read_answer(&mut h, reads[0], 2);
+    assert_eq!(h.core.holder_root(), Some(2));
+    // A resume for a generation this node does not hold reads nothing.
+    h.advance(1_000);
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::DelegateStreamResume { gen: 99 },
+    });
+    assert!(lease_gets(&out).is_empty(), "{out:?}");
+}
+
+/// FX-NA: refusals inside one stream tick cost one lease read; the next
+/// tick reads again.
+#[test]
+fn refusals_inside_a_stream_tick_read_the_lease_once() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    let mut reads = lease_gets(&h.step(refused_ack(1, req, round))).len();
+    for _ in 0..5 {
+        reads += lease_gets(&h.step(refused_ack(1, req, round))).len();
+    }
+    assert_eq!(reads, 1, "one read per stream tick");
+    h.advance(h.core.cfg.delegation_stream_tick_ms.max(1));
+    let out = h.step(refused_ack(1, req, round));
+    assert_eq!(lease_gets(&out).len(), 1, "no read on the next tick");
+}
+
 /// delegate-stream-acks: a delegate of `/d` (generation 7, root node 1)
 /// whose first renewal was granted. `stream_one` executes a create under
 /// it and returns the batch that went out (`(req, round, last)`).

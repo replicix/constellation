@@ -4334,7 +4334,9 @@ impl Core {
                 replica,
                 out,
             ),
-            PeerMsg::DelegateStreamResume { gen } => self.on_delegate_stream_resume(from, gen),
+            PeerMsg::DelegateStreamResume { gen } => {
+                self.on_delegate_stream_resume(now, from, gen, out)
+            }
             PeerMsg::DelegRenew {
                 req,
                 gen,

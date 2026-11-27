@@ -7317,7 +7317,13 @@ impl Core {
     /// from the root is also the evidence of its link that a delegate lacks
     /// until its next peers tick. Ignored unless it is from this node's root
     /// and about a generation this node holds.
-    pub(crate) fn on_delegate_stream_resume(&mut self, from: NodeId, gen: u64) {
+    pub(crate) fn on_delegate_stream_resume(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        gen: u64,
+        out: &mut Vec<Action>,
+    ) {
         self.stats.deleg_stream_resumes_received += 1;
         if self.dl.mine.contains_key(&gen) && self.holder_root() == Some(from) {
             self.stats.deleg_stream_resumes += 1;
@@ -7325,6 +7331,15 @@ impl Core {
             self.dl.root_link = Some((from, true));
         } else {
             self.stats.deleg_stream_resumes_stale += 1;
+            // A root this node does not take for its root says it took the
+            // generation on: this node's view of the root may be the stale
+            // one (after a takeover, or a cleared holder falling back to an
+            // older lease object, `root_node`). The word of the sender is
+            // not trusted (a deposed root sends one too): the lease is read,
+            // and what it names is the root.
+            if self.dl.mine.contains_key(&gen) {
+                self.deleg_learn_root(now, out);
+            }
         }
     }
 
@@ -8012,6 +8027,14 @@ impl Core {
             if let Some((r, _)) = d.inflight.take() {
                 self.dl.by_req.remove(&r);
             }
+        }
+        if refused {
+            // The root this node names refuses: it may not be the lease
+            // holder any more (a stale view of it stays stale while the
+            // delegate makes no op of its own that a redirect would
+            // correct). The lease is read, at the pace of the stream tick;
+            // what it names carries the stream on in a new round.
+            self.deleg_learn_root(now, out);
         }
         let d = self.dl.mine.get_mut(&gen).expect("present");
         if refused {
@@ -9482,6 +9505,11 @@ impl Core {
                 self.stats.deleg_renewed_stale += 1;
                 return false;
             }
+        }
+        if ttl_ms == 0 {
+            // A refusing root may no longer hold the lease (as for a refused
+            // stream batch): read it, at the pace of the stream tick.
+            self.deleg_learn_root(now, out);
         }
         if ttl_ms > 0 {
             // The lock content of this answer is installed by the caller;
