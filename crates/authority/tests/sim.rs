@@ -15991,23 +15991,34 @@ fn a_delegates_unparked_own_op_is_answered() {
 /// polls only the inboxes of the requesters it sees as not connected, so the
 /// batch was never read, and the requester's own way out (the 300 ms recheck)
 /// needs an S3 lease read, which its S3 path (cut) cannot make. The op ended
-/// `EIO` at the settle deadline. Seed 1923 fails I4 on the parent; the
-/// others are the seeds that reached the reroute's failed-withdrawal path
-/// (S3 down, the tombstone failing) in the prototype. Seeds 1505 and 1818 end
+/// `EIO` at the settle deadline. Seed 1923 failed I4 on the parent; the
+/// others were the seeds that reached the reroute's failed-withdrawal path
+/// (S3 down, the tombstone failing) in the prototype; 1505 and 1818 ended
 /// in an I4 violation (the epoch flush keeps its re-claimed lease, ADR-67, so
 /// a restarted root's requester goes to the inbox at the same epoch and the
 /// holder never polls it) on the tree without the reroute.
+///
+/// TFIX: a thaw that reaches the carrier moved those schedules: 1923 and 1818
+/// no longer reroute, and with the reroute turned off none of 1923, 63, 404,
+/// 479, 1290, 1319, 1361, 1505, 1595 or 1818 fails any more. Of seeds
+/// 0..1999 the tree with the reroute off fails exactly 282, 884 and 1812
+/// (I4, `Root(1)` reachable); 884 and 1812 fail with it too (a different
+/// cause), and 282 passes with it and reroutes (1 op), so 282 is the seed that
+/// must reroute and the pin's fail-before. The others are kept as the seeds
+/// that must stay clean; 1319, 1505 and 1595 reroute (2 to 8 ops) and pin only
+/// that the path is reached.
 #[test]
 fn a_requester_reroutes_its_inbox_op_when_the_link_comes_back() {
-    /// The seeds that must reroute (1923 and 1818 stopped reaching it, TFIX:
-    /// a thaw that reaches the carrier moved their schedules; of seeds 0..1999
-    /// the finder gives 1319, 1505 and 1595 among 89).
-    const REACH_SEEDS: [u64; 3] = [1319, 1505, 1595];
+    /// The seeds that must reroute: 282 fails without the reroute, the others
+    /// reach it.
+    const REACH_SEEDS: [u64; 4] = [282, 1319, 1505, 1595];
     let cfg = SimConfig {
         strict_unsettled: true,
         ..locks_blips_tight_delegated_config()
     };
-    for seed in [1923u64, 63, 404, 479, 1290, 1319, 1361, 1505, 1595, 1818] {
+    for seed in [
+        282u64, 1923, 63, 404, 479, 1290, 1319, 1361, 1505, 1595, 1818,
+    ] {
         let r = run_seed(seed, cfg.clone())
             .unwrap_or_else(|e| panic!("locks-blips-tight-delegated+unsettled seed {seed}: {e}"));
         assert_eq!(
@@ -22877,7 +22888,10 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // waits behind a chunk that exists nowhere: allowed, checked against the
     // chunk ledger and the drops). Ceilings only go down; absent: 0.
     // (Plan 46 M1.4 close: 55 measured, from 58.)
-    let held_lost_chunk_ceilings: [(&str, usize); 1] = [("flex-crash", 55)];
+    // Plan 46 M1.4 TFIX: raised with the user's OK, lost-chunk stall shifted in
+    // (55 to 56: seeds 55, 64 and 97 of 0..99 end in the labelled stall since a
+    // thaw reaches the carrier; each seed's replay is in the TFIX evidence).
+    let held_lost_chunk_ceilings: [(&str, usize); 1] = [("flex-crash", 56)];
     // ADR-58's classifier floor of 2026-11-13 has a column of its own: the
     // `no_sequencer_in_time` verdicts of a run under one ask cycle, which
     // were violations before and must not swell the old allowed classes'
@@ -26007,7 +26021,7 @@ fn tfix_r3_a_settle_with_no_cached_holder_goes_to_the_epochs_carrier() {
     tfix_pin(&[("flex-tight+unsettled", 1507)]);
 }
 
-/// TFIX O1 (user decision 2026-11-28; `reach.rs`, `first_answer`): the root
+/// TFIX O1 (user decision 2026-11-28; `reach.rs`, `held_back_by_slow_replies`): the root
 /// was reachable over [3 892, 4 332] ms, but the injected slow replies (1 009
 /// ms, until 3 979) held its answer back to 4 917: no requester could hear it
 /// inside the span. The oracle counts a root run only if an answer can still
