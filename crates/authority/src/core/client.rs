@@ -2329,7 +2329,7 @@ impl Core {
             // an S3 cut (`locks-blips-tight-delegated` seed 3117: two
             // former delegates each sent the other their renewals until
             // the grant lapsed under its I/O; chunk delegate-fenced-io).
-            self.lease.name_holder(from);
+            self.lease.name_holder(from, self.clk.honour);
         }
         let applied = replica.applied_seq().unwrap_or(0);
         // The base this replica has applied: the premise the holder
@@ -2717,7 +2717,7 @@ impl Core {
                 let names_delegate = holder != 0
                     && (gen != 0 || replica.delegation_table().iter().any(|e| e.node == holder));
                 if holder != 0 && !names_delegate {
-                    self.lease.name_holder(holder);
+                    self.lease.name_holder(holder, self.clk.honour);
                 }
                 // M12 round 2: this node's table names `from` the owner of
                 // the op's keys (a subtree just delegated to it) but `from` answered `NotHolder` — its own table has

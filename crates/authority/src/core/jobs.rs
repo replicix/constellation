@@ -1082,7 +1082,7 @@ impl Core {
             }
             self.retry_owed_strand(seq, seg.epoch, replica);
             if seg.node != 0 && seg.epoch >= self.ship.max_epoch {
-                self.lease.name_holder(seg.node);
+                self.lease.name_holder(seg.node, self.clk.honour);
             }
             // Plan 30 §M9: a backup's tail is trimmed by the log itself;
             // the pre-S3 stream cursor follows the log.

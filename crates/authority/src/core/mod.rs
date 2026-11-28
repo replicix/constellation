@@ -2321,6 +2321,20 @@ pub struct Stats {
     /// Round 9: every `DelegateStreamResume` a delegate handled, before the
     /// own/stale split (`deleg_stream_resumes + deleg_stream_resumes_stale`).
     pub deleg_stream_resumes_received: u64,
+    /// FX-NA: lease reads a delegate issued because the root it names
+    /// refused a stream batch, refused a renewal (ttl 0), or a resume came
+    /// from another node (each counted when the read was issued).
+    pub deleg_root_reads_stream_refused: u64,
+    pub deleg_root_reads_renewal_refused: u64,
+    pub deleg_root_reads_resume: u64,
+    /// FX-NA: reads a refusal or resume did not issue because the read
+    /// out had not answered yet.
+    pub deleg_root_reads_held_by_slot: u64,
+    /// The stale-read guard (`LeaseState::note_object`): lease reads dropped
+    /// for an older epoch than the last seen, and for being sent before the
+    /// evidence behind the cached holder.
+    pub lease_guard_drops_epoch: u64,
+    pub lease_guard_drops_sent: u64,
     /// ADR-64 round 9 (review 3, MUST-2): this node's own settles found
     /// backing off (`Backoff`) when its acquisition opened the view, resolved
     /// then and not at the back-off timer.
@@ -4651,6 +4665,7 @@ impl Core {
             tracing::debug!(node = self.cfg.node_id, ?op, "stale S3 result dropped");
             return;
         };
+        self.lease.reading_sent = self.ack.s3_sent.get(&op).copied();
         self.note_s3_liveness(now, op, &result);
         self.note_epoch_probe(&result);
         // Plan 43 C7b: every lease read, whatever asked for it, is observed
@@ -4670,11 +4685,14 @@ impl Core {
                 self.stats.lease_ttl_unknown_bodies += 1;
             }
         }
+        self.lease.reading_claimable = matches!(&result, S3Result::LeaseGet(Ok(Some(_))))
+            && self.lease.claimable_observed(now, &self.cfg);
         match purpose {
             S3For::Job => self.on_job_s3(now, op, result, replica, out),
             S3For::GateDrain(epoch) => self.on_gate_drain(now, epoch, op, result, replica, out),
             S3For::LearnHolder(rid) => self.on_holder_learned(now, rid, result, replica, out),
             S3For::RefreshHolder => {
+                self.deleg_root_read_done(op);
                 if let S3Result::LeaseGet(Ok(Some((lease, _)))) = result {
                     self.lease.note_object(&lease);
                 }
@@ -4723,6 +4741,10 @@ impl Core {
             S3For::RenewProbe => self.on_renew_probe(now, result, replica, out),
             S3For::LeaseProbe { from, req } => self.on_lease_probe_read(from, req, result, out),
         }
+        self.lease.reading_sent = None;
+        self.lease.reading_claimable = false;
+        self.stats.lease_guard_drops_epoch = self.lease.guard_drops_epoch;
+        self.stats.lease_guard_drops_sent = self.lease.guard_drops_sent;
     }
 
     fn on_timer(&mut self, now: Now, id: TimerId, replica: &dyn Replica, out: &mut Vec<Action>) {

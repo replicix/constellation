@@ -33398,6 +33398,70 @@ mod locks {
         assert_eq!(r.core.stats.lock_holder_reads, 2);
     }
 
+    /// FX-NA review (M1): a lease body read for lock requests reaches the
+    /// cached holder only through `note_object`, dated by the read's send
+    /// time: a read sent before a newer holder signal does not move the
+    /// holder back, and its cached reuse (`HolderDone`) neither sets nor
+    /// dates anything.
+    #[test]
+    fn a_shared_lock_holder_read_and_its_reuse_do_not_move_the_holder_back() {
+        let mut r = requester();
+        r.step(Event::Peers {
+            registry_complete: true,
+            links: (2..=4)
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: true,
+                    last_seen: None,
+                    rtt_ms: Some(1),
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
+        let lock = |r: &mut Harness, op: u64, ino: Ino| {
+            r.step(Event::Control {
+                op: OpId(op),
+                req: Control::Lock {
+                    ino,
+                    mode: X,
+                    blocking: false,
+                    waited_ms: 0,
+                },
+            })
+        };
+        let out = lock(&mut r, 100, 42);
+        let read = s3_ops(&out)
+            .into_iter()
+            .find(|(_, req)| matches!(req, S3Op::LeaseGet))
+            .map(|(op, _)| op)
+            .expect("no lease read for the lock request");
+        // A newer signal names node 2 while the read is in flight.
+        r.advance(100);
+        let at = r.clk().honour;
+        r.core.lease.name_holder(2, at);
+        r.advance(10);
+        let expires = r.now.0 + 10_000;
+        r.step(Event::S3 {
+            op: read,
+            result: S3Result::LeaseGet(Ok(Some((lease_of(1, 1, expires), tag())))),
+        });
+        assert_eq!(
+            r.core.lease.cached_holder,
+            Some(2),
+            "the stale read moved the holder"
+        );
+        // The reuse of that read within its ttl changes nothing either.
+        r.advance(50);
+        lock(&mut r, 101, 43);
+        assert!(
+            r.core.stats.lock_holder_read_cached >= 1,
+            "the read was not reused"
+        );
+        assert_eq!(r.core.lease.cached_holder, Some(2));
+        assert_eq!(r.core.lease.cached_at, Some(at));
+    }
+
     /// A shared lease read that comes back late is applied only to the
     /// requests still waiting for it. A lock request whose message is out
     /// (a retry timer or a read it waited for sent it meanwhile) is not
@@ -46451,9 +46515,10 @@ fn lease_gets(out: &[Action]) -> Vec<OpId> {
         .collect()
 }
 
-/// FX-NA: the answer of the lease object, held by `holder`, to read `op`.
-fn lease_read_answer(h: &mut Harness, op: OpId, holder: NodeId) -> Vec<Action> {
-    let body = lease_of(holder, 1, h.now.0 + 30_000);
+/// FX-NA: the answer of the lease object, held by `holder` in `epoch`, to
+/// read `op`.
+fn lease_read_answer(h: &mut Harness, op: OpId, holder: NodeId, epoch: Epoch) -> Vec<Action> {
+    let body = lease_of(holder, epoch, h.now.0 + 30_000);
     h.step(Event::S3 {
         op,
         result: S3Result::LeaseGet(Ok(Some((body, tag())))),
@@ -46475,6 +46540,35 @@ fn refused_ack(from: NodeId, req: OpId, round: u64) -> Event {
     }
 }
 
+/// The root's answer to renewal `req` of generation 7, `ends` false: a
+/// refusal that does not end the generation.
+fn renewal_refusal(h: &Harness, req: OpId, ends: bool) -> Event {
+    let Event::Peer { from, mut msg } = renewed(h, req, 7, 0) else {
+        unreachable!("renewed builds a peer event")
+    };
+    if let PeerMsg::DelegRenewed { ends: e, .. } = &mut msg {
+        *e = ends;
+    }
+    Event::Peer { from, msg }
+}
+
+/// The batch to `root` in a number of polls (a refusal back-off passes).
+fn batch_after_backoff(
+    h: &mut Harness,
+    root: NodeId,
+    wrong: NodeId,
+) -> Option<(OpId, u64, u64, u64)> {
+    for _ in 0..40 {
+        h.advance(250);
+        let out = poke(h);
+        assert!(stream_batch(&out, wrong).is_none(), "sent to node {wrong}");
+        if let Some(b) = stream_batch(&out, root) {
+            return Some(b);
+        }
+    }
+    None
+}
+
 /// FX-NA rule 1: the root a delegate names refuses its batch (it is not
 /// the lease holder any more): the delegate reads the lease, and the rows go
 /// to the holder the object names.
@@ -46487,23 +46581,18 @@ fn a_root_that_refuses_a_stream_batch_is_checked_against_the_lease() {
     let out = h.step(refused_ack(1, req, round));
     let reads = lease_gets(&out);
     assert_eq!(reads.len(), 1, "no lease read after the refusal: {out:?}");
-    // The lease names node 2: the stream goes there, not back to node 1.
-    lease_read_answer(&mut h, reads[0], 2);
-    let mut to_new_root = None;
-    for _ in 0..40 {
-        h.advance(250);
-        let out = poke(&mut h);
-        assert!(stream_batch(&out, 1).is_none(), "sent to the old root");
-        if let Some(b) = stream_batch(&out, 2) {
-            to_new_root = Some(b);
-            break;
-        }
-    }
-    assert!(to_new_root.is_some(), "the rows never reached the new root");
+    assert_eq!(h.core.stats.deleg_root_reads_stream_refused, 1);
+    // The lease names node 2 (a later epoch): the stream goes there.
+    lease_read_answer(&mut h, reads[0], 2, 2);
+    assert!(
+        batch_after_backoff(&mut h, 2, 1).is_some(),
+        "the rows never reached the new root"
+    );
 }
 
 /// FX-NA rule 1, the cleared holder: with no cached holder the root is the
-/// older lease object this node last saw, and its refusal reads the lease.
+/// older lease object this node last saw, and its refusal reads the lease;
+/// the answer's holder gets the rows.
 #[test]
 fn a_refusal_by_the_root_a_cleared_cache_fell_back_to_reads_the_lease() {
     let (mut h, dir) = streaming_delegate();
@@ -46514,27 +46603,45 @@ fn a_refusal_by_the_root_a_cleared_cache_fell_back_to_reads_the_lease() {
     assert_eq!(h.core.holder_root(), Some(1), "the fallback names node 1");
     h.advance(10);
     let out = h.step(refused_ack(1, req, round));
-    assert_eq!(lease_gets(&out).len(), 1, "no lease read: {out:?}");
+    let reads = lease_gets(&out);
+    assert_eq!(reads.len(), 1, "no lease read: {out:?}");
+    lease_read_answer(&mut h, reads[0], 2, 2);
+    assert!(
+        batch_after_backoff(&mut h, 2, 1).is_some(),
+        "the rows never reached the node the lease names"
+    );
 }
 
 /// FX-NA rule 1, renewals: an answer of `ttl_ms` 0 from the root reads the
-/// lease.
+/// lease; one that ends the generation does not (that is the lease
+/// holder's word).
 #[test]
 fn a_root_that_refuses_a_renewal_is_checked_against_the_lease() {
-    let mut h = Harness::new(3);
-    h.core.cfg.delegation = true;
-    h.core.cfg.p2p = true;
-    h.core.lease.cached_holder = Some(1);
-    let _dir = delegated_to_me(&h.meta, 3);
-    let mut out = Vec::new();
-    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
-    let req = renew_req(&out, 7).expect("no renewal on install");
-    h.advance(5);
-    let out = h.step(renewed(&h, req, 7, 0));
-    let reads = lease_gets(&out);
-    assert_eq!(reads.len(), 1, "no lease read after the refusal: {out:?}");
-    lease_read_answer(&mut h, reads[0], 2);
+    let renewal = |ends: bool| {
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let _dir = delegated_to_me(&h.meta, 3);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let req = renew_req(&out, 7).expect("no renewal on install");
+        h.advance(5);
+        let ev = renewal_refusal(&h, req, ends);
+        let out = h.step(ev);
+        (h, lease_gets(&out))
+    };
+    let (mut h, reads) = renewal(false);
+    assert_eq!(reads.len(), 1, "no lease read after the refusal");
+    assert_eq!(h.core.stats.deleg_root_reads_renewal_refused, 1);
+    lease_read_answer(&mut h, reads[0], 2, 2);
     assert_eq!(h.core.holder_root(), Some(2));
+    let (h, reads) = renewal(true);
+    assert!(
+        reads.is_empty(),
+        "a root that ends the generation was checked"
+    );
+    assert_eq!(h.core.stats.deleg_root_reads_renewal_refused, 0);
 }
 
 /// FX-NA rule 2: a resume from a node that is not this delegate's root
@@ -46550,8 +46657,9 @@ fn a_resume_from_another_node_reads_the_lease_and_is_not_adopted() {
     let reads = lease_gets(&out);
     assert_eq!(reads.len(), 1, "no lease read after the resume: {out:?}");
     assert_eq!(h.core.stats.deleg_stream_resumes_stale, 1);
+    assert_eq!(h.core.stats.deleg_root_reads_resume, 1);
     assert_eq!(h.core.holder_root(), Some(1), "adopted the sender's word");
-    lease_read_answer(&mut h, reads[0], 2);
+    lease_read_answer(&mut h, reads[0], 2, 2);
     assert_eq!(h.core.holder_root(), Some(2));
     // A resume for a generation this node does not hold reads nothing.
     h.advance(1_000);
@@ -46562,22 +46670,397 @@ fn a_resume_from_another_node_reads_the_lease_and_is_not_adopted() {
     assert!(lease_gets(&out).is_empty(), "{out:?}");
 }
 
-/// FX-NA: refusals inside one stream tick cost one lease read; the next
-/// tick reads again.
+/// FX-NA: refusals inside one stream tick cost one lease read, and the next
+/// read waits for the answer of the one out (one outstanding read), then
+/// for the tick.
 #[test]
 fn refusals_inside_a_stream_tick_read_the_lease_once() {
     let (mut h, dir) = streaming_delegate();
     let out = create_in(&mut h, dir, 1);
     let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
     h.advance(10);
-    let mut reads = lease_gets(&h.step(refused_ack(1, req, round))).len();
+    let first = lease_gets(&h.step(refused_ack(1, req, round)));
+    let mut reads = first.len();
     for _ in 0..5 {
         reads += lease_gets(&h.step(refused_ack(1, req, round))).len();
     }
     assert_eq!(reads, 1, "one read per stream tick");
+    // Past the tick, with the read still out: no second one.
+    h.advance(h.core.cfg.delegation_stream_tick_ms.max(1) * 4);
+    let out = h.step(refused_ack(1, req, round));
+    assert!(
+        lease_gets(&out).is_empty(),
+        "a second read while one is out"
+    );
+    // Answered, naming the same root: its refusals are its gate's, no read
+    // inside the lease ttl; past it the next refusal reads again.
+    lease_read_answer(&mut h, first[0], 1, 1);
     h.advance(h.core.cfg.delegation_stream_tick_ms.max(1));
     let out = h.step(refused_ack(1, req, round));
-    assert_eq!(lease_gets(&out).len(), 1, "no read on the next tick");
+    assert!(
+        lease_gets(&out).is_empty(),
+        "read for a root the lease just named"
+    );
+    h.advance(h.core.cfg.ttl_ms);
+    let out = h.step(refused_ack(1, req, round));
+    assert_eq!(lease_gets(&out).len(), 1, "no read past the ttl");
+}
+
+/// FX-NA, stale reads (M1 rule b): a read sent before a newer holder signal
+/// (a stream frame names node 2, which carries no epoch) does not move the
+/// root back when it lands.
+#[test]
+fn a_lease_read_sent_before_a_newer_holder_signal_does_not_move_the_root_back() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    let reads = lease_gets(&h.step(refused_ack(1, req, round)));
+    assert_eq!(reads.len(), 1, "no lease read after the refusal");
+    h.advance(100);
+    let at = h.clk().honour;
+    h.core.lease.name_holder(2, at);
+    // The read, served before node 2 took the lease, lands now: node 1,
+    // released, in the epoch before.
+    let mut stale = lease_of(1, 1, h.now.0 + 30_000);
+    stale.released = true;
+    h.step(Event::S3 {
+        op: reads[0],
+        result: S3Result::LeaseGet(Ok(Some((stale, tag())))),
+    });
+    assert_eq!(
+        h.core.holder_root(),
+        Some(2),
+        "the stale read set the root back"
+    );
+    assert!(
+        batch_after_backoff(&mut h, 2, 1).is_some(),
+        "the rows never reached node 2"
+    );
+}
+
+/// FX-NA, stale reads (M1 rule a): a body of an older epoch than the last
+/// one seen is ignored, whoever names whom.
+#[test]
+fn a_lease_read_of_an_older_epoch_than_the_last_seen_is_ignored() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    let reads = lease_gets(&h.step(refused_ack(1, req, round)));
+    assert_eq!(reads.len(), 1, "no lease read after the refusal");
+    h.core.lease.last_seen = Some(lease_of(2, 2, h.now.0 + 30_000));
+    h.core.lease.cached_holder = Some(2);
+    lease_read_answer(&mut h, reads[0], 1, 1);
+    assert_eq!(h.core.lease.cached_holder, Some(2));
+    assert_eq!(h.core.lease.last_seen.as_ref().map(|l| l.epoch), Some(2));
+}
+
+/// FX-NA, stale reads: a read sent after the newer signal still wins.
+#[test]
+fn a_lease_read_sent_after_a_holder_signal_replaces_it() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    // Node 1 was heard as the holder just now; the read goes out after.
+    let at = h.clk().honour;
+    h.core.lease.name_holder(1, at);
+    h.advance(10);
+    let reads = lease_gets(&h.step(refused_ack(1, req, round)));
+    assert_eq!(reads.len(), 1, "no lease read after the refusal");
+    lease_read_answer(&mut h, reads[0], 2, 2);
+    assert_eq!(h.core.lease.cached_holder, Some(2));
+}
+
+/// Issue a lease read for the lock renewal's holder (as `lock_relearn_owner`
+/// does, without its one-at-a-time flag) at the core's present time.
+fn lock_renew_read(h: &mut Harness) -> OpId {
+    let mut out = Vec::new();
+    h.core
+        .issue_s3(S3Op::LeaseGet, super::S3For::LockRenewHolder, &mut out);
+    s3_ops(&out)[0].0
+}
+
+/// M1 (review): a holder taken from a lease body reaches the cache only
+/// through `note_object`, dated by the read's send time and judged by its
+/// guard. A lock renewal's read sent before a newer holder signal, naming
+/// the old root with a live lease, does not move the root back.
+#[test]
+fn a_stale_lock_renewal_read_does_not_move_the_root_back() {
+    let (mut h, _dir) = streaming_delegate();
+    h.advance(10);
+    poke(&mut h);
+    let read = lock_renew_read(&mut h);
+    h.advance(100);
+    let at = h.clk().honour;
+    h.core.lease.name_holder(2, at);
+    h.advance(10);
+    let live = lease_of(1, 1, h.now.0 + 30_000);
+    h.step(Event::S3 {
+        op: read,
+        result: S3Result::LeaseGet(Ok(Some((live, tag())))),
+    });
+    assert_eq!(
+        h.core.holder_root(),
+        Some(2),
+        "the stale read set the root back"
+    );
+    assert_eq!(h.core.stats.lease_guard_drops_sent, 1);
+}
+
+/// M1 (review): a stale lock read that lands does not date the old holder
+/// with its handling time: a read sent before that landing and served after
+/// the takeover still wins.
+#[test]
+fn a_stale_lock_read_landing_does_not_shut_out_a_correct_read_in_flight() {
+    let (mut h, _dir) = streaming_delegate();
+    h.advance(10);
+    poke(&mut h);
+    let stale = lock_renew_read(&mut h);
+    h.advance(10);
+    poke(&mut h);
+    let correct = lock_renew_read(&mut h);
+    h.advance(100);
+    let live_old = lease_of(1, 1, h.now.0 + 30_000);
+    h.step(Event::S3 {
+        op: stale,
+        result: S3Result::LeaseGet(Ok(Some((live_old, tag())))),
+    });
+    h.advance(10);
+    let new = lease_of(2, 2, h.now.0 + 30_000);
+    h.step(Event::S3 {
+        op: correct,
+        result: S3Result::LeaseGet(Ok(Some((new, tag())))),
+    });
+    assert_eq!(h.core.holder_root(), Some(2), "a correct read was shut out");
+    assert_eq!(h.core.stats.lease_guard_drops_sent, 0);
+}
+
+/// S1/S2 (review): only a signal that changes the cached holder dates it,
+/// and a date never steps back.
+#[test]
+fn a_periodic_holder_signal_does_not_date_the_cached_holder_again() {
+    let (mut h, _dir) = streaming_delegate();
+    let t0 = h.clk().honour;
+    h.core.lease.name_holder(2, t0);
+    assert_eq!(h.core.lease.cached_at, Some(t0));
+    h.core.lease.name_holder(2, t0.plus(500));
+    assert_eq!(h.core.lease.cached_at, Some(t0), "a heartbeat re-dated it");
+    h.core.lease.name_holder(1, t0.plus(600));
+    assert_eq!(h.core.lease.cached_at, Some(t0.plus(600)));
+    // An older read naming the cached holder does not move the date back.
+    h.core.lease.reading_sent = Some(t0);
+    h.core.lease.note_object(&lease_of(1, 1, h.now.0 + 30_000));
+    assert_eq!(h.core.lease.cached_at, Some(t0.plus(600)));
+}
+
+/// S4 (review): a read whose answer never comes does not keep a delegate from
+/// reading for good: the slot is free again after twice the request timeout.
+#[test]
+fn a_lost_lease_read_answer_frees_the_read_slot() {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    assert_eq!(lease_gets(&h.step(refused_ack(1, req, round))).len(), 1);
+    let lapse = 2 * h
+        .core
+        .deleg_request_timeout_ms()
+        .max(h.core.cfg.s3_request_timeout_ms);
+    h.advance(lapse / 2);
+    assert!(lease_gets(&h.step(refused_ack(1, req, round))).is_empty());
+    assert_eq!(h.core.stats.deleg_root_reads_held_by_slot, 1);
+    h.advance(lapse);
+    assert_eq!(
+        lease_gets(&h.step(refused_ack(1, req, round))).len(),
+        1,
+        "the slot stayed taken by an answer that never came"
+    );
+}
+
+/// A stream refusal by root 1 after a read confirmed it: `(harness, req,
+/// round)`, the confirming read answered (live, epoch 1) after `flight` ms.
+fn confirmed_root(flight: u64) -> (Harness, OpId, u64) {
+    let (mut h, dir) = streaming_delegate();
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    let reads = lease_gets(&h.step(refused_ack(1, req, round)));
+    assert_eq!(reads.len(), 1, "no read after the first refusal");
+    h.advance(flight);
+    lease_read_answer(&mut h, reads[0], 1, 1);
+    assert!(
+        matches!(h.core.lease.read_named, Some((1, _))),
+        "the read did not confirm the root"
+    );
+    (h, req, round)
+}
+
+/// A refusal `ms` after now: the lease reads it triggers.
+fn refusal_reads(h: &mut Harness, ms: u64, req: OpId, round: u64) -> usize {
+    h.advance(ms);
+    lease_gets(&h.step(refused_ack(1, req, round))).len()
+}
+
+/// M1 (review): a later read naming the confirmed root released ends the
+/// confirmation.
+#[test]
+fn a_released_body_of_the_root_ends_its_confirmation() {
+    let (mut h, req, round) = confirmed_root(0);
+    let tick = h.core.cfg.delegation_stream_tick_ms.max(1);
+    assert_eq!(refusal_reads(&mut h, tick, req, round), 0, "not confirmed");
+    h.advance(10);
+    poke(&mut h);
+    let later = lock_renew_read(&mut h);
+    h.advance(10);
+    let mut released = lease_of(1, 1, h.now.0 + 30_000);
+    released.released = true;
+    h.step(Event::S3 {
+        op: later,
+        result: S3Result::LeaseGet(Ok(Some((released, tag())))),
+    });
+    assert_eq!(h.core.lease.read_named, None);
+    assert_eq!(
+        refusal_reads(&mut h, tick, req, round),
+        1,
+        "no read after the release"
+    );
+}
+
+/// M1 (review): a later read of the same key that is claimable on this node's
+/// observation (the holder ran out) ends it too.
+#[test]
+fn a_claimable_body_of_the_root_ends_its_confirmation() {
+    let (mut h, dir) = streaming_delegate();
+    assert!(
+        h.core.cfg.ttl_ms > 4_000,
+        "the ttl window is too short for the case"
+    );
+    let out = create_in(&mut h, dir, 1);
+    let (req, round, _, _) = stream_batch(&out, 1).expect("no batch streamed");
+    h.advance(10);
+    let reads = lease_gets(&h.step(refused_ack(1, req, round)));
+    // (One key for both reads: a later body of another key restarts the
+    // observation.)
+    let body = Lease {
+        ttl_ms: 1_000,
+        ..lease_of(1, 1, h.now.0 + 30_000)
+    };
+    h.step(Event::S3 {
+        op: reads[0],
+        result: S3Result::LeaseGet(Ok(Some((body.clone(), tag())))),
+    });
+    assert!(h.core.lease.read_named.is_some(), "not confirmed");
+    h.advance(10);
+    poke(&mut h);
+    let later = lock_renew_read(&mut h);
+    h.advance(2_500);
+    h.step(Event::S3 {
+        op: later,
+        result: S3Result::LeaseGet(Ok(Some((body, tag())))),
+    });
+    assert_eq!(
+        h.core.lease.read_named, None,
+        "a run-out holder stayed confirmed"
+    );
+    let tick = h.core.cfg.delegation_stream_tick_ms.max(1);
+    assert_eq!(
+        refusal_reads(&mut h, tick, req, round),
+        1,
+        "no read for a run-out root"
+    );
+}
+
+/// M1 (review): the confirmation is dated by the read's send time, so it
+/// ends one lease ttl after the send, not after the answer.
+#[test]
+fn a_confirmation_ends_a_ttl_after_the_read_was_sent() {
+    let flight = 900;
+    let (mut h, req, round) = confirmed_root(flight);
+    let ttl = h.core.cfg.ttl_ms;
+    assert!(ttl > flight + 400, "the ttl is too short for the case");
+    assert_eq!(
+        refusal_reads(&mut h, ttl - flight - 200, req, round),
+        0,
+        "read inside the ttl"
+    );
+    assert_eq!(
+        refusal_reads(&mut h, 200, req, round),
+        1,
+        "no read a ttl after the send"
+    );
+}
+
+/// M2 (review): a refused renewal reads unless a read sent at or after the
+/// request named the root (the ttl window is for stream refusals only).
+#[test]
+fn a_refused_renewal_reads_unless_a_read_sent_after_it_named_the_root() {
+    let setup = |read_first: bool| {
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let _dir = delegated_to_me(&h.meta, 3);
+        let mut out = Vec::new();
+        poke(&mut h);
+        let early = if read_first {
+            Some(lock_renew_read(&mut h))
+        } else {
+            None
+        };
+        h.advance(10);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let req = renew_req(&out, 7).expect("no renewal on install");
+        h.advance(10);
+        poke(&mut h);
+        let read = match early {
+            Some(read) => read,
+            None => lock_renew_read(&mut h),
+        };
+        h.advance(10);
+        let live = lease_of(1, 1, h.now.0 + 30_000);
+        h.step(Event::S3 {
+            op: read,
+            result: S3Result::LeaseGet(Ok(Some((live, tag())))),
+        });
+        assert!(h.core.lease.read_named.is_some(), "not confirmed");
+        let ev = renewal_refusal(&h, req, false);
+        let out = h.step(ev);
+        lease_gets(&out).len()
+    };
+    assert_eq!(
+        setup(true),
+        1,
+        "a read sent before the request confirmed it"
+    );
+    assert_eq!(setup(false), 0, "a read sent after the request did not");
+}
+
+/// M3 (review): a body the guard drops confirms nothing.
+#[test]
+fn a_body_the_guard_drops_confirms_no_root() {
+    let (mut h, _dir) = streaming_delegate();
+    let t0 = h.clk().honour;
+    // Rule (a): an older epoch than the last seen.
+    h.core.lease.last_seen = Some(lease_of(2, 2, h.now.0 + 30_000));
+    h.core.lease.reading_sent = Some(t0.plus(10));
+    h.core.lease.note_object(&lease_of(1, 1, h.now.0 + 30_000));
+    assert_eq!(
+        h.core.lease.read_named, None,
+        "an older epoch confirmed a root"
+    );
+    assert_eq!(h.core.lease.guard_drops_epoch, 1);
+    // Rule (b): sent before the evidence behind the cached holder.
+    h.core.lease.last_seen = None;
+    h.core.lease.name_holder(2, t0.plus(100));
+    h.core.lease.reading_sent = Some(t0.plus(50));
+    h.core.lease.note_object(&lease_of(1, 1, h.now.0 + 30_000));
+    assert_eq!(
+        h.core.lease.read_named, None,
+        "a stale read confirmed a root"
+    );
+    assert_eq!(h.core.lease.guard_drops_sent, 1);
 }
 
 /// delegate-stream-acks: a delegate of `/d` (generation 7, root node 1)
@@ -95667,7 +96150,10 @@ mod late_landing_inbox {
     fn a_lease_holder_does_not_reroute_its_inbox_op_on_a_regressed_last_seen() {
         let (mut h, rid) = waiting_inbox_op();
         h.hold(2, None);
-        h.core.lease.note_object(&lease_of(2, 1, i64::MAX / 4));
+        // (`note_object` ignores a body of an older epoch than the one seen
+        // now, so the regression is set up directly: the reroute must not
+        // rest on `last_seen` alone either.)
+        h.core.lease.last_seen = Some(lease_of(2, 1, i64::MAX / 4));
         assert_eq!(h.core.lease.last_seen.as_ref().map(|l| l.holder), Some(2));
         let out = link_up_only(&mut h);
         assert!(tombstone_op(&out).is_none(), "{out:?}");

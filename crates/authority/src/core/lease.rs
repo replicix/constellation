@@ -168,6 +168,26 @@ pub struct LeaseState {
     /// `ForwardState::cached_holder` (from `NotHolder` redirects and
     /// lease reads).
     pub cached_holder: Option<NodeId>,
+    /// The instant the evidence behind `cached_holder` was taken: the send
+    /// time of the lease read that named it, or the time a holder signal
+    /// ([`Self::name_holder`]) was heard. A lease read sent before it is
+    /// older than what this node knows and does not replace the holder.
+    pub cached_at: Option<HonourMs>,
+    /// The send time of the lease read being handled ([`Core::on_s3`] sets
+    /// it for the one handler it dispatches to), which `note_object` dates
+    /// its evidence with.
+    pub reading_sent: Option<HonourMs>,
+    /// Whether the lease read being handled left the lease claimable on this
+    /// node's observation (released, fenced, run out): [`Core::on_s3`] sets
+    /// it with `reading_sent`. Such a body confirms no holder.
+    pub reading_claimable: bool,
+    /// The holder the last landed lease read named, with its send time.
+    pub read_named: Option<(NodeId, HonourMs)>,
+    /// Lease reads the stale-read guard dropped: a body of an older epoch
+    /// than the last seen (rule a), and a read sent before the cached
+    /// holder's evidence that named another holder (rule b).
+    pub guard_drops_epoch: u64,
+    pub guard_drops_sent: u64,
     /// The last lease object read from S3, for `AcquireProgress`-style
     /// progress detection and the cached holder (what `obs.body` holds,
     /// plus whatever `note_object` cached without an observation).
@@ -1048,18 +1068,76 @@ impl LeaseState {
     }
 
     /// Remember what a lease read said about who holds it (the cache only:
-    /// the observation of its key is [`Self::observe`]'s).
+    /// the observation of its key is [`Self::observe`]'s). A read is the
+    /// object as it was when S3 served it, which can be before a successor
+    /// took it and long before the answer is handled, so two rules keep it
+    /// from setting the node's knowledge back: (a) a body of an older
+    /// `(epoch, config_version)` than the last one seen is ignored; (b) a
+    /// read sent before the evidence behind the cached holder
+    /// ([`Self::cached_at`], a holder signal carries no epoch) does not
+    /// replace that holder. A read sent after it always wins, so a stale
+    /// redirect is corrected by the next read.
     pub fn note_object(&mut self, lease: &Lease) {
+        if self.last_seen.as_ref().is_some_and(|seen| {
+            (lease.epoch, lease.config_version) < (seen.epoch, seen.config_version)
+        }) {
+            self.guard_drops_epoch += 1;
+            return;
+        }
         if lease.holder != 0 {
-            self.cached_holder = Some(lease.holder);
+            let older = match (self.reading_sent, self.cached_at) {
+                (Some(sent), Some(at)) => sent < at,
+                _ => false,
+            };
+            if older && self.cached_holder.is_some_and(|h| h != lease.holder) {
+                self.guard_drops_sent += 1;
+            } else {
+                self.cached_holder = Some(lease.holder);
+                if let Some(sent) = self.reading_sent {
+                    // (Never back: an older read naming the same holder
+                    // does not make its evidence older.)
+                    self.cached_at = self.cached_at.max(Some(sent));
+                    self.confirm_read(lease, sent);
+                }
+            }
         }
         self.last_seen = Some(lease.clone());
     }
 
+    /// What a read that passed the guard confirms (`read_named`): a holder
+    /// the lease names live, dated by the read's send time. A read sent
+    /// later that names it released or claimable ends the confirmation; one
+    /// that names another holder replaces it.
+    fn confirm_read(&mut self, lease: &Lease, sent: HonourMs) {
+        let live = !lease.released && !self.reading_claimable;
+        match self.read_named {
+            Some((n, at)) if n == lease.holder => {
+                if live {
+                    self.read_named = Some((n, at.max(sent)));
+                } else if sent >= at {
+                    self.read_named = None;
+                }
+            }
+            Some((_, at)) if sent >= at => {
+                self.read_named = live.then_some((lease.holder, sent));
+            }
+            // A read older than the one confirming another holder.
+            Some(_) => {}
+            None => self.read_named = live.then_some((lease.holder, sent)),
+        }
+    }
+
     /// A holder signal other than a lease object named `holder` (a stream
-    /// frame, a reply or redirect of the holder, a deposition's successor).
-    pub fn name_holder(&mut self, holder: NodeId) {
-        self.cached_holder = Some(holder);
+    /// frame, a reply or redirect of the holder, a deposition's successor),
+    /// heard at `at`. Only a signal that changes the cached holder is
+    /// evidence of its own; the periodic ones (frames, heartbeats, appends)
+    /// of the holder already cached would otherwise date it later and later
+    /// and shut out every read in flight.
+    pub fn name_holder(&mut self, holder: NodeId, at: HonourMs) {
+        if self.cached_holder != Some(holder) {
+            self.cached_holder = Some(holder);
+            self.cached_at = self.cached_at.max(Some(at));
+        }
     }
 
     // ---- plan 43 C7b: the observation rule ----

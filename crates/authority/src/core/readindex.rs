@@ -3684,7 +3684,7 @@ impl Core {
                 // Phase 2b: a delegate's answer (its position names its
                 // stream) says nothing about the lease.
                 if position.streams.is_empty() {
-                    self.lease.name_holder(from);
+                    self.lease.name_holder(from, self.clk.honour);
                 }
                 let Some(r) = self.rd.reads.remove(&op) else {
                     return;
@@ -3755,7 +3755,7 @@ impl Core {
                     // Whoever answers after a redirect answers the plain read.
                     r.ahead = ReadAhead::None;
                     if !names_delegate {
-                        self.lease.name_holder(holder);
+                        self.lease.name_holder(holder, self.clk.honour);
                     }
                     self.send_read_index(now, op, holder, replica, out);
                 } else {

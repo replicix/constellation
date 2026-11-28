@@ -1699,6 +1699,12 @@ pub(crate) struct DelegationState {
     /// When a delegate that knows no root may read the lease for it again
     /// ([`Core::deleg_learn_root`]): once a stream tick.
     root_read_after: Option<WaitMs>,
+    /// The lease read [`Core::deleg_learn_root`] has out and when it went
+    /// (one at a time: a slow answer would otherwise find several in
+    /// flight, landing out of order), until its answer or error, or twice
+    /// the request timeout: a driver that dropped the answer must not
+    /// leave the delegate unable to read for good.
+    root_read: Option<(OpId, WaitMs)>,
     /// What the last table sync found this node as a root (and so which
     /// generations it learned from the table): see
     /// [`Core::deleg_root_sync_due`].
@@ -7337,8 +7343,8 @@ impl Core {
             // older lease object, `root_node`). The word of the sender is
             // not trusted (a deposed root sends one too): the lease is read,
             // and what it names is the root.
-            if self.dl.mine.contains_key(&gen) {
-                self.deleg_learn_root(now, out);
+            if self.dl.mine.contains_key(&gen) && self.deleg_learn_root(now, out) {
+                self.stats.deleg_root_reads_resume += 1;
             }
         }
     }
@@ -7467,16 +7473,63 @@ impl Core {
     /// own lease names it, the takeover's gate waits) read the lease
     /// without pause, its reads in flight growing past 250,000 in 11
     /// simulated seconds (long-delegated-backup seed 1682).
-    fn deleg_learn_root(&mut self, now: Now, out: &mut Vec<Action>) {
+    fn deleg_learn_root(&mut self, now: Now, out: &mut Vec<Action>) -> bool {
+        let lapse = self
+            .deleg_request_timeout_ms()
+            .max(self.cfg.s3_request_timeout_ms)
+            .saturating_mul(2);
+        if self
+            .dl
+            .root_read
+            .is_some_and(|(_, at)| now.wait < at.plus(lapse))
+        {
+            self.stats.deleg_root_reads_held_by_slot += 1;
+            return false;
+        }
         if self.dl.root_read_after.is_some_and(|t| now.wait < t) {
-            return;
+            return false;
         }
         self.dl.root_read_after = Some(now.wait.plus(self.cfg.delegation_stream_tick_ms.max(1)));
-        self.issue_s3(
+        let op = self.issue_s3(
             crate::action::S3Op::LeaseGet,
             super::S3For::RefreshHolder,
             out,
         );
+        self.dl.root_read = Some((op, now.wait));
+        true
+    }
+
+    /// The lease named `root` (not released) within the lease's own ttl: a
+    /// root that refuses after that is the lease holder in its gate or catch-up,
+    /// not a deposed one, and a read per refusal would only repeat the answer
+    /// (and, under slow lease reads, load the node's lease observation
+    /// with reads that settle nothing: `sticky-s4-merge` lr seeds 427 and 660).
+    /// After the ttl the next refusal reads again, so a root deposed since is
+    /// still found.
+    fn deleg_root_confirmed(&self, now: Now, root: NodeId) -> bool {
+        // (A ttl that does not fit confirms nothing: the node reads.)
+        i64::try_from(self.cfg.ttl_ms).is_ok_and(|ttl| {
+            self.lease
+                .read_named
+                .is_some_and(|(n, at)| n == root && now.honour.since(at) < ttl)
+        })
+    }
+
+    /// A read sent at or after `sent` (a refused request's send time) named
+    /// `root`, live: what that request met was the root's own refusal, and
+    /// reading again would repeat the answer.
+    fn deleg_root_read_since(&self, root: NodeId, sent: Option<HonourMs>) -> bool {
+        self.lease
+            .read_named
+            .is_some_and(|(n, at)| n == root && sent.is_some_and(|s| at >= s))
+    }
+
+    /// The answer (or error) of a `RefreshHolder` read: the one
+    /// [`Self::deleg_learn_root`] has out is done.
+    pub(crate) fn deleg_root_read_done(&mut self, op: OpId) {
+        if self.dl.root_read.is_some_and(|(o, _)| o == op) {
+            self.dl.root_read = None;
+        }
     }
 
     /// The late answer to `req` ([`LateReq`]), if it is one, of `kind`
@@ -8034,7 +8087,9 @@ impl Core {
             // delegate makes no op of its own that a redirect would
             // correct). The lease is read, at the pace of the stream tick;
             // what it names carries the stream on in a new round.
-            self.deleg_learn_root(now, out);
+            if !self.deleg_root_confirmed(now, from) && self.deleg_learn_root(now, out) {
+                self.stats.deleg_root_reads_stream_refused += 1;
+            }
         }
         let d = self.dl.mine.get_mut(&gen).expect("present");
         if refused {
@@ -9506,10 +9561,22 @@ impl Core {
                 return false;
             }
         }
-        if ttl_ms == 0 {
+        if ttl_ms == 0 && !ends {
             // A refusing root may no longer hold the lease (as for a refused
-            // stream batch): read it, at the pace of the stream tick.
-            self.deleg_learn_root(now, out);
+            // stream batch): read it, at the pace of the stream tick. Not
+            // for a root that ends the generation (that is the lease
+            // holder's word), nor when a read sent after the request went
+            // out has named this root (its gate or catch-up refuses; a read
+            // per refusal would only repeat that).
+            let sent = self
+                .dl
+                .mine
+                .get(&gen)
+                .and_then(|d| d.renew)
+                .map(|(_, sent)| sent);
+            if !self.deleg_root_read_since(from, sent) && self.deleg_learn_root(now, out) {
+                self.stats.deleg_root_reads_renewal_refused += 1;
+            }
         }
         if ttl_ms > 0 {
             // The lock content of this answer is installed by the caller;

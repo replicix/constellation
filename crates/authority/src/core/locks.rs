@@ -4574,7 +4574,9 @@ impl Core {
                 && !self.lease.claimable_observed(now, &self.cfg)
                 && lease.holder != self.cfg.node_id
             {
-                self.lease.name_holder(lease.holder);
+                // (What the read named reached the cache through
+                // `note_object`, dated with its send time and judged by its
+                // guard: a holder taken from a lease body is not a signal.)
                 self.lock_route_op(now, op, replica, out);
                 return;
             }
@@ -4587,7 +4589,7 @@ impl Core {
         }
         if matches!(read, HolderRead::Failed) {
             if let Some(owner) = self.lock_owner_without_s3(now) {
-                self.lease.name_holder(owner);
+                self.lease.name_holder(owner, self.clk.honour);
                 self.lock_route_op(now, op, replica, out);
                 return;
             }
@@ -5247,7 +5249,7 @@ impl Core {
                     let names_delegate =
                         gen != 0 || replica.delegation_table().iter().any(|e| e.node == owner);
                     if !names_delegate {
-                        self.lease.name_holder(owner);
+                        self.lease.name_holder(owner, self.clk.honour);
                     }
                 } else if from != self.cfg.node_id
                     && (owner == 0 || self.lease.cached_holder == Some(from))
@@ -5689,16 +5691,12 @@ impl Core {
             "lock renewal: lease read"
         );
         if let crate::event::S3Result::LeaseGet(Ok(Some((lease, _)))) = &result {
+            // (`note_object` places the holder the body names, dated by the
+            // read's send time and judged by its guard.)
             self.lease.note_object(lease);
-            if lease.holder != 0
-                && !self.lease.claimable_observed(now, &self.cfg)
-                && lease.holder != self.cfg.node_id
-            {
-                self.lease.name_holder(lease.holder);
-            }
         } else if matches!(&result, crate::event::S3Result::LeaseGet(Err(_))) {
             if let Some(owner) = self.lock_owner_without_s3(now) {
-                self.lease.name_holder(owner);
+                self.lease.name_holder(owner, self.clk.honour);
             }
         }
         // Renew at once with what was learned.
@@ -5797,7 +5795,7 @@ impl Core {
                 let names_delegate =
                     gen != 0 || replica.delegation_table().iter().any(|e| e.node == owner);
                 if owner != 0 && owner != self.cfg.node_id && !names_delegate {
-                    self.lease.name_holder(owner);
+                    self.lease.name_holder(owner, self.clk.honour);
                 } else if owner == 0
                     && from != self.cfg.node_id
                     && self.lease.cached_holder == Some(from)
