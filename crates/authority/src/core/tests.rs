@@ -68955,6 +68955,638 @@ mod c2g_settle {
             .collect();
         assert_eq!(to, vec![3], "the settle goes to the carrier: {out:?}");
     }
+
+    // ---- TFIX: the flex I4 "T" class (R1, R2, R3) ----
+
+    /// A `Control::Epoch` report of an epoch of `members`, carried by `carrier`.
+    fn epoch_report(frozen: bool, members: &[NodeId], carrier: Option<NodeId>) -> Event {
+        Event::Control {
+            op: OpId(1 << 40),
+            req: Control::Epoch {
+                open: true,
+                active: true,
+                frozen,
+                flushing: false,
+                base: 0,
+                members: members.to_vec(),
+                carrier: carrier.map(|node| crate::event::Carrier {
+                    node,
+                    epoch: 1,
+                    expires_unix_ms: i64::MAX,
+                }),
+                stale_below: 1,
+            },
+        }
+    }
+
+    /// The settle of `frozen_requester_without_holder` that asked node 1 in
+    /// the frozen epoch and was answered `Held`: it waits in its backoff.
+    fn frozen_settle_in_backoff() -> (Harness, Rid) {
+        let (_holder, mut requester, rid, out) = frozen_requester_without_holder();
+        let req = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| match m {
+                PeerMsg::MutateRequest {
+                    req, settle: true, ..
+                } if to == 1 => Some(*req),
+                _ => None,
+            })
+            .expect("the freeze asks node 1");
+        requester.step(reply_of(1, req, MutateOutcome::held(10_000)));
+        let c = &requester.core.clients[&rid];
+        assert_eq!(c.phase, crate::core::client::Phase::Backoff);
+        assert!(c.frozen_since.is_some(), "it asked in the frozen epoch");
+        (requester, rid)
+    }
+
+    /// The settle requests of `rid` sent to `node` in `out`.
+    fn settles_to(out: &[Action], node: NodeId, rid: Rid) -> Vec<OpId> {
+        sends(out)
+            .into_iter()
+            .filter_map(|(to, m)| match m {
+                PeerMsg::MutateRequest {
+                    req,
+                    rid: r,
+                    settle: true,
+                    ..
+                } if to == node && *r == rid => Some(*req),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn lease_reads(out: &[Action]) -> usize {
+        s3_ops(out)
+            .iter()
+            .filter(|(_, op)| matches!(op, S3Op::LeaseGet))
+            .count()
+    }
+
+    /// TFIX R1, case (a): the carrier restarted and the directory does not
+    /// list it yet. The thaw report ends the refusal; the settle goes to the
+    /// carrier at that step, with no lease read. A frozen report does not make
+    /// it reachable. Fails on the parent: a lease read, nothing sent.
+    #[test]
+    fn tfix_r1_a_thaw_report_reaches_a_member_with_no_directory_entry() {
+        let (mut requester, rid) = frozen_settle_in_backoff();
+        requester.core.lease.cached_holder = Some(4);
+        assert!(!requester.core.roster.links().contains_key(&4));
+        let heard = requester.core.peer_heard.clone();
+        requester.advance(5);
+        // Frozen again: nothing is reached, nothing is sent.
+        let out = requester.step(epoch_report(true, &[1, 2, 3, 4], Some(4)));
+        assert!(settles_to(&out, 4, rid).is_empty(), "{out:?}");
+        assert!(!requester.core.reaches(requester.clk(), 4), "frozen");
+        // The thaw.
+        let out = requester.step(epoch_report(false, &[1, 2, 3, 4], Some(4)));
+        assert!(!requester.core.epoch_refuses_writes());
+        assert_eq!(settles_to(&out, 4, rid).len(), 1, "{out:?}");
+        assert_eq!(lease_reads(&out), 0, "{out:?}");
+        assert!(requester.core.reaches(requester.clk(), 4));
+        assert_eq!(requester.core.peer_heard, heard, "nothing was heard");
+    }
+
+    /// TFIX R1, case (b): the directory lists the carrier but its outage mark
+    /// outlived the grace. The thaw report clears the marks of the members.
+    /// Fails on the parent.
+    #[test]
+    fn tfix_r1_a_thaw_report_ends_the_outage_marks_of_the_members() {
+        let (mut requester, rid) = frozen_settle_in_backoff();
+        requester.step(Event::Peers {
+            registry_complete: true,
+            links: [1, 3]
+                .into_iter()
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: false,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
+        requester.core.lease.cached_holder = Some(1);
+        requester.core.note_p2p_result(requester.clk(), 1, false);
+        requester.advance(requester.core.cfg.inbox_p2p_grace_ms + 1);
+        assert!(
+            !requester.core.reaches(requester.clk(), 1),
+            "past the grace"
+        );
+        // A report that is not a thaw (the epoch was not frozen) leaves the
+        // mark, so the fixture's mark is the one the thaw ends.
+        let heard = requester.core.peer_heard.clone();
+        let out = requester.step(epoch_report(false, &[1, 2, 3], Some(1)));
+        assert_eq!(settles_to(&out, 1, rid).len(), 1, "{out:?}");
+        assert_eq!(lease_reads(&out), 0, "{out:?}");
+        assert!(requester.core.reaches(requester.clk(), 1));
+        assert_eq!(requester.core.peer_heard, heard, "nothing was heard");
+    }
+
+    /// TFIX R1: an epoch report that is not a thaw ends no outage mark.
+    #[test]
+    fn tfix_r1_a_report_that_is_not_a_thaw_ends_no_outage() {
+        let (mut requester, _rid) = frozen_settle_in_backoff();
+        requester.step(Event::Peers {
+            registry_complete: true,
+            links: [1, 3]
+                .into_iter()
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: false,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
+        requester.step(epoch_report(false, &[1, 2, 3], Some(1)));
+        assert!(!requester.core.epoch.frozen && requester.core.epoch.active);
+        requester.core.note_p2p_result(requester.clk(), 1, false);
+        requester.advance(requester.core.cfg.inbox_p2p_grace_ms + 1);
+        assert!(
+            !requester.core.reaches(requester.clk(), 1),
+            "past the grace"
+        );
+        requester.step(epoch_report(false, &[1, 2, 3], Some(1)));
+        assert!(
+            !requester.core.reaches(requester.clk(), 1),
+            "an active report after an active report is not a thaw"
+        );
+    }
+
+    /// TFIX R1: the no-entry rule names members of the active epoch only,
+    /// never this node, and ends at the first transport failure.
+    #[test]
+    fn tfix_r1_the_no_entry_rule_is_for_other_members_until_a_failure() {
+        let (mut requester, rid) = frozen_settle_in_backoff();
+        requester.core.lease.cached_holder = Some(4);
+        requester.advance(5);
+        let out = requester.step(epoch_report(false, &[1, 2, 3, 4], Some(4)));
+        let [req] = settles_to(&out, 4, rid)[..] else {
+            panic!("no settle to the carrier: {out:?}")
+        };
+        let now = requester.clk();
+        assert!(requester.core.reaches(now, 4));
+        assert!(!requester.core.reaches(now, 5), "not a member");
+        assert!(!requester.core.reaches(now, 2), "this node");
+        // The send failed: the outage starts and the rule is off.
+        requester.step(Event::PeerFailed {
+            req,
+            to: 4,
+            outage: true,
+        });
+        assert!(!requester.core.reaches(requester.clk(), 4), "a failure");
+        // A frozen epoch gives the rule nothing, a member or not.
+        requester.step(epoch_report(true, &[1, 2, 3, 4], Some(4)));
+        assert!(!requester.core.reaches(requester.clk(), 4));
+    }
+
+    /// A settle of node 2's (carrier `carrier`, epoch of `members`, nothing
+    /// cached) waiting in its backoff, which fires now: what the retry sends.
+    fn backoff_with_carrier(
+        settle: bool,
+        members: &[NodeId],
+        carrier: NodeId,
+        tweak: impl FnOnce(&mut Harness, Rid),
+    ) -> (Harness, Rid, Vec<Action>) {
+        let (_holder, mut r) = pair();
+        let rid = r.rid(1);
+        let op = r.create("x");
+        r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        r.core.lease.cached_holder = None;
+        r.core.epoch.open = true;
+        r.core.epoch.active = true;
+        r.core.pr.epoch_members = members.to_vec();
+        r.core.pr.carried = Some(crate::event::Carrier {
+            node: carrier,
+            epoch: 1,
+            expires_unix_ms: i64::MAX,
+        });
+        {
+            let c = r.core.clients.get_mut(&rid).unwrap();
+            c.settle = settle;
+            c.mark_sent();
+            c.phase = crate::core::client::Phase::Backoff;
+        }
+        tweak(&mut r, rid);
+        let now = r.clk();
+        let mut out = Vec::new();
+        r.core.on_forward_backoff(now, rid, &r.meta, &mut out);
+        (r, rid, out)
+    }
+
+    fn requests_to(out: &[Action], node: NodeId) -> usize {
+        sends(out)
+            .iter()
+            .filter(|(to, m)| *to == node && matches!(m, PeerMsg::MutateRequest { .. }))
+            .count()
+    }
+
+    /// TFIX R3: with nothing cached, the retry of a settle and of an
+    /// ordinary write goes to the active epoch's carrier, not to a lease
+    /// read; the cache stays empty. Fails on the parent.
+    #[test]
+    fn tfix_r3_a_retry_with_nothing_cached_goes_to_the_epochs_carrier() {
+        for settle in [true, false] {
+            let (r, _rid, out) = backoff_with_carrier(settle, &[1, 2, 3], 3, |_, _| {});
+            assert_eq!(requests_to(&out, 3), 1, "settle {settle}: {out:?}");
+            assert_eq!(lease_reads(&out), 0, "settle {settle}: {out:?}");
+            assert_eq!(r.core.lease.cached_holder, None, "no write to the cache");
+        }
+    }
+
+    /// TFIX R3 negatives: no forward to the carrier when it is this node, not
+    /// a member, or the epoch is frozen or not active; a node that answered
+    /// `Held` is retried before the carrier (plan 46 M0.3 (B)).
+    #[test]
+    fn tfix_r3_the_carrier_is_a_fallback_for_an_active_epoch_only() {
+        // Not vacuous: the fixture's own shape goes to the carrier.
+        let (_r, _, out) = backoff_with_carrier(true, &[1, 2, 3], 3, |_, _| {});
+        assert_eq!(requests_to(&out, 3), 1, "{out:?}");
+        // The carrier is not a member of the epoch.
+        let (_r, _, out) = backoff_with_carrier(true, &[1, 2], 3, |_, _| {});
+        assert_eq!(requests_to(&out, 3), 0, "{out:?}");
+        // The carrier is this node.
+        let (_r, _, out) = backoff_with_carrier(true, &[1, 2, 3], 2, |_, _| {});
+        assert_eq!(requests_to(&out, 2), 0, "{out:?}");
+        // A frozen epoch (an ordinary write: a settle asks any peer there).
+        let (_r, _, out) = backoff_with_carrier(false, &[1, 2, 3], 3, |r, rid| {
+            r.core.epoch.frozen = true;
+            r.core.clients.get_mut(&rid).unwrap().sent = crate::core::client::Sent::Never;
+        });
+        assert_eq!(requests_to(&out, 3), 0, "{out:?}");
+        // An epoch that is not active.
+        let (_r, _, out) = backoff_with_carrier(true, &[1, 2, 3], 3, |r, _| {
+            r.core.epoch.active = false;
+        });
+        assert_eq!(requests_to(&out, 3), 0, "{out:?}");
+        // The node that answered `Held` ranks before the carrier.
+        let (_r, rid, out) = backoff_with_carrier(true, &[1, 2, 3], 3, |r, rid| {
+            r.core.clients.get_mut(&rid).unwrap().held_by = Some((1, 0));
+        });
+        assert_eq!(requests_to(&out, 1), 1, "{rid:?}: {out:?}");
+        assert_eq!(requests_to(&out, 3), 0, "{out:?}");
+        // A cached holder ranks before the carrier too.
+        let (_r, _, out) = backoff_with_carrier(true, &[1, 2, 3], 3, |r, _| {
+            r.core.lease.cached_holder = Some(1);
+        });
+        assert_eq!(requests_to(&out, 1), 1, "{out:?}");
+        assert_eq!(requests_to(&out, 3), 0, "{out:?}");
+    }
+
+    /// TFIX R3 at `route` (a new submission): the cached holder ranks before
+    /// the active epoch's carrier, and with nothing cached the carrier is
+    /// asked at once, with no lease read. Fails on the parent for the second
+    /// half.
+    #[test]
+    fn tfix_r3_a_submission_goes_to_the_cached_holder_else_the_carrier() {
+        let submit = |cached: Option<NodeId>| {
+            let (_holder, mut r) = pair();
+            r.core.epoch.open = true;
+            r.core.epoch.active = true;
+            r.core.pr.epoch_members = vec![1, 2, 3];
+            r.core.pr.carried = Some(crate::event::Carrier {
+                node: 3,
+                epoch: 1,
+                expires_unix_ms: i64::MAX,
+            });
+            r.core.lease.cached_holder = cached;
+            let rid = r.rid(1);
+            let op = r.create("x");
+            let out = r.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            (r, out)
+        };
+        let (_r, out) = submit(Some(1));
+        assert_eq!(requests_to(&out, 1), 1, "{out:?}");
+        assert_eq!(requests_to(&out, 3), 0, "{out:?}");
+        let (r, out) = submit(None);
+        assert_eq!(requests_to(&out, 3), 1, "{out:?}");
+        assert_eq!(lease_reads(&out), 0, "{out:?}");
+        assert_eq!(r.core.lease.cached_holder, None, "no write to the cache");
+    }
+
+    /// A settle of node 2's forwarded to node 3 whose forward timed out and
+    /// was retried: returns the harness, the rid, and the timed-out request.
+    fn timed_out_settle(settle_forward: bool) -> (Harness, Rid, OpId) {
+        let (_holder, mut r) = pair();
+        let rid = r.rid(1);
+        let op = r.create("x");
+        let out = r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let first = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| match m {
+                PeerMsg::MutateRequest { req, .. } if to == 1 => Some(*req),
+                _ => None,
+            })
+            .expect("forwarded to the holder");
+        let cfg = r.core.config().clone();
+        let dl = Deadlines::new(&cfg);
+        let req = if settle_forward {
+            // The first deadline: the settle starts (its own requests).
+            let deadline = deadline_timer(&r, &out);
+            r.advance(dl.client_deadline - dl.settle_window);
+            let out = r.step(Event::Timer { id: deadline });
+            let reqs = settles_to(&out, 1, rid);
+            assert_eq!(reqs.len(), 1, "the settle asks the holder: {out:?}");
+            assert!(r.core.clients[&rid].settle);
+            reqs[0]
+        } else {
+            first
+        };
+        assert!(
+            matches!(r.core.clients[&rid].phase, crate::core::client::Phase::Forwarded { req: q, .. } if q == req)
+        );
+        r.advance(cfg.forward_timeout_ms);
+        let id = r.core.clients[&rid].timer.expect("the forward's timer");
+        r.step(Event::Timer { id });
+        assert!(
+            !matches!(r.core.clients[&rid].phase, crate::core::client::Phase::Forwarded { req: q, .. } if q == req),
+            "the forward timed out and moved on"
+        );
+        (r, rid, req)
+    }
+
+    /// A reply to `req` from `from` with the given flags.
+    fn late_reply(
+        from: NodeId,
+        req: OpId,
+        outcome: MutateOutcome,
+        gen: u64,
+        committed: bool,
+    ) -> Event {
+        Event::Peer {
+            from,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome,
+                base: None,
+                position: constellation_meta::Position::ZERO,
+                gen,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed,
+                non_stealable: false,
+            },
+        }
+    }
+
+    fn errno() -> MutateOutcome {
+        MutateOutcome::Errno(constellation_types::Code::Invalid)
+    }
+
+    /// Whether `out` answers `rid` with exactly `outcome`.
+    fn answered_with(out: &[Action], rid: Rid, outcome: &MutateOutcome) -> bool {
+        replies(out)
+            .iter()
+            .any(|(r, reply)| *r == rid && matches!(reply, ClientReply::Outcome(o) if o == outcome))
+    }
+
+    /// TFIX R2: a settle's forward timed out; the root's committed answer
+    /// arrives after its retry was sent: the settle is answered with it.
+    /// Fails on the parent (the answer is dropped, the settle waits on).
+    #[test]
+    fn tfix_r2_a_late_committed_answer_settles_the_settle() {
+        for outcome in [
+            errno(),
+            MutateOutcome::Abandoned,
+            MutateOutcome::Exists {
+                records: Vec::new(),
+                epoch: 1,
+            },
+        ] {
+            let (mut r, rid, req) = timed_out_settle(true);
+            let out = r.step(late_reply(1, req, outcome.clone(), 0, true));
+            assert!(!r.core.clients.contains_key(&rid), "{outcome:?}: {out:?}");
+            assert!(
+                replies(&out)
+                    .iter()
+                    .any(|(q, reply)| *q == rid && matches!(reply, ClientReply::Outcome(_))),
+                "{outcome:?}: {out:?}"
+            );
+            assert!(r.core.by_req.is_empty(), "{:?}", r.core.by_req);
+        }
+        let (mut r, rid, req) = timed_out_settle(true);
+        // The old answer says nothing of who holds the lease now.
+        r.core.lease.cached_holder = Some(3);
+        let out = r.step(late_reply(1, req, errno(), 0, true));
+        assert!(answered_with(&out, rid, &errno()), "{out:?}");
+        assert_eq!(r.core.lease.cached_holder, Some(3), "not named as holder");
+    }
+
+    /// The late answer of `timed_out_settle(true)` is dropped when `late`
+    /// says so, and then the client waits as before and nothing is left of the
+    /// request. The same fixture adopts the answer when nothing is changed
+    /// (so each negative is not vacuous).
+    fn late_answer_is_dropped(
+        outcome: MutateOutcome,
+        from: NodeId,
+        gen: u64,
+        committed: bool,
+        tweak: impl FnOnce(&mut Harness, Rid),
+    ) {
+        let (mut r, rid, req) = timed_out_settle(true);
+        tweak(&mut r, rid);
+        let phase = r.core.clients[&rid].phase.clone();
+        let timer = r.core.clients[&rid].timer;
+        let out = r.step(late_reply(from, req, outcome, gen, committed));
+        let c = r
+            .core
+            .clients
+            .get(&rid)
+            .expect("the settle is still waiting");
+        assert_eq!((&c.phase, c.timer), (&phase, timer), "{out:?}");
+        assert!(replies(&out).is_empty(), "{out:?}");
+        assert!(
+            !r.core.by_req.contains_key(&req),
+            "the late request is unmapped"
+        );
+    }
+
+    /// TFIX R2: each guard of the adoption has its own negative.
+    #[test]
+    fn tfix_r2_a_late_answer_that_is_not_the_roots_committed_one_is_dropped() {
+        let ok = |h: &mut Harness, _| {
+            let _ = h;
+        };
+        // (The fixture adopts: see the positive test.) Not definitive.
+        late_answer_is_dropped(MutateOutcome::held(10), 1, 0, true, ok);
+        late_answer_is_dropped(MutateOutcome::Busy, 1, 0, true, ok);
+        late_answer_is_dropped(MutateOutcome::NotHolder { holder: 3 }, 1, 0, true, ok);
+        // Not committed: an answer the root did not journal.
+        late_answer_is_dropped(errno(), 1, 0, false, ok);
+        // A delegate's generation.
+        late_answer_is_dropped(errno(), 1, 7, true, ok);
+        // Not the node asked.
+        late_answer_is_dropped(errno(), 3, 0, true, ok);
+        // The phase is not one the in-time answer would be taken from.
+        for phase in [
+            crate::core::client::Phase::WaitingLease,
+            crate::core::client::Phase::Recalling,
+            crate::core::client::Phase::AwaitingLog {
+                epoch: 1,
+                position: constellation_meta::Position::ZERO,
+            },
+        ] {
+            late_answer_is_dropped(errno(), 1, 0, true, |h, rid| {
+                let c = h.core.clients.get_mut(&rid).unwrap();
+                if let Some(t) = c.timer.take() {
+                    let mut out = Vec::new();
+                    h.core.cancel_timer(t, &mut out);
+                }
+                h.core.clients.get_mut(&rid).unwrap().phase = phase;
+            });
+        }
+        // An inbox copy is outstanding.
+        late_answer_is_dropped(errno(), 1, 0, true, |h, rid| {
+            let key = constellation_store_s3::inbox::InboxKey {
+                epoch: 1,
+                node: 2,
+                n: 1,
+            };
+            h.core.clients.get_mut(&rid).unwrap().inbox_keys.push(key);
+        });
+        // Its tombstone is being written.
+        late_answer_is_dropped(errno(), 1, 0, true, |h, rid| {
+            let key = constellation_store_s3::inbox::InboxKey {
+                epoch: 1,
+                node: 2,
+                n: 1,
+            };
+            h.core.clients.get_mut(&rid).unwrap().withdraw =
+                Some(crate::core::client::SettleWithdraw {
+                    in_flight: key,
+                    deadline: WaitMs(0),
+                    acked_at: None,
+                    retry: None,
+                    route_waiting: None,
+                    started: true,
+                });
+        });
+    }
+
+    /// TFIX R2: an ordinary write's answer after its forward timed out is
+    /// dropped, as before (only a settle's request stays mapped).
+    #[test]
+    fn tfix_r2_a_late_answer_to_an_ordinary_write_is_dropped() {
+        let (mut r, rid, req) = timed_out_settle(false);
+        assert!(!r.core.clients[&rid].settle);
+        let out = r.step(late_reply(1, req, errno(), 0, true));
+        assert!(r.core.clients.contains_key(&rid), "{out:?}");
+        assert!(replies(&out).is_empty(), "{out:?}");
+    }
+
+    /// TFIX R2: the request an ordinary write sent before its first deadline
+    /// is not a settle's, whatever the op became: its timed-out answer is
+    /// dropped when the settle runs (an execute request is answered by an
+    /// unjournaled refusal that no settle may take for the rid's outcome).
+    #[test]
+    fn tfix_r2_the_late_answer_to_a_request_sent_before_the_settle_is_dropped() {
+        let (mut r, rid, req) = timed_out_settle(false);
+        let cfg = r.core.config().clone();
+        let dl = Deadlines::new(&cfg);
+        let deadline = r.core.clients[&rid].deadline;
+        r.advance(dl.client_deadline - dl.settle_window - cfg.forward_timeout_ms);
+        let out = r.step(Event::Timer { id: deadline });
+        assert!(r.core.clients[&rid].settle, "the settle began: {out:?}");
+        assert_eq!(settles_to(&out, 1, rid).len(), 1, "{out:?}");
+        let out = r.step(late_reply(1, req, errno(), 0, true));
+        assert!(r.core.clients.contains_key(&rid), "{out:?}");
+        assert!(replies(&out).is_empty(), "{out:?}");
+    }
+
+    /// TFIX R2: at most `MAX_LATE_REQS` timed-out requests of a settle stay
+    /// mapped (the oldest is dropped), and a finished client leaves none.
+    #[test]
+    fn tfix_r2_the_timed_out_requests_are_bounded_and_unmapped_at_the_end() {
+        let (mut r, rid, first) = timed_out_settle(true);
+        let cap = crate::core::client::MAX_LATE_REQS;
+        r.core.cfg.forward_retries = 4 * cap as u32;
+        let mut reqs = vec![first];
+        for _ in 0..cap + 2 {
+            // The backoff ends, the retry is sent, and times out.
+            let id = r.core.clients[&rid].timer.expect("a backoff timer");
+            r.advance(r.core.cfg.forward_backoff_ms * 8);
+            let out = r.step(Event::Timer { id });
+            let Some(req) = settles_to(&out, 1, rid).first().copied() else {
+                break;
+            };
+            reqs.push(req);
+            r.advance(r.core.cfg.forward_timeout_ms);
+            let id = r.core.clients[&rid].timer.expect("the forward's timer");
+            r.step(Event::Timer { id });
+        }
+        assert!(reqs.len() > cap + 1, "timed out {} requests", reqs.len());
+        assert!(
+            r.core.by_req.len() <= cap,
+            "{} mapped: {:?}",
+            r.core.by_req.len(),
+            r.core.by_req
+        );
+        assert!(!r.core.by_req.contains_key(&reqs[0]), "the oldest is gone");
+        // The client ends in doubt: nothing of it stays mapped.
+        let now = r.clk();
+        let mut out = Vec::new();
+        r.core.finish_in_doubt(now, rid, &r.meta, &mut out);
+        assert!(!r.core.clients.contains_key(&rid));
+        assert!(r.core.by_req.is_empty(), "{:?}", r.core.by_req);
+    }
+
+    /// TFIX R2: a rid that finished in doubt and is submitted again is a new
+    /// client: the old request's answer is dropped, not adopted.
+    #[test]
+    fn tfix_r2_a_late_answer_to_a_finished_rid_is_dropped() {
+        let (mut r, rid, req) = timed_out_settle(true);
+        let now = r.clk();
+        let mut out = Vec::new();
+        r.core.finish_in_doubt(now, rid, &r.meta, &mut out);
+        assert!(!r.core.clients.contains_key(&rid));
+        let op = r.create("x");
+        r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let out = r.step(late_reply(1, req, errno(), 0, true));
+        assert!(r.core.clients.contains_key(&rid), "{out:?}");
+        assert!(replies(&out).is_empty(), "{out:?}");
+    }
+
+    /// TFIX R2: a transport failure of a request whose forward timed out does
+    /// not fail the forward in flight now.
+    #[test]
+    fn tfix_r2_a_failure_of_a_timed_out_request_leaves_the_retry_alone() {
+        let (mut r, rid, req) = timed_out_settle(true);
+        let phase = r.core.clients[&rid].phase.clone();
+        let timer = r.core.clients[&rid].timer;
+        let errs = r.core.stats.forwards_err;
+        r.step(Event::PeerFailed {
+            req,
+            to: 1,
+            outage: true,
+        });
+        let c = &r.core.clients[&rid];
+        assert_eq!((&c.phase, c.timer), (&phase, timer));
+        assert_eq!(r.core.stats.forwards_err, errs);
+        assert!(!r.core.by_req.contains_key(&req));
+    }
 }
 
 /// Plan 43 C2f follow-up: `repair reintegrate` on a node whose deposition

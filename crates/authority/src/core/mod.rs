@@ -4618,6 +4618,16 @@ impl Core {
             return;
         }
         if let Some(rid) = self.by_req.remove(&req) {
+            // TFIX R2: the transport failure of a request whose forward
+            // timed out already says nothing of the forward in flight now,
+            // and no answer to it will come.
+            if self
+                .clients
+                .get_mut(&rid)
+                .is_some_and(|c| c.forget_late_req(req))
+            {
+                return;
+            }
             self.stats.forwards_err += 1;
             self.note_p2p_result(now, to, !outage);
             self.on_forward_failed(now, rid, replica, out);
@@ -4986,6 +4996,7 @@ impl Core {
                 // (Before `carried` moves: a report that names the carrier
                 // ends the refusal of a carrier-less active epoch too.)
                 let refused_before = self.epoch_refuses_writes();
+                let was_frozen = self.epoch.frozen;
                 self.pr.carried = carrier;
                 self.pr.epoch_members.clone_from(&members);
                 self.on_epoch_state(
@@ -5002,6 +5013,19 @@ impl Core {
                     replica,
                     out,
                 );
+                // TFIX R1: the thaw is this node's own liveness check: the
+                // daemon reports an epoch active again only after it
+                // reached every member, so no member is in an outage any
+                // more. (Routing state only: no `peer_heard`, no lease or
+                // hold state.)
+                if was_frozen && self.epoch.active && !self.epoch.frozen {
+                    let me = self.cfg.node_id;
+                    for m in self.pr.epoch_members.clone() {
+                        if m != me {
+                            self.note_p2p_result(now, m, true);
+                        }
+                    }
+                }
                 // FX-2: the refusal ended at this report: a settle that
                 // waits for its backoff is routed now.
                 if refused_before && !self.epoch_refuses_writes() {

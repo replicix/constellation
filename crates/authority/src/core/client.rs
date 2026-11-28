@@ -162,6 +162,20 @@ pub(crate) enum Sent {
     SequencerSaysMine,
 }
 
+/// TFIX R2: how many timed-out forwards of one settle stay mapped. A settle
+/// retries about once per forward timeout over its window, and the root's
+/// late answers it can still use come from its last few requests; the bound
+/// keeps `by_req` at most this much larger per in-flight settle.
+pub(crate) const MAX_LATE_REQS: usize = 4;
+
+/// TFIX R2: a settle's forward that timed out: its request and the node it
+/// was sent to (only that node's answer to it is adopted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LateReq {
+    pub req: OpId,
+    pub to: NodeId,
+}
+
 #[derive(Debug)]
 pub(crate) struct ClientOp {
     pub op: MutateOp,
@@ -189,6 +203,14 @@ pub(crate) struct ClientOp {
     /// answer a probe within a forward timeout (not probed again).
     pub probed: Vec<NodeId>,
     pub probe_dead: Vec<NodeId>,
+    /// Whether the probe in flight (`probe`) was sent with `settle` set.
+    pub probe_settle: bool,
+    /// TFIX R2: the request of the forward in flight, if it was sent with
+    /// `settle` set (the only requests whose late answer is adopted).
+    pub fwd_settle: Option<OpId>,
+    /// TFIX R2: forwards of this settle that timed out and whose request
+    /// stays mapped to it, oldest first (at most [`MAX_LATE_REQS`]).
+    pub late_reqs: Vec<LateReq>,
     /// ADR-58 follow-up: when this settle first asked a node in a frozen
     /// epoch (the latency of the answer it gets is measured from here).
     pub frozen_since: Option<WaitMs>,
@@ -355,6 +377,13 @@ pub(crate) struct ClientOp {
 }
 
 impl ClientOp {
+    /// TFIX R2: drop `req` from the timed-out forwards; whether it was one.
+    pub(crate) fn forget_late_req(&mut self, req: OpId) -> bool {
+        let before = self.late_reqs.len();
+        self.late_reqs.retain(|l| l.req != req);
+        self.late_reqs.len() != before
+    }
+
     /// Sent to a holder or an inbox at least once.
     pub(crate) fn forwarded(&self) -> bool {
         self.sent != Sent::Never
@@ -938,6 +967,9 @@ impl Core {
                 probe: None,
                 probed: Vec::new(),
                 probe_dead: Vec::new(),
+                probe_settle: false,
+                fwd_settle: None,
+                late_reqs: Vec::new(),
                 frozen_since: None,
                 held_by: None,
                 touched_gen,
@@ -1705,7 +1737,7 @@ impl Core {
             self.finish_in_doubt(now, rid, replica, out);
             return;
         }
-        let cached = self.lease.cached_holder.filter(|h| *h != self.cfg.node_id);
+        let cached = self.route_holder().filter(|h| *h != self.cfg.node_id);
         match cached {
             Some(holder) if self.reaches(now, holder) => {
                 self.send_forward(now, rid, holder, 0, replica, out)
@@ -1979,6 +2011,7 @@ impl Core {
             return;
         }
         c.phase = Phase::Forwarded { req, holder };
+        c.fwd_settle = c.settle.then_some(req);
         c.timer = Some(timer);
         c.mark_sent();
         let deps = c.deps;
@@ -2173,6 +2206,64 @@ impl Core {
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
+        // TFIX R2: the answer to a settle's forward that timed out. The
+        // request is unmapped for good (above); the answer counts only if
+        // it is the committed, definitive answer of the node asked, the
+        // settle is still where the in-time answer would be taken from,
+        // and no inbox copy or its withdrawal is outstanding. It then runs
+        // the same code as an in-time answer.
+        let mut late_adopted = false;
+        if let Some(i) = c.late_reqs.iter().position(|l| l.req == req) {
+            let late = c.late_reqs.remove(i);
+            let definitive = matches!(
+                outcome,
+                MutateOutcome::Accepted { .. }
+                    | MutateOutcome::Errno(_)
+                    | MutateOutcome::Exists { .. }
+                    | MutateOutcome::Abandoned
+            );
+            let adoptable = definitive
+                && committed
+                && gen == 0
+                && from == late.to
+                && c.settle
+                && matches!(c.phase, Phase::Forwarded { .. } | Phase::Backoff)
+                && c.inbox_keys.is_empty()
+                && c.withdraw.as_ref().is_none_or(|w| !w.unacked());
+            if !adoptable {
+                tracing::debug!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    from,
+                    ?outcome,
+                    "a late answer to a timed-out settle forward is not adopted"
+                );
+                return;
+            }
+            tracing::debug!(
+                node = self.cfg.node_id,
+                ?rid,
+                from,
+                ?outcome,
+                "a late committed answer to a timed-out settle forward is adopted"
+            );
+            let old = match c.phase {
+                Phase::Forwarded { req: old, .. } => Some(old),
+                _ => None,
+            };
+            let timer = c.timer.take();
+            c.phase = Phase::Forwarded { req, holder: from };
+            late_adopted = true;
+            if let Some(old) = old {
+                self.by_req.remove(&old);
+            }
+            if let Some(t) = timer {
+                self.cancel_timer(t, out);
+            }
+        }
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return;
+        };
         // ADR-58 follow-up: a probe's answer that names a holder or says an
         // outcome stands for the forward; a refusal to answer is only heard.
         if c.probe.is_some_and(|(r, ..)| r == req) {
@@ -2190,6 +2281,7 @@ impl Core {
             };
             let timer = c.timer.take();
             c.phase = Phase::Forwarded { req, holder: from };
+            c.fwd_settle = c.probe_settle.then_some(req);
             if let Some(old) = old {
                 self.by_req.remove(&old);
             }
@@ -2218,11 +2310,15 @@ impl Core {
         // next write orders after the answering sequencer's position.
         replica.note_frontier(&position);
         if gen == 0
+            && !late_adopted
             && !matches!(
                 outcome,
                 MutateOutcome::NotHolder { .. } | MutateOutcome::Busy
             )
         {
+            // (A late answer is old evidence of who holds the lease: not
+            // cached, as a stale holder would take this node's lock renewals,
+            // below.)
             // Plan 30 §M11: a delegate's reply says nothing about the
             // lease; only the root's names the holder. Nor does a
             // refusal to execute: a recalled delegate answers its parked
@@ -2756,11 +2852,31 @@ impl Core {
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
-        if let Phase::Forwarded { req, .. } = c.phase {
-            self.by_req.remove(&req);
+        if let Phase::Forwarded { req, holder } = c.phase {
             c.timer = None;
+            // TFIX R2: the timeout is a liveness knob, not a safety
+            // boundary: the root's committed answer to a settle may still
+            // arrive (slow replies), and it is the answer the settle waits
+            // for. The request stays mapped, to this client only.
+            if c.fwd_settle == Some(req) && c.inbox_keys.is_empty() {
+                c.late_reqs.push(LateReq { req, to: holder });
+                if c.late_reqs.len() > MAX_LATE_REQS {
+                    let old = c.late_reqs.remove(0);
+                    self.by_req.remove(&old.req);
+                }
+            } else {
+                self.by_req.remove(&req);
+            }
             self.stats.forwards_err += 1;
             self.retry_or_lease(now, rid, replica, out);
+        }
+    }
+
+    /// TFIX R2: a finished client's timed-out requests are unmapped, so a
+    /// reply to one of them is dropped and `by_req` holds nothing of it.
+    fn unmap_late_reqs(&mut self, c: &ClientOp) {
+        for late in &c.late_reqs {
+            self.by_req.remove(&late.req);
         }
     }
 
@@ -3290,6 +3406,28 @@ impl Core {
         for rid in waiting {
             self.refuse_on_lease_path(now, rid, code, replica, out);
         }
+    }
+
+    /// TFIX R3: the carrier of the active, unfrozen epoch this node is a
+    /// member of (its hold owner sequences the epoch), when it is another
+    /// node. A forward to it is answered by dedup, a refusal, or `NotHolder`
+    /// naming the holder: no authority is inferred here.
+    pub(crate) fn epoch_carrier(&self) -> Option<NodeId> {
+        if !self.epoch.active || self.epoch_refuses_writes() {
+            return None;
+        }
+        self.pr
+            .carried
+            .map(|c| c.node)
+            .filter(|n| *n != self.cfg.node_id && self.pr.epoch_members.contains(n))
+    }
+
+    /// TFIX R3: where a forward goes: the cached lease holder, else the
+    /// epoch's carrier. Reads `cached_holder` and never writes it. (A retry
+    /// asks the node that answered `Held` before it gets here: `on_forward_backoff`
+    /// ranks the cached holder, then that node, and only then routes.)
+    pub(crate) fn route_holder(&self) -> Option<NodeId> {
+        self.lease.cached_holder.or_else(|| self.epoch_carrier())
     }
 
     /// Chunk close-stall-metered (review must-fix 2): whether this node
@@ -6116,6 +6254,7 @@ impl Core {
         let acked_through = self.acked.floor();
         let c = self.clients.get_mut(&rid).expect("present");
         c.probe = Some((req, node, now.wait));
+        c.probe_settle = c.settle;
         c.mark_sent();
         let (deps, op, tag) = (c.deps, c.op.clone(), c.tag.clone());
         let (settle, touched_gen, inbox_ever) = (c.settle, c.touched_gen, c.inbox_ever);
@@ -6510,6 +6649,7 @@ impl Core {
         let Some(c) = self.clients.remove(&rid) else {
             return;
         };
+        self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.end_lock_hold(&c, rid, replica);
         if let Some(t) = c.withdraw.and_then(|w| w.retry) {
@@ -6781,6 +6921,7 @@ impl Core {
         let Some(c) = self.clients.remove(&rid) else {
             return;
         };
+        self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.end_lock_hold(&c, rid, replica);
         self.log_if_slow(now, rid, &c, &format!("{outcome:?}"), replica);

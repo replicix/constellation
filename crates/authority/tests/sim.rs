@@ -25930,3 +25930,64 @@ fn adr58_c3_a_row_behind_a_lost_chunk_is_labelled_not_a_violation() {
         );
     }
 }
+
+/// Every `(label, seed)` must run clean; the failures of all of them are
+/// reported together, so a pin shows which of its seeds a change turns red.
+fn tfix_pin(cells: &[(&str, u64)]) {
+    let failures: Vec<String> = cells
+        .iter()
+        .filter_map(|(label, seed)| {
+            run_seed(*seed, label_config(label)).err().map(|e| {
+                format!(
+                    "{label} seed {seed}: {}",
+                    e.lines().next().unwrap_or_default()
+                )
+            })
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// TFIX R1 (the thaw report counts as hearing every epoch member): the woken
+/// settle reached the carrier only after the directory's refresh, because the
+/// carrier had restarted and was not listed (`reaches` said no): the lease read
+/// failed on the cut S3, and the settle went on without asking it. Each seed
+/// has one I4 violation of class T (an unsettled `EIO` with the root reachable)
+/// and fails without R1 alone. Fails on the parent. Which half of R1 each seed
+/// needs (mutations, PROGRESS): 1340 the no-entry rule alone (it passes without
+/// the clearing of the outage marks), `flex-tight` 1002 the clearing alone, 1393
+/// and 837 both.
+#[test]
+fn tfix_r1_a_thaw_report_makes_the_epoch_members_reachable() {
+    tfix_pin(&[
+        ("flex-crash+unsettled", 1393),
+        ("flex-tight+unsettled", 837),
+        ("flex-tight+unsettled", 1002),
+        ("flex-backup+unsettled", 1340),
+    ]);
+}
+
+/// TFIX R2 (a late committed answer settles the settle): under slow replies
+/// from the root, every answer of a settle's retries landed after its own
+/// forward timeout and was dropped, though the root had committed (`Accepted`
+/// with records, 192, 144; `Abandoned`, 462) the op. Fails on the parent.
+/// With R2 off (the other rules on) 462, and with R1 on `flex-crash` 319 and
+/// 1884, fail: those three need it; 192 and 144 are closed by R1 here.
+#[test]
+fn tfix_r2_a_late_committed_answer_to_a_settle_counts() {
+    tfix_pin(&[
+        ("flex-tight+unsettled", 462),
+        ("flex-tight+unsettled", 192),
+        ("flex-crash+unsettled", 144),
+        ("flex-crash+unsettled", 319),
+        ("flex-crash+unsettled", 1884),
+    ]);
+}
+
+/// TFIX R3 (route to the epoch's carrier when nothing is cached): an earlier
+/// failed lease read had cleared the cached holder, so the woken settle had no
+/// node to try. Fails on the parent.
+#[test]
+fn tfix_r3_a_settle_with_no_cached_holder_goes_to_the_epochs_carrier() {
+    tfix_pin(&[("flex-tight+unsettled", 1507)]);
+}

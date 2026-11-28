@@ -534,12 +534,26 @@ impl Core {
     /// from the holder ends the outage, so each failure costs one more
     /// forward timeout before the next one is held back. Availability only.
     /// (The sim has no one-way partition: `set_partition` cuts both ways.)
+    ///
+    /// TFIX R1: the thaw report of an epoch (`Control::Epoch`, active and
+    /// no longer frozen) ends every outage mark of its members, and a member
+    /// the directory does not list yet counts as reached while the epoch is
+    /// active and no outage of it began after the report.
     pub(crate) fn reaches(&mut self, now: Now, holder: NodeId) -> bool {
         if !self.cfg.p2p {
             return false;
         }
         let Some(link) = self.roster.links().get(&holder).copied() else {
-            return false;
+            // TFIX R1: a member of the active, unfrozen epoch this node is
+            // in, with no outage since the report that thawed it, is
+            // reached: the directory lags a restart by its refresh tick.
+            // A send to it is delivered or fails as a transport failure
+            // (`PeerFailed`), which starts the outage and ends this rule.
+            return holder != self.cfg.node_id
+                && self.epoch.active
+                && !self.epoch.frozen
+                && self.pr.epoch_members.contains(&holder)
+                && !self.inbox.down_since.contains_key(&holder);
         };
         let Some(since) = self.inbox.down_since.get(&holder).copied() else {
             return true;
