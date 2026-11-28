@@ -330,6 +330,9 @@ impl Bus {
     }
 
     pub fn set_reply_delay(&self, node: NodeId, delay_ms: Option<u64>) {
+        if let Some(r) = self.reach() {
+            r.reply_delay(node, delay_ms.unwrap_or(0));
+        }
         let mut d = self.reply_delay.lock().unwrap();
         match delay_ms {
             Some(ms) => {

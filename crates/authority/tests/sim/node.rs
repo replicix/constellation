@@ -3201,6 +3201,10 @@ impl Driver {
             self.oracles
                 .reach
                 .note_view(self.id, held, grants, members, busy);
+            self.oracles.reach.note_promise_refusal(
+                self.id,
+                self.core.refuses_promises() || self.meta.promise_joining().unwrap_or(false),
+            );
             // The epochs whose tail this node could hand a claimant in place
             // (`Core::seal_tail_hold`): the epoch it holds the lease of, or,
             // holding none and not deposed, those its journal has rows of; the

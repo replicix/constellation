@@ -22885,7 +22885,10 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // each entry is the measurement, seeds 0..99 of the commit that added it
     // (flex-tight 1; its 8 seeds of `flex-backup` are past 99). Ceilings
     // only go down; absent: 0.
-    let lapsed_ceilings: [(&str, usize); 1] = [("flex-tight", 1)];
+    // (TFIX: flex-tight measures 0 in seeds 0..99, from 1; the allowed
+    // column, which measures one more with the oracle corrections than
+    // without, counts it now.)
+    let lapsed_ceilings: [(&str, usize); 0] = [];
     // ADR-62 (the maintainer's decision of 2026-11-15): strict like the
     // configurations above, with the measurement of seeds 0..99 `+unsettled`
     // as the ceilings and no margin (violations, allowed; measured 0 and 0).
@@ -25990,4 +25993,23 @@ fn tfix_r2_a_late_committed_answer_to_a_settle_counts() {
 #[test]
 fn tfix_r3_a_settle_with_no_cached_holder_goes_to_the_epochs_carrier() {
     tfix_pin(&[("flex-tight+unsettled", 1507)]);
+}
+
+/// TFIX O1 (user decision 2026-11-28; `reach.rs`, `first_answer`): the root
+/// was reachable over [3 892, 4 332] ms, but the injected slow replies (1 009
+/// ms, until 3 979) held its answer back to 4 917: no requester could hear it
+/// inside the span. The oracle counts a root run only if an answer can still
+/// reach the requester in it. Red with the product fix alone.
+#[test]
+fn tfix_o1_a_root_whose_replies_are_held_back_past_its_span_is_no_sequencer_in_time() {
+    tfix_pin(&[("flex-tight+unsettled", 1313)]);
+}
+
+/// TFIX O2 (user decision 2026-11-28; `reach.rs`, `judge_runs`): the
+/// requester itself was the sequencer over [14 697, 14 700] ms (its lease
+/// landed, its S3 was cut and its epoch marker could not be written): no ask
+/// cycle fits. Red with the product fix alone.
+#[test]
+fn tfix_o2_a_requester_that_was_the_sequencer_for_three_ms_is_no_sequencer_in_time() {
+    tfix_pin(&[("flex-tight+unsettled", 936)]);
 }

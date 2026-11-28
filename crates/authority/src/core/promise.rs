@@ -452,7 +452,7 @@ impl Core {
         // by the simulation, flex-crash seed 30002): it closed its epoch,
         // but until its journal is in the log it is still the epoch's
         // authority, and a promise from it would let a taker in first.
-        if self.pr.retired || self.epoch.open || self.pr.flush_pending {
+        if self.refuses_promises() {
             return false;
         }
         let end = now.wait.plus(self.cfg.promise_ttl_ms);
@@ -566,6 +566,14 @@ impl Core {
             return;
         }
         self.issue_s3(S3Op::LeaseGet, S3For::PromiseWatch, out);
+    }
+
+    /// Whether this node answers a taker's promise request with a refusal and
+    /// writes no promise: it is retired, in an open epoch, or still flushing
+    /// the journal of one it closed. (The sim's oracle reads it: a taker's
+    /// promise check can pass only while enough other nodes are not refusing.)
+    pub fn refuses_promises(&self) -> bool {
+        self.pr.retired || self.epoch.open || self.pr.flush_pending
     }
 
     pub(crate) fn on_promise_request(

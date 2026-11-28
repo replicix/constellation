@@ -369,6 +369,17 @@ struct Inner {
     stopped: Vec<(NodeId, u64, u64)>,
     /// `(at, node, cut)`: its path to S3.
     s3: Vec<(u64, NodeId, bool)>,
+    /// `(at, node, refusing)`: from `at`, the node refuses a taker's promise
+    /// request: its core is retired, in an open epoch or flushing one's
+    /// journal (`Core::refuses_promises`), or its join gate is set
+    /// (`Meta::promise_joining`); recorded when it changes.
+    promise_refusal: Vec<(u64, NodeId, bool)>,
+    /// The slack `f` of the takeover's promise check (`ReachConfig`).
+    promise_slack: u32,
+    /// `(at, node, delay_ms)`: from `at`, every answer to a request that
+    /// `node` sends is held back by `delay_ms` (0: no longer), the injected
+    /// slow replies (`FaultKind::SlowReplies`).
+    reply_delays: Vec<(u64, NodeId, u64)>,
     leases: Vec<LeaseSpan>,
     /// What each node's core said it was, step by step (`note_view`).
     views: std::collections::BTreeMap<NodeId, Vec<View>>,
@@ -448,6 +459,10 @@ pub struct ReachConfig {
     pub lease_read_extra_lo_ms: u64,
     /// The settle's retry interval (`Config::acquire_retry_min_ms`).
     pub settle_retry_ms: u64,
+    /// The epoch slack `f` of the takeover's promise check: a claim of a
+    /// live lease by TTL needs `f` other roster nodes that promise (0: no
+    /// check, `Config::takeover_promise_check` off or `epoch_slack` 0).
+    pub promise_slack: u32,
 }
 
 /// The run's reachability history (see the module doc).
@@ -510,6 +525,7 @@ impl Reach {
         g.dl = DlCell(c.dl);
         g.claim_tail_ms = 2 * c.p2p_delay_hi_ms + 2 * c.s3_latency_hi_ms;
         g.p2p_hi_ms = c.p2p_delay_hi_ms;
+        g.promise_slack = c.promise_slack;
         g.recall_ms = 2 * c.p2p_delay_hi_ms + 2 * c.s3_latency_hi_ms;
     }
 
@@ -564,6 +580,39 @@ impl Reach {
 
     pub fn stopped_at(&self, node: NodeId, from: u64, to: u64) {
         self.inner.lock().unwrap().stopped.push((node, from, to));
+    }
+
+    /// From now, `node`'s answers to peers' requests are held back by
+    /// `delay_ms` (0 lifts it).
+    pub fn reply_delay(&self, node: NodeId, delay_ms: u64) {
+        self.reply_delay_at(self.now_ms(), node, delay_ms);
+    }
+
+    pub fn reply_delay_at(&self, at: u64, node: NodeId, delay_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap()
+            .reply_delays
+            .push((at, node, delay_ms));
+    }
+
+    /// `node` refuses promise requests now, or no longer (kept when it
+    /// changes).
+    pub fn note_promise_refusal(&self, node: NodeId, refusing: bool) {
+        self.note_promise_refusal_at(self.now_ms(), node, refusing);
+    }
+
+    pub fn note_promise_refusal_at(&self, at: u64, node: NodeId, refusing: bool) {
+        let mut g = self.inner.lock().unwrap();
+        let last = g
+            .promise_refusal
+            .iter()
+            .rev()
+            .find(|(t, n, _)| *n == node && *t <= at)
+            .map(|(_, _, r)| *r);
+        if last != Some(refusing) {
+            g.promise_refusal.push((at, node, refusing));
+        }
     }
 
     pub fn s3_cut(&self, node: NodeId, cut: bool) {
@@ -835,6 +884,81 @@ fn cut(g: &Inner, at: u64, a: NodeId, b: NodeId) -> bool {
 
 fn peer_up(g: &Inner, at: u64, a: NodeId, b: NodeId) -> bool {
     a == b || (running(g, at, a) && running(g, at, b) && !cut(g, at, a, b))
+}
+
+/// How long `n`'s answers sent at `at` are held back (the injected slow
+/// replies; `FaultKind::SlowReplies`).
+fn reply_delay_in_force(g: &Inner, at: u64, n: NodeId) -> u64 {
+    g.reply_delays
+        .iter()
+        .rev()
+        .find(|(t, node, _)| *node == n && *t <= at)
+        .map_or(0, |(_, _, d)| *d)
+}
+
+/// Whether `n` refused promise requests at `at`, as it last reported (its
+/// core's flags and the persisted join gate, which a restart keeps: the
+/// report of the process before it stands until the new one makes its own);
+/// a node that never reported does not refuse (nothing is taken for
+/// impossible without a report).
+fn promise_refused(g: &Inner, at: u64, n: NodeId) -> bool {
+    g.promise_refusal
+        .iter()
+        .rev()
+        .find(|(t, node, _)| *node == n && *t <= at)
+        .is_some_and(|(_, _, r)| *r)
+}
+
+/// Whether `n` could give `me` a promise for the key a claim takes over, as
+/// of `at`: a reply now (up, reachable from `me`, refusing nothing) or a
+/// heartbeat it wrote at an instant of `[lo, at]`, once the key's TTL had run
+/// (up and with S3 then, refusing nothing). An upper bound on what the
+/// product's check can count: the check may count less (a promise needs the
+/// node's own observation to have run out too), never more.
+fn could_promise(g: &Inner, me: NodeId, n: NodeId, lo: u64, at: u64) -> bool {
+    let free = |t: u64| running(g, t, n) && !promise_refused(g, t, n);
+    if free(at) && peer_up(g, at, me, n) {
+        return true;
+    }
+    let mut instants: Vec<u64> = vec![lo];
+    instants.extend(g.promise_refusal.iter().map(|(t, _, _)| *t));
+    instants.extend(g.alive.iter().map(|(t, _, _)| *t));
+    instants.extend(g.s3.iter().map(|(t, _, _)| *t));
+    instants.extend(g.stopped.iter().flat_map(|(_, f, t)| [*f, *t]));
+    instants
+        .into_iter()
+        .filter(|t| *t >= lo && *t <= at)
+        .any(|t| free(t) && s3_up(g, t, n))
+}
+
+/// TFIX O3 (user decision 2026-11-28): the first instant in `[from, until]`
+/// at which a claim by TTL of the lease `l` could pass the takeover's promise
+/// check: `f` roster nodes other than `me` that could promise (`could_promise`;
+/// no check with `promise_slack` 0). `None`: no such instant in the window.
+fn claim_check_open(g: &Inner, me: NodeId, l: &LeaseSpan, from: u64, until: u64) -> Option<u64> {
+    let f = g.promise_slack as usize;
+    let lo = l.at_ms + g.dl.0.base.lease_ttl;
+    let mut roster: Vec<NodeId> = g.alive.iter().map(|(_, n, _)| *n).collect();
+    roster.sort_unstable();
+    roster.dedup();
+    let mut instants: Vec<u64> = vec![from];
+    instants.extend(g.promise_refusal.iter().map(|(t, _, _)| *t));
+    instants.extend(g.alive.iter().map(|(t, _, _)| *t));
+    instants.extend(g.s3.iter().map(|(t, _, _)| *t));
+    instants.extend(g.links.iter().map(|(t, _, _, _)| *t));
+    instants.extend(g.stopped.iter().flat_map(|(_, f, t)| [*f, *t]));
+    instants.sort_unstable();
+    instants.dedup();
+    instants
+        .into_iter()
+        .filter(|t| *t >= from && *t <= until)
+        .find(|t| {
+            roster
+                .iter()
+                .filter(|n| **n != me && could_promise(g, me, **n, lo, *t))
+                .count()
+                >= f
+        })
 }
 
 fn s3_up(g: &Inner, at: u64, n: NodeId) -> bool {
@@ -1643,6 +1767,24 @@ fn claim_done(
     } else {
         start
     };
+    // TFIX O3: a claim by TTL is done no earlier than the first instant its
+    // promise check could pass (`claim_check_open`); before it the claim is
+    // refused (`takeover refused: too few promises`), however fast its round
+    // trips.
+    let read_done = match lease.as_ref().filter(|_| waits_ttl) {
+        Some(l) => match claim_check_open(g, me, l, read_done, until) {
+            Some(t) => t,
+            None => {
+                return Err(format!(
+                    "its claim of the lease cannot pass the promise check by the window's end \
+                     {until} ms: fewer than {} other nodes could promise (each is in an open \
+                     epoch, flushing one, down or cut off)",
+                    g.promise_slack
+                ))
+            }
+        },
+        None => read_done,
+    };
     let done = read_done + g.claim_tail_ms;
     if done > until {
         return Err(format!(
@@ -1919,25 +2061,50 @@ fn judge_runs(
     let mut claim_blocked: Option<String> = None;
     let mut under_floor: Option<String> = None;
     for (via, from, to) in runs {
+        // TFIX O1 (user decision 2026-11-28): the answers of a root or a
+        // delegate that the injected slow replies hold back reach the
+        // requester that long after its first ask, which goes out when the
+        // run begins; the run counts only if its floor still fits after the
+        // delay in force then (a requester cannot know the delay will lift,
+        // and its next ask follows a forward timeout). It hears nothing of a
+        // sequencer whose replies arrive after the span ended.
+        let held_back = match via {
+            Via::Root(n) | Via::Delegate(n) => reply_delay_in_force(g, from, n),
+            Via::Itself | Via::LeasePath => 0,
+        };
         let floor = match via {
             Via::Itself => 0,
             Via::Root(_) | Via::Delegate(_) => g.min_p2p_ms,
             Via::LeasePath => 0,
         };
-        if to - from < floor {
+        if to - from < floor + held_back {
             continue;
         }
         // The classifier floor (2026-11-13): a root run that lasted the old
         // floor but not one ask cycle.
         if let Via::Root(n) = via {
-            if to - from < g.root_floor_ms {
+            if to - from < g.root_floor_ms + held_back {
                 under_floor.get_or_insert(format!(
                     "root {n} was reachable only over [{from}, {to}] ms, {WHY_UNDER_ASK_CYCLE} \
-                     ({} ms: a forward retry, the settle's retry interval and a round trip)",
+                     ({} ms: a forward retry, the settle's retry interval and a round trip, and \
+                     {held_back} ms its replies were held back)",
                     g.root_floor_ms
                 ));
                 continue;
             }
+        }
+        // TFIX O2 (user decision 2026-11-28): the requester as the sequencer
+        // needs the same ask cycle to commit something and answer it; a run
+        // of a few ms (its lease landed and its S3 was cut at once, seed
+        // 936) is no sequencer in time.
+        if via == Via::Itself && to - from < g.root_floor_ms {
+            under_floor.get_or_insert(format!(
+                "the requester was the sequencer only over [{from}, {to}] ms, \
+                 {WHY_UNDER_ASK_CYCLE} ({} ms: a forward retry, the settle's retry interval \
+                 and a round trip)",
+                g.root_floor_ms
+            ));
+            continue;
         }
         let (to, node) = match via {
             Via::Itself => (to, Some(q.requester)),
@@ -2123,6 +2290,7 @@ mod tests {
             s3_latency_lo_ms: 0,
             lease_read_extra_lo_ms: 0,
             settle_retry_ms: 100,
+            promise_slack: 0,
         }
     }
 
@@ -4191,5 +4359,167 @@ mod tests {
         let r = world(Some(vec![1]));
         r.note_tails_at(3_900, 3, vec![]);
         assert!(r.classify(q(3)).no_sequencer_in_time());
+    }
+
+    // ---- TFIX: the three oracle corrections (user decision 2026-11-28) ----
+
+    /// O1 (`flex-tight` seed 1313): a root reachable over [4 000, 4 440] whose
+    /// replies the injected slow replies hold back by 200 ms when the run
+    /// begins answers nobody inside it (the ask cycle is 320 ms): no sequencer
+    /// in time, though the delay lifts before the run ends. The controls:
+    /// no delay, a delay on another node, a delay over before the run began,
+    /// one that starts after its first ask, and a run long enough for the ask
+    /// cycle after the delay: the root is a violation's still.
+    #[test]
+    fn replies_held_back_by_slow_replies_shorten_a_root_run() {
+        let build = |delays: &[(u64, NodeId, u64)], to: u64| {
+            let r = world();
+            r.lease_landed_at(3_500, 1, 8_000, false);
+            r.note_view_at(3_500, 1, Held::Lease, vec![], vec![], 0);
+            r.attached_at(to, 1, false);
+            for (at, node, ms) in delays {
+                r.reply_delay_at(*at, *node, *ms);
+            }
+            r.classify(Question::new(3, 4_000, to))
+        };
+        let reachable = |v: &Verdict| {
+            matches!(
+                v,
+                Verdict::Reachable {
+                    via: Via::Root(1),
+                    ..
+                }
+            )
+        };
+        let v = build(&[], 4_440);
+        assert!(reachable(&v), "no delay: {v:?}");
+        // 200 ms in force when the run begins, lifted at 4 250: the first
+        // ask is answered at 4 200, which leaves 240 ms, under the ask cycle.
+        let v = build(&[(3_900, 1, 200), (4_250, 1, 0)], 4_440);
+        let Verdict::NoSequencerInTime { why } = &v else {
+            panic!("held back past the ask cycle: {v:?}");
+        };
+        assert!(why.contains("held back"), "{why}");
+        let v = build(&[(3_900, 1, 200)], 4_440);
+        assert!(v.no_sequencer_in_time(), "{v:?}");
+        // The run long enough for the delay and the ask cycle (200 + 320).
+        let v = build(&[(3_900, 1, 200)], 4_600);
+        assert!(reachable(&v), "a long enough run: {v:?}");
+        // Another node's slow replies are no excuse.
+        let v = build(&[(3_900, 2, 200)], 4_440);
+        assert!(reachable(&v), "another node's delay: {v:?}");
+        // A delay that ended before the run began is none.
+        let v = build(&[(3_000, 1, 900), (3_500, 1, 0)], 4_440);
+        assert!(reachable(&v), "a delay over before the run: {v:?}");
+        // One that starts after the first ask went out is not in force then.
+        let v = build(&[(4_100, 1, 900)], 4_440);
+        assert!(reachable(&v), "a delay after the first ask: {v:?}");
+    }
+
+    /// O2 (`flex-tight` seed 936): the requester as the sequencer for a few
+    /// ms (its lease landed, its S3 was cut) is no sequencer in time: it needs
+    /// the same ask cycle as a root. As the sequencer for longer it still is
+    /// one.
+    #[test]
+    fn a_requester_that_was_the_sequencer_for_a_moment_is_no_sequencer_in_time() {
+        let build = |held_ms: u64| {
+            let r = world();
+            r.lease_landed_at(4_000, 3, 9_000, false);
+            r.note_view_at(4_000, 3, Held::Lease, vec![], vec![], 0);
+            r.note_view_at(4_000 + held_ms, 3, Held::No, vec![], vec![], 0);
+            // (No one else holds anything: the lease names node 3 still.)
+            r.s3_cut_at(4_000 + held_ms, 3, true);
+            r.classify(Question::new(3, 4_000, 4_000 + held_ms))
+        };
+        let v = build(3);
+        let Verdict::NoSequencerInTime { why } = &v else {
+            panic!("3 ms as the sequencer: {v:?}");
+        };
+        assert!(why.contains(WHY_UNDER_ASK_CYCLE), "{why}");
+        for held in [400, 1_000] {
+            let v = build(held);
+            assert!(
+                matches!(
+                    v,
+                    Verdict::Reachable {
+                        via: Via::Itself,
+                        ..
+                    }
+                ),
+                "{held} ms as the sequencer: {v:?}"
+            );
+        }
+    }
+
+    /// O3 (`flex-tight` seed 942): a claim by TTL of a live lease passes the
+    /// takeover's promise check only once other nodes can promise. Node 1
+    /// crashed holding the lease and node 2 is in an open epoch until 5 500, so
+    /// the promise check cannot pass before it: the claim, due at 5 180, is
+    /// done at 5 600, and a window ending at 5 400 has no sequencer in time
+    /// (before the correction the claim was credited at 5 180, a violation).
+    /// The controls: node 2 free, the check off (`f` 0), node 2 free again
+    /// before the claim is due, node 2 cut off, or a window long enough: the
+    /// claim is credited as before.
+    #[test]
+    fn a_claim_by_ttl_waits_for_the_promise_check() {
+        let build = |slack: u32, refusing_until: Option<u64>, to: u64| {
+            let r = Reach::default();
+            r.configure(ReachConfig {
+                promise_slack: slack,
+                ..cfg(0, 0)
+            });
+            for n in 1..=3 {
+                r.attached_at(0, n, true);
+            }
+            r.lease_landed_at(0, 1, 1_000, false);
+            r.note_view_at(0, 1, Held::Lease, vec![], vec![], 0);
+            r.lease_landed_at(2_500, 1, 3_500, false);
+            r.attached_at(3_000, 1, false);
+            if let Some(until) = refusing_until {
+                r.note_promise_refusal_at(100, 2, true);
+                r.note_promise_refusal_at(until, 2, false);
+            }
+            r.classify(Question::new(3, 4_000, to))
+        };
+        let credited = |v: &Verdict, at: u64| {
+            matches!(
+                v,
+                Verdict::Reachable {
+                    via: Via::LeasePath,
+                    to_ms,
+                    ..
+                } if *to_ms == at
+            )
+        };
+        // The correction.
+        let v = build(1, Some(5_500), 5_400);
+        let Verdict::NoSequencerInTime { why } = &v else {
+            panic!("refused until 5 500: {v:?}");
+        };
+        assert!(why.contains("promise check"), "{why}");
+        let v = build(1, Some(5_500), 7_000);
+        assert!(credited(&v, 5_600), "done once node 2 is free: {v:?}");
+        // The controls: as before.
+        let v = build(1, None, 5_400);
+        assert!(credited(&v, 5_180), "node 2 free throughout: {v:?}");
+        let v = build(0, Some(5_500), 5_400);
+        assert!(credited(&v, 5_180), "no check: {v:?}");
+        let v = build(1, Some(5_000), 5_400);
+        assert!(credited(&v, 5_180), "free before the claim is due: {v:?}");
+        // Node 2 cut off from the claimant is no promiser, though free.
+        let r = Reach::default();
+        r.configure(ReachConfig {
+            promise_slack: 1,
+            ..cfg(0, 0)
+        });
+        for n in 1..=3 {
+            r.attached_at(0, n, true);
+        }
+        r.lease_landed_at(2_500, 1, 3_500, false);
+        r.attached_at(3_000, 1, false);
+        r.partition_at(3_100, 2, 3, true);
+        r.s3_cut_at(3_100, 2, true);
+        let v = r.classify(Question::new(3, 4_000, 5_400));
+        assert!(v.no_sequencer_in_time(), "node 2 unreachable: {v:?}");
     }
 }
