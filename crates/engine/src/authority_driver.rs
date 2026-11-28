@@ -75,6 +75,98 @@ pub type MutateReplyParts = (
 /// How often [`StepProfile`] is logged.
 const STEP_PROFILE_EVERY: Duration = Duration::from_secs(5);
 
+/// How one forward RPC ended (`rpc_with_late_window`).
+#[derive(Debug, PartialEq, Eq)]
+enum RpcEnd<T> {
+    /// Answered (or failed) within the forward timeout.
+    InTime(T),
+    /// Answered (or failed) after it, inside the late window a settle's RPC is
+    /// kept open for.
+    Late(T),
+    /// Not answered by the forward timeout, and not kept open.
+    TimedOut,
+    /// Kept open past the forward timeout and not answered in the late window.
+    LateExpired,
+}
+
+/// Waits for `rpc` for `timeout`. At that deadline `keep` runs once: it does
+/// what the caller owes the core at the deadline (the report of the timeout)
+/// and says whether the RPC stays open, for how much longer, and returns a
+/// slot that is held until this returns (`None`: drop the RPC, as for every
+/// request that is not a settle's).
+async fn rpc_with_late_window<T, G, F, K, KF>(rpc: F, timeout: Duration, keep: K) -> RpcEnd<T>
+where
+    F: std::future::Future<Output = T>,
+    K: FnOnce() -> KF,
+    KF: std::future::Future<Output = Option<(Duration, G)>>,
+{
+    tokio::pin!(rpc);
+    if let Ok(v) = tokio::time::timeout(timeout, rpc.as_mut()).await {
+        return RpcEnd::InTime(v);
+    }
+    let Some((extra, _slot)) = keep().await else {
+        return RpcEnd::TimedOut;
+    };
+    match tokio::time::timeout(extra, rpc.as_mut()).await {
+        Ok(v) => RpcEnd::Late(v),
+        Err(_) => RpcEnd::LateExpired,
+    }
+}
+
+/// One of the at most `MAX_LATE_REQS` settle RPCs kept open past the forward
+/// timeout toward a peer; released when the RPC's task ends (its answer, its
+/// window, or the runtime's shutdown).
+struct LateSlot {
+    open: Arc<std::sync::Mutex<HashMap<NodeId, usize>>>,
+    to: NodeId,
+}
+
+impl LateSlot {
+    fn take(open: &Arc<std::sync::Mutex<HashMap<NodeId, usize>>>, to: NodeId) -> Option<Self> {
+        let mut m = open.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(to).or_default();
+        if *n >= constellation_authority::MAX_LATE_REQS {
+            return None;
+        }
+        *n += 1;
+        Some(LateSlot {
+            open: open.clone(),
+            to,
+        })
+    }
+}
+
+/// How long a request's RPC is kept open past the forward timeout, and its
+/// slot: only a settle's, and at most `MAX_LATE_REQS` per peer; `None`: it is
+/// dropped at the forward timeout, as every other request's is.
+fn late_window(
+    settle: bool,
+    open: &Arc<std::sync::Mutex<HashMap<NodeId, usize>>>,
+    to: NodeId,
+    timeout: Duration,
+) -> Option<(Duration, LateSlot)> {
+    if !settle {
+        return None;
+    }
+    let slot = LateSlot::take(open, to)?;
+    Some((
+        timeout * constellation_authority::MAX_LATE_REQS as u32,
+        slot,
+    ))
+}
+
+impl Drop for LateSlot {
+    fn drop(&mut self) {
+        let mut m = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.to) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.to);
+            }
+        }
+    }
+}
+
 /// The core's steps since the last report: per event kind, how many and
 /// how long; and the deepest each lane got. Logged at debug (`core step
 /// profile`): a node whose core falls behind shows here what it was busy
@@ -1117,6 +1209,9 @@ pub struct Driver {
     sync_rx: mpsc::UnboundedReceiver<SyncRequest>,
     replies: HashMap<Rid, oneshot::Sender<ClientReply>>,
     mutate_replies: HashMap<OpId, oneshot::Sender<MutateReplyParts>>,
+    /// TFIX R2: the settle RPCs kept open past the forward timeout, per peer
+    /// (at most `MAX_LATE_REQS` each); each task holds its slot until it ends.
+    late_rpcs: Arc<std::sync::Mutex<HashMap<NodeId, usize>>>,
     handoff_replies: HashMap<OpId, oneshot::Sender<constellation_authority::HandoffAnswer>>,
     /// Plan 30 §M8: peers' ReadIndex requests and recalls, by the id the
     /// driver minted for the core.
@@ -2933,6 +3028,7 @@ impl Driver {
             sync_rx,
             replies: HashMap::new(),
             mutate_replies: HashMap::new(),
+            late_rpcs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             handoff_replies: HashMap::new(),
             read_index_replies: HashMap::new(),
             recall_replies: HashMap::new(),
@@ -5993,6 +6089,7 @@ impl Driver {
                 let timeout = Duration::from_millis(self.core.config().forward_timeout_ms);
                 let requester = self.node_id;
                 let denied = crate::fault::p2p_denied(to);
+                let late_open = self.late_rpcs.clone();
                 let op_bytes = match op.to_postcard() {
                     Ok(b) => b,
                     Err(_) => {
@@ -6042,8 +6139,29 @@ impl Driver {
                         }));
                         return;
                     }
-                    let reply =
-                        tokio::time::timeout(timeout, peers.request_to_node(to, &payload)).await;
+                    // TFIX R2: a settle's RPC is kept open past the forward
+                    // timeout for the root's late answer (the core keeps the
+                    // request for it and adopts a committed one); the core is
+                    // told of the timeout at the original deadline, as for
+                    // any request. Other requests time out as before.
+                    let end = rpc_with_late_window(
+                        peers.request_to_node(to, &payload),
+                        timeout,
+                        || async {
+                            let kept = late_window(settle, &late_open, to, timeout)?;
+                            let outage =
+                                crate::fault::p2p_denied(to) || !peers.connection_alive(to).await;
+                            let _ = tx.send(Internal::Event(Event::PeerFailed { req, to, outage }));
+                            Some(kept)
+                        },
+                    )
+                    .await;
+                    let (reply, late) = match end {
+                        RpcEnd::InTime(r) => (Some(r), false),
+                        RpcEnd::TimedOut => (None, false),
+                        RpcEnd::Late(r) => (Some(r), true),
+                        RpcEnd::LateExpired => return,
+                    };
                     tracing::trace!(
                         target: "constellation::fwd_rtt",
                         to,
@@ -6051,7 +6169,7 @@ impl Driver {
                         "forward round trip"
                     );
                     match reply {
-                        Ok(Ok(Payload::MutateReply {
+                        Some(Ok(Payload::MutateReply {
                             req_id,
                             outcome,
                             base,
@@ -6104,8 +6222,11 @@ impl Driver {
                                 },
                             }));
                         }
-                        Ok(Ok(_)) => {
+                        Some(Ok(_)) => {
                             forward.record_err();
+                            if late {
+                                return;
+                            }
                             let _ = tx.send(Internal::Event(Event::Peer {
                                 from: to,
                                 msg: PeerMsg::MutateReply {
@@ -6123,6 +6244,10 @@ impl Driver {
                         }
                         _ => {
                             forward.record_err();
+                            if late {
+                                // (The core was told at the deadline.)
+                                return;
+                            }
                             // Round 3a/4's rule: an outage only with no
                             // open connection left to the holder.
                             let outage =
@@ -8656,6 +8781,92 @@ impl Standalone {
 
 #[cfg(test)]
 mod tests {
+    use super::{late_window, rpc_with_late_window, RpcEnd};
+    use std::collections::HashMap;
+
+    /// TFIX R2: a settle's RPC stays open past the forward timeout: its late
+    /// answer is delivered (the arm hands it to the core as the normal
+    /// `MutateReply`), the timeout is reported at the original deadline once,
+    /// and the slot is released at the end. On the parent the RPC was cut at
+    /// the timeout (no late window).
+    #[tokio::test]
+    async fn a_late_reply_of_a_settle_rpc_is_delivered() {
+        let open = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let reported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = Duration::from_millis(40);
+        let (r, o) = (reported.clone(), open.clone());
+        let end = rpc_with_late_window(
+            async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                7u32
+            },
+            t,
+            || async move {
+                let kept = late_window(true, &o, 3, t)?;
+                r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(kept)
+            },
+        )
+        .await;
+        assert_eq!(end, RpcEnd::Late(7));
+        assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(open.lock().unwrap().is_empty(), "the slot is released");
+    }
+
+    /// TFIX R2: a request that is not a settle's times out as before: no late
+    /// window, the RPC is dropped at the forward timeout, and the caller's
+    /// failure report follows. A settle's RPC past its late window ends
+    /// without an answer. In time, the answer is as before.
+    #[tokio::test]
+    async fn a_request_that_is_not_a_settle_times_out_as_before() {
+        let open = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let t = Duration::from_millis(40);
+        assert!(late_window(false, &open, 3, t).is_none());
+        assert!(open.lock().unwrap().is_empty(), "no slot taken");
+        let o = open.clone();
+        let end = rpc_with_late_window(
+            async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                7u32
+            },
+            t,
+            || async move { late_window(false, &o, 3, t) },
+        )
+        .await;
+        assert_eq!(end, RpcEnd::TimedOut);
+        let o = open.clone();
+        let end = rpc_with_late_window(
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                7u32
+            },
+            t,
+            || async move { late_window(true, &o, 3, t) },
+        )
+        .await;
+        assert_eq!(end, RpcEnd::LateExpired);
+        assert!(open.lock().unwrap().is_empty(), "the slot is released");
+        let end =
+            rpc_with_late_window(async { 1u32 }, t, || async { None::<(Duration, ())> }).await;
+        assert_eq!(end, RpcEnd::InTime(1));
+    }
+
+    /// TFIX R2: at most `MAX_LATE_REQS` RPCs per peer are kept open; the next
+    /// is dropped at its deadline, and a slot freed is taken again.
+    #[test]
+    fn at_most_max_late_reqs_rpcs_are_kept_open_per_peer() {
+        let open = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let n = constellation_authority::MAX_LATE_REQS;
+        let t = Duration::from_millis(40);
+        let slots: Vec<_> = (0..n)
+            .map(|_| late_window(true, &open, 2, t).expect("a slot"))
+            .collect();
+        assert!(late_window(true, &open, 2, t).is_none(), "the cap");
+        assert!(late_window(true, &open, 3, t).is_some(), "another peer's");
+        drop(slots);
+        assert!(late_window(true, &open, 2, t).is_some(), "freed");
+    }
+
     /// A timer the core wants at once (a root's forward waiting on its
     /// unshipped rows) is on the channel as soon as it is armed, with no
     /// sleep and no await: the timer wheel's tick made the round start

@@ -546,7 +546,10 @@ impl Core {
         let Some(link) = self.roster.links().get(&holder).copied() else {
             // TFIX R1: a member of the active, unfrozen epoch this node is
             // in, with no outage since the report that thawed it, is
-            // reached: the directory lags a restart by its refresh tick.
+            // reached. (The sim's directory refreshes every 500 ms and lags
+            // a restart; the daemon sends its peers on every change, so
+            // there a node with no entry has no address and the send fails
+            // at once: the rule costs one `PeerFailed` and helps nothing.)
             // A send to it is delivered or fails as a transport failure
             // (`PeerFailed`), which starts the outage and ends this rule.
             return holder != self.cfg.node_id

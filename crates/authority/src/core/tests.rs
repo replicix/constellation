@@ -69569,14 +69569,32 @@ mod c2g_settle {
         assert!(replies(&out).is_empty(), "{out:?}");
     }
 
-    /// TFIX R2: a transport failure of a request whose forward timed out does
-    /// not fail the forward in flight now.
+    /// TFIX R2: the failure report of a request whose forward timed out does
+    /// not fail the forward in flight now, is evidence about the link (it
+    /// starts the outage mark that ends R1's no-entry rule), and leaves the
+    /// request mapped: the daemon reports the timeout of a settle's RPC and
+    /// keeps it open, so its late answer still settles the settle.
     #[test]
     fn tfix_r2_a_failure_of_a_timed_out_request_leaves_the_retry_alone() {
         let (mut r, rid, req) = timed_out_settle(true);
+        r.step(Event::Peers {
+            registry_complete: true,
+            links: [1, 3]
+                .into_iter()
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: false,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
         let phase = r.core.clients[&rid].phase.clone();
         let timer = r.core.clients[&rid].timer;
         let errs = r.core.stats.forwards_err;
+        assert!(r.core.reaches(r.clk(), 1), "no outage yet");
         r.step(Event::PeerFailed {
             req,
             to: 1,
@@ -69585,7 +69603,58 @@ mod c2g_settle {
         let c = &r.core.clients[&rid];
         assert_eq!((&c.phase, c.timer), (&phase, timer));
         assert_eq!(r.core.stats.forwards_err, errs);
-        assert!(!r.core.by_req.contains_key(&req));
+        assert!(r.core.by_req.contains_key(&req), "still mapped");
+        r.advance(r.core.cfg.inbox_p2p_grace_ms + 1);
+        assert!(!r.core.reaches(r.clk(), 1), "the failure started an outage");
+        let out = r.step(late_reply(1, req, errno(), 0, true));
+        assert!(answered_with(&out, rid, &errno()), "{out:?}");
+    }
+
+    /// TFIX R2: a failure report of a settle's forward still in flight keeps
+    /// its request for a late answer, as its timeout does (the daemon reports
+    /// the RPC's timeout as a failure and keeps the RPC open); an ordinary
+    /// write's is dropped.
+    #[test]
+    fn tfix_r2_a_failure_report_of_a_settle_forward_keeps_its_request() {
+        for settle in [true, false] {
+            let (_holder, mut r) = pair();
+            let rid = r.rid(1);
+            let op = r.create("x");
+            let out = r.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            let mut req = sends(&out)
+                .into_iter()
+                .find_map(|(to, m)| match m {
+                    PeerMsg::MutateRequest { req, .. } if to == 1 => Some(*req),
+                    _ => None,
+                })
+                .expect("forwarded");
+            if settle {
+                let cfg = r.core.config().clone();
+                let dl = Deadlines::new(&cfg);
+                let deadline = r.core.clients[&rid].deadline;
+                r.advance(dl.client_deadline - dl.settle_window);
+                let out = r.step(Event::Timer { id: deadline });
+                req = settles_to(&out, 1, rid)[0];
+            }
+            r.step(Event::PeerFailed {
+                req,
+                to: 1,
+                outage: false,
+            });
+            let kept = r.core.by_req.contains_key(&req);
+            assert_eq!(kept, settle, "settle {settle}");
+            let out = r.step(late_reply(1, req, errno(), 0, true));
+            assert_eq!(
+                answered_with(&out, rid, &errno()),
+                settle,
+                "settle {settle}"
+            );
+        }
     }
 }
 

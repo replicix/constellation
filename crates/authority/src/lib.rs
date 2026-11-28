@@ -46,7 +46,7 @@ pub use action::{
 pub use core::{
     beat_sent_ms, lease_may_carry, resolve_epoch_claims, Config, Core, DelegRenewCert,
     EpochClaimView, EpochState, HandEvent, InboxView, LockView, ShipState, Stats, StickyEnd,
-    ABANDONED_CODE, DELEG_READ_EPOCH_BASE,
+    ABANDONED_CODE, DELEG_READ_EPOCH_BASE, MAX_LATE_REQS,
 };
 pub use event::{
     AbandonTarget, AheadGrants, Carrier, CasFailure, Control, Event, HandoffAnswer, HoldOffer,

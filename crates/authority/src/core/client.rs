@@ -166,7 +166,7 @@ pub(crate) enum Sent {
 /// retries about once per forward timeout over its window, and the root's
 /// late answers it can still use come from its last few requests; the bound
 /// keeps `by_req` at most this much larger per in-flight settle.
-pub(crate) const MAX_LATE_REQS: usize = 4;
+pub const MAX_LATE_REQS: usize = 4;
 
 /// TFIX R2: a settle's forward that timed out: its request and the node it
 /// was sent to (only that node's answer to it is adopted).
@@ -377,11 +377,9 @@ pub(crate) struct ClientOp {
 }
 
 impl ClientOp {
-    /// TFIX R2: drop `req` from the timed-out forwards; whether it was one.
-    pub(crate) fn forget_late_req(&mut self, req: OpId) -> bool {
-        let before = self.late_reqs.len();
-        self.late_reqs.retain(|l| l.req != req);
-        self.late_reqs.len() != before
+    /// TFIX R2: whether `req` is one of the timed-out forwards kept.
+    pub(crate) fn is_late_req(&self, req: OpId) -> bool {
+        self.late_reqs.iter().any(|l| l.req == req)
     }
 
     /// Sent to a holder or an inbox at least once.
@@ -2854,17 +2852,7 @@ impl Core {
         };
         if let Phase::Forwarded { req, holder } = c.phase {
             c.timer = None;
-            // TFIX R2: the timeout is a liveness knob, not a safety
-            // boundary: the root's committed answer to a settle may still
-            // arrive (slow replies), and it is the answer the settle waits
-            // for. The request stays mapped, to this client only.
-            if c.fwd_settle == Some(req) && c.inbox_keys.is_empty() {
-                c.late_reqs.push(LateReq { req, to: holder });
-                if c.late_reqs.len() > MAX_LATE_REQS {
-                    let old = c.late_reqs.remove(0);
-                    self.by_req.remove(&old.req);
-                }
-            } else {
+            if !self.keep_late_req(rid, req, holder) {
                 self.by_req.remove(&req);
             }
             self.stats.forwards_err += 1;
@@ -2880,6 +2868,32 @@ impl Core {
         }
     }
 
+    /// TFIX R2: the request of a settle's forward that gave up (its timeout,
+    /// or the driver's report that it did not answer in time) stays mapped to
+    /// its client, to this client only, at most [`MAX_LATE_REQS`] of them:
+    /// the timeout is a liveness knob, not a safety boundary, and the root's
+    /// committed answer to a settle may still arrive (slow replies; the
+    /// daemon keeps the settle's RPC open for it). Not for a request sent
+    /// without `settle`, to no node (the inbox withdrawal sends nothing), or
+    /// with an inbox copy outstanding. Whether it was kept.
+    fn keep_late_req(&mut self, rid: Rid, req: OpId, holder: NodeId) -> bool {
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return false;
+        };
+        if holder == 0 || c.fwd_settle != Some(req) || !c.inbox_keys.is_empty() {
+            return false;
+        }
+        if !c.is_late_req(req) {
+            c.late_reqs.push(LateReq { req, to: holder });
+        }
+        let evicted = (c.late_reqs.len() > MAX_LATE_REQS).then(|| c.late_reqs.remove(0));
+        self.by_req.insert(req, rid);
+        if let Some(old) = evicted {
+            self.by_req.remove(&old.req);
+        }
+        true
+    }
+
     pub(crate) fn on_forward_failed(
         &mut self,
         now: Now,
@@ -2890,10 +2904,13 @@ impl Core {
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
-        if let Phase::Forwarded { .. } = c.phase {
+        if let Phase::Forwarded { req, holder } = c.phase {
             if let Some(t) = c.timer.take() {
                 self.cancel_timer(t, out);
             }
+            // (The driver reports a settle's RPC that ran past the forward
+            // timeout as a failure too; the RPC stays open for a late answer.)
+            self.keep_late_req(rid, req, holder);
             self.retry_or_lease(now, rid, replica, out);
         }
     }

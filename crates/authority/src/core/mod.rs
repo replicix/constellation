@@ -48,6 +48,7 @@
 
 mod backup;
 mod client;
+pub use client::MAX_LATE_REQS;
 mod deleg_windows;
 mod delegate;
 mod hold;
@@ -4618,14 +4619,14 @@ impl Core {
             return;
         }
         if let Some(rid) = self.by_req.remove(&req) {
-            // TFIX R2: the transport failure of a request whose forward
-            // timed out already says nothing of the forward in flight now,
-            // and no answer to it will come.
-            if self
-                .clients
-                .get_mut(&rid)
-                .is_some_and(|c| c.forget_late_req(req))
-            {
+            // TFIX R2: the failure report of a request whose forward timed
+            // out already is evidence about the link (it ends R1's no-entry
+            // rule) and says nothing of the forward in flight now. The
+            // request stays mapped: the daemon reports the timeout of a
+            // settle's RPC and keeps it open for a late answer.
+            if self.clients.get(&rid).is_some_and(|c| c.is_late_req(req)) {
+                self.by_req.insert(req, rid);
+                self.note_p2p_result(now, to, !outage);
                 return;
             }
             self.stats.forwards_err += 1;
