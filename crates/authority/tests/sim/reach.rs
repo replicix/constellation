@@ -886,6 +886,24 @@ fn peer_up(g: &Inner, at: u64, a: NodeId, b: NodeId) -> bool {
     a == b || (running(g, at, a) && running(g, at, b) && !cut(g, at, a, b))
 }
 
+/// TFIX O1: the least time after `from` an ask of the requester gets an
+/// answer from `n` in a run `[from, to]`, in excess of the ask cycle: over the
+/// asks `k = 0, 1, ...` (one forward timeout apart, each before `to`) the least
+/// of `k * T + delay in force when ask k is answered`. A delay that lasts holds
+/// every ask back by its whole length; one that lifts soon after `from` holds
+/// back the first ask only, and the next, a forward timeout later, is not
+/// held back (the cap: no more credit than one forward timeout per lifted
+/// delay).
+fn held_back_by_slow_replies(g: &Inner, n: NodeId, from: u64, to: u64) -> u64 {
+    let t = g.dl.0.base.forward_timeout.max(1);
+    (0u64..)
+        .map(|k| (k, from.saturating_add(k * t)))
+        .take_while(|(_, at)| *at < to || *at == from)
+        .map(|(k, at)| k * t + reply_delay_in_force(g, at, n))
+        .min()
+        .unwrap_or(0)
+}
+
 /// How long `n`'s answers sent at `at` are held back (the injected slow
 /// replies; `FaultKind::SlowReplies`).
 fn reply_delay_in_force(g: &Inner, at: u64, n: NodeId) -> u64 {
@@ -2065,11 +2083,13 @@ fn judge_runs(
         // delegate that the injected slow replies hold back reach the
         // requester that long after its first ask, which goes out when the
         // run begins; the run counts only if its floor still fits after the
-        // delay in force then (a requester cannot know the delay will lift,
-        // and its next ask follows a forward timeout). It hears nothing of a
-        // sequencer whose replies arrive after the span ended.
+        // delay in force then, or after a forward timeout and the delay then
+        // when that is less (`held_back_by_slow_replies`: a requester cannot
+        // know the delay will lift, and its next ask follows a forward
+        // timeout). It hears nothing of a sequencer whose replies arrive
+        // after the span ended.
         let held_back = match via {
-            Via::Root(n) | Via::Delegate(n) => reply_delay_in_force(g, from, n),
+            Via::Root(n) | Via::Delegate(n) => held_back_by_slow_replies(g, n, from, to),
             Via::Itself | Via::LeasePath => 0,
         };
         let floor = match via {
@@ -2077,7 +2097,14 @@ fn judge_runs(
             Via::Root(_) | Via::Delegate(_) => g.min_p2p_ms,
             Via::LeasePath => 0,
         };
+        if to - from < floor {
+            continue;
+        }
         if to - from < floor + held_back {
+            under_floor.get_or_insert(format!(
+                "the root's or delegate's replies were held back {held_back} ms by slow replies over \
+                 [{from}, {to}] ms, {WHY_UNDER_ASK_CYCLE}"
+            ));
             continue;
         }
         // The classifier floor (2026-11-13): a root run that lasted the old
@@ -2093,6 +2120,9 @@ fn judge_runs(
                 continue;
             }
         }
+        // (Deliberately conservative: the root's floor includes two P2P hops
+        // that the requester as the sequencer does not make; the option the
+        // user approved as written.)
         // TFIX O2 (user decision 2026-11-28): the requester as the sequencer
         // needs the same ask cycle to commit something and answer it; a run
         // of a few ms (its lease landed and its S3 was cut at once, seed
@@ -4414,6 +4444,17 @@ mod tests {
         // One that starts after the first ask went out is not in force then.
         let v = build(&[(4_100, 1, 900)], 4_440);
         assert!(reachable(&v), "a delay after the first ask: {v:?}");
+        // The cap: a delay of 900 ms that lifts at 4 050 holds the first ask
+        // back, but the next, one forward timeout (500 ms, the defaults')
+        // later, is not: the credit is 500 ms, not 900. The run of ask cycle
+        // (320 ms) plus 500 is a violation's, one ms shorter is not.
+        let v = build(&[(3_900, 1, 900), (4_050, 1, 0)], 4_820);
+        assert!(reachable(&v), "a delay that lifts: {v:?}");
+        let v = build(&[(3_900, 1, 900), (4_050, 1, 0)], 4_819);
+        assert!(v.no_sequencer_in_time(), "{v:?}");
+        // Without the lift the whole delay is held back.
+        let v = build(&[(3_900, 1, 900)], 4_820);
+        assert!(v.no_sequencer_in_time(), "{v:?}");
     }
 
     /// O2 (`flex-tight` seed 936): the requester as the sequencer for a few
