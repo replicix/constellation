@@ -11293,7 +11293,7 @@ impl OracleTotals {
         self.s4_cut_settles += r.settles_sent_in_cut;
         self.s4_answered_at_cut += r.settles_answered_at_cut;
         // (The resume counters over every incarnation: `Report::resume_counts`.)
-        let [sent, taken, stale, received, inherited] = r.resume_counts;
+        let [sent, taken, stale, received, inherited, ..] = r.resume_counts;
         for (n, v) in self.r8[..4].iter_mut().zip([sent, taken, stale, inherited]) {
             *n += v;
         }
@@ -13046,23 +13046,26 @@ fn regression_a_usable_root_ends_the_released_stream_a_gate_appended_seed_2734()
     });
 }
 
-/// Sim artefact, pinned: seed 36 of `locks-stall-step-delegated` under slow
-/// lease reads (re-pinned from 1841, whose position wait stopped timing out when FX-NA/FX-LK moved the schedule). The lock client entered its critical section, then waited up
-/// to 2 s for the session watermark; the stalled root's shipping lapsed its
-/// grant meanwhile, another node legitimately took the lock, and the client
-/// was judged on an I/O it never did. Production `View::read` checks the
-/// fence after that wait; the sim client now waits, re-checks the fence, and
-/// only then enters. The run must still time out a position wait and fence an
-/// I/O, or the pin would pass vacuously.
+/// Sim artefact, pinned: seed 1841 of `locks-stall-step-delegated` under slow
+/// lease reads. The lock client enters its critical section, then waits up to
+/// 2 s for the session watermark; the stalled root's shipping lapsed its grant
+/// meanwhile, another node legitimately took the lock, and the client was
+/// judged on an I/O it never did. Production `View::read` checks the fence
+/// after that wait; the sim client now waits, re-checks the fence, and only
+/// then enters. The run must still time out a position wait and fence an I/O,
+/// or the pin would pass vacuously, and without the re-check
+/// (`skip_fence_recheck`) the run fails: the scenario is what is pinned, the
+/// seed is re-found when a schedule moves (seed 36 stood in for it for a while,
+/// but did not fail without the re-check).
 #[test]
-fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_36() {
+fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_1841() {
     let cfg = SimConfig {
         lease_reads: SLOW_LEASE_READS,
         ..locks_stall_step_delegated_config()
     };
-    let report = run_seed(36, cfg).unwrap_or_else(|e| {
+    let report = run_seed(1841, cfg.clone()).unwrap_or_else(|e| {
         panic!(
-            "locks-stall-step-delegated seed 36: {e}\n  replay with \
+            "locks-stall-step-delegated seed 1841: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-stall-step-delegated \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
@@ -13075,6 +13078,14 @@ fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_36() {
         report.locks.fenced_ios >= 1,
         "no I/O was fenced: the pin is vacuous"
     );
+    run_seed(
+        1841,
+        SimConfig {
+            skip_fence_recheck: true,
+            ..cfg
+        },
+    )
+    .expect_err("without the fence re-check the run must fail");
 }
 
 /// Regression, seed 876 of `long-delegated-late-answers` under slow lease
@@ -19323,6 +19334,7 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
         sticky_idle_ms: Some(1200),
         ..cfg
     };
+    let mut reads = [0u64; 3];
     for (label, seed, cfg) in [
         ("sticky-s4-merge", 75u64, sticky_s4_merge_config()),
         (
@@ -19341,8 +19353,17 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
             sticky_root_designee_inbox_skew_config(),
         ),
     ] {
-        run_seed(seed, idle(cfg)).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        let report =
+            run_seed(seed, idle(cfg)).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        // The healing route ran: per cause, the reads the refusals (or the
+        // foreign resume) issued; without them the pin is vacuous.
+        let [.., stream, renewal, resume, _, _, _] = report.resume_counts;
+        reads[0] += stream;
+        reads[1] += renewal;
+        reads[2] += resume;
     }
+    assert!(reads[0] > 0, "no stream refusal read the lease: {reads:?}");
+    assert!(reads.iter().sum::<u64>() > 0, "no lease read: {reads:?}");
 }
 
 /// FX-LK: the oracle's 10 s bound on `Control::LockIdle` is the node's running
@@ -25489,7 +25510,7 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         // taken on, and a settle is forwarded alive only after being woken.)
         // (By count over every incarnation of every node, a rebooted root's
         // included: `[sent, taken, stale, received, inherited]`.)
-        let [sent, taken, stale, received, inherited] = fix.resume_counts;
+        let [sent, taken, stale, received, inherited, ..] = fix.resume_counts;
         assert!(
             sent <= inherited,
             "seed {seed}: more resumes sent ({sent}) than generations taken on ({inherited})"

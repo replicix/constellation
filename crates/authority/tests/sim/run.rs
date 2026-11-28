@@ -1038,6 +1038,9 @@ pub struct SimConfig {
     /// Test-only non-vacuity: the node never answers `Control::LockIdle`
     /// (the oracle's bound on it must still find that on a running node).
     pub swallow_lock_idle: bool,
+    /// Test-only non-vacuity: the lock client does not re-check its fence
+    /// after the watermark wait before it enters.
+    pub skip_fence_recheck: bool,
     /// Test-only non-vacuity: a recall does not close the slot of its
     /// generation (the transition R1's rule 2 requires), so a renewal
     /// answered off the core after the recall began extends the window
@@ -1564,6 +1567,7 @@ impl Default for SimConfig {
             },
             lock_lane_ignores_freshness: false,
             swallow_lock_idle: false,
+            skip_fence_recheck: false,
             skip_close_on_recall: false,
             strict_commit: false,
             strict_commit_exempt: None,
@@ -2050,8 +2054,10 @@ pub struct Report {
     pub settle_frozen_asks: u64,
     /// Round 9 (review 3): `[deleg_stream_resumes_sent, deleg_stream_resumes,
     /// deleg_stream_resumes_stale, deleg_stream_resumes_received,
-    /// deleg_inherited]` over every incarnation of every node.
-    pub resume_counts: [u64; 5],
+    /// deleg_inherited, deleg_root_reads_stream_refused,
+    /// deleg_root_reads_renewal_refused, deleg_root_reads_resume]` over every
+    /// incarnation of every node.
+    pub resume_counts: [u64; 11],
     /// Plan 46 M0.4 (`Meta::unjustified_ships`, every incarnation); must be 0.
     pub unjustified_ships: u64,
     /// Deposition rebuilds run, `(succeeded, failed)`, over every
@@ -2482,13 +2488,27 @@ impl Cluster {
     /// too while it is up (a root's own sticky streams, ADR-55, are its own
     /// generations).
     pub async fn judge_roster(&self, node: NodeId, asked: NodeId) {
-        let lease_root = read_lease(&self.env.bucket)
-            .await
+        let lease = read_lease(&self.env.bucket).await;
+        let lease_root = lease
+            .as_ref()
             .map(|l| l.holder)
             .filter(|h| *h != 0 && *h != node && self.ids().contains(h) && self.get(*h).alive());
         let mut witnesses = vec![lease_root.unwrap_or(asked)];
         if self.get(node).alive() {
             witnesses.push(node);
+        }
+        // A deposed root is no witness: one whose tenure is of an epoch
+        // below the lease object's (the retiring node took the lease and
+        // released it, and the node `asked` has not heard) still lists
+        // generations that the successor's gate ended. The retiring node's
+        // own view and the end-of-run check judge those.
+        if let Some(lease) = lease.as_ref() {
+            witnesses.retain(|w| {
+                let view = self.get(*w).view();
+                view.held_epoch
+                    .or(view.s3_held.map(|(epoch, _, _)| epoch))
+                    .is_none_or(|epoch| epoch >= lease.epoch)
+            });
         }
         for root in witnesses {
             let live: Vec<_> = self
@@ -6305,6 +6325,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         lane_loop: cfg.lane_loop,
         lock_lane_ignores_freshness: cfg.lock_lane_ignores_freshness,
         swallow_lock_idle: cfg.swallow_lock_idle,
+        skip_fence_recheck: cfg.skip_fence_recheck,
         skip_close_on_recall: cfg.skip_close_on_recall,
         oracles: oracles.clone(),
         rebuild_stub: cfg.rebuild_stub,
@@ -9122,6 +9143,14 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             *c += before[i] + now[i];
         }
     }
+    // (Printed before the verdict, so a failing seed shows them too.)
+    {
+        let [.., stream, renewal, resume, held, drop_epoch, drop_sent] = report.resume_counts;
+        eprintln!(
+            "SWEEP-LEASE-GUARD seed {}: root reads (stream refused {stream}, renewal refused {renewal}, resume {resume}), held by the slot {held}; guard drops (older epoch {drop_epoch}, sent before the cached holder {drop_sent})",
+            report.seed
+        );
+    }
     report.ungated_shadows = report
         .stats
         .values()
@@ -10016,12 +10045,18 @@ mod s4_count_tests {
 }
 
 /// The counters of `Report::resume_counts`, in order.
-fn resume_counts_of(s: &Stats) -> [u64; 5] {
+fn resume_counts_of(s: &Stats) -> [u64; 11] {
     [
         s.deleg_stream_resumes_sent,
         s.deleg_stream_resumes,
         s.deleg_stream_resumes_stale,
         s.deleg_stream_resumes_received,
         s.deleg_inherited,
+        s.deleg_root_reads_stream_refused,
+        s.deleg_root_reads_renewal_refused,
+        s.deleg_root_reads_resume,
+        s.deleg_root_reads_held_by_slot,
+        s.lease_guard_drops_epoch,
+        s.lease_guard_drops_sent,
     ]
 }

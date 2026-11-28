@@ -860,6 +860,8 @@ async fn await_control(
                 // inside a stalled core step) cannot answer: that time is
                 // not the core's to account for, the bound is its running
                 // time. A node that runs and never answers still runs out.
+                // (Decided at each 100 ms poll: a pause or stall's start and
+                // end are each judged to within one slice.)
                 if credit_own_downtime && (h.paused() || h.stalled()) {
                     deadline_ms += now_ms.saturating_sub(last_ms);
                 }
@@ -1395,7 +1397,10 @@ pub async fn client_lock(
                 if !turn_ready {
                     ghost.count(|c| c.position_timeouts += 1);
                 }
-                if h.meta.locks().fenced(ino, h.clock.now()) != Fence::Ok && !ignore_fence {
+                if h.meta.locks().fenced(ino, h.clock.now()) != Fence::Ok
+                    && !ignore_fence
+                    && !cluster.env.skip_fence_recheck
+                {
                     ghost.count(|c| c.fenced_ios += 1);
                     ghost.note(
                         clock.elapsed_ms(),

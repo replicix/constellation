@@ -238,7 +238,7 @@ pub struct Shared {
     /// Round 9: the delegate-stream resume counters of this node's earlier
     /// incarnations (`resume_counts`): a rebooted node starts its `Stats`
     /// from zero, so a root that sent resumes and then restarted lost them.
-    pub resumes_before: Mutex<[u64; 5]>,
+    pub resumes_before: Mutex<[u64; 11]>,
     /// `Meta::unjustified_ships` of this node's earlier incarnations (a meta
     /// that did not survive the restart; plan 46 M0.4).
     pub unjustified_ships_before: AtomicU64,
@@ -539,6 +539,8 @@ pub struct NodeEnv {
     pub lock_lane_ignores_freshness: bool,
     /// See `SimConfig::swallow_lock_idle`.
     pub swallow_lock_idle: bool,
+    /// See `SimConfig::skip_fence_recheck`.
+    pub skip_fence_recheck: bool,
     /// See `SimConfig::skip_close_on_recall`.
     pub skip_close_on_recall: bool,
     /// Plan 43 C0: the commit-rule oracles' shared plumbing.
@@ -783,7 +785,7 @@ impl NodeHandle {
             ungated_shadows_before: AtomicU64::new(0),
             release_open: AtomicBool::new(false),
             settle_asks_before: AtomicU64::new(0),
-            resumes_before: Mutex::new([0; 5]),
+            resumes_before: Mutex::new([0; 11]),
             unjustified_ships_before: AtomicU64::new(0),
             journaled_refusals: Mutex::new(BTreeSet::new()),
             commits: env.commits.clone(),
