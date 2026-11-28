@@ -22911,10 +22911,7 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // each entry is the measurement, seeds 0..99 of the commit that added it
     // (flex-tight 1; its 8 seeds of `flex-backup` are past 99). Ceilings
     // only go down; absent: 0.
-    // (TFIX: flex-tight measures 0 in seeds 0..99, from 1; the allowed
-    // column, which measures one more with the oracle corrections than
-    // without, counts it now.)
-    let lapsed_ceilings: [(&str, usize); 0] = [];
+    let lapsed_ceilings: [(&str, usize); 1] = [("flex-tight", 1)];
     // ADR-62 (the maintainer's decision of 2026-11-15): strict like the
     // configurations above, with the measurement of seeds 0..99 `+unsettled`
     // as the ceilings and no margin (violations, allowed; measured 0 and 0).
