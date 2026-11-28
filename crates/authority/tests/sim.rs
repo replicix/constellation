@@ -22903,6 +22903,9 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // (flex-tight's one, measured with the floor alone, was a lapsed
     // holder's run: it is in the column below since the lapsed-holder
     // amendment, and this entry went from 1 to 0.)
+    // (TFIX O1: a run held back by slow replies past its floor is classed
+    // `no sequencer in time` under the ask-cycle cause, where it ended
+    // `isolated` before; the column measures 0 in seeds 0..99 all the same.)
     let floor_ceilings: [(&str, usize); 0] = [];
     // ADR-58's lapsed-holder amendment (decided by the maintainer
     // 2026-11-14, "accept, counted") has a column of its own too: the

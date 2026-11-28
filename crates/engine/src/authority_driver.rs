@@ -136,6 +136,30 @@ impl LateSlot {
     }
 }
 
+/// The transport's bound for one forward RPC: a settle's is the whole late
+/// window (the forward timeout and `MAX_LATE_REQS` more); `None`: the
+/// transport's own bound (`request_to_node`), as for every request that is not
+/// a settle's. Without it the transport cuts the RPC at its own 500 ms and the
+/// late window is empty.
+fn rpc_bound(settle: bool, timeout: Duration) -> Option<Duration> {
+    let more = u32::try_from(constellation_authority::MAX_LATE_REQS).unwrap_or(u32::MAX);
+    settle.then(|| timeout.saturating_add(timeout.saturating_mul(more)))
+}
+
+/// One forward RPC to `to`, bounded by [`rpc_bound`].
+async fn forward_rpc(
+    peers: &constellation_net::Peers,
+    to: NodeId,
+    payload: &Payload,
+    settle: bool,
+    timeout: Duration,
+) -> anyhow::Result<Payload> {
+    match rpc_bound(settle, timeout) {
+        Some(bound) => peers.request_to_node_timeout(to, payload, bound).await,
+        None => peers.request_to_node(to, payload).await,
+    }
+}
+
 /// How long a request's RPC is kept open past the forward timeout, and its
 /// slot: only a settle's, and at most `MAX_LATE_REQS` per peer; `None`: it is
 /// dropped at the forward timeout, as every other request's is.
@@ -149,10 +173,8 @@ fn late_window(
         return None;
     }
     let slot = LateSlot::take(open, to)?;
-    Some((
-        timeout * constellation_authority::MAX_LATE_REQS as u32,
-        slot,
-    ))
+    let more = u32::try_from(constellation_authority::MAX_LATE_REQS).unwrap_or(u32::MAX);
+    Some((timeout.saturating_mul(more), slot))
 }
 
 impl Drop for LateSlot {
@@ -6145,10 +6167,11 @@ impl Driver {
                     // told of the timeout at the original deadline, as for
                     // any request. Other requests time out as before.
                     let end = rpc_with_late_window(
-                        peers.request_to_node(to, &payload),
+                        forward_rpc(&peers, to, &payload, settle, timeout),
                         timeout,
                         || async {
                             let kept = late_window(settle, &late_open, to, timeout)?;
+                            forward.record_err();
                             let outage =
                                 crate::fault::p2p_denied(to) || !peers.connection_alive(to).await;
                             let _ = tx.send(Internal::Event(Event::PeerFailed { req, to, outage }));
@@ -8781,7 +8804,8 @@ impl Standalone {
 
 #[cfg(test)]
 mod tests {
-    use super::{late_window, rpc_with_late_window, RpcEnd};
+    use super::{forward_rpc, late_window, rpc_bound, rpc_with_late_window, RpcEnd};
+    use constellation_net::Payload;
     use std::collections::HashMap;
 
     /// TFIX R2: a settle's RPC stays open past the forward timeout: its late
@@ -8849,6 +8873,107 @@ mod tests {
         let end =
             rpc_with_late_window(async { 1u32 }, t, || async { None::<(Duration, ())> }).await;
         assert_eq!(end, RpcEnd::InTime(1));
+    }
+
+    /// TFIX R2: the transport bound of a settle's RPC covers the late window,
+    /// a non-settle's is the transport's own.
+    #[test]
+    fn a_settle_rpc_is_bounded_by_the_late_window_and_others_are_not() {
+        let t = Duration::from_millis(500);
+        let more = u32::try_from(constellation_authority::MAX_LATE_REQS).unwrap();
+        let b = rpc_bound(true, t).expect("a settle has a bound");
+        assert!(b >= t + t * more, "{b:?}");
+        assert_eq!(rpc_bound(false, t), None);
+        assert_eq!(rpc_bound(true, Duration::MAX), Some(Duration::MAX));
+    }
+
+    /// TFIX R2, through the real transport: a peer that answers after the
+    /// transport's own 500 ms is heard by a settle's RPC (inside its late
+    /// window) and not by another request's. (A mutation that sends the
+    /// settle through `request_to_node` again fails here.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_peer_is_heard_by_a_settle_rpc_only() {
+        use constellation_net::Peers;
+
+        struct Slow;
+        impl constellation_net::PeerService for Slow {
+            fn segment_published(&self, _part: &str, _seq: u64, _epoch: u64) {}
+            fn lease_requested(
+                &self,
+                _part: String,
+                _requester: u64,
+                _epoch_applied: Option<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>>
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    Payload::Ping { node_id: 2 }
+                })
+            }
+            fn node_id(&self) -> u64 {
+                2
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let topic = constellation_net::topic_for(Some(&[41u8; 32]), "late-window");
+        let (key_a, _) = constellation_net::load_or_create(&dir.path().join("a.key")).unwrap();
+        let (key_b, _) = constellation_net::load_or_create(&dir.path().join("b.key")).unwrap();
+        let pa = constellation_net::P2p::spawn(key_a, topic).await.unwrap();
+        let pb = constellation_net::P2p::spawn(key_b, topic).await.unwrap();
+        let registry = vec![
+            (
+                1u64,
+                pa.pubkey_hex(),
+                serde_json::to_value(pa.addr()).unwrap(),
+            ),
+            (
+                2u64,
+                pb.pubkey_hex(),
+                serde_json::to_value(pb.addr()).unwrap(),
+            ),
+        ];
+        let peers_a = Peers::new(pa, 1);
+        let peers_b = Peers::new(pb, 2);
+        peers_a.refresh_registry(registry.clone());
+        peers_b.refresh_registry(registry);
+        {
+            let peers_b = peers_b.clone();
+            tokio::spawn(async move { peers_b.serve(Arc::new(Slow)).await });
+        }
+        let ask = Payload::LeaseRequest {
+            part: "p".into(),
+            requester: 1,
+            epoch_applied: None,
+        };
+        let t = Duration::from_millis(500);
+        // Warm the connection, so the dial is not what the test times.
+        let _ = peers_a
+            .request_to_node_timeout(2, &ask, Duration::from_secs(5))
+            .await;
+        for settle in [true, false] {
+            let end = rpc_with_late_window(
+                forward_rpc(&peers_a, 2, &ask, settle, t),
+                t,
+                || async move {
+                    late_window(
+                        settle,
+                        &Arc::new(std::sync::Mutex::new(HashMap::new())),
+                        2,
+                        t,
+                    )
+                },
+            )
+            .await;
+            if settle {
+                assert!(matches!(end, RpcEnd::Late(Ok(_))), "{end:?}");
+            } else {
+                assert!(
+                    matches!(end, RpcEnd::TimedOut | RpcEnd::InTime(Err(_))),
+                    "{end:?}"
+                );
+            }
+        }
     }
 
     /// TFIX R2: at most `MAX_LATE_REQS` RPCs per peer are kept open; the next

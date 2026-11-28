@@ -167,6 +167,10 @@ pub(crate) enum Sent {
 /// late answers it can still use come from its last few requests; the bound
 /// keeps `by_req` at most this much larger per in-flight settle.
 pub const MAX_LATE_REQS: usize = 4;
+// (The driver caps the open RPCs per peer at the same number, the core the kept
+// requests per op: under one slow root with many settles most kept requests
+// have no open RPC left. Harmless: they are never answered and are unmapped
+// at the end of the op.)
 
 /// TFIX R2: a settle's forward that timed out: its request and the node it
 /// was sent to (only that node's answer to it is adopted).
