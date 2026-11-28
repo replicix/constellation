@@ -7525,11 +7525,14 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// renewal), and the pin runs 724, 1452 and 2452. A peer heard counted as
 /// reached (FX-2) and 724 and 2777 stopped reaching an unresolved release; of
 /// seeds 0..4,499 the finder gives 1452, 2452, 2698, 3002, 3568 and 4012, and
-/// the pin runs 1452, 2452 and 3002.
+/// the pin runs 1452, 2452 and 3002. A thaw that reaches the carrier (TFIX)
+/// moved 3002 off the path; of seeds 0..4,499 the finder gives 1452, 1558,
+/// 1754, 2248, 2452, 2533 and 4012 (the first forty it prints), and the pin
+/// runs 1452, 2452 and 4012.
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [1452, 2452, 3002] {
+    for seed in [1452, 2452, 4012] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -14136,15 +14139,22 @@ fn flex_members_follow_the_epoch_holders_stream() {
 /// its `Unlink(f3)` took effect after seq 18 had removed `f3`. Now an
 /// epoch hold goes only to a requester that applied the holder's whole
 /// log; node 1 forwards instead.
+///
+/// TFIX: a thaw that reaches the carrier moved the schedule of 30702, which no
+/// longer meets a handoff to a member behind the log; of seeds 30000..31499
+/// the finder gives 30544, 31024 and 31032, and the pin runs 30544 and 31032
+/// (the name keeps the seed it was written for).
 #[test]
 fn flex_crash_seed_30702_an_epoch_hold_goes_only_to_a_caught_up_member() {
-    let report = run_seed(30702, flex_crash_config())
-        .unwrap_or_else(|e| panic!("flex-crash seed 30702: {e}"));
-    let behind: u64 = report.stats.values().map(|s| s.epoch_handoffs_behind).sum();
-    assert!(
-        behind > 0,
-        "no handoff to a member behind the log was declined"
-    );
+    for seed in [30544u64, 31032] {
+        let report = run_seed(seed, flex_crash_config())
+            .unwrap_or_else(|e| panic!("flex-crash seed {seed}: {e}"));
+        let behind: u64 = report.stats.values().map(|s| s.epoch_handoffs_behind).sum();
+        assert!(
+            behind > 0,
+            "seed {seed}: no handoff to a member behind the log was declined"
+        );
+    }
 }
 
 /// FX-5 (class S, flex-crash and flex-tight seed 797), S1: the schedule that
@@ -14260,7 +14270,7 @@ fn epoch_hold_answer_lost_in_flight_finds_its_way_back() {
 /// fail there fail the unsettled-`EIO` ceiling of the label with or without
 /// the fault). Seed 556 left the list when a peer heard counted as reached
 /// (FX-2): its schedule no longer loses an answer.
-const HOLD_LOSS_SEEDS: &[u64] = &[231, 289, 360, 364, 455, 533, 592, 657, 675];
+const HOLD_LOSS_SEEDS: &[u64] = &[231, 289, 360, 364, 455, 592, 657, 666, 675];
 
 /// Plan 30 §M11 phase 2b round 2: the seed whose successor root replayed
 /// a delegate-accepted shadow ahead of the delegate's earlier
@@ -15989,13 +15999,15 @@ fn a_delegates_unparked_own_op_is_answered() {
 /// holder never polls it) on the tree without the reroute.
 #[test]
 fn a_requester_reroutes_its_inbox_op_when_the_link_comes_back() {
-    /// The seeds that fail on the parent: they must reroute.
-    const REACH_SEEDS: [u64; 3] = [1923, 1505, 1818];
+    /// The seeds that must reroute (1923 and 1818 stopped reaching it, TFIX:
+    /// a thaw that reaches the carrier moved their schedules; of seeds 0..1999
+    /// the finder gives 1319, 1505 and 1595 among 89).
+    const REACH_SEEDS: [u64; 3] = [1319, 1505, 1595];
     let cfg = SimConfig {
         strict_unsettled: true,
         ..locks_blips_tight_delegated_config()
     };
-    for seed in [1923u64, 63, 404, 479, 1290, 1319, 1361, 1505, 1818] {
+    for seed in [1923u64, 63, 404, 479, 1290, 1319, 1361, 1505, 1595, 1818] {
         let r = run_seed(seed, cfg.clone())
             .unwrap_or_else(|e| panic!("locks-blips-tight-delegated+unsettled seed {seed}: {e}"));
         assert_eq!(
