@@ -72824,7 +72824,7 @@ and `InboxStore::get_run` stay all-or-error. The daemon's and the sim's `Segment
 - Store unit tests (`run.rs`, `log.rs`, `commits.rs`, `inbox.rs`): the prefix before a failed GET (4 present keys, GET of the third fails: [k0, k1] and the error), a failure
   between present keys ends the prefix there and never returns the later body, a first-key failure has an empty prefix, a `NotFound` before a failed GET completes the run, a
   segment that does not open ends the prefix; guards: `LogStore::get_run`, `CommitChain::get_run` and `InboxStore::get_run` still fail whole.
-- Core tests (`core::tests::tail_prefix`, seven): a takeover's cut tail applies [1, 2], issues no `LeaseSwap`, `LeaseCreate`, `SegmentGap` or second probe, ends unacquired and
+- Core tests (`core::tests::tail_prefix`, eleven; the first seven below, then the rest of Fable's `TailThen` table: a recovery's cut tail leaves `lease.lost` set and runs no recovery, a catch-up's issues no CAS, a marker's and a ship's put no segment, and a forward waiting for the log (`AwaitingLog`) is answered by the prefix in the step that applies it; the marker, ship and catch-up tails start from a test-only helper, `Core::start_tail_for_test`, not the long real paths; the round's test also asserts `RoundDone { failed: Some }` and the strict read waiting on a tail-to-head is told `Err`): a takeover's cut tail applies [1, 2], issues no `LeaseSwap`, `LeaseCreate`, `SegmentGap` or second probe, ends unacquired and
   leaves `last_s3_fresh` unchanged; a cut tail with no prefix is today's error; a prefix the stream already applied is skipped, not applied twice; a prefix whose second
   segment does not decode applies the first; an epoch probe applies the prefix, the epoch stays open, `epoch_s3_down` stays set, no `EpochClose`, upload or request follows; a
   round's cut tail ships nothing and probes no more; a strict read's tail-to-head is answered `Err`, never `Done`.
@@ -72833,14 +72833,17 @@ and `InboxStore::get_run` stay all-or-error. The daemon's and the sim's `Segment
 
 | mutation | red |
 |---|---|
-| core applies an empty prefix instead of the run's | 5 of the 7 `tail_prefix` tests (the two with no prefix to apply stay green) |
+| core applies an empty prefix instead of the run's | 9 of the 11 `tail_prefix` tests (the two with no prefix to apply stay green) |
 | `get_run_prefix` drops the prefix on error | `get_run_prefix_keeps_the_segments_before_a_failed_get`, `..._never_returns_a_segment_past_the_failed_key`; `flex_crash_seed_637_...` (red, the same I4 as on `60ec7044`) |
-| a prefix run goes to `after_tail` | 5 `tail_prefix` tests (takeover: a CAS goes out; epoch probe: the epoch closes; control: `Done`) |
+| a prefix run goes to `after_tail` | 9 of 11 `tail_prefix` tests (takeover: a CAS goes out; epoch probe: the epoch closes; control: `Done`) |
+| a recovery's prefix run goes to `after_tail` | `a_cut_recovery_tail_leaves_the_deposition_standing` |
 | a prefix run counts as fresh in `note_s3_liveness` | `a_takeovers_cut_tail_applies_its_prefix_and_issues_no_cas` |
 | a prefix run counts as success in `note_epoch_probe` | `an_epoch_probe_cut_short_applies_its_prefix_and_leaves_the_epoch_open` |
 | `fetch` returns a body past the failed key | 6 store tests (`log.rs`, `run.rs`) |
 | `CommitChain::get_run` takes the prefix variant | `commits::tests::get_run_is_all_or_error` |
 | `LogStore::get_run` takes the prefix variant | `get_run_prefix_keeps_the_segments_before_a_failed_get` (its all-or-error guard) |
+
+Noted, not changed: when a prefix's later segment does not decode, `apply_run` returns before `segments_applied` and `answer_awaiting_log`, so the first segment's waiter is answered at the next apply, as the `Ok` arm does today.
 
 Not tested: a join error (a cancelled GET task) mid-run, which a test cannot provoke; the code path is the failed-GET one.
 

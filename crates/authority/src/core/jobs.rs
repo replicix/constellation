@@ -268,6 +268,15 @@ enum Phase {
     EpochCarrierCheck,
 }
 
+/// The tails `start_tail_for_test` can start.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestTail {
+    Marker,
+    Ship,
+    CatchUp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TailThen {
     /// The round's deposition recovery: strand and clear lost after.
@@ -597,6 +606,47 @@ impl Core {
     }
 
     // ---- shared steps ----
+
+    /// Test only: a job whose tail for `then` is outstanding, the state a
+    /// marker conflict, a ship conflict or a handoff's catch-up leaves
+    /// (their real paths are long; this approximates them).
+    #[cfg(test)]
+    pub(crate) fn start_tail_for_test(&mut self, then: TestTail, out: &mut Vec<Action>) {
+        let (what, then) = match then {
+            TestTail::Marker | TestTail::Ship => (
+                What::Round {
+                    poll_triggered: false,
+                    head_before: 0,
+                    published: false,
+                    epoch_closed: false,
+                    epoch_flush_release: false,
+                    recover_rolled: 0,
+                    epoch_probed: false,
+                },
+                if matches!(then, TestTail::Marker) {
+                    TailThen::Marker
+                } else {
+                    TailThen::Ship
+                },
+            ),
+            TestTail::CatchUp => (
+                What::Acquire {
+                    reason: "test",
+                    ask_handoff: false,
+                    attempts: 0,
+                    catch_up: None,
+                },
+                TailThen::CatchUp,
+            ),
+        };
+        self.job = Some(Job {
+            what,
+            phase: Phase::Tail { then },
+            op: None,
+            width: 0,
+        });
+        self.issue_tail(out);
+    }
 
     fn issue_tail(&mut self, out: &mut Vec<Action>) {
         let width = self.cfg.tail_width.max(1);

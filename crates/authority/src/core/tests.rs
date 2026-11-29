@@ -103133,6 +103133,109 @@ mod tail_prefix {
             "no ship and no second probe: {out:?}"
         );
         assert_eq!(h.core.job(), None, "the round is over");
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::RoundDone { failed: Some(_) })),
+            "the round ends with the failure: {out:?}"
+        );
+    }
+
+    /// Fable's TailThen table, the rest of it: each tail answered with a
+    /// prefix and an error ends its job without a follow-up request.
+    #[test]
+    fn a_cut_recovery_tail_leaves_the_deposition_standing() {
+        let mut h = Harness::new(1);
+        let out = lose_renewal_with_an_unshipped_create(&mut h);
+        assert!(h.core.lease().lost);
+        let (tail, req) = s3_ops(&out)[0];
+        assert!(matches!(req, S3Op::SegmentRun { from: 1, .. }), "{req:?}");
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 2))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 2, "the prefix is applied");
+        assert!(h.core.lease().lost, "recover_deposed did not run");
+        assert_eq!(h.core.stats.depositions, 0, "the recovery did not run");
+        no_follow_up(&out);
+        assert_eq!(h.core.job(), None);
+    }
+
+    #[test]
+    fn a_cut_catch_up_tail_ends_the_acquisition_without_a_cas() {
+        let mut h = Harness::new(1);
+        let mut out = Vec::new();
+        h.core
+            .start_tail_for_test(super::super::jobs::TestTail::CatchUp, &mut out);
+        let (tail, _) = only_s3(&out);
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 1))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 2);
+        no_follow_up(&out);
+        assert!(h.core.lease.held.is_none());
+        assert_eq!(h.core.job(), None);
+    }
+
+    #[test]
+    fn a_cut_marker_or_ship_tail_puts_no_segment() {
+        for then in [
+            super::super::jobs::TestTail::Marker,
+            super::super::jobs::TestTail::Ship,
+        ] {
+            let mut h = Harness::new(1);
+            let mut out = Vec::new();
+            h.core.start_tail_for_test(then, &mut out);
+            let (tail, _) = only_s3(&out);
+            let out = h.step(Event::S3 {
+                op: tail,
+                result: cut(vec![(1, seg(3, 1))]),
+            });
+            assert_eq!(h.core.ship.next_seq, 2, "{then:?}: the prefix is applied");
+            assert!(
+                !out.iter().any(|a| matches!(
+                    a,
+                    Action::S3 {
+                        req: S3Op::SegmentPut { .. },
+                        ..
+                    }
+                )),
+                "{then:?}: no segment is put: {out:?}"
+            );
+            no_follow_up(&out);
+            assert_eq!(h.core.job(), None, "{then:?}");
+        }
+    }
+
+    /// A forward waiting for the log (`AwaitingLog`) is answered by the
+    /// prefix that carries its records, in the step that applies it.
+    #[test]
+    fn a_cut_tails_prefix_answers_a_waiter_awaiting_the_log() {
+        let (mut requester, rid, records) = awaiting_log_forward("w");
+        let mut out = Vec::new();
+        requester
+            .core
+            .on_poll(requester.clk(), &requester.meta, &mut out);
+        if let Some(upload) = out.iter().find_map(|a| match a {
+            Action::UploadDirtyChunks { op, .. } => Some(*op),
+            _ => None,
+        }) {
+            out = requester.step(Event::UploadsDone {
+                op: upload,
+                result: UploadResult::Done { held: 0 },
+            });
+        }
+        let (tail, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+        let segment = crate::segment::encode(1, 1, 0, &[], &[], &records).expect("encode");
+        let out = requester.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, segment)]),
+        });
+        let r = replies(&out);
+        assert_eq!(r.len(), 1, "the waiter is answered in this step: {out:?}");
+        assert_eq!(r[0].0, rid);
+        assert_eq!(requester.core.clients().count(), 0);
     }
 
     /// A strict read waiting on a tail-to-head is answered only by a
@@ -103147,6 +103250,8 @@ mod tail_prefix {
             &h.meta,
             &mut out,
         );
+        // A strict read waits on this tail-to-head.
+        h.core.rd.read_tails.insert(OpId(77), vec![OpId(78)]);
         let (tail, req) = only_s3(&out);
         assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
         let out = h.step(Event::S3 {
@@ -103163,6 +103268,15 @@ mod tail_prefix {
             .collect();
         assert_eq!(done.len(), 1, "the strict read is answered once: {out:?}");
         assert!(done[0].is_err(), "a cut tail is not the head: {done:?}");
+        let waiter: Vec<_> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::ControlDone { op, result } if *op == OpId(78) => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waiter.len(), 1, "the strict read is told once: {out:?}");
+        assert!(waiter[0].is_err(), "never answered as fresh: {waiter:?}");
         no_follow_up(&out);
     }
 }
