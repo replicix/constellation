@@ -73182,3 +73182,47 @@ tmpfs     4M  16 |        514  460- 776 |        941  932- 949 |  +83.0 |       
 ```
 
 Reading. On the three disk file systems the read is bound by the volume (about 110-128 MiB/s with the per-chunk fdatasync of the peer write path, see the earlier P2P report), so throughput is equal within 0.6 percent (neutral); the daemon CPU per GiB is 2-12 percent lower. On tmpfs, where the network path is the limit, throughput rises 15-26 percent at 1 and 4 MiB (+83 percent in the cell whose base run had a repetition spilling to S3: 460 against 776-949) and CPU per GiB falls 3-15 percent; hedges fall 1.6-8 times there. Two caveats: on the disk file systems the hedge count at 1 outstanding read is higher with the change (for example 552 to 835 on ext4 1 MiB, 463 to 652 on xfs 4 MiB; lower or equal at 4 and 16 outstanding on most cells): the peer fetch is faster, the hedge deadline follows it, and the volume's write latency tail then crosses it more often; this is the hedge policy (item 6.5 of the P2P report), unchanged here. The 16-outstanding cells show a few S3 spills in both builds (the same count).
+
+## Hedge deadline: the node's own cache write is part of the budget (2026-11-29)
+
+Problem. The tracing fix above made a disk-bound receiver hedge 1.3-1.7 times as often at one outstanding read (5 interleaved runs per cell, fresh daemon each: ext4 4 MiB 38 to 56 hedges per GiB, 1 MiB 44 to 73; xfs and btrfs alike). Each hedge is an S3 GET in production. The base already hedged 36-44 times per GiB there (about 15 percent of the 4 MiB chunks). A base binary run with the `RUST_LOG` workaround gave the same 56 as the fixed build, so the cause is the cheaper tracing, not another change.
+
+Mechanism. `hedge_deadline_ms` is 1.5 x (first-byte p95 + body time), both averages of past peer fetches, and the race covers only the network fetch. The workers that poll the fetches also run the node's per-chunk cache writes (create, write, fdatasync, rename; about 30 ms per 4 MiB chunk on these volumes), so a healthy fetch is stretched by the node's own writes; a cheaper daemon made the averages tighter and the deadline crossed the stalls more often. It is not a fixed deadline.
+
+Options measured on ext4, one outstanding read, 5 interleaved runs each. (a) add the node's own write time per chunk (a high-EWMA, the same estimator as the first-byte p95) to the budget: 0.0 hedges per GiB at 4 MiB and 0.0-0.2 at 1 MiB; time to hedge a peer delayed by 200 ms or 2 s: about 90-100 ms. (b) hedge only after two consecutive late fetches from the peer (one more deadline for the first late one): 8-10 hedges per GiB at 4 MiB, 4.5-9 at 1 MiB; about 22 ms to hedge. (a) chosen: it reflects the real path with no per-peer state, and it gives the lowest S3 request count. (b) stays below the base but not as far, and its streak is shared by the concurrent fetches of one stall.
+
+Change. `Selector::record_local_write` (called after the cache insert of a fetched chunk) and the extra term in `hedge_deadline_ms`; no constant was added. Review round: the term is bounded by one S3 ETA for the chunk (`local_write_p95_ms.min(eta_ms(S3, size))`, the bound the peer-slot wait uses), so one long stall cannot push the deadline past the request timeout, and it is added for a peer primary only. The S3 prior ETA is 130 ms for 4 MiB and 70 ms for 1 MiB, above the measured write p95 (about 45 and 15 ms), so the cap does not bind in the measurements below and they were not repeated. Unit tests `hedge_deadline_is_the_slack_times_first_byte_body_and_local_write` and `local_write_p95_follows_the_writes`; with the term removed from the deadline both fail (mutation run). `the_write_term_is_capped_at_one_s3_eta` (a 10 s write sample stays within 1.5 x (network part + S3 ETA)) fails with the cap removed (mutation run); `the_write_term_is_not_added_to_an_s3_deadline` fails with the peer-only match removed.
+
+Measurement. Same binaries and harness as above; base and head from the first run (3 repetitions), fix = head plus this change, 3 repetitions after a discarded one per cell. Medians; MiB/s, hedges per GiB, fio p99 completion latency in ms, CPU-s per GiB (both daemons), S3 chunk GETs the mock saw per GiB (base/head/fix).
+
+```
+fs chunk P | MiB/s base head fix | hedges/GiB base head fix | p99 ms base head fix | cpu-s/GiB base head fix | S3GET/GiB b/h/f
+ext4  4M  1 |    126    126    126 |  41.8  58.5   0.2 |    97.0    97.0    97.0 |  3.48  3.08  3.12 |  0.0  0.0  0.0
+ext4  4M  4 |    127    127    127 |  45.8  28.5   0.0 |   259.0   259.0   259.0 |  3.72  3.53  3.62 |  0.2  0.0  0.2
+ext4  4M 16 |    126    126    127 |  28.2   8.8   0.0 |   809.5   775.9   809.5 |  3.72  3.54  3.62 |  2.0  2.0  2.2
+ext4  1M  1 |    122    122    122 |  45.2  68.8   0.0 |    24.5    24.5    24.2 |  3.47  3.12  3.09 |  0.0  0.0  0.0
+ext4  1M  4 |    123    123    123 |  62.5  81.2   0.0 |    66.3    66.3    65.8 |  3.70  3.33  3.37 |  0.2  0.2  0.2
+ext4  1M 16 |    123    124    124 |  27.2  37.5   0.0 |   164.6   164.6   164.6 |  3.76  3.42  3.50 |  1.2  1.2  1.2
+xfs   4M  1 |    127    127    127 |  39.2  55.5   0.0 |    94.9    95.9    95.9 |  3.42  3.02  3.10 |  0.0  0.0  0.0
+xfs   4M  4 |    127    128    127 |  57.5  49.0   0.8 |   270.5   287.3   283.1 |  3.67  3.43  3.54 |  0.0  0.0  0.0
+xfs   4M 16 |    127    127    127 |  33.8  28.2   0.2 |   859.8   784.3   834.7 |  3.52  3.14  3.29 |  2.5  2.2  2.0
+xfs   1M  1 |    126    126    126 |  48.2  85.0   0.0 |    22.7    23.2    22.7 |  3.44  3.06  3.03 |  0.0  0.0  0.0
+xfs   1M  4 |    127    126    126 |  82.2 127.5   0.0 |    64.2    63.7    64.2 |  3.71  3.29  3.34 |  0.0  0.0  0.0
+xfs   1M 16 |    126    126    126 |  45.2  56.0   0.0 |   162.5   160.4   160.4 |  3.73  3.42  3.45 |  1.5  1.5  1.5
+btrfs 4M  1 |    122    122    122 |  36.2  50.0   0.0 |    99.1   100.1   100.1 |  3.67  3.28  3.31 |  0.0  0.0  0.0
+btrfs 4M  4 |    122    123    122 |  38.0  49.0   0.0 |   267.4   265.3   263.2 |  3.96  3.69  3.73 |  0.2  0.2  0.2
+btrfs 4M 16 |    122    122    123 |  23.0  12.0   0.0 |   826.3   952.1  5469.4 |  3.88  3.78  3.75 |  2.2  2.2  2.8
+btrfs 1M  1 |    110    110    110 |  48.5  80.0   0.0 |    25.8    25.8    25.8 |  3.69  3.32  3.33 |  0.0  0.0  0.0
+btrfs 1M  4 |    116    115    115 |  63.8  53.0   0.0 |    68.7    67.6    68.7 |  3.94  3.62  3.76 |  0.2  0.2  0.2
+btrfs 1M 16 |    116    116    116 |  32.2  33.2   0.0 |   217.1   215.0   202.4 |  4.00  3.64  3.82 |  1.2  1.5  1.8
+tmpfs 4M  1 |    704    807    792 |   0.2   0.8   0.5 |    14.1    11.7    12.0 |  3.38  2.97  3.00 |  0.0  0.0  0.0
+tmpfs 4M  4 |    790    932    948 |  10.2   3.0   3.0 |    53.7    34.3    33.8 |  3.63  3.51  3.44 |  0.0  0.0  0.0
+tmpfs 4M 16 |    514    941    958 |  12.8   4.2   4.0 |   129.5    93.8    92.8 |  3.75  3.49  3.47 |  0.2  0.0  0.0
+tmpfs 1M  1 |    658    759    747 |   2.8   0.2   0.2 |     3.5     2.9     2.9 |  3.38  2.89  2.99 |  0.0  0.0  0.0
+tmpfs 1M  4 |    844   1031    999 |   5.0   2.0   1.8 |    10.0     8.2     8.0 |  3.53  3.29  3.31 |  0.0  0.0  0.0
+tmpfs 1M 16 |    830   1041   1001 |   6.2   4.0   2.5 |    25.0    20.6    21.1 |  3.61  3.35  3.36 |  0.0  0.0  0.0
+```
+
+Reading. Hedges per GiB are at or below the base in every cell: disk file systems 0.0-0.8 against 23-82 (base), tmpfs 0.2-4.0 against 0.2-12.8 (the one cell above the base is tmpfs 4 MiB at 1 outstanding: 0.5 against 0.2, a handful of hedges). Throughput is equal on the disk file systems and keeps the head's gain on tmpfs (+12 to +86 percent over base); CPU per GiB keeps the head's 2-12 percent saving. The fio p99 is equal except btrfs 4 MiB at 16 outstanding, where the three repetitions straddled the 1 percent boundary of the 5 s S3 spill of the harness gate (9-13 S3 fetches per run in all three builds): five interleaved reruns of that cell give p99 826 ms median for base (768-835, one run 5469) and 885 for fix (793-927, one run 3741); about 7 percent higher in the quiet runs, no hedge GETs in return (0 against 103-116 per run).
+
+Time to hedge, one cold chunk read through a peer whose UDP path gets a netem delay once the connection and the selector are warm (5 runs per cell; first S3 GET seen by the gate minus the read start): receiver state on ext4: base 13-54 ms (200 ms delay) and 13-25 ms (2 s), fix 82-149 ms and 75-118 ms; on tmpfs: base 11-15 ms and 12-16 ms, fix 11-14 ms and 11-14 ms. A stalled peer is hedged in about a tenth of the delay on a disk-bound node, and as before on a fast disk.
