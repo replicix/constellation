@@ -775,10 +775,12 @@ impl NodeCache {
         let shared: Arc<[u8]> = node.bytes.clone().into();
         // `Dirty` in `fs-core::cache` means exactly what an unpacked
         // node is: present locally, not yet durable upstream, never
-        // evicted. `seal_packs` demotes it to `Clean`.
+        // evicted. `seal_packs` demotes it to `Clean`. The pack upload,
+        // not this file, is what makes a node durable (no commit names an
+        // unsealed node), so the file's directory is not fsynced.
         let _ = self
             .cache
-            .insert(&chunk_hash(&hash), &shared, ChunkState::Dirty);
+            .insert_recoverable(&chunk_hash(&hash), &shared, ChunkState::Dirty);
         if node.level > 0 {
             self.memory
                 .write()
