@@ -231,6 +231,12 @@ impl Scheduler {
     fn claim_for_demand(&self, hash: &ChunkHash) -> bool {
         let mut queues = self.queues.lock().unwrap();
         if queues.active.contains_key(hash) {
+            drop(queues);
+            // The demand read waits for this transfer: if it is queued for
+            // a peer's request slot, serve it as demand.
+            if let Some(coop) = &self.coop {
+                coop.promote_prefetch(hash);
+            }
             return true;
         }
         if !queues.reserved.remove(hash) {
@@ -751,6 +757,47 @@ mod tests {
             }),
             wake: tokio::sync::Notify::new(),
         })
+    }
+
+    /// A demand read that arrives while the prefetch of the same chunk is
+    /// in flight (here: queued for a peer's request slot) is served at
+    /// demand priority: `claim_for_demand` moves that prefetch up. Without
+    /// it the read waits at a prefetch's priority.
+    #[tokio::test]
+    async fn a_demand_read_promotes_the_queued_prefetch_it_waits_for() {
+        let dir = TempDir::new().unwrap();
+        let cache = Arc::new(DiskCache::open(dir.path(), 1 << 20).unwrap());
+        let store = Arc::new(ChunkStore::new(Arc::new(InMemory::new())));
+        let coop = crate::coop::Coop::new_for_upload_test(cache.clone(), store);
+        let mut sched = Arc::try_unwrap(scheduler(cache)).ok().unwrap();
+        sched.coop = Some(coop.clone());
+        let sched = Arc::new(sched);
+        let x = hash(5);
+        sched.queues.lock().unwrap().active.insert(x, 1);
+        let held = coop.test_saturate_peer(7).await;
+        let queued = coop.test_queue_prefetch(7, x);
+        for _ in 0..400 {
+            if coop.test_queued_by_class(7) == (1, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            coop.test_queued_by_class(7),
+            (1, 0),
+            "setup: queued as a prefetch"
+        );
+        assert!(
+            sched.claim_for_demand(&x),
+            "the transfer is in flight: wait for it"
+        );
+        assert_eq!(
+            coop.test_queued_by_class(7),
+            (0, 1),
+            "the demand read left the prefetch it waits for at prefetch priority"
+        );
+        drop(held);
+        assert!(queued.await.unwrap());
     }
 
     fn adaptive_scheduler(cache: Arc<DiskCache>) -> Arc<Scheduler> {

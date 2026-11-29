@@ -33,6 +33,7 @@
 
 mod exact;
 mod fresh;
+mod gate;
 
 use crate::sources::{Selector, SourceId};
 use anyhow::Result;
@@ -50,8 +51,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_GLOBAL_SERVES: u32 = 16;
-const MAX_PER_PEER_SERVES: u32 = 4;
+/// What one requesting key may have being served at once, in chunk bytes
+/// (each serve charges the file system's chunk size, from the cache read
+/// until its body is written): a requester that asks for more is answered
+/// `Busy`. A byte budget, not a count of serves, so the memory it bounds
+/// does not depend on the chunk size (a count of four was 16 MiB at 4 MiB
+/// chunks and 256 MiB at 64 MiB ones, and a floor of two 64 MiB serves
+/// would have been `Busy` for ever). The requester keeps no more than this
+/// in flight to one holder ([`gate::peer_budget_bytes`]).
+pub(crate) const PER_KEY_SERVE_BYTES: u64 = 64 * 1024 * 1024;
+/// The same over all requesters. A key with nothing being served is always
+/// admitted one chunk (so a crowd of keys cannot lock out a further one),
+/// which makes the bound this plus one chunk per further key.
+const GLOBAL_SERVE_BYTES: u64 = 256 * 1024 * 1024;
 const S3_FETCH_ATTEMPTS: usize = 3;
 const S3_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_PENDING_ADDS: usize = 65_536;
@@ -63,6 +75,9 @@ const BUSY_RETRY_MAX: Duration = Duration::from_millis(20);
 /// Ceiling on how long a fetch waits for a peer's serving slot,
 /// whatever the S3 ETA says (a peer chunk request is bounded at 5 s).
 const MAX_PEER_WAIT_MS: f64 = 5_000.0;
+/// How long one chunk request to a peer may take before its caller gives
+/// up (`constellation_net`'s chunk request timeout).
+const PEER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an epoch member's chunk fetch waits for a serving slot on
 /// another member (see `Coop::epoch_members`).
@@ -220,6 +235,12 @@ struct Counters {
     peer_false_positives: AtomicU64,
     /// Peer answered `RecentlyRemoved`: a propagation race.
     peer_stale_misses: AtomicU64,
+    /// Readahead fetches dropped after waiting out their peer window,
+    /// instead of going to S3.
+    prefetch_dropped: AtomicU64,
+    /// Requests (hedges, epoch-member and handoff fetches) that gave up
+    /// waiting for our own request window to a peer: not a peer miss.
+    peer_window_timeouts: AtomicU64,
     /// Digest-plane wire bytes and messages (both modes: blooms, bloom
     /// deltas, summaries, exact deltas, reconciliation rounds).
     digest_bytes_sent: AtomicU64,
@@ -257,11 +278,18 @@ pub struct Coop {
     /// Tests: while set, serves wait in their blocking read.
     #[cfg(test)]
     read_hold: Arc<(Mutex<bool>, std::sync::Condvar)>,
-    /// Requester side of the holder's per-peer serving cap: at most
-    /// [`MAX_PER_PEER_SERVES`] of our fetches in flight to one peer, so a
-    /// burst (a demand read plus its readahead) queues here instead of
-    /// being declined `Busy` by the holder. See `fetch_uncached`.
-    peer_slots: Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>,
+    /// Requester side of the holder's per-key serving budget: the request
+    /// slots to one peer, sized in bytes ([`gate::peer_budget_bytes`]) and
+    /// handed out by class, so a burst (a demand read plus its readahead)
+    /// queues here instead of being declined `Busy` by the holder, and a
+    /// fetch with no S3 alternative is not stuck behind readahead. See
+    /// `fetch_uncached`.
+    peer_slots: Mutex<HashMap<u64, Arc<gate::PeerGate>>>,
+    /// Chunks whose readahead in flight a demand read now waits for
+    /// ([`Self::promote_prefetch`]): that fetch is a demand read's, and
+    /// follows the rules of one (it hedges, falls back to S3, is never
+    /// dropped). Cleared when the fetch ends.
+    wanted: Mutex<HashSet<ChunkHash>>,
     config: CoopConfig,
     /// This node's published servable set and recent removals (both
     /// modes; see [`exact::LocalSet`]).
@@ -291,6 +319,32 @@ pub struct Coop {
     background: std::sync::OnceLock<Arc<crate::lifecycle::BackgroundGate>>,
 }
 
+/// A readahead fetch that waited out its peer window and was dropped.
+#[derive(Debug)]
+struct PrefetchDropped;
+
+impl std::fmt::Display for PrefetchDropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("readahead dropped: the peer's request window stayed full")
+    }
+}
+
+impl std::error::Error for PrefetchDropped {}
+
+/// Request slots to a peer with these stats: the byte budget from its
+/// aggregate rate (every stream's bytes together: the goodput of one
+/// stream falls as slots rise, which would shrink the window as it grows)
+/// and its round trip, in chunks.
+fn peer_window_slots(chunk: u64, stats: &crate::sources::SourceStats) -> u32 {
+    let budget = gate::peer_budget_bytes(
+        chunk,
+        stats.aggregate_bps_live(),
+        stats.transport_rtt_ms,
+        PEER_FETCH_TIMEOUT,
+    );
+    gate::slots_for(chunk, budget)
+}
+
 /// [`Coop::offer`]'s claim: the chunks stay servable until it drops.
 pub(crate) struct Offer {
     coop: Arc<Coop>,
@@ -311,12 +365,12 @@ impl Drop for Offer {
     }
 }
 
-/// Global and per-peer serving concurrency, under one lock so the
-/// admission check and the reservation cannot interleave.
+/// Chunk bytes being served, in all and per requesting key, under one lock
+/// so the admission check and the reservation cannot interleave.
 #[derive(Default)]
 struct ServeBudget {
-    global: u32,
-    per_peer: HashMap<String, u32>,
+    global: u64,
+    per_key: HashMap<String, u64>,
 }
 
 enum FetchResult {
@@ -335,6 +389,9 @@ enum FetchResult {
         total_ms: f64,
     },
     Miss(ChunkDecline),
+    /// Our own request window to the peer stayed full until the bound: not
+    /// a decline, a miss or an error of the peer's.
+    WindowFull,
     Fail,
 }
 
@@ -346,18 +403,33 @@ enum FetchResult {
 /// nothing about S3, so a fetch whose peers all failed and whose S3 request
 /// did not fail (or was not made) leaves the error without a source.
 #[derive(Default)]
-struct S3Failure(Mutex<Option<constellation_store_s3::StoreError>>);
+struct S3Failure {
+    error: Mutex<Option<constellation_store_s3::StoreError>>,
+    /// A peer was not asked, or answered `Busy` until the bound, because
+    /// of load (our window, the holder's budget): a fetch that nobody
+    /// waits for does not turn that into an S3 GET.
+    starved: std::sync::atomic::AtomicBool,
+}
 
 impl S3Failure {
+    fn note_starved(&self) {
+        self.starved
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn starved(&self) -> bool {
+        self.starved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn record(&self, error: constellation_store_s3::StoreError) {
-        *self.0.lock().unwrap() = Some(error);
+        *self.error.lock().unwrap() = Some(error);
     }
 
     /// The error of a fetch that found the chunk nowhere: S3's last error
     /// is its source when S3 was asked and failed.
     fn unavailable(&self, hash: &ChunkHash) -> anyhow::Error {
         let message = format!("chunk {} unavailable from peers and S3", hash.to_hex());
-        match self.0.lock().unwrap().take() {
+        match self.error.lock().unwrap().take() {
             Some(source) => anyhow::Error::new(source).context(message),
             None => anyhow::anyhow!(message),
         }
@@ -417,6 +489,7 @@ impl Coop {
             #[cfg(test)]
             read_hold: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             peer_slots: Mutex::new(HashMap::new()),
+            wanted: Mutex::new(HashSet::new()),
             local: Mutex::new(exact::LocalSet::new(
                 config.recent_grace(),
                 config.replay_log_bytes,
@@ -508,8 +581,9 @@ impl Coop {
     pub(crate) async fn fetch_handed_off(&self, peer: u64, hash: &ChunkHash) -> Result<Vec<u8>> {
         let busy_until = Instant::now() + Duration::from_secs(5);
         match self
-            .fetch_from(
+            .fetch_from_gated(
                 SourceId::Peer(peer),
+                gate::FetchClass::NoAlternative,
                 hash,
                 DecodePriority::Demand,
                 busy_until,
@@ -723,20 +797,26 @@ impl Coop {
         }
     }
 
+    /// Charge one chunk to `from_hex`'s budget, or `None` if it does not
+    /// fit: `charged(key) + chunk <= PER_KEY_SERVE_BYTES`, and
+    /// `global + chunk <= GLOBAL_SERVE_BYTES` unless nothing is charged to
+    /// the key yet.
     fn try_serve_slot(self: &Arc<Self>, from_hex: &str) -> Option<ServeSlot> {
+        let charge = u64::from(self.chunk_size).min(PER_KEY_SERVE_BYTES);
         let mut b = self.budget.lock().unwrap();
-        if b.global >= MAX_GLOBAL_SERVES {
+        let charged = b.per_key.get(from_hex).copied().unwrap_or(0);
+        if charged.checked_add(charge)? > PER_KEY_SERVE_BYTES {
             return None;
         }
-        let n = b.per_peer.entry(from_hex.to_string()).or_insert(0);
-        if *n >= MAX_PER_PEER_SERVES {
+        if charged != 0 && b.global.checked_add(charge)? > GLOBAL_SERVE_BYTES {
             return None;
         }
-        *n += 1;
-        b.global += 1;
+        *b.per_key.entry(from_hex.to_string()).or_insert(0) += charge;
+        b.global += charge;
         Some(ServeSlot {
             coop: self.clone(),
             from: from_hex.to_string(),
+            charge,
         })
     }
 
@@ -829,7 +909,21 @@ impl Coop {
         if self.cache.contains(hash) {
             return Ok(None);
         }
-        let fetched = self.fetch_uncached(hash, false).await?;
+        // Whatever way this ends, no demand read is waiting for it anymore.
+        struct Unwanted<'a>(&'a Coop, ChunkHash);
+        impl Drop for Unwanted<'_> {
+            fn drop(&mut self) {
+                self.0.wanted.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _unwanted = Unwanted(self, *hash);
+        let fetched = match self.fetch_uncached(hash, false).await {
+            Ok(fetched) => fetched,
+            // Dropped, not failed: nothing was fetched and nothing is wrong,
+            // so readahead neither backs off nor counts an error.
+            Err(e) if e.is::<PrefetchDropped>() => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let bytes = fetched.bytes;
         let telemetry = (fetched.source == SourceId::S3).then_some((bytes, fetched.service_time));
         Ok(telemetry)
@@ -862,7 +956,14 @@ impl Coop {
                     let src = SourceId::Peer(id);
                     self.selector.lock().unwrap().begin(src);
                     let r = self
-                        .fetch_from(src, hash, priority, until, &s3_failure)
+                        .fetch_from_gated(
+                            src,
+                            gate::FetchClass::NoAlternative,
+                            hash,
+                            priority,
+                            until,
+                            &s3_failure,
+                        )
                         .await;
                     if !r.is_success() {
                         self.selector.lock().unwrap().end(src);
@@ -875,6 +976,10 @@ impl Coop {
                     }
                 }
             }
+        }
+        if self.droppable(hash, read_back) && s3_failure.starved() {
+            // An epoch member's window stayed full: no S3 GET for readahead.
+            return Err(self.drop_prefetch());
         }
         let (cands, hinted) = self.candidates(hash);
         let size = u64::from(self.chunk_size);
@@ -898,14 +1003,28 @@ impl Coop {
             MAX_PEER_WAIT_MS
         };
         let peer_wait_until = Instant::now() + Duration::from_secs_f64(wait_ms / 1000.0);
-        let _peer_slot = match primary {
-            SourceId::Peer(id) => match self.peer_slot(id, peer_wait_until).await {
+        let class = if read_back {
+            gate::FetchClass::Demand
+        } else {
+            gate::FetchClass::Prefetch
+        };
+        let mut peer_slot = match primary {
+            SourceId::Peer(id) => match self
+                .peer_slot(id, class, (!read_back).then_some(hash.0), peer_wait_until)
+                .await
+            {
                 Some(permit) => Some(permit),
                 None => {
                     // Our own fetches keep this holder's serving budget
                     // full for longer than S3 would take: S3 now wins.
                     // Not the peer's fault, so no miss is recorded.
                     self.selector.lock().unwrap().end(primary);
+                    if self.droppable(hash, read_back) {
+                        // Readahead exists to save time: one that waited
+                        // out its window never escalates to an S3 GET (a
+                        // read that needs the chunk asks for it itself).
+                        return Err(self.drop_prefetch());
+                    }
                     return self
                         .last_resort_s3(hash, priority, read_back, &s3_failure)
                         .await;
@@ -932,10 +1051,25 @@ impl Coop {
             tokio::select! {
                 r = &mut primary_f => self.settle(hash, primary, r, read_back, hinted),
                 _ = sleep => {
+                    if self.droppable(hash, read_back)
+                        && hsrc == SourceId::S3
+                        && s3_failure.starved()
+                    {
+                        // A prefetch whose peer answers `Busy` is not hedged
+                        // to S3: waiting is what it is for.
+                        self.settle(hash, primary, primary_f.await, read_back, hinted)
+                    } else {
                     self.counters.hedges_fired.fetch_add(1, Ordering::Relaxed);
                     self.selector.lock().unwrap().begin(hsrc);
                     s3_tried = s3_tried || hsrc == SourceId::S3;
-                    let hedge_f = self.fetch_from(hsrc, hash, priority, peer_wait_until, &s3_failure);
+                    let hedge_f = self.fetch_from_gated(
+                        hsrc,
+                        class,
+                        hash,
+                        priority,
+                        peer_wait_until,
+                        &s3_failure,
+                    );
                     tokio::pin!(hedge_f);
                     tokio::select! {
                         r = &mut primary_f => {
@@ -964,6 +1098,7 @@ impl Coop {
                             }
                         }
                     }
+                    }
                 }
             }
         } else {
@@ -974,11 +1109,33 @@ impl Coop {
             Some(fetched) => Ok(fetched),
             // Last resort: S3, unless it was already actually tried.
             None if !s3_tried => {
+                // The peer's request slot is not held across S3 attempts.
+                drop(peer_slot.take());
+                if self.droppable(hash, read_back) && s3_failure.starved() {
+                    // Readahead whose peer was too busy to ask (our window
+                    // full, or the holder's budget) is dropped, not sent
+                    // to S3.
+                    return Err(self.drop_prefetch());
+                }
                 self.last_resort_s3(hash, priority, read_back, &s3_failure)
                     .await
             }
             None => Err(s3_failure.unavailable(hash)),
         }
+    }
+
+    /// May this fetch be dropped for load, and kept from S3, as readahead
+    /// is: it is readahead, and no demand read has come to wait for it.
+    fn droppable(&self, hash: &ChunkHash, read_back: bool) -> bool {
+        !read_back && !self.wanted.lock().unwrap().contains(hash)
+    }
+
+    /// Count a readahead fetch dropped for load, and its error.
+    fn drop_prefetch(&self) -> anyhow::Error {
+        self.counters
+            .prefetch_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        PrefetchDropped.into()
     }
 
     /// S3 as the final source: a read never fails without asking it.
@@ -997,30 +1154,130 @@ impl Coop {
         }
     }
 
-    fn peer_limiter(&self, node_id: u64) -> Arc<tokio::sync::Semaphore> {
-        self.peer_slots
+    /// The request slots to `node_id`, resized to what its measured rate
+    /// and round trip now say ([`gate::peer_budget_bytes`]): the
+    /// aggregate rate of the source, not the goodput of one stream,
+    /// which falls as slots rise.
+    fn peer_gate(&self, node_id: u64) -> Arc<gate::PeerGate> {
+        let stats = self.selector.lock().unwrap().stats(SourceId::Peer(node_id));
+        let slots = peer_window_slots(u64::from(self.chunk_size), &stats);
+        let gate = self
+            .peer_slots
             .lock()
             .unwrap()
             .entry(node_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_PER_PEER_SERVES as usize)))
-            .clone()
+            .or_insert_with(|| gate::PeerGate::new(slots))
+            .clone();
+        gate.set_limit(slots);
+        gate
     }
 
-    /// One of our [`MAX_PER_PEER_SERVES`] request slots to `node_id`, or
-    /// `None` if none frees up before `until`.
+    /// Tests of other modules: hold every request slot to `peer`.
+    #[cfg(test)]
+    pub(crate) async fn test_saturate_peer(&self, peer: u64) -> Box<dyn std::any::Any + Send> {
+        let gate = self.peer_gate(peer);
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut held = Vec::new();
+        while gate.in_flight() < gate::COLD_SLOTS as u32 {
+            held.push(
+                gate.acquire(gate::FetchClass::Prefetch, far)
+                    .await
+                    .expect("a free slot"),
+            );
+        }
+        Box::new(held)
+    }
+
+    /// Tests of other modules: queue a readahead request for `hash` behind
+    /// the slots to `peer`, as an in-flight prefetch of it would.
+    #[cfg(test)]
+    pub(crate) fn test_queue_prefetch(
+        self: &Arc<Self>,
+        peer: u64,
+        hash: ChunkHash,
+    ) -> tokio::task::JoinHandle<bool> {
+        let gate = self.peer_gate(peer);
+        tokio::spawn(async move {
+            gate.acquire_for(
+                gate::FetchClass::Prefetch,
+                Some(hash.0),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .is_some()
+        })
+    }
+
+    /// Tests of other modules: requests queued for `peer`, as (prefetch,
+    /// demand).
+    #[cfg(test)]
+    pub(crate) fn test_queued_by_class(&self, peer: u64) -> (usize, usize) {
+        let gate = self.peer_gate(peer);
+        (
+            gate.waiting_in(gate::FetchClass::Prefetch),
+            gate.waiting_in(gate::FetchClass::Demand),
+        )
+    }
+
+    /// Acquires of `class` that had to queue for a request slot, over all
+    /// peers.
+    fn slot_waits(&self, class: gate::FetchClass) -> u64 {
+        self.peer_slots
+            .lock()
+            .unwrap()
+            .values()
+            .map(|g| g.waits(class))
+            .sum()
+    }
+
+    /// A request slot to `node_id` of `class`, or `None` if none frees up
+    /// before `until`.
     async fn peer_slot(
         &self,
         node_id: u64,
+        class: gate::FetchClass,
+        tag: Option<[u8; 32]>,
         until: Instant,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let limiter = self.peer_limiter(node_id);
-        tokio::time::timeout_at(
-            tokio::time::Instant::from_std(until),
-            limiter.acquire_owned(),
-        )
-        .await
-        .ok()?
-        .ok()
+    ) -> Option<gate::GatePermit> {
+        self.peer_gate(node_id).acquire_for(class, tag, until).await
+    }
+
+    /// A demand read now waits for `hash`, whose readahead may be queued
+    /// for a request slot to a peer: serve it as demand, not behind the
+    /// demand reads that queued after it and the readahead share.
+    pub(crate) fn promote_prefetch(&self, hash: &ChunkHash) {
+        self.wanted.lock().unwrap().insert(*hash);
+        let gates: Vec<_> = self.peer_slots.lock().unwrap().values().cloned().collect();
+        for gate in gates {
+            gate.promote(&hash.0);
+        }
+    }
+
+    /// [`Self::fetch_from`] for a request that holds no slot yet: takes
+    /// one of `class` before a peer is asked (a decline `Busy` if none
+    /// frees up before `until`, as if the holder had been full).
+    async fn fetch_from_gated(
+        &self,
+        src: SourceId,
+        class: gate::FetchClass,
+        hash: &ChunkHash,
+        priority: DecodePriority,
+        until: Instant,
+        s3_failure: &S3Failure,
+    ) -> FetchResult {
+        let _slot = match src {
+            SourceId::Peer(id) => match self.peer_slot(id, class, None, until).await {
+                Some(permit) => Some(permit),
+                None => {
+                    // Our own window, not the peer: no miss against it.
+                    s3_failure.note_starved();
+                    return FetchResult::WindowFull;
+                }
+            },
+            SourceId::S3 => None,
+        };
+        self.fetch_from(src, hash, priority, until, s3_failure)
+            .await
     }
 
     /// `hinted`: the peer that was a candidate only on a [`fresh`] hint.
@@ -1090,6 +1347,13 @@ impl Coop {
                 total_ms,
             } => {
                 debug_assert_eq!(&hash, requested);
+                // Only an S3 GET writes a spill, and only S3 is proof the
+                // chunk is durable. Bytes from a peer never are: refuse a
+                // spill that claims a peer as its source.
+                if src != SourceId::S3 {
+                    tracing::error!(?src, chunk = %requested.to_hex(), "refusing a spilled chunk from a peer source");
+                    return None;
+                }
                 // The reader gets the bytes from the spill itself, whether
                 // or not the cache keeps them (full of writes waiting to
                 // upload, or evicting this entry at once to make room):
@@ -1168,6 +1432,13 @@ impl Coop {
                     self.forget_peer_key(id, key_of(&hash.0), *why);
                 }
             }
+            FetchResult::WindowFull => {
+                sel.end(src);
+                drop(sel);
+                self.counters
+                    .peer_window_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             FetchResult::Fail => {
                 sel.record_err(src);
                 if matches!(src, SourceId::Peer(_)) {
@@ -1198,17 +1469,29 @@ impl Coop {
         let SourceId::Peer(id) = src else {
             return self.fetch_s3_spilled(hash, priority, s3_failure).await;
         };
+        // The longest body a holder of this file system may send: its chunk
+        // size and the envelope an E2E mount puts around it. A longer one
+        // is refused before it is allocated.
+        let max_len = self.store.peer_body_limit(u64::from(self.chunk_size));
         let mut backoff = BUSY_RETRY_FIRST;
         let (t0, fetch) = loop {
             // Per attempt, so goodput is not charged for time spent queued.
             let t0 = Instant::now();
-            match self.peers.request_chunk(id, &hash.0).await {
+            match self.peers.request_chunk(id, &hash.0, max_len).await {
                 Ok(Ok(fetch)) => break (t0, fetch),
                 Ok(Err(ChunkDecline::Busy)) if Instant::now() + backoff < busy_until => {
+                    // The holder is full: a prefetch is neither hedged to S3
+                    // nor, at the bound, sent there for it.
+                    s3_failure.note_starved();
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(BUSY_RETRY_MAX);
                 }
-                Ok(Err(why)) => return FetchResult::Miss(why),
+                Ok(Err(why)) => {
+                    if why == ChunkDecline::Busy {
+                        s3_failure.note_starved();
+                    }
+                    return FetchResult::Miss(why);
+                }
                 Err(_) => return FetchResult::Fail,
             }
         };
@@ -1344,6 +1627,11 @@ impl Coop {
             digest_mode: self.config.mode.as_str().into(),
             peer_false_positives: self.counters.peer_false_positives.load(Ordering::Relaxed),
             peer_stale_misses: self.counters.peer_stale_misses.load(Ordering::Relaxed),
+            prefetch_dropped: self.counters.prefetch_dropped.load(Ordering::Relaxed),
+            peer_window_timeouts: self.counters.peer_window_timeouts.load(Ordering::Relaxed),
+            peer_slot_waits_no_alternative: self.slot_waits(gate::FetchClass::NoAlternative),
+            peer_slot_waits_demand: self.slot_waits(gate::FetchClass::Demand),
+            peer_slot_waits_prefetch: self.slot_waits(gate::FetchClass::Prefetch),
             digest_bytes_sent: self.counters.digest_bytes_sent.load(Ordering::Relaxed),
             digest_bytes_received: self.counters.digest_bytes_received.load(Ordering::Relaxed),
             digest_messages: self.counters.digest_messages.load(Ordering::Relaxed),
@@ -1724,14 +2012,18 @@ impl DigestTracker {
 struct ServeSlot {
     coop: Arc<Coop>,
     from: String,
+    charge: u64,
 }
 
 impl Drop for ServeSlot {
     fn drop(&mut self) {
         if let Ok(mut b) = self.coop.budget.lock() {
-            b.global = b.global.saturating_sub(1);
-            if let Some(n) = b.per_peer.get_mut(&self.from) {
-                *n = n.saturating_sub(1);
+            b.global = b.global.saturating_sub(self.charge);
+            if let Some(n) = b.per_key.get_mut(&self.from) {
+                *n = n.saturating_sub(self.charge);
+                if *n == 0 {
+                    b.per_key.remove(&self.from);
+                }
             }
         }
     }
@@ -1764,6 +2056,10 @@ mod tests {
     }
 
     fn coop_with(mode: DigestMode) -> (Arc<Coop>, tempfile::TempDir) {
+        coop_chunk(mode, 1 << 20)
+    }
+
+    fn coop_chunk(mode: DigestMode, chunk_size: u32) -> (Arc<Coop>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(DiskCache::open(dir.path(), 1 << 20).unwrap());
         let store = Arc::new(ChunkStore::new(Arc::new(
@@ -1775,7 +2071,7 @@ mod tests {
                 store,
                 Peers::disabled(),
                 1,
-                1 << 20,
+                chunk_size,
                 test_config(mode),
             ),
             dir,
@@ -1943,7 +2239,7 @@ mod tests {
         assert_eq!(served.bytes(), data);
         assert_eq!(
             c.budget.lock().unwrap().global,
-            1,
+            1 << 20,
             "the slot must be held while the body is still to be written"
         );
         drop(served);
@@ -1981,17 +2277,18 @@ mod tests {
         assert_eq!(c.budget.lock().unwrap().global, 0);
     }
 
-    /// The slot is the serving budget of the body that is still being
-    /// written: four chunks served and not yet written take the peer's
-    /// whole share, and the fifth request is `Busy` until one is dropped.
+    /// The charge is the serving budget of the body that is still being
+    /// written: chunks served and not yet written take the key's whole
+    /// budget, and the next request is `Busy` until one is dropped.
     #[tokio::test]
     async fn served_chunks_hold_the_peers_share_until_written() {
         let (c, _dir) = coop();
         let data = vec![9u8; 4096];
         let hash = ChunkHash::of(&data);
         c.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+        let fits = PER_KEY_SERVE_BYTES / (1 << 20);
         let mut held = Vec::new();
-        for _ in 0..MAX_PER_PEER_SERVES {
+        for _ in 0..fits {
             held.push(
                 c.serve_chunk(hash.0, "peer-a")
                     .await
@@ -2003,7 +2300,7 @@ mod tests {
                 .await
                 .map(|s| s.bytes().to_vec()),
             Err(ChunkDecline::Busy),
-            "served chunks not yet written freed their slots"
+            "served chunks not yet written freed their budget"
         );
         held.pop();
         assert!(c.serve_chunk(hash.0, "peer-a").await.is_ok());
@@ -2015,7 +2312,9 @@ mod tests {
     /// the charge may not drop with the future.
     #[tokio::test]
     async fn a_serve_cancelled_in_its_read_keeps_its_charge_until_the_read_returns() {
-        let (c, _dir) = coop();
+        const CHUNK: u32 = 16 << 20;
+        let (c, _dir) = coop_chunk(DigestMode::Bloom, CHUNK);
+        let fits = PER_KEY_SERVE_BYTES / u64::from(CHUNK);
         let data = vec![9u8; 4096];
         let hash = ChunkHash::of(&data);
         c.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
@@ -2030,7 +2329,7 @@ mod tests {
             }
         }
         let _release = ReleaseOnDrop(c.clone());
-        for _ in 0..MAX_PER_PEER_SERVES {
+        for _ in 0..fits {
             let r =
                 tokio::time::timeout(Duration::from_millis(50), c.serve_chunk(hash.0, "peer-a"))
                     .await;
@@ -2038,7 +2337,7 @@ mod tests {
         }
         assert_eq!(
             c.budget.lock().unwrap().global,
-            MAX_PER_PEER_SERVES,
+            fits * u64::from(CHUNK),
             "a cancelled serve's charge dropped while its read still runs"
         );
         assert_eq!(
@@ -2060,10 +2359,466 @@ mod tests {
             .budget
             .lock()
             .unwrap()
-            .per_peer
+            .per_key
             .get("peer-a")
             .is_none_or(|n| *n == 0));
         assert!(c.serve_chunk(hash.0, "peer-a").await.is_ok());
+    }
+
+    /// A chunk fetched from a peer is `Clean` but never S3-proven, whether
+    /// the peer's bytes arrive as data or (a refused case) as a spill: only
+    /// an S3 GET is proof S3 holds the chunk, so only that marks it. The
+    /// S3 case is the control: the same spill from S3 is proven.
+    #[tokio::test]
+    async fn peer_bytes_never_prove_s3() {
+        use std::io::Write;
+        let (c, _dir) = coop();
+        let spill_of = |c: &Coop, data: &[u8]| {
+            let spill = c.cache.begin_spill().unwrap();
+            let mut file = spill.as_file();
+            file.write_all(data).unwrap();
+            spill
+        };
+        // Peer data: inserted clean, not proven.
+        let a = vec![1u8; 4096];
+        let ha = ChunkHash::of(&a);
+        let got = c.settle(
+            &ha,
+            SourceId::Peer(2),
+            FetchResult::Data {
+                data: a.clone(),
+                ttfb_ms: 1.0,
+                total_ms: 2.0,
+                rtt: None,
+                path: PathKind::Unknown,
+            },
+            true,
+            None,
+        );
+        assert!(got.is_some(), "setup: the peer's data was taken");
+        assert!(c.cache.contains(&ha), "setup: it is in the cache");
+        assert!(!c.cache.s3_backed(&ha), "peer data was marked S3-proven");
+        // A spill claiming a peer as its source is refused: nothing
+        // inserted, nothing proven.
+        let b = vec![2u8; 4096];
+        let hb = ChunkHash::of(&b);
+        let spill = spill_of(&c, &b);
+        let got = c.settle(
+            &hb,
+            SourceId::Peer(2),
+            FetchResult::Spilled {
+                hash: hb,
+                spill,
+                bytes: b.len() as u64,
+                ttfb_ms: 1.0,
+                total_ms: 2.0,
+            },
+            true,
+            None,
+        );
+        assert!(got.is_none(), "a peer-sourced spill was accepted");
+        assert!(!c.cache.s3_backed(&hb), "a peer-sourced spill proved S3");
+        // The control: the same spill from S3 is taken and proven.
+        let spill = spill_of(&c, &b);
+        let got = c.settle(
+            &hb,
+            SourceId::S3,
+            FetchResult::Spilled {
+                hash: hb,
+                spill,
+                bytes: b.len() as u64,
+                ttfb_ms: 1.0,
+                total_ms: 2.0,
+            },
+            true,
+            None,
+        );
+        assert!(got.is_some(), "setup: the S3 spill was taken");
+        assert!(c.cache.s3_backed(&hb), "an S3 GET must prove S3 holds it");
+    }
+
+    /// The window follows the source's aggregate rate, not one stream's
+    /// goodput: with many slots each stream's goodput is a fraction of
+    /// the rate, and sizing by it would shrink the window as it grew.
+    #[test]
+    fn the_window_follows_the_aggregate_rate_not_a_streams_goodput() {
+        let mut stats = crate::sources::SourceStats::default();
+        // Cold: four chunks.
+        assert_eq!(peer_window_slots(1 << 20, &stats), 4);
+        // 1 GiB/s in all, 4 MiB/s per stream, 20 ms: a 40 MiB window.
+        stats.aggregate_bps = 1e9;
+        stats.goodput_bps = 4e6;
+        stats.transport_rtt_ms = Some(20.0);
+        assert_eq!(peer_window_slots(1 << 20, &stats), 16);
+        // A slow aggregate with a fast single stream stays small.
+        stats.aggregate_bps = 1e6;
+        stats.goodput_bps = 1e9;
+        assert!(peer_window_slots(1 << 20, &stats) < 16);
+    }
+
+    /// The saturation tests below hold every request slot to peer 7.
+    async fn saturate(c: &Coop, peer: u64) -> Vec<gate::GatePermit> {
+        let gate = c.peer_gate(peer);
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut held = Vec::new();
+        while gate.in_flight() < gate::COLD_SLOTS as u32 {
+            held.push(
+                gate.acquire(gate::FetchClass::Prefetch, far)
+                    .await
+                    .expect("a free slot"),
+            );
+        }
+        held
+    }
+
+    async fn until_waiting(gate: &gate::PeerGate, n: usize) -> bool {
+        for _ in 0..400 {
+            if gate.waiting() >= n {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    }
+
+    /// A chunk handed off to this node is fetched through the requester's
+    /// per-peer slots like every other peer request, and as a class that
+    /// has no S3 alternative.
+    #[tokio::test]
+    async fn a_handed_off_fetch_waits_for_a_request_slot() {
+        let (c, _dir) = coop();
+        let held = saturate(&c, 7).await;
+        let hash = ChunkHash::of(b"handed off");
+        let task = {
+            let c = c.clone();
+            tokio::spawn(async move { c.fetch_handed_off(7, &hash).await })
+        };
+        assert!(
+            until_waiting(&c.peer_gate(7), 1).await,
+            "a handoff fetch did not queue for a request slot"
+        );
+        drop(held);
+        let _ = task.await.unwrap();
+        assert_eq!(c.peer_gate(7).in_flight(), 0, "the slot leaked");
+    }
+
+    /// Readahead that waits out its peer window is dropped, not sent to S3
+    /// (it only saves time, so it must not cost a GET); a read that needs
+    /// the chunk still falls back to S3, and the drop is counted.
+    #[tokio::test]
+    async fn a_starved_prefetch_is_dropped_not_sent_to_s3() {
+        let (c, _dir) = coop();
+        let data = vec![5u8; 4096];
+        let hash = ChunkHash::of(&data);
+        c.store
+            .put_chunk(&hash, &data, CompressionSetting::RAW)
+            .await
+            .unwrap();
+        put_bucket(&c, 7, 1, &[hash.0], 0, 1);
+        assert_eq!(c.holders(&hash), vec![7], "setup: peer 7 holds it");
+        let held = saturate(&c, 7).await;
+        let got = c.fetch_for_prefetch(&hash).await;
+        assert!(
+            matches!(got, Ok(None)),
+            "a dropped prefetch is no error: {got:?}"
+        );
+        let status = c.report();
+        assert_eq!(status.prefetch_dropped, 1);
+        assert_eq!(status.s3_fetches, 0, "the dropped prefetch went to S3");
+        assert_eq!(status.peer_slot_waits_prefetch, 1);
+        assert!(!c.cache.contains(&hash));
+        // Control: a read that needs the chunk takes the S3 fallback.
+        let fetched = c.fetch(&hash).await.expect("the read falls back to S3");
+        assert_eq!(fetched, data);
+        let status = c.report();
+        assert_eq!(status.s3_fetches, 1);
+        assert_eq!(status.peer_slot_waits_demand, 1);
+        assert_eq!(status.prefetch_dropped, 1);
+        drop(held);
+    }
+
+    /// A demand read that starts waiting for a chunk whose readahead is
+    /// queued for a request slot moves that readahead up to the demand
+    /// class.
+    #[tokio::test]
+    async fn a_queued_prefetch_a_demand_read_waits_for_is_promoted() {
+        let (c, _dir) = coop();
+        let data = vec![6u8; 4096];
+        let hash = ChunkHash::of(&data);
+        put_bucket(&c, 7, 1, &[hash.0], 0, 1);
+        // S3 is slow, so the queued prefetch's wait is long (seconds).
+        {
+            let mut sel = c.selector.lock().unwrap();
+            for _ in 0..8 {
+                sel.record_ok(SourceId::S3, 5000.0, 4096, 5005.0);
+            }
+        }
+        let held = saturate(&c, 7).await;
+        let task = {
+            let c = c.clone();
+            tokio::spawn(async move { c.fetch_for_prefetch(&hash).await })
+        };
+        assert!(
+            until_waiting(&c.peer_gate(7), 1).await,
+            "setup: the prefetch queues for a slot"
+        );
+        let gate = c.peer_gate(7);
+        assert_eq!(
+            (
+                gate.waiting_in(gate::FetchClass::Prefetch),
+                gate.waiting_in(gate::FetchClass::Demand)
+            ),
+            (1, 0)
+        );
+        c.promote_prefetch(&hash);
+        assert_eq!(
+            (
+                gate.waiting_in(gate::FetchClass::Prefetch),
+                gate.waiting_in(gate::FetchClass::Demand)
+            ),
+            (0, 1),
+            "the prefetch a demand read waits for was not moved up"
+        );
+        drop(held);
+        let _ = task.await.unwrap();
+    }
+
+    /// Two coops over loopback: A holds a chunk (its serving budget for B's
+    /// key all taken, so every request of B's is answered `Busy`), B's mirror
+    /// names A, and S3 has the chunk.
+    async fn busy_holder_pair(
+        chunk: usize,
+    ) -> (
+        Arc<Coop>,
+        Arc<Coop>,
+        ChunkHash,
+        Vec<u8>,
+        (tempfile::TempDir, Vec<ServeSlot>),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let topic = constellation_net::topic_for(Some(&[6u8; 32]), "coop-busy-prefetch");
+        let (key_a, _) = constellation_net::load_or_create(&dir.path().join("a.key")).unwrap();
+        let (key_b, _) = constellation_net::load_or_create(&dir.path().join("b.key")).unwrap();
+        let pa = constellation_net::P2p::spawn(key_a, topic).await.unwrap();
+        let pb = constellation_net::P2p::spawn(key_b, topic).await.unwrap();
+        let b_hex = pb.pubkey_hex();
+        let registry = vec![
+            (
+                1u64,
+                pa.pubkey_hex(),
+                serde_json::to_value(pa.addr()).unwrap(),
+            ),
+            (
+                2u64,
+                pb.pubkey_hex(),
+                serde_json::to_value(pb.addr()).unwrap(),
+            ),
+        ];
+        let peers_a = Peers::new(pa, 1);
+        let peers_b = Peers::new(pb, 2);
+        peers_a.refresh_registry(registry.clone());
+        peers_b.refresh_registry(registry);
+        let store = Arc::new(ChunkStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let data = vec![0x33u8; 4096];
+        let hash = ChunkHash::of(&data);
+        store
+            .put_chunk(&hash, &data, CompressionSetting::RAW)
+            .await
+            .unwrap();
+        let cache_a = Arc::new(DiskCache::open(dir.path().join("a"), 64 << 20).unwrap());
+        let a = Coop::new_with_config(
+            cache_a.clone(),
+            store.clone(),
+            peers_a.clone(),
+            1,
+            chunk as u32,
+            test_config(DigestMode::Exact),
+        );
+        let _ = cache_a.take_digest_events();
+        cache_a.insert(&hash, &data, ChunkState::Clean).unwrap();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let (_, published) = a.drain_digest_events(true);
+        let service = Arc::new(ServeOnly(a.clone()));
+        tokio::spawn(async move { peers_a.serve(service).await });
+        let cache_b = Arc::new(DiskCache::open(dir.path().join("b"), 64 << 20).unwrap());
+        let b = Coop::new_with_config(
+            cache_b,
+            store.clone(),
+            peers_b,
+            2,
+            chunk as u32,
+            test_config(DigestMode::Exact),
+        );
+        for d in published.deltas {
+            b.apply_set_delta(1, d);
+        }
+        // The holder's whole budget for B's key is taken (by other fetches
+        // of B's, say): every request of B's is answered `Busy`.
+        let taken: Vec<_> = std::iter::from_fn(|| a.try_serve_slot(&b_hex)).collect();
+        assert!(!taken.is_empty(), "setup: the key's budget is taken");
+        assert_eq!(b.holders(&hash), vec![1], "setup: B's mirror names A");
+        (a, b, hash, data, (dir, taken))
+    }
+
+    /// The holder answering `Busy` until the bound is starvation too: a
+    /// prefetch is dropped and counted, never sent to S3, and a demand
+    /// read of the same chunk still takes the S3 fallback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_prefetch_a_busy_holder_starves_is_dropped_not_sent_to_s3() {
+        const CHUNK: usize = 16 << 20;
+        let (a, b, hash, data, keep) = busy_holder_pair(CHUNK).await;
+        // S3 is half a second away, so B asks the peer (and waits for it as
+        // long as S3 would take).
+        {
+            let mut sel = b.selector.lock().unwrap();
+            for _ in 0..8 {
+                sel.record_ok(SourceId::S3, 500.0, CHUNK as u64, 505.0);
+            }
+        }
+        let got = b.fetch_for_prefetch(&hash).await;
+        assert!(
+            matches!(got, Ok(None)),
+            "a starved prefetch is dropped: {got:?}"
+        );
+        let status = b.report();
+        assert_eq!(status.prefetch_dropped, 1);
+        assert_eq!(status.s3_fetches, 0, "a Busy holder sent a prefetch to S3");
+        // Control: a read that needs the chunk falls back to S3.
+        assert_eq!(b.fetch(&hash).await.expect("S3 fallback"), data);
+        assert_eq!(b.report().s3_fetches, 1);
+        drop((a, keep));
+    }
+
+    /// A prefetch a demand read comes to wait for is a demand read's fetch:
+    /// with the holder answering `Busy`, it is not dropped at the bound but
+    /// falls back to S3 as a demand read does, and nothing is counted as a
+    /// drop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_prefetch_a_demand_read_waits_for_is_not_dropped() {
+        const CHUNK: usize = 16 << 20;
+        let (a, b, hash, data, taken) = busy_holder_pair(CHUNK).await;
+        {
+            let mut sel = b.selector.lock().unwrap();
+            for _ in 0..8 {
+                sel.record_ok(SourceId::S3, 500.0, CHUNK as u64, 505.0);
+            }
+        }
+        let task = {
+            let b = b.clone();
+            tokio::spawn(async move { b.fetch_for_prefetch(&hash).await })
+        };
+        // The holder is answering Busy; a demand read now waits for it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.promote_prefetch(&hash);
+        let started = Instant::now();
+        let got = task.await.unwrap();
+        assert!(
+            matches!(got, Ok(Some(_))),
+            "the wanted fetch takes the S3 fallback of a demand read: {got:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "within one bound of the peer wait"
+        );
+        let status = b.report();
+        assert_eq!(status.prefetch_dropped, 0, "a wanted prefetch was dropped");
+        assert_eq!(status.s3_fetches, 1);
+        assert!(b.cache.contains(&hash));
+        assert_eq!(b.cache.get(&hash).unwrap().unwrap(), data);
+        drop((a, taken));
+    }
+
+    /// An epoch member whose window stays full does not turn a prefetch
+    /// into an S3 GET either: the loop over the members ends in a drop for
+    /// readahead, and a demand read of the chunk still goes on to S3.
+    #[tokio::test]
+    async fn a_prefetch_an_epoch_members_full_window_starves_is_dropped() {
+        let (c, _dir) = coop();
+        let data = vec![4u8; 4096];
+        let hash = ChunkHash::of(&data);
+        c.store
+            .put_chunk(&hash, &data, CompressionSetting::RAW)
+            .await
+            .unwrap();
+        c.set_epoch_members(Arc::new(Mutex::new(vec![7])));
+        let held = saturate(&c, 7).await;
+        let got = c.fetch_for_prefetch(&hash).await;
+        assert!(matches!(got, Ok(None)), "dropped, not an error: {got:?}");
+        let status = c.report();
+        assert_eq!(status.prefetch_dropped, 1);
+        assert_eq!(
+            status.s3_fetches, 0,
+            "an epoch member's full window sent a prefetch to S3"
+        );
+        assert_eq!(status.peer_window_timeouts, 1);
+        // Control: the read goes on to S3.
+        assert_eq!(c.fetch(&hash).await.expect("S3 fallback"), data);
+        assert_eq!(c.report().s3_fetches, 1);
+        drop(held);
+    }
+
+    /// A hedge, epoch-member or handoff fetch that gives up on our own
+    /// full window is not a miss of the peer: it has its own counter, and
+    /// the peer's selector stats take no miss for it.
+    #[tokio::test]
+    async fn a_request_that_times_out_on_our_own_window_is_not_a_peer_miss() {
+        let (c, _dir) = coop();
+        let hash = ChunkHash::of(b"windowed");
+        let held = saturate(&c, 7).await;
+        let until = Instant::now() + Duration::from_millis(60);
+        let s3_failure = S3Failure::default();
+        let r = c
+            .fetch_from_gated(
+                SourceId::Peer(7),
+                gate::FetchClass::NoAlternative,
+                &hash,
+                DecodePriority::Demand,
+                until,
+                &s3_failure,
+            )
+            .await;
+        assert!(matches!(r, FetchResult::WindowFull));
+        assert!(s3_failure.starved());
+        c.note_fail(&hash, SourceId::Peer(7), &r, None);
+        let status = c.report();
+        assert_eq!(status.peer_window_timeouts, 1);
+        assert_eq!(
+            status.peer_misses, 0,
+            "our own window is not the peer's miss"
+        );
+        assert_eq!(status.peer_errors, 0);
+        assert_eq!(
+            c.selector
+                .lock()
+                .unwrap()
+                .stats(SourceId::Peer(7))
+                .miss_rate,
+            0.0
+        );
+        drop(held);
+    }
+
+    /// An epoch member's fetch of a chunk no digest names takes a request
+    /// slot as well, and gives up when none frees inside its wait.
+    #[tokio::test]
+    async fn an_epoch_member_fetch_waits_for_a_request_slot() {
+        let (c, _dir) = coop();
+        c.set_epoch_members(Arc::new(Mutex::new(vec![7])));
+        let held = saturate(&c, 7).await;
+        let hash = ChunkHash::of(b"epoch write");
+        let task = {
+            let c = c.clone();
+            tokio::spawn(async move { c.fetch_uncached(&hash, true).await })
+        };
+        assert!(
+            until_waiting(&c.peer_gate(7), 1).await,
+            "an epoch-member fetch did not queue for a request slot"
+        );
+        drop(held);
+        let _ = task.await.unwrap();
+        assert_eq!(c.peer_gate(7).in_flight(), 0, "the slot leaked");
     }
 
     /// Dirty chunks are not durable yet, so serving one would hand a
@@ -2090,12 +2845,17 @@ mod tests {
     #[test]
     fn one_peer_cannot_consume_more_than_its_share() {
         let (c, _dir) = coop();
-        let held: Vec<_> = (0..MAX_PER_PEER_SERVES)
-            .map(|_| c.try_serve_slot("peer-a").expect("within the per-peer cap"))
+        let fits = PER_KEY_SERVE_BYTES / u64::from(c.chunk_size);
+        assert_eq!(fits, 64, "setup: 1 MiB chunks, a 64 MiB budget");
+        let held: Vec<_> = (0..fits)
+            .map(|_| {
+                c.try_serve_slot("peer-a")
+                    .expect("within the per-key budget")
+            })
             .collect();
         assert!(
             c.try_serve_slot("peer-a").is_none(),
-            "peer-a exceeded its cap"
+            "peer-a exceeded its budget"
         );
         assert!(
             c.try_serve_slot("peer-b").is_some(),
@@ -2104,26 +2864,98 @@ mod tests {
         drop(held);
         assert!(
             c.try_serve_slot("peer-a").is_some(),
-            "slots must be reusable once released"
+            "the budget must be reusable once released"
         );
     }
 
+    /// Several keys at their full budget never pass the global budget
+    /// by more than one chunk per further key, and a key with nothing
+    /// charged is always admitted one serve.
     #[test]
-    fn the_global_cap_holds_across_peers() {
-        let (c, _dir) = coop();
-        let peers = MAX_GLOBAL_SERVES / MAX_PER_PEER_SERVES;
-        let held: Vec<_> = (0..peers)
-            .flat_map(|p| {
-                let name = format!("peer-{p}");
-                (0..MAX_PER_PEER_SERVES).map(move |_| name.clone())
-            })
-            .map(|name| c.try_serve_slot(&name).expect("within the global cap"))
-            .collect();
-        assert_eq!(held.len() as u32, MAX_GLOBAL_SERVES);
-        assert!(
-            c.try_serve_slot("newcomer").is_none(),
-            "a fresh peer got in past the global cap"
+    fn the_global_budget_holds_across_peers() {
+        const CHUNK: u32 = 4 << 20;
+        let (c, _dir) = coop_chunk(DigestMode::Bloom, CHUNK);
+        let per_key = PER_KEY_SERVE_BYTES / u64::from(CHUNK);
+        let full_keys = GLOBAL_SERVE_BYTES / PER_KEY_SERVE_BYTES;
+        let mut held = Vec::new();
+        for k in 0..full_keys {
+            for _ in 0..per_key {
+                held.push(
+                    c.try_serve_slot(&format!("peer-{k}"))
+                        .expect("within the global budget"),
+                );
+            }
+        }
+        assert_eq!(c.budget.lock().unwrap().global, GLOBAL_SERVE_BYTES);
+        // The global budget is full: a key already being served is
+        // refused, and a key with nothing charged gets exactly one.
+        assert!(c.try_serve_slot("peer-0").is_none());
+        let late = 6u64;
+        for k in 0..late {
+            let name = format!("late-{k}");
+            held.push(c.try_serve_slot(&name).expect("a fresh key gets one serve"));
+            assert!(
+                c.try_serve_slot(&name).is_none(),
+                "a second serve past the global budget"
+            );
+        }
+        assert_eq!(
+            c.budget.lock().unwrap().global,
+            GLOBAL_SERVE_BYTES + late * u64::from(CHUNK),
+            "the bound is the budget plus one chunk per further key"
         );
+        drop(held);
+        assert_eq!(c.budget.lock().unwrap().global, 0);
+        assert!(
+            c.budget.lock().unwrap().per_key.is_empty(),
+            "released keys leave the map"
+        );
+    }
+
+    /// For every chunk size a requester at its largest window never gets
+    /// `Busy` from the per-key budget (no permanent `Busy` at 64 MiB),
+    /// whichever connection carried its fetches: they share one charge.
+    #[test]
+    fn a_requester_at_its_window_is_never_busy_at_any_chunk_size() {
+        const MIB: u32 = 1 << 20;
+        for chunk_mib in [1u32, 2, 4, 8, 16, 32, 64] {
+            let (c, _dir) = coop_chunk(DigestMode::Bloom, chunk_mib * MIB);
+            let chunk = u64::from(chunk_mib * MIB);
+            let slots = gate::slots_for(
+                chunk,
+                gate::peer_budget_bytes(chunk, 1e12, Some(1000.0), PEER_FETCH_TIMEOUT),
+            );
+            assert!(slots >= 1, "{chunk_mib} MiB: setup");
+            let held: Vec<_> = (0..slots)
+                .map(|i| {
+                    c.try_serve_slot("peer-a")
+                        .unwrap_or_else(|| panic!("{chunk_mib} MiB: slot {i} of {slots} refused"))
+                })
+                .collect();
+            assert_eq!(held.len() as u32, slots);
+            assert!(
+                u64::from(slots) * chunk <= PER_KEY_SERVE_BYTES,
+                "{chunk_mib} MiB: the window passes the holder's budget"
+            );
+            if chunk_mib == 64 {
+                assert_eq!(slots, 1);
+                assert!(
+                    c.try_serve_slot("peer-a").is_none(),
+                    "a second 64 MiB serve"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_charge_leaves_the_budget_exact() {
+        let (c, _dir) = coop();
+        let a = c.try_serve_slot("peer-a").unwrap();
+        let b = c.try_serve_slot("peer-a").unwrap();
+        drop(a);
+        assert_eq!(c.budget.lock().unwrap().per_key["peer-a"], 1 << 20);
+        drop(b);
+        assert_eq!(c.budget.lock().unwrap().global, 0);
     }
 
     #[test]
@@ -2403,8 +3235,8 @@ mod tests {
 
     /// Plan 30 §M15 round 3: `coop-cache-hit`'s burst. A cold reader
     /// asks one holder for 8 chunks at once (a demand read plus its
-    /// readahead) while S3 is slow. The holder serves at most
-    /// `MAX_PER_PEER_SERVES` (4) at a time per requester. Every chunk
+    /// readahead) while S3 is slow. The requester starts with four
+    /// request slots to a peer it has no rate for. Every chunk
     /// must come from the peer and none from S3: the excess queues on the
     /// requester's slots instead of being declined `Busy` and spilled to
     /// S3 (which the pre-fix tree did for 4 of the 8).
@@ -2413,8 +3245,8 @@ mod tests {
         const CHUNK: usize = 64 * 1024;
         const N: usize = 8;
         assert!(
-            N as u32 > MAX_PER_PEER_SERVES,
-            "the burst must exceed the cap"
+            N as u32 > gate::COLD_SLOTS as u32,
+            "the burst must exceed the requester's cold window"
         );
         let dir = tempfile::tempdir().unwrap();
         let topic = constellation_net::topic_for(Some(&[4u8; 32]), "coop-burst");

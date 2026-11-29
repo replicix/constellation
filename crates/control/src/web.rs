@@ -738,6 +738,26 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.coop.peer_stale_misses
     );
     gauge!(
+        "constellation_coop_prefetch_dropped_total",
+        "Readahead fetches dropped after waiting out their peer's request window.",
+        status.coop.prefetch_dropped
+    );
+    gauge!(
+        "constellation_coop_peer_slot_waits_demand_total",
+        "Demand chunk requests that had to queue for a request slot to a peer.",
+        status.coop.peer_slot_waits_demand
+    );
+    gauge!(
+        "constellation_coop_peer_slot_waits_prefetch_total",
+        "Readahead chunk requests that had to queue for a request slot to a peer.",
+        status.coop.peer_slot_waits_prefetch
+    );
+    gauge!(
+        "constellation_coop_peer_slot_waits_no_alternative_total",
+        "Epoch-member and handoff chunk requests that had to queue for a request slot to a peer.",
+        status.coop.peer_slot_waits_no_alternative
+    );
+    gauge!(
         "constellation_coop_digest_bytes_sent_total",
         "Cooperative-cache digest-plane bytes sent.",
         status.coop.digest_bytes_sent

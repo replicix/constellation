@@ -7258,3 +7258,87 @@ over-approximation, not a product effect).
 See: `crates/authority/tests/sim/locks.rs` (`check_landings`, `GenEnds`),
 `crates/authority/tests/sim/run.rs` (the call), the pins
 `landing_tests` and `locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end`.
+
+## ADR-72: Chunk serving is budgeted in bytes, and a fetch with no S3 alternative is served first
+
+**Status**: decided on 2026-11-29, after the P2P chunk-transfer review. It
+replaces the 4-per-requester / 16-total count of chunk serves.
+
+**Context**: a count of serves bounds memory only for one chunk size (4
+serves are 16 MiB at 4 MiB chunks and 256 MiB at 64 MiB ones), and it does
+not follow the link: at 20 ms, four 1 MiB fetches cap a peer at about 200
+MiB/s. The serving slot was also dropped before the body was written, so
+nothing bounded the bodies a slow reader held in memory. And the requester's
+own limit covered demand and prefetch reads only: an epoch member's fetch of
+a chunk that is in no S3 object yet, and a chunk handed off for upload, took
+no slot and so could not wait for one in any order.
+
+**Decision**:
+
+- The holder charges each serve the file system's chunk size to the
+  requesting key (one budget for every connection of that key), from before
+  the cache read until the body is written or the write gives up
+  (`ServedChunk` carries the charge to the stream handler). Admission:
+  charged(key) + chunk <= 64 MiB, and global + chunk <= 256 MiB unless the
+  key has nothing charged (so one more key is always served one chunk: the
+  bound is 256 MiB plus one chunk per further key). One serve, the read and
+  the write, is bounded by the chunk request timeout; past it the stream is
+  reset and the charge released. A key holds at most four inbound
+  connections; one more closes the oldest.
+- The requester keeps no more than a byte budget in flight to one holder:
+  B = clamp(2 x rate x RTT, min(4 x chunk, 64 MiB), 64 MiB), with rate the
+  source's aggregate rate (not one stream's goodput, which falls as slots
+  rise), further limited to half of what the rate moves in the chunk request
+  timeout (floored at one chunk). With no rate or round trip yet, or one that
+  is zero, infinite or missing, B is the four-chunk floor. Slots are
+  floor(B / chunk) clamped to 1..16, so the requester's window never exceeds
+  the holder's per-key budget at any chunk size (a 64 MiB chunk gets one slot
+  and is never `Busy` for good).
+- Slots are handed out by class: a fetch with no S3 alternative (an epoch
+  member's, a handoff's) first, then demand reads, then prefetch; first come
+  first served inside a class. Every peer request takes a slot, hedges, epoch
+  members and handoffs included. Prefetch is not served strictly last: one
+  prefetch is admitted after every window of demand admissions, and at once
+  when no demand waits (served strictly last it starved behind 16 outstanding
+  reads until its wait ran out, and the daemon lost a fifth of its
+  throughput). A demand read that starts waiting for a chunk whose prefetch is
+  queued moves that prefetch up to demand, keeping its place in line. A
+  fetch with no alternative is first and is held to the window like the
+  others; the window can be four chunks where the holder admits sixteen, so a
+  read of that class can wait out its bound behind our own demand traffic on
+  a slow link, where the holder would have served it.
+- A prefetch for which a peer was too busy to ask (our window full until the
+  bound, or the holder answering `Busy` until it) is dropped and counted
+  (`prefetch_dropped`), never sent to S3, and is not hedged to S3 while the
+  holder answers `Busy`: readahead exists to save time and must not cost a
+  GET. The rule is for readahead nobody waits for: a prefetch that a demand
+  read comes to wait for (the read claims it) is that read's fetch from then
+  on, and hedges, falls back to S3 and is never dropped, like any demand
+  read. It is also not absolute in time: a `Busy` reply that comes after the
+  hedge deadline finds the hedge already fired, and that hedge goes to S3. A
+  prefetch the selector itself sends to S3 is a different thing and is
+  unchanged, as is a demand read, which keeps its S3 fallback. A hedge,
+  epoch-member or handoff request that gives up on our own window is counted
+  apart (`peer_window_timeouts`), not as a miss of the peer.
+- At most four chunk streams per peer run on the control connection at any
+  time (the holder serves each connection's streams from 32 permits that its
+  renewals, heartbeats and settles share), and a body longer than the file
+  system's chunk size plus its E2E envelope is refused before it is allocated.
+- Peer bytes never mark a chunk S3-proven: only a spill written by an S3 GET
+  does, and a spill claiming a peer as its source is refused.
+
+**Rejected**: tuning the counts per chunk size (a table that rots); a floor
+of 16 MiB in flight (quadruples a 1 MiB file system's window and passes the
+5 s request timeout on a slow link); a Busy-and-retry loop for the classes
+with no alternative (they have nowhere else to go, so they must queue).
+
+**Consequences**: holder memory per requesting key is bounded at 64 MiB of
+chunk bytes (plus the copy `protect_peer_chunk` makes while a serve runs and
+the transport's send buffers), and 256 MiB plus one chunk per further key in
+all. A file system with small chunks now serves up to 64 at once per
+requester where it served 4: more parallel reads on the holder's cache, the
+same memory.
+
+See: `crates/engine/src/coop.rs` (`try_serve_slot`, `peer_gate`),
+`crates/engine/src/coop/gate.rs`, `crates/net/src/peers.rs` (`handle_stream`,
+`register_inbound`), `crates/net/src/endpoint.rs` (`MAX_CONTROL_CHUNK_STREAMS`).

@@ -407,7 +407,17 @@ struct Pool {
     /// ([`P2p::close_for_successor`]): no dial starts or installs after.
     closed: std::sync::atomic::AtomicBool,
     on_evict: Mutex<Option<EvictHook>>,
+    /// Per peer, [`MAX_CONTROL_CHUNK_STREAMS`] permits for chunk streams on
+    /// the control connection.
+    control_chunks: Mutex<HashMap<iroh::EndpointId, Arc<tokio::sync::Semaphore>>>,
 }
+
+/// How many chunk streams may run at once on a peer's control connection.
+/// The holder serves each connection's streams from [`crate::peers`]'s 32
+/// stream permits, the same ones its renewals, heartbeats and settles
+/// need: bodies take at most this share of them, however many fetches the
+/// requester has queued, and the rest wait here.
+pub(crate) const MAX_CONTROL_CHUNK_STREAMS: usize = 4;
 
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -428,7 +438,17 @@ impl Pool {
             peer_epochs: Mutex::new(HashMap::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
             on_evict: Mutex::new(None),
+            control_chunks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn control_chunk_streams(&self, id: iroh::EndpointId) -> Arc<tokio::sync::Semaphore> {
+        self.control_chunks
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CHUNK_STREAMS)))
+            .clone()
     }
 
     fn gate(&self, id: &iroh::EndpointId) -> Option<ConnectionSlot> {
@@ -2407,16 +2427,24 @@ impl P2p {
     /// unsigned postcard framing as every direct stream; the payload (up to the FS chunk
     /// size) follows as `u64be length + bytes` so we never shove 4 MiB
     /// through [`crate::message::MAX_FRAME`]. `Ok(Err(reason))` is a
-    /// clean decline, distinct from a transport failure.
+    /// clean decline, distinct from a transport failure. A body longer than
+    /// `max_len` is refused before anything is allocated for it.
     pub async fn request_chunk(
         &self,
         peer: EndpointAddr,
         hash: &[u8; 32],
+        max_len: u64,
     ) -> Result<std::result::Result<ChunkFetch, ChunkDecline>> {
         let expect = peer.id;
+        let _stream = self
+            .pool
+            .control_chunk_streams(expect)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("the chunk stream limit closed"))?;
         let first = self.connection(&peer).await?;
         let mut in_flight = InFlight::new(&self.pool, expect);
-        let result = match self.request_chunk_on(&first, expect, hash).await {
+        let result = match self.request_chunk_on(&first, expect, hash, max_len).await {
             Ok(value) => Ok(value),
             Err(first_error) => {
                 // Only a closed connection leaves the control slot: a
@@ -2428,7 +2456,7 @@ impl P2p {
                     self.invalidate_connection(expect, first.stable_id()).await;
                 }
                 let retry = self.connection(&peer).await?;
-                self.request_chunk_on(&retry, expect, hash)
+                self.request_chunk_on(&retry, expect, hash, max_len)
                     .await
                     .with_context(|| format!("chunk stream failed after redial: {first_error:#}"))
             }
@@ -2603,6 +2631,7 @@ impl P2p {
         conn: &iroh::endpoint::Connection,
         expect: iroh::EndpointId,
         hash: &[u8; 32],
+        max_len: u64,
     ) -> Result<std::result::Result<ChunkFetch, ChunkDecline>> {
         use tokio::io::AsyncReadExt;
         let started = std::time::Instant::now();
@@ -2625,10 +2654,11 @@ impl P2p {
             } => {
                 let len = recv.read_u64().await.context("chunk length")?;
                 anyhow::ensure!(
-                    len > 0 && len <= 64 * 1024 * 1024,
-                    "implausible chunk length {len}"
+                    len > 0 && len <= max_len,
+                    "implausible chunk length {len} (at most {max_len})"
                 );
-                let mut data = vec![0u8; len as usize];
+                let len = usize::try_from(len).context("chunk length")?;
+                let mut data = vec![0u8; len];
                 recv.read_exact(&mut data).await?;
                 let (rtt, path) = transport_observation(conn);
                 Ok(Ok(ChunkFetch {

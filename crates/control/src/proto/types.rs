@@ -1611,6 +1611,18 @@ pub struct CoopStatus {
     pub peer_false_positives: u64,
     /// Peer had dropped the chunk within its recent-removal window.
     pub peer_stale_misses: u64,
+    /// Readahead fetches dropped because their peer was too busy to ask
+    /// (our request window full, or the holder's budget): they never go to S3
+    /// for it. A prefetch the selector sends to S3 itself is not counted.
+    pub prefetch_dropped: u64,
+    /// Requests that gave up waiting for our own request window to a peer
+    /// (hedges, epoch-member and handoff fetches): not a miss of the peer.
+    pub peer_window_timeouts: u64,
+    /// Chunk requests that had to queue for a request slot to a peer, by
+    /// class: a fetch with no S3 alternative, a demand read, readahead.
+    pub peer_slot_waits_no_alternative: u64,
+    pub peer_slot_waits_demand: u64,
+    pub peer_slot_waits_prefetch: u64,
     /// Fetches of a chunk no mirror listed yet from the node that wrote
     /// the manifest naming it (a file another node just wrote): served,
     /// and declined (the fetch then went on to S3).

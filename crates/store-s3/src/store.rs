@@ -19,6 +19,10 @@ use std::io::Write;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Upper bound of what `encrypt_object` adds to a chunk: a version byte, a
+/// 24-byte nonce and a 16-byte tag.
+const PEER_ENVELOPE_BYTES: u64 = 64;
+
 pub const FORMAT_VERSION: u32 = 1;
 
 /// How long [`ChunkStore::load_fs`] keeps retrying a `GET` of
@@ -314,6 +318,19 @@ impl ChunkStore {
             Some(keys) => encrypt_object(&keys.dek("p0"), &hash.0, data).map_err(StoreError::from),
             None => Ok(data.to_vec()),
         }
+    }
+
+    /// The longest body a peer may send for a chunk of a file system with
+    /// `chunk_size`: the chunk, and the envelope [`Self::protect_peer_chunk`]
+    /// puts around it on an E2E mount (a version byte, a 24-byte nonce and
+    /// a 16-byte tag; rounded up).
+    pub fn peer_body_limit(&self, chunk_size: u64) -> u64 {
+        let envelope = if self.e2e.is_some() {
+            PEER_ENVELOPE_BYTES
+        } else {
+            0
+        };
+        chunk_size.saturating_add(envelope)
     }
 
     pub fn open_peer_chunk(&self, hash: &ChunkHash, data: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -1519,6 +1536,29 @@ mod tests {
         let (bytes, _, _) = s.get_chunk_to_writer(&hash, &mut out).await.unwrap();
         assert_eq!(bytes, data.len() as u64);
         assert_eq!(out, data);
+    }
+
+    /// A peer's body fits the bound a requester puts on it, plain or
+    /// sealed, for a full chunk: the envelope allowance covers what
+    /// `protect_peer_chunk` adds.
+    #[test]
+    fn a_peer_body_fits_its_limit() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let chunk = 4096usize;
+        let data = vec![5u8; chunk];
+        let hash = ChunkHash::of(&data);
+        let plain = ChunkStore::new(inner.clone());
+        assert_eq!(plain.peer_body_limit(chunk as u64), chunk as u64);
+        let keys = Arc::new(crate::e2e::E2eKeys::generate());
+        let sealed = ChunkStore::new_e2e(inner, keys);
+        let body = sealed.protect_peer_chunk(&hash, &data).unwrap();
+        assert!(body.len() > chunk, "setup: the envelope adds bytes");
+        assert!(
+            body.len() as u64 <= sealed.peer_body_limit(chunk as u64),
+            "a sealed chunk of {} bytes passes the {} byte limit",
+            body.len(),
+            sealed.peer_body_limit(chunk as u64)
+        );
     }
 
     #[tokio::test]

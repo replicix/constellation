@@ -668,13 +668,18 @@ impl Peers {
     /// Fetch one content-addressed chunk from `node_id`. `None` means
     /// the peer declined (busy, miss, dirty); an error means the
     /// transport failed.
+    ///
+    /// `max_len` is the longest body the caller accepts (the file
+    /// system's chunk size plus its envelope): a longer one is refused
+    /// before it is allocated.
     pub async fn request_chunk(
         &self,
         node_id: u64,
         hash: &[u8; 32],
+        max_len: u64,
     ) -> Result<std::result::Result<crate::endpoint::ChunkFetch, crate::message::ChunkDecline>>
     {
-        self.request_chunk_with_timeout(node_id, hash, CHUNK_REQUEST_TIMEOUT)
+        self.request_chunk_with_timeout(node_id, hash, max_len, CHUNK_REQUEST_TIMEOUT)
             .await
     }
 
@@ -682,6 +687,7 @@ impl Peers {
         &self,
         node_id: u64,
         hash: &[u8; 32],
+        max_len: u64,
         timeout: Duration,
     ) -> Result<std::result::Result<crate::endpoint::ChunkFetch, crate::message::ChunkDecline>>
     {
@@ -702,7 +708,12 @@ impl Peers {
         // says nothing about whether the peer can be reached: only the
         // control exchanges write them. What a fetch does learn is the
         // selected path.
-        match tokio::time::timeout(timeout, inner.p2p.request_chunk(addr.clone(), hash)).await {
+        match tokio::time::timeout(
+            timeout,
+            inner.p2p.request_chunk(addr.clone(), hash, max_len),
+        )
+        .await
+        {
             Ok(Ok(Ok(fetch))) => {
                 self.note_path(node_id, fetch.path);
                 Ok(Ok(fetch))
@@ -3805,6 +3816,9 @@ mod tests {
         [9u8; 32]
     }
 
+    /// The longest body the test fetches accept.
+    const TEST_MAX_LEN: u64 = 64 * 1024 * 1024;
+
     /// The directory's link fields as the authority core reads them.
     fn link_of(asker: &Peers) -> (bool, Option<Instant>, Option<u64>, u64) {
         let inner = asker.inner.as_ref().unwrap();
@@ -3837,14 +3851,18 @@ mod tests {
         let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
         let asker = chunk_pair(service.clone()).await;
         let before = settled_link(&asker).await;
-        asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(link_of(&asker), before, "a success wrote the link");
         // A timeout: the holder answers after the asker's bound.
         let slow = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_secs(2));
         let asker2 = chunk_pair(slow).await;
         let before2 = settled_link(&asker2).await;
         let r = asker2
-            .request_chunk_with_timeout(1, &a_hash(), Duration::from_millis(300))
+            .request_chunk_with_timeout(1, &a_hash(), TEST_MAX_LEN, Duration::from_millis(300))
             .await;
         assert!(r.is_err(), "setup: the fetch must time out");
         assert_eq!(link_of(&asker2), before2, "a timeout wrote the link");
@@ -3852,7 +3870,10 @@ mod tests {
         let bad = ChunkServer::new(Some(Vec::new()), Duration::ZERO);
         let asker3 = chunk_pair(bad).await;
         let before3 = settled_link(&asker3).await;
-        assert!(asker3.request_chunk(1, &a_hash()).await.is_err());
+        assert!(asker3
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .is_err());
         assert_eq!(link_of(&asker3), before3, "a failed fetch wrote the link");
     }
 
@@ -3868,7 +3889,10 @@ mod tests {
         let peer = inner.peers.lock().unwrap().get(&1).unwrap().addr.id;
         assert!(ping_within(&asker, Duration::from_secs(20)).await);
         let first = inner.p2p.pooled_connection_id(peer).await.unwrap();
-        assert!(asker.request_chunk(1, &a_hash()).await.is_err());
+        assert!(asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .is_err());
         assert_eq!(
             inner.p2p.pooled_connection_id(peer).await,
             Some(first),
@@ -3878,7 +3902,7 @@ mod tests {
         // A closed connection is redialed (this half checks the redial
         // only: `connection()` discards a closed connection itself).
         inner.p2p.close_pooled_connection(peer).await;
-        let r = asker.request_chunk(1, &a_hash()).await;
+        let r = asker.request_chunk(1, &a_hash(), TEST_MAX_LEN).await;
         assert!(r.is_err(), "the body is still bad");
         assert_ne!(inner.p2p.pooled_connection_id(peer).await, Some(first));
     }
@@ -3985,13 +4009,76 @@ mod tests {
         );
     }
 
+    /// Chunk streams on the control connection are capped, so bodies
+    /// cannot take the holder's stream permits that renewals and
+    /// heartbeats share: 16 fetches at once run four at a time.
+    #[tokio::test]
+    async fn chunk_streams_on_the_control_connection_are_capped() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(200));
+        let asker = chunk_pair(service.clone()).await;
+        // Warm the connection, so the waves are not skewed by the dial.
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
+        service.peak.store(0, AtomicOrder::SeqCst);
+        let hash = a_hash();
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let asker = asker.clone();
+                tokio::spawn(async move { asker.request_chunk(1, &hash, TEST_MAX_LEN).await })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+        assert!(
+            results.iter().all(|r| matches!(r, Ok(Ok(_)))),
+            "queued fetches must all be served: {results:?}"
+        );
+        assert_eq!(
+            service.peak.load(AtomicOrder::SeqCst),
+            crate::endpoint::MAX_CONTROL_CHUNK_STREAMS as u32,
+            "chunk streams on the control connection must be capped, and used up to the cap"
+        );
+    }
+
+    /// A body longer than the caller's bound is refused before it is
+    /// allocated: the holder announces 8 MiB on a file system whose chunks
+    /// are 1 MiB.
+    #[tokio::test]
+    async fn a_body_above_the_bound_is_refused() {
+        let service = ChunkServer::new(Some(vec![1u8; 8 * 1024 * 1024]), Duration::ZERO);
+        let asker = chunk_pair(service).await;
+        let err = asker
+            .request_chunk(1, &a_hash(), 1024 * 1024)
+            .await
+            .expect_err("an 8 MiB body must not pass a 1 MiB bound");
+        assert!(
+            format!("{err:#}").contains("implausible chunk length"),
+            "{err:#}"
+        );
+        // At the bound it passes.
+        let ok = asker
+            .request_chunk(1, &a_hash(), 8 * 1024 * 1024)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.data.len(), 8 * 1024 * 1024);
+    }
+
     /// Two chunk fetches issued at once must overlap end to end.
     #[tokio::test]
     async fn concurrent_chunk_requests_are_served_in_parallel() {
         let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(300));
         let asker = chunk_pair(service.clone()).await;
         let hash = a_hash();
-        let (x, y) = tokio::join!(asker.request_chunk(1, &hash), asker.request_chunk(1, &hash));
+        let (x, y) = tokio::join!(
+            asker.request_chunk(1, &hash, TEST_MAX_LEN),
+            asker.request_chunk(1, &hash, TEST_MAX_LEN)
+        );
         assert!(x.unwrap().is_ok() && y.unwrap().is_ok());
         assert_eq!(
             service.peak.load(AtomicOrder::SeqCst),
@@ -4006,10 +4093,17 @@ mod tests {
         let asker = chunk_pair(service).await;
         let inner = asker.inner.as_ref().unwrap();
         let peer = inner.peers.lock().unwrap().get(&1).unwrap().addr.id;
-        asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         let first = inner.p2p.pooled_connection_id(peer).await.unwrap();
         let hash = a_hash();
-        let (a, b) = tokio::join!(asker.request_chunk(1, &hash), asker.request_chunk(1, &hash));
+        let (a, b) = tokio::join!(
+            asker.request_chunk(1, &hash, TEST_MAX_LEN),
+            asker.request_chunk(1, &hash, TEST_MAX_LEN)
+        );
         assert!(a.unwrap().is_ok() && b.unwrap().is_ok());
         let after = inner.p2p.pooled_connection_id(peer).await.unwrap();
         assert_eq!(first, after, "all streams should share one QUIC connection");
@@ -4021,10 +4115,18 @@ mod tests {
         let asker = chunk_pair(service).await;
         let inner = asker.inner.as_ref().unwrap();
         let peer = inner.peers.lock().unwrap().get(&1).unwrap().addr.id;
-        asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         let first = inner.p2p.pooled_connection_id(peer).await.unwrap();
         inner.p2p.close_pooled_connection(peer).await;
-        asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         let replacement = inner.p2p.pooled_connection_id(peer).await.unwrap();
         assert_ne!(
             first, replacement,
@@ -4519,7 +4621,7 @@ mod tests {
         let started = Instant::now();
         while started.elapsed() < crate::endpoint::PROBE_WINDOW + Duration::from_secs(1) {
             let got = asker
-                .request_chunk_with_timeout(1, &a_hash(), Duration::from_millis(200))
+                .request_chunk_with_timeout(1, &a_hash(), TEST_MAX_LEN, Duration::from_millis(200))
                 .await;
             assert!(got.is_err(), "the slow serve should have timed out");
         }
@@ -4539,10 +4641,14 @@ mod tests {
         // tiny timeout can expire during the first handshake before
         // server work starts, making the assertion below scheduler-
         // dependent instead of testing cancellation of an active serve.
-        asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         let started = Instant::now();
         let got = asker
-            .request_chunk_with_timeout(1, &a_hash(), Duration::from_millis(20))
+            .request_chunk_with_timeout(1, &a_hash(), TEST_MAX_LEN, Duration::from_millis(20))
             .await;
         assert!(got.is_err());
         assert!(
@@ -4700,7 +4806,7 @@ mod tests {
     async fn a_declined_chunk_request_is_a_miss_not_an_error() {
         let service = ChunkServer::new(None, Duration::ZERO);
         let asker = chunk_pair(service).await;
-        let got = asker.request_chunk(1, &a_hash()).await;
+        let got = asker.request_chunk(1, &a_hash(), TEST_MAX_LEN).await;
         assert!(
             matches!(got, Ok(Err(crate::message::ChunkDecline::Absent))),
             "expected a clean miss with its reason, got {got:?}"
@@ -4962,7 +5068,11 @@ mod tests {
     async fn chunk_fetch_reports_time_to_the_reply_not_to_the_last_byte() {
         let service = ChunkServer::new(Some(vec![2u8; 4096]), Duration::from_millis(250));
         let asker = chunk_pair(service).await;
-        let fetch = asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        let fetch = asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             fetch.ttfb >= Duration::from_millis(250),
             "ttfb {:?} does not include the holder's own latency",
@@ -4971,7 +5081,11 @@ mod tests {
 
         let service = ChunkServer::new(Some(vec![2u8; 4096]), Duration::ZERO);
         let asker = chunk_pair(service).await;
-        let fetch = asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        let fetch = asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             fetch.ttfb < Duration::from_millis(250),
             "ttfb {:?} looks like a constant, not a measurement",

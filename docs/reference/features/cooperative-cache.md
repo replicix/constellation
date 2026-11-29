@@ -180,15 +180,29 @@ The accounting works the same in both modes, so the counters compare
 them fairly. In exact mode an `Absent` also removes that key from the
 mirror and schedules a session.
 
-`Busy` is a queueing signal, not a miss. A holder serves at most 4
-chunks at a time per requester, and a requester never sends more than
-that: a burst (a demand read plus its readahead) waits for one of its 4
-slots to that peer. If a holder still answers `Busy` (its global cap is
-shared with other requesters), the requester retries with a short
-backoff (2 ms doubling to 20 ms). Both waits are bounded by the
-selector's S3 ETA, the number the peer was ranked against. Only once
-that runs out does the fetch go to S3, which stays the final fallback:
-a read never fails without trying it.
+`Busy` is a queueing signal, not a miss. A holder charges each serve the
+file system's chunk size to the requesting key, from the cache read until
+the body is written, and serves a key up to 64 MiB at a time (256 MiB over
+all keys; a key with nothing being served is always admitted one chunk). A
+requester keeps no more than a byte budget in flight to one holder: four
+chunks until it has measured the peer, then twice the bandwidth-delay
+product of the peer's aggregate rate, between four chunks and 64 MiB and
+never more than half of what the rate moves in a request timeout. A burst
+(a demand read plus its readahead) waits for one of those slots, in this
+order: a fetch with no S3 alternative (an epoch member's read, a chunk
+handed off for upload), then demand reads, then prefetch (one prefetch
+per window of demand admissions, and at once when no demand waits; a demand
+read that waits for a chunk's queued prefetch moves it up). A prefetch for
+which the peer was too busy to ask is dropped (`prefetch_dropped`), never
+sent to S3 (unless a demand read has come to wait for it, which makes it a demand
+read's fetch, or its hedge deadline had already passed). If a holder still
+answers `Busy` (its global budget is shared with other requesters), the
+requester retries with a short backoff (2 ms doubling to 20 ms). Both waits
+are bounded by the selector's S3 ETA, the number the peer was ranked
+against. Only once that runs out does the fetch go to S3, which stays the
+final fallback: a read never fails without trying it. A serve that does not
+finish inside the chunk request timeout (5 s) is reset and its charge
+released, and a key holds at most four inbound connections.
 
 ## Upload existence hints
 

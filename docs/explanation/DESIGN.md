@@ -1999,7 +1999,12 @@ invariant 2 forces its op after the delete regardless of what it had seen.
   ordinary size. Each node sizes and evicts independently; nothing
   assumes peers have equal cache budgets. A mirror costs its receiver
   8–12 bytes per peer chunk; a peer with more than 8M chunks is not
-  mirrored.
+  mirrored. Serving is budgeted in bytes, not slots: 64 MiB per requesting
+  key and 256 MiB in all, charged from the cache read until the body is
+  written, and a requester keeps a byte budget sized from the peer's measured
+  rate and round trip in flight, serving a fetch with no S3 alternative
+  before readahead
+  ([ADR-72](DECISIONS.md#adr-72-chunk-serving-is-budgeted-in-bytes-and-a-fetch-with-no-s3-alternative-is-served-first)).
 - **Latency-adaptive source selection**: per-source EWMA of TTFB and goodput
   (S3 and each peer, learned from real transfers), peer RTT (free from QUIC)
   and path type, error rate, queue depth. Pick min predicted

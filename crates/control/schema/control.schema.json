@@ -1265,8 +1265,30 @@
           "minimum": 0,
           "type": "integer"
         },
+        "peer_slot_waits_demand": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_slot_waits_no_alternative": {
+          "description": "Chunk requests that had to queue for a request slot to a peer, by\nclass: a fetch with no S3 alternative, a demand read, readahead.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_slot_waits_prefetch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "peer_stale_misses": {
           "description": "Peer had dropped the chunk within its recent-removal window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_window_timeouts": {
+          "description": "Requests that gave up waiting for our own request window to a peer\n(hedges, epoch-member and handoff fetches): not a miss of the peer.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1276,6 +1298,12 @@
             "$ref": "#/$defs/SourceStatus"
           },
           "type": "array"
+        },
+        "prefetch_dropped": {
+          "description": "Readahead fetches dropped because their peer was too busy to ask\n(our request window full, or the holder's budget): they never go to S3\nfor it. A prefetch the selector sends to S3 itself is not counted.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "reconcile_cpu_us": {
           "description": "Part of `digest_cpu_us` spent on reconciliation rounds.",
@@ -1345,6 +1373,11 @@
         "digest_mode",
         "peer_false_positives",
         "peer_stale_misses",
+        "prefetch_dropped",
+        "peer_window_timeouts",
+        "peer_slot_waits_no_alternative",
+        "peer_slot_waits_demand",
+        "peer_slot_waits_prefetch",
         "fresh_hint_hits",
         "fresh_hint_misses",
         "digest_bytes_sent",
