@@ -2436,9 +2436,11 @@ mod tests {
             test_config(DigestMode::Exact),
         );
         let _ = cache_a.take_digest_events();
-        // The writer's own copy: Dirty, in no bucket.
+        // A copy held only here, in no bucket. A holder serves and
+        // advertises Clean entries only (an epoch member's Dirty ones reach
+        // a reader the same way, as peer bytes).
         cache_a
-            .insert(&peer_h, &from_peer, ChunkState::Dirty)
+            .insert(&peer_h, &from_peer, ChunkState::Clean)
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1600)).await;
         let (_, published) = a.drain_digest_events(true);
