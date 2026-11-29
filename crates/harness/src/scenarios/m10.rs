@@ -824,7 +824,10 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
-            let from_c = r.iter().filter(|x| x["node"].as_u64() == Some(c_id)).count();
+            let from_c = r
+                .iter()
+                .filter(|x| x["node"].as_u64() == Some(c_id))
+                .count();
             *remote_cell.borrow_mut() = r;
             anyhow::ensure!(from_c == 1, "{from_c} rows awaiting C");
             Ok(())
@@ -833,9 +836,7 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
     let remote = remote_cell.into_inner();
     let b_id = node_id(&b)?;
     anyhow::ensure!(
-        remote
-            .iter()
-            .any(|r| r["node"].as_u64() == Some(c_id))
+        remote.iter().any(|r| r["node"].as_u64() == Some(c_id))
             && remote
                 .iter()
                 .all(|r| [c_id, b_id].contains(&r["node"].as_u64().unwrap_or(u64::MAX))),
