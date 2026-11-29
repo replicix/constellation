@@ -72995,3 +72995,27 @@ Class RA-chunk: the memory tier admits only chunks of `budget / 4` or less (128 
 | 16 MiB | tmpfs | 16 MiB | 671 | 3778 | 695 | 6526 |
 
   Daemon bytes read per byte read (`rchar`): 64x -> 1.0x at 64 MiB (and 16x -> 1.0x at 16 MiB chunks with the 16 MiB budget); 1.0x on both for 4, 16 and 32 MiB, where the code path is the base's. S3-cold on ext4, xfs and btrfs is bound by the local S3 server (about 100 to 140 MiB/s on both trees); only tmpfs shows the read path there. Fix within noise of base in every 4, 16 and 32 MiB cell (medians 0.96 to 1.14, ranges overlapping). Hot-set check, 4 KiB random reads over 64 MiB of 4 MiB chunks (2 jobs, `O_DIRECT`, median of 3): ext4 96.5k IOPS base, 110.6k fix; tmpfs 93.4k base, 114.0k fix (the fix is not slower; the gain there is not explained).
+
+## Cache durability: a peer copy or a Dirty entry with no row is not "S3 has it" (2026-11-29)
+
+Class: acknowledged write unreadable. In an epoch a member serves its Dirty chunk and the reader stores it Clean with no row; the reader then copies the file, `seal_chunks` finds the chunk cached with no row ("known durable"), enrols nothing, and the sequencer ships the copy's manifest while S3 lacks the chunk. Same hole on one node for a Dirty entry whose row is not there yet. Two related holes: a restart made every pending chunk Clean (evictable, served to peers), and pin/unpin overwrote Dirty.
+
+- **Rule.** `known durable` = entry Clean or Pinned, `s3_proven`, and no pending row (`View::chunk_known_durable`, one predicate at flush.rs seal, `cache_for_upload`, `commit_manifest_forwarded`, `keep_refused_commit`). `s3_proven` is a per-entry bit in `DiskCache`, false on insert and after rescan, set only by an S3 read (no-coop read, prefetch, S3 spill, no-coop pin fill), this node's own PUT or probe (`upload_dirty_chunks`, including a deferred chunk another drain landed), a durable report, a handoff accept, or a pack seal of a tree node. Peer inserts never set it.
+- **Restart.** `upload::restore_pending_dirty` runs at node open before anything reads or serves: every cached chunk with a local (not forwarder-marked) pending row is Dirty again.
+- **Pin.** Pin is `Clean -> Pinned` and unpin `Pinned -> Clean` only (`DiskCache::set_state_if`); Dirty leaves only by an upload ack.
+- **Fail-before** (tree = 30025f8f plus the new tests plus stubs that keep the old behaviour behind the new names): 6 engine tests red (peer copy sealed, peer copy flushed, Dirty entry with no row, predicate, restart, pin/unpin) and 3 fs-core tests red (proof lifecycle, `set_state_if`, `restore_dirty`); the controls (own upload, S3 read, forwarded row not re-marked, pin/unpin of a clean chunk) pass on both trees. T3c, the `epoch-member-dies-with-chunk` extension (B copies c/early, C stays away, the chunk must reach S3 from B and a node with no cache must read the copy), on 30025f8f plus only that scenario: seeds 42 and 43 both fail at "B puts the chunk of its copy in S3", the object absent. It passes on the fix with both seeds. With the fix c/early's own row is acked by B's upload (same hash), so only c/only-on-c stays deferred; the scenario's old expectations for c/early were updated to that.
+- **Mutations**, each alone, each red: predicate back to `contains` (peer-copy, Dirty-no-row and predicate tests); pending-row term dropped (predicate test); `s3_backed` accepting Dirty (Dirty-no-row, predicate); new entries start proven (peer-copy tests); rescan marks proven (proof lifecycle); upload ack not marking (own-upload control); no-coop S3 read not marking (S3-read control); `restore_dirty` a no-op (restart test); restart also marking forwarded rows (forwarded-row test); pin overwriting Dirty and unpin overwriting Dirty (pin test); `set_state_if` ignoring `from` (its unit test). The call sites of the predicate at `commit_manifest_forwarded` and `keep_refused_commit` are covered only through the predicate test: after a compose the entry is Dirty, so no directed test can tell the old check from the new there.
+- **Perf** (micro-bench through the `DiskCache` API, 4 MiB chunks, 200 per phase, median ms, base vs fix, 3 runs interleaved per file system; the p2pbench environment no longer exists on the devbox): see the table below.
+
+  Median ms per operation, base 30025f8f / fix (3 interleaved runs each; the first ext4 run's cold `get` is an outlier on both trees and does not move the median):
+
+  | fs | Clean insert (peer settle) | S3 spill commit (+ proof mark) | seal (predicate + Dirty insert) | get |
+  |---|---|---|---|---|
+  | ext4 | 34.007 / 34.022 | 34.107 / 34.186 | 33.970 / 34.027 | 0.124 / 0.117 |
+  | xfs | 32.389 / 32.435 | 32.491 / 32.499 | 32.461 / 32.155 | 0.106 / 0.115 |
+  | btrfs | 33.593 / 33.706 | 33.566 / 33.722 | 33.473 / 33.599 | 0.110 / 0.116 |
+  | tmpfs | 0.902 / 0.901 | 0.840 / 0.840 | 0.833 / 0.838 | 0.251 / 0.255 |
+
+  The added work is one state-lock take per S3 commit; every cell is within run-to-run spread.
+
+  Sweep cells: pending.
