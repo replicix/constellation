@@ -995,7 +995,12 @@ impl DiskCache {
             return;
         };
         if state != ChunkState::Clean {
-            tracing::error!(?hash, ?state, why, "cached chunk unreadable; keeping it, it may be the only copy");
+            tracing::error!(
+                ?hash,
+                ?state,
+                why,
+                "cached chunk unreadable; keeping it, it may be the only copy"
+            );
             return;
         }
         if let Some(e) = st.entries.remove(hash) {
@@ -1008,7 +1013,11 @@ impl DiskCache {
                 tracing::warn!(?hash, %error, "removing the damaged chunk file failed");
             }
         }
-        tracing::warn!(?hash, why, "cached chunk unreadable; dropped, to be refetched");
+        tracing::warn!(
+            ?hash,
+            why,
+            "cached chunk unreadable; dropped, to be refetched"
+        );
     }
 
     /// Bytes chunk files have been read for, by reads (tests, diagnostics).
