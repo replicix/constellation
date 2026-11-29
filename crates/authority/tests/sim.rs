@@ -3210,14 +3210,16 @@ fn an_unfenced_designee_fails_the_stale_route_config() {
 /// non-stealable grant for good whatever the op touched. `sticky-ttl` then
 /// fails on fixed seeds (and on a third of all of them), by the log oracle
 /// that finds a refusal beside a non-stealable execution of one rid, not by
-/// the knob's counter. The same seeds pass with the rule.
+/// the knob's counter. The same seeds pass with the rule. (Plan 46 M1.4 R4
+/// moved seed 4 to a clean run with the knob: 5, the next of seeds 0..299,
+/// took its place.)
 #[test]
 fn a_root_that_ignores_touched_fails_sticky_ttl() {
     let config = SimConfig {
         root_ignores_touched: true,
         ..sticky_ttl_config()
     };
-    for seed in [0u64, 2, 4] {
+    for seed in [0u64, 2, 5] {
         let e = run_seed(seed, config.clone())
             .expect_err("a refusal beside the holder's row and no oracle noticed");
         assert!(
@@ -3230,7 +3232,7 @@ fn a_root_that_ignores_touched_fails_sticky_ttl() {
     }
     // With the rule (the default) the same seeds pass, and the ones main
     // failed on.
-    for seed in [0u64, 2, 4, 110, 624, 772, 863, 996, 1199, 1736, 1811] {
+    for seed in [0u64, 2, 5, 110, 624, 772, 863, 996, 1199, 1736, 1811] {
         run_seed(seed, sticky_ttl_config())
             .unwrap_or_else(|e| panic!("seed {seed} with the rule: {e}"));
     }
@@ -18146,11 +18148,14 @@ fn a_locker_keeps_its_grant_across_a_seal_and_a_forward_step() {
 /// 76, 98, 106, 113, 202, 318 and 336 were pinned; i1-592's lone test moved
 /// 76, 98, 113 and 318 to no violation: 12, 18, 20 and 43 took their places;
 /// the sim's recall hold, now half the forward timeout as the daemon's, moved
-/// 15, 18 and 202 to no violation: 60, 98 and 130 took their places).
+/// 15, 18 and 202 to no violation: 60, 98 and 130 took their places; plan 46
+/// M1.4 R4 moved 234 to no violation and 20 to a `member_copies_drained` of
+/// the known refused-row class: 76 and 14, the next of seeds 0..599 with the
+/// control failing and the real run clean, took their places).
 #[test]
 fn a_late_renewal_against_a_stale_mirror_is_refused_and_the_naive_successor_violates() {
     use pinned::run_seed;
-    for seed in [20u64, 34, 43, 60, 98, 106, 130, 234] {
+    for seed in [14u64, 34, 43, 60, 98, 106, 130, 76] {
         run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let e = run_seed(seed, fixed_lane(locks_late_stale_mirror_naive_config()))
@@ -18393,10 +18398,12 @@ fn a_successor_restarted_before_its_marker_still_owes_the_floor() {
 /// clock 4 s ahead, a cap counted from the beats' credit ends the floor
 /// about 3 s early and the successor acknowledges writes inside the cut-off
 /// reader's delegation: 209 of 2 000 seeds fail (10 %), none with the
-/// arrival. Three of them are pinned.
+/// arrival. Three of them are pinned (plan 46 M1.4 R4 moved 120 to a clean credited
+/// run: 240, the next of seeds 0..599 with the failure and a clean skewed run, took
+/// its place).
 #[test]
 fn a_credited_arrival_cap_splits_on_the_strict_side() {
-    for seed in [54, 120, 192] {
+    for seed in [54, 240, 192] {
         let e = run_seed(seed, strict_isolated_reader_skewed_credited_config())
             .expect_err("a cap counted from the credit never failed: no control");
         assert!(e.contains("close-to-open violated"), "seed {seed}: {e}");
@@ -26037,12 +26044,13 @@ fn adr58_c5b_a_settle_whose_own_hold_ended_is_routed_once_more_at_its_deadline()
 /// deadline one settle window (FX-3 (c)) instead of ending the settle. 1635:
 /// the root's hold ended, the row waited for its durability (an S3 ship
 /// failed once) past C5's one forward timeout: the plain `Held` takes the
-/// same window. Fails on the parent.
+/// same window (plan 46 M1.4 R4 moved 1635 off that path: 47 is the first
+/// `flex-crash` seed of 0..3,999 that takes it). Fails on the parent.
 #[test]
 fn fx3_settle_and_drop_held_agree_at_the_c5_boundary() {
     let all = "commit+identity+settle+durability+unsettled";
     let (mut ended, mut releasing) = (0u64, 0u64);
-    for seed in [1111u64, 1199, 1635] {
+    for seed in [1111u64, 1199, 47] {
         let r = run_seed(seed, strict(base_config("flex-crash"), all))
             .unwrap_or_else(|e| panic!("flex-crash+{all} seed {seed}: {e}"));
         assert_eq!(r.unsettled_violations, 0, "seed {seed}");
@@ -26058,8 +26066,8 @@ fn fx3_settle_and_drop_held_agree_at_the_c5_boundary() {
             .sum();
         assert!(seed_ended > 0, "seed {seed}: (c) did not fire");
         // Which rule carried the seed: `releasing` (1111, 1199) or the plain
-        // `Held` (1635).
-        assert_eq!(seed_releasing > 0, seed != 1635, "seed {seed}");
+        // `Held` (47).
+        assert_eq!(seed_releasing > 0, seed != 47, "seed {seed}");
         ended += seed_ended;
         releasing += seed_releasing;
     }
@@ -26188,4 +26196,284 @@ fn tfix_o1_a_root_whose_replies_are_held_back_past_its_span_is_no_sequencer_in_t
 #[test]
 fn tfix_o2_a_requester_that_was_the_sequencer_for_three_ms_is_no_sequencer_in_time() {
     tfix_pin(&[("flex-tight+unsettled", 936)]);
+}
+
+/// Re-pin helper for the pins that plan 46 M1.4 R4 (an outage ends a silent
+/// followed stream) moved off their paths. `R4_PIN=<name>` picks the pin's
+/// per-seed check (the body of its test for one seed, with the same asserts);
+/// `R4_SEEDS=a,b,c` checks those seeds, else `AUTHORITY_SIM_START` /
+/// `AUTHORITY_SIM_SEEDS` give a range; `AUTHORITY_SIM_THREADS` threads. One
+/// line per seed: `R4 <name> <seed> OK <note>` or `R4 <name> <seed> NO <why>`.
+#[test]
+#[ignore]
+fn find_r4_repin_seeds() {
+    let name = std::env::var("R4_PIN").expect("R4_PIN");
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(d)
+    };
+    let seeds: Vec<u64> = match std::env::var("R4_SEEDS") {
+        Ok(list) => list.split(',').filter_map(|s| s.trim().parse().ok()).collect(),
+        Err(_) => {
+            let start = env("AUTHORITY_SIM_START", 0);
+            (start..start + env("AUTHORITY_SIM_SEEDS", 300)).collect()
+        }
+    };
+    let threads = env("AUTHORITY_SIM_THREADS", 6).max(1) as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(&seed) = seeds.get(i) else { break };
+                match r4_check(&name, seed) {
+                    Ok(note) => eprintln!("R4 {name} {seed} OK {note}"),
+                    Err(why) => eprintln!(
+                        "R4 {name} {seed} NO {}",
+                        why.lines().next().unwrap_or_default().chars().take(160).collect::<String>()
+                    ),
+                }
+            });
+        }
+    });
+}
+
+fn r4_sum(r: &Report, f: fn(&constellation_authority::Stats) -> u64) -> u64 {
+    r.stats.values().map(f).sum()
+}
+
+fn r4_check(name: &str, seed: u64) -> Result<String, String> {
+    match name {
+        "credited" => {
+            let e = run_seed(seed, strict_isolated_reader_skewed_credited_config())
+                .err()
+                .ok_or("credited run is clean")?;
+            if !e.contains("close-to-open violated") {
+                return Err(format!("other failure: {e}"));
+            }
+            run_seed(seed, strict_isolated_reader_skewed_config())?;
+            Ok(String::new())
+        }
+        "stalemirror" => {
+            run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))?;
+            let e = pinned::run_seed(seed, fixed_lane(locks_late_stale_mirror_naive_config()))
+                .err()
+                .ok_or("naive run is clean")?;
+            if e.contains("mutual exclusion violated") && e.contains("after a late renewal") {
+                Ok(String::new())
+            } else {
+                Err(format!("other failure: {e}"))
+            }
+        }
+        "reroute" => {
+            let cfg = SimConfig {
+                strict_unsettled: true,
+                ..locks_blips_tight_delegated_config()
+            };
+            let r = run_seed(seed, cfg)?;
+            if r.unsettled_violations != 0
+                || r.unsettled_causes
+                    .contains_key(sim::reach::CAUSE_UNDER_ASK_CYCLE)
+            {
+                return Err("unsettled violation".into());
+            }
+            Ok(format!("rerouted {}", r4_sum(&r, |s| s.inbox_link_rerouted)))
+        }
+        "touched" => {
+            let config = SimConfig {
+                root_ignores_touched: true,
+                ..sticky_ttl_config()
+            };
+            let e = run_seed(seed, config).err().ok_or("no failure with the knob")?;
+            if !(e.contains("nonholder_refused_a_designee_ran")
+                || e.contains("refused_and_completed")
+                || e.contains("was refused (Erofs) but completed")
+                || e.contains("acked_implies_committed"))
+            {
+                return Err(format!("other failure: {e}"));
+            }
+            run_seed(seed, sticky_ttl_config())?;
+            Ok(String::new())
+        }
+        "outwait" => {
+            let r = run_seed(seed, strict(long_delegated_config(), "settle"))?;
+            let n = r4_sum(&r, |s| s.settles_held_for_outwait);
+            if n == 0 {
+                return Err("no settle held".into());
+            }
+            Ok(format!("held {n}"))
+        }
+        "holdloss" => {
+            let cfg = [
+                "commit",
+                "identity",
+                "settle",
+                "durability",
+                "unsettled",
+                "holdloss",
+            ]
+            .into_iter()
+            .fold(base_config("flex-tight"), config_variant);
+            let r = run_seed(seed, cfg)?;
+            if r.hold_answers_lost != 1 {
+                return Err(format!("{} answers lost", r.hold_answers_lost));
+            }
+            let n = r4_sum(&r, |s| s.epoch_hold_nudges);
+            let t = r4_sum(&r, |s| s.epoch_hold_reoffers_taken);
+            if n == 0 || t == 0 {
+                return Err(format!("nudges {n} reoffers taken {t}"));
+            }
+            Ok(format!("nudges {n} taken {t}"))
+        }
+        "fx3" => {
+            let all = "commit+identity+settle+durability+unsettled";
+            let r = run_seed(seed, strict(base_config("flex-crash"), all))?;
+            if r.unsettled_violations != 0 {
+                return Err("violation".into());
+            }
+            let ended = r4_sum(&r, |s| s.settle_final_asks_ended_hold);
+            let rel = r4_sum(&r, |s| s.settle_final_asks_releasing);
+            if ended == 0 {
+                return Err("(c) did not fire".into());
+            }
+            Ok(format!("ended {ended} releasing {rel}"))
+        }
+        "lwh" => {
+            let cfg = |release_settle: bool| SimConfig {
+                settle_tagged_writes_at_release: release_settle,
+                ..locks_writer_hold_delegated_unsettled_config()
+            };
+            let e = run_seed(seed, cfg(false))
+                .err()
+                .ok_or("clean without the release settle")?;
+            if !e.contains("held write") {
+                return Err(format!("other failure: {e}"));
+            }
+            run_seed(seed, cfg(true))?;
+            Ok(String::new())
+        }
+        "unheard" => {
+            let r = run_seed(seed, strict(long_delegated_config(), "unsettled"))?;
+            let n = r4_sum(&r, |s| s.settles_not_redirected_unheard);
+            if n == 0 {
+                return Err("not reached".into());
+            }
+            Ok(format!("kept {n}"))
+        }
+        "m03" => {
+            let r = run_seed(seed, flex_tight_config())?;
+            if r.unsettled_violations == 0 {
+                return Err("no EIO with a sequencer reachable".into());
+            }
+            let err = run_seed(seed, strict(flex_tight_config(), "unsettled"))
+                .err()
+                .ok_or("+unsettled passes")?;
+            if err.contains("although a sequencer was reachable") {
+                Ok(format!("violations {}", r.unsettled_violations))
+            } else {
+                Err(format!("other failure: {err}"))
+            }
+        }
+        "relindoubt" => {
+            let cfg = SimConfig {
+                strict_unsettled: true,
+                ..locks_unlinked_blips_config()
+            };
+            let r = run_seed(seed, cfg)?;
+            let left = r.unsettled_isolated
+                + r.unsettled_no_sequencer_in_time
+                + r.unsettled_generation_tail_unreachable
+                + r.unsettled_violations;
+            if left != 0 {
+                return Err("an unsettled EIO is left".into());
+            }
+            let u = r4_sum(&r, |s| s.release_unresolved);
+            if u == 0 {
+                return Err("no unresolved release".into());
+            }
+            Ok(format!(
+                "unresolved {u} renewals {}",
+                r4_sum(&r, |s| s.release_unresolved_renewals)
+            ))
+        }
+        "inbox" => {
+            let r = pinned::run_seed(seed, long_config())?;
+            let multi = r4_sum(&r, |s| s.inbox_multi_batch_withdrawals);
+            if multi == 0 || !r.converged_checked {
+                return Err(format!("multi {multi} converged {}", r.converged_checked));
+            }
+            Ok(format!("multi {multi}"))
+        }
+        "rootgroup" | "rootgroup-acks" => {
+            let label = std::env::var("R4_LABEL").expect("R4_LABEL");
+            r4_root_group(&label, seed, name == "rootgroup-acks")
+        }
+        "sealgap" => {
+            let delay = std::env::var("R4_DELAY")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(SEAL_GAP_DELAY_MS);
+            let cfg = SimConfig {
+                seal_after_read_ms: delay,
+                ..strict(backup_strict_config(), "unsettled")
+            };
+            let r = run_seed(seed, cfg)?;
+            if r4_sum(&r, |s| s.sealed_own_epoch_rewrites) != 0 {
+                return Err("a node wrote its own sealed epoch again".into());
+            }
+            let n = r4_sum(&r, |s| s.sealed_own_early_claims);
+            if n == 0 {
+                return Err("no early re-claim".into());
+            }
+            Ok(format!("delay {delay} early {n}"))
+        }
+        "grant" => {
+            let mut notes = Vec::new();
+            let only = std::env::var("R4_LABEL").unwrap_or_default();
+            for (label, cfg) in [
+                ("blips", locks_unlinked_blips_config()),
+                ("tight", locks_blips_tight_delegated_config()),
+            ] {
+                if !only.is_empty() && only != label {
+                    continue;
+                }
+                let Ok(r) = run_seed(seed, fixed_lane(cfg)) else {
+                    continue;
+                };
+                let w = r4_sum(&r, |s| s.deleg_release_waits);
+                let h = r4_sum(&r, |s| s.lock_returned_in_release);
+                let b = r4_sum(&r, |s| s.deleg_release_wait_bound);
+                let mut t = M14Totals::default();
+                t.add(&r);
+                if w > 0 && h > 0 && b == 0 && t.lost == 0 && t.clients.fenced_ios == 0 {
+                    notes.push(format!("{label} waits {w} returned {h}"));
+                }
+            }
+            if notes.is_empty() {
+                Err("no label reaches it".into())
+            } else {
+                Ok(notes.join("; "))
+            }
+        }
+        _ => Err(format!("unknown pin {name}")),
+    }
+}
+
+fn r4_root_group(label: &str, seed: u64, acks: bool) -> Result<String, String> {
+    if acks {
+        let e = root_group_by_epoch_pin(label, seed, &["commit", "acks-unpersisted"])
+            .err()
+            .ok_or("passed with acks-unpersisted")?;
+        if e.contains("I1 acked_implies_committed") && e.contains("root-group-epoch: backup") {
+            return Ok(String::new());
+        }
+        return Err(format!("other failure: {e}"));
+    }
+    let r = root_group_by_epoch_pin(label, seed, &["commit"])?;
+    if r.root_group_by_epoch_config == 0 || r.root_group_by_epoch_unarchived != 0 {
+        return Err("no answer judged by its epoch's group".into());
+    }
+    Ok(format!("judged {}", r.root_group_by_epoch_config))
 }
