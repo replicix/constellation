@@ -898,14 +898,30 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> bool {
         if self.on_kept_failed(req) {
+            // The last source failed: nothing is outstanding, so the window
+            // can bring nothing, except a slack read still out (it can finish
+            // the fetch from the answers in, `kept_complete`). An abandoned
+            // fetch keeps its window. The end is the window's own (never a
+            // finish), so the attempt ends unacquired and retries paced.
+            if self.bk.kept.as_ref().is_some_and(|k| {
+                k.asked.is_empty()
+                    && !k.abandon
+                    && (k.slack.is_some() || self.cfg.kept_fetch_skipped)
+            }) {
+                self.end_tail_fetch_attempt(now, replica, out);
+            }
             return true;
         }
         let Some(tf) = self.bk.tf.as_mut() else {
             return false;
         };
         if tf.asked.remove(&req).is_some() {
-            // (Not an answer: the attempt waits for its timer.)
+            // Not an answer: the fetch is unproven. With no ask left and no
+            // member being pulled from, the timer can bring nothing: end now.
             tf.unproven = true;
+            if tf.asked.is_empty() && tf.chosen.is_none() {
+                self.end_tail_fetch_attempt(now, replica, out);
+            }
             return true;
         }
         if tf.chosen.as_ref().is_some_and(|c| c.req == req) {
