@@ -1016,7 +1016,12 @@ impl Coop {
                     }
                 }
                 let bytes = data.len() as u64;
+                let write_started = Instant::now();
                 let _ = self.cache.insert(requested, &data, ChunkState::Clean);
+                self.selector
+                    .lock()
+                    .unwrap()
+                    .record_local_write(write_started.elapsed().as_secs_f64() * 1000.0);
                 // These bytes were hashed as they arrived
                 // (`fetch_from_peer`), so the memory tier may have them
                 // without a disk read (plan 38 §2.3). A demand fetch's

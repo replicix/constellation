@@ -9,8 +9,9 @@
 //! (recent misses, hard errors, in-flight queue). A challenger must beat
 //! the incumbent by more than [`HYSTERESIS`] (~20%) before we switch.
 //! Hedging fires when a fetch outlives its predicted P95 first byte
-//! *plus* its predicted body time; at most one hedge per fetch (the
-//! caller enforces the cap).
+//! *plus* its predicted body time *plus* this node's own cache write per
+//! chunk (at most one S3 ETA of it, see [`Selector::hedge_deadline_ms`]);
+//! at most one hedge per fetch (the caller enforces the cap).
 //!
 //! Rendezvous hashing is a composable alternative for "which peer
 //! should hold this chunk" — this module only ranks sources that already
@@ -211,6 +212,13 @@ impl SourceStats {
 pub struct Selector {
     stats: HashMap<SourceId, SourceStats>,
     incumbent: Option<SourceId>,
+    /// What this node's own cache write (create, write, fdatasync, rename)
+    /// costs per fetched chunk: high-EWMA like [`SourceStats::ttfb_p95_ms`],
+    /// 0 until the first write. A fetch races the hedge deadline while the
+    /// workers that poll it also run these writes, so a slow local disk
+    /// stretches a healthy fetch as much as a slow peer does.
+    local_write_ewma_ms: f64,
+    local_write_p95_ms: f64,
 }
 
 impl Selector {
@@ -283,6 +291,19 @@ impl Selector {
             })
     }
 
+    /// A chunk fetched from any source has been written to the local cache
+    /// in `ms` milliseconds.
+    pub fn record_local_write(&mut self, ms: f64) {
+        if self.local_write_p95_ms <= 0.0 {
+            self.local_write_ewma_ms = ms;
+            self.local_write_p95_ms = ms;
+            return;
+        }
+        self.local_write_ewma_ms = ALPHA * ms + (1.0 - ALPHA) * self.local_write_ewma_ms;
+        let high = ms.max(self.local_write_ewma_ms);
+        self.local_write_p95_ms = ALPHA * high * 1.5 + (1.0 - ALPHA) * self.local_write_p95_ms;
+    }
+
     /// Wait this long for the *whole* chunk before firing a hedge.
     ///
     /// The caller races this against a fetch that only resolves once the
@@ -291,7 +312,14 @@ impl Selector {
     /// estimate against an end-to-end outcome. Budgeting the expected
     /// body time too, plus [`HEDGE_SLACK`], makes the hedge mean what
     /// DESIGN.md §7 intends: this source is running late, not merely
-    /// still running.
+    /// still running. The node's own write time per chunk is part of the
+    /// budget too (`record_local_write`): on a disk-bound node the fetches
+    /// share their workers with those writes, and a deadline that only
+    /// knew the network fired on the writer's own stalls. It counts for a
+    /// peer only (an S3 fetch's own write is inside its fetch time) and at
+    /// most one S3 ETA for the chunk, the bound the peer-slot wait uses:
+    /// past that, waiting on our own disk does not beat asking S3, and one
+    /// long stall must not push the deadline past the request timeout.
     pub fn hedge_deadline_ms(&self, id: SourceId, size: u64) -> u64 {
         let s = self.stats(id);
         let goodput = if s.goodput_samples == 0 {
@@ -308,7 +336,11 @@ impl Selector {
             1_000.0
         };
         let first = s.ttfb_p95_ms.max(s.transport_rtt_ms.unwrap_or(0.0));
-        ((first + xfer) * HEDGE_SLACK).max(1.0).ceil() as u64
+        let own_write = match id {
+            SourceId::Peer(_) => self.local_write_p95_ms.min(self.eta_ms(SourceId::S3, size)),
+            SourceId::S3 => 0.0,
+        };
+        ((first + xfer + own_write) * HEDGE_SLACK).max(1.0).ceil() as u64
     }
 
     pub fn begin(&mut self, id: SourceId) {
@@ -499,6 +531,79 @@ mod tests {
         let small = s.hedge_deadline_ms(SourceId::Peer(1), MIB);
         let large = s.hedge_deadline_ms(SourceId::Peer(1), 8 * MIB);
         assert!(large > small, "{large} ms is not later than {small} ms");
+    }
+
+    /// The deadline is 1.5 x (TTFB p95 + body time + this node's own write
+    /// time per chunk). A peer timed at 10 ms TTFB and 4 ms for 4 MiB has a
+    /// 20 ms TTFB stand-in and a 4 ms body, so 36 ms with no writes seen.
+    fn timed_peer() -> Selector {
+        let mut s = Selector::default();
+        s.record_ok(SourceId::Peer(1), 10.0, 4 * MIB, 14.0);
+        s
+    }
+
+    fn near(deadline: u64, expected_ms: f64) -> bool {
+        (deadline as f64 - expected_ms).abs() <= 1.0
+    }
+
+    #[test]
+    fn hedge_deadline_is_the_slack_times_first_byte_body_and_local_write() {
+        let mut s = timed_peer();
+        let none = s.hedge_deadline_ms(SourceId::Peer(1), 4 * MIB);
+        assert!(near(none, 36.0), "no write seen: {none} ms, expected 36");
+        s.record_local_write(40.0);
+        let with = s.hedge_deadline_ms(SourceId::Peer(1), 4 * MIB);
+        assert!(
+            near(with, 96.0),
+            "a 40 ms local write: {with} ms, expected (20 + 4 + 40) x 1.5 = 96"
+        );
+    }
+
+    /// The write term is the same high-EWMA as the TTFB one: a spike lifts
+    /// it, steady writes settle it, and fast writes bring it back down.
+    #[test]
+    fn local_write_p95_follows_the_writes() {
+        let mut s = timed_peer();
+        s.record_local_write(40.0);
+        s.record_local_write(40.0);
+        let steady = s.hedge_deadline_ms(SourceId::Peer(1), 4 * MIB);
+        assert!(near(steady, 103.5), "steady 40 ms writes: {steady} ms");
+        s.record_local_write(400.0);
+        let spiked = s.hedge_deadline_ms(SourceId::Peer(1), 4 * MIB);
+        assert!(spiked > steady + 100, "{spiked} ms after a 400 ms write");
+        for _ in 0..40 {
+            s.record_local_write(1.0);
+        }
+        let quiet = s.hedge_deadline_ms(SourceId::Peer(1), 4 * MIB);
+        assert!(quiet < steady, "{quiet} ms after 40 fast writes");
+    }
+
+    /// One long stall (a 10 s fdatasync) must not push the deadline out of
+    /// reach: the write term adds at most one S3 ETA for the chunk. The S3
+    /// prior is above the 40 ms the other tests feed, so they stay uncapped.
+    #[test]
+    fn the_write_term_is_capped_at_one_s3_eta() {
+        let s3_eta = Selector::default().eta_ms(SourceId::S3, 4 * MIB);
+        assert!(s3_eta > 40.0, "S3 prior ETA {s3_eta} ms for 4 MiB");
+        assert!(Selector::default().eta_ms(SourceId::S3, MIB) > 15.0);
+        let mut s = timed_peer();
+        s.record_local_write(10_000.0);
+        let capped = s.hedge_deadline_ms(SourceId::Peer(1), 4 * MIB);
+        let ceiling = 1.5 * (24.0 + s3_eta);
+        assert!(
+            (capped as f64) <= ceiling + 1.0,
+            "{capped} ms after a 10 s write, ceiling {ceiling}"
+        );
+        assert!(capped as f64 >= ceiling - 1.0, "{capped} ms, cap {ceiling}");
+    }
+
+    /// An S3 fetch's own write is inside its fetch time already.
+    #[test]
+    fn the_write_term_is_not_added_to_an_s3_deadline() {
+        let mut s = Selector::default();
+        let before = s.hedge_deadline_ms(SourceId::S3, 4 * MIB);
+        s.record_local_write(40.0);
+        assert_eq!(s.hedge_deadline_ms(SourceId::S3, 4 * MIB), before);
     }
 
     /// Goodput has to move off its prior, or the transfer term of the

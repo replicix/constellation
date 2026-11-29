@@ -2001,7 +2001,9 @@ invariant 2 forces its op after the delete regardless of what it had seen.
   (S3 and each peer, learned from real transfers), peer RTT (free from QUIC)
   and path type, error rate, queue depth. Pick min predicted
   `ETA = TTFB + size/goodput + penalties`, with ~20% hysteresis and hedged
-  requests (fire next-best after the P95 first-byte estimate). Emergent:
+  requests (fire next-best when the fetch outlasts 1.5 x the expected
+  whole-chunk time: P95 first byte + body time + this node's own cache
+  write time per chunk). Emergent:
   S3-region nodes go direct, remote regions serve each other, cross-ocean
   caches are ignored. All stats in the web UI + `/metrics`.
 
