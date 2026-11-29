@@ -954,17 +954,61 @@ impl DiskCache {
             // Gone or replaced meanwhile: the whole-chunk path sorts out
             // whether the entry still exists.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                self.drop_unreadable(hash, "open failed");
+                return Err(e.into());
+            }
         };
         let mut buf = vec![0u8; len];
         match read_exact_at(&file, &mut buf, start as u64) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e.into()),
+            // The entry is verified and accounted at `size`, and the range
+            // lies within it: a file that ends inside is damaged.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.drop_unreadable(hash, "file shorter than accounted");
+                return Err(CoreError::ShortRead {
+                    hash: hash.to_hex(),
+                    expected: size,
+                    actual: file.metadata().map_or(0, |m| m.len()),
+                });
+            }
+            Err(e) => {
+                self.drop_unreadable(hash, "read failed");
+                return Err(e.into());
+            }
         }
         self.disk_read_bytes
             .fetch_add(len as u64, Ordering::Relaxed);
         Ok(Some(Bytes::from(buf)))
+    }
+
+    /// A verified entry's file could not be read whole: drop a `Clean`
+    /// one (memory and disk, as [`Self::remove`] does for a bad hash) so
+    /// the caller refetches it. A `Dirty` or `Pinned` entry may be the
+    /// only copy and stays, with an error log; the reader gets the error
+    /// either way. The state is re-checked under the lock, so an entry
+    /// re-inserted since the read is judged by what it is now.
+    fn drop_unreadable(&self, hash: &ChunkHash, why: &str) {
+        let mut dropped = Vec::new();
+        let mut st = self.state.lock().unwrap();
+        let Some(state) = st.entries.get(hash).map(|e| e.state) else {
+            return;
+        };
+        if state != ChunkState::Clean {
+            tracing::error!(?hash, ?state, why, "cached chunk unreadable; keeping it, it may be the only copy");
+            return;
+        }
+        if let Some(e) = st.entries.remove(hash) {
+            st.used -= e.size;
+            st.note(*hash, Some(e.state), None);
+        }
+        self.drop_memory(hash, &mut dropped);
+        if let Err(error) = fs::remove_file(self.path_for(hash)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(?hash, %error, "removing the damaged chunk file failed");
+            }
+        }
+        tracing::warn!(?hash, why, "cached chunk unreadable; dropped, to be refetched");
     }
 
     /// Bytes chunk files have been read for, by reads (tests, diagnostics).
@@ -1081,7 +1125,7 @@ impl DiskCache {
         hash: &ChunkHash,
         force_verify: bool,
     ) -> Result<Option<Vec<u8>>, CoreError> {
-        let verified = {
+        let (verified, size) = {
             let mut st = self.state.lock().unwrap();
             if !st.entries.contains_key(hash) {
                 return Ok(None);
@@ -1090,7 +1134,7 @@ impl DiskCache {
             let clock = st.clock;
             let entry = st.entries.get_mut(hash).unwrap();
             entry.atime = clock;
-            entry.verified
+            (entry.verified, entry.size)
         };
         let path = self.path_for(hash);
         let data = loop {
@@ -1116,12 +1160,29 @@ impl DiskCache {
                     self.forget(hash);
                     return Ok(None);
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if verified {
+                        self.drop_unreadable(hash, "read failed");
+                    }
+                    return Err(e.into());
+                }
             }
         };
+        let hashed = force_verify || self.verify == CacheVerify::Always || !verified;
+        // Where no hash follows, the length is the only check left: a
+        // file cut short since it was verified must not be served.
+        let len = data.len() as u64;
+        if !hashed && len < size {
+            self.drop_unreadable(hash, "file shorter than accounted");
+            return Err(CoreError::ShortRead {
+                hash: hash.to_hex(),
+                expected: size,
+                actual: len,
+            });
+        }
         self.disk_read_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        if force_verify || self.verify == CacheVerify::Always || !verified {
+        if hashed {
             if &self.hash(&data) != hash {
                 // Corrupt local copy: drop it, let the caller refetch.
                 self.remove(hash)?;
@@ -2398,6 +2459,137 @@ mod tests {
     fn file_of(dir: &TempDir, h: &ChunkHash) -> PathBuf {
         let hex = h.to_hex();
         dir.path().join(&hex[0..2]).join(&hex[2..4]).join(&hex)
+    }
+
+    // ---- a verified entry whose file was cut short ----
+
+    /// Everything tracing logged inside `f`, as text.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = sink.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn cut(dir: &TempDir, h: &ChunkHash, len: u64) {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(file_of(dir, h))
+            .unwrap();
+        f.set_len(len).unwrap();
+    }
+
+    #[test]
+    fn a_verified_clean_entry_cut_short_is_dropped_and_never_served_by_range() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, _) = oversize_cache(&dir, size);
+        assert_eq!(c.is_verified(&h), Some(true));
+        cut(&dir, &h, (size / 2) as u64);
+        let got = c.get_range(&h, size - 4096, size);
+        assert!(
+            matches!(got, Err(CoreError::ShortRead { .. })),
+            "served or mis-reported: {got:?}"
+        );
+        assert!(!c.contains(&h), "the entry is dropped");
+        assert!(!file_of(&dir, &h).exists(), "and its file");
+        assert_eq!(c.get_range(&h, 0, 4096).unwrap(), None, "now absent");
+    }
+
+    #[test]
+    fn a_verified_clean_entry_cut_short_is_dropped_and_never_served_whole() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 64 << 20)
+            .unwrap()
+            .with_memory_cache(8 << 20);
+        let (h, d) = chunk(5, 1 << 20);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        cut(&dir, &h, 1000);
+        assert!(matches!(c.get_shared(&h), Err(CoreError::ShortRead { .. })));
+        assert!(!c.contains(&h));
+        assert!(!c.in_memory(&h), "nothing short was admitted");
+        assert!(!file_of(&dir, &h).exists());
+        // The unshared reads take the same path.
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        cut(&dir, &h, 1000);
+        assert!(matches!(c.get(&h), Err(CoreError::ShortRead { .. })));
+        assert!(!c.contains(&h));
+    }
+
+    #[test]
+    fn a_dirty_or_pinned_entry_cut_short_is_kept_and_an_error_is_logged() {
+        for state in [ChunkState::Dirty, ChunkState::Pinned] {
+            let dir = TempDir::new().unwrap();
+            let size = 8 << 20;
+            let (c, h, _) = oversize_cache(&dir, size);
+            c.set_state(&h, state);
+            cut(&dir, &h, (size / 2) as u64);
+            let mut got = None;
+            let log = logged(|| got = Some(c.get_range(&h, size - 4096, size)));
+            assert!(
+                matches!(got, Some(Err(CoreError::ShortRead { .. }))),
+                "{state:?}: {got:?}"
+            );
+            assert_eq!(c.state_of(&h), Some(state), "the entry is kept");
+            assert!(file_of(&dir, &h).exists(), "and its file");
+            assert!(log.contains("ERROR"), "{state:?}: no error logged: {log}");
+
+            let (h2, d2) = chunk(6, 1 << 20);
+            c.insert(&h2, &d2, state).unwrap();
+            cut(&dir, &h2, 1000);
+            let mut got = None;
+            let log = logged(|| got = Some(c.get_shared(&h2)));
+            assert!(
+                matches!(got, Some(Err(CoreError::ShortRead { .. }))),
+                "{state:?}: {got:?}"
+            );
+            assert_eq!(c.state_of(&h2), Some(state));
+            assert!(file_of(&dir, &h2).exists());
+            assert!(log.contains("ERROR"), "{state:?}: no error logged: {log}");
+        }
+    }
+
+    #[test]
+    fn a_range_ending_at_the_true_end_of_the_chunk_is_not_short() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, d) = oversize_cache(&dir, size);
+        // Ends exactly at the end; ends past it (clipped); starts at it.
+        assert_eq!(
+            c.get_range(&h, size - 4096, size).unwrap().unwrap(),
+            d[size - 4096..]
+        );
+        assert_eq!(
+            c.get_range(&h, size - 4, size + 4096).unwrap().unwrap(),
+            d[size - 4..]
+        );
+        assert!(c.get_range(&h, size, size + 1).unwrap().unwrap().is_empty());
+        assert_eq!(c.state_of(&h), Some(ChunkState::Clean));
+        assert!(file_of(&dir, &h).exists());
+        // A file cut after the range asked for still serves that range.
+        cut(&dir, &h, (size - 100) as u64);
+        assert_eq!(c.get_range(&h, 0, 4096).unwrap().unwrap(), d[..4096]);
     }
 
     #[test]

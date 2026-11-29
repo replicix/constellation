@@ -406,3 +406,31 @@ fn a_clipped_read_does_not_touch_the_shared_chunk() {
     let twin_back = read(&e, twin.ino, 0, 5000);
     assert_eq!(&*twin_back.contiguous().unwrap(), &data[..5000]);
 }
+
+/// A disk copy this process verified and that was then cut short is
+/// never served (nor read as zeros past the cut): the entry is dropped
+/// and the read falls back to the store for the right bytes.
+#[test]
+fn a_verified_chunk_cut_short_on_disk_is_refetched_from_the_store() {
+    let e = env(false);
+    let (ino, data, hashes) = file(&e);
+    assert_eq!(e.cache.is_verified(&hashes[1]), Some(true));
+    let path = chunk_file(&e, &hashes[1]);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(1000)
+        .unwrap();
+    let got = read(&e, ino, u64::from(CHUNK), 64 * 1024);
+    assert_eq!(
+        &*got.contiguous().unwrap(),
+        &data[CHUNK as usize..CHUNK as usize + 64 * 1024],
+        "short bytes were served"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        u64::from(CHUNK),
+        "refetched whole"
+    );
+}

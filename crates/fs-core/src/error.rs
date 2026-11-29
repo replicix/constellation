@@ -20,6 +20,13 @@ pub enum CoreError {
     #[error("chunk {0} is not in the local cache")]
     NotCached(String),
 
+    #[error("cached chunk {hash} is shorter on disk than accounted: {actual} of {expected} bytes")]
+    ShortRead {
+        hash: String,
+        expected: u64,
+        actual: u64,
+    },
+
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
