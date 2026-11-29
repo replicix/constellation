@@ -72801,6 +72801,65 @@ The same seven configurations `+unsettled`, seeds 0..1999, plain arm, one run, f
 
 Accepted: F 6 (`flex-crash` 1673; `flex-tight` 449, 826, 1422, 1771, 1950; 1002 and 1049 of the earlier eight no longer fail) and F-cl 2 (1631, 1691). Not accepted: 6, down from 26. Class T: 22 of its 24 seeds pass (the two left: `flex-tight` 259, the stale outage mark after a heal outside any epoch, and 1278, a refusal journaled between epochs that commits only by ship); 942 and 637 stay (942: two oracle rules and a product wait, see TFIX; 637: an own-chunk stall); 1096 and 1638 are new in the same class (the schedule shift of R1; see TFIX). By the earlier shapes: routing 13 to 1 (259), refused 5 to 0, ask 3 to 0, inbox 3 to 1 (1278).
 
+### After R7 (2026-11-29, fix `6be2534c` against `60ec7044`): `flex-crash` 637 fixed
+
+`flex-crash` 637 was a product bug in `store-s3`, not a chunk stall. Node 1 restarted at 9552 into its persisted open epoch with its log cursor at 17. A member of an open epoch only
+probes S3 (an 8-wide `SegmentRun`), and the fault list's rule `GET log/ Random(0.24) Timeout` (from 4842) failed some GET of nearly every probe: `run::get_run` fired the
+eight GETs together and returned `Err` if any key before the first `NotFound` failed, discarding the segments that had arrived. A run came back whole 0.76^8 = 11% of the
+time; 24 probes in a row failed, the epoch never closed, nothing was applied (the stream's seq 25..34 buffered behind the gap 17..24), and the op the root had accepted at
+seq 25 waited for node 1's log until its `EIO` at 21629. The cost is general: a node behind by more than a segment under a low random GET error rate makes progress with
+probability (1-p)^width per probe.
+
+The fix (`6be2534c`): `LogStore::get_run_prefix` returns the contiguous segments before the first failed GET together with that GET's error. The prefix travels in the `Err`
+side: `S3Result::SegmentRun(Result<Vec<(Seq, Vec<u8>)>, SegmentRunFailure>)`, `SegmentRunFailure { prefix, error }` (Fable's review of the spec). `Ok` stays a complete run, so
+every reader of "at head" and "S3 answered" (`apply_run`'s `Ok(false)`, the gap check, `after_tail` with its takeover CAS and its epoch close, `note_s3_liveness`'s
+`last_s3_fresh`, `note_epoch_probe`'s "S3 is back") is unchanged and never sees a cut-short run. In `on_job_s3` the `Err` arm applies the prefix as the `Ok` arm does
+(`apply_incoming` per segment, `answer_awaiting_log`), then takes today's error path: an epoch probe finishes its round (the epoch stays open), any other tail fails its job.
+The decision is on `Err` alone, never on the prefix's length; nothing after a failed run issues a gap check or a follow-up probe. `LogStore::get_run`, `CommitChain::get_run`
+and `InboxStore::get_run` stay all-or-error. The daemon's and the sim's `SegmentRun` call `get_run_prefix`; the daemon's hold nudge also runs for a non-empty prefix.
+
+**Fail-before** (tests of the fix run against the behaviour of `60ec7044`):
+- Pin `flex_crash_seed_637_a_node_behind_under_get_timeouts_still_catches_up` (`flex-crash+unsettled` seed 637, plain): on `60ec7044` plus the pin it fails with the same I4
+  ("rid (1,2,2) told EIO unsettled at t=21629 ms although a sequencer was reachable over [18626, 21629] ms: Root(2)"); on the fix it passes.
+- Store unit tests (`run.rs`, `log.rs`, `commits.rs`, `inbox.rs`): the prefix before a failed GET (4 present keys, GET of the third fails: [k0, k1] and the error), a failure
+  between present keys ends the prefix there and never returns the later body, a first-key failure has an empty prefix, a `NotFound` before a failed GET completes the run, a
+  segment that does not open ends the prefix; guards: `LogStore::get_run`, `CommitChain::get_run` and `InboxStore::get_run` still fail whole.
+- Core tests (`core::tests::tail_prefix`, seven): a takeover's cut tail applies [1, 2], issues no `LeaseSwap`, `LeaseCreate`, `SegmentGap` or second probe, ends unacquired and
+  leaves `last_s3_fresh` unchanged; a cut tail with no prefix is today's error; a prefix the stream already applied is skipped, not applied twice; a prefix whose second
+  segment does not decode applies the first; an epoch probe applies the prefix, the epoch stays open, `epoch_s3_down` stays set, no `EpochClose`, upload or request follows; a
+  round's cut tail ships nothing and probes no more; a strict read's tail-to-head is answered `Err`, never `Done`.
+
+**Mutations** (each turns a named test red; run on the fix tree, lib tests debug):
+
+| mutation | red |
+|---|---|
+| core applies an empty prefix instead of the run's | 5 of the 7 `tail_prefix` tests (the two with no prefix to apply stay green) |
+| `get_run_prefix` drops the prefix on error | `get_run_prefix_keeps_the_segments_before_a_failed_get`, `..._never_returns_a_segment_past_the_failed_key`; `flex_crash_seed_637_...` (red, the same I4 as on `60ec7044`) |
+| a prefix run goes to `after_tail` | 5 `tail_prefix` tests (takeover: a CAS goes out; epoch probe: the epoch closes; control: `Done`) |
+| a prefix run counts as fresh in `note_s3_liveness` | `a_takeovers_cut_tail_applies_its_prefix_and_issues_no_cas` |
+| a prefix run counts as success in `note_epoch_probe` | `an_epoch_probe_cut_short_applies_its_prefix_and_leaves_the_epoch_open` |
+| `fetch` returns a body past the failed key | 6 store tests (`log.rs`, `run.rs`) |
+| `CommitChain::get_run` takes the prefix variant | `commits::tests::get_run_is_all_or_error` |
+| `LogStore::get_run` takes the prefix variant | `get_run_prefix_keeps_the_segments_before_a_failed_get` (its all-or-error guard) |
+
+Not tested: a join error (a cancelled GET task) mid-run, which a test cannot provoke; the code path is the failed-GET one.
+
+**Cells** (seven flex configurations `+unsettled`, plain arm, seeds 0..1999, release, `cst-sweep`, fix `6be2534c` against base `60ec7044`, one run, three threads, fresh
+archives): `SWEEP-FAIL ` lines: 13 on the fix, 14 on the base; fix-only 0; base-only 1 (`flex-crash` 637); both 13.
+
+| label | fix | base | fix-only | base-only | both |
+|---|--:|--:|--:|--:|--:|
+| `flex` | 0 | 0 | 0 | 0 | 0 |
+| `flex-crash` | 1 | 2 | 0 | 1 (637) | 1 (1673, class F) |
+| `flex-tight` | 12 | 12 | 0 | 0 | 12 |
+| `flex-backup`, `flex-taker-ahead`, `flex-promiser-restart-step-forward`, `flex-zero` | 0 | 0 | 0 | 0 | 0 |
+
+No cell is worse and there is no fix-only seed, so there is none to diagnose. The 12 `flex-tight` seeds and `flex-crash` 1673 are the After-TFIX set, unchanged.
+
+**Gate** (`standard`, `6be2534c`, tree `70f48242`; this docs commit changes no code): RESULT: PASS. fmt, clippy `-D warnings`, workspace lib tests in debug and in release, the
+authority sim suite (648 passed, 0 failed, the pin included), the 300-seed determinism gate, harness lib tests, the release build and smoke seed 42: every step rc 0, 0 FAILED,
+0 panicked.
+
 ### Exit checklist (plan 46 §6, M1.4 row)
 
 - [x] The hold as a group: `StreamAheadAck`; the hold's answers wait for one member; a one-member epoch's hold is `Final` (steps 1 to 4).
@@ -72811,7 +72870,7 @@ Accepted: F 6 (`flex-crash` 1673; `flex-tight` 449, 826, 1422, 1771, 1950; 1002 
 - [x] DESIGN §4 ("the epoch hold"), `durability-and-failover.md` (the S3-outage row, the one-member epoch final), ADR-40's note, plan 30 §M10's comment at `durable_jseq_cfg`.
 - [x] The "Deleted" table (above) and the baseline table (above).
 - [x] The accepted ceilings recorded (above and plan 46 §12).
-- [ ] The flex I4 ceilings at zero apart from the accepted ceilings: the closing sweep (above) has 10 accepted seeds (F 8, F-cl 2) and **26 not accepted** (classes T and two singletons). After TFIX: 8 accepted (F 6, F-cl 2) and **6 not accepted** (259, 942, 1278, 637, 1096, 1638, "After TFIX" above). **Open.**
+- [ ] The flex I4 ceilings at zero apart from the accepted ceilings (**637 fixed by R7, `6be2534c`: 5 not accepted left, 259, 942, 1278, 1096, 1638, "After R7" above**): the closing sweep (above) has 10 accepted seeds (F 8, F-cl 2) and **26 not accepted** (classes T and two singletons). After TFIX: 8 accepted (F 6, F-cl 2) and **6 not accepted** (259, 942, 1278, 637, 1096, 1638, "After TFIX" above). **Open.**
 - [ ] Fable M1.4 review: **pending** (the supervisor runs it after this step).
 
 ## D5: sweep artefacts repaired, no product work (2026-11-27)
