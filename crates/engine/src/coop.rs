@@ -1909,6 +1909,33 @@ mod tests {
         );
     }
 
+    /// A verified chunk whose file was cut short after it was hashed is
+    /// not sent to a peer: the serve declines and the entry is dropped.
+    #[tokio::test]
+    async fn a_cut_short_chunk_is_declined_and_dropped_not_served() {
+        let (c, dir) = coop();
+        let data = vec![9u8; 4096];
+        let hash = ChunkHash::of(&data);
+        c.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+        assert_eq!(c.cache.is_verified(&hash), Some(true));
+        let hex = hash.to_hex();
+        let path = dir.path().join(&hex[0..2]).join(&hex[2..4]).join(&hex);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(100)
+            .unwrap();
+        let served = c.serve_chunk(hash.0, "peer-a").await;
+        assert!(
+            matches!(served, Err(ChunkDecline::Busy)),
+            "short bytes served or wrong decline: {served:?}"
+        );
+        assert!(!c.cache.contains(&hash), "the entry was kept");
+        assert!(!path.exists());
+        assert_eq!(c.budget.lock().unwrap().global, 0);
+    }
+
     /// Dirty chunks are not durable yet, so serving one would hand a
     /// peer bytes that S3 cannot confirm.
     #[tokio::test]

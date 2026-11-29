@@ -20,8 +20,8 @@ pub enum CoreError {
     #[error("chunk {0} is not in the local cache")]
     NotCached(String),
 
-    #[error("cached chunk {hash} is shorter on disk than accounted: {actual} of {expected} bytes")]
-    ShortRead {
+    #[error("cached chunk {hash} has a different length on disk than accounted: {actual} bytes, accounted {expected}")]
+    WrongLength {
         hash: String,
         expected: u64,
         actual: u64,

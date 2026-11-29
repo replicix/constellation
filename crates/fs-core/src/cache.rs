@@ -92,6 +92,24 @@ struct Entry {
     /// directory sync is still running, and that commit must only ever
     /// undo its own entry.
     id: u64,
+    /// An unreadable-file error was logged for this (Dirty) entry: later
+    /// reads of it fail the same way, and one log line per read is a
+    /// flood under load.
+    damage_logged: bool,
+}
+
+/// `EIO` on every Unix: the one errno a read reports for a damaged
+/// medium, as opposed to a resource limit (`EMFILE`, `ENFILE`, `ENOMEM`)
+/// or a permission that says nothing about the file's content.
+const EIO: i32 = 5;
+
+/// An error that says the file's content or medium is bad, so that
+/// dropping the entry and refetching is right. Resource exhaustion under
+/// load must not evict hot chunks and start a refetch storm.
+fn is_damage(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::UnexpectedEof
+        || e.kind() == std::io::ErrorKind::InvalidData
+        || e.raw_os_error() == Some(EIO)
 }
 
 /// When a disk read re-verifies the chunk file it just read
@@ -648,6 +666,7 @@ impl DiskCache {
                             s3_proven: false,
                             merges: 0,
                             id: self.next_entry_id.fetch_add(1, Ordering::Relaxed),
+                            damage_logged: false,
                         },
                     );
                     st.note(hash, None, Some(ChunkState::Clean));
@@ -929,7 +948,7 @@ impl DiskCache {
         start: usize,
         end: usize,
     ) -> Result<Option<Bytes>, CoreError> {
-        let size = {
+        let (size, id) = {
             let mut st = self.state.lock().unwrap();
             st.clock += 1;
             let clock = st.clock;
@@ -939,7 +958,7 @@ impl DiskCache {
                         && !self.memory.as_ref().is_some_and(|m| m.admits(entry.size)) =>
                 {
                     entry.atime = clock;
-                    entry.size
+                    (entry.size, entry.id)
                 }
                 _ => return Ok(None),
             }
@@ -955,7 +974,9 @@ impl DiskCache {
             // whether the entry still exists.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
-                self.drop_unreadable(hash, "open failed");
+                if is_damage(&e) {
+                    self.drop_unreadable(hash, id, "open failed");
+                }
                 return Err(e.into());
             }
         };
@@ -965,15 +986,18 @@ impl DiskCache {
             // The entry is verified and accounted at `size`, and the range
             // lies within it: a file that ends inside is damaged.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                self.drop_unreadable(hash, "file shorter than accounted");
-                return Err(CoreError::ShortRead {
+                self.drop_unreadable(hash, id, "file shorter than accounted");
+                return Err(CoreError::WrongLength {
                     hash: hash.to_hex(),
                     expected: size,
+                    // A diagnostic only: 0 if the stat itself fails.
                     actual: file.metadata().map_or(0, |m| m.len()),
                 });
             }
             Err(e) => {
-                self.drop_unreadable(hash, "read failed");
+                if is_damage(&e) {
+                    self.drop_unreadable(hash, id, "read failed");
+                }
                 return Err(e.into());
             }
         }
@@ -982,25 +1006,33 @@ impl DiskCache {
         Ok(Some(Bytes::from(buf)))
     }
 
-    /// A verified entry's file could not be read whole: drop a `Clean`
-    /// one (memory and disk, as [`Self::remove`] does for a bad hash) so
-    /// the caller refetches it. A `Dirty` or `Pinned` entry may be the
-    /// only copy and stays, with an error log; the reader gets the error
-    /// either way. The state is re-checked under the lock, so an entry
-    /// re-inserted since the read is judged by what it is now.
-    fn drop_unreadable(&self, hash: &ChunkHash, why: &str) {
+    /// A verified entry's file is damaged (shorter or longer than
+    /// accounted, or a read said so): drop the entry (memory and disk, as
+    /// [`Self::remove`] does for a bad hash) so the caller refetches it.
+    /// `id` is the entry the failed read saw: an entry created again
+    /// since is a different file and is left alone.
+    ///
+    /// Only `Dirty` stays, with an error log (once per entry): it may be
+    /// the only copy until it is uploaded, and the upload pass hashes the
+    /// file and sorts it out. `Pinned` is dropped like `Clean`: it is
+    /// never the only copy (a pin is set on a `Clean` entry or on a chunk
+    /// fetched from a peer or S3, and a `Dirty` entry becomes `Clean`,
+    /// not `Pinned`, once uploaded), and keeping a damaged one would fail
+    /// every read of it, and nothing would repair it, until a restart.
+    fn drop_unreadable(&self, hash: &ChunkHash, id: u64, why: &str) {
         let mut dropped = Vec::new();
         let mut st = self.state.lock().unwrap();
-        let Some(state) = st.entries.get(hash).map(|e| e.state) else {
+        let Some(entry) = st.entries.get_mut(hash).filter(|e| e.id == id) else {
             return;
         };
-        if state != ChunkState::Clean {
-            tracing::error!(
-                ?hash,
-                ?state,
-                why,
-                "cached chunk unreadable; keeping it, it may be the only copy"
-            );
+        if entry.state == ChunkState::Dirty {
+            if !std::mem::replace(&mut entry.damage_logged, true) {
+                tracing::error!(
+                    ?hash,
+                    why,
+                    "cached chunk unreadable; keeping it, it is not uploaded yet"
+                );
+            }
             return;
         }
         if let Some(e) = st.entries.remove(hash) {
@@ -1134,7 +1166,7 @@ impl DiskCache {
         hash: &ChunkHash,
         force_verify: bool,
     ) -> Result<Option<Vec<u8>>, CoreError> {
-        let (verified, size) = {
+        let (verified, size, id) = {
             let mut st = self.state.lock().unwrap();
             if !st.entries.contains_key(hash) {
                 return Ok(None);
@@ -1143,7 +1175,7 @@ impl DiskCache {
             let clock = st.clock;
             let entry = st.entries.get_mut(hash).unwrap();
             entry.atime = clock;
-            (entry.verified, entry.size)
+            (entry.verified, entry.size, entry.id)
         };
         let path = self.path_for(hash);
         let data = loop {
@@ -1170,8 +1202,8 @@ impl DiskCache {
                     return Ok(None);
                 }
                 Err(e) => {
-                    if verified {
-                        self.drop_unreadable(hash, "read failed");
+                    if verified && is_damage(&e) {
+                        self.drop_unreadable(hash, id, "read failed");
                     }
                     return Err(e.into());
                 }
@@ -1179,11 +1211,12 @@ impl DiskCache {
         };
         let hashed = force_verify || self.verify == CacheVerify::Always || !verified;
         // Where no hash follows, the length is the only check left: a
-        // file cut short since it was verified must not be served.
+        // file that changed length since it was verified (cut short, or
+        // grown) must not be served, nor admitted to memory.
         let len = data.len() as u64;
-        if !hashed && len < size {
-            self.drop_unreadable(hash, "file shorter than accounted");
-            return Err(CoreError::ShortRead {
+        if !hashed && len != size {
+            self.drop_unreadable(hash, id, "file length differs from accounted");
+            return Err(CoreError::WrongLength {
                 hash: hash.to_hex(),
                 expected: size,
                 actual: len,
@@ -1320,6 +1353,7 @@ impl DiskCache {
                     s3_proven: false,
                     merges: 0,
                     id: created,
+                    damage_logged: false,
                 },
             );
             st.note(*hash, None, Some(state));
@@ -2518,7 +2552,7 @@ mod tests {
         cut(&dir, &h, (size / 2) as u64);
         let got = c.get_range(&h, size - 4096, size);
         assert!(
-            matches!(got, Err(CoreError::ShortRead { .. })),
+            matches!(got, Err(CoreError::WrongLength { .. })),
             "served or mis-reported: {got:?}"
         );
         assert!(!c.contains(&h), "the entry is dropped");
@@ -2535,48 +2569,127 @@ mod tests {
         let (h, d) = chunk(5, 1 << 20);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
         cut(&dir, &h, 1000);
-        assert!(matches!(c.get_shared(&h), Err(CoreError::ShortRead { .. })));
+        assert!(matches!(c.get_shared(&h), Err(CoreError::WrongLength { .. })));
         assert!(!c.contains(&h));
         assert!(!c.in_memory(&h), "nothing short was admitted");
         assert!(!file_of(&dir, &h).exists());
         // The unshared reads take the same path.
         c.insert(&h, &d, ChunkState::Clean).unwrap();
         cut(&dir, &h, 1000);
-        assert!(matches!(c.get(&h), Err(CoreError::ShortRead { .. })));
+        assert!(matches!(c.get(&h), Err(CoreError::WrongLength { .. })));
         assert!(!c.contains(&h));
     }
 
     #[test]
-    fn a_dirty_or_pinned_entry_cut_short_is_kept_and_an_error_is_logged() {
-        for state in [ChunkState::Dirty, ChunkState::Pinned] {
-            let dir = TempDir::new().unwrap();
-            let size = 8 << 20;
-            let (c, h, _) = oversize_cache(&dir, size);
-            c.set_state(&h, state);
-            cut(&dir, &h, (size / 2) as u64);
-            let mut got = None;
-            let log = logged(|| got = Some(c.get_range(&h, size - 4096, size)));
-            assert!(
-                matches!(got, Some(Err(CoreError::ShortRead { .. }))),
-                "{state:?}: {got:?}"
-            );
-            assert_eq!(c.state_of(&h), Some(state), "the entry is kept");
-            assert!(file_of(&dir, &h).exists(), "and its file");
-            assert!(log.contains("ERROR"), "{state:?}: no error logged: {log}");
-
-            let (h2, d2) = chunk(6, 1 << 20);
-            c.insert(&h2, &d2, state).unwrap();
-            cut(&dir, &h2, 1000);
-            let mut got = None;
-            let log = logged(|| got = Some(c.get_shared(&h2)));
-            assert!(
-                matches!(got, Some(Err(CoreError::ShortRead { .. }))),
-                "{state:?}: {got:?}"
-            );
-            assert_eq!(c.state_of(&h2), Some(state));
-            assert!(file_of(&dir, &h2).exists());
-            assert!(log.contains("ERROR"), "{state:?}: no error logged: {log}");
+    fn a_dirty_entry_cut_short_is_kept_and_an_error_is_logged_once() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, _) = oversize_cache(&dir, size);
+        c.set_state(&h, ChunkState::Dirty);
+        cut(&dir, &h, (size / 2) as u64);
+        let mut got = Vec::new();
+        let log = logged(|| {
+            // Three reads, two paths: one log line for the entry.
+            got.push(c.get_range(&h, size - 4096, size).map(|_| ()));
+            got.push(c.get_range(&h, size - 4096, size).map(|_| ()));
+            got.push(c.get_shared(&h).map(|_| ()));
+        });
+        assert_eq!(got.len(), 3);
+        for r in &got {
+            assert!(matches!(r, Err(CoreError::WrongLength { .. })), "{r:?}");
         }
+        assert_eq!(c.state_of(&h), Some(ChunkState::Dirty), "the entry is kept");
+        assert!(file_of(&dir, &h).exists(), "and its file");
+        assert_eq!(log.matches("ERROR").count(), 1, "log: {log}");
+
+        // A small chunk, through the whole-file read.
+        let (h2, d2) = chunk(6, 1 << 20);
+        c.insert(&h2, &d2, ChunkState::Dirty).unwrap();
+        cut(&dir, &h2, 1000);
+        let mut got = None;
+        let log = logged(|| got = Some(c.get_shared(&h2)));
+        assert!(matches!(got, Some(Err(CoreError::WrongLength { .. }))));
+        assert_eq!(c.state_of(&h2), Some(ChunkState::Dirty));
+        assert!(file_of(&dir, &h2).exists());
+        assert!(log.contains("ERROR"), "no error logged: {log}");
+    }
+
+    /// A pin is set on a Clean entry or on a chunk fetched from a peer or
+    /// S3, so it is never the only copy: a damaged one is dropped, and
+    /// the next fill puts a whole file back.
+    #[test]
+    fn a_pinned_entry_cut_short_is_dropped_and_can_be_filled_again() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, d) = oversize_cache(&dir, size);
+        c.set_state(&h, ChunkState::Pinned);
+        cut(&dir, &h, (size / 2) as u64);
+        let got = c.get_range(&h, size - 4096, size);
+        assert!(matches!(got, Err(CoreError::WrongLength { .. })), "{got:?}");
+        assert!(!c.contains(&h));
+        assert!(!file_of(&dir, &h).exists());
+        c.insert(&h, &d, ChunkState::Pinned).unwrap();
+        assert_eq!(c.state_of(&h), Some(ChunkState::Pinned));
+        assert_eq!(
+            c.get_range(&h, size - 4096, size).unwrap().unwrap(),
+            d[size - 4096..]
+        );
+    }
+
+    #[test]
+    fn a_verified_entry_that_grew_is_not_served_nor_admitted() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 64 << 20)
+            .unwrap()
+            .with_memory_cache(8 << 20);
+        let (h, d) = chunk(5, 1 << 20);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(file_of(&dir, &h))
+            .unwrap();
+        f.write_all(b"tail").unwrap();
+        drop(f);
+        let got = c.get_shared(&h);
+        assert!(matches!(got, Err(CoreError::WrongLength { .. })), "{got:?}");
+        assert!(!c.in_memory(&h), "the longer file was admitted");
+        assert!(!c.contains(&h));
+    }
+
+    #[test]
+    fn only_damage_errors_drop_an_entry() {
+        for (errno, damage) in [(5, true), (24, false), (23, false), (12, false), (13, false)] {
+            assert_eq!(is_damage(&std::io::Error::from_raw_os_error(errno)), damage);
+        }
+        assert!(is_damage(&std::io::ErrorKind::UnexpectedEof.into()));
+        // A read error that is no damage (a directory where the file
+        // should be: EISDIR) is reported and the entry stays.
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, _) = oversize_cache(&dir, size);
+        let path = file_of(&dir, &h);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(c.get_range(&h, 0, 4096).is_err());
+        assert!(c.get(&h).is_err());
+        assert!(c.contains(&h), "a non-damage error dropped the entry");
+    }
+
+    #[test]
+    fn an_entry_created_again_is_not_dropped_for_the_old_ones_damage() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 64 << 20).unwrap();
+        let (h, d) = chunk(5, 4096);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        let old = c.state.lock().unwrap().entries[&h].id;
+        c.remove(&h).unwrap();
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.drop_unreadable(&h, old, "stale");
+        assert!(c.contains(&h));
+        assert!(file_of(&dir, &h).exists());
+        let new = c.state.lock().unwrap().entries[&h].id;
+        c.drop_unreadable(&h, new, "current");
+        assert!(!c.contains(&h));
     }
 
     #[test]
