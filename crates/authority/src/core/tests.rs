@@ -63188,6 +63188,89 @@ mod c1_tail_fetch {
             assert!(h.core.bk.tf.is_none(), "{what}: the attempt ended");
         }
     }
+
+    // ---- plan 46 M1.4 R6: the plain fetch ends when no source can answer ----
+
+    fn failed(h: &mut Harness, to: NodeId, req: OpId) -> Vec<Action> {
+        h.step(Event::PeerFailed {
+            req,
+            to,
+            outage: true,
+        })
+    }
+
+    /// The attempt ended in the step that gave `out`: its window cancelled,
+    /// the acquisition ended unacquired, no claim, no tail counted as fetched or
+    /// proved empty, nothing of a new attempt started before the retry, and
+    /// the window's own timer brings nothing.
+    fn ended_unacquired(h: &mut Harness, out: &[Action], window: TimerId) {
+        assert!(
+            h.core.bk.tf.is_none() && h.core.bk.tf_round.is_none(),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::CancelTimer { id } if *id == window)),
+            "the window is cancelled: {out:?}"
+        );
+        assert!(h.core.job().is_none(), "unacquired: {out:?}");
+        assert!(no_cas(out), "{out:?}");
+        assert!(sends(out).is_empty(), "{out:?}");
+        assert!(
+            s3_ops(out)
+                .iter()
+                .all(|(_, r)| !matches!(r, S3Op::LeaseGet | S3Op::SegmentRun { .. })),
+            "{out:?}"
+        );
+        assert_eq!(h.core.stats.tail_fetch_proved_empty, 0);
+        assert_eq!(h.core.stats.tail_fetches, 0);
+        let later = h.step(Event::Timer { id: window });
+        assert!(
+            sends(&later).is_empty() && s3_ops(&later).is_empty(),
+            "{later:?}"
+        );
+    }
+
+    /// R6: every ask of the attempt failed: it ends in that step, not at its
+    /// window (a window with nothing outstanding brings nothing), unproven and
+    /// unacquired. One ask still out: it waits. A late answer of a failed ask
+    /// is ignored.
+    #[test]
+    fn a_claim_whose_every_ask_failed_ends_its_attempt_at_once() {
+        let h0 = Harness::new(3);
+        let lease = expired(&h0, vec![2]);
+        let (mut h, out) = claimant(3, &lease);
+        let asked = seal_tails(&out);
+        assert_eq!(asked.len(), 2);
+        let window = timers(&out, TimerKind::JobRequestTimeout)[0];
+        let first = failed(&mut h, asked[0].0, asked[0].1);
+        assert!(h.core.bk.tf.is_some(), "one ask is out: {first:?}");
+        assert!(h.core.job().is_some());
+        let last = failed(&mut h, asked[1].0, asked[1].1);
+        ended_unacquired(&mut h, &last, window);
+        let late = h.step(refusal(asked[0].0, asked[0].1, 1, true));
+        assert!(
+            sends(&late).is_empty() && s3_ops(&late).is_empty(),
+            "{late:?}"
+        );
+        assert!(h.core.bk.tf.is_none());
+    }
+
+    /// R6: one source proved it holds nothing and the other failed: the
+    /// attempt ends unacquired at the failure, and is never proved empty (the
+    /// failed source may hold rows).
+    #[test]
+    fn a_claim_with_an_empty_answer_and_a_failed_ask_ends_unproven() {
+        let h0 = Harness::new(3);
+        let lease = expired(&h0, vec![2]);
+        let (mut h, out) = claimant(3, &lease);
+        let asked = seal_tails(&out);
+        let window = timers(&out, TimerKind::JobRequestTimeout)[0];
+        let first = h.step(refusal(asked[0].0, asked[0].1, 1, true));
+        assert!(h.core.bk.tf.is_some() && no_cas(&first), "{first:?}");
+        let last = failed(&mut h, asked[1].0, asked[1].1);
+        ended_unacquired(&mut h, &last, window);
+    }
 }
 
 /// Plan 43 C1-2: the class at journal time, carried with every answer.
@@ -78678,6 +78761,241 @@ mod kept_fetch {
         assert_eq!(
             got,
             vec![(1, 1, true), (2, 4, false), (7, 8, false), (9, 9, true)]
+        );
+    }
+
+    // ---- plan 46 M1.4 R6: the fetch ends when no source can answer ----
+
+    /// A claimant (node 3) of `fenced()` with no promise check (the fetch
+    /// reads the slack itself): the outputs of the lease read's answer, the
+    /// asks, the window and the slack read. (A control acquisition: no client
+    /// op waits, so the retry timer an op would be given is not shown.)
+    fn start_op(roster: &[NodeId], slack: u32) -> (Harness, Vec<Action>) {
+        start(3, &fenced(), roster, slack, false)
+    }
+
+    fn slack_op(out: &[Action]) -> OpId {
+        s3_ops(out)
+            .into_iter()
+            .find(|(_, r)| matches!(r, S3Op::HeartbeatRead))
+            .map(|(o, _)| o)
+            .expect("the fetch reads the slack")
+    }
+
+    fn slack_arrives(h: &mut Harness, op: OpId) -> Vec<Action> {
+        h.step(Event::S3 {
+            op,
+            result: S3Result::Heartbeats(Ok(Vec::new())),
+        })
+    }
+
+    fn window_of(out: &[Action]) -> TimerId {
+        timers(out, TimerKind::JobRequestTimeout)[0]
+    }
+
+    fn peer_failed(h: &mut Harness, to: NodeId, req: OpId) -> Vec<Action> {
+        h.step(Event::PeerFailed {
+            req,
+            to,
+            outage: true,
+        })
+    }
+
+    fn started_nothing(out: &[Action]) -> bool {
+        sends(out).is_empty()
+            && s3_ops(out)
+                .iter()
+                .all(|(_, r)| !matches!(r, S3Op::LeaseGet | S3Op::LeaseSwap { .. }))
+    }
+
+    /// The attempt ended in the step that gave `out`: nothing of the fetch
+    /// is left, its window is cancelled, the acquisition ended unacquired,
+    /// nothing of a new attempt (no read, ask or CAS) started, and the
+    /// window's own timer, were it to fire, brings nothing.
+    fn assert_ended(h: &mut Harness, out: &[Action], window: TimerId) {
+        assert!(h.core.bk.kept.is_none(), "the fetch is gone: {out:?}");
+        assert!(h.core.bk.tf.is_none() && h.core.bk.tf_round.is_none());
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::CancelTimer { id } if *id == window)),
+            "the window is cancelled: {out:?}"
+        );
+        assert!(started_nothing(out), "{out:?}");
+        assert!(h.core.job().is_none(), "unacquired: {out:?}");
+        let later = h.step(Event::Timer { id: window });
+        assert!(started_nothing(&later), "{later:?}");
+    }
+
+    /// R6: every ask of the one source failed (an outage), the slack is
+    /// known: the attempt ends in that step, not at the window's end. With one
+    /// of its two asks still out it waits. A late answer of a failed ask
+    /// is ignored.
+    #[test]
+    fn a_kept_fetch_whose_every_ask_failed_ends_at_once() {
+        let (mut h, out) = start_op(&[1, 2, 3], 1);
+        let a = asks(&out);
+        assert_eq!(a.len(), 2, "one source, two epochs: {out:?}");
+        let window = window_of(&out);
+        let hb = slack_op(&out);
+        slack_arrives(&mut h, hb);
+        assert!(h.core.bk.kept.as_ref().expect("fetching").slack.is_some());
+        let first = peer_failed(&mut h, a[0].0, a[0].1);
+        assert!(h.core.bk.kept.is_some(), "one ask is still out: {first:?}");
+        assert!(h.core.job().is_some());
+        let last = peer_failed(&mut h, a[1].0, a[1].1);
+        assert_ended(&mut h, &last, window);
+        let late = h.step(answer_at(a[0].0, a[0].1, a[0].2, rows(1), vec![vec![1, 2]]));
+        assert!(started_nothing(&late), "{late:?}");
+        assert!(h.core.bk.kept.is_none() && cas(&late).is_none());
+        assert_eq!(h.core.stats.kept_rows_carried, 0);
+    }
+
+    /// R6, the guards: two sources, one fails every ask: still waiting for
+    /// the other. One answered and the other failed: the attempt ends, and no
+    /// claim is made on the answers in (that is the window's, `kept_finish`'s,
+    /// not the early end's).
+    #[test]
+    fn a_kept_fetch_waits_for_a_source_that_can_still_answer() {
+        let (mut h, out) = start_op(&[1, 2, 3, 4], 1);
+        let a = asks(&out);
+        assert_eq!(a.len(), 4, "{out:?}");
+        let hb = slack_op(&out);
+        slack_arrives(&mut h, hb);
+        let from_2: Vec<_> = a.iter().filter(|x| x.0 == 2).collect();
+        assert_eq!(from_2.len(), 2);
+        let mut outs = Vec::new();
+        for (n, req, _) in &from_2 {
+            outs.extend(peer_failed(&mut h, *n, *req));
+        }
+        assert!(
+            h.core.bk.kept.as_ref().is_some_and(|k| !k.asked.is_empty()),
+            "node 4's asks are out: {outs:?}"
+        );
+        assert!(h.core.job().is_some() && cas(&outs).is_none());
+        // Node 4 answers both, naming node 2 (which failed): not complete.
+        let mut outs = Vec::new();
+        outs.extend(answer_all(&mut h, &a, 4, 1, rows(1), vec![vec![1, 2, 4]]));
+        assert!(h.core.bk.kept.is_some() && cas(&outs).is_none());
+        assert!(h.core.job().is_some());
+        // The same shape with the failures last: node 2's second ask is the
+        // last one out.
+        let (mut h, out) = start_op(&[1, 2, 3, 4], 1);
+        let a = asks(&out);
+        let hb = slack_op(&out);
+        slack_arrives(&mut h, hb);
+        let from_2: Vec<_> = a.iter().filter(|x| x.0 == 2).collect();
+        let first_fail = peer_failed(&mut h, from_2[0].0, from_2[0].1);
+        let answered = answer_all(&mut h, &a, 4, 1, rows(1), vec![vec![1, 2, 4]]);
+        assert!(h.core.bk.kept.is_some(), "node 2's second ask is out");
+        assert!(cas(&first_fail).is_none() && cas(&answered).is_none());
+        // (An answer re-arms the window: it is the fetch's current one that
+        // the end cancels.)
+        let window2 = h
+            .core
+            .bk
+            .kept
+            .as_ref()
+            .and_then(|k| k.timer)
+            .expect("armed");
+        let last = peer_failed(&mut h, from_2[1].0, from_2[1].1);
+        assert_ended(&mut h, &last, window2);
+        assert!(cas(&last).is_none(), "no claim on the answers in: {last:?}");
+        assert_eq!(h.core.stats.kept_rows_carried, 0);
+    }
+
+    /// R6, the slack guard: no ask can answer, but the slack read is still
+    /// out, and a fetch that has answers in can complete on it (its R2). The
+    /// fetch waits; the read's arrival completes the claim.
+    #[test]
+    fn a_kept_fetch_with_its_slack_read_out_waits_for_it() {
+        let (mut h, out) = start_op(&[1, 2, 3, 4], 0);
+        let a = asks(&out);
+        assert_eq!(a.len(), 4, "{out:?}");
+        let hb = slack_op(&out);
+        // Everything but the slack read is answered by the bucket.
+        let mut won = None;
+        let mut rest = Vec::new();
+        for (op, req) in s3_ops(&out)
+            .into_iter()
+            .map(|(o, r)| (o, r.clone()))
+            .collect::<Vec<_>>()
+        {
+            if op != hb {
+                let result = answer_from_bucket(&req, &fenced(), &mut won);
+                rest.extend(h.step(Event::S3 { op, result }));
+            }
+        }
+        // Node 4 answers both asks and names only itself; node 2 fails both.
+        answer_all(&mut h, &a, 4, 1, rows(1), vec![vec![4]]);
+        let mut outs = Vec::new();
+        for (n, req, _) in a.iter().filter(|x| x.0 == 2) {
+            outs.extend(peer_failed(&mut h, *n, *req));
+        }
+        let k = h.core.bk.kept.as_ref().expect("still fetching");
+        assert!(k.asked.is_empty() && k.slack.is_none());
+        assert!(h.core.job().is_some(), "{outs:?}");
+        let out = slack_arrives(&mut h, hb);
+        rest.extend(out);
+        let written = finish(&mut h, rest, &fenced());
+        assert!(written.is_some(), "the slack read completed the claim");
+    }
+
+    /// R6, the slack guard when the read brings nothing to finish with: every
+    /// ask failed, no answer in, the slack read out: the fetch waits; the
+    /// read's arrival leaves it to the window, which ends the attempt as it
+    /// did before.
+    #[test]
+    fn a_kept_fetch_with_no_answer_and_its_slack_read_out_leaves_it_to_the_window() {
+        let (mut h, out) = start_op(&[1, 2, 3], 1);
+        let a = asks(&out);
+        let window = window_of(&out);
+        let hb = slack_op(&out);
+        let mut outs = Vec::new();
+        for (n, req, _) in &a {
+            outs.extend(peer_failed(&mut h, *n, *req));
+        }
+        assert!(h.core.bk.kept.is_some(), "waits for the slack: {outs:?}");
+        assert!(h.core.job().is_some());
+        let arrived = slack_arrives(&mut h, hb);
+        assert!(h.core.bk.kept.is_some(), "no answer to finish with");
+        assert!(cas(&arrived).is_none());
+        h.advance(h.core.cfg.backup_takeover_ms);
+        let out = h.step(Event::Timer { id: window });
+        assert!(h.core.bk.kept.is_none(), "the window ended it: {out:?}");
+        assert!(h.core.job().is_none());
+    }
+
+    /// R6: an abandoned fetch keeps its window (the window completes it with
+    /// what answered once this node's copy is in; it does not end early). The
+    /// flag is set on the fetch directly (the control path needs the claim's
+    /// group wait, which this test does not build).
+    #[test]
+    fn an_abandoned_kept_fetch_keeps_its_window() {
+        let (mut h, out) = start_op(&[1, 2, 3], 1);
+        let a = asks(&out);
+        let window = window_of(&out);
+        let hb = slack_op(&out);
+        slack_arrives(&mut h, hb);
+        h.core.bk.kept.as_mut().expect("fetching").abandon = true;
+        let mut outs = Vec::new();
+        for (n, req, _) in &a {
+            outs.extend(peer_failed(&mut h, *n, *req));
+        }
+        assert!(h.core.bk.kept.is_some(), "waits for the window: {outs:?}");
+        assert!(h.core.job().is_some());
+        // The window completes it with what answered (this node's own copy
+        // is in): the claim goes on to the tail read.
+        h.advance(h.core.cfg.backup_takeover_ms);
+        let out = h.step(Event::Timer { id: window });
+        assert!(
+            h.core.bk.kept.is_none() && h.core.job().is_some(),
+            "{out:?}"
+        );
+        assert!(
+            s3_ops(&out)
+                .iter()
+                .any(|(_, r)| matches!(r, S3Op::SegmentRun { .. })),
+            "{out:?}"
         );
     }
 }

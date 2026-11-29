@@ -14236,6 +14236,20 @@ fn flex_crash_seed_1017_no_first_sight_is_credited_while_the_requesters_s3_is_cu
     });
 }
 
+/// R6 (plan 46 M1.4, `flex-tight+unsettled` 942): a claim whose tail asks all
+/// failed in the 12 500 outage waited out its whole 1.5 s window, past the
+/// outage's end and the requester's deadline. Every ask having failed, the
+/// window can bring nothing: the attempt ends at once and the retry takes the
+/// lease in time. Fails before: the answer came after the deadline (the
+/// margin with the fix alone is thin, 32 ms; the core test
+/// `a_kept_fetch_whose_every_ask_failed_ends_at_once` is the pin that does
+/// not depend on this schedule).
+#[test]
+fn flex_tight_unsettled_seed_942_a_claim_does_not_wait_out_a_window_nothing_can_answer() {
+    let cfg = config_variant(base_config("flex-tight"), "unsettled");
+    run_seed(942, cfg).unwrap_or_else(|e| panic!("flex-tight+unsettled 942: {e}"));
+}
+
 /// FX-5, S1 (option B): the lost answer of class S through the sim's own
 /// wiring. `+holdloss` loses the first answer that hands an epoch hold over
 /// (the giver has recorded the give; the requester never hears of it), on
