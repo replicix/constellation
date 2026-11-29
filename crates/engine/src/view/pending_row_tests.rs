@@ -996,6 +996,48 @@ fn a_dirty_entry_with_no_row_does_not_stop_another_inode_enrolling() {
     e.assert_manifest_in_s3(ino);
 }
 
+/// The sync rule composed with the enrolment rule: a peer's copy is
+/// `Clean`, unsynced and not S3-proven, so writing the same bytes still
+/// enrols a row and inserts `Dirty`, and that insert must rewrite the
+/// file synced (the row never rests on the unsynced peer copy).
+#[test]
+fn writing_the_bytes_of_an_unsynced_peer_copy_syncs_the_file_under_the_row() {
+    let e = env();
+    let data = chunk(b'U');
+    let hash = ChunkHash::of(&data);
+    e.cache.hold_sync(true);
+    e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+    assert_eq!(
+        e.cache.is_synced(&hash),
+        Some(false),
+        "a peer copy waits for the pass"
+    );
+
+    let ino = seal_in(&e, "twin", &data);
+    assert_eq!(e.meta.pending_upload_claims(&hash, ino).unwrap(), 1);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+    assert_eq!(
+        e.cache.is_synced(&hash),
+        Some(true),
+        "the pending row names a file that was never synced"
+    );
+    assert_eq!(std::fs::read(e.cache.chunk_path(&hash)).unwrap(), data);
+}
+
+/// Control: an unsynced S3-sourced copy is proven, so no row and no Dirty
+/// insert: the bytes live in S3 and nothing rests on the local file.
+#[test]
+fn an_unsynced_s3_copy_is_still_known_durable() {
+    let e = env();
+    let data = chunk(b'V');
+    let hash = ChunkHash::of(&data);
+    e.cache.hold_sync(true);
+    e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+    e.cache.mark_s3_proven(&hash);
+    assert_eq!(e.cache.is_synced(&hash), Some(false));
+    assert!(e.fs.chunk_known_durable(&hash).unwrap());
+}
+
 /// Control: a chunk this node itself uploaded is proven; a second file
 /// with the same bytes enrols nothing (plan 30 M11's single PUT).
 #[test]

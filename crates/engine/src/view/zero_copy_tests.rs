@@ -411,7 +411,19 @@ fn a_chunk_removed_as_corrupt_is_never_served_from_the_old_file() {
     assert!(!e.cache.contains(&hash));
     // Fetched again (as the ordinary path's fetch would): a new file at
     // the same path, verified by the process that wrote it.
+    e.cache.hold_sync(true);
     e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+    // Not yet confirmed on the device: untrusted, so not handed out by
+    // reference (the read is served from the daemon's own bytes).
+    assert_eq!(e.cache.resident(&hash).map(|r| r.verified), Some(false));
+    let early = e.read(ino, o.fh, 0, 4096);
+    assert!(
+        early.as_zero_copy().is_none(),
+        "an unsynced entry was zero-copied"
+    );
+    assert_eq!(materialized(&early), data);
+    drop(early);
+    e.cache.sync_pass();
     assert_eq!(e.cache.resident(&hash).map(|r| r.verified), Some(true));
     // Zero-copy again — from the new file.
     let after = e.read(ino, o.fh, 0, 4096);

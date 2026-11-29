@@ -23,6 +23,13 @@
 //! directory scan found. [`CacheVerify::Always`] re-hashes every disk
 //! read instead, which is what this cache did before the knob existed.
 //!
+//! Only a `Dirty` or `Pinned` commit waits for the device (`fdatasync`,
+//! then the rename, then the directory fsync): a `Clean` one is a copy of
+//! S3 or of a peer. Its entry is untrusted until a background `fdatasync`
+//! on the descriptor that wrote the file succeeds (see [`Durability`]):
+//! every disk read hashes it, passthrough and zero-copy refuse it, and a
+//! failed sync drops it. ADR-70 has the rule and what it rejected.
+//!
 //! Optionally ([`DiskCache::with_memory_cache`]) verified contents are
 //! also kept in memory ([`crate::memcache`]): [`DiskCache::get_shared`]
 //! serves a resident chunk without touching the disk or re-hashing, and
@@ -39,12 +46,12 @@ use crate::error::CoreError;
 use crate::memcache::{MemCache, MemCacheStats};
 use bytes::Bytes;
 use replicix_chunkfmt::ChunkHash;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +79,13 @@ struct Entry {
     /// space, since the `bool` lands in the padding next to the one-byte
     /// `ChunkState`.
     verified: bool,
+    /// Whether the file's bytes are known to have reached the device
+    /// (see [`Durability`]). A `Dirty` entry is always `Synced`; a
+    /// `Pinned` one may be waiting for the background pass that confirms
+    /// it. `verified` only means something under `Synced`: the bytes were
+    /// right in memory once, which says nothing about what a failed
+    /// writeback left on the device.
+    sync: Durability,
     /// S3 is known to hold this chunk: the bytes came from an S3 GET of
     /// it, this node's own PUT or probe of it succeeded, or a durable
     /// report named it ([`DiskCache::mark_s3_proven`]); never by a tree
@@ -96,6 +110,322 @@ struct Entry {
     /// reads of it fail the same way, and one log line per read is a
     /// flood under load.
     damage_logged: bool,
+}
+
+/// How far an entry's file has got towards the device.
+///
+/// A `Clean` commit does not `fdatasync` (a copy of S3 or of a peer is
+/// refetchable, and the sync cost most of the P2P throughput on btrfs),
+/// so its file is only in the page cache, and a later writeback error is
+/// reported to the descriptor that wrote it and to nobody else. Until a
+/// confirming `fdatasync` on that descriptor succeeds the entry is
+/// untrusted: every disk read hashes it and sets no trust bit, and
+/// passthrough and zero-copy refuse it ([`Resident::verified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Durability {
+    /// An `fdatasync` succeeded on the bytes (inline for a `Dirty` or
+    /// `Pinned` commit, in the background for a `Clean` one).
+    Synced,
+    /// The writer's descriptor waits in the sync queue; the background
+    /// pass will confirm or drop the entry.
+    Queued,
+    /// No descriptor is kept: a file the startup scan found, a commit
+    /// the full queue turned away, or an entry whose descriptor was
+    /// handed on. The first disk read syncs a reopened descriptor and
+    /// only then hashes (the order that makes the hash trustworthy).
+    Unsynced,
+}
+
+/// Descriptors the sync queue keeps open at once: the crate's existing
+/// 16-way constant (the same figure as the engine's per-node serve budget,
+/// `MAX_GLOBAL_SERVES`), so no new tuning knob exists. A commit that finds the
+/// queue full keeps its entry [`Durability::Unsynced`] and closes the
+/// descriptor; the fetch path never waits for the queue.
+const SYNC_QUEUE_MAX: usize = crate::memcache::SHARDS;
+
+/// A kept writer descriptor waiting for its confirming `fdatasync`.
+#[derive(Debug)]
+struct SyncJob {
+    hash: ChunkHash,
+    id: u64,
+    file: fs::File,
+}
+
+#[derive(Debug, Default)]
+struct SyncJobs {
+    queue: VecDeque<SyncJob>,
+    in_flight: usize,
+    closed: bool,
+}
+
+/// What the background sync pass needs of the cache, shared with its
+/// worker thread so the thread never borrows the [`DiskCache`].
+struct SyncCtx {
+    state: Arc<Mutex<State>>,
+    memory: OnceLock<Arc<MemCache>>,
+    root: PathBuf,
+    jobs: Mutex<SyncJobs>,
+    /// A job was queued or the queue closed.
+    wake: Condvar,
+    /// The queue is empty and nothing is in flight.
+    idle: Condvar,
+    confirmed: AtomicU64,
+    failed: AtomicU64,
+    /// The worker takes no job while set ([`DiskCache::hold_sync`]).
+    hold: std::sync::atomic::AtomicBool,
+    /// Test-only: fail the n-th `fdatasync` from now (0: none).
+    #[cfg(test)]
+    fail_sync: std::sync::atomic::AtomicU32,
+    /// Test-only: chunk paths whose file was `fdatasync`ed, in order.
+    #[cfg(test)]
+    data_syncs: Mutex<Vec<PathBuf>>,
+}
+
+/// Counters of the background sync pass (tests, diagnostics).
+enum SyncedRead {
+    /// The entry is now `Synced`.
+    Synced,
+    /// Nothing was synced; read on, untrusted.
+    Skip,
+    /// The sync failed and the entry is gone.
+    Dropped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SyncStats {
+    /// Entries whose confirming `fdatasync` succeeded.
+    pub confirmed: u64,
+    /// Entries dropped because it failed.
+    pub failed: u64,
+    /// Descriptors waiting now.
+    pub queued: usize,
+}
+
+impl SyncCtx {
+    fn path_for(&self, hash: &ChunkHash) -> PathBuf {
+        chunk_path_in(&self.root, hash)
+    }
+
+    /// `fdatasync` a chunk's file; the one place every sync goes through.
+    fn sync_file(&self, file: &fs::File, hash: &ChunkHash) -> std::io::Result<()> {
+        #[cfg(test)]
+        {
+            self.data_syncs.lock().unwrap().push(self.path_for(hash));
+            let left = self.fail_sync.load(Ordering::Relaxed);
+            if left > 0 {
+                self.fail_sync.store(left - 1, Ordering::Relaxed);
+                if left == 1 {
+                    return Err(std::io::Error::other("injected fdatasync failure"));
+                }
+            }
+        }
+        #[cfg(not(test))]
+        let _ = hash;
+        file.sync_data()
+    }
+
+    /// Queue a descriptor for its confirming sync; the job comes back if
+    /// the queue is full or closed.
+    fn push(&self, job: SyncJob) -> Result<(), SyncJob> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.closed || jobs.queue.len() >= SYNC_QUEUE_MAX {
+            return Err(job);
+        }
+        jobs.queue.push_back(job);
+        drop(jobs);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Every queued job; with `block`, waits for one. Empty: nothing
+    /// queued (or the queue closed). The worker honours the hold, a
+    /// caller of [`DiskCache::sync_pass`] does not.
+    fn next_batch(&self, block: bool, honour_hold: bool) -> Vec<SyncJob> {
+        let mut jobs = self.jobs.lock().unwrap();
+        loop {
+            if jobs.closed {
+                return Vec::new();
+            }
+            if !(honour_hold && self.hold.load(Ordering::Relaxed)) && !jobs.queue.is_empty() {
+                let batch: Vec<SyncJob> = jobs.queue.drain(..).collect();
+                jobs.in_flight += batch.len();
+                return batch;
+            }
+            if !block {
+                return Vec::new();
+            }
+            jobs = self.wake.wait(jobs).unwrap();
+        }
+    }
+
+    fn finish_batch(&self, n: usize) {
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.in_flight -= n;
+        if jobs.queue.is_empty() && jobs.in_flight == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Confirm a batch: every descriptor's own `fdatasync`, run together.
+    /// One at a time they would each wait for their own device flush (on
+    /// btrfs a log commit apiece), a rate far below what the fetches
+    /// that queued them arrive at; together they share the flushes, as
+    /// the inline syncs of concurrent fetches did. The batch is at most
+    /// [`SYNC_QUEUE_MAX`] descriptors, so at most that many threads.
+    fn confirm_batch(&self, jobs: Vec<SyncJob>) {
+        let jobs: Vec<SyncJob> = {
+            let st = self.state.lock().unwrap();
+            jobs.into_iter()
+                .filter(|job| {
+                    st.entries
+                        .get(&job.hash)
+                        .is_some_and(|e| e.id == job.id && e.sync == Durability::Queued)
+                })
+                .collect()
+        };
+        if jobs.len() < 2 {
+            for job in jobs {
+                self.confirm(job);
+            }
+            return;
+        }
+        let results: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .iter()
+                .map(|job| scope.spawn(|| self.sync_file(&job.file, &job.hash)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(std::io::Error::other("sync thread panicked")))
+                })
+                .collect()
+        });
+        for (job, result) in jobs.iter().zip(results) {
+            match result {
+                Ok(()) => {
+                    let mut st = self.state.lock().unwrap();
+                    if let Some(entry) = st
+                        .entries
+                        .get_mut(&job.hash)
+                        .filter(|e| e.id == job.id && e.sync == Durability::Queued)
+                    {
+                        entry.sync = Durability::Synced;
+                        self.confirmed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(error) => self.drop_failed(&job.hash, job.id, &error),
+            }
+        }
+    }
+
+    /// Confirm one entry's bytes with an `fdatasync` on the descriptor
+    /// that wrote them (it was open before the first write, so every
+    /// writeback error since is reported on it): success marks the entry
+    /// `Synced`, an error drops it and its file.
+    fn confirm(&self, job: SyncJob) {
+        let ours = |st: &State| {
+            st.entries
+                .get(&job.hash)
+                .is_some_and(|e| e.id == job.id && e.sync == Durability::Queued)
+        };
+        // Evicted, removed or rewritten meanwhile: nothing to confirm.
+        if !ours(&self.state.lock().unwrap()) {
+            return;
+        }
+        let result = self.sync_file(&job.file, &job.hash);
+        let mut st = self.state.lock().unwrap();
+        if !ours(&st) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(entry) = st.entries.get_mut(&job.hash) {
+                    entry.sync = Durability::Synced;
+                }
+                self.confirmed.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                drop(st);
+                self.drop_failed(&job.hash, job.id, &error);
+            }
+        }
+    }
+
+    /// A confirming `fdatasync` failed: the bytes may never have reached
+    /// the device, so the entry (memory copy and file too) goes and the
+    /// next reader refetches it. Only the entry `id` names: one created
+    /// again since is a different file.
+    fn drop_failed(&self, hash: &ChunkHash, id: u64, error: &std::io::Error) {
+        let mut dropped = Vec::new();
+        let mut st = self.state.lock().unwrap();
+        let Some(state) = st.entries.get(hash).filter(|e| e.id == id).map(|e| e.state) else {
+            return;
+        };
+        if state == ChunkState::Dirty {
+            // Never reached: a Dirty entry is Synced. Were it not, this
+            // may be the only copy of an acknowledged write.
+            tracing::error!(?hash, %error, "fdatasync of a Dirty chunk failed; keeping it");
+            return;
+        }
+        if let Some(entry) = st.entries.remove(hash) {
+            st.used -= entry.size;
+            st.note(*hash, Some(entry.state), None);
+        }
+        if let Some(bytes) = self.memory.get().and_then(|m| m.remove(hash)) {
+            dropped.push(bytes);
+        }
+        if let Err(unlink) = fs::remove_file(self.path_for(hash)) {
+            if unlink.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(?hash, %unlink, "removing the unsynced chunk file failed");
+            }
+        }
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(?hash, %error, "fdatasync of a cached chunk failed; entry dropped, to be refetched");
+    }
+
+    fn run(&self) {
+        loop {
+            let batch = self.next_batch(true, true);
+            if batch.is_empty() {
+                break;
+            }
+            let n = batch.len();
+            self.confirm_batch(batch);
+            self.finish_batch(n);
+        }
+    }
+
+    /// Run the queued jobs on this thread, then wait for any the worker
+    /// has in flight.
+    fn drain(&self) {
+        loop {
+            let batch = self.next_batch(false, false);
+            if batch.is_empty() {
+                break;
+            }
+            let n = batch.len();
+            self.confirm_batch(batch);
+            self.finish_batch(n);
+        }
+        let mut jobs = self.jobs.lock().unwrap();
+        while !jobs.closed && (!jobs.queue.is_empty() || jobs.in_flight > 0) {
+            jobs = self.idle.wait(jobs).unwrap();
+        }
+    }
+}
+
+fn chunk_path_in(root: &Path, hash: &ChunkHash) -> PathBuf {
+    let hex = hash.hex_ascii();
+    let hex = std::str::from_utf8(&hex).expect("ascii");
+    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 72);
+    path.push(root);
+    path.push(&hex[0..2]);
+    path.push(&hex[2..4]);
+    path.push(hex);
+    path
 }
 
 /// `EIO` on every Unix: the one errno a read reports for a damaged
@@ -343,9 +673,15 @@ pub struct DiskCache {
     root: PathBuf,
     budget: u64,
     addressing_key: Option<Box<[u8; 32]>>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     /// Verified contents in memory (see the module doc); `None`: off.
-    memory: Option<MemCache>,
+    memory: Option<Arc<MemCache>>,
+    /// The background sync pass: queue, counters and what its worker
+    /// shares with the cache.
+    sync: Arc<SyncCtx>,
+    /// The pass's thread, started by the first queued descriptor and
+    /// joined when the cache drops.
+    sync_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     flights: Mutex<HashMap<ChunkHash, Arc<Flight>>>,
     verify: CacheVerify,
     /// Bytes read from chunk files by reads ([`Self::read_disk`],
@@ -401,9 +737,12 @@ pub struct Resident {
     pub len: u64,
     pub state: ChunkState,
     /// This process hashed these bytes (the `verified` bit, plan 38
-    /// §2.3). A caller that lets someone else read the file without the
-    /// daemon seeing the bytes must refuse an unverified entry: nobody
-    /// here has checked the copy a restart's directory scan found.
+    /// §2.3) and the file is known to have reached the device
+    /// ([`Durability::Synced`]). A caller that lets someone else read the
+    /// file without the daemon seeing the bytes must refuse an entry
+    /// without it: nobody here has checked the copy a restart's directory
+    /// scan found, and a `Clean` commit's bytes are not trusted until the
+    /// background `fdatasync` confirms them.
     pub verified: bool,
 }
 
@@ -551,12 +890,30 @@ impl DiskCache {
         let spill_dir = root.join(".spill");
         let _ = fs::remove_dir_all(&spill_dir);
         fs::create_dir_all(&spill_dir)?;
+        let state = Arc::new(Mutex::new(State::new(digest_limit.max(1))));
+        let sync = Arc::new(SyncCtx {
+            state: Arc::clone(&state),
+            memory: OnceLock::new(),
+            root: root.clone(),
+            jobs: Mutex::new(SyncJobs::default()),
+            wake: Condvar::new(),
+            idle: Condvar::new(),
+            confirmed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            hold: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_sync: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(test)]
+            data_syncs: Mutex::new(Vec::new()),
+        });
         let cache = Self {
             root,
             budget,
             addressing_key,
-            state: Mutex::new(State::new(digest_limit.max(1))),
+            state,
             memory: None,
+            sync,
+            sync_worker: Mutex::new(None),
             flights: Mutex::new(HashMap::new()),
             verify: CacheVerify::default(),
             disk_read_bytes: AtomicU64::new(0),
@@ -577,7 +934,11 @@ impl DiskCache {
     /// ([`crate::memcache`]); `0` leaves the memory tier off (every read
     /// loads and verifies the disk copy, as without it).
     pub fn with_memory_cache(mut self, budget: u64) -> Self {
-        self.memory = (budget > 0).then(|| MemCache::new(budget));
+        self.memory = (budget > 0).then(|| Arc::new(MemCache::new(budget)));
+        if let Some(memory) = &self.memory {
+            // Builder time: no commit has queued a job yet.
+            let _ = self.sync.memory.set(Arc::clone(memory));
+        }
         self
     }
 
@@ -610,7 +971,7 @@ impl DiskCache {
 
     /// The memory tier's counters, if it is on.
     pub fn memory_stats(&self) -> Option<MemCacheStats> {
-        self.memory.as_ref().map(MemCache::stats)
+        self.memory.as_ref().map(|m| m.stats())
     }
 
     /// Whether `hash` is resident in the memory tier: a peek, which moves
@@ -663,6 +1024,9 @@ impl DiskCache {
                             // Found on disk: nobody in this process has
                             // hashed it, so the first read still does.
                             verified: false,
+                            // Nobody in this process synced it: after a
+                            // restart that says nothing about the device.
+                            sync: Durability::Unsynced,
                             s3_proven: false,
                             merges: 0,
                             id: self.next_entry_id.fetch_add(1, Ordering::Relaxed),
@@ -679,14 +1043,7 @@ impl DiskCache {
     /// `<root>/ab/cd/abcd…`, built in one allocation (a lookup's path is
     /// on every cached read).
     fn path_for(&self, hash: &ChunkHash) -> PathBuf {
-        let hex = hash.hex_ascii();
-        let hex = std::str::from_utf8(&hex).expect("ascii");
-        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + 72);
-        path.push(&self.root);
-        path.push(&hex[0..2]);
-        path.push(&hex[2..4]);
-        path.push(hex);
-        path
+        chunk_path_in(&self.root, hash)
     }
 
     fn hash(&self, data: &[u8]) -> ChunkHash {
@@ -757,7 +1114,7 @@ impl DiskCache {
             .map(|e| Resident {
                 len: e.size,
                 state: e.state,
-                verified: e.verified,
+                verified: e.verified && e.sync == Durability::Synced,
             })
     }
 
@@ -918,8 +1275,8 @@ impl DiskCache {
     /// keep still loads whole and is admitted, so what is resident (and
     /// what passthrough and zero-copy reads then decide on) is as before.
     /// Anything else — an entry the
-    /// startup scan found, [`CacheVerify::Always`], a file that is gone or
-    /// short — takes the whole-chunk path of [`Self::get_shared`], whose
+    /// startup scan found, an entry whose `fdatasync` is not confirmed yet,
+    /// [`CacheVerify::Always`], a file that is gone or short — takes the whole-chunk path of [`Self::get_shared`], whose
     /// check is unchanged and which marks the entry verified, so the
     /// reads after it are ranges.
     pub fn get_range(
@@ -955,6 +1312,7 @@ impl DiskCache {
             match st.entries.get_mut(hash) {
                 Some(entry)
                     if entry.verified
+                        && entry.sync == Durability::Synced
                         && !self.memory.as_ref().is_some_and(|m| m.admits(entry.size)) =>
                 {
                     entry.atime = clock;
@@ -1166,7 +1524,7 @@ impl DiskCache {
         hash: &ChunkHash,
         force_verify: bool,
     ) -> Result<Option<Vec<u8>>, CoreError> {
-        let (verified, size, id) = {
+        let (verified, mut sync, size, id) = {
             let mut st = self.state.lock().unwrap();
             if !st.entries.contains_key(hash) {
                 return Ok(None);
@@ -1175,9 +1533,20 @@ impl DiskCache {
             let clock = st.clock;
             let entry = st.entries.get_mut(hash).unwrap();
             entry.atime = clock;
-            (entry.verified, entry.size, entry.id)
+            (entry.verified, entry.sync, entry.size, entry.id)
         };
         let path = self.path_for(hash);
+        if sync == Durability::Unsynced && !force_verify {
+            // A scanned file (or one the full sync queue turned away):
+            // sync first and hash after, so the hash reads what the device
+            // holds or the sync reports why it cannot. A caller that
+            // forces the hash anyway trusts nothing and needs no sync.
+            match self.sync_unsynced(hash, id, &path) {
+                SyncedRead::Synced => sync = Durability::Synced,
+                SyncedRead::Skip => {}
+                SyncedRead::Dropped => return Ok(None),
+            }
+        }
         let data = loop {
             match fs::read(&path) {
                 Ok(d) => break d,
@@ -1209,7 +1578,10 @@ impl DiskCache {
                 }
             }
         };
-        let hashed = force_verify || self.verify == CacheVerify::Always || !verified;
+        // Trusted only once the bytes are known to be on the device: an
+        // unconfirmed `Clean` commit is hashed on every read.
+        let trusted = verified && sync == Durability::Synced;
+        let hashed = force_verify || self.verify == CacheVerify::Always || !trusted;
         // Where no hash follows, the length is the only check left: a
         // file that changed length since it was verified (cut short, or
         // grown) must not be served, nor admitted to memory.
@@ -1232,12 +1604,55 @@ impl DiskCache {
             }
             // Hashed here: later reads under `Admit` need not. Only if
             // the entry is still the one this read saw — an eviction and
-            // re-insert in between has already marked its own.
-            if let Some(entry) = self.state.lock().unwrap().entries.get_mut(hash) {
-                entry.verified = true;
+            // re-insert in between has already marked its own — and only
+            // if the sync came before the hash: a hash taken ahead of the
+            // sync proves nothing about what the device was given.
+            if sync == Durability::Synced {
+                if let Some(entry) = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .get_mut(hash)
+                    .filter(|e| e.id == id)
+                {
+                    entry.verified = true;
+                }
             }
         }
         Ok(Some(data))
+    }
+
+    /// The first read of an [`Durability::Unsynced`] entry: `fdatasync`
+    /// a reopened descriptor, before the read hashes. An error drops the
+    /// entry (the caller refetches) and is counted and logged.
+    fn sync_unsynced(&self, hash: &ChunkHash, id: u64, path: &Path) -> SyncedRead {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            // Gone: the read below sorts out whether the entry is.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SyncedRead::Skip,
+            Err(e) => {
+                tracing::warn!(?hash, error = %e, "could not open a chunk to sync it; reading it untrusted");
+                return SyncedRead::Skip;
+            }
+        };
+        match self.sync.sync_file(&file, hash) {
+            Ok(()) => {
+                let mut st = self.state.lock().unwrap();
+                match st.entries.get_mut(hash).filter(|e| e.id == id) {
+                    Some(entry) => {
+                        entry.sync = Durability::Synced;
+                        SyncedRead::Synced
+                    }
+                    // Replaced meanwhile: that entry earned its own.
+                    None => SyncedRead::Skip,
+                }
+            }
+            Err(error) => {
+                self.sync.drop_failed(hash, id, &error);
+                SyncedRead::Dropped
+            }
+        }
     }
 
     /// Begin receiving a chunk into cache-owned storage.
@@ -1308,22 +1723,51 @@ impl DiskCache {
     ) -> Result<(), CoreError> {
         let file = spill.file.as_mut().unwrap();
         file.flush()?;
-        file.sync_data()?;
+        // Only an entry that is, or becomes, Dirty or Pinned is synced
+        // here. A Clean one is a copy of S3 or of a peer: the fetch path
+        // does not wait for the device, and the entry stays untrusted
+        // until the background pass confirms the descriptor that wrote it.
+        if state != ChunkState::Clean {
+            self.sync.sync_file(file, hash)?;
+        }
         let size = file.metadata()?.len();
         let path = self.path_for(hash);
         fs::create_dir_all(path.parent().unwrap())?;
-        drop(spill.file.take());
+        let kept = spill.file.take().filter(|_| state == ChunkState::Clean);
 
         let mut dropped = Vec::new();
         let created_id;
         let victims = {
             let mut st = self.state.lock().unwrap();
-            if let Some((old, now)) = st.entries.get_mut(hash).map(|entry| {
+            if let Some(old_size) = st.entries.get(hash).map(|e| e.size) {
+                // Our spill is synced exactly when `state != Clean`: it
+                // then replaces an entry whose file is not (a Clean copy
+                // still waiting for its confirmation), so the row the
+                // caller is about to write never rests on the unsynced
+                // file. The rename is atomic: a failure leaves the old
+                // file and entry as they were.
+                let replace = state != ChunkState::Clean
+                    && st
+                        .entries
+                        .get(hash)
+                        .is_some_and(|e| e.sync != Durability::Synced);
+                if replace {
+                    fs::rename(&spill.path, &path)?;
+                    #[cfg(test)]
+                    self.fs_log.lock().unwrap().push(FsOp::Rename(path.clone()));
+                }
+                let entry = st.entries.get_mut(hash).expect("checked above");
                 let old = entry.state;
                 entry.state = merge_state(entry.state, state);
                 entry.merges = entry.merges.saturating_add(1);
-                (old, entry.state)
-            }) {
+                let now = entry.state;
+                if replace {
+                    entry.size = size;
+                    entry.sync = Durability::Synced;
+                    entry.verified = true;
+                    entry.damage_logged = false;
+                    st.used = st.used.saturating_sub(old_size).saturating_add(size);
+                }
                 st.note(*hash, Some(old), Some(now));
                 drop(st);
                 // The winner of the race may not have synced its rename
@@ -1331,7 +1775,7 @@ impl DiskCache {
                 // does: this caller is about to write a row for it.
                 return self.sync_if_durable(state, durable, &path);
             }
-            let victims = plan_eviction(&mut st, size, self.budget, self.memory.as_ref())?;
+            let victims = plan_eviction(&mut st, size, self.budget, self.memory.as_deref())?;
             for (victim, _) in &victims {
                 st.note(*victim, Some(ChunkState::Clean), None);
                 self.drop_memory(victim, &mut dropped);
@@ -1350,6 +1794,14 @@ impl DiskCache {
                     // The caller hashed these bytes (the fetch does it in
                     // flight, `insert` against the data it was handed).
                     verified: true,
+                    // A Clean entry starts queued: the worker takes the
+                    // state lock before it looks at the entry, so it
+                    // cannot see it earlier.
+                    sync: if kept.is_some() {
+                        Durability::Queued
+                    } else {
+                        Durability::Synced
+                    },
                     s3_proven: false,
                     merges: 0,
                     id: created,
@@ -1366,6 +1818,20 @@ impl DiskCache {
             }
             #[cfg(test)]
             self.fs_log.lock().unwrap().push(FsOp::Rename(path.clone()));
+            if let Some(file) = kept {
+                let job = SyncJob {
+                    hash: *hash,
+                    id: created,
+                    file,
+                };
+                if !self.enqueue_sync(job) {
+                    // Full queue: the descriptor is closed and the entry
+                    // stays untrusted until a read syncs it.
+                    if let Some(entry) = st.entries.get_mut(hash) {
+                        entry.sync = Durability::Unsynced;
+                    }
+                }
+            }
             victims
         };
 
@@ -1382,6 +1848,70 @@ impl DiskCache {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Hand a writer descriptor to the background pass, starting its
+    /// thread on first use. `false`: queue full or no thread, and the
+    /// descriptor is dropped.
+    fn enqueue_sync(&self, job: SyncJob) -> bool {
+        {
+            let mut worker = self.sync_worker.lock().unwrap();
+            if worker.is_none() {
+                let ctx = Arc::clone(&self.sync);
+                match std::thread::Builder::new()
+                    .name("cache-sync".to_string())
+                    .spawn(move || ctx.run())
+                {
+                    Ok(handle) => *worker = Some(handle),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start the cache sync thread; entries stay untrusted");
+                        return false;
+                    }
+                }
+            }
+        }
+        self.sync.push(job).is_ok()
+    }
+
+    /// Run the background confirmations that are queued, and wait for
+    /// the ones in flight: when it returns, every entry committed before
+    /// the call is `Synced`, dropped, or was turned away by a full
+    /// queue. For tests and an orderly shutdown; the worker does the same
+    /// on its own.
+    pub fn sync_pass(&self) {
+        self.sync.drain();
+    }
+
+    /// Stop (or resume) the background worker taking jobs, so a test can
+    /// look at the cache between a commit and its confirmation.
+    /// [`Self::sync_pass`] still runs them.
+    #[doc(hidden)]
+    pub fn hold_sync(&self, hold: bool) {
+        self.sync.hold.store(hold, Ordering::Relaxed);
+        if !hold {
+            self.sync.wake.notify_all();
+        }
+    }
+
+    /// The background pass's counters.
+    pub fn sync_stats(&self) -> SyncStats {
+        SyncStats {
+            confirmed: self.sync.confirmed.load(Ordering::Relaxed),
+            failed: self.sync.failed.load(Ordering::Relaxed),
+            queued: self.sync.jobs.lock().unwrap().queue.len(),
+        }
+    }
+
+    /// Whether `hash`'s file is known to have reached the device (tests,
+    /// diagnostics). `None`: no such entry.
+    #[doc(hidden)]
+    pub fn is_synced(&self, hash: &ChunkHash) -> Option<bool> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(hash)
+            .map(|e| e.sync == Durability::Synced)
     }
 
     /// The caller of a commit whose directory sync failed gets an error
@@ -1533,13 +2063,23 @@ impl DiskCache {
         debug_assert_eq!(&self.hash(data), hash);
         {
             let mut st = self.state.lock().unwrap();
-            if let Some((old, now)) = st.entries.get_mut(hash).map(|e| {
-                let old = e.state;
-                e.state = merge_state(e.state, state);
-                e.merges = e.merges.saturating_add(1);
-                (old, e.state)
-            }) {
+            // A Dirty insert onto an entry that is not synced writes and
+            // syncs its own copy (`commit_spill_in` replaces the file):
+            // the row this caller writes next must not rest on bytes only
+            // the page cache has. A Pinned one promotes the entry and lets
+            // the background pass confirm it.
+            let needs_own_copy =
+                |e: &Entry| state == ChunkState::Dirty && e.sync != Durability::Synced;
+            if st.entries.get(hash).is_some_and(|e| !needs_own_copy(e)) {
+                let entry = st.entries.get_mut(hash).expect("checked above");
+                let old = entry.state;
+                entry.state = merge_state(entry.state, state);
+                entry.merges = entry.merges.saturating_add(1);
+                let now = entry.state;
                 st.note(*hash, Some(old), Some(now));
+                if now == ChunkState::Pinned {
+                    self.confirm_promoted(&mut st, hash);
+                }
                 drop(st);
                 // See `commit_spill_in`: the entry's rename may not be
                 // durable, and a row is about to name it.
@@ -1552,17 +2092,15 @@ impl DiskCache {
     }
 
     /// Change a chunk's state (e.g. dirty -> clean after upload).
+    ///
+    /// A change to `Dirty` of an entry that is not synced syncs it first,
+    /// inline (no production caller makes a Dirty entry this way; the
+    /// writers insert it), and `false` means that sync failed and the
+    /// state is unchanged. A change to `Pinned` leaves the confirmation
+    /// to the background pass.
     pub fn set_state(&self, hash: &ChunkHash, state: ChunkState) -> bool {
         let mut st = self.state.lock().unwrap();
-        let Some(old) = st.entries.get_mut(hash).map(|e| {
-            let old = e.state;
-            e.state = state;
-            old
-        }) else {
-            return false;
-        };
-        st.note(*hash, Some(old), Some(state));
-        true
+        self.set_state_locked(&mut st, hash, state)
     }
 
     /// Change a chunk's state only if it is `from` now. Pin and unpin
@@ -1570,12 +2108,76 @@ impl DiskCache {
     /// only through an upload ack ([`Self::set_state`] by the uploader).
     pub fn set_state_if(&self, hash: &ChunkHash, from: ChunkState, to: ChunkState) -> bool {
         let mut st = self.state.lock().unwrap();
-        let Some(entry) = st.entries.get_mut(hash).filter(|e| e.state == from) else {
+        if !st.entries.get(hash).is_some_and(|e| e.state == from) {
+            return false;
+        }
+        self.set_state_locked(&mut st, hash, to)
+    }
+
+    fn set_state_locked(&self, st: &mut State, hash: &ChunkHash, state: ChunkState) -> bool {
+        let Some(entry) = st.entries.get(hash) else {
             return false;
         };
-        entry.state = to;
-        st.note(*hash, Some(from), Some(to));
+        if state == ChunkState::Dirty && entry.sync != Durability::Synced {
+            if let Err(error) = self.make_durable(st, hash) {
+                tracing::error!(?hash, %error, "could not sync a chunk before marking it Dirty");
+                return false;
+            }
+        }
+        let Some(entry) = st.entries.get_mut(hash) else {
+            return false;
+        };
+        let old = entry.state;
+        entry.state = state;
+        st.note(*hash, Some(old), Some(state));
+        if state == ChunkState::Pinned {
+            self.confirm_promoted(st, hash);
+        }
         true
+    }
+
+    /// Sync `hash`'s file now, on a reopened descriptor, and its
+    /// directories; the entry is `Synced` on success. Under the state
+    /// lock: for the rare caller that cannot wait for the pass.
+    fn make_durable(&self, st: &mut State, hash: &ChunkHash) -> Result<(), CoreError> {
+        let path = self.path_for(hash);
+        let file = fs::File::open(&path)?;
+        self.sync.sync_file(&file, hash)?;
+        self.sync_chunk_dirs(&path)?;
+        if let Some(entry) = st.entries.get_mut(hash) {
+            entry.sync = Durability::Synced;
+        }
+        Ok(())
+    }
+
+    /// An entry just became `Pinned` (the offline-read promise): make
+    /// sure the background pass will confirm it. A queued entry already
+    /// has its descriptor in the queue; an unsynced one gets a reopened
+    /// descriptor, and is hashed again after that sync, as a scanned file
+    /// is. With no room or no file it stays untrusted, and the next disk
+    /// read syncs it.
+    fn confirm_promoted(&self, st: &mut State, hash: &ChunkHash) {
+        let Some(entry) = st.entries.get_mut(hash) else {
+            return;
+        };
+        if entry.sync != Durability::Unsynced {
+            return;
+        }
+        let Ok(file) = fs::File::open(self.path_for(hash)) else {
+            return;
+        };
+        let id = entry.id;
+        entry.sync = Durability::Queued;
+        entry.verified = false;
+        if !self.enqueue_sync(SyncJob {
+            hash: *hash,
+            id,
+            file,
+        }) {
+            if let Some(entry) = st.entries.get_mut(hash) {
+                entry.sync = Durability::Unsynced;
+            }
+        }
     }
 
     /// Record that S3 holds `hash` (see `Entry::s3_proven` for who may
@@ -1612,13 +2214,25 @@ impl DiskCache {
         let mut st = self.state.lock().unwrap();
         let mut changed = 0;
         for hash in pending {
-            let Some(entry) = st.entries.get_mut(&hash) else {
+            let Some((old, sync)) = st.entries.get(&hash).map(|e| (e.state, e.sync)) else {
                 continue;
             };
-            let old = entry.state;
             if old == ChunkState::Dirty {
                 continue;
             }
+            // Synced when its row was enrolled, before the restart: the
+            // scan cannot know that, the journal does. A live commit still
+            // waiting for its pass is no restart: sync it for real.
+            if sync == Durability::Queued {
+                if let Err(error) = self.make_durable(&mut st, &hash) {
+                    tracing::error!(?hash, %error, "could not sync a chunk before marking it Dirty");
+                    continue;
+                }
+            }
+            let Some(entry) = st.entries.get_mut(&hash) else {
+                continue;
+            };
+            entry.sync = Durability::Synced;
             entry.state = ChunkState::Dirty;
             st.note(hash, Some(old), Some(ChunkState::Dirty));
             changed += 1;
@@ -1678,7 +2292,7 @@ impl DiskCache {
             let mut st = self.state.lock().unwrap();
             let before = st.used;
             let need = st.used.saturating_sub(target_used);
-            let clean = clean_by_recency(&st, self.memory.as_ref());
+            let clean = clean_by_recency(&st, self.memory.as_deref());
             let mut freed = 0u64;
             let mut victims = Vec::new();
             for (h, sz, _) in clean {
@@ -1786,6 +2400,14 @@ impl DiskCache {
 
 impl Drop for DiskCache {
     fn drop(&mut self) {
+        // Close the queue. The worker is not joined: it holds no reference
+        // to the cache, and an `fdatasync` behind a large write backlog can
+        // take longer than a daemon's shutdown may wait. Entries it has
+        // not confirmed are rescanned as unsynced at the next open.
+        self.sync.jobs.lock().unwrap().closed = true;
+        self.sync.wake.notify_all();
+        self.sync.idle.notify_all();
+        drop(self.sync_worker.lock().unwrap().take());
         if let Some(key) = &mut self.addressing_key {
             let _ = unsafe { region::unlock(key.as_ptr(), key.len()) };
             key.zeroize();
@@ -2377,6 +2999,7 @@ mod tests {
             .collect();
         let h = ChunkHash::of(&d);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         (c, h, d)
     }
 
@@ -2476,6 +3099,7 @@ mod tests {
             .with_memory_cache(8 << 20);
         let (h, d) = chunk(5, 1 << 20);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         assert!(c.resident(&h).unwrap().verified);
         assert!(!c.in_memory(&h));
         assert_eq!(c.get_range(&h, 10, 20).unwrap().unwrap(), d[10..20]);
@@ -2492,6 +3116,7 @@ mod tests {
         let c = DiskCache::open(dir.path(), 64 << 20).unwrap();
         let (h, d) = chunk(4, 1 << 20);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         let got = c.get_range(&h, 100, 200).unwrap().unwrap();
         assert_eq!(got, d[100..200]);
         assert_eq!(c.disk_bytes_read(), 100);
@@ -2568,6 +3193,7 @@ mod tests {
             .with_memory_cache(8 << 20);
         let (h, d) = chunk(5, 1 << 20);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         cut(&dir, &h, 1000);
         assert!(matches!(
             c.get_shared(&h),
@@ -2578,6 +3204,7 @@ mod tests {
         assert!(!file_of(&dir, &h).exists());
         // The unshared reads take the same path.
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         cut(&dir, &h, 1000);
         assert!(matches!(c.get(&h), Err(CoreError::WrongLength { .. })));
         assert!(!c.contains(&h));
@@ -2647,6 +3274,7 @@ mod tests {
             .with_memory_cache(8 << 20);
         let (h, d) = chunk(5, 1 << 20);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         let mut f = fs::OpenOptions::new()
             .append(true)
             .open(file_of(&dir, &h))
@@ -3270,6 +3898,7 @@ mod tests {
         assert_eq!(c.verify_mode(), CacheVerify::Always);
         let (h, d) = chunk(5, 4096);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         // Verified by this process, and re-hashed all the same: the
         // clobbered file is caught and dropped.
         assert_eq!(c.is_verified(&h), Some(true));
@@ -3285,6 +3914,7 @@ mod tests {
             .with_memory_cache(0);
         assert_eq!(c.verify_mode(), CacheVerify::Admit);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
+        c.sync_pass();
         fs::write(file_of(&dir, &h), &rot).unwrap();
         assert_eq!(c.get(&h).unwrap(), Some(rot));
     }
@@ -3674,6 +4304,549 @@ mod tests {
             sp.write_all(&dc).unwrap();
             c.commit_spill(&hc, sp, ChunkState::Clean).unwrap();
             assert!(syncs(&log(&c)).is_empty());
+        }
+    }
+    /// The sync rule: a Clean commit does not `fdatasync` inline and its
+    /// entry is untrusted until the background pass confirms it; a Dirty
+    /// or Pinned entry is always synced (a Pinned promotion may wait for
+    /// the pass). Uses the worker hold so each test sees the entry between
+    /// the commit and its confirmation.
+    mod clean_sync {
+        use super::*;
+
+        fn held(dir: &TempDir) -> DiskCache {
+            let c = DiskCache::open(dir.path(), 64 << 20).unwrap();
+            c.hold_sync(true);
+            c
+        }
+
+        fn data_syncs(c: &DiskCache) -> Vec<PathBuf> {
+            std::mem::take(&mut *c.sync.data_syncs.lock().unwrap())
+        }
+
+        /// M1.1: no entry is non-Clean and unsynced, except a Pinned one
+        /// the pass has yet to confirm.
+        fn assert_invariant(c: &DiskCache) {
+            let st = c.state.lock().unwrap();
+            assert!(!st.entries.is_empty(), "the walk needs entries");
+            for (hash, e) in &st.entries {
+                let ok = e.state == ChunkState::Clean
+                    || e.sync == Durability::Synced
+                    || (e.state == ChunkState::Pinned && e.sync != Durability::Synced);
+                assert!(ok, "{hash:?} is {:?} and {:?}", e.state, e.sync);
+                assert!(
+                    e.state != ChunkState::Dirty || e.sync == Durability::Synced,
+                    "{hash:?} is Dirty and unsynced"
+                );
+            }
+        }
+
+        #[test]
+        fn a_clean_insert_syncs_nothing_inline_and_the_pass_confirms_it() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert_eq!(data_syncs(&c), Vec::<PathBuf>::new(), "no inline fdatasync");
+            assert_eq!(c.is_synced(&h), Some(false));
+            assert_eq!(c.sync_stats().queued, 1);
+            c.sync_pass();
+            assert_eq!(data_syncs(&c), vec![c.chunk_path(&h)]);
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert_eq!(c.sync_stats().confirmed, 1);
+            assert_eq!(c.sync_stats().queued, 0);
+        }
+
+        #[test]
+        fn a_clean_spill_commit_syncs_nothing_inline_either() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            let mut sp = c.begin_spill().unwrap();
+            sp.write_all(&d).unwrap();
+            c.commit_spill(&h, sp, ChunkState::Clean).unwrap();
+            assert_eq!(data_syncs(&c), Vec::<PathBuf>::new());
+            assert_eq!(c.is_synced(&h), Some(false));
+        }
+
+        #[test]
+        fn the_worker_confirms_without_a_manual_pass() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 64 << 20).unwrap();
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            // `sync_pass` waits for whatever the worker has in flight.
+            c.sync_pass();
+            assert_eq!(c.is_synced(&h), Some(true));
+        }
+
+        #[test]
+        fn dirty_and_pinned_inserts_sync_inline() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (hd, dd) = chunk(1, 4096);
+            let (hp, dp) = chunk(2, 4096);
+            c.insert(&hd, &dd, ChunkState::Dirty).unwrap();
+            c.insert(&hp, &dp, ChunkState::Pinned).unwrap();
+            assert_eq!(data_syncs(&c), vec![c.chunk_path(&hd), c.chunk_path(&hp)]);
+            assert_eq!(c.is_synced(&hd), Some(true));
+            assert_eq!(c.is_synced(&hp), Some(true));
+            assert_eq!(c.sync_stats().queued, 0);
+        }
+
+        #[test]
+        fn a_dirty_merge_onto_an_unsynced_clean_entry_ends_synced() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert_eq!(c.is_synced(&h), Some(false));
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            assert_eq!(c.state_of(&h), Some(ChunkState::Dirty));
+            assert_eq!(
+                c.is_synced(&h),
+                Some(true),
+                "the row rests on a synced file"
+            );
+            assert_eq!(
+                data_syncs(&c),
+                vec![c.chunk_path(&h)],
+                "its own copy was synced"
+            );
+            assert_eq!(fs::read(c.chunk_path(&h)).unwrap(), d);
+            assert_eq!(c.usage().used, 4096);
+            assert_invariant(&c);
+        }
+
+        #[test]
+        fn a_dirty_spill_commit_onto_an_unsynced_clean_entry_replaces_its_file() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            let mut sp = c.begin_spill().unwrap();
+            sp.write_all(&d).unwrap();
+            c.commit_spill(&h, sp, ChunkState::Dirty).unwrap();
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert_eq!(c.state_of(&h), Some(ChunkState::Dirty));
+            assert_eq!(data_syncs(&c), vec![c.chunk_path(&h)]);
+            // The Clean commit's queued descriptor is moot now: the pass
+            // neither syncs nor drops anything.
+            c.sync_pass();
+            assert_eq!(data_syncs(&c), Vec::<PathBuf>::new());
+            assert_eq!(c.sync_stats().confirmed, 0);
+            assert_eq!(c.sync_stats().failed, 0);
+            assert!(c.contains(&h));
+        }
+
+        #[test]
+        fn a_failed_confirmation_of_a_replaced_file_drops_nothing() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            data_syncs(&c);
+            c.sync.fail_sync.store(1, Ordering::Relaxed);
+            c.sync_pass();
+            assert!(
+                c.contains(&h),
+                "the Dirty entry's file was never the failing one"
+            );
+            assert_eq!(
+                c.sync.fail_sync.load(Ordering::Relaxed),
+                1,
+                "no sync was issued"
+            );
+        }
+
+        #[test]
+        fn a_dirty_merge_onto_a_rescanned_entry_ends_synced() {
+            let dir = TempDir::new().unwrap();
+            let (h, d) = chunk(1, 4096);
+            {
+                let c = held(&dir);
+                c.insert(&h, &d, ChunkState::Clean).unwrap();
+            }
+            let c = held(&dir);
+            assert_eq!(c.is_synced(&h), Some(false), "a scanned file is unsynced");
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert_invariant(&c);
+        }
+
+        #[test]
+        fn a_pin_promotion_is_confirmed_by_the_pass() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(c.set_state_if(&h, ChunkState::Clean, ChunkState::Pinned));
+            assert_eq!(c.is_synced(&h), Some(false), "promotion does no inline I/O");
+            assert_eq!(data_syncs(&c), Vec::<PathBuf>::new());
+            assert!(!c.resident(&h).unwrap().verified, "refused until synced");
+            assert_invariant(&c);
+            c.sync_pass();
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert_eq!(c.state_of(&h), Some(ChunkState::Pinned));
+            assert!(c.resident(&h).unwrap().verified);
+        }
+
+        #[test]
+        fn a_pin_insert_onto_an_unsynced_clean_entry_is_confirmed_by_the_pass() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            c.insert(&h, &d, ChunkState::Pinned).unwrap();
+            assert_eq!(c.state_of(&h), Some(ChunkState::Pinned));
+            c.sync_pass();
+            assert_eq!(c.is_synced(&h), Some(true));
+            // A scanned entry has no descriptor in the queue: the insert
+            // gives it one.
+            drop(c);
+            let c = held(&dir);
+            assert_eq!(c.is_synced(&h), Some(false));
+            c.insert(&h, &d, ChunkState::Pinned).unwrap();
+            assert_eq!(c.is_synced(&h), Some(false), "no inline sync");
+            c.sync_pass();
+            assert_eq!(c.is_synced(&h), Some(true));
+        }
+
+        #[test]
+        fn a_rescanned_pin_promotion_syncs_a_reopened_descriptor_then_hashes_on_read() {
+            let dir = TempDir::new().unwrap();
+            let (h, d) = chunk(1, 4096);
+            {
+                let c = held(&dir);
+                c.insert(&h, &d, ChunkState::Clean).unwrap();
+                c.sync_pass();
+            }
+            let c = held(&dir);
+            assert!(c.set_state_if(&h, ChunkState::Clean, ChunkState::Pinned));
+            c.sync_pass();
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert_eq!(
+                c.is_verified(&h),
+                Some(false),
+                "synced, but not hashed since"
+            );
+            assert!(!c.resident(&h).unwrap().verified);
+            assert_eq!(c.get(&h).unwrap(), Some(d));
+            assert!(c.resident(&h).unwrap().verified);
+        }
+
+        #[test]
+        fn set_state_dirty_syncs_an_unsynced_entry_first() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(c.set_state(&h, ChunkState::Dirty));
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert_invariant(&c);
+        }
+
+        #[test]
+        fn an_unsynced_entry_is_hashed_on_every_disk_read_and_never_trusted() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(
+                !c.resident(&h).unwrap().verified,
+                "refused by passthrough and zero-copy"
+            );
+            assert_eq!(c.get(&h).unwrap(), Some(d.clone()));
+            assert!(
+                !c.resident(&h).unwrap().verified,
+                "a read sets no trust bit"
+            );
+            // Rot the file after a read that passed: the next read still
+            // hashes and catches it.
+            let mut rot = d.clone();
+            rot[7] ^= 0x40;
+            fs::write(c.chunk_path(&h), &rot).unwrap();
+            assert_eq!(c.get(&h).unwrap(), None);
+            assert!(!c.contains(&h));
+        }
+
+        #[test]
+        fn a_range_of_an_unsynced_entry_takes_the_hashing_path() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 1 << 20);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            let mut rot = d.clone();
+            rot[1 << 19] ^= 1;
+            fs::write(c.chunk_path(&h), &rot).unwrap();
+            assert_eq!(
+                c.get_range(&h, 0, 100).unwrap(),
+                None,
+                "the whole file was hashed"
+            );
+        }
+
+        #[test]
+        fn once_confirmed_the_entry_is_trusted_as_before() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            c.sync_pass();
+            assert!(c.resident(&h).unwrap().verified);
+            let mut rot = d;
+            rot[7] ^= 0x40;
+            fs::write(c.chunk_path(&h), &rot).unwrap();
+            assert_eq!(
+                c.get(&h).unwrap(),
+                Some(rot),
+                "admit trusts a confirmed entry"
+            );
+        }
+
+        #[test]
+        fn a_failed_background_sync_drops_the_entry_and_counts_it() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 64 << 20)
+                .unwrap()
+                .with_memory_cache(8 << 20);
+            c.hold_sync(true);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            c.admit_verified(&h, Bytes::from(d.clone()));
+            assert!(c.in_memory(&h));
+            c.sync.fail_sync.store(1, Ordering::Relaxed);
+            c.sync_pass();
+            assert!(!c.contains(&h), "the failing entry is gone");
+            assert!(!c.in_memory(&h), "and its memory copy");
+            assert!(!c.chunk_path(&h).exists());
+            assert_eq!(c.get(&h).unwrap(), None);
+            assert_eq!(c.usage().used, 0);
+            assert_eq!(c.sync_stats().failed, 1);
+            assert_eq!(c.sync_stats().confirmed, 0);
+        }
+
+        #[test]
+        fn a_batch_syncs_every_descriptor_and_confirms_every_entry() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let hs: Vec<_> = (1..=3).map(|i| chunk(i, 4096)).collect();
+            for (h, d) in &hs {
+                c.insert(h, d, ChunkState::Clean).unwrap();
+            }
+            c.sync_pass();
+            let mut synced = data_syncs(&c);
+            synced.sort();
+            let mut want: Vec<_> = hs.iter().map(|(h, _)| c.chunk_path(h)).collect();
+            want.sort();
+            assert_eq!(synced, want, "each file's own descriptor");
+            assert_eq!(c.sync_stats().confirmed, 3);
+            assert!(hs.iter().all(|(h, _)| c.is_synced(h) == Some(true)));
+        }
+
+        #[test]
+        fn a_failed_sync_in_a_batch_drops_only_its_entry() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let hs: Vec<_> = (1..=3).map(|i| chunk(i, 4096)).collect();
+            for (h, d) in &hs {
+                c.insert(h, d, ChunkState::Clean).unwrap();
+            }
+            c.sync.fail_sync.store(1, Ordering::Relaxed);
+            c.sync_pass();
+            let kept = hs.iter().filter(|(h, _)| c.contains(h)).count();
+            assert_eq!(kept, 2, "exactly the entry whose sync failed is gone");
+            assert_eq!(c.sync_stats().failed, 1);
+            assert_eq!(c.sync_stats().confirmed, 2);
+            assert_eq!(c.usage().used, 2 * 4096);
+        }
+
+        #[test]
+        fn a_failed_sync_of_a_pinned_promotion_drops_the_entry() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(c.set_state_if(&h, ChunkState::Clean, ChunkState::Pinned));
+            c.sync.fail_sync.store(1, Ordering::Relaxed);
+            c.sync_pass();
+            assert!(!c.contains(&h));
+            assert_eq!(c.sync_stats().failed, 1);
+        }
+
+        #[test]
+        fn a_restart_scan_hashes_after_a_sync_and_trusts_only_then() {
+            let dir = TempDir::new().unwrap();
+            let (h, d) = chunk(1, 4096);
+            {
+                let c = held(&dir);
+                c.insert(&h, &d, ChunkState::Clean).unwrap();
+                c.sync_pass();
+            }
+            let mut rot = d.clone();
+            rot[9] ^= 0x10;
+            fs::write(file_of(&dir, &h), &rot).unwrap();
+            let c = held(&dir);
+            assert_eq!(c.is_synced(&h), Some(false));
+            assert_eq!(
+                c.get(&h).unwrap(),
+                None,
+                "a rotted file is caught by the hash"
+            );
+            assert_eq!(data_syncs(&c), vec![c.chunk_path(&h)], "after a sync");
+            assert!(!c.contains(&h));
+            // An intact one: synced, hashed, then trusted.
+            fs::create_dir_all(file_of(&dir, &h).parent().unwrap()).unwrap();
+            fs::write(file_of(&dir, &h), &d).unwrap();
+            let c = held(&dir);
+            assert_eq!(c.get(&h).unwrap(), Some(d));
+            assert_eq!(c.is_synced(&h), Some(true));
+            assert!(c.resident(&h).unwrap().verified);
+            assert_eq!(c.sync_stats().queued, 0, "no worker involved");
+        }
+
+        #[test]
+        fn a_restart_scan_whose_sync_fails_drops_the_entry() {
+            let dir = TempDir::new().unwrap();
+            let (h, d) = chunk(1, 4096);
+            {
+                let c = held(&dir);
+                c.insert(&h, &d, ChunkState::Clean).unwrap();
+                c.sync_pass();
+            }
+            let c = held(&dir);
+            c.sync.fail_sync.store(1, Ordering::Relaxed);
+            assert_eq!(c.get(&h).unwrap(), None);
+            assert!(!c.contains(&h));
+            assert_eq!(c.sync_stats().failed, 1);
+        }
+
+        #[test]
+        fn a_full_queue_leaves_the_entry_unsynced_without_blocking() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let n = SYNC_QUEUE_MAX + 1;
+            let chunks: Vec<_> = (0..n).map(|i| chunk(i as u8 + 1, 512)).collect();
+            for (h, d) in &chunks {
+                c.insert(h, d, ChunkState::Clean).unwrap();
+            }
+            assert_eq!(c.sync_stats().queued, SYNC_QUEUE_MAX);
+            let (last, ld) = chunks.last().unwrap();
+            assert_eq!(c.is_synced(last), Some(false));
+            c.sync_pass();
+            assert_eq!(c.sync_stats().confirmed, SYNC_QUEUE_MAX as u64);
+            assert_eq!(
+                c.is_synced(last),
+                Some(false),
+                "no descriptor was kept for it"
+            );
+            assert!(!c.resident(last).unwrap().verified);
+            // Its first disk read syncs, then hashes, like a scanned file.
+            data_syncs(&c);
+            assert_eq!(c.get(last).unwrap().as_ref(), Some(ld));
+            assert_eq!(data_syncs(&c), vec![c.chunk_path(last)]);
+            assert_eq!(c.is_synced(last), Some(true));
+        }
+
+        #[test]
+        fn a_removed_entrys_queued_descriptor_is_dropped_without_a_sync() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            c.remove(&h).unwrap();
+            c.sync_pass();
+            assert_eq!(data_syncs(&c), Vec::<PathBuf>::new());
+            assert_eq!(c.sync_stats().confirmed, 0);
+        }
+
+        #[test]
+        fn a_forced_hash_of_an_unsynced_entry_sets_no_trust_bit() {
+            let dir = TempDir::new().unwrap();
+            let (h, d) = chunk(1, 4096);
+            {
+                let c = held(&dir);
+                c.insert(&h, &d, ChunkState::Clean).unwrap();
+                c.sync_pass();
+            }
+            let c = held(&dir);
+            assert_eq!(c.get_verified(&h).unwrap(), Some(d));
+            assert_eq!(c.is_verified(&h), Some(false), "hashed before any sync");
+            assert_eq!(c.is_synced(&h), Some(false));
+            assert_eq!(
+                data_syncs(&c),
+                Vec::<PathBuf>::new(),
+                "an uploader reads, it does not sync"
+            );
+        }
+
+        #[test]
+        fn a_descriptor_queued_for_an_earlier_entry_is_not_synced_in_place_of_a_re_created_ones() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (h, d) = chunk(1, 4096);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            c.remove(&h).unwrap();
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert_eq!(c.sync_stats().queued, 2);
+            // The first sync that runs is the new entry's own, and it
+            // fails: the entry goes. The earlier entry's descriptor is
+            // skipped, not synced in its place.
+            c.sync.fail_sync.store(1, Ordering::Relaxed);
+            c.sync_pass();
+            assert_eq!(
+                data_syncs(&c),
+                vec![c.chunk_path(&h)],
+                "only the new entry's descriptor"
+            );
+            assert!(!c.contains(&h));
+            assert_eq!(c.sync_stats().failed, 1);
+        }
+
+        #[test]
+        fn restore_dirty_marks_scanned_pending_chunks_synced() {
+            let dir = TempDir::new().unwrap();
+            let (h, d) = chunk(1, 4096);
+            {
+                let c = held(&dir);
+                c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            }
+            let c = held(&dir);
+            assert_eq!(c.is_synced(&h), Some(false));
+            assert_eq!(c.restore_dirty([h]), 1);
+            assert_eq!(c.state_of(&h), Some(ChunkState::Dirty));
+            assert_eq!(
+                c.is_synced(&h),
+                Some(true),
+                "its row was enrolled after a sync"
+            );
+            assert_invariant(&c);
+        }
+
+        #[test]
+        fn a_walk_over_every_state_changing_call_keeps_the_invariant() {
+            let dir = TempDir::new().unwrap();
+            let c = held(&dir);
+            let (a, ad) = chunk(1, 1024);
+            let (b, bd) = chunk(2, 1024);
+            let (e, ed) = chunk(3, 1024);
+            c.insert(&a, &ad, ChunkState::Clean).unwrap();
+            assert_invariant(&c);
+            c.insert(&a, &ad, ChunkState::Dirty).unwrap();
+            assert_invariant(&c);
+            c.insert(&b, &bd, ChunkState::Clean).unwrap();
+            c.set_state_if(&b, ChunkState::Clean, ChunkState::Pinned);
+            assert_invariant(&c);
+            c.insert(&e, &ed, ChunkState::Clean).unwrap();
+            c.set_state(&e, ChunkState::Dirty);
+            assert_invariant(&c);
+            c.set_state(&a, ChunkState::Clean);
+            c.sync_pass();
+            assert_invariant(&c);
+            for h in [a, b, e] {
+                assert!(c.is_synced(&h) == Some(true));
+            }
         }
     }
 }

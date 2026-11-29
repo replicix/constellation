@@ -7152,3 +7152,55 @@ ops for about one ship cadence each. If that shows in latency, raising
 
 See: `crates/meta/src/session.rs` (`deps`, `deps_wide`, `compact_wide`,
 `note_shipped`), `crates/authority/src/core/client.rs` (`hold_for_lost_deps`).
+
+## ADR-70: A Clean cache commit does not fdatasync; its entry is untrusted until a background sync confirms it
+
+**Status**: decided on 2026-11-30, after the P2P chunk bench (B's `fdatasync` on
+every received chunk cost 773 to 195 MiB/s on NVMe btrfs) and the Fable review
+of the sync rule. It amends the "durable cache insert (`fdatasync`, then
+rename)" of the flush path for `Clean` commits only.
+
+**Context**: a `Clean` entry is a copy of S3 or of a peer, never the copy an
+acknowledgement, a pending row or a commit rests on, so its commit does not need
+to wait for the device. Dropping the sync alone would be a regression: a
+writeback error after the commit (EIO, or ENOSPC on a thin volume) is reported
+only to the descriptor that wrote the file, and once the pages are evicted
+Admit-mode reads, passthrough and zero-copy would serve the wrong bytes with
+no hash. Today's sync detects exactly that.
+
+**Decision**:
+
+- A commit that leaves an entry `Dirty` or `Pinned` syncs inline, as before,
+  and fsyncs the directory that received the rename. A `Clean` commit does
+  neither.
+- A `Dirty` commit or insert onto an existing entry that is not synced rewrites
+  the chunk from the caller's bytes, `fdatasync`s it and renames it over the
+  entry's file under the state lock (inside `DiskCache`), so a pending row
+  never rests on an unsynced file. A `Pinned` promotion of such an entry does no
+  inline I/O: the background pass confirms it.
+- An unsynced `Clean` entry is untrusted: every disk read hashes it and sets no
+  trust bit, and passthrough and zero-copy refuse it (`Resident::verified` is
+  `verified && synced`). The memory tier may keep the bytes hashed in flight.
+- The commit keeps the spill's writer descriptor (open before the first write,
+  so it reports every writeback error since) in a bounded queue. A background
+  thread `fdatasync`s it: success marks the entry synced; an error drops the
+  entry, its memory copy and its file, counts it and logs at error level. A full
+  queue closes the descriptor and leaves the entry unsynced; the fetch path
+  never waits. The bound reuses the serve budget (16), no new knob.
+- A scanned entry (restart), an entry the queue turned away and a promotion
+  without a descriptor are unsynced with no kept descriptor: the first disk
+  read `fdatasync`s a reopened descriptor and only then hashes; a failed sync
+  drops the entry. Pending chunks (`restore_dirty`) are marked synced: their
+  rows were enrolled after a sync.
+
+**Rejected**: accepting the silent-writeback risk with a counter (a regression
+against today's detection); a periodic `syncfs` that clears trust bits (leaves a
+window and a re-hash can still read good pages from memory); re-verifying on
+every read (passthrough and zero-copy reads never reach the daemon).
+
+**Consequences**: a chunk read from disk inside the probation window is hashed
+(one blake3 pass), and passthrough waits for the pass; measured per file system
+in PROGRESS.md. `DiskCache::sync_stats()` counts confirmations and failures.
+
+See: `crates/fs-core/src/cache.rs` (`Durability`, `SyncCtx`, `commit_spill_in`,
+`read_disk`).

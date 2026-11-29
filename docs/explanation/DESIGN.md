@@ -289,7 +289,10 @@ instead of a 2 GiB sparse mirror).
 The flush composes the dirty chunks of a file in parallel
 (`CONSTELLATION_COMPOSE_CONCURRENCY`, with the workers' memory capped
 node-wide by `CONSTELLATION_COMPOSE_MEMORY`): each chunk's hash and its
-durable cache insert (`fdatasync`, then rename) overlap the others',
+durable cache insert (`fdatasync`, then rename; only for `Dirty` and `Pinned`
+entries, a `Clean` copy of S3 or of a peer is confirmed in the background,
+[ADR-70](DECISIONS.md#adr-70-a-clean-cache-commit-does-not-fdatasync-its-entry-is-untrusted-until-a-background-sync-confirms-it))
+overlap the others',
 and every insert completes before the
 manifest commit journals the chunks as pending uploads — the order a
 `--write-mode back` close relies on (its upload queue is those cache

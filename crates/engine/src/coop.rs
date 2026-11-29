@@ -2615,6 +2615,9 @@ mod tests {
         tokio::spawn(async move { peers_a.serve(service).await });
 
         let cache_b = Arc::new(DiskCache::open(dir.path().join("b"), 4 << 20).unwrap());
+        // Hold the confirming pass, to look at the entries between the
+        // fetch and their fdatasync.
+        cache_b.hold_sync(true);
         let b = Coop::new_with_config(
             cache_b.clone(),
             store.clone(),
@@ -2630,6 +2633,11 @@ mod tests {
         assert_eq!(&b.fetch(&s3_h).await.expect("S3 fetch"), &from_s3);
         assert!(cache_b.contains(&s3_h));
         assert!(cache_b.s3_backed(&s3_h), "an S3 read proves S3 has it");
+        assert_eq!(
+            cache_b.is_synced(&s3_h),
+            Some(false),
+            "a fetch does not wait for the device"
+        );
 
         // The epoch case: whatever a peer says, its bytes are not proof.
         let mut got = None;
@@ -2647,6 +2655,15 @@ mod tests {
         );
         assert!(cache_b.contains(&peer_h));
         assert!(!cache_b.s3_backed(&peer_h), "a peer copy proves nothing");
+        assert_eq!(
+            cache_b.is_synced(&peer_h),
+            Some(false),
+            "a peer copy settles Clean with no inline fdatasync"
+        );
+        assert_eq!(cache_b.sync_stats().queued, 2);
+        cache_b.sync_pass();
+        assert_eq!(cache_b.is_synced(&peer_h), Some(true));
+        assert_eq!(cache_b.is_synced(&s3_h), Some(true));
     }
 
     #[test]
