@@ -39,7 +39,7 @@ use crate::error::CoreError;
 use crate::memcache::{MemCache, MemCacheStats};
 use bytes::Bytes;
 use replicix_chunkfmt::ChunkHash;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -323,6 +323,31 @@ pub struct DiskCache {
     /// Bytes read from chunk files by reads ([`Self::read_disk`],
     /// [`Self::get_range`]): the disk traffic a read costs.
     disk_read_bytes: AtomicU64,
+    /// Directories whose link in their parent this process has already
+    /// fsynced, so a later non-Clean commit into them syncs only the
+    /// directory that received the rename.
+    synced_dirs: Mutex<SyncedDirs>,
+    /// Test-only record of renames and directory fsyncs, in order.
+    #[cfg(test)]
+    fs_log: Mutex<Vec<FsOp>>,
+    /// Test-only: make the next directory fsync fail.
+    #[cfg(test)]
+    fail_dir_sync: std::sync::atomic::AtomicBool,
+}
+
+/// Which `<aa>` and `<aa>/<bb>` levels are known durable (see
+/// [`DiskCache::sync_chunk_dirs`]), keyed by their hex name.
+#[derive(Debug, Default)]
+struct SyncedDirs {
+    aa: HashSet<[u8; 2]>,
+    bb: HashSet<[u8; 4]>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FsOp {
+    Rename(PathBuf),
+    SyncDir(PathBuf),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,6 +517,11 @@ impl DiskCache {
             flights: Mutex::new(HashMap::new()),
             verify: CacheVerify::default(),
             disk_read_bytes: AtomicU64::new(0),
+            synced_dirs: Mutex::new(SyncedDirs::default()),
+            #[cfg(test)]
+            fs_log: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         };
         cache.rescan()?;
         Ok(cache)
@@ -1159,7 +1189,11 @@ impl DiskCache {
                 (old, entry.state)
             }) {
                 st.note(*hash, Some(old), Some(now));
-                return Ok(());
+                drop(st);
+                // The winner of the race may not have synced its rename
+                // yet, or the entry may have come in Clean, which never
+                // does: this caller is about to write a row for it.
+                return self.sync_if_durable(state, &path);
             }
             let victims = plan_eviction(&mut st, size, self.budget, self.memory.as_ref())?;
             for (victim, _) in &victims {
@@ -1189,10 +1223,86 @@ impl DiskCache {
                 }
                 return Err(error.into());
             }
+            #[cfg(test)]
+            self.fs_log.lock().unwrap().push(FsOp::Rename(path.clone()));
             victims
         };
 
         self.unlink_absent(&victims);
+        if let Err(error) = self.sync_if_durable(state, &path) {
+            // The caller gets an error and writes no row: do not leave an
+            // unevictable entry nobody owes an upload for.
+            let mut st = self.state.lock().unwrap();
+            if st.entries.get(hash).is_some_and(|e| e.state == state) {
+                if let Some(entry) = st.entries.remove(hash) {
+                    st.used -= entry.size;
+                    st.note(*hash, Some(entry.state), None);
+                }
+                let _ = fs::remove_file(&path);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// A commit that leaves a chunk Dirty or Pinned is what a pending row
+    /// and an acknowledged write rest on, so its file name must survive a
+    /// power loss before the caller goes on to write the row. The data
+    /// was fdatasynced; the rename (and any directory created for it) was
+    /// not, and on btrfs waits for the next transaction commit, while
+    /// ext4 and xfs persist it only if some later fsync happens to force
+    /// the journal. A Clean commit is refetchable and syncs nothing.
+    fn sync_if_durable(&self, state: ChunkState, path: &Path) -> Result<(), CoreError> {
+        if state == ChunkState::Clean {
+            return Ok(());
+        }
+        self.sync_chunk_dirs(path)
+    }
+
+    /// fsync `<root>/<aa>/<bb>` (it received the rename), then `<aa>` and
+    /// the root when this process has not yet synced the link that made
+    /// `<bb>` and `<aa>` reachable. Created-but-unsynced levels are
+    /// found through the in-memory set, so a Clean commit that created a
+    /// directory is covered by the first non-Clean one after it, and a
+    /// restart starts with an empty set (one extra pass per directory).
+    fn sync_chunk_dirs(&self, path: &Path) -> Result<(), CoreError> {
+        let bb_dir = path.parent().expect("chunk path has <aa>/<bb> parents");
+        let aa_dir = bb_dir.parent().expect("chunk path has an <aa> parent");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::as_bytes)
+            .filter(|n| n.len() >= 4)
+            .expect("chunk file names are hex");
+        let aa_key = [name[0], name[1]];
+        let bb_key = [name[0], name[1], name[2], name[3]];
+        self.sync_dir(bb_dir)?;
+        let (aa_known, bb_known) = {
+            let synced = self.synced_dirs.lock().unwrap();
+            (synced.aa.contains(&aa_key), synced.bb.contains(&bb_key))
+        };
+        if bb_known {
+            return Ok(());
+        }
+        self.sync_dir(aa_dir)?;
+        if !aa_known {
+            self.sync_dir(&self.root)?;
+        }
+        let mut synced = self.synced_dirs.lock().unwrap();
+        synced.aa.insert(aa_key);
+        synced.bb.insert(bb_key);
+        Ok(())
+    }
+
+    fn sync_dir(&self, dir: &Path) -> Result<(), CoreError> {
+        #[cfg(test)]
+        {
+            self.fs_log.lock().unwrap().push(FsOp::SyncDir(dir.to_path_buf()));
+            if self.fail_dir_sync.swap(false, Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected directory fsync failure").into());
+            }
+        }
+        fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 
@@ -1225,7 +1335,10 @@ impl DiskCache {
                 (old, e.state)
             }) {
                 st.note(*hash, Some(old), Some(now));
-                return Ok(());
+                drop(st);
+                // See `commit_spill_in`: the entry's rename may not be
+                // durable, and a row is about to name it.
+                return self.sync_if_durable(state, &self.path_for(hash));
             }
         }
         let mut spill = self.begin_spill()?;
@@ -2888,6 +3001,155 @@ mod tests {
                 Some(size),
                 "{hash:?} accounted but not on disk"
             );
+        }
+    }
+
+    /// Directory-fsync ordering (power-loss durability of a pending row's
+    /// chunk file). A real power cut cannot be injected from a unit test:
+    /// these assert the order of renames and directory syncs the cache
+    /// issues, through the `fs_log` hook, not what a kernel then persists.
+    mod dir_sync {
+        use super::*;
+
+        fn hex_of(h: &ChunkHash) -> String {
+            String::from_utf8(h.hex_ascii().to_vec()).unwrap()
+        }
+
+        /// A chunk whose hash starts with `prefix` (hex), by search.
+        fn chunk_with_prefix(prefix: &str) -> (ChunkHash, Vec<u8>) {
+            (0u32..)
+                .map(|i| i.to_le_bytes().to_vec())
+                .map(|d| (ChunkHash::of(&d), d))
+                .find(|(h, _)| hex_of(h).starts_with(prefix))
+                .expect("a chunk with the prefix exists")
+        }
+
+        fn log(c: &DiskCache) -> Vec<FsOp> {
+            std::mem::take(&mut *c.fs_log.lock().unwrap())
+        }
+
+        fn syncs(ops: &[FsOp]) -> Vec<PathBuf> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    FsOp::SyncDir(p) => Some(p.clone()),
+                    FsOp::Rename(_) => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn dirty_insert_syncs_bb_aa_root_after_the_rename_and_before_returning() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (h, d) = chunk(1, 100);
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            // The caller writes its pending row only after insert returned,
+            // so everything logged here precedes the row.
+            let path = c.chunk_path(&h);
+            let bb = path.parent().unwrap().to_path_buf();
+            let aa = bb.parent().unwrap().to_path_buf();
+            assert_eq!(
+                log(&c),
+                vec![
+                    FsOp::Rename(path),
+                    FsOp::SyncDir(bb),
+                    FsOp::SyncDir(aa),
+                    FsOp::SyncDir(c.root.clone()),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_second_dirty_insert_into_a_synced_directory_syncs_only_bb() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (h1, d1) = chunk(1, 100);
+            let prefix = &hex_of(&h1)[..4];
+            let (h2, d2) = chunk_with_prefix(prefix);
+            assert_ne!(h1, h2);
+            c.insert(&h1, &d1, ChunkState::Dirty).unwrap();
+            log(&c);
+            c.insert(&h2, &d2, ChunkState::Dirty).unwrap();
+            let ops = log(&c);
+            assert_eq!(
+                syncs(&ops),
+                vec![c.chunk_path(&h2).parent().unwrap().to_path_buf()]
+            );
+        }
+
+        #[test]
+        fn a_new_bb_under_a_synced_aa_syncs_bb_and_aa_but_not_the_root() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (h1, d1) = chunk(1, 100);
+            let aa = &hex_of(&h1)[..2];
+            let (h2, d2) = (0u32..)
+                .map(|i| i.to_le_bytes().to_vec())
+                .map(|d| (ChunkHash::of(&d), d))
+                .find(|(h, _)| hex_of(h).starts_with(aa) && hex_of(h)[2..4] != hex_of(&h1)[2..4])
+                .unwrap();
+            c.insert(&h1, &d1, ChunkState::Dirty).unwrap();
+            log(&c);
+            c.insert(&h2, &d2, ChunkState::Dirty).unwrap();
+            let synced = syncs(&log(&c));
+            assert_eq!(synced.len(), 2);
+            assert!(!synced.contains(&c.root));
+        }
+
+        #[test]
+        fn a_clean_insert_syncs_no_directory_and_the_next_dirty_one_covers_it() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (h1, d1) = chunk(1, 100);
+            c.insert(&h1, &d1, ChunkState::Clean).unwrap();
+            let ops = log(&c);
+            assert_eq!(ops.len(), 1, "only the rename: {ops:?}");
+            let (h2, d2) = chunk_with_prefix(&hex_of(&h1)[..4]);
+            c.insert(&h2, &d2, ChunkState::Dirty).unwrap();
+            // The Clean commit created the directories and synced none: the
+            // Dirty one must sync bb, aa and the root.
+            assert_eq!(syncs(&log(&c)).len(), 3);
+        }
+
+        #[test]
+        fn a_dirty_insert_of_a_clean_resident_chunk_syncs_its_directory() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (h, d) = chunk(1, 100);
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            log(&c);
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            assert_eq!(syncs(&log(&c)).len(), 3);
+        }
+
+        #[test]
+        fn a_failed_directory_sync_fails_the_commit_and_leaves_no_entry() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (h, d) = chunk(1, 100);
+            c.fail_dir_sync.store(true, Ordering::Relaxed);
+            assert!(c.insert(&h, &d, ChunkState::Dirty).is_err());
+            assert!(!c.contains(&h));
+            assert!(!c.chunk_path(&h).exists());
+            assert_eq!(c.usage().used, 0);
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            assert!(c.contains(&h));
+        }
+
+        #[test]
+        fn a_spill_commit_follows_the_same_rule() {
+            let dir = TempDir::new().unwrap();
+            let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+            let (hd, dd) = chunk(1, 100);
+            let (hc, dc) = chunk(2, 100);
+            let mut sp = c.begin_spill().unwrap();
+            sp.write_all(&dd).unwrap();
+            c.commit_spill(&hd, sp, ChunkState::Pinned).unwrap();
+            assert_eq!(syncs(&log(&c)).len(), 3);
+            let mut sp = c.begin_spill().unwrap();
+            sp.write_all(&dc).unwrap();
+            c.commit_spill(&hc, sp, ChunkState::Clean).unwrap();
+            assert!(syncs(&log(&c)).is_empty());
         }
     }
 }
