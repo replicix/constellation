@@ -537,8 +537,12 @@ impl constellation_net::PeerService for P2pBridge {
         from_hex: String,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<Vec<u8>, constellation_net::ChunkDecline>>
-                + Send
+            dyn std::future::Future<
+                    Output = Result<
+                        constellation_net::ServedChunk,
+                        constellation_net::ChunkDecline,
+                    >,
+                > + Send
                 + '_,
         >,
     > {

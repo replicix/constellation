@@ -1254,6 +1254,42 @@ pub struct DigestDelta {
     pub buckets: u32,
 }
 
+/// A chunk to write to a requester, with the serving budget that bounds
+/// its memory. The budget is released when this is dropped, so the
+/// stream handler holds it until the body write has finished or failed.
+#[must_use]
+pub struct ServedChunk {
+    data: Vec<u8>,
+    _hold: Box<dyn std::any::Any + Send + Sync>,
+}
+
+impl ServedChunk {
+    /// `data`, with `hold` (a budget guard) kept alive as long as it.
+    pub fn new(data: Vec<u8>, hold: impl std::any::Any + Send + Sync) -> Self {
+        Self {
+            data,
+            _hold: Box::new(hold),
+        }
+    }
+
+    /// A chunk that holds no budget.
+    pub fn unheld(data: Vec<u8>) -> Self {
+        Self::new(data, ())
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl std::fmt::Debug for ServedChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServedChunk")
+            .field("len", &self.data.len())
+            .finish()
+    }
+}
+
 /// One chunk pulled from a peer, with the timing the source selector
 /// needs. `ttfb` is measured to the control reply, so `ttfb` and the
 /// caller's end-to-end duration bracket the body transfer.
@@ -1420,12 +1456,16 @@ pub trait PeerService: Send + Sync + 'static {
     /// Async for the same reason as `lease_requested`: answering means
     /// reading and verifying up to a whole chunk from disk, which must
     /// not happen inline on a runtime worker.
+    ///
+    /// The serving budget the answer holds travels with it
+    /// ([`ServedChunk`]): the caller keeps the chunk, and so the budget,
+    /// until the body is written or the write gives up.
     fn serve_chunk(
         &self,
         _hash: [u8; 32],
         _from_hex: String,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<u8>, ChunkDecline>> + Send + '_>,
+        Box<dyn std::future::Future<Output = Result<ServedChunk, ChunkDecline>> + Send + '_>,
     > {
         Box::pin(async move { Err(ChunkDecline::Busy) })
     }
@@ -2379,7 +2419,14 @@ impl P2p {
         let result = match self.request_chunk_on(&first, expect, hash).await {
             Ok(value) => Ok(value),
             Err(first_error) => {
-                self.invalidate_connection(expect, first.stable_id()).await;
+                // Only a closed connection leaves the control slot: a
+                // stream-scoped failure (a reset, a short body, a bad
+                // length) says nothing about the connection, and emptying
+                // the slot made `connection_alive` false, which a settle
+                // in its late window reads as an outage.
+                if first.close_reason().is_some() {
+                    self.invalidate_connection(expect, first.stable_id()).await;
+                }
                 let retry = self.connection(&peer).await?;
                 self.request_chunk_on(&retry, expect, hash)
                     .await
@@ -3003,6 +3050,15 @@ impl P2p {
         let gate = self.pool.gate(&peer)?;
         let conn = gate.lock().await.clone()?;
         Some(async move { conn.closed().await.to_string() })
+    }
+
+    /// The pooled control connection to `peer`, dialed if need be.
+    #[cfg(test)]
+    pub(crate) async fn test_connection(
+        &self,
+        peer: &EndpointAddr,
+    ) -> Result<iroh::endpoint::Connection> {
+        self.connection(peer).await
     }
 
     #[cfg(test)]

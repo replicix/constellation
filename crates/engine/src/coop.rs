@@ -42,7 +42,7 @@ use constellation_net::bloom::{
 };
 use constellation_net::message::{gossip_wire_len, SIGNED_ENVELOPE};
 use constellation_net::reconcile::key_of;
-use constellation_net::{Bloom, ChunkDecline, PathKind, Payload, Peers};
+use constellation_net::{Bloom, ChunkDecline, PathKind, Payload, Peers, ServedChunk};
 use constellation_store_s3::{ChunkStore, DecodePriority};
 use replicix_chunkfmt::ChunkHash;
 use std::collections::{HashMap, HashSet};
@@ -638,11 +638,15 @@ impl Coop {
     /// The read itself goes to a blocking thread: it is a synchronous
     /// file read plus a blake3 verify of up to a whole chunk, and this
     /// runs inside the peer accept path on a runtime worker.
+    ///
+    /// The serving slot is held by the returned [`ServedChunk`], not by
+    /// this call: the body is written after it returns, and the slot has
+    /// to bound that memory until the write is done.
     pub async fn serve_chunk(
         self: &Arc<Self>,
         hash: [u8; 32],
         from_hex: &str,
-    ) -> Result<Vec<u8>, ChunkDecline> {
+    ) -> Result<ServedChunk, ChunkDecline> {
         // A chunk handed off to a peer (EC2 finding 1) is served to it
         // although dirty, and whether or not the cooperative cache is on;
         // so is every chunk while a continuation epoch is open (its
@@ -651,7 +655,7 @@ impl Coop {
         if !self.config.enabled && !offered {
             return Err(ChunkDecline::Busy);
         }
-        let _slot = self.try_serve_slot(from_hex).ok_or(ChunkDecline::Busy)?;
+        let slot = self.try_serve_slot(from_hex).ok_or(ChunkDecline::Busy)?;
         let this = self.clone();
         let read = tokio::task::spawn_blocking(move || {
             if offered {
@@ -673,7 +677,7 @@ impl Coop {
         self.counters
             .bytes_served
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        Ok(data)
+        Ok(ServedChunk::new(data, slot))
     }
 
     fn absence_reason(&self, hash: &[u8; 32]) -> ChunkDecline {
@@ -685,7 +689,7 @@ impl Coop {
         }
     }
 
-    fn try_serve_slot(&self, from_hex: &str) -> Option<ServeSlot<'_>> {
+    fn try_serve_slot(self: &Arc<Self>, from_hex: &str) -> Option<ServeSlot> {
         let mut b = self.budget.lock().unwrap();
         if b.global >= MAX_GLOBAL_SERVES {
             return None;
@@ -697,7 +701,7 @@ impl Coop {
         *n += 1;
         b.global += 1;
         Some(ServeSlot {
-            coop: self,
+            coop: self.clone(),
             from: from_hex.to_string(),
         })
     }
@@ -1683,12 +1687,12 @@ impl DigestTracker {
     }
 }
 
-struct ServeSlot<'a> {
-    coop: &'a Coop,
+struct ServeSlot {
+    coop: Arc<Coop>,
     from: String,
 }
 
-impl Drop for ServeSlot<'_> {
+impl Drop for ServeSlot {
     fn drop(&mut self) {
         if let Ok(mut b) = self.coop.budget.lock() {
             b.global = b.global.saturating_sub(1);
@@ -1901,7 +1905,14 @@ mod tests {
         let data = vec![9u8; 4096];
         let hash = ChunkHash::of(&data);
         c.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
-        assert_eq!(c.serve_chunk(hash.0, "peer-a").await.unwrap(), data);
+        let served = c.serve_chunk(hash.0, "peer-a").await.unwrap();
+        assert_eq!(served.bytes(), data);
+        assert_eq!(
+            c.budget.lock().unwrap().global,
+            1,
+            "the slot must be held while the body is still to be written"
+        );
+        drop(served);
         assert_eq!(
             c.budget.lock().unwrap().global,
             0,
@@ -1936,6 +1947,34 @@ mod tests {
         assert_eq!(c.budget.lock().unwrap().global, 0);
     }
 
+    /// The slot is the serving budget of the body that is still being
+    /// written: four chunks served and not yet written take the peer's
+    /// whole share, and the fifth request is `Busy` until one is dropped.
+    #[tokio::test]
+    async fn served_chunks_hold_the_peers_share_until_written() {
+        let (c, _dir) = coop();
+        let data = vec![9u8; 4096];
+        let hash = ChunkHash::of(&data);
+        c.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_PER_PEER_SERVES {
+            held.push(
+                c.serve_chunk(hash.0, "peer-a")
+                    .await
+                    .expect("within the share"),
+            );
+        }
+        assert_eq!(
+            c.serve_chunk(hash.0, "peer-a")
+                .await
+                .map(|s| s.bytes().to_vec()),
+            Err(ChunkDecline::Busy),
+            "served chunks not yet written freed their slots"
+        );
+        held.pop();
+        assert!(c.serve_chunk(hash.0, "peer-a").await.is_ok());
+    }
+
     /// Dirty chunks are not durable yet, so serving one would hand a
     /// peer bytes that S3 cannot confirm.
     #[tokio::test]
@@ -1945,7 +1984,9 @@ mod tests {
         let hash = ChunkHash::of(&data);
         c.cache.insert(&hash, &data, ChunkState::Dirty).unwrap();
         assert_eq!(
-            c.serve_chunk(hash.0, "peer-a").await,
+            c.serve_chunk(hash.0, "peer-a")
+                .await
+                .map(|s| s.bytes().to_vec()),
             Err(ChunkDecline::Absent)
         );
         assert_eq!(
@@ -2144,7 +2185,10 @@ mod tests {
         put_bucket(&disabled, 2, 1, &[h(1)], 0, 1);
         assert_eq!(disabled.candidates(&ChunkHash(h(1))).0, vec![SourceId::S3]);
         assert_eq!(
-            disabled.serve_chunk(h(1), "peer").await,
+            disabled
+                .serve_chunk(h(1), "peer")
+                .await
+                .map(|s| s.bytes().to_vec()),
             Err(ChunkDecline::Busy)
         );
         drop(dir);
@@ -2257,7 +2301,7 @@ mod tests {
             hash: [u8; 32],
             from_hex: String,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Vec<u8>, ChunkDecline>> + Send + '_>,
+            Box<dyn std::future::Future<Output = Result<ServedChunk, ChunkDecline>> + Send + '_>,
         > {
             Box::pin(async move { self.0.serve_chunk(hash, &from_hex).await })
         }
@@ -2537,18 +2581,24 @@ mod tests {
         // Evicted but not yet drained: still published, so a race.
         c.cache.remove(&hash).unwrap();
         assert_eq!(
-            c.serve_chunk(hash.0, "peer-a").await,
+            c.serve_chunk(hash.0, "peer-a")
+                .await
+                .map(|s| s.bytes().to_vec()),
             Err(ChunkDecline::RecentlyRemoved)
         );
         // Drained: remembered inside the grace window, still a race.
         c.drain_digest_events(true);
         assert_eq!(
-            c.serve_chunk(hash.0, "peer-a").await,
+            c.serve_chunk(hash.0, "peer-a")
+                .await
+                .map(|s| s.bytes().to_vec()),
             Err(ChunkDecline::RecentlyRemoved)
         );
         // Never held: a false positive on the requester's side.
         assert_eq!(
-            c.serve_chunk(h(77), "peer-a").await,
+            c.serve_chunk(h(77), "peer-a")
+                .await
+                .map(|s| s.bytes().to_vec()),
             Err(ChunkDecline::Absent)
         );
     }

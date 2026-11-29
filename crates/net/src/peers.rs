@@ -47,6 +47,9 @@ pub struct HandoffAccepted {
 /// Keep this named and single-layered so source hedging/cancellation has
 /// one predictable upper bound.
 const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The stream reset code of a chunk serve that ran past
+/// [`CHUNK_REQUEST_TIMEOUT`].
+const CHUNK_SERVE_TIMED_OUT: u32 = 0x4354; // "CT"
 
 /// Per-connection ceiling on concurrently handled streams. High enough
 /// that a peer's chunk requests overlap (the cooperative cache caps its
@@ -149,7 +152,23 @@ struct Inner {
     /// ([`Peers::regossip`]).
     gossip_up: Mutex<std::collections::HashSet<iroh::EndpointId>>,
     regossiping: Mutex<std::collections::HashSet<iroh::EndpointId>>,
+    /// The connections [`handle_conn`] serves, per key (lowercase hex),
+    /// oldest first: at most [`MAX_INBOUND_CONNS_PER_KEY`] each.
+    inbound: Mutex<HashMap<String, Vec<iroh::endpoint::Connection>>>,
 }
+
+/// How many inbound connections one enrolled key may hold open on the
+/// direct ALPN: the requester's pooled connection and its liveness lane,
+/// and two more for a replaced one that has not closed yet. Each carries
+/// [`MAX_CONCURRENT_STREAMS`] stream permits, so without a bound one key
+/// could hold any number of them (and of chunk bodies in flight). One
+/// more closes the oldest: the newest connection is the live one, and a
+/// requester whose close frame was lost is not locked out by its own
+/// ghost.
+const MAX_INBOUND_CONNS_PER_KEY: usize = 4;
+
+/// The close code of a connection closed for the cap above.
+const TOO_MANY_CONNECTIONS: u32 = 0x544d; // "TM"
 
 /// A key in one of [`Inner`]'s loop sets, removed when the loop ends,
 /// however it ends (the node may be gone by then).
@@ -193,6 +212,7 @@ impl Peers {
             redialing: Mutex::new(std::collections::HashSet::new()),
             gossip_up: Mutex::new(std::collections::HashSet::new()),
             regossiping: Mutex::new(std::collections::HashSet::new()),
+            inbound: Mutex::new(HashMap::new()),
         });
         // A dead pooled connection was just evicted (the peer crashed,
         // or restarted under the same key) and every connection to it
@@ -674,28 +694,26 @@ impl Peers {
             .get(&node_id)
             .map(|p| p.addr.clone())
             .ok_or_else(|| anyhow::anyhow!("peer {node_id} has no endpoint"))?;
+        // A chunk fetch is not link evidence. `Peer::connected`,
+        // `last_seen` and `rtt_ms` feed the authority core (redirect
+        // targets, promises, stream retry, backup selection), and a
+        // transfer's timeout or stream error, or the time a body takes,
+        // says nothing about whether the peer can be reached: only the
+        // control exchanges write them. What a fetch does learn is the
+        // selected path.
         match tokio::time::timeout(timeout, inner.p2p.request_chunk(addr.clone(), hash)).await {
             Ok(Ok(Ok(fetch))) => {
-                let rtt = fetch.rtt.unwrap_or(Duration::ZERO);
-                self.note_rtt(node_id, rtt, true, fetch.path);
+                self.note_path(node_id, fetch.path);
                 Ok(Ok(fetch))
             }
             Ok(Ok(Err(why))) => {
                 // Soft miss: path still observed if the connection is live.
                 let path = inner.p2p.path_kind(addr.id).await;
-                if path != PathKind::Unknown {
-                    self.note_path(node_id, path);
-                }
+                self.note_path(node_id, path);
                 Ok(Err(why))
             }
-            Ok(Err(e)) => {
-                self.note_rtt(node_id, Duration::ZERO, false, PathKind::Unknown);
-                Err(e)
-            }
-            Err(_) => {
-                self.note_rtt(node_id, timeout, false, PathKind::Unknown);
-                anyhow::bail!("chunk request to {node_id} timed out")
-            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => anyhow::bail!("chunk request to {node_id} timed out"),
         }
     }
 
@@ -1614,6 +1632,7 @@ async fn handle_conn<S: PeerService>(
     // Tracked for eviction: the handshake hook passed it over if the key
     // was not enrolled then (`P2p::admitted`).
     inner.p2p.admitted(&conn);
+    let _registered = register_inbound(inner, &hex, &conn);
     // Streams run concurrently rather than one-at-a-time. A chunk
     // request costs a disk read plus a multi-megabyte transfer, so
     // serializing behind `accept_bi` would both stall unrelated requests
@@ -1686,6 +1705,54 @@ async fn handle_conn<S: PeerService>(
                 tracing::debug!(peer = %hex, error = %e, "peer stream ended with an error");
             }
         });
+    }
+}
+
+/// Count `conn` against its key's [`MAX_INBOUND_CONNS_PER_KEY`], closing
+/// the oldest ones past it. The entry leaves the map when the guard drops
+/// (the connection ended, however it did).
+fn register_inbound(
+    inner: &Arc<Inner>,
+    hex: &str,
+    conn: &iroh::endpoint::Connection,
+) -> InboundRegistration {
+    let evicted = {
+        let mut map = inner.inbound.lock().unwrap();
+        let list = map.entry(hex.to_string()).or_default();
+        list.retain(|c| c.close_reason().is_none());
+        list.push(conn.clone());
+        let excess = list.len().saturating_sub(MAX_INBOUND_CONNS_PER_KEY);
+        list.drain(..excess).collect::<Vec<_>>()
+    };
+    for old in evicted {
+        tracing::warn!(peer = %hex, "closing the oldest connection of a key past its connection cap");
+        old.close(TOO_MANY_CONNECTIONS.into(), b"too many connections");
+    }
+    InboundRegistration {
+        inner: Arc::downgrade(inner),
+        hex: hex.to_string(),
+        id: conn.stable_id(),
+    }
+}
+
+struct InboundRegistration {
+    inner: std::sync::Weak<Inner>,
+    hex: String,
+    id: usize,
+}
+
+impl Drop for InboundRegistration {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut map = inner.inbound.lock().unwrap();
+        if let Some(list) = map.get_mut(&self.hex) {
+            list.retain(|c| c.stable_id() != self.id);
+            if list.is_empty() {
+                map.remove(&self.hex);
+            }
+        }
     }
 }
 
@@ -2386,17 +2453,32 @@ async fn handle_stream<S: PeerService>(
                 }
             }
             Payload::ChunkRequest { hash } => {
-                let served = service.serve_chunk(hash, hex.to_string()).await;
-                let status = match &served {
-                    Ok(_) => crate::message::ChunkStatus::Found,
-                    Err(why) => crate::message::ChunkStatus::Declined(*why),
+                // The whole serve (the cache read, the reply and the body
+                // write) is bounded, and the serving budget rides with
+                // the chunk until the write has finished or failed: a
+                // requester that reads slowly, or never, cannot keep a
+                // body in memory past it, nor take its budget for ever.
+                let serve = async {
+                    let served = service.serve_chunk(hash, hex.to_string()).await;
+                    let status = match &served {
+                        Ok(_) => crate::message::ChunkStatus::Found,
+                        Err(why) => crate::message::ChunkStatus::Declined(*why),
+                    };
+                    let reply = Payload::ChunkResponse { hash, status };
+                    write_payload(&mut send, &reply).await?;
+                    if let Ok(chunk) = &served {
+                        use tokio::io::AsyncWriteExt;
+                        send.write_u64(chunk.bytes().len() as u64).await?;
+                        send.write_all(chunk.bytes()).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
                 };
-                let reply = Payload::ChunkResponse { hash, status };
-                write_payload(&mut send, &reply).await?;
-                if let Ok(bytes) = served {
-                    use tokio::io::AsyncWriteExt;
-                    send.write_u64(bytes.len() as u64).await?;
-                    send.write_all(&bytes).await?;
+                match tokio::time::timeout(CHUNK_REQUEST_TIMEOUT, serve).await {
+                    Ok(done) => done?,
+                    Err(_) => {
+                        let _ = send.reset(CHUNK_SERVE_TIMED_OUT.into());
+                        anyhow::bail!("chunk serve to {hex} ran past its bound");
+                    }
                 }
                 let _ = send.finish();
                 return Ok(None);
@@ -3612,6 +3694,17 @@ mod tests {
         delay: Duration,
         in_flight: AtomicU32,
         peak: AtomicU32,
+        /// Served chunks not yet dropped: the budget `coop` holds until
+        /// the body is written.
+        held: Arc<AtomicU32>,
+    }
+
+    /// One entry of [`ChunkServer::held`].
+    struct Held(Arc<AtomicU32>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, AtomicOrder::SeqCst);
+        }
     }
 
     impl ChunkServer {
@@ -3621,6 +3714,7 @@ mod tests {
                 delay,
                 in_flight: AtomicU32::new(0),
                 peak: AtomicU32::new(0),
+                held: Arc::new(AtomicU32::new(0)),
             })
         }
     }
@@ -3649,8 +3743,9 @@ mod tests {
             _from_hex: String,
         ) -> std::pin::Pin<
             Box<
-                dyn std::future::Future<Output = Result<Vec<u8>, crate::message::ChunkDecline>>
-                    + Send
+                dyn std::future::Future<
+                        Output = Result<crate::endpoint::ServedChunk, crate::message::ChunkDecline>,
+                    > + Send
                     + '_,
             >,
         > {
@@ -3670,6 +3765,10 @@ mod tests {
                 drop(slot);
                 self.data
                     .clone()
+                    .map(|data| {
+                        self.held.fetch_add(1, AtomicOrder::SeqCst);
+                        crate::endpoint::ServedChunk::new(data, Held(self.held.clone()))
+                    })
                     .ok_or(crate::message::ChunkDecline::Absent)
             })
         }
@@ -3703,6 +3802,184 @@ mod tests {
 
     fn a_hash() -> [u8; 32] {
         [9u8; 32]
+    }
+
+    /// The directory's link fields as the authority core reads them.
+    fn link_of(asker: &Peers) -> (bool, Option<Instant>, Option<u64>, u64) {
+        let inner = asker.inner.as_ref().unwrap();
+        let p = inner.peers.lock().unwrap();
+        let p = &p[&1];
+        (p.connected, p.last_seen, p.rtt_ms, *inner.links.borrow())
+    }
+
+    /// Wait for the ping that enrolment starts to bring the link up, so
+    /// that nothing else writes the directory while a test looks at it.
+    async fn settled_link(asker: &Peers) -> (bool, Option<Instant>, Option<u64>, u64) {
+        let started = Instant::now();
+        while !link_of(asker).0 && started.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            link_of(asker).0,
+            "setup: the enrolment ping brings the link up"
+        );
+        // Past the ping's own bookkeeping.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        link_of(asker)
+    }
+
+    /// A chunk fetch is not link evidence (`Peer::connected`, `last_seen`
+    /// and `rtt_ms` feed the authority core's redirect targets, promises
+    /// and backup selection): not when it succeeds, errors or times out.
+    #[tokio::test]
+    async fn a_chunk_fetch_never_writes_the_link_evidence() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let asker = chunk_pair(service.clone()).await;
+        let before = settled_link(&asker).await;
+        asker.request_chunk(1, &a_hash()).await.unwrap().unwrap();
+        assert_eq!(link_of(&asker), before, "a success wrote the link");
+        // A timeout: the holder answers after the asker's bound.
+        let slow = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_secs(2));
+        let asker2 = chunk_pair(slow).await;
+        let before2 = settled_link(&asker2).await;
+        let r = asker2
+            .request_chunk_with_timeout(1, &a_hash(), Duration::from_millis(300))
+            .await;
+        assert!(r.is_err(), "setup: the fetch must time out");
+        assert_eq!(link_of(&asker2), before2, "a timeout wrote the link");
+        // An error: a body of length 0 fails the fetch.
+        let bad = ChunkServer::new(Some(Vec::new()), Duration::ZERO);
+        let asker3 = chunk_pair(bad).await;
+        let before3 = settled_link(&asker3).await;
+        assert!(asker3.request_chunk(1, &a_hash()).await.is_err());
+        assert_eq!(link_of(&asker3), before3, "a failed fetch wrote the link");
+    }
+
+    /// A chunk stream that fails on an open connection (here a body of
+    /// length 0) leaves the pooled control connection alone: emptying its
+    /// slot made `connection_alive` false, which a settle in its late
+    /// window reads as an outage.
+    #[tokio::test]
+    async fn a_stream_scoped_chunk_error_leaves_the_control_slot() {
+        let bad = ChunkServer::new(Some(Vec::new()), Duration::ZERO);
+        let asker = chunk_pair(bad).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = inner.peers.lock().unwrap().get(&1).unwrap().addr.id;
+        assert!(ping_within(&asker, Duration::from_secs(20)).await);
+        let first = inner.p2p.pooled_connection_id(peer).await.unwrap();
+        assert!(asker.request_chunk(1, &a_hash()).await.is_err());
+        assert_eq!(
+            inner.p2p.pooled_connection_id(peer).await,
+            Some(first),
+            "a stream-scoped error replaced the control connection"
+        );
+        assert!(inner.p2p.connection_alive(peer).await);
+        // A closed connection does leave the slot.
+        inner.p2p.close_pooled_connection(peer).await;
+        let r = asker.request_chunk(1, &a_hash()).await;
+        assert!(r.is_err(), "the body is still bad");
+        assert_ne!(inner.p2p.pooled_connection_id(peer).await, Some(first));
+    }
+
+    /// The serving budget is held across the body write, and a write that
+    /// does not finish is reset at the serve bound. The requester here
+    /// asks for a body larger than the flow-control windows and never
+    /// reads it.
+    #[tokio::test]
+    async fn the_serving_budget_spans_the_body_write_and_is_bounded() {
+        let service = ChunkServer::new(Some(vec![7u8; 16 * 1024 * 1024]), Duration::ZERO);
+        let asker = chunk_pair(service.clone()).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let addr = inner.peers.lock().unwrap().get(&1).unwrap().addr.clone();
+        let conn = inner.p2p.test_connection(&addr).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_payload(&mut send, &Payload::ChunkRequest { hash: a_hash() })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            service.held.load(AtomicOrder::SeqCst),
+            1,
+            "the budget was released while the body was still unread"
+        );
+        let started = Instant::now();
+        while service.held.load(AtomicOrder::SeqCst) != 0
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            service.held.load(AtomicOrder::SeqCst),
+            0,
+            "a body nobody reads kept its budget past the serve bound"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "released later than the serve bound"
+        );
+        // The stream was reset, not left open.
+        let mut sink = vec![0u8; 64 * 1024];
+        let mut failed = false;
+        for _ in 0..1024 {
+            match recv.read(&mut sink).await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            failed,
+            "the unfinished body ended cleanly instead of being reset"
+        );
+    }
+
+    /// One key holds at most `MAX_INBOUND_CONNS_PER_KEY` connections:
+    /// one more closes the oldest, so a requester whose close frame was
+    /// lost is not locked out, and no key multiplies its stream permits.
+    #[tokio::test]
+    async fn a_key_past_its_connection_cap_loses_its_oldest() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let addr = inner.peers.lock().unwrap().get(&1).unwrap().addr.clone();
+        let mut conns = Vec::new();
+        for _ in 0..MAX_INBOUND_CONNS_PER_KEY + 2 {
+            let conn = inner
+                .p2p
+                .endpoint()
+                .connect(addr.clone(), crate::message::ALPN)
+                .await
+                .unwrap();
+            // A stream makes the holder's handler run for it.
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_payload(&mut send, &Payload::Ping { node_id: 2 })
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            read_payload(&mut recv).await.unwrap();
+            conns.push(conn);
+        }
+        let started = Instant::now();
+        while conns.iter().filter(|c| c.close_reason().is_none()).count()
+            > MAX_INBOUND_CONNS_PER_KEY
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let open: Vec<bool> = conns.iter().map(|c| c.close_reason().is_none()).collect();
+        assert_eq!(
+            open.iter().filter(|o| **o).count(),
+            MAX_INBOUND_CONNS_PER_KEY,
+            "open: {open:?}"
+        );
+        assert!(
+            !open[0] && !open[1] && open[open.len() - 1],
+            "the oldest must go, the newest stay: {open:?}"
+        );
     }
 
     /// Two chunk fetches issued at once must overlap end to end.

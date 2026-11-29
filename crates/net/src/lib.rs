@@ -47,6 +47,7 @@ pub use allowlist::{Allowlist, Decision};
 pub use bloom::Bloom;
 pub use endpoint::{
     topic_for, ChunkFetch, DigestDelta, DigestSnapshot, LogEvent, P2p, PathKind, PeerService,
+    ServedChunk,
 };
 pub use epoch::{
     component_covers_roster, component_quorum, Activation as EpochActivation, EpochState,
