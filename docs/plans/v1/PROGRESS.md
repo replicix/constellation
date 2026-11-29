@@ -73021,6 +73021,6 @@ Class: acknowledged write unreadable. In an epoch a member serves its Dirty chun
 
   Cost this fix adds by design (not measured separately): a chunk a node holds only from a peer, or from before a restart, is rewritten as Dirty and uploaded, so a P2P read followed by a copy costs one probe HEAD (the serving peer held it Clean, so the peer hint applies) or a body PUT (hints off, or the peer had it Dirty in an epoch), and the copy's manifest waits for that upload instead of shipping at once.
 
-  Sweep cells: pending.
+  Sweep cells (release sim, base 30025f8f against the fix at e2f3cef4, plain arm, seeds 0 to 1999, 14 labels; `SWEEP-FAIL ` lines counted; the later review and rebase commits only make the code more conservative and the sim does not run the engine cache): fix 14, base 14, the same seeds in every cell, no fix-only and no base-only seed. `flex-crash+unsettled` 2 / 2, `flex-tight+unsettled` 12 / 12, and 0 / 0 in `flex+unsettled`, `flex-backup+unsettled`, `flex-taker-ahead+unsettled`, `flex-promiser-restart-step-forward+unsettled`, `flex-zero+unsettled`, `sticky-s4-merge`, `sticky-s4-root-restart`, `sticky-holder-restarts`, `sticky-holder-restarts-cut`, `sticky-handover-busy`, `sticky-idle-release` and `sticky-leave`.
 
   Known and not fixed here (to TRIAGE): `merge_state` lets Dirty beat Pinned, and the upload ack and durable-report demotions set Clean, so a pin is lost on a chunk written while pinned (pin refresh pins it again; not an integrity hole after the ack).
