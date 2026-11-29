@@ -6102,7 +6102,7 @@ fn forward_through(
     });
     let sent = sends(&out);
     let [(1, request)] = sent.as_slice() else {
-        panic!("expected one forward to node 1: {sent:?}")
+        panic!("expected one forward to node 1: {out:?}")
     };
     // (A lone holder answers another node's forward once the log carries
     // it: plan 43 C2.)
@@ -6312,7 +6312,7 @@ fn a_stale_base_reply_whose_records_do_not_apply_waits_for_the_log() {
     });
     let sent = sends(&out);
     let [(1, PeerMsg::MutateRequest { req, .. })] = sent.as_slice() else {
-        panic!("expected one forward to node 1: {sent:?}")
+        panic!("expected one forward to node 1: {out:?}")
     };
     let req = *req;
     let exchange = constellation_meta::execute_mutate(&sequencer, &op, Some(rid)).unwrap();
@@ -6428,7 +6428,7 @@ fn stale_base_rename(ship_f2: bool) -> StaleBase {
     });
     let sent = sends(&out);
     let [(1, PeerMsg::MutateRequest { req, .. })] = sent.as_slice() else {
-        panic!("expected one forward to node 1: {sent:?}")
+        panic!("expected one forward to node 1: {out:?}")
     };
     let req = *req;
     let rename = constellation_meta::execute_mutate(&sequencer, &op, Some(rid)).unwrap();
@@ -8222,7 +8222,7 @@ fn awaiting_log_forward(name: &str) -> (Harness, Rid, Vec<LogRecord>) {
     });
     let sent = sends(&out);
     let [(1, PeerMsg::MutateRequest { req, .. })] = sent.as_slice() else {
-        panic!("expected one forward to node 1: {sent:?}")
+        panic!("expected one forward to node 1: {out:?}")
     };
     let req = *req;
     let records = constellation_meta::execute_mutate(&holder.meta, &op, Some(rid)).unwrap();
@@ -8665,7 +8665,7 @@ mod own_chunks {
         assert!(uploads_awaited(&out).is_empty(), "not with the forward");
         let sent = sends(&out);
         let [(1, request)] = sent.as_slice() else {
-            panic!("expected one forward to node 1: {sent:?}")
+            panic!("expected one forward to node 1: {out:?}")
         };
         let mut answer = holder.step(Event::Peer {
             from: 2,
@@ -8763,7 +8763,7 @@ mod own_chunks {
         });
         let sent = sends(&out);
         let [(1, request)] = sent.as_slice() else {
-            panic!("expected one forward to node 1: {sent:?}")
+            panic!("expected one forward to node 1: {out:?}")
         };
         let answer = holder.step(Event::Peer {
             from: 2,
@@ -11033,6 +11033,156 @@ fn a_parked_holder_is_asked_again_once_a_hint_shows_the_log_moved() {
         "the log moved, but the holder is not asked again: {out:?}"
     );
     assert_eq!(sub.core.stream_view().upstream, 1);
+}
+
+/// R4 helpers: a directory snapshot with every other node connected.
+fn r4_peers_up(sub: &mut Harness) -> Vec<Action> {
+    sub.step(Event::Peers {
+        registry_complete: true,
+        links: (1..=4)
+            .filter(|node| *node != 2)
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: true,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            })
+            .collect(),
+        lapses: 0,
+    })
+}
+
+/// Node 2 forwards a client create to its followed holder 1; returns the
+/// forward's request id.
+fn forward_to_holder(sub: &mut Harness) -> OpId {
+    r4_peers_up(sub);
+    let rid = sub.rid(1);
+    let op = sub.create("r4");
+    let out = sub.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let sent = sends(&out);
+    let [(1, PeerMsg::MutateRequest { .. })] = sent.as_slice() else {
+        panic!("expected one forward to node 1: {out:?}")
+    };
+    let reqs: Vec<OpId> = sub.core.by_req.keys().copied().collect();
+    let [req] = reqs.as_slice() else {
+        panic!("expected one request in flight: {reqs:?}")
+    };
+    *req
+}
+
+fn r4_subscribes_to_1(sub: &mut Harness) -> usize {
+    let out = r4_peers_up(sub);
+    sends(&out)
+        .iter()
+        .filter(|(to, m)| *to == 1 && matches!(m, PeerMsg::LogSubscribe { .. }))
+        .count()
+}
+
+/// R4: an outage failure of a request to the followed holder, on a live
+/// subscription that has been silent for more than a heartbeat, ends the
+/// subscription (the stream shares the link); the resubscribe follows
+/// the backoff, and the failure still reaches the client's op.
+#[test]
+fn an_outage_to_a_silent_followed_holder_drops_the_subscription() {
+    let (_holder, mut sub, _req) = stream_pair();
+    let req = forward_to_holder(&mut sub);
+    sub.advance(sub.core.stream_heartbeat_every() + 1);
+    assert_eq!(sub.core.stream_view().upstream, 1, "subscribed before");
+    let lost = sub.core.stats.stream_lost;
+    let errs = sub.core.stats.forwards_err;
+    sub.step(Event::PeerFailed {
+        req,
+        to: 1,
+        outage: true,
+    });
+    assert_eq!(sub.core.stream_view().upstream, 0, "the stream is gone");
+    assert_eq!(sub.core.stats.stream_lost, lost + 1);
+    assert_eq!(
+        sub.core.stats.forwards_err,
+        errs + 1,
+        "the failure still reached the client's forward"
+    );
+    // Past the backoff, with the holder reachable: one new subscription.
+    sub.advance(sub.core.config().stream_retry_min_ms + 1);
+    assert_eq!(r4_subscribes_to_1(&mut sub), 1);
+}
+
+/// R4 guards: nothing but a silent live subscription to the failed
+/// request's target is dropped.
+#[test]
+fn an_outage_failure_leaves_a_stream_that_is_not_silent_live_and_followed() {
+    // A frame within the last heartbeat: stays.
+    let (_holder, mut sub, _req) = stream_pair();
+    let req = forward_to_holder(&mut sub);
+    sub.advance(sub.core.stream_heartbeat_every());
+    sub.step(Event::PeerFailed {
+        req,
+        to: 1,
+        outage: true,
+    });
+    assert_eq!(sub.core.stream_view().upstream, 1, "fresh frame: stays");
+    // Not an outage: stays, however silent.
+    let (_holder, mut sub, _req) = stream_pair();
+    let req = forward_to_holder(&mut sub);
+    sub.advance(sub.core.stream_heartbeat_every() + 1);
+    sub.step(Event::PeerFailed {
+        req,
+        to: 1,
+        outage: false,
+    });
+    assert_eq!(sub.core.stream_view().upstream, 1, "not an outage: stays");
+    // Another node failed: stays.
+    let (_holder, mut sub, _req) = stream_pair();
+    let req = forward_to_holder(&mut sub);
+    sub.advance(sub.core.stream_heartbeat_every() + 1);
+    sub.step(Event::PeerFailed {
+        req,
+        to: 3,
+        outage: true,
+    });
+    assert_eq!(sub.core.stream_view().upstream, 1, "another node: stays");
+    assert_eq!(sub.core.stats.stream_lost, 0);
+}
+
+/// R4: a subscription that is not live yet is never dropped by this rule,
+/// and repeated outage failures cost one drop.
+#[test]
+fn outage_failures_never_drop_a_pending_stream_and_drop_a_live_one_once() {
+    // Pending: subscribed, no frame yet.
+    let mut sub = Harness::with(2, true);
+    sub.core.lease.cached_holder = Some(1);
+    assert_eq!(r4_subscribes_to_1(&mut sub), 1);
+    let req = forward_to_holder(&mut sub);
+    sub.advance(sub.core.stream_heartbeat_every() + 1);
+    assert!(!sub.core.stream_view().live);
+    sub.step(Event::PeerFailed {
+        req,
+        to: 1,
+        outage: true,
+    });
+    assert_eq!(sub.core.stream_view().upstream, 1, "pending: stays");
+    assert_eq!(sub.core.stats.stream_lost, 0);
+    // Live: three failures in a row, one drop, one backoff step.
+    let (_holder, mut sub, _req) = stream_pair();
+    let req = forward_to_holder(&mut sub);
+    sub.advance(sub.core.stream_heartbeat_every() + 1);
+    for _ in 0..3 {
+        sub.step(Event::PeerFailed {
+            req,
+            to: 1,
+            outage: true,
+        });
+    }
+    assert_eq!(sub.core.stats.stream_lost, 1, "one drop");
+    // One backoff step: the first retry is at the minimum.
+    sub.advance(sub.core.config().stream_retry_min_ms + 1);
+    assert_eq!(r4_subscribes_to_1(&mut sub), 1);
 }
 
 /// With one node there is nobody to stream from or to.
@@ -44767,7 +44917,7 @@ mod portable_codes {
         });
         let sent = sends(&out);
         let [(1, request)] = sent.as_slice() else {
-            panic!("expected one forward to node 1: {sent:?}")
+            panic!("expected one forward to node 1: {out:?}")
         };
         let answer = holder.step_archived(Event::Peer {
             from: 2,
@@ -65216,7 +65366,7 @@ mod c2f_lone_root {
             });
             let sent = sends(&out);
             let [(1, request)] = sent.as_slice() else {
-                panic!("expected one forward to node 1: {sent:?}")
+                panic!("expected one forward to node 1: {out:?}")
             };
             let answer = holder.step_archived(Event::Peer {
                 from: 2,
@@ -65273,7 +65423,7 @@ mod c2f_lone_root {
             });
             let sent = sends(&out);
             let [(1, request)] = sent.as_slice() else {
-                panic!("expected one forward to node 1: {sent:?}")
+                panic!("expected one forward to node 1: {out:?}")
             };
             let answer = holder.step_archived(Event::Peer {
                 from: 2,
@@ -73492,7 +73642,7 @@ mod await_retry {
             });
             let sent = sends(&out);
             let [(1, request)] = sent.as_slice() else {
-                panic!("expected one forward to node 1: {sent:?}")
+                panic!("expected one forward to node 1: {out:?}")
             };
             let answer = holder.step_archived(Event::Peer {
                 from: 2,
@@ -73559,7 +73709,7 @@ mod await_retry {
         });
         let sent = sends(&out);
         let [(1, request)] = sent.as_slice() else {
-            panic!("expected one forward to node 1: {sent:?}")
+            panic!("expected one forward to node 1: {out:?}")
         };
         let answer = holder.step_archived(Event::Peer {
             from: 2,
@@ -73968,7 +74118,7 @@ mod await_retry {
         });
         let sent = sends(&out);
         let [(1, request)] = sent.as_slice() else {
-            panic!("expected one forward to node 1: {sent:?}")
+            panic!("expected one forward to node 1: {out:?}")
         };
         let answer = holder.step_archived(Event::Peer {
             from: 2,

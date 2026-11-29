@@ -4612,6 +4612,9 @@ impl Core {
         if self.on_stream_failed(now, req, out) {
             return;
         }
+        if outage {
+            self.stream_request_outage(now, to, out);
+        }
         if self.on_read_request_failed(now, req, to, outage, out) {
             return;
         }

@@ -236,7 +236,7 @@ impl Core {
     /// The holder's heartbeat interval: `stream_heartbeat_ms`, or a
     /// third of `backup_takeover_ms` under `ack=s3`, whose followers
     /// read the holder's silence off this stream (plan 30 §M9).
-    fn stream_heartbeat_every(&self) -> u64 {
+    pub(crate) fn stream_heartbeat_every(&self) -> u64 {
         let every = self.cfg.stream_heartbeat_ms.max(1);
         if self.lease.ack_policy() == replicix_objcas::AckPolicy::S3 {
             every.min((self.cfg.backup_takeover_ms / 3).max(1))
@@ -655,6 +655,23 @@ impl Core {
         self.stats.stream_lost += 1;
         self.drop_subscription(now, "transport", false, true, out);
         true
+    }
+
+    /// A request to `to` failed as an outage. The subscription shares the
+    /// link, so a live one whose holder is `to` and that has been silent for
+    /// more than a heartbeat is dead too: drop it now instead of waiting for
+    /// the watchdog. A subscription that is not live, or heard from within a
+    /// heartbeat, is left to its own failure report and the watchdog.
+    pub(crate) fn stream_request_outage(&mut self, now: Now, to: NodeId, out: &mut Vec<Action>) {
+        let every = i64::try_from(self.stream_heartbeat_every()).unwrap_or(i64::MAX);
+        let Some(sub) = self.stream.sub.as_ref() else {
+            return;
+        };
+        if sub.holder != to || !sub.live || now.wait.since(sub.last_frame) <= every {
+            return;
+        }
+        self.stats.stream_lost += 1;
+        self.drop_subscription(now, "holder unreachable", false, true, out);
     }
 
     pub(crate) fn on_stream_watchdog(&mut self, now: Now, out: &mut Vec<Action>) {
