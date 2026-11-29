@@ -1297,7 +1297,10 @@ impl DiskCache {
     fn sync_dir(&self, dir: &Path) -> Result<(), CoreError> {
         #[cfg(test)]
         {
-            self.fs_log.lock().unwrap().push(FsOp::SyncDir(dir.to_path_buf()));
+            self.fs_log
+                .lock()
+                .unwrap()
+                .push(FsOp::SyncDir(dir.to_path_buf()));
             if self.fail_dir_sync.swap(false, Ordering::Relaxed) {
                 return Err(std::io::Error::other("injected directory fsync failure").into());
             }
