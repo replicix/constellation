@@ -72,6 +72,15 @@ struct Entry {
     /// space, since the `bool` lands in the padding next to the one-byte
     /// `ChunkState`.
     verified: bool,
+    /// S3 is known to hold this chunk: the bytes came from an S3 GET of
+    /// it, this node's own PUT or probe of it succeeded, or a durable
+    /// report named it ([`DiskCache::mark_s3_proven`]). Clear for every
+    /// peer-sourced insert and for a file the startup scan found: a peer
+    /// serves its Dirty writes during a continuation epoch and the
+    /// reader cannot tell, so a peer copy proves nothing about S3, and
+    /// the scan has no memory of what was proven before the restart.
+    /// Only [`DiskCache::s3_backed`] reads it.
+    s3_proven: bool,
 }
 
 /// When a disk read re-verifies the chunk file it just read
@@ -577,6 +586,7 @@ impl DiskCache {
                             // Found on disk: nobody in this process has
                             // hashed it, so the first read still does.
                             verified: false,
+                            s3_proven: false,
                         },
                     );
                     st.note(hash, None, Some(ChunkState::Clean));
@@ -1167,6 +1177,7 @@ impl DiskCache {
                     // The caller hashed these bytes (the fetch does it in
                     // flight, `insert` against the data it was handed).
                     verified: true,
+                    s3_proven: false,
                 },
             );
             st.note(*hash, None, Some(state));
@@ -1233,6 +1244,65 @@ impl DiskCache {
         };
         st.note(*hash, Some(old), Some(state));
         true
+    }
+
+    /// Change a chunk's state only if it is `from` now. Pin and unpin
+    /// use it so they never overwrite `Dirty`: a chunk leaves `Dirty`
+    /// only through an upload ack ([`Self::set_state`] by the uploader).
+    pub fn set_state_if(&self, hash: &ChunkHash, from: ChunkState, to: ChunkState) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(entry) = st.entries.get_mut(hash).filter(|e| e.state == from) else {
+            return false;
+        };
+        entry.state = to;
+        st.note(*hash, Some(from), Some(to));
+        true
+    }
+
+    /// Record that S3 holds `hash` (see `Entry::s3_proven` for who may
+    /// say so). `false`: no such entry.
+    pub fn mark_s3_proven(&self, hash: &ChunkHash) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(entry) = st.entries.get_mut(hash) else {
+            return false;
+        };
+        entry.s3_proven = true;
+        true
+    }
+
+    /// Whether the cache entry for `hash` proves S3 has the chunk: it is
+    /// `Clean` or `Pinned` and `s3_proven`. A caller deciding to skip
+    /// enrolling an upload must also find no pending row for the hash.
+    pub fn s3_backed(&self, hash: &ChunkHash) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .get(hash)
+            .is_some_and(|e| e.s3_proven && e.state != ChunkState::Dirty)
+    }
+
+    /// At open, before anything reads or serves: re-mark as `Dirty` every
+    /// cached chunk in `pending`, the hashes the journal still owes S3.
+    /// The startup scan makes every file `Clean`, which would let the
+    /// evictor drop a pending chunk and a peer be served it. Returns how
+    /// many entries changed.
+    pub fn restore_dirty(&self, pending: impl IntoIterator<Item = ChunkHash>) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let mut changed = 0;
+        for hash in pending {
+            let Some(entry) = st.entries.get_mut(&hash) else {
+                continue;
+            };
+            let old = entry.state;
+            if old == ChunkState::Dirty {
+                continue;
+            }
+            entry.state = ChunkState::Dirty;
+            st.note(hash, Some(old), Some(ChunkState::Dirty));
+            changed += 1;
+        }
+        changed
     }
 
     /// Remove a chunk from cache and disk (and memory).
@@ -1696,11 +1766,83 @@ mod tests {
         // the journal record that made the content dirty) is the real
         // source of truth for what still owes S3 a PUT — see
         // `cli::main::upload_dirty_chunks`, which drains that table
-        // rather than `Self::dirty_chunks`. This is not a regression:
-        // the cache's eviction guard (pinned/dirty are never evicted)
-        // is unaffected, since nothing here is pinned or pending-evict.
+        // rather than `Self::dirty_chunks`. The node re-marks the pending
+        // chunks from that table at open ([`DiskCache::restore_dirty`]);
+        // until then they are ordinary evictable entries.
         assert_eq!(c.state_of(&h), Some(ChunkState::Clean));
         assert_eq!(c.get(&h).unwrap(), Some(d));
+    }
+
+    #[test]
+    fn s3_proven_is_set_only_by_the_mark_and_lost_on_rescan() {
+        let dir = TempDir::new().unwrap();
+        let (h, d) = chunk(1, 64);
+        let (dirty_h, dirty_d) = chunk(2, 64);
+        {
+            let c = DiskCache::open(dir.path(), 4096).unwrap();
+            assert!(!c.s3_backed(&h), "absent");
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(!c.s3_backed(&h), "an insert proves nothing");
+            assert!(c.mark_s3_proven(&h));
+            assert!(c.s3_backed(&h));
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(c.s3_backed(&h), "a merging insert keeps the proof");
+            c.set_state(&h, ChunkState::Pinned);
+            assert!(c.s3_backed(&h), "Pinned keeps it");
+            c.insert(&dirty_h, &dirty_d, ChunkState::Dirty).unwrap();
+            assert!(c.mark_s3_proven(&dirty_h));
+            assert!(!c.s3_backed(&dirty_h), "Dirty is never backed");
+            c.set_state(&dirty_h, ChunkState::Clean);
+            assert!(c.s3_backed(&dirty_h), "demoted after the upload ack");
+            assert!(!c.mark_s3_proven(&chunk(3, 64).0), "no entry, no mark");
+            c.remove(&h).unwrap();
+            c.insert(&h, &d, ChunkState::Clean).unwrap();
+            assert!(!c.s3_backed(&h), "a reinserted entry starts unproven");
+        }
+        let c = DiskCache::open(dir.path(), 4096).unwrap();
+        assert!(c.contains(&dirty_h));
+        assert!(!c.s3_backed(&dirty_h), "a scanned entry proves nothing");
+    }
+
+    #[test]
+    fn set_state_if_moves_only_from_the_named_state() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 4096).unwrap();
+        let (clean_h, clean_d) = chunk(1, 64);
+        let (dirty_h, dirty_d) = chunk(2, 64);
+        c.insert(&clean_h, &clean_d, ChunkState::Clean).unwrap();
+        c.insert(&dirty_h, &dirty_d, ChunkState::Dirty).unwrap();
+        assert!(!c.set_state_if(&dirty_h, ChunkState::Clean, ChunkState::Pinned));
+        assert!(!c.set_state_if(&dirty_h, ChunkState::Pinned, ChunkState::Clean));
+        assert_eq!(c.state_of(&dirty_h), Some(ChunkState::Dirty));
+        assert!(c.set_state_if(&clean_h, ChunkState::Clean, ChunkState::Pinned));
+        assert!(!c.set_state_if(&clean_h, ChunkState::Clean, ChunkState::Pinned));
+        assert!(c.set_state_if(&clean_h, ChunkState::Pinned, ChunkState::Clean));
+        assert!(!c.set_state_if(&chunk(9, 64).0, ChunkState::Clean, ChunkState::Pinned));
+    }
+
+    #[test]
+    fn restore_dirty_marks_scanned_chunks_unevictable_and_unserved() {
+        let dir = TempDir::new().unwrap();
+        let (h, d) = chunk(1, 64);
+        let (other_h, other_d) = chunk(2, 64);
+        {
+            let c = DiskCache::open(dir.path(), 4096).unwrap();
+            c.insert(&h, &d, ChunkState::Dirty).unwrap();
+            c.insert(&other_h, &other_d, ChunkState::Clean).unwrap();
+        }
+        let c = DiskCache::open(dir.path(), 4096).unwrap();
+        assert!(c.get_servable(&h).unwrap().is_some(), "scanned as Clean");
+        let absent = chunk(9, 64).0;
+        assert_eq!(c.restore_dirty([h, absent]), 1);
+        assert_eq!(c.restore_dirty([h]), 0, "already Dirty");
+        assert_eq!(c.state_of(&h), Some(ChunkState::Dirty));
+        assert_eq!(c.state_of(&other_h), Some(ChunkState::Clean));
+        assert!(c.get_servable(&h).unwrap().is_none());
+        assert!(!c.servable_hashes().contains(&h));
+        c.prune_to(0).unwrap();
+        assert!(c.contains(&h), "a pending chunk was evicted");
+        assert!(!c.contains(&other_h));
     }
 
     #[test]

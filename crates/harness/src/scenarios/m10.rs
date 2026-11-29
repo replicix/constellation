@@ -19,7 +19,10 @@
 //! rule is the model's and the core tests' (`m9_*`, `epoch_rules`); here
 //! the lease is `Local` so the epoch always carries it.
 
-use super::{ensure_no_conflicts, eventually, lease_of, log_segment_seqs, setup, ts, wait_for_p2p};
+use super::{
+    chunk_key, ensure_no_conflicts, eventually, lease_of, log_segment_seqs, raw_exists, setup, ts,
+    wait_for_p2p,
+};
 use crate::client::Client;
 use crate::reqlog::CountingProxy;
 use crate::s3env::BUCKET;
@@ -568,7 +571,9 @@ pub fn epoch_holder_retired(_seed: u64) -> Result<()> {
 /// Three nodes, `f = 0`; all three lose S3 and form an epoch carrying A's
 /// lease. C writes two files: their manifests are forwarded to A and
 /// streamed to B, their chunks stay on C (nothing reaches S3 in an
-/// epoch). B reads the first from C. Then C stops (`SIGSTOP`: its disk
+/// epoch). B reads the first from C and copies it to c/b-copy: C's Dirty
+/// write is on B only as a peer copy, so the copy's chunk is B's to upload
+/// while C is away, and a node with no cached copy must read it. Then C stops (`SIGSTOP`: its disk
 /// holds the only copy of the second file's chunk), and:
 /// - B's read of the second file fails; it never returns other bytes;
 /// - S3 returns for A and B: the epoch closes, and A's ship defers the
@@ -685,6 +690,14 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         .as_u64()
         .unwrap_or(0);
     anyhow::ensure!(fetched > 0, "B's read did not come from an epoch member");
+    // B now holds C's Dirty write as a Clean peer copy with no pending
+    // row. It copies the file: that write is B's own, and S3 has nothing
+    // of it, so B must enrol and upload the chunk itself (a peer copy is
+    // not "known durable"); with an empty forward list the sequencer
+    // would ship the copy's manifest naming a chunk S3 lacks, and with C
+    // gone no node could read it.
+    std::fs::copy(b.mnt.join("c/early"), b.mnt.join("c/b-copy")).context("B copies c/early")?;
+    let early_key = chunk_key(&prefix, &early);
 
     // C dies with the only copy of c/only-on-c's chunk.
     c.pause()?;
@@ -791,12 +804,37 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         .as_array()
         .cloned()
         .unwrap_or_default();
+    // B's copy of c/early may still be waiting for B's own upload.
+    let b_id = node_id(&b)?;
     anyhow::ensure!(
-        remote.len() >= 2 && remote.iter().all(|r| r["node"].as_u64() == Some(c_id)),
+        remote
+            .iter()
+            .filter(|r| r["node"].as_u64() == Some(c_id))
+            .count()
+            >= 2
+            && remote
+                .iter()
+                .all(|r| [c_id, b_id].contains(&r["node"].as_u64().unwrap_or(u64::MAX))),
         "status does not name C's chunks under held.remote: {remote:?}"
     );
-    let deferred_inos: std::collections::BTreeSet<u64> =
-        remote.iter().filter_map(|r| r["ino"].as_u64()).collect();
+    // C is gone for good in this part: the chunk of B's copy must reach
+    // S3 from B, and a node with no cached copy must read the copy.
+    eventually(
+        "B puts the chunk of its copy in S3 while C is away",
+        Duration::from_secs(90),
+        || {
+            anyhow::ensure!(
+                raw_exists(&env.direct_endpoint, &early_key),
+                "chunk {early_key} is not in the bucket"
+            );
+            Ok(())
+        },
+    )?;
+    let deferred_inos: std::collections::BTreeSet<u64> = remote
+        .iter()
+        .filter(|r| r["node"].as_u64() == Some(c_id))
+        .filter_map(|r| r["ino"].as_u64())
+        .collect();
     eprintln!(
         "    {NAME}: A after the close: held {} remote {:?}",
         a.control_status()?["held"],
@@ -836,6 +874,16 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         );
     }
 
+    eventually(
+        "D (S3 only) reads B's copy of C's epoch write",
+        Duration::from_secs(90),
+        || {
+            let got = std::fs::read(d.mnt.join("c/b-copy"))
+                .context("the log names a chunk S3 lacks, or the copy is not there")?;
+            anyhow::ensure!(got == early, "D has {} bytes of c/b-copy", got.len());
+            Ok(())
+        },
+    )?;
     eventually("D (S3 only) has A's write", Duration::from_secs(60), || {
         let got = std::fs::read(d.mnt.join("c/after-close"))?;
         anyhow::ensure!(got == after, "D has {} bytes of c/after-close", got.len());

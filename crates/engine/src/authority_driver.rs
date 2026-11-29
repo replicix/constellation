@@ -3852,6 +3852,8 @@ impl Driver {
                 match self.deps.meta.ack_remote_chunks(&hashes) {
                     Ok(acked) => {
                         for (hash, _) in &acked {
+                            // The reporter put it in S3 (or found it there).
+                            self.deps.cache.mark_s3_proven(hash);
                             // Content this node also held dirty (it wrote the
                             // same bytes) is durable now: evictable again.
                             if !self.deps.meta.upload_pending_for_hash(hash).unwrap_or(true)
@@ -8202,6 +8204,7 @@ impl ChunkHandoff {
             for hash in &hashes {
                 self.upload.existence.insert(hash);
                 self.upload.note_up(hash);
+                self.cache.mark_s3_proven(hash);
                 if !self.meta.upload_pending_for_hash(hash).unwrap_or(true) {
                     self.cache
                         .set_state(hash, constellation_fs_core::cache::ChunkState::Clean);
@@ -8273,6 +8276,8 @@ impl ChunkHandoff {
                         constellation_fs_core::cache::ChunkState::Clean,
                     );
                 }
+                // The PUT above succeeded.
+                self.cache.mark_s3_proven(&hash);
                 self.upload
                     .handoff
                     .accepted

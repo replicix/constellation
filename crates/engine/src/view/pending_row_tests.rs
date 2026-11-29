@@ -918,3 +918,228 @@ fn a_busy_session_naming_a_dropped_chunk_is_reported_not_skipped_silently() {
         SessionFate::Failed
     );
 }
+
+// ---- "in the cache and no row" is not "S3 has it" ----
+//
+// A chunk counts as durable only when its cache entry is S3-proven
+// (an S3 GET, this node's own PUT, or a durable report) and no pending
+// row names it. A peer copy proves nothing: during a continuation epoch a
+// member serves its Dirty writes, and the reader stores them Clean.
+
+/// A file of one sealed chunk of `data` (a full chunk plus a byte seals
+/// position 0 at the write, the `seal_chunks` path).
+fn seal_in(e: &Env, name: &str, data: &[u8]) -> Ino {
+    let f = e.meta.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+    e.fs.do_write(f.ino, 0, data).unwrap();
+    e.fs.do_write(f.ino, u64::from(CHUNK), b"x").unwrap();
+    f.ino
+}
+
+/// Scenario A of the epoch (a peer's Dirty write copied here as Clean,
+/// no row), seen on the seal path.
+#[test]
+fn a_peer_copy_with_no_row_does_not_stop_a_sealed_write_enrolling() {
+    let e = env();
+    let data = chunk(b'P');
+    let hash = ChunkHash::of(&data);
+    // What `coop::settle` does with a peer's bytes.
+    e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+    assert!(!e.meta.upload_pending_for_hash(&hash).unwrap());
+
+    let ino = seal_in(&e, "copy", &data);
+    assert_eq!(
+        e.cache.state_of(&hash),
+        Some(ChunkState::Dirty),
+        "the copy this node holds only from a peer is now its own write"
+    );
+    assert_eq!(e.meta.pending_upload_claims(&hash, ino).unwrap(), 1);
+    e.fs.flush_inode(ino, false).unwrap();
+    e.assert_manifest_backed(ino);
+    e.upload_round();
+    e.assert_manifest_in_s3(ino);
+    assert!(e.in_s3(&hash));
+}
+
+/// The same on the flush-compose path (`cache_for_upload`): a small file
+/// is never sealed by the write, only composed at the flush.
+#[test]
+fn a_peer_copy_with_no_row_does_not_stop_a_flushed_write_enrolling() {
+    let e = env();
+    let data = b"a small file whose bytes arrived from a peer".to_vec();
+    let hash = ChunkHash::of(&data);
+    e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+
+    let f = e.meta.create(ROOT_INO, "small", 0o644, 0, 0).unwrap();
+    e.fs.do_write(f.ino, 0, &data).unwrap();
+    e.fs.flush_inode(f.ino, false).unwrap();
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+    assert_eq!(e.meta.pending_upload_claims(&hash, f.ino).unwrap(), 1);
+    e.upload_round();
+    e.assert_manifest_in_s3(f.ino);
+}
+
+/// Scenario B: a Dirty entry whose row is not there yet (the first
+/// writer has not enrolled, or its enrolment failed) is not durable
+/// either.
+#[test]
+fn a_dirty_entry_with_no_row_does_not_stop_another_inode_enrolling() {
+    let e = env();
+    let data = chunk(b'D');
+    let hash = ChunkHash::of(&data);
+    e.cache.insert(&hash, &data, ChunkState::Dirty).unwrap();
+    assert!(!e.meta.upload_pending_for_hash(&hash).unwrap());
+
+    let ino = seal_in(&e, "second", &data);
+    assert_eq!(e.meta.pending_upload_claims(&hash, ino).unwrap(), 1);
+    e.fs.flush_inode(ino, false).unwrap();
+    e.upload_round();
+    e.assert_manifest_in_s3(ino);
+}
+
+/// Control: a chunk this node itself uploaded is proven; a second file
+/// with the same bytes enrols nothing (plan 30 M11's single PUT).
+#[test]
+fn a_chunk_this_node_uploaded_is_known_durable() {
+    let e = env();
+    let (_, bytes) = uploaded_file(&e, "first", 1);
+    let hash = ChunkHash::of(&bytes);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+
+    let ino = seal_in(&e, "twin", &bytes);
+    assert_eq!(e.meta.pending_upload_claims(&hash, ino).unwrap(), 0);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+}
+
+/// Control: a chunk read back from S3 is proven too.
+#[test]
+fn a_chunk_read_from_s3_is_known_durable() {
+    let e = env();
+    let (ino, bytes) = uploaded_file(&e, "first", 1);
+    let hash = ChunkHash::of(&bytes);
+    e.cache.remove(&hash).unwrap();
+    assert_eq!(read_whole(&e, ino), bytes);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+
+    let twin = seal_in(&e, "twin", &bytes);
+    assert_eq!(e.meta.pending_upload_claims(&hash, twin).unwrap(), 0);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+}
+
+/// The one predicate behind the four enrolment sites.
+#[test]
+fn known_durable_needs_a_proven_entry_and_no_row() {
+    let e = env();
+    let ino = e.meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    let peer = ChunkHash::of(b"peer");
+    let proven = ChunkHash::of(b"proven");
+    let dirty = ChunkHash::of(b"dirty");
+    let rowed = ChunkHash::of(b"rowed");
+    let absent = ChunkHash::of(b"absent");
+    e.cache.insert(&peer, b"peer", ChunkState::Clean).unwrap();
+    for (h, d) in [(&proven, &b"proven"[..]), (&rowed, b"rowed")] {
+        e.cache.insert(h, d, ChunkState::Clean).unwrap();
+        e.cache.mark_s3_proven(h);
+    }
+    e.cache
+        .insert(&dirty, b"dirty", ChunkState::Dirty)
+        .unwrap();
+    e.cache.mark_s3_proven(&dirty);
+    e.meta.add_pending_upload(&rowed, ino).unwrap();
+
+    assert!(!e.fs.chunk_known_durable(&peer).unwrap(), "peer copy");
+    assert!(e.fs.chunk_known_durable(&proven).unwrap(), "proven, no row");
+    assert!(!e.fs.chunk_known_durable(&dirty).unwrap(), "Dirty");
+    assert!(!e.fs.chunk_known_durable(&rowed).unwrap(), "pending row");
+    assert!(!e.fs.chunk_known_durable(&absent).unwrap(), "not cached");
+    // Pinned keeps the proof.
+    assert!(e
+        .cache
+        .set_state_if(&proven, ChunkState::Clean, ChunkState::Pinned));
+    assert!(e.fs.chunk_known_durable(&proven).unwrap(), "Pinned");
+}
+
+// ---- pending chunks stay Dirty across a restart ----
+
+#[test]
+fn a_restart_keeps_pending_chunks_dirty_and_unserved() {
+    let e = env();
+    let data = chunk(b'R');
+    let hash = ChunkHash::of(&data);
+    let ino = seal_in(&e, "pending", &data);
+    assert_eq!(e.meta.pending_upload_claims(&hash, ino).unwrap(), 1);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+
+    // The restart: the scan finds the file and calls it Clean.
+    let reopened = DiskCache::open(e._dir.path().join("cache"), 1 << 30).unwrap();
+    assert_eq!(reopened.state_of(&hash), Some(ChunkState::Clean));
+    let restored = crate::upload::restore_pending_dirty(&reopened, &e.meta).unwrap();
+    assert_eq!(restored, 1);
+    assert_eq!(reopened.state_of(&hash), Some(ChunkState::Dirty));
+    assert!(reopened.get_servable(&hash).unwrap().is_none());
+    reopened.prune_to(0).unwrap();
+    assert!(reopened.contains(&hash), "evicted although it owes S3");
+    assert!(
+        !reopened.s3_backed(&hash),
+        "a scanned entry proves nothing about S3"
+    );
+}
+
+/// A row another node forwarded does not make this node's copy the one
+/// that counts.
+#[test]
+fn a_restart_does_not_pin_a_forwarded_rows_chunk_dirty() {
+    let e = env();
+    let data = chunk(b'F');
+    let hash = ChunkHash::of(&data);
+    e.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+    let ino = e.meta.create(ROOT_INO, "fwd", 0o644, 0, 0).unwrap().ino;
+    e.meta.enroll_remote_chunks(ino, &[hash], 2).unwrap();
+
+    let reopened = DiskCache::open(e._dir.path().join("cache"), 1 << 30).unwrap();
+    assert_eq!(
+        crate::upload::restore_pending_dirty(&reopened, &e.meta).unwrap(),
+        0
+    );
+    assert_eq!(reopened.state_of(&hash), Some(ChunkState::Clean));
+}
+
+// ---- pin and unpin keep Dirty ----
+
+#[test]
+fn pin_and_unpin_leave_a_pending_chunk_dirty() {
+    let e = env();
+    let data = chunk(b'N');
+    let hash = ChunkHash::of(&data);
+    let ino = seal_in(&e, "pinned", &data);
+    e.fs.flush_inode(ino, false).unwrap();
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+    let pins = crate::pin::PinManager::new(e.meta.clone(), e.store.clone(), e.cache.clone(), None);
+
+    e.rt.block_on(pins.pin("/pinned")).unwrap();
+    assert_eq!(
+        e.cache.state_of(&hash),
+        Some(ChunkState::Dirty),
+        "pin replaced Dirty"
+    );
+    e.rt.block_on(pins.unpin("/pinned")).unwrap();
+    assert_eq!(
+        e.cache.state_of(&hash),
+        Some(ChunkState::Dirty),
+        "unpin replaced Dirty"
+    );
+    e.cache.prune_to(0).unwrap();
+    assert!(e.cache.contains(&hash), "evicted although it owes S3");
+}
+
+/// Control: pin and unpin still move a clean chunk both ways.
+#[test]
+fn pin_and_unpin_still_move_a_clean_chunk() {
+    let e = env();
+    let (_, bytes) = uploaded_file(&e, "pinned", 1);
+    let hash = ChunkHash::of(&bytes);
+    let pins = crate::pin::PinManager::new(e.meta.clone(), e.store.clone(), e.cache.clone(), None);
+    e.rt.block_on(pins.pin("/pinned")).unwrap();
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Pinned));
+    e.rt.block_on(pins.unpin("/pinned")).unwrap();
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+}

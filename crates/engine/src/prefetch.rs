@@ -336,16 +336,19 @@ impl Scheduler {
                         // §2.3) — the entry this leaves is `verified`,
                         // and the demand read that follows loads it once
                         // without a second hash.
-                        if let Err(error) =
-                            scheduler
-                                .cache
-                                .commit_spill(&hash, spill, ChunkState::Clean)
+                        match scheduler
+                            .cache
+                            .commit_spill(&hash, spill, ChunkState::Clean)
                         {
-                            tracing::debug!(
+                            // Fetched from S3 and hashed in flight.
+                            Ok(()) => {
+                                scheduler.cache.mark_s3_proven(&hash);
+                            }
+                            Err(error) => tracing::debug!(
                                 chunk = %hash.to_hex(),
                                 %error,
                                 "prefetch cache commit failed"
-                            );
+                            ),
                         }
                         Ok::<_, anyhow::Error>(Some((bytes, service_time)))
                     }

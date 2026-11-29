@@ -390,7 +390,14 @@ impl View {
                 spill
                     .read_to_end(&mut bytes)
                     .map_err(|e| format!("spill read_to_end: {e}"))?;
-                let _ = self.cache.commit_spill(hash, spill, ChunkState::Clean);
+                if self
+                    .cache
+                    .commit_spill(hash, spill, ChunkState::Clean)
+                    .is_ok()
+                {
+                    // Just fetched from S3 and hashed in flight.
+                    self.cache.mark_s3_proven(hash);
+                }
                 // Hashed in flight by `get_chunk_to_writer` on their way
                 // into the spill: the first read of this chunk is a
                 // memory hit rather than a whole-file read and a second
@@ -682,11 +689,9 @@ impl View {
                 sealed_any = true;
                 continue;
             }
-            let known_durable = self.cache.contains(&hash)
-                && !self
-                    .meta
-                    .upload_pending_for_hash(&hash)
-                    .map_err(|error| error.code())?;
+            let known_durable = self
+                .chunk_known_durable(&hash)
+                .map_err(|error| error.code())?;
             if !known_durable {
                 self.cache
                     .insert(&hash, &data, ChunkState::Dirty)
@@ -733,18 +738,23 @@ impl View {
         Ok(ws.sealed.remove(&idx))
     }
 
+    /// Whether S3 is known to hold `hash`: the cache entry is `Clean` or
+    /// `Pinned` and S3-proven ([`DiskCache::s3_backed`]), and no pending
+    /// row names the hash. Presence in the cache is not enough: a peer
+    /// serves its `Dirty` writes during an epoch and the reader stores
+    /// them `Clean`, and a `Dirty` entry may not have its row yet. The
+    /// one predicate every "skip the enrolment" site uses.
+    pub(super) fn chunk_known_durable(&self, hash: &ChunkHash) -> Result<bool, MetaError> {
+        Ok(self.cache.s3_backed(hash) && !self.meta.upload_pending_for_hash(hash)?)
+    }
+
     /// Insert content as Dirty unless the local durable-set rung proves
     /// S3 already has it. Returns whether this inode must enrol a
     /// pending row.
     pub(super) fn cache_for_upload(&self, hash: &ChunkHash, data: &[u8]) -> Result<bool, Code> {
         let known_durable = self
-            .cache
-            .state_of(hash)
-            .is_some_and(|state| matches!(state, ChunkState::Clean | ChunkState::Pinned))
-            && !self
-                .meta
-                .upload_pending_for_hash(hash)
-                .map_err(|error| error.code())?;
+            .chunk_known_durable(hash)
+            .map_err(|error| error.code())?;
         if known_durable {
             return Ok(false);
         }
@@ -1547,13 +1557,8 @@ impl View {
                     // it twice (plan 30 §M11's `delegated-subtrees`
                     // measured 1.7 chunk PUTs per file from the rounds a
                     // delegate's writes trigger).
-                    let known_durable = matches!(
-                        self.cache.state_of(hash),
-                        Some(ChunkState::Clean) | Some(ChunkState::Pinned)
-                    ) && !self
-                        .meta
-                        .upload_pending_for_hash(hash)
-                        .map_err(mutate_fail)?;
+                    let known_durable =
+                        self.chunk_known_durable(hash).map_err(mutate_fail)?;
                     if known_durable {
                         continue;
                     }
@@ -1707,10 +1712,7 @@ impl View {
             return false;
         };
         for hash in &c.dirty {
-            let durable = matches!(
-                self.cache.state_of(hash),
-                Some(ChunkState::Clean) | Some(ChunkState::Pinned)
-            ) && !self.meta.upload_pending_for_hash(hash).unwrap_or(true);
+            let durable = self.chunk_known_durable(hash).unwrap_or(false);
             if !durable {
                 if let Err(error) = self.meta.add_pending_upload(hash, c.ino) {
                     tracing::warn!(ino = c.ino, %error, "enrolling a refused commit's chunk failed");

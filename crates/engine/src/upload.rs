@@ -785,6 +785,30 @@ impl UploadRuntime {
     }
 }
 
+/// At open, mark `Dirty` every cached chunk a local pending row still
+/// names. Rescan makes every file `Clean`, so without this a restart
+/// leaves the upload backlog evictable and servable to peers. Derived
+/// from the journal each time, never from a stored flag. A row another
+/// node forwarded (`meta::store::remote`) does not count: this node's
+/// copy of that chunk is not what the system relies on. Returns how many
+/// entries changed.
+pub fn restore_pending_dirty(
+    cache: &DiskCache,
+    meta: &Meta,
+) -> Result<usize, constellation_meta::MetaError> {
+    let remote: std::collections::HashSet<_> = meta
+        .remote_chunks()?
+        .into_iter()
+        .map(|mark| (mark.hash, mark.ino))
+        .collect();
+    let local = meta
+        .pending_uploads()?
+        .into_iter()
+        .filter(|row| !remote.contains(row))
+        .map(|(hash, _)| hash);
+    Ok(cache.restore_dirty(local))
+}
+
 /// Plan 30 §M4: [`upload_dirty_chunks_report`] for a caller that needs
 /// every pending chunk durable — an inode drain before a replay or an
 /// `fsync`, a handoff's or an unmount's final flush — so an unrecoverable
@@ -1182,6 +1206,8 @@ async fn upload_dirty_chunks_pass(
             Ok(None) => {}
             Ok(Some((hash, inos, mode, existed))) => {
                 upload.existence.insert(&hash);
+                // Put, or found in S3 by the probe: either way S3 has it.
+                cache.mark_s3_proven(&hash);
                 if mode == constellation_store_s3::ChunkPutMode::Probe {
                     upload.probe.lock().unwrap().record(existed);
                 }
@@ -1276,6 +1302,8 @@ async fn upload_dirty_chunks_pass(
                 ),
             };
         if landed {
+            // Another drain's upload of this chunk landed.
+            cache.mark_s3_proven(&hash);
             crate::store_io::store_call(|| {
                 inos.into_iter()
                     .try_for_each(|ino| meta.ack_upload(&hash, ino))

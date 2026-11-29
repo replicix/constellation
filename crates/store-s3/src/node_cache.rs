@@ -476,8 +476,9 @@ impl NodeCache {
         for pack in &built {
             self.attach_index(pack.hash, &pack.index);
             for entry in pack.nodes() {
-                self.cache
-                    .set_state(&chunk_hash(&entry.hash), ChunkState::Clean);
+                let key = chunk_hash(&entry.hash);
+                self.cache.set_state(&key, ChunkState::Clean);
+                self.cache.mark_s3_proven(&key);
                 sealed.insert(entry.hash);
             }
         }

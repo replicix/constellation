@@ -771,6 +771,13 @@ impl Engine {
             .with_memory_cache(chunk_memcache)
             .with_verify(cache_verify),
         );
+        // Before anything reads, serves or inserts: the scan above made
+        // every file Clean, pending chunks included.
+        let restored = crate::upload::restore_pending_dirty(&cache, &meta)
+            .context("re-marking pending chunks in the cache")?;
+        if restored > 0 {
+            tracing::info!(chunks = restored, "pending upload chunks kept out of eviction");
+        }
         let compression: CompressionSetting = fsmeta
             .compression
             .parse()

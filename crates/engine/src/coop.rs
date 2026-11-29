@@ -1056,6 +1056,8 @@ impl Coop {
                     .cache
                     .commit_spill_read(requested, spill, ChunkState::Clean, read_back)
                     .ok()?;
+                // This spill is an S3 GET (peer data arrives as `Data`).
+                self.cache.mark_s3_proven(requested);
                 // Nothing to admit to the memory tier here: a prefetch's
                 // bytes went straight from the decoder into the spill file
                 // and are not in hand (reading them back only to admit

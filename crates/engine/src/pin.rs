@@ -189,7 +189,13 @@ impl PinManager {
         if let Ok(ino) = self.resolve(path) {
             if let Ok(fp) = self.footprint(ino).await {
                 for h in fp.chunks {
-                    if !keep.contains(&h) && self.cache.set_state(&h, ChunkState::Clean) {
+                    // Pinned only: a Dirty chunk is not ours to demote, it
+                    // leaves Dirty by its upload ack.
+                    if !keep.contains(&h)
+                        && self
+                            .cache
+                            .set_state_if(&h, ChunkState::Pinned, ChunkState::Clean)
+                    {
                         demoted += 1;
                     }
                 }
@@ -243,8 +249,10 @@ impl PinManager {
         let mut pending: Vec<ChunkHash> = Vec::new();
         for h in chunks {
             if self.cache.contains(h) {
-                // Already here: just make sure the evictor skips it.
-                self.cache.set_state(h, ChunkState::Pinned);
+                // Already here: just make sure the evictor skips it. A
+                // Clean entry only: Dirty stays Dirty (never evicted, not
+                // served, and its upload ack demotes it).
+                self.cache.set_state_if(h, ChunkState::Clean, ChunkState::Pinned);
             } else {
                 pending.push(*h);
             }
@@ -280,7 +288,13 @@ impl PinManager {
             let Ok((h, data)) = joined else { continue };
             match data {
                 Ok(d) => match self.cache.insert(&h, &d, ChunkState::Pinned) {
-                    Ok(()) => fetched += 1,
+                    Ok(()) => {
+                        if self.coop.is_none() {
+                            // Straight from an S3 GET (hashed by the store).
+                            self.cache.mark_s3_proven(&h);
+                        }
+                        fetched += 1;
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, chunk = %h.to_hex(),
                             "could not cache a pinned chunk")
