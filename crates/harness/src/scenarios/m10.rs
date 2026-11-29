@@ -770,6 +770,21 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
     // depends on them) wait. A's own write after the close ships while
     // C is away — the log moves, and B applies it — with the manifests
     // still deferred.
+    // C is gone for good in this part: the chunk of B's copy must reach
+    // S3 from B (the same bytes as c/early, so c/early's own row is acked
+    // too: only c/only-on-c still waits for C), and a node with no cached
+    // copy must read the copy.
+    eventually(
+        "B puts the chunk of its copy in S3 while C is away",
+        Duration::from_secs(90),
+        || {
+            anyhow::ensure!(
+                raw_exists(&env.direct_endpoint, &early_key),
+                "chunk {early_key} is not in the bucket"
+            );
+            Ok(())
+        },
+    )?;
     let head_before = log_head()?;
     let after = b"written on A after the close, while C is away".to_vec();
     std::fs::write(a.mnt.join("c/after-close"), &after).context("A's write after the close")?;
@@ -779,8 +794,8 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         || {
             let s = a.control_status()?;
             anyhow::ensure!(
-                s["held"]["deferred"].as_u64().unwrap_or(0) >= 2,
-                "A no longer defers C's manifests: {}",
+                s["held"]["deferred"].as_u64().unwrap_or(0) >= 1,
+                "A no longer defers C's only copy: {}",
                 s["held"]
             );
             anyhow::ensure!(
@@ -800,36 +815,32 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         },
     )?;
     // What the operator sees: the chunks A waits for, and whose.
-    let remote = a.control_status()?["held"]["remote"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    // B's copy of c/early may still be waiting for B's own upload.
+    let remote_cell = std::cell::RefCell::new(Vec::new());
+    eventually(
+        "only C's second chunk is still awaited at A",
+        Duration::from_secs(60),
+        || {
+            let r = a.control_status()?["held"]["remote"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let from_c = r.iter().filter(|x| x["node"].as_u64() == Some(c_id)).count();
+            *remote_cell.borrow_mut() = r;
+            anyhow::ensure!(from_c == 1, "{from_c} rows awaiting C");
+            Ok(())
+        },
+    )?;
+    let remote = remote_cell.into_inner();
     let b_id = node_id(&b)?;
     anyhow::ensure!(
         remote
             .iter()
-            .filter(|r| r["node"].as_u64() == Some(c_id))
-            .count()
-            >= 2
+            .any(|r| r["node"].as_u64() == Some(c_id))
             && remote
                 .iter()
                 .all(|r| [c_id, b_id].contains(&r["node"].as_u64().unwrap_or(u64::MAX))),
-        "status does not name C's chunks under held.remote: {remote:?}"
+        "status does not name C's chunk under held.remote: {remote:?}"
     );
-    // C is gone for good in this part: the chunk of B's copy must reach
-    // S3 from B, and a node with no cached copy must read the copy.
-    eventually(
-        "B puts the chunk of its copy in S3 while C is away",
-        Duration::from_secs(90),
-        || {
-            anyhow::ensure!(
-                raw_exists(&env.direct_endpoint, &early_key),
-                "chunk {early_key} is not in the bucket"
-            );
-            Ok(())
-        },
-    )?;
     let deferred_inos: std::collections::BTreeSet<u64> = remote
         .iter()
         .filter(|r| r["node"].as_u64() == Some(c_id))
@@ -860,7 +871,9 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         anyhow::ensure!(d.mnt.join("c").is_dir(), "not yet");
         Ok(())
     })?;
-    for path in ["c/early", "c/only-on-c"] {
+    // c/early's chunk is in S3 (B put it), so it may already be shipped;
+    // c/only-on-c's is on C alone.
+    for (path, may_be_whole) in [("c/early", true), ("c/only-on-c", false)] {
         if !d.mnt.join(path).exists() {
             eprintln!("    {NAME}: D (S3 only) does not see {path} yet");
             continue;
@@ -868,7 +881,7 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
         let got = read_on(&d, path)?
             .with_context(|| format!("D cannot read {path}: the log names a chunk S3 lacks"))?;
         anyhow::ensure!(
-            got.is_empty(),
+            got.is_empty() || (may_be_whole && got == early),
             "D read {} bytes of {path} before C's chunks are in S3",
             got.len()
         );
@@ -1049,8 +1062,7 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
                     })
                     .unwrap_or_default();
                 anyhow::ensure!(
-                    names.iter().any(|n| n.starts_with("early@"))
-                        && names.iter().any(|n| n.starts_with("only-on-c@")),
+                    names.iter().any(|n| n.starts_with("only-on-c@")),
                     "conflict copies on A: {names:?} (spool {})",
                     s["spool"]
                 );
@@ -1066,15 +1078,16 @@ pub fn epoch_member_dies_with_chunk(seed: u64) -> Result<()> {
                 &format!("{} converges on the dropped files", x.name),
                 Duration::from_secs(120),
                 || {
-                    for path in ["c/early", "c/only-on-c"] {
-                        let got = std::fs::read(x.mnt.join(path))?;
-                        anyhow::ensure!(
-                            got.is_empty(),
-                            "{} still has {} bytes of {path}",
-                            x.name,
-                            got.len()
-                        );
-                    }
+                    // c/early's chunk went up from B, so it was never dropped.
+                    let got = std::fs::read(x.mnt.join("c/early"))?;
+                    anyhow::ensure!(got == early, "{} lost c/early", x.name);
+                    let got = std::fs::read(x.mnt.join("c/only-on-c"))?;
+                    anyhow::ensure!(
+                        got.is_empty(),
+                        "{} still has {} bytes of c/only-on-c",
+                        x.name,
+                        got.len()
+                    );
                     let got = std::fs::read(x.mnt.join("c/after-close"))?;
                     anyhow::ensure!(got == after, "{} lost c/after-close", x.name);
                     let s = x.control_status()?;
