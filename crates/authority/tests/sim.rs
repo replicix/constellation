@@ -14198,6 +14198,26 @@ fn flex_seed_797_passes_on_flex_crash_and_flex_tight() {
     }
 }
 
+/// Plan 46 M1.4, `flex-crash+unsettled` seed 637: node 1 restarted into a
+/// persisted open epoch, 17 segments behind, under the plan's S3 rule that
+/// times out a quarter of the GETs of the log. A probe is an eight-segment
+/// run and `store-s3`'s run dropped every segment it had if any one GET
+/// failed, so the run came back whole one time in nine: node 1's log stayed
+/// at 17 for 12 s, the epoch never closed, and a client's op accepted by
+/// the root waited for a log that never arrived (an unsettled `EIO` with
+/// the sequencer reachable). The tail keeps the contiguous segments that
+/// arrived before the failed GET and applies them; the failed run is still
+/// never read as the head.
+#[test]
+fn flex_crash_seed_637_a_node_behind_under_get_timeouts_still_catches_up() {
+    run_seed(637, label_config("flex-crash+unsettled")).unwrap_or_else(|e| {
+        panic!(
+            "flex-crash+unsettled 637: {e}\n  replay with \
+             AUTHORITY_SIM_CONFIG=flex-crash+unsettled AUTHORITY_SIM_SEED=637"
+        )
+    });
+}
+
 /// FX-6 (class C, flex-crash seed 1017), the oracle's side: a two-member
 /// epoch whose lease holder crashes; the requester's S3 is cut until 6.2 s,
 /// so it cannot have seen the holder's last body before, and the product's

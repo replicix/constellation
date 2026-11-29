@@ -15,8 +15,8 @@ use super::store::Bucket;
 use constellation_authority::action::ControlOk;
 use constellation_authority::{
     Action, AnswerSource, Carrier, CasFailure, ClientReply, Config, Control, Core, EpochClaimView,
-    Event, NodeId, OpId, PeerLink, PeerMsg, Policy, Replica, S3Failure, S3Op, S3Result, Seq, Stats,
-    UploadResult,
+    Event, NodeId, OpId, PeerLink, PeerMsg, Policy, Replica, S3Failure, S3Op, S3Result,
+    SegmentRunFailure, Seq, Stats, UploadResult,
 };
 use constellation_meta::locks::LockTag;
 use constellation_meta::{Meta, MutateOp, MutateOutcome, PublishBasis, Rid, TouchSet};
@@ -5018,11 +5018,14 @@ impl Driver {
                     world.check_segment(id, seq, &payload);
                     S3Result::SegmentPut(log.put_segment(seq, &payload).await.map_err(cas_failure))
                 }
-                S3Op::SegmentRun { from, width } => S3Result::SegmentRun(
-                    log.get_run(from, width)
-                        .await
-                        .map_err(|e| S3Failure(e.to_string())),
-                ),
+                S3Op::SegmentRun { from, width } => {
+                    S3Result::SegmentRun(log.get_run_prefix(from, width).await.map_err(|partial| {
+                        SegmentRunFailure {
+                            prefix: partial.prefix,
+                            error: S3Failure(partial.error.to_string()),
+                        }
+                    }))
+                }
                 S3Op::SegmentGap { from } => S3Result::SegmentGap(
                     log.first_segment_from(from)
                         .await

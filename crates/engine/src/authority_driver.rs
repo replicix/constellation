@@ -33,7 +33,8 @@ use constellation_authority::{
     Action, CasFailure, ClientReply, Config, Control, Core, EpochState, Event, HonourMs, InboxView,
     LockAnswer, LockOutcome, LockRenewResult, LockTestAnswer, LockTestOutcome, NodeId, Now, OpId,
     PeerLink, PeerMsg, Policy, ReadAnswer, ReadGrantMsg, ReadIndexOutcome, S3Failure, S3Op,
-    S3Result, ShipState, Stats, TimerId, TimerKind, UploadResult, VoidScope, WaitMs,
+    S3Result, SegmentRunFailure, ShipState, Stats, TimerId, TimerKind, UploadResult, VoidScope,
+    WaitMs,
 };
 use constellation_fs_core::cache::DiskCache;
 use constellation_meta::locks::GrantId;
@@ -1188,6 +1189,22 @@ fn release_guard(meta: &Meta) -> Result<(), CasFailure> {
             Err(CasFailure::Conflict)
         }
     }
+}
+
+/// A log tail run: a failed GET keeps the segments that arrived before it
+/// (`LogStore::get_run_prefix`), so a node behind under a GET error rate
+/// still advances; the failure itself is handled as ever.
+async fn log_run(
+    log: &LogStore,
+    from: u64,
+    width: usize,
+) -> Result<Vec<(u64, Vec<u8>)>, SegmentRunFailure> {
+    log.get_run_prefix(from, width)
+        .await
+        .map_err(|partial| SegmentRunFailure {
+            prefix: partial.prefix,
+            error: s3_failure(partial.error),
+        })
 }
 
 fn s3_failure(e: impl Into<StoreError>) -> S3Failure {
@@ -3437,6 +3454,12 @@ impl Driver {
                 result: S3Result::SegmentRun(Ok(run)),
                 ..
             } if !run.is_empty()
+        ) || matches!(
+            &event,
+            Event::S3 {
+                result: S3Result::SegmentRun(Err(failed)),
+                ..
+            } if !failed.prefix.is_empty()
         ) || matches!(
             &event,
             Event::Peer {
@@ -7067,7 +7090,7 @@ impl Driver {
                     S3Result::SegmentPut(log.put_segment(seq, &payload).await.map_err(cas_failure))
                 }
                 S3Op::SegmentRun { from, width } => {
-                    S3Result::SegmentRun(log.get_run(from, width).await.map_err(s3_failure))
+                    S3Result::SegmentRun(log_run(&log, from, width).await)
                 }
                 S3Op::SegmentGap { from } => {
                     S3Result::SegmentGap(log.first_segment_from(from).await.map_err(s3_failure))
@@ -8706,7 +8729,7 @@ impl Standalone {
                     .map_err(cas_failure),
             ),
             S3Op::SegmentRun { from, width } => {
-                S3Result::SegmentRun(self.log.get_run(from, width).await.map_err(s3_failure))
+                S3Result::SegmentRun(log_run(&self.log, from, width).await)
             }
             S3Op::SegmentGap { from } => {
                 S3Result::SegmentGap(self.log.first_segment_from(from).await.map_err(s3_failure))

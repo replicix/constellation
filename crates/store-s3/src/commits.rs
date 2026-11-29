@@ -627,6 +627,26 @@ mod tests {
         assert_eq!(chain.get(1).await.unwrap().unwrap(), commit);
     }
 
+    /// The commit chain reads a short run as "the head is here": a failed
+    /// GET stays an error, never a truncated run.
+    #[tokio::test]
+    async fn get_run_is_all_or_error() {
+        use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let chain = CommitChain::new(faulty.clone());
+        for n in 1..=3u64 {
+            chain
+                .create(&CommitPayload::default().at(n, 1_000))
+                .await
+                .expect("seed the commit");
+        }
+        let seqs = chain.list_from(0).await.expect("list");
+        assert_eq!(seqs.len(), 3);
+        let key = layout::commit(seqs[2]);
+        faulty.script(OpKind::Get, key.as_ref(), Calls::Every, Fault::Timeout);
+        assert!(chain.get_run(seqs[0], 3).await.is_err());
+    }
+
     /// Plan 30 §M4 item 1: the commit create under each error code. A
     /// 409 is retried as the same attempt (before M4 it read as a lost
     /// race and `publish` then found the slot empty and reported

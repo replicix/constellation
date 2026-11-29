@@ -33909,9 +33909,9 @@ mod locks {
                             S3Op::LeaseSwap { .. } | S3Op::LeaseCreate { .. } if down => {
                                 S3Result::LeasePut(Err(CasFailure::Failed("cut".into())))
                             }
-                            S3Op::SegmentRun { .. } if down => {
-                                S3Result::SegmentRun(Err(crate::event::S3Failure("cut".into())))
-                            }
+                            S3Op::SegmentRun { .. } if down => S3Result::SegmentRun(Err(
+                                crate::event::S3Failure("cut".into()).into(),
+                            )),
                             S3Op::SegmentPut { .. } if down => {
                                 S3Result::SegmentPut(Err(CasFailure::Failed("cut".into())))
                             }
@@ -35178,7 +35178,7 @@ mod locks {
             poll(&mut h);
         }
         assert_eq!(seen, vec![base, base, 2 * base, 4 * base, 4 * base]);
-        let down = S3Result::SegmentRun(Err(crate::event::S3Failure("cut".into())));
+        let down = S3Result::SegmentRun(Err(crate::event::S3Failure("cut".into()).into()));
         h.core.note_epoch_probe(&down);
         assert_eq!(
             h.core.next_poll_ms(h.clk()),
@@ -102945,6 +102945,225 @@ mod released_stream_end {
         let out = deliver_stream(&mut h, 3, 7, rows(), None);
         assert_eq!(ack(&out), Some((ROW, true)), "{out:?}");
         assert_eq!(journal_rows(&h), before);
+    }
+}
+
+/// A log tail cut short by a failed GET carries the segments that arrived
+/// before it (flex-crash seed 637: a node 17 segments behind under a 24%
+/// GET-timeout rule never caught up, as an 8-wide run made it in one time
+/// in nine). The prefix is applied, then the error path is today's: the
+/// run is never "at head", so no CAS, no epoch close, no tail-to-head
+/// answer follows it.
+mod tail_prefix {
+    use super::*;
+    use crate::event::{S3Failure, SegmentRunFailure};
+
+    fn seg(node: NodeId, epoch: Epoch) -> Vec<u8> {
+        crate::segment::encode(node, epoch, 0, &[], &[], &[]).expect("encode a segment")
+    }
+
+    fn cut(prefix: Vec<(u64, Vec<u8>)>) -> S3Result {
+        S3Result::SegmentRun(Err(SegmentRunFailure {
+            prefix,
+            error: S3Failure("cut".into()),
+        }))
+    }
+
+    /// Node 1 acquiring over node 3's expired lease; its tail is out.
+    fn takeover_tail(h: &mut Harness) -> OpId {
+        h.core.cfg.takeover_promise_check = false;
+        let mut out = Vec::new();
+        h.core.enqueue_job(
+            h.clk(),
+            super::super::jobs::JobReq::Acquire {
+                reason: "test",
+                ask_handoff: false,
+            },
+            &h.meta,
+            &mut out,
+        );
+        let (get, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::LeaseGet));
+        let out = h.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(Some((lease_of(3, 1, h.now.0 - 1), tag())))),
+        });
+        let (tail, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::SegmentRun { from: 1, .. }), "{req:?}");
+        tail
+    }
+
+    fn no_follow_up(out: &[Action]) {
+        let ops = s3_ops(out);
+        assert!(
+            ops.is_empty(),
+            "a cut-short run issues no further request: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn a_takeovers_cut_tail_applies_its_prefix_and_issues_no_cas() {
+        let mut h = Harness::new(1);
+        let tail = takeover_tail(&mut h);
+        let fresh = h.core.ack.last_s3_fresh;
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 1)), (2, seg(3, 1))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 3, "segments 1 and 2 applied");
+        assert_eq!(h.core.stats.segments_applied, 2);
+        no_follow_up(&out);
+        assert_eq!(h.core.job(), None, "the acquisition ended unacquired");
+        assert!(h.core.lease.held.is_none());
+        assert_eq!(
+            h.core.ack.last_s3_fresh, fresh,
+            "a cut-short run is no proof that S3 answered"
+        );
+    }
+
+    #[test]
+    fn a_cut_tail_with_no_prefix_is_todays_error() {
+        let mut h = Harness::new(1);
+        let tail = takeover_tail(&mut h);
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(Vec::new()),
+        });
+        assert_eq!(h.core.ship.next_seq, 1);
+        no_follow_up(&out);
+        assert_eq!(h.core.job(), None);
+    }
+
+    #[test]
+    fn a_prefix_a_stream_already_applied_is_skipped_not_applied_twice() {
+        let mut h = Harness::new(1);
+        let tail = takeover_tail(&mut h);
+        // The stream moved the cursor past 1 and 2 while the GETs were out.
+        h.core.ship.next_seq = 3;
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 1)), (2, seg(3, 1))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 3);
+        no_follow_up(&out);
+        assert_eq!(h.core.job(), None);
+    }
+
+    #[test]
+    fn a_prefix_whose_second_segment_does_not_decode_applies_the_first() {
+        let mut h = Harness::new(1);
+        let tail = takeover_tail(&mut h);
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 1)), (2, b"not a segment".to_vec())]),
+        });
+        assert_eq!(h.core.ship.next_seq, 2, "segment 1 applied, 2 refused");
+        no_follow_up(&out);
+        assert_eq!(h.core.job(), None);
+    }
+
+    /// A member of an open epoch only probes S3: a cut probe applies what
+    /// arrived and leaves the epoch open.
+    #[test]
+    fn an_epoch_probe_cut_short_applies_its_prefix_and_leaves_the_epoch_open() {
+        let mut h = Harness::new(2);
+        let carrier = crate::event::Carrier {
+            node: 3,
+            epoch: 1,
+            expires_unix_ms: h.now.0 + 60_000,
+        };
+        h.step(epoch_report(carrier, true, true, false, false));
+        assert!(h.core.epoch.open, "the epoch is open");
+        let mut out = Vec::new();
+        h.core.on_poll(h.clk(), &h.meta, &mut out);
+        let ops: Vec<_> = s3_ops(&out)
+            .into_iter()
+            .filter(|(_, r)| matches!(r, S3Op::SegmentRun { .. }))
+            .collect();
+        assert_eq!(ops.len(), 1, "one epoch probe: {out:?}");
+        let (probe, _) = ops[0];
+        assert!(!h.core.epoch_s3_down);
+        let out = h.step(Event::S3 {
+            op: probe,
+            result: cut(vec![(1, seg(3, 1)), (2, seg(3, 1))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 3, "the prefix is applied");
+        assert!(h.core.epoch.open, "the epoch stays open");
+        assert!(h.core.epoch_s3_down, "a cut run is not 'S3 is back'");
+        assert!(
+            !out.iter().any(|a| matches!(
+                a,
+                Action::EpochClose | Action::UploadDirtyChunks { .. } | Action::S3 { .. }
+            )),
+            "nothing follows a cut probe: {out:?}"
+        );
+        assert_eq!(h.core.job(), None, "the round is over");
+    }
+
+    /// A round's tail: the prefix applies and the round ends with its
+    /// failure, shipping nothing.
+    #[test]
+    fn a_rounds_cut_tail_applies_its_prefix_and_ships_nothing() {
+        let mut h = Harness::new(1);
+        let mut out = Vec::new();
+        h.core.on_poll(h.clk(), &h.meta, &mut out);
+        // A round uploads the pending chunks before it tails.
+        let upload = out
+            .iter()
+            .find_map(|a| match a {
+                Action::UploadDirtyChunks { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("the round's upload");
+        let out = h.step(Event::UploadsDone {
+            op: upload,
+            result: UploadResult::Done { held: 0 },
+        });
+        let (tail, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::SegmentRun { from: 1, .. }), "{req:?}");
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 1)), (2, seg(3, 1))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 3, "the prefix is applied");
+        assert!(
+            !s3_ops(&out)
+                .iter()
+                .any(|(_, r)| matches!(r, S3Op::SegmentPut { .. } | S3Op::SegmentRun { .. })),
+            "no ship and no second probe: {out:?}"
+        );
+        assert_eq!(h.core.job(), None, "the round is over");
+    }
+
+    /// A strict read waiting on a tail-to-head is answered only by a
+    /// complete run: a cut one fails it, it never reads as the head.
+    #[test]
+    fn a_cut_tail_to_head_never_answers_a_control_as_done() {
+        let mut h = Harness::new(1);
+        let mut out = Vec::new();
+        h.core.enqueue_job(
+            h.clk(),
+            super::super::jobs::JobReq::TailToHead { control: OpId(77) },
+            &h.meta,
+            &mut out,
+        );
+        let (tail, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+        let out = h.step(Event::S3 {
+            op: tail,
+            result: cut(vec![(1, seg(3, 1))]),
+        });
+        assert_eq!(h.core.ship.next_seq, 2, "the prefix is applied");
+        let done: Vec<_> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::ControlDone { op, result } if *op == OpId(77) => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(done.len(), 1, "the strict read is answered once: {out:?}");
+        assert!(done[0].is_err(), "a cut tail is not the head: {done:?}");
+        no_follow_up(&out);
     }
 }
 

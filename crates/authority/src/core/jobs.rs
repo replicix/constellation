@@ -18,7 +18,7 @@ use super::{Core, HoldRecord, S3For, Stats};
 use crate::action::{Action, ControlOk, S3Op};
 use crate::event::{
     CasFailure, Control, HandoffAnswer, HoldOffer, OfferKind, PeerMsg, S3Failure, S3Result,
-    UploadResult,
+    SegmentRunFailure, UploadResult,
 };
 use crate::ids::{Epoch, NodeId, Now, OpId, Seq, WaitMs};
 use crate::replica::Replica;
@@ -5528,17 +5528,25 @@ impl Core {
             (Phase::GapCheck { .. }, S3Result::SegmentGap(Err(e))) => {
                 self.job_failed(now, format!("log gap check: {}", e.0), replica, out)
             }
-            (
-                Phase::Tail {
-                    then: TailThen::EpochProbe,
-                },
-                S3Result::SegmentRun(Err(_)),
-            ) => {
-                // S3 is still away: the epoch stays open.
-                self.finish_round(now, None, replica, out);
-            }
-            (Phase::Tail { .. }, S3Result::SegmentRun(Err(e))) => {
-                self.job_failed(now, format!("tailing: {}", e.0), replica, out)
+            // A run cut short by a failed GET. Its prefix is applied (the
+            // segments are immutable and contiguous from the cursor, what a
+            // slower run would have delivered); then today's error path.
+            // The run never reaches `after_tail`, the gap check or a
+            // follow-up probe, and never counts as "at head": the decision
+            // is on the `Err` alone, never on how long the prefix is.
+            (Phase::Tail { then }, S3Result::SegmentRun(Err(failure))) => {
+                let SegmentRunFailure { prefix, error } = failure;
+                // The saturation answer is ignored on purpose.
+                if let Err(apply_error) =
+                    self.apply_run(now, prefix, matches!(then, TailThen::Round), replica, out)
+                {
+                    self.job_failed(now, apply_error, replica, out);
+                } else if matches!(then, TailThen::EpochProbe) {
+                    // S3 is still away: the epoch stays open.
+                    self.finish_round(now, None, replica, out);
+                } else {
+                    self.job_failed(now, format!("tailing: {}", error.0), replica, out);
+                }
             }
             // ---- renewal ----
             (

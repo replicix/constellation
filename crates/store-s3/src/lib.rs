@@ -53,7 +53,7 @@ pub use inbox::{
     gc_keep_newest, InboxBatch, InboxKey, InboxOp, InboxPoller, InboxRid, InboxStore,
     InboxSubmitter, PollBackoff, PutBatch, INBOX_VERSION,
 };
-pub use log::LogStore;
+pub use log::{LogStore, PartialRun};
 pub use mark::{live_set, mark, CatalogPack, LiveSet, Mark, PackCatalog};
 pub use node_cache::{NodeCache, NodeCacheStats, NodeLocation, PeerNodeSource};
 pub use nodes::{

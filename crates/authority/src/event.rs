@@ -1594,8 +1594,12 @@ pub enum S3Result {
     LeasePut(Result<LeaseTag, CasFailure>),
     /// `S3Op::SegmentPut`.
     SegmentPut(Result<(), CasFailure>),
-    /// `S3Op::SegmentRun`: the contiguous run present from `from`.
-    SegmentRun(Result<Vec<(Seq, Vec<u8>)>, S3Failure>),
+    /// `S3Op::SegmentRun`: the contiguous run present from `from`. `Ok` is
+    /// a complete run (it ended at a missing segment or at the width); a
+    /// run cut short by a failed GET is an `Err` that carries the segments
+    /// that arrived, so nothing that reads "at head" or "S3 answered" from
+    /// `Ok` can take it for a complete one.
+    SegmentRun(Result<Vec<(Seq, Vec<u8>)>, SegmentRunFailure>),
     /// `S3Op::SegmentGap`: the lowest segment at or after `from`, if any.
     SegmentGap(Result<Option<Seq>, S3Failure>),
     /// `S3Op::InboxPut`: created (or found to be this very batch, already
@@ -1631,6 +1635,24 @@ pub enum CasFailure {
 /// A non-conditional request failed (timeout, 5xx, unreachable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Failure(pub String);
+
+/// A `SegmentRun` that failed: the contiguous segments from the cursor
+/// that arrived before the first failed GET (possibly none), then why the
+/// run stopped. The prefix is applied; the failure is handled as ever.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentRunFailure {
+    pub prefix: Vec<(Seq, Vec<u8>)>,
+    pub error: S3Failure,
+}
+
+impl From<S3Failure> for SegmentRunFailure {
+    fn from(error: S3Failure) -> Self {
+        Self {
+            prefix: Vec::new(),
+            error,
+        }
+    }
+}
 
 /// Plan 30 §M14: the owner's answer to a `LockRequest`.
 #[derive(Debug, Clone, PartialEq, Eq)]

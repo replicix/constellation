@@ -52,7 +52,7 @@ pub use event::{
     AbandonTarget, AheadGrants, Carrier, CasFailure, Control, Event, HandoffAnswer, HoldOffer,
     LeaseKey, LockOutcome, LockRenewEntry, LockRenewResult, LockTestOutcome, OfferKind, PeerLink,
     PeerMsg, Policy, ProbedLease, ReadAhead, ReadGrantMsg, ReadIndexOutcome, ReleaseWhy, S3Failure,
-    S3Result, StickyReleaseWhy, UploadResult, VoidScope, XferNo,
+    S3Result, SegmentRunFailure, StickyReleaseWhy, UploadResult, VoidScope, XferNo,
 };
 pub use ids::{Epoch, HonourMs, Ms, NodeId, Now, OpId, Seq, TimerId, WaitMs};
 pub use replica::Replica;

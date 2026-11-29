@@ -1268,6 +1268,28 @@ mod tests {
         ));
     }
 
+    /// The inbox reads a short run as "nothing more": a failed GET stays
+    /// an error, never a truncated run.
+    #[tokio::test]
+    async fn get_run_is_all_or_error() {
+        use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let s = InboxStore::new(faulty.clone());
+        for n in 0..3u64 {
+            s.put_batch(&batch(1, 5, n, vec![op(5, n)]))
+                .await
+                .expect("seed the batch");
+        }
+        let key = InboxKey {
+            epoch: 1,
+            node: 5,
+            n: 2,
+        }
+        .path();
+        faulty.script(OpKind::Get, key.as_ref(), Calls::Every, Fault::Timeout);
+        assert!(s.get_run(1, 5, 0, 3).await.is_err());
+    }
+
     #[tokio::test]
     async fn get_run_stops_at_the_first_gap() {
         let s = mem();

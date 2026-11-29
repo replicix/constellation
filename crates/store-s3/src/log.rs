@@ -31,6 +31,14 @@ fn sealed_key(partition: &str) -> object_store::path::Path {
     object_store::path::Path::from(format!("log/{partition}/sealed"))
 }
 
+/// A tail run cut short: the contiguous segments that arrived (possibly
+/// none) and the error of the first failed GET after them.
+#[derive(Debug)]
+pub struct PartialRun {
+    pub prefix: Vec<(u64, Vec<u8>)>,
+    pub error: StoreError,
+}
+
 /// Metadata log I/O for one partition.
 #[derive(Clone)]
 pub struct LogStore {
@@ -194,6 +202,44 @@ impl LogStore {
             .zip(from..)
             .map(|(body, seq)| Ok((seq, self.open_segment(seq, &body)?)))
             .collect()
+    }
+
+    /// As [`Self::get_run`], but a failed GET (or a segment that does not
+    /// open) ends the run with the segments before it kept, in order, and
+    /// the error alongside. The tail uses this so a node far behind under
+    /// a random GET error rate still advances by the contiguous prefix
+    /// that arrived; `get_run` stays all-or-error for callers that read a
+    /// short run as "the head is here". A run with an `Err` is never a
+    /// complete one.
+    pub async fn get_run_prefix(
+        &self,
+        from: u64,
+        k: usize,
+    ) -> Result<Vec<(u64, Vec<u8>)>, PartialRun> {
+        let keys =
+            (0..k as u64).map(|i| layout::log_segment(&self.partition, from.saturating_add(i)));
+        let crate::run::RunPrefix { bodies, error } =
+            crate::run::get_run_prefix(&self.store, keys).await;
+        let mut segments = Vec::with_capacity(bodies.len());
+        for (body, seq) in bodies.into_iter().zip(from..) {
+            match self.open_segment(seq, &body) {
+                Ok(payload) => segments.push((seq, payload)),
+                // Ends the run here; the segments after it are dropped.
+                Err(e) => {
+                    return Err(PartialRun {
+                        prefix: segments,
+                        error: e,
+                    })
+                }
+            }
+        }
+        match error {
+            Some(error) => Err(PartialRun {
+                prefix: segments,
+                error,
+            }),
+            None => Ok(segments),
+        }
     }
 
     /// All segment sequence numbers, ascending.
@@ -578,6 +624,83 @@ mod tests {
         let run = logs.get_run(1, 4).await.unwrap();
         assert_eq!(run.len(), 2);
         assert_eq!(run[1].1, b"sealed two");
+    }
+
+    /// A log of segments 1..=4 behind a store whose GET of each of
+    /// `failing` times out.
+    async fn log_with_failing_gets(present: &[u64], failing: &[u64]) -> LogStore {
+        use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let s = LogStore::new(faulty.clone());
+        for seq in present {
+            s.put_segment(*seq, format!("seg{seq}").as_bytes())
+                .await
+                .expect("seed the segment");
+        }
+        for seq in failing {
+            let key = layout::log_segment(PARTITION, *seq);
+            faulty.script(OpKind::Get, key.as_ref(), Calls::Every, Fault::Timeout);
+        }
+        s
+    }
+
+    fn seqs(run: &[(u64, Vec<u8>)]) -> Vec<u64> {
+        run.iter().map(|(seq, _)| *seq).collect()
+    }
+
+    #[tokio::test]
+    async fn get_run_prefix_keeps_the_segments_before_a_failed_get() {
+        let s = log_with_failing_gets(&[1, 2, 3, 4], &[3]).await;
+        let partial = s.get_run_prefix(1, 4).await.expect_err("GET 3 fails");
+        assert_eq!(seqs(&partial.prefix), vec![1, 2]);
+        assert_eq!(partial.prefix[1].1, b"seg2");
+        assert!(matches!(partial.error, StoreError::ObjectStore(_)));
+        // The all-or-error run is unchanged: an error and no segments.
+        assert!(s.get_run(1, 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn get_run_prefix_never_returns_a_segment_past_the_failed_key() {
+        let s = log_with_failing_gets(&[1, 2, 3], &[2]).await;
+        let partial = s.get_run_prefix(1, 3).await.expect_err("GET 2 fails");
+        assert_eq!(seqs(&partial.prefix), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn get_run_prefix_of_a_first_key_failure_is_empty() {
+        let s = log_with_failing_gets(&[1, 2], &[1]).await;
+        let partial = s.get_run_prefix(1, 2).await.expect_err("GET 1 fails");
+        assert!(partial.prefix.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_run_prefix_ends_a_gap_before_a_failure_as_a_complete_run() {
+        let s = log_with_failing_gets(&[1, 2, 4], &[4]).await;
+        let run = s.get_run_prefix(1, 4).await.expect("the gap ends the run");
+        assert_eq!(seqs(&run), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn get_run_prefix_ends_at_a_segment_that_does_not_open() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let keys = Arc::new(crate::e2e::E2eKeys::generate());
+        let logs = LogStore::new_e2e(store.clone(), keys);
+        logs.put_segment(1, b"one").await.expect("seed 1");
+        logs.put_segment(3, b"three").await.expect("seed 3");
+        // Segment 2 is not an e2e object: it fails to open, and 3 is
+        // not returned past it.
+        store
+            .put(
+                &layout::log_segment(PARTITION, 2),
+                PutPayload::from(b"plain".to_vec()),
+            )
+            .await
+            .expect("plant 2");
+        let partial = logs
+            .get_run_prefix(1, 3)
+            .await
+            .expect_err("2 does not open");
+        assert_eq!(seqs(&partial.prefix), vec![1]);
     }
 
     #[tokio::test]
