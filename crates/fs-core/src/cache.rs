@@ -2569,7 +2569,10 @@ mod tests {
         let (h, d) = chunk(5, 1 << 20);
         c.insert(&h, &d, ChunkState::Clean).unwrap();
         cut(&dir, &h, 1000);
-        assert!(matches!(c.get_shared(&h), Err(CoreError::WrongLength { .. })));
+        assert!(matches!(
+            c.get_shared(&h),
+            Err(CoreError::WrongLength { .. })
+        ));
         assert!(!c.contains(&h));
         assert!(!c.in_memory(&h), "nothing short was admitted");
         assert!(!file_of(&dir, &h).exists());
@@ -2658,7 +2661,13 @@ mod tests {
 
     #[test]
     fn only_damage_errors_drop_an_entry() {
-        for (errno, damage) in [(5, true), (24, false), (23, false), (12, false), (13, false)] {
+        for (errno, damage) in [
+            (5, true),
+            (24, false),
+            (23, false),
+            (12, false),
+            (13, false),
+        ] {
             assert_eq!(is_damage(&std::io::Error::from_raw_os_error(errno)), damage);
         }
         assert!(is_damage(&std::io::ErrorKind::UnexpectedEof.into()));
