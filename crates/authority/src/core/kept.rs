@@ -288,8 +288,8 @@ impl Core {
                         return;
                     }
                     KeptSeal::Unreadable => {
-                        // (This node cannot answer yet; the attempt waits out
-                        // its window and asks again.)
+                        // (This node cannot answer yet; the attempt waits until
+                        // its asks fail or its window ends, and asks again.)
                         self.bk.seal_unreadable = false;
                         self.stats.seal_tail_unreadable += 1;
                     }
@@ -778,7 +778,9 @@ impl Core {
         }
     }
 
-    /// No answer from this source: nothing to do until the window ends.
+    /// No answer from this source: the ask is forgotten. The attempt ends
+    /// at the window, or earlier when this was the last ask
+    /// ([`Core::on_tail_fetch_failed`]).
     pub(crate) fn on_kept_failed(&mut self, req: OpId) -> bool {
         self.bk
             .kept

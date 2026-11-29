@@ -78903,6 +78903,105 @@ mod kept_fetch {
         assert_eq!(h.core.stats.kept_rows_carried, 0);
     }
 
+    /// R6, pacing: a client op waits for the claim. After the early end the
+    /// op retries on its own backoff (the hint only caps it, so the retry is
+    /// no later than the window's end would have been, and the early end
+    /// removes the window from the attempt), not before: nothing of a new
+    /// attempt (read or ask) goes out until that timer fires; and a second
+    /// early end grows the delay by the same backoff.
+    #[test]
+    fn a_client_op_retries_on_its_backoff_after_the_early_end() {
+        let (mut h, out) = start_op(&[1, 2, 3], 1);
+        let mut window = window_of(&out);
+        let hb = slack_op(&out);
+        let mut a = asks(&out);
+        slack_arrives(&mut h, hb);
+        // The op joins the running attempt (its own lease read, if any, is
+        // answered; the job is not started twice).
+        let rid = h.rid(1);
+        let mut sub = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: h.create("own"),
+            tag: Default::default(),
+        });
+        if let Some((get, _)) = s3_ops(&sub)
+            .into_iter()
+            .find(|(_, r)| matches!(r, S3Op::LeaseGet))
+        {
+            sub = h.step(Event::S3 {
+                op: get,
+                result: S3Result::LeaseGet(Ok(Some((fenced(), tag())))),
+            });
+        }
+        assert!(asks(&sub).is_empty(), "no second attempt: {sub:?}");
+        assert!(
+            matches!(
+                h.core.clients().find(|(r, _)| *r == rid),
+                Some((_, ClientPhase::WaitingLease))
+            ),
+            "the op waits for the claim"
+        );
+        let delay = |h: &Harness, retries: u32| {
+            let c = h.core.cfg.clone();
+            let backoff = (c.acquire_retry_min_ms << retries.min(10)).min(c.acquire_retry_max_ms);
+            let to_claim = c.backup_takeover_ms.max(1) + 1;
+            backoff.min(to_claim.max(c.acquire_retry_min_ms))
+        };
+        for retries in 1..=2u32 {
+            let mut last = Vec::new();
+            for (n, req, _) in &a {
+                last = peer_failed(&mut h, *n, *req);
+            }
+            assert_ended(&mut h, &last, window);
+            let set: Vec<(TimerId, u64)> = last
+                .iter()
+                .filter_map(|x| match x {
+                    Action::SetTimer {
+                        id,
+                        kind: TimerKind::AcquireRetry,
+                        after_ms,
+                    } => Some((*id, *after_ms)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(set.len(), 1, "{last:?}");
+            assert_eq!(set[0].1, delay(&h, retries), "retry {retries}");
+            if retries == 2 {
+                assert!(set[0].1 > delay(&h, 1), "the delay grows");
+                break;
+            }
+            // Nothing of a new attempt before the timer: it fires, and only
+            // then the lease is read again.
+            h.advance(set[0].1);
+            let mut out = h.step(Event::Timer { id: set[0].0 });
+            for _ in 0..3 {
+                if !asks(&out).is_empty() {
+                    break;
+                }
+                if out.iter().any(|x| matches!(x, Action::RefreshRoster)) {
+                    let issued = h.clk().wait;
+                    out = h.step(roster_ev(vec![1, 2, 3], issued));
+                    continue;
+                }
+                let get = s3_ops(&out)
+                    .into_iter()
+                    .find(|(_, r)| matches!(r, S3Op::LeaseGet))
+                    .map(|(o, _)| o)
+                    .expect("the retry reads the lease");
+                out = h.step(Event::S3 {
+                    op: get,
+                    result: S3Result::LeaseGet(Ok(Some((fenced(), tag())))),
+                });
+            }
+            a = asks(&out);
+            assert_eq!(a.len(), 2, "the second attempt asks again: {out:?}");
+            window = window_of(&out);
+            let hb = slack_op(&out);
+            slack_arrives(&mut h, hb);
+        }
+    }
+
     /// R6, the slack guard: no ask can answer, but the slack read is still
     /// out, and a fetch that has answers in can complete on it (its R2). The
     /// fetch waits; the read's arrival completes the claim.

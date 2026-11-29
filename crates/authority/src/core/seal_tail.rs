@@ -888,8 +888,9 @@ impl Core {
         }
     }
 
-    /// No answer from this member: nothing to do until the timer (the
-    /// member is simply not one that answered).
+    /// No answer from this member (it is simply not one that answered). The
+    /// attempt ends at its timer, or at once when no ask is left outstanding
+    /// and nothing more can arrive (see the comments below).
     pub(crate) fn on_tail_fetch_failed(
         &mut self,
         now: Now,
