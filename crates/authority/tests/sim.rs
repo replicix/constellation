@@ -14250,6 +14250,22 @@ fn flex_tight_unsettled_seed_942_a_claim_does_not_wait_out_a_window_nothing_can_
     run_seed(942, cfg).unwrap_or_else(|e| panic!("flex-tight+unsettled 942: {e}"));
 }
 
+/// R4 (plan 46 M1.4, `flex-tight+unsettled` 1278): node 1 followed holder 2's
+/// log stream (live through seq 10) while 2 restarted. Nothing told node 1 the
+/// stream was gone (the sim bus tells a subscriber nothing when its holder
+/// detaches), and its request to 2 failing as an outage did not touch the
+/// subscription: it stayed "live" until the watchdog, 1.4 s later, so the rows
+/// 2 refused for good (its S3 cut right after) never got a member copy and
+/// never committed (an unsettled `EIO` with the sequencer reachable). A live
+/// subscription that has been silent for more than a heartbeat now ends with
+/// the outage of a request to its holder. Fails before; the core tests
+/// `an_outage_*` pin the rule without the schedule.
+#[test]
+fn flex_tight_unsettled_seed_1278_a_stream_to_a_restarted_holder_does_not_stay_live() {
+    let cfg = config_variant(base_config("flex-tight"), "unsettled");
+    run_seed(1278, cfg).unwrap_or_else(|e| panic!("flex-tight+unsettled 1278: {e}"));
+}
+
 /// FX-5, S1 (option B): the lost answer of class S through the sim's own
 /// wiring. `+holdloss` loses the first answer that hands an epoch hold over
 /// (the giver has recorded the give; the requester never hears of it), on
