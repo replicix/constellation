@@ -87,6 +87,11 @@ struct Entry {
     /// entry while this is still 0: a merger returned `Ok` on the strength
     /// of the entry and may already have written a row for it.
     merges: u32,
+    /// Which creation of this hash's entry this is (a per-cache counter):
+    /// the same hash can be evicted and created again while a commit's
+    /// directory sync is still running, and that commit must only ever
+    /// undo its own entry.
+    id: u64,
 }
 
 /// When a disk read re-verifies the chunk file it just read
@@ -332,6 +337,8 @@ pub struct DiskCache {
     /// fsynced, so a later non-Clean commit into them syncs only the
     /// directory that received the rename.
     synced_dirs: Mutex<SyncedDirs>,
+    /// Source of [`Entry::id`].
+    next_entry_id: AtomicU64,
     /// Test-only record of renames and directory fsyncs, in order.
     #[cfg(test)]
     fs_log: Mutex<Vec<FsOp>>,
@@ -511,17 +518,17 @@ impl DiskCache {
         addressing_key: Option<Box<[u8; 32]>>,
     ) -> Result<Self, CoreError> {
         let root = root.into();
-        let root_existed = root.exists();
         fs::create_dir_all(&root)?;
-        if !root_existed {
-            // A fresh root's own link must survive a power loss before any
-            // chunk is acknowledged under it (one fsync per first mount).
-            let parent = match root.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            fs::File::open(parent)?.sync_all()?;
-        }
+        // The root's own link must survive a power loss before any chunk is
+        // acknowledged under it. Every open, not only the one that created
+        // it: an earlier open may have died before this sync, and an
+        // existing directory proves nothing about durability (one fsync per
+        // mount; only the immediate parent when several levels were made).
+        let parent = match root.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::File::open(parent)?.sync_all()?;
         restrict_to_owner(&root);
         let spill_dir = root.join(".spill");
         let _ = fs::remove_dir_all(&spill_dir);
@@ -536,6 +543,7 @@ impl DiskCache {
             verify: CacheVerify::default(),
             disk_read_bytes: AtomicU64::new(0),
             synced_dirs: Mutex::new(SyncedDirs::default()),
+            next_entry_id: AtomicU64::new(0),
             #[cfg(test)]
             fs_log: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -639,6 +647,7 @@ impl DiskCache {
                             verified: false,
                             s3_proven: false,
                             merges: 0,
+                            id: self.next_entry_id.fetch_add(1, Ordering::Relaxed),
                         },
                     );
                     st.note(hash, None, Some(ChunkState::Clean));
@@ -1203,6 +1212,7 @@ impl DiskCache {
         drop(spill.file.take());
 
         let mut dropped = Vec::new();
+        let created_id;
         let victims = {
             let mut st = self.state.lock().unwrap();
             if let Some((old, now)) = st.entries.get_mut(hash).map(|entry| {
@@ -1226,6 +1236,8 @@ impl DiskCache {
             st.used += size;
             st.clock += 1;
             let atime = st.clock;
+            let created = self.next_entry_id.fetch_add(1, Ordering::Relaxed);
+            created_id = created;
             st.entries.insert(
                 *hash,
                 Entry {
@@ -1237,6 +1249,7 @@ impl DiskCache {
                     verified: true,
                     s3_proven: false,
                     merges: 0,
+                    id: created,
                 },
             );
             st.note(*hash, None, Some(state));
@@ -1261,7 +1274,7 @@ impl DiskCache {
             }
         }
         if let Err(error) = self.sync_if_durable(state, durable, &path) {
-            self.undo_unsynced_commit(hash, state, &path);
+            self.undo_unsynced_commit(hash, created_id, state, &path);
             return Err(error);
         }
         Ok(())
@@ -1272,15 +1285,15 @@ impl DiskCache {
     /// dropped, unless another commit merged into it since the rename:
     /// that one returned `Ok` and may already have a row naming the chunk,
     /// so the entry and its file stay.
-    fn undo_unsynced_commit(&self, hash: &ChunkHash, state: ChunkState, path: &Path) {
+    fn undo_unsynced_commit(&self, hash: &ChunkHash, id: u64, state: ChunkState, path: &Path) {
         let mut dropped = Vec::new();
         let mut st = self.state.lock().unwrap();
         let ours = st
             .entries
             .get(hash)
-            .is_some_and(|e| e.merges == 0 && e.state == state);
+            .is_some_and(|e| e.id == id && e.merges == 0 && e.state == state);
         if !ours {
-            tracing::error!(?hash, path = %path.display(), "directory sync failed after another commit merged into the entry; keeping it");
+            tracing::error!(?hash, path = %path.display(), "directory sync failed but the entry changed since the rename (merged into, re-created or re-stated); keeping it");
             return;
         }
         if let Some(entry) = st.entries.remove(hash) {
@@ -3243,6 +3256,47 @@ mod tests {
             assert!(c.chunk_path(&h).exists());
             assert_eq!(c.usage().used, 100);
             assert_eq!(c.get(&h).unwrap(), Some(d));
+        }
+
+        #[test]
+        fn a_failed_commit_keeps_an_entry_created_again_after_its_own_was_evicted() {
+            let dir = TempDir::new().unwrap();
+            let c = Arc::new(DiskCache::open(dir.path(), 1 << 20).unwrap());
+            let (h, d) = chunk(1, 100);
+            // During A's slow sync its entry is evicted and C creates the
+            // hash again (merges 0, Dirty, own rename and syncs, row
+            // written); then A's sync fails and must not touch C's entry.
+            let cache = Arc::clone(&c);
+            let (ch, cd) = (h, d.clone());
+            *c.after_rename.lock().unwrap() = Some(Box::new(move || {
+                cache.remove(&ch).unwrap();
+                cache.insert(&ch, &cd, ChunkState::Dirty).unwrap();
+                cache.fail_dir_sync.store(1, Ordering::Relaxed);
+            }));
+            assert!(c.insert(&h, &d, ChunkState::Dirty).is_err());
+            assert!(c.contains(&h), "C's row would name this entry");
+            assert!(c.chunk_path(&h).exists());
+            assert_eq!(c.usage().used, 100);
+            assert_eq!(c.get(&h).unwrap(), Some(d));
+        }
+
+        #[test]
+        fn a_spill_commit_merging_in_keeps_the_entry_when_the_creator_fails() {
+            let dir = TempDir::new().unwrap();
+            let c = Arc::new(DiskCache::open(dir.path(), 1 << 20).unwrap());
+            let (h, d) = chunk(1, 100);
+            let cache = Arc::clone(&c);
+            let (bh, bd) = (h, d.clone());
+            *c.after_rename.lock().unwrap() = Some(Box::new(move || {
+                let mut sp = cache.begin_spill().unwrap();
+                sp.write_all(&bd).unwrap();
+                cache.commit_spill(&bh, sp, ChunkState::Dirty).unwrap();
+                cache.fail_dir_sync.store(1, Ordering::Relaxed);
+            }));
+            assert!(c.insert(&h, &d, ChunkState::Dirty).is_err());
+            assert!(c.contains(&h));
+            assert!(c.chunk_path(&h).exists());
+            assert_eq!(c.usage().used, 100);
         }
 
         #[test]
