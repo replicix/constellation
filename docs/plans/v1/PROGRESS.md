@@ -73142,3 +73142,43 @@ Class: pending row without its chunk file after a power loss (fable-review point
 
   The cost is small next to the 4 MiB data sync, so no batched barrier was tried. Steady-state inserts into an already synced directory pay one fsync (bb) instead of three.
 - **Known, not fixed.** A dedup'd Dirty insert of an already Dirty resident chunk fsyncs its bb again (cheap, closes the race with the winner's sync). `node_cache.rs` discards the insert result. Only the cache root's immediate parent is fsynced at open. To TRIAGE: `csi/src/node/state.rs` `put` renames the volume record with no directory fsync (own fix, own test); `set_state_if` Clean to Pinned has no sync (Fable M1.4/M2 `synced` bit). Perf above was measured before the review fixes, which add no sync to the Dirty insert path; the tree-node path now has none.
+
+## Daemon tracing: the iroh-noise suppression is a per-layer filter (2026-11-29)
+
+Diagnosis. `IrohNoise` was a `Layer` registered next to the output layer with no filter of its own. A layer without a level hint and with the default `register_callsite` keeps every callsite on in the registry, whatever the output layer's `EnvFilter` says, so iroh's and noq's per-packet spans (debug and trace) were built and torn down for nothing: 15-21 percent of daemon CPU on the P2P chunk path (a profile of the earlier P2P bench), and the cause of the 19-31 percent throughput gap that `RUST_LOG=info,iroh::socket::remote_map::remote_state=warn` closed (naming the module turned the layer off).
+
+Fix. `IrohNoise` is now a `tracing_subscriber::layer::Filter` joined to the output layer's `EnvFilter` (`log_stack`), so a callsite the `EnvFilter` disables stays disabled for the whole subscriber. It reports a `TRACE` level hint (a `None` hint would cancel the `EnvFilter`'s cap) and answers `sometimes` only for events of the one module (a filter's `event_enabled` veto needs its callsite asked again through `enabled`, which resets the per-thread filter state; `always` there made the next event on the thread depend on stale state and tripped a debug assertion of tracing-subscriber). Only the `could not close last open path` line is dropped; every warn and error of iroh stays visible, `RUST_LOG` naming the module still turns the suppression off, and no default `RUST_LOG` changed. The other tracing stacks (`uploadbench`, `chaos`, test harness inits) are a single `fmt` subscriber with one `EnvFilter`, so they do not have the pattern.
+
+Tests (`iroh_noise_tests`, debug and release). `a_target_the_filter_disables_builds_no_span_and_keeps_warn_and_error`: with `info,iroh=warn`, ten debug spans and info events of an iroh target build no span and reach no layer, an info span of ours is built, an iroh warn and error pass; red with the old layer shape. `drops_only_the_close_last_path_line` (runs in debug through the filter state machine) and `a_rust_log_naming_the_module_keeps_the_line`.
+
+Measurement. Same two release binaries (base 30025f8f, head with this change), built from fresh archives, default logging (no `RUST_LOG`), two daemons over local routing, 4 GiB random data read through the second daemon's FUSE mount with fio randread, chunks of 4 MiB and 1 MiB, 1, 4 and 16 outstanding reads, 3 measured repetitions after a discarded one, a cold cache and a fresh connection each time, peer fetches forced by holding S3 chunk GETs; the second daemon's state dir on ext4, xfs, btrfs and tmpfs (the first daemon's state on tmpfs, S3 mock and source data on ext4); build order alternated per cell. Medians; min-max of the three repetitions in the full run record; "cpu-s/GiB" is the CPU of both daemons per GiB read (summed over the process's threads); hedges and S3 chunk GETs summed over the three repetitions (base/head).
+
+```
+fs     chunk   P | base MiB/s   min-max | head MiB/s   min-max |     d% | cpu-s/GiB base   head     d% | hedge b/h S3GET b/h
+ext4      1M   1 |        122  121- 122 |        122  121- 122 |   +0.1 |           3.47   3.12   -9.9 |  552/835     0/0   
+ext4      1M   4 |        123  117- 123 |        123  114- 123 |   -0.1 |           3.70   3.33  -10.2 |  815/947     3/2   
+ext4      1M  16 |        123  123- 123 |        124  123- 124 |   +0.2 |           3.76   3.42   -9.1 |  344/448    15/15  
+ext4      4M   1 |        126  126- 126 |        126  126- 126 |   -0.1 |           3.48   3.08  -11.3 |  478/704     0/0   
+ext4      4M   4 |        127  126- 127 |        127  126- 127 |   +0.0 |           3.72   3.53   -4.9 |  474/332     2/1   
+ext4      4M  16 |        126  126- 127 |        126  126- 126 |   +0.0 |           3.72   3.54   -4.8 |  342/123    25/24  
+xfs       1M   1 |        126  126- 126 |        126  126- 126 |   +0.1 |           3.44   3.06  -11.0 |  549/1028    0/0   
+xfs       1M   4 |        127  126- 127 |        126  126- 127 |   -0.3 |           3.71   3.29  -11.1 | 1004/1541    0/0   
+xfs       1M  16 |        126  126- 127 |        126  126- 127 |   +0.1 |           3.73   3.42   -8.3 |  558/624    17/17  
+xfs       4M   1 |        127  127- 127 |        127  127- 127 |   +0.2 |           3.42   3.02  -11.6 |  463/652     0/0   
+xfs       4M   4 |        127  127- 127 |        128  128- 128 |   +0.2 |           3.67   3.43   -6.5 |  674/599     0/0   
+xfs       4M  16 |        127  126- 127 |        127  127- 127 |   +0.3 |           3.52   3.14  -11.1 |  400/332    29/27  
+btrfs     1M   1 |        110  109- 110 |        110  110- 111 |   -0.2 |           3.69   3.32   -9.8 |  594/938     0/0   
+btrfs     1M   4 |        116  115- 116 |        115  114- 116 |   -0.3 |           3.94   3.62   -8.1 |  686/593     3/3   
+btrfs     1M  16 |        116  115- 116 |        116  116- 116 |   +0.6 |           4.00   3.64   -8.8 |  410/493    18/19  
+btrfs     4M   1 |        122  122- 122 |        122  122- 122 |   -0.5 |           3.67   3.28  -10.8 |  437/608     0/0   
+btrfs     4M   4 |        122  119- 122 |        123  122- 123 |   +0.4 |           3.96   3.69   -6.8 |  453/590     3/3   
+btrfs     4M  16 |        122  122- 123 |        122  121- 123 |   -0.0 |           3.88   3.78   -2.4 |  295/144    30/30  
+tmpfs     1M   1 |        658  641- 675 |        759  752- 763 |  +15.3 |           3.38   2.89  -14.5 |   25/3       0/0   
+tmpfs     1M   4 |        844  829- 846 |       1031 1016-1031 |  +22.1 |           3.53   3.29   -6.7 |   58/27      0/0   
+tmpfs     1M  16 |        830  827- 838 |       1041 1037-1050 |  +25.5 |           3.61   3.35   -7.2 |   75/48      0/0   
+tmpfs     4M   1 |        704  689- 713 |        807  788- 812 |  +14.7 |           3.38   2.97  -12.3 |   18/8       0/0   
+tmpfs     4M   4 |        790  758- 799 |        932  931- 967 |  +18.0 |           3.63   3.51   -3.4 |  161/33      0/0   
+tmpfs     4M  16 |        514  460- 776 |        941  932- 949 |  +83.0 |           3.75   3.49   -7.1 |  178/50      5/0
+```
+
+Reading. On the three disk file systems the read is bound by the volume (about 110-128 MiB/s with the per-chunk fdatasync of the peer write path, see the earlier P2P report), so throughput is equal within 0.6 percent (neutral); the daemon CPU per GiB is 2-12 percent lower. On tmpfs, where the network path is the limit, throughput rises 15-26 percent at 1 and 4 MiB (+83 percent in the cell whose base run had a repetition spilling to S3: 460 against 776-949) and CPU per GiB falls 3-15 percent; hedges fall 1.6-8 times there. Two caveats: on the disk file systems the hedge count at 1 outstanding read is higher with the change (for example 552 to 835 on ext4 1 MiB, 463 to 652 on xfs 4 MiB; lower or equal at 4 and 16 outstanding on most cells): the peer fetch is faster, the hedge deadline follows it, and the volume's write latency tail then crosses it more often; this is the hedge policy (item 6.5 of the P2P report), unchanged here. The 16-outstanding cells show a few S3 spills in both builds (the same count).
