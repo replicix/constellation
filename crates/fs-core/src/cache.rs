@@ -310,6 +310,9 @@ pub struct DiskCache {
     memory: Option<MemCache>,
     flights: Mutex<HashMap<ChunkHash, Arc<Flight>>>,
     verify: CacheVerify,
+    /// Bytes read from chunk files by reads ([`Self::read_disk`],
+    /// [`Self::get_range`]): the disk traffic a read costs.
+    disk_read_bytes: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +411,23 @@ fn restrict_to_owner(root: &Path) {
     let _ = root;
 }
 
+/// `bytes[start..end]`, clipped to the slice (empty past its end).
+fn clip(bytes: &Bytes, start: usize, end: usize) -> Bytes {
+    let end = end.min(bytes.len());
+    bytes.slice(start.min(end)..end)
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(mut file: &fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
 impl DiskCache {
     /// Open (or create) a cache directory and rebuild accounting from disk.
     pub fn open(root: impl Into<PathBuf>, budget: u64) -> Result<Self, CoreError> {
@@ -461,6 +481,7 @@ impl DiskCache {
             memory: None,
             flights: Mutex::new(HashMap::new()),
             verify: CacheVerify::default(),
+            disk_read_bytes: AtomicU64::new(0),
         };
         cache.rescan()?;
         Ok(cache)
@@ -796,6 +817,90 @@ impl DiskCache {
         Ok(loaded)
     }
 
+    /// Bytes `[start, end)` of a chunk for a file read, clipped to the
+    /// chunk's length (`None`: absent or corrupt, as [`Self::get_shared`]).
+    ///
+    /// A resident copy is sliced. An entry this process has already
+    /// hashed, under [`CacheVerify::Admit`], that the memory tier would
+    /// refuse (larger than its `max_entry`, or the tier off) is read from
+    /// its file for just that range: it would otherwise be read and
+    /// copied whole for every read of a few KiB. A chunk the tier would
+    /// keep still loads whole and is admitted, so what is resident (and
+    /// what passthrough and zero-copy reads then decide on) is as before.
+    /// Anything else — an entry the
+    /// startup scan found, [`CacheVerify::Always`], a file that is gone or
+    /// short — takes the whole-chunk path of [`Self::get_shared`], whose
+    /// check is unchanged and which marks the entry verified, so the
+    /// reads after it are ranges.
+    pub fn get_range(
+        &self,
+        hash: &ChunkHash,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<Bytes>, CoreError> {
+        if let Some(bytes) = self.memory.as_ref().and_then(|m| m.get(hash)) {
+            return Ok(Some(clip(&bytes, start, end)));
+        }
+        if self.verify == CacheVerify::Admit {
+            if let Some(bytes) = self.read_verified_range(hash, start, end)? {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(self.get_shared(hash)?.map(|b| clip(&b, start, end)))
+    }
+
+    /// The range read of [`Self::get_range`]: `None` unless the entry is
+    /// verified, too large for the memory tier (or the tier is off), and
+    /// its file holds the whole range.
+    fn read_verified_range(
+        &self,
+        hash: &ChunkHash,
+        start: usize,
+        end: usize,
+    ) -> Result<Option<Bytes>, CoreError> {
+        let size = {
+            let mut st = self.state.lock().unwrap();
+            st.clock += 1;
+            let clock = st.clock;
+            match st.entries.get_mut(hash) {
+                Some(entry)
+                    if entry.verified
+                        && !self.memory.as_ref().is_some_and(|m| m.admits(entry.size)) =>
+                {
+                    entry.atime = clock;
+                    entry.size
+                }
+                _ => return Ok(None),
+            }
+        };
+        // Clip to the accounted length: a longer file is not read past it.
+        let end = end.min(usize::try_from(size).unwrap_or(usize::MAX));
+        let Some(len) = end.checked_sub(start).filter(|n| *n > 0) else {
+            return Ok(Some(Bytes::new()));
+        };
+        let file = match fs::File::open(self.path_for(hash)) {
+            Ok(file) => file,
+            // Gone or replaced meanwhile: the whole-chunk path sorts out
+            // whether the entry still exists.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut buf = vec![0u8; len];
+        match read_exact_at(&file, &mut buf, start as u64) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        self.disk_read_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+        Ok(Some(Bytes::from(buf)))
+    }
+
+    /// Bytes chunk files have been read for, by reads (tests, diagnostics).
+    pub fn disk_bytes_read(&self) -> u64 {
+        self.disk_read_bytes.load(Ordering::Relaxed)
+    }
+
     /// Load and verify the disk copy, and admit it to memory if its disk
     /// entry is still there (checked under the state lock, which every
     /// removal holds while it drops the memory copy: an entry removed
@@ -943,6 +1048,8 @@ impl DiskCache {
                 Err(e) => return Err(e.into()),
             }
         };
+        self.disk_read_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         if force_verify || self.verify == CacheVerify::Always || !verified {
             if &self.hash(&data) != hash {
                 // Corrupt local copy: drop it, let the caller refetch.
@@ -1792,6 +1899,139 @@ mod tests {
             assert_eq!(c.state_of(&hash), Some(ChunkState::Dirty), "round {round}");
         }
         assert_eq!(c.dirty_chunks().len(), rounds as usize);
+    }
+
+    // ---- range reads (`get_range`) ----
+
+    /// A chunk the memory tier refuses (8 MiB budget: 2 MiB `max_entry`).
+    fn oversize_cache(dir: &TempDir, size: usize) -> (DiskCache, ChunkHash, Vec<u8>) {
+        let c = DiskCache::open(dir.path(), 64 << 20)
+            .unwrap()
+            .with_memory_cache(8 << 20);
+        // Distinct bytes everywhere, so a misplaced range shows.
+        let d: Vec<u8> = (0..size)
+            .map(|i| (i % 251) as u8 ^ (i >> 12) as u8)
+            .collect();
+        let h = ChunkHash::of(&d);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        (c, h, d)
+    }
+
+    #[test]
+    fn a_chunk_the_memory_tier_refuses_is_read_by_range() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, d) = oversize_cache(&dir, size);
+        assert!(!c.memory.as_ref().unwrap().admits(size as u64));
+        let piece = 1 << 20;
+        let before = c.disk_bytes_read();
+        for i in 0..size / piece {
+            let got = c
+                .get_range(&h, i * piece, (i + 1) * piece)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, d[i * piece..(i + 1) * piece], "piece {i}");
+        }
+        let read = c.disk_bytes_read() - before;
+        assert!(read > 0, "the pieces came from the disk");
+        // Each byte once (a whole-chunk read per piece would be 8x this).
+        assert_eq!(read, size as u64);
+        // A range past the end is clipped, one at it is empty.
+        assert_eq!(
+            c.get_range(&h, size - 4, size + 9).unwrap().unwrap(),
+            d[size - 4..]
+        );
+        assert!(c.get_range(&h, size, size + 9).unwrap().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_range_of_an_unverified_chunk_is_served_only_after_the_whole_file_is_hashed() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, d) = oversize_cache(&dir, size);
+        drop(c);
+        // A restart: the scan finds the file and nobody has checked it.
+        let c = DiskCache::open(dir.path(), 64 << 20)
+            .unwrap()
+            .with_memory_cache(8 << 20);
+        assert!(!c.resident(&h).unwrap().verified);
+        let before = c.disk_bytes_read();
+        let got = c.get_range(&h, 5, 4101).unwrap().unwrap();
+        assert_eq!(got, d[5..4101]);
+        assert_eq!(
+            c.disk_bytes_read() - before,
+            size as u64,
+            "hashed whole first"
+        );
+        assert!(c.resident(&h).unwrap().verified);
+        assert!(!c.in_memory(&h), "too large to keep");
+        // Now verified: only the range is read.
+        let before = c.disk_bytes_read();
+        c.get_range(&h, 4096, 8192).unwrap().unwrap();
+        assert_eq!(c.disk_bytes_read() - before, 4096);
+    }
+
+    #[test]
+    fn a_corrupt_unverified_chunk_serves_no_range() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, d) = oversize_cache(&dir, size);
+        drop(c);
+        let mut bad = d.clone();
+        bad[size - 1] ^= 1; // outside the range asked for
+        fs::write(file_of(&dir, &h), &bad).unwrap();
+        let c = DiskCache::open(dir.path(), 64 << 20)
+            .unwrap()
+            .with_memory_cache(8 << 20);
+        assert_eq!(c.get_range(&h, 0, 4096).unwrap(), None);
+        assert!(!c.contains(&h), "the corrupt copy is dropped");
+    }
+
+    #[test]
+    fn cache_verify_always_hashes_the_whole_file_for_every_range() {
+        let dir = TempDir::new().unwrap();
+        let size = 8 << 20;
+        let (c, h, d) = oversize_cache(&dir, size);
+        let c = c.with_verify(CacheVerify::Always);
+        let before = c.disk_bytes_read();
+        for i in 0..3 {
+            let got = c.get_range(&h, i * 4096, (i + 1) * 4096).unwrap().unwrap();
+            assert_eq!(got, d[i * 4096..(i + 1) * 4096]);
+        }
+        assert_eq!(c.disk_bytes_read() - before, 3 * size as u64);
+        let mut bad = d;
+        bad[size - 1] ^= 1;
+        fs::write(file_of(&dir, &h), &bad).unwrap();
+        assert_eq!(c.get_range(&h, 0, 4096).unwrap(), None);
+    }
+
+    #[test]
+    fn a_range_of_a_chunk_the_memory_tier_keeps_loads_and_admits_it() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 64 << 20)
+            .unwrap()
+            .with_memory_cache(8 << 20);
+        let (h, d) = chunk(5, 1 << 20);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        assert!(c.resident(&h).unwrap().verified);
+        assert!(!c.in_memory(&h));
+        assert_eq!(c.get_range(&h, 10, 20).unwrap().unwrap(), d[10..20]);
+        assert!(c.in_memory(&h), "a verified chunk that fits is admitted");
+        let read = c.disk_bytes_read();
+        assert_eq!(read, 1 << 20, "loaded whole, once");
+        assert_eq!(c.get_range(&h, 30, 40).unwrap().unwrap(), d[30..40]);
+        assert_eq!(c.disk_bytes_read(), read, "then served from memory");
+    }
+
+    #[test]
+    fn a_range_read_with_the_memory_tier_off_reads_only_the_range() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 64 << 20).unwrap();
+        let (h, d) = chunk(4, 1 << 20);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        let got = c.get_range(&h, 100, 200).unwrap().unwrap();
+        assert_eq!(got, d[100..200]);
+        assert_eq!(c.disk_bytes_read(), 100);
     }
 
     // ---- the memory tier (`with_memory_cache`, `get_shared`) ----

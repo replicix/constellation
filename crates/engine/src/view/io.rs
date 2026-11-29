@@ -129,6 +129,14 @@ fn valid_below(floor: u64, chunk_start: u64, chunk: &[u8]) -> usize {
     floor.saturating_sub(chunk_start).min(chunk.len() as u64) as usize
 }
 
+/// [`valid_below`] for bytes that start `from` into the chunk: the valid
+/// length counted from the chunk's start, capped at where `bytes` end.
+fn valid_below_from(floor: u64, chunk_start: u64, from: usize, bytes: &[u8]) -> usize {
+    floor
+        .saturating_sub(chunk_start)
+        .min(u64::try_from(from + bytes.len()).unwrap_or(u64::MAX)) as usize
+}
+
 /// Zeros, from a static page rather than an allocation.
 fn push_zeros(out: &mut ReadData, mut n: usize) {
     static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
@@ -289,14 +297,17 @@ impl View {
             // The chunk's bytes and how many of them are valid: past
             // `valid` (a short chunk, a hole, a truncation point) it reads
             // as zeros. Nothing here copies a shared chunk.
-            let (chunk, valid): (Bytes, usize) = match &mut ws {
+            // `chunk` holds the chunk's bytes from `from` on (a whole
+            // chunk: `from` is 0; a committed chunk is fetched only for
+            // `start..end`).
+            let (chunk, from, valid): (Bytes, usize, usize) = match &mut ws {
                 Some(w) if w.sealed.contains_key(&slice.index) => {
                     // Fetched, not only looked up: an uploaded sealed copy
                     // is clean and may have been evicted.
                     let chunk =
                         self.fetch_chunk_for_inode(Some(ino), w.sealed.get(&slice.index).unwrap())?;
                     let valid = chunk.len();
-                    (chunk, valid)
+                    (chunk, 0, valid)
                 }
                 Some(w) if w.staging.is_dirty(slice.index) => {
                     // What the session wrote over the base: the chunk
@@ -317,31 +328,52 @@ impl View {
                     continue;
                 }
                 // Punched whole by this session: zeros.
-                Some(w) if w.zeroed.contains(slice.index) => (Bytes::new(), 0),
+                Some(w) if w.zeroed.contains(slice.index) => (Bytes::new(), 0, 0),
                 Some(w) => {
                     // Untouched by this session: the base's bytes, dead
                     // past a truncation (`WriteState::floor`).
-                    let chunk = self.read_committed_chunk(ino, &hashes, slice.index)?;
-                    let valid = valid_below(w.base_floor(manifest.file_len), chunk_start, &chunk);
-                    (chunk, valid)
+                    let chunk = self.read_committed_range(ino, &hashes, slice.index, start, end)?;
+                    let valid = valid_below_from(
+                        w.base_floor(manifest.file_len),
+                        chunk_start,
+                        start,
+                        &chunk,
+                    );
+                    (chunk, start, valid)
                 }
                 None => {
                     // No session: the committed manifest, valid only
                     // below its `file_len` (a truncate lowered it; the
                     // chunk straddling it keeps dead bytes past it, and
                     // the inode's size may have grown past it since).
-                    let chunk = self.read_committed_chunk(ino, &hashes, slice.index)?;
-                    let valid = valid_below(manifest.file_len, chunk_start, &chunk);
-                    (chunk, valid)
+                    let chunk = self.read_committed_range(ino, &hashes, slice.index, start, end)?;
+                    let valid = valid_below_from(manifest.file_len, chunk_start, start, &chunk);
+                    (chunk, start, valid)
                 }
             };
             let have = valid.min(end).saturating_sub(start);
             if have > 0 {
-                out.push(chunk.slice(start..start + have));
+                out.push(chunk.slice(start - from..start - from + have));
             }
             push_zeros(&mut out, end - start - have);
         }
         Ok(out)
+    }
+
+    /// [`Self::read_committed_chunk`] for `[start, end)` only (clipped to
+    /// the chunk's length).
+    fn read_committed_range(
+        &self,
+        ino: Ino,
+        hashes: &constellation_fs_core::manifest::SparseChunks,
+        idx: u64,
+        start: usize,
+        end: usize,
+    ) -> Result<Bytes, Code> {
+        match hashes.get(&idx) {
+            Some(h) => self.fetch_chunk_range_for_inode(ino, h, start, end),
+            None => Ok(Bytes::new()),
+        }
     }
 
     pub(super) fn read_committed_chunk(

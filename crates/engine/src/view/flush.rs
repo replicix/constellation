@@ -282,6 +282,25 @@ impl View {
         );
     }
 
+    /// Bytes `[start, end)` of one chunk (clipped to its length) for a
+    /// file read: from the cache by range, so a chunk the memory tier
+    /// does not keep is not read whole for every read of it; whatever the
+    /// cache cannot serve takes [`Self::fetch_chunk_for_inode`].
+    pub(super) fn fetch_chunk_range_for_inode(
+        &self,
+        ino: Ino,
+        hash: &ChunkHash,
+        start: usize,
+        end: usize,
+    ) -> Result<Bytes, Code> {
+        if let Ok(Some(data)) = self.cache.get_range(hash, start, end) {
+            return Ok(data);
+        }
+        let chunk = self.fetch_chunk_for_inode(Some(ino), hash)?;
+        let end = end.min(chunk.len());
+        Ok(chunk.slice(start.min(end)..end))
+    }
+
     pub(super) fn fetch_chunk_for_inode(
         &self,
         ino: Option<Ino>,
