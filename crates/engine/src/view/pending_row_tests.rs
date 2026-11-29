@@ -1040,9 +1040,7 @@ fn known_durable_needs_a_proven_entry_and_no_row() {
         e.cache.insert(h, d, ChunkState::Clean).unwrap();
         e.cache.mark_s3_proven(h);
     }
-    e.cache
-        .insert(&dirty, b"dirty", ChunkState::Dirty)
-        .unwrap();
+    e.cache.insert(&dirty, b"dirty", ChunkState::Dirty).unwrap();
     e.cache.mark_s3_proven(&dirty);
     e.meta.add_pending_upload(&rowed, ino).unwrap();
 

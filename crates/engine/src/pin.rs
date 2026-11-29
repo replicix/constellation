@@ -252,7 +252,8 @@ impl PinManager {
                 // Already here: just make sure the evictor skips it. A
                 // Clean entry only: Dirty stays Dirty (never evicted, not
                 // served, and its upload ack demotes it).
-                self.cache.set_state_if(h, ChunkState::Clean, ChunkState::Pinned);
+                self.cache
+                    .set_state_if(h, ChunkState::Clean, ChunkState::Pinned);
             } else {
                 pending.push(*h);
             }

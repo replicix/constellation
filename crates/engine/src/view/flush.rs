@@ -1557,8 +1557,7 @@ impl View {
                     // it twice (plan 30 §M11's `delegated-subtrees`
                     // measured 1.7 chunk PUTs per file from the rounds a
                     // delegate's writes trigger).
-                    let known_durable =
-                        self.chunk_known_durable(hash).map_err(mutate_fail)?;
+                    let known_durable = self.chunk_known_durable(hash).map_err(mutate_fail)?;
                     if known_durable {
                         continue;
                     }
