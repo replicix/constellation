@@ -1318,18 +1318,59 @@ fn remember_endpoint(name: &str, endpoint: &str) {
 /// keeps its remaining path, so it is benign (vendor/ISSUE-iroh.md). The
 /// event has no target of its own, so it is matched by module and message;
 /// every other event of that module (`Opening path failed`, ...) is kept.
-struct IrohNoise;
+///
+/// This is a per-layer filter, not a layer. A layer registered next to the
+/// output layer is consulted for every callsite and, with no level hint of
+/// its own, keeps every callsite on (spans included) whatever `RUST_LOG`
+/// says; each of iroh's and noq's per-packet spans was then built and torn
+/// down in the registry and thrown away by the output layer's filter, 15-21
+/// percent of the daemon's CPU on the P2P chunk path. As a filter it joins
+/// the output layer's `EnvFilter` (see [`log_stack`]) and only matters for
+/// the events that filter already let through.
+struct IrohNoise {
+    /// Off when `RUST_LOG` names the module itself.
+    active: bool,
+}
 
 const IROH_NOISE_TARGET: &str = "iroh::socket::remote_map::remote_state";
 const IROH_NOISE_MESSAGE: &str = "could not close last open path";
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for IrohNoise {
+impl<S: tracing::Subscriber> tracing_subscriber::layer::Filter<S> for IrohNoise {
+    fn enabled(
+        &self,
+        _meta: &tracing::Metadata<'_>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        true
+    }
+
+    /// Never decides a callsite on its own: the `EnvFilter` it is paired
+    /// with does. Only the suppressed module's events answer `sometimes`:
+    /// `event_enabled` may only veto an event whose callsite is asked again
+    /// through `enabled` (which resets the per-thread filter state), and
+    /// `sometimes` anywhere else would re-ask for every span and event.
+    fn callsite_enabled(
+        &self,
+        meta: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if self.active && meta.is_event() && meta.target() == IROH_NOISE_TARGET {
+            tracing::subscriber::Interest::sometimes()
+        } else {
+            tracing::subscriber::Interest::always()
+        }
+    }
+
+    /// No cap of its own; `None` would drop the paired filter's cap too.
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
     fn event_enabled(
         &self,
         event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
     ) -> bool {
-        if event.metadata().target() != IROH_NOISE_TARGET {
+        if !self.active || event.metadata().target() != IROH_NOISE_TARGET {
             return true;
         }
         struct Message(bool);
@@ -1344,6 +1385,25 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for IrohNoise {
         event.record(&mut m);
         !m.0
     }
+}
+
+/// The daemon's log stack: `layer` writes the events `filter` and the
+/// `IrohNoise` suppression (when `drop_iroh_noise`) let through. One filter
+/// on the one layer, so a callsite `filter` disables stays disabled for the
+/// whole subscriber.
+fn log_stack<L>(
+    layer: L,
+    filter: tracing_subscriber::EnvFilter,
+    drop_iroh_noise: bool,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+{
+    use tracing_subscriber::filter::FilterExt;
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing_subscriber::registry().with(layer.with_filter(filter.and(IrohNoise {
+        active: drop_iroh_noise,
+    })))
 }
 
 /// Start the daemon's non-blocking log writer (plan 44): from here on a
@@ -1448,21 +1508,16 @@ fn run() -> Result<()> {
     if !rust_log.contains("aws_config") {
         filter = filter.add_directive("aws_config=warn".parse().expect("static directive"));
     }
-    // The one iroh line that is benign noise at ERROR (see `IrohNoise`),
-    // unless RUST_LOG names its module.
-    let iroh_noise = (!rust_log.contains("remote_state")).then_some(IrohNoise);
+    // The one iroh line that is benign noise at ERROR (see `IrohNoise`) is
+    // dropped unless RUST_LOG names its module.
     {
-        use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
-        use tracing_subscriber::Layer;
-        tracing_subscriber::registry()
-            .with(iroh_noise)
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(log_writer)
-                    .with_filter(filter),
-            )
-            .init();
+        log_stack(
+            tracing_subscriber::fmt::layer().with_writer(log_writer),
+            filter,
+            !rust_log.contains("remote_state"),
+        )
+        .init();
     }
     let cli = Cli::parse();
     // (See [`daemon_from_the_first_line`].)
@@ -4867,9 +4922,9 @@ fn parse_quota_arg(input: &str) -> Result<Option<u64>> {
 
 #[cfg(test)]
 mod iroh_noise_tests {
-    use super::{IrohNoise, IROH_NOISE_TARGET};
+    use super::{log_stack, IROH_NOISE_TARGET};
     use std::sync::{Arc, Mutex};
-    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::EnvFilter;
 
     struct Collect(Arc<Mutex<Vec<String>>>);
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collect {
@@ -4899,9 +4954,7 @@ mod iroh_noise_tests {
     fn drops_only_the_close_last_path_line() {
         assert_eq!(IROH_NOISE_TARGET, "iroh::socket::remote_map::remote_state");
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let sub = tracing_subscriber::registry()
-            .with(IrohNoise)
-            .with(Collect(seen.clone()));
+        let sub = log_stack(Collect(seen.clone()), EnvFilter::new("trace"), true);
         tracing::subscriber::with_default(sub, || {
             tracing::error!(target: "iroh::socket::remote_map::remote_state", "could not close last open path");
             tracing::error!(target: "iroh::socket::remote_map::remote_state", "Opening path failed");
@@ -4920,6 +4973,93 @@ mod iroh_noise_tests {
                 "ERROR unrelated",
             ]
         );
+    }
+
+    /// The module named in `RUST_LOG` is not filtered at all.
+    #[test]
+    fn a_rust_log_naming_the_module_keeps_the_line() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sub = log_stack(Collect(seen.clone()), EnvFilter::new("trace"), false);
+        tracing::subscriber::with_default(sub, || {
+            tracing::error!(target: "iroh::socket::remote_map::remote_state", "could not close last open path");
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["ERROR could not close last open path"]
+        );
+    }
+
+    /// The stack caps the level like its `EnvFilter` does; `None` (no hint)
+    /// would keep every callsite's level check on the slow path.
+    #[test]
+    fn the_stack_keeps_the_env_filters_level_hint() {
+        let sub = log_stack(
+            Collect(Arc::default()),
+            EnvFilter::new("info,iroh=warn"),
+            true,
+        );
+        assert_eq!(
+            tracing::Subscriber::max_level_hint(&sub),
+            Some(tracing::level_filters::LevelFilter::INFO)
+        );
+    }
+
+    /// Counts the spans the subscriber builds.
+    struct Spans(Arc<Mutex<u32>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Spans {
+        fn on_new_span(
+            &self,
+            _: &tracing::span::Attributes<'_>,
+            _: &tracing::span::Id,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    /// With `iroh=warn`, the iroh noise of the P2P chunk path (info events,
+    /// debug and trace spans) is dropped before a span is built, while its
+    /// warnings and errors stay visible. A span the filter keeps still counts.
+    #[test]
+    fn a_target_the_filter_disables_builds_no_span_and_keeps_warn_and_error() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let built = Arc::new(Mutex::new(0));
+        struct Both(Collect, Spans);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Both {
+            fn on_new_span(
+                &self,
+                a: &tracing::span::Attributes<'_>,
+                i: &tracing::span::Id,
+                c: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.1.on_new_span(a, i, c);
+            }
+            fn on_event(
+                &self,
+                e: &tracing::Event<'_>,
+                c: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0.on_event(e, c);
+            }
+        }
+        let sub = log_stack(
+            Both(Collect(seen.clone()), Spans(built.clone())),
+            EnvFilter::new("info,iroh=warn"),
+            true,
+        );
+        tracing::subscriber::with_default(sub, || {
+            for _ in 0..10 {
+                let span = tracing::debug_span!(target: "iroh::socket::transports", "poll_send");
+                let _in = span.enter();
+                tracing::info!(target: "iroh::socket::transports", "noise");
+            }
+            let _kept = tracing::info_span!(target: "constellation", "kept").entered();
+            tracing::warn!(target: "iroh::socket::remote_map::remote_state", "w");
+            tracing::error!(target: "iroh::socket::transports", "e");
+            tracing::error!(target: "iroh::socket::remote_map::remote_state", "could not close last open path");
+        });
+        assert_eq!(*built.lock().unwrap(), 1, "only the info span of ours");
+        assert_eq!(*seen.lock().unwrap(), ["WARN w", "ERROR e"]);
     }
 }
 
