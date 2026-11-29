@@ -72953,3 +72953,45 @@ Class LK-idle: the lock oracle gave `Control::LockIdle` 10 s of simulated time. 
 `Cluster::judge_roster` drops a witness whose tenure epoch is below the lease object's. `sticky-leave` lr seed 110 (an artefact of the first version of FX-NA): the leaving node took the lease (epoch 2), ended its own generation in its gate and released it; the node the leave was sent to, a deposed epoch-1 root that had not heard, still listed the generation, and the oracle read that. On the first version of the fix, with the filter, seed 110 passes. On the current tree seed 110 passes with and without the filter (the schedule moved) and no seed of 0 to 4,199 reproduces the artefact, so the filter has no pin of its own; the negative control `a_leave_that_keeps_the_grants_fails_the_run` still fails `no_live_grant_off_roster`.
 
 Also: the fence re-check after the watermark wait has a non-vacuity knob (`SimConfig::skip_fence_recheck`); seed 1841 of `locks-stall-step-delegated` (lr) fails without it and passes with it, so the pin is 1841 again (seed 36 passed without the re-check). The I5 lone-delegate control of `long-delegated` uses seed 432 instead of 278 (278 stopped failing when the schedule moved; 151 and 236 stand).
+
+## FUSE reads of a chunk the memory tier refuses: byte range, not the whole file (2026-11-29)
+
+Class RA-chunk: the memory tier admits only chunks of `budget / 4` or less (128 MiB default budget: 32 MiB; a 16 MiB budget: 4 MiB; tier off: none). Every FUSE read of a larger chunk went through `get_shared` -> `read_disk`, a whole-file `fs::read` per 1 MiB read: 64 MiB chunks read at 57 MiB/s, the daemon reading 64x the bytes asked for.
+
+- **Rule.** `DiskCache::get_range(hash, start, end)` (the engine's committed-chunk reads, `fetch_chunk_range_for_inode`) slices a resident copy; for an entry this process has already hashed, under `CacheVerify::Admit`, that the memory tier would refuse (too large, or the tier off), it reads just the range from the chunk file (`read_exact_at`) and builds no whole-chunk `Bytes`. Everything else takes `get_shared` as before, so what the memory tier holds, and what passthrough and zero-copy reads decide on (`a_chunk_held_in_memory_is_not_offered` and the memcache tests pin it), does not change: a chunk that fits still loads whole and is admitted; an unverified entry (after a restart) is hashed whole before any range is served and marked verified (admitted to memory if it fits); a corrupt one is dropped and reported absent; `CacheVerify::Always` hashes the whole file on every read; a vanished or short file goes the whole-chunk way. Write-session, sealed and dirty-base paths are untouched. A counter, `DiskCache::disk_bytes_read`, counts the bytes reads take from chunk files. (A first version read every verified chunk by range; the gate's memcache, passthrough and zero-copy tests caught that it stopped admitting chunks that fit.)
+- **Tests** (`fs-core::cache`): `a_chunk_the_memory_tier_refuses_is_read_by_range` (an 8 MiB chunk read in 1 MiB pieces costs exactly 8 MiB of disk reads, not 64 MiB; clipping at the end), `a_range_of_an_unverified_chunk_is_served_only_after_the_whole_file_is_hashed`, `a_corrupt_unverified_chunk_serves_no_range` (corruption outside the range asked for), `cache_verify_always_hashes_the_whole_file_for_every_range`, `a_range_read_with_the_memory_tier_off_reads_only_the_range`, `a_range_of_a_chunk_the_memory_tier_keeps_loads_and_admits_it`. The base has no `get_range`, so "red on the base" is shown by the mutations below on the fix tree (the first is the base's behaviour).
+- **Mutations.**
+
+| Mutation | Red |
+|---|---|
+| range path disabled (`if false && self.verify == Admit` in `get_range`: every read takes `get_shared`, the base's behaviour) | `a_chunk_the_memory_tier_refuses_is_read_by_range` (the 8 MiB read becomes 64 MiB), `a_range_read_with_the_memory_tier_off_reads_only_the_range`, `a_range_of_an_unverified_chunk_is_served_only_after_the_whole_file_is_hashed` |
+| `entry.verified` not required in `read_verified_range` | `a_corrupt_unverified_chunk_serves_no_range`, `a_range_of_an_unverified_chunk_is_served_only_after_the_whole_file_is_hashed` |
+| `CacheVerify::Always` not honoured (`if true`) | `cache_verify_always_hashes_the_whole_file_for_every_range` |
+| memory-tier admission check dropped from `read_verified_range` | `a_range_of_a_chunk_the_memory_tier_keeps_loads_and_admits_it` (and the engine's memcache, passthrough and zero-copy tests) |
+
+- **Measurement.** Release builds of the base (30025f8f) and the fix; one node, local S3 (versitygw), 1 GiB random file, `dd bs=1M iflag=nocache`, daemon and reader pinned to 6 CPUs, 4 FUSE and 4 runtime threads, cache dir (and state) on each file system, fresh state per run. S3-cold: first pass, local: second pass on the same mount. Median of 3 repeats, base and fix interleaved (order swapped each repeat), MiB/s. The box was shared with another job's gate, so single cells are noisy (an xfs cell shows 83 to 181 MiB/s minima on both trees).
+
+| memcache | cache fs | chunk | S3-cold base | S3-cold fix | local base | local fix |
+|---|---|---|---|---|---|---|
+| 128 MiB | ext4 | 4 MiB | 107 | 111 | 5142 | 5634 |
+| 128 MiB | ext4 | 16 MiB | 111 | 118 | 5354 | 5155 |
+| 128 MiB | ext4 | 32 MiB | 111 | 111 | 2432 | 2389 |
+| 128 MiB | ext4 | 64 MiB | 48 | 134 | 65 | 7989 |
+| 128 MiB | xfs | 4 MiB | 107 | 107 | 4460 | 5055 |
+| 128 MiB | xfs | 16 MiB | 97 | 111 | 4628 | 4875 |
+| 128 MiB | xfs | 32 MiB | 96 | 101 | 2446 | 2450 |
+| 128 MiB | xfs | 64 MiB | 46 | 131 | 67 | 8062 |
+| 128 MiB | btrfs | 4 MiB | 95 | 97 | 5120 | 5389 |
+| 128 MiB | btrfs | 16 MiB | 110 | 116 | 4891 | 5007 |
+| 128 MiB | btrfs | 32 MiB | 116 | 118 | 2520 | 2424 |
+| 128 MiB | btrfs | 64 MiB | 54 | 118 | 66 | 8340 |
+| 128 MiB | tmpfs | 4 MiB | 2806 | 2785 | 4027 | 4242 |
+| 128 MiB | tmpfs | 16 MiB | 2880 | 2992 | 4140 | 4134 |
+| 128 MiB | tmpfs | 32 MiB | 1868 | 1915 | 2306 | 2447 |
+| 128 MiB | tmpfs | 64 MiB | 59 | 3822 | 57 | 6790 |
+| 16 MiB | ext4 | 16 MiB | 136 | 140 | 1195 | 8059 |
+| 16 MiB | xfs | 16 MiB | 135 | 138 | 1197 | 7987 |
+| 16 MiB | btrfs | 16 MiB | 131 | 137 | 1161 | 7927 |
+| 16 MiB | tmpfs | 16 MiB | 671 | 3778 | 695 | 6526 |
+
+  Daemon bytes read per byte read (`rchar`): 64x -> 1.0x at 64 MiB (and 16x -> 1.0x at 16 MiB chunks with the 16 MiB budget); 1.0x on both for 4, 16 and 32 MiB, where the code path is the base's. S3-cold on ext4, xfs and btrfs is bound by the local S3 server (about 100 to 140 MiB/s on both trees); only tmpfs shows the read path there. Fix within noise of base in every 4, 16 and 32 MiB cell (medians 0.96 to 1.14, ranges overlapping). Hot-set check, 4 KiB random reads over 64 MiB of 4 MiB chunks (2 jobs, `O_DIRECT`, median of 3): ext4 96.5k IOPS base, 110.6k fix; tmpfs 93.4k base, 114.0k fix (the fix is not slower; the gain there is not explained).
