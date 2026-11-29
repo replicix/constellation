@@ -205,11 +205,12 @@ impl View {
         self.this.get().and_then(std::sync::Weak::upgrade)
     }
 
-    /// Drop `ino`'s committed chunks from the local disk cache, once they
-    /// are durable in the store, so the next read of them is cold (the
-    /// conformance kit's `evict` hook, and tests). Returns how many were
-    /// dropped. Chunks not yet uploaded are left alone and counted as an
-    /// error: evicting them would lose data.
+    /// Drop `ino`'s committed Clean chunks from the local disk cache so the
+    /// next read of them is cold (the conformance kit's `evict` hook, and
+    /// tests). A Clean entry may be a peer copy that proves nothing about
+    /// S3, so this is a hook for a caller that knows the file is uploaded,
+    /// not a durability check. Returns how many were dropped. A Dirty chunk
+    /// is an error: evicting it would lose data.
     pub fn evict_cached(&self, ino: Ino) -> Result<usize, String> {
         let ino = self.real_ino(ino);
         self.drain_inode(ino)

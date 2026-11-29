@@ -476,9 +476,16 @@ impl NodeCache {
         for pack in &built {
             self.attach_index(pack.hash, &pack.index);
             for entry in pack.nodes() {
-                let key = chunk_hash(&entry.hash);
-                self.cache.set_state(&key, ChunkState::Clean);
-                self.cache.mark_s3_proven(&key);
+                // Dirty only, and no S3 proof: the cache is shared with
+                // file chunks under the same key space, and a node is in S3
+                // inside a pack, never as `chunks/<hash>`, so it proves
+                // nothing about a file chunk of the same bytes. A Pinned
+                // entry stays Pinned.
+                self.cache.set_state_if(
+                    &chunk_hash(&entry.hash),
+                    ChunkState::Dirty,
+                    ChunkState::Clean,
+                );
                 sealed.insert(entry.hash);
             }
         }
@@ -1303,6 +1310,44 @@ mod tests {
             f.cache.get(&NodeHash([5u8; 32])),
             Err(MtreeError::MissingNode(_))
         ));
+    }
+
+    /// The node cache shares its disk cache, and so its key space, with
+    /// file chunks. A sealed node is durable only inside its pack, so
+    /// sealing proves nothing about `chunks/<hash>`: a file chunk with
+    /// the same bytes must still enrol, and a pinned entry must stay
+    /// pinned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sealing_a_node_does_not_prove_a_file_chunk_of_its_bytes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let f = fixture(store, 1 << 20);
+        let tree = Tree::new(f.cache.clone());
+        tree.build(dentries(1, 50)).unwrap();
+        let nodes: Vec<_> = f
+            .cache
+            .cache
+            .entries()
+            .into_iter()
+            .filter(|(_, _, state)| *state == ChunkState::Dirty)
+            .map(|(hash, _, _)| hash)
+            .collect();
+        assert!(nodes.len() >= 2, "the tree left no pending nodes");
+        let pinned = nodes[0];
+        assert!(f.cache.cache.set_state(&pinned, ChunkState::Pinned));
+        assert!(!f.cache.seal_packs().await.unwrap().is_empty());
+        for key in &nodes[1..] {
+            assert_eq!(f.cache.cache.state_of(key), Some(ChunkState::Clean));
+            assert!(
+                !f.cache.cache.s3_backed(key),
+                "a sealed node proved S3 has a file chunk of its bytes"
+            );
+        }
+        assert_eq!(
+            f.cache.cache.state_of(&pinned),
+            Some(ChunkState::Pinned),
+            "sealing demoted a pinned entry"
+        );
+        assert!(!f.cache.cache.s3_backed(&pinned));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

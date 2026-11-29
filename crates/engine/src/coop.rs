@@ -2384,6 +2384,102 @@ mod tests {
         assert_eq!(status.peer_stale_misses, 0);
     }
 
+    /// What a fetch tells the cache about S3: bytes a peer served (an
+    /// epoch member serves its Dirty writes, and the reader cannot tell)
+    /// prove nothing, bytes read from S3 do. The real settle path, both
+    /// arms: the peer's chunk exists in no bucket, so only the peer can
+    /// have served it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_fetch_is_not_s3_proven_and_an_s3_fetch_is() {
+        const CHUNK: usize = 64 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let topic = constellation_net::topic_for(Some(&[5u8; 32]), "coop-proven");
+        let (key_a, _) = constellation_net::load_or_create(&dir.path().join("a.key")).unwrap();
+        let (key_b, _) = constellation_net::load_or_create(&dir.path().join("b.key")).unwrap();
+        let pa = constellation_net::P2p::spawn(key_a, topic).await.unwrap();
+        let pb = constellation_net::P2p::spawn(key_b, topic).await.unwrap();
+        let registry = vec![
+            (
+                1u64,
+                pa.pubkey_hex(),
+                serde_json::to_value(pa.addr()).unwrap(),
+            ),
+            (
+                2u64,
+                pb.pubkey_hex(),
+                serde_json::to_value(pb.addr()).unwrap(),
+            ),
+        ];
+        let peers_a = Peers::new(pa, 1);
+        let peers_b = Peers::new(pb, 2);
+        peers_a.refresh_registry(registry.clone());
+        peers_b.refresh_registry(registry);
+
+        let store = Arc::new(ChunkStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let from_peer = vec![0x11u8; CHUNK];
+        let from_s3 = vec![0x22u8; CHUNK];
+        let (peer_h, s3_h) = (ChunkHash::of(&from_peer), ChunkHash::of(&from_s3));
+        store
+            .put_chunk(&s3_h, &from_s3, CompressionSetting::RAW)
+            .await
+            .unwrap();
+
+        let cache_a = Arc::new(DiskCache::open(dir.path().join("a"), 4 << 20).unwrap());
+        let a = Coop::new_with_config(
+            cache_a.clone(),
+            store.clone(),
+            peers_a.clone(),
+            1,
+            CHUNK as u32,
+            test_config(DigestMode::Exact),
+        );
+        let _ = cache_a.take_digest_events();
+        // The writer's own copy: Dirty, in no bucket.
+        cache_a
+            .insert(&peer_h, &from_peer, ChunkState::Dirty)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let (_, published) = a.drain_digest_events(true);
+        let service = Arc::new(ServeOnly(a.clone()));
+        tokio::spawn(async move { peers_a.serve(service).await });
+
+        let cache_b = Arc::new(DiskCache::open(dir.path().join("b"), 4 << 20).unwrap());
+        let b = Coop::new_with_config(
+            cache_b.clone(),
+            store.clone(),
+            peers_b,
+            2,
+            CHUNK as u32,
+            test_config(DigestMode::Exact),
+        );
+        for d in published.deltas {
+            b.apply_set_delta(1, d);
+        }
+
+        assert_eq!(&b.fetch(&s3_h).await.expect("S3 fetch"), &from_s3);
+        assert!(cache_b.contains(&s3_h));
+        assert!(cache_b.s3_backed(&s3_h), "an S3 read proves S3 has it");
+
+        // The epoch case: whatever a peer says, its bytes are not proof.
+        let mut got = None;
+        for _ in 0..20 {
+            if let Ok(d) = b.fetch(&peer_h).await {
+                got = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(got.as_deref(), Some(&from_peer[..]), "no peer fetch");
+        assert!(
+            b.report().peer_hits > 0,
+            "the chunk did not come from the peer"
+        );
+        assert!(cache_b.contains(&peer_h));
+        assert!(!cache_b.s3_backed(&peer_h), "a peer copy proves nothing");
+    }
+
     #[test]
     fn digest_mode_parsing_defaults_to_exact() {
         assert_eq!(DigestMode::parse(None), DigestMode::Exact);

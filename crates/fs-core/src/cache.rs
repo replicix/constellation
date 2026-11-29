@@ -74,7 +74,8 @@ struct Entry {
     verified: bool,
     /// S3 is known to hold this chunk: the bytes came from an S3 GET of
     /// it, this node's own PUT or probe of it succeeded, or a durable
-    /// report named it ([`DiskCache::mark_s3_proven`]). Clear for every
+    /// report named it ([`DiskCache::mark_s3_proven`]); never by a tree
+    /// node, which is in S3 only inside a pack. Clear for every
     /// peer-sourced insert and for a file the startup scan found: a peer
     /// serves its Dirty writes during a continuation epoch and the
     /// reader cannot tell, so a peer copy proves nothing about S3, and
@@ -1279,7 +1280,9 @@ impl DiskCache {
             .unwrap()
             .entries
             .get(hash)
-            .is_some_and(|e| e.s3_proven && e.state != ChunkState::Dirty)
+            .is_some_and(|e| {
+                e.s3_proven && matches!(e.state, ChunkState::Clean | ChunkState::Pinned)
+            })
     }
 
     /// At open, before anything reads or serves: re-mark as `Dirty` every
