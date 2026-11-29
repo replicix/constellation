@@ -46,8 +46,8 @@ pub use addrs::AddrPolicy;
 pub use allowlist::{Allowlist, Decision};
 pub use bloom::Bloom;
 pub use endpoint::{
-    topic_for, ChunkFetch, DigestDelta, DigestSnapshot, LogEvent, P2p, PathKind, PeerService,
-    ServedChunk,
+    topic_for, ChunkFetch, DigestDelta, DigestSnapshot, LaneStats, LogEvent, P2p, PathKind,
+    PeerService, ServedChunk,
 };
 pub use epoch::{
     component_covers_roster, component_quorum, Activation as EpochActivation, EpochState,
@@ -60,7 +60,7 @@ pub use iroh_gossip::proto::TopicId;
 pub use message::{
     Beat, ChunkDecline, ChunkStatus, EpochCarrier, EpochClaim, LeaseKeyWire, LeaseReadWire,
     LockOutcomeWire, LockRenewResultWire, LockRenewWire, LockTestOutcomeWire, Payload, Signed,
-    SnapshotBatchOutcome, SnapshotItem, SnapshotItemResult, SnapshotRowWire, ALPN,
+    SnapshotBatchOutcome, SnapshotItem, SnapshotItemResult, SnapshotRowWire, ALPN, BULK_ALPN,
     MAX_SNAPSHOT_DELETES_PER_BATCH, MAX_SNAPSHOT_REASON_BYTES,
 };
 pub use paths::PathSummary;

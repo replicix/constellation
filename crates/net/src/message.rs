@@ -42,6 +42,12 @@ use serde::{Deserialize, Serialize};
 /// nodes together.
 pub const ALPN: &[u8] = b"constellation/4";
 
+/// The ALPN of a peer's chunk lanes: connections that carry chunk requests
+/// and pings only. Its own entry in the router and the endpoint, not one of
+/// [`OLDER_ALPNS`] (those are refused by name), so the holder can allow, track
+/// and cap them as what they are.
+pub const BULK_ALPN: &[u8] = b"constellation/4/chunks";
+
 /// Earlier versions of [`ALPN`]. An endpoint accepts their handshakes only
 /// to refuse the connection by name (closing it with a reason naming both
 /// versions), and a dial the peer refused is retried with them once, to

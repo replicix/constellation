@@ -1225,6 +1225,27 @@
           "minimum": 0,
           "type": "integer"
         },
+        "lane_dials_failed": {
+          "description": "Chunk lanes: dials that failed, lanes dropped as dead (closed under a\nfetch, or silent to their probe), lanes closed idle, and fetches that\nfell back from a lane to the control connection.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lane_dropped_dead": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lane_fallbacks_to_control": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lane_idle_closed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "local_set_entries": {
           "description": "Keys in this node's published servable set.",
           "format": "uint64",
@@ -1375,6 +1396,10 @@
         "peer_stale_misses",
         "prefetch_dropped",
         "peer_window_timeouts",
+        "lane_dials_failed",
+        "lane_dropped_dead",
+        "lane_idle_closed",
+        "lane_fallbacks_to_control",
         "peer_slot_waits_no_alternative",
         "peer_slot_waits_demand",
         "peer_slot_waits_prefetch",

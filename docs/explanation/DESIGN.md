@@ -2005,6 +2005,11 @@ invariant 2 forces its op after the delete regardless of what it had seen.
   rate and round trip in flight, serving a fetch with no S3 alternative
   before readahead
   ([ADR-72](DECISIONS.md#adr-72-chunk-serving-is-budgeted-in-bytes-and-a-fetch-with-no-s3-alternative-is-served-first)).
+  Chunk bodies travel on up to two lanes per peer, connections of their own
+  that carry nothing else, so one connection's ceiling (about 1 GiB/s) is not
+  the peer's and control RPCs keep their latency under chunk load; control
+  messages stay on the one pooled connection
+  ([ADR-73](DECISIONS.md#adr-73-chunk-bodies-travel-on-connections-of-their-own-k--2-per-peer)).
 - **Latency-adaptive source selection**: per-source EWMA of TTFB and goodput
   (S3 and each peer, learned from real transfers), peer RTT (free from QUIC)
   and path type, error rate, queue depth. Pick min predicted

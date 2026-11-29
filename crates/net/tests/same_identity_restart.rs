@@ -16,7 +16,7 @@
 //! connections (`Peers::close_for_successor`) on a command from the
 //! parent, or exits without (the control).
 
-use constellation_net::{run_gossip, P2p, Payload, PeerService, Peers, RelayPolicy};
+use constellation_net::{run_gossip, P2p, Payload, PeerService, Peers, RelayPolicy, ServedChunk};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -67,6 +67,19 @@ impl PeerService for Recorder {
                 head_seq: None,
             }
         })
+    }
+    fn serve_chunk(
+        &self,
+        _hash: [u8; 32],
+        _from_hex: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<ServedChunk, constellation_net::ChunkDecline>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move { Ok(ServedChunk::unheld(vec![7u8; 256 * 1024])) })
     }
     fn node_id(&self) -> u64 {
         self.node
@@ -419,6 +432,79 @@ async fn a_peer_restarted_with_the_same_key_is_reachable_again_promptly() {
             "{what}: the restarted peer took {took:?} to be reachable again (bound {BOUND:?})"
         );
     }
+}
+
+/// The same restart, with the observer holding the control connection and
+/// both chunk lanes to the victim (it was pulling chunks): the lanes go to
+/// the same dead port as the control connection, and must neither keep the
+/// peer looking alive nor delay the new incarnation. Chunk fetches reach it
+/// again within the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_holder_with_open_lanes_serves_chunks_again_promptly() {
+    if std::env::var(VICTIM_KEY_ENV).is_ok() {
+        return; // we are the child
+    }
+    let victim_key = iroh::SecretKey::generate();
+    let observer = Observer::start(&victim_key).await;
+    let mut victim = observer.spawn_victim(&victim_key, 0);
+    observer.join_gossip(&victim).await;
+    observer.reached(0).await;
+    let max_len = 1024 * 1024;
+    let hash = [5u8; 32];
+    // Pull two chunks at a time for a while: the lanes come up.
+    let pulling = Instant::now();
+    while pulling.elapsed() < Duration::from_secs(3) {
+        let (a, b) = tokio::join!(
+            observer.peers.request_chunk(VICTIM, &hash, max_len),
+            observer.peers.request_chunk(VICTIM, &hash, max_len)
+        );
+        assert!(
+            matches!(a, Ok(Ok(_))) && matches!(b, Ok(Ok(_))),
+            "setup: the victim serves chunks"
+        );
+    }
+
+    // The lanes are up: without them the test would pass on control alone.
+    let lanes_up_by = Instant::now();
+    while observer.peers.open_lanes(VICTIM) < 2 && lanes_up_by.elapsed() < Duration::from_secs(10) {
+        let _ = observer.peers.request_chunk(VICTIM, &hash, max_len).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        observer.peers.open_lanes(VICTIM),
+        2,
+        "setup: both lanes are open"
+    );
+    crash(&mut victim);
+    let down = Instant::now();
+    while down.elapsed() < Duration::from_secs(2) {
+        assert!(
+            !observer.peers.ping_node(VICTIM).await,
+            "a dead peer answered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let mut victim = observer.spawn_victim(&victim_key, 1);
+    let restarted = Instant::now();
+    let mut fetched = None;
+    while restarted.elapsed() < MEASURE {
+        let (a, b) = tokio::join!(
+            observer.peers.request_chunk(VICTIM, &hash, max_len),
+            observer.peers.request_chunk(VICTIM, &hash, max_len)
+        );
+        if matches!(a, Ok(Ok(_))) && matches!(b, Ok(Ok(_))) {
+            fetched = Some(restarted.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("same-identity restart with lanes: chunks served again after {fetched:?}");
+    crash(&mut victim);
+    let took = fetched.unwrap_or_else(|| panic!("no chunk fetched within {MEASURE:?}"));
+    assert!(
+        took <= BOUND,
+        "chunk fetches took {took:?} to reach the new incarnation (bound {BOUND:?})"
+    );
 }
 
 /// The other half of plan 30 §M13's "slow is not gone": a peer that

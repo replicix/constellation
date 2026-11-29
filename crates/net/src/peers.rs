@@ -28,8 +28,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 /// [`REDIAL_BACKOFF_MAX`]) until the peer answers, it leaves the
 /// directory, or [`REDIAL_GIVE_UP`] passes; the periodic registry probe
 /// takes over after that.
-const REDIAL_BACKOFF_START: Duration = Duration::from_millis(100);
-const REDIAL_BACKOFF_MAX: Duration = Duration::from_secs(2);
+pub(crate) const REDIAL_BACKOFF_START: Duration = Duration::from_millis(100);
+pub(crate) const REDIAL_BACKOFF_MAX: Duration = Duration::from_secs(2);
 const REDIAL_GIVE_UP: Duration = Duration::from_secs(120);
 /// How long after closing every connection to a dead peer incarnation
 /// to send the gossip `Join` (see [`Peers::new`]).
@@ -155,6 +155,9 @@ struct Inner {
     /// The connections [`handle_conn`] serves, per key (lowercase hex),
     /// oldest first: at most [`MAX_INBOUND_CONNS_PER_KEY`] each.
     inbound: Mutex<HashMap<String, Vec<iroh::endpoint::Connection>>>,
+    /// The same for the chunk lanes' ALPN, at most [`MAX_INBOUND_LANES_PER_KEY`]
+    /// each.
+    inbound_lanes: Mutex<HashMap<String, Vec<iroh::endpoint::Connection>>>,
 }
 
 /// How many inbound connections one enrolled key may hold open on the
@@ -168,8 +171,17 @@ struct Inner {
 /// needs a cap of its own.
 const MAX_INBOUND_CONNS_PER_KEY: usize = 4;
 
+/// How many chunk lanes ([`crate::message::BULK_ALPN`]) one key may hold
+/// open here: the lanes a requester dials, no more. One more closes the
+/// oldest (newest wins), so a requester whose close frame was lost is not
+/// locked out by its own ghost.
+const MAX_INBOUND_LANES_PER_KEY: usize = crate::endpoint::BULK_LANES;
+
 /// The close code of a connection closed for the cap above.
 const TOO_MANY_CONNECTIONS: u32 = 0x544d; // "TM"
+
+/// The close code of a chunk lane that carried a request it is not for.
+const LANE_MISUSED: u32 = 0x4c4d; // "LM"
 
 /// A key in one of [`Inner`]'s loop sets, removed when the loop ends,
 /// however it ends (the node may be gone by then).
@@ -214,6 +226,7 @@ impl Peers {
             gossip_up: Mutex::new(std::collections::HashSet::new()),
             regossiping: Mutex::new(std::collections::HashSet::new()),
             inbound: Mutex::new(HashMap::new()),
+            inbound_lanes: Mutex::new(HashMap::new()),
         });
         // A dead pooled connection was just evicted (the peer crashed,
         // or restarted under the same key) and every connection to it
@@ -1080,6 +1093,23 @@ impl Peers {
         }
     }
 
+    /// What the chunk lanes have done, one counter per cause.
+    pub fn lane_stats(&self) -> crate::endpoint::LaneStats {
+        self.inner
+            .as_ref()
+            .map(|inner| inner.p2p.lane_stats())
+            .unwrap_or_default()
+    }
+
+    /// How many chunk lanes to `node_id` are open.
+    pub fn open_lanes(&self, node_id: u64) -> usize {
+        let Some(inner) = self.inner.as_ref() else {
+            return 0;
+        };
+        let id = inner.peers.lock().unwrap().get(&node_id).map(|p| p.addr.id);
+        id.map_or(0, |id| inner.p2p.open_lanes(id))
+    }
+
     /// Whether an open QUIC connection to `node_id` is pooled right now
     /// (see [`crate::endpoint::P2p::connection_alive`]); `false` with P2P
     /// disabled or the node unknown.
@@ -1216,6 +1246,10 @@ impl Peers {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
+        let lanes = BulkHandler {
+            inner: inner.clone(),
+            service: service.clone(),
+        };
         let handler = DirectHandler {
             inner: inner.clone(),
             service,
@@ -1228,6 +1262,9 @@ impl Peers {
                     inner: inner.clone(),
                 },
             );
+        if inner.p2p.speaks_lanes() {
+            router = router.accept(crate::message::BULK_ALPN, lanes);
+        }
         for &alpn in crate::message::OLDER_ALPNS {
             router = router.accept(alpn, OlderVersion { alpn });
         }
@@ -1355,6 +1392,121 @@ impl<S: PeerService> iroh::protocol::ProtocolHandler for DirectHandler<S> {
             if let Err(e) = handle_conn(&inner, &service, conn).await {
                 tracing::debug!(error = %e, "peer connection ended with an error");
             }
+            Ok(())
+        }
+    }
+}
+
+/// Handles the chunk lanes' ALPN ([`crate::message::BULK_ALPN`]): it serves
+/// chunk requests and pings and refuses everything else, so a lane is only
+/// ever what it is for. Authorised as the control handler is, with
+/// `is_allowed` (never `check`, so a lane cannot arm the allowlist's
+/// refresh cooldown, nor ask the registry to be re-read), at accept, per
+/// stream and again after the permit wait.
+struct BulkHandler<S: PeerService> {
+    inner: Arc<Inner>,
+    service: Arc<S>,
+}
+
+impl<S: PeerService> std::fmt::Debug for BulkHandler<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BulkHandler")
+    }
+}
+
+impl<S: PeerService> iroh::protocol::ProtocolHandler for BulkHandler<S> {
+    fn accept(
+        &self,
+        conn: iroh::endpoint::Connection,
+    ) -> impl std::future::Future<Output = std::result::Result<(), iroh::protocol::AcceptError>> + Send
+    {
+        let inner = self.inner.clone();
+        let service = self.service.clone();
+        async move {
+            handle_lane(&inner, &service, conn).await;
+            Ok(())
+        }
+    }
+}
+
+/// Serve one inbound chunk lane until the peer goes away.
+async fn handle_lane<S: PeerService>(
+    inner: &Arc<Inner>,
+    service: &Arc<S>,
+    conn: iroh::endpoint::Connection,
+) {
+    let hex = crate::identity::hex32(conn.remote_id().as_bytes());
+    let refuse = |conn: &iroh::endpoint::Connection| {
+        tracing::warn!(peer = %hex, "closing a chunk lane whose key is not on the registry allowlist");
+        conn.close(1u32.into(), b"not allowed");
+    };
+    if !inner.p2p.is_allowed(&hex) {
+        refuse(&conn);
+        return;
+    }
+    // Tracked for eviction (the handshake hook passed it over if the key
+    // was not enrolled then), with no restart suspicion: that is the control
+    // connection's.
+    inner.p2p.admitted_bulk(&conn);
+    let _registered = register_inbound(inner, InboundKind::Lane, &hex, &conn);
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
+    loop {
+        let (send, recv) = match conn.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => return,
+        };
+        if !inner.p2p.is_allowed(&hex) {
+            refuse(&conn);
+            return;
+        }
+        let Ok(permit) = slots.clone().acquire_owned().await else {
+            return;
+        };
+        if !inner.p2p.is_allowed(&hex) {
+            refuse(&conn);
+            return;
+        }
+        let (service, hex, conn) = (service.clone(), hex.clone(), conn.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) = handle_lane_stream(service.as_ref(), &hex, &conn, send, recv).await {
+                tracing::debug!(peer = %hex, error = %e, "chunk lane stream ended with an error");
+            }
+        });
+    }
+}
+
+/// One stream of a chunk lane: a chunk request or a ping. Anything else is
+/// a peer using the lane for what it is not for, and closes the connection
+/// without reaching the service. An allow-list, not a deny-list: a payload
+/// added tomorrow is refused here until someone decides otherwise.
+async fn handle_lane_stream<S: PeerService>(
+    service: &S,
+    hex: &str,
+    conn: &iroh::endpoint::Connection,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) -> Result<()> {
+    let payload = tokio::time::timeout(INBOUND_READ_TIMEOUT, read_payload(&mut recv))
+        .await
+        .map_err(|_| anyhow::anyhow!("inbound stream idle past the read deadline"))??;
+    match payload {
+        Payload::ChunkRequest { hash } => serve_chunk_stream(service, hex, hash, &mut send).await,
+        Payload::Ping { .. } => {
+            let pong = Payload::Pong {
+                node_id: service.node_id(),
+                s3_ok: false,
+            };
+            write_payload(&mut send, &pong).await?;
+            let _ = send.finish();
+            Ok(())
+        }
+        _ => {
+            tracing::warn!(peer = %hex, "closing a chunk lane that carried another request");
+            conn.close(
+                LANE_MISUSED.into(),
+                b"chunk lane: chunk requests and pings only",
+            );
             Ok(())
         }
     }
@@ -1644,7 +1796,7 @@ async fn handle_conn<S: PeerService>(
     // Tracked for eviction: the handshake hook passed it over if the key
     // was not enrolled then (`P2p::admitted`).
     inner.p2p.admitted(&conn);
-    let _registered = register_inbound(inner, &hex, &conn);
+    let _registered = register_inbound(inner, InboundKind::Control, &hex, &conn);
     // Streams run concurrently rather than one-at-a-time. A chunk
     // request costs a disk read plus a multi-megabyte transfer, so
     // serializing behind `accept_bi` would both stall unrelated requests
@@ -1720,28 +1872,53 @@ async fn handle_conn<S: PeerService>(
     }
 }
 
-/// Count `conn` against its key's [`MAX_INBOUND_CONNS_PER_KEY`], closing
-/// the oldest ones past it. The entry leaves the map when the guard drops
-/// (the connection ended, however it did).
+/// Which of a key's inbound connection sets a connection counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundKind {
+    Control,
+    Lane,
+}
+
+impl InboundKind {
+    fn map(self, inner: &Inner) -> &Mutex<HashMap<String, Vec<iroh::endpoint::Connection>>> {
+        match self {
+            Self::Control => &inner.inbound,
+            Self::Lane => &inner.inbound_lanes,
+        }
+    }
+
+    fn cap(self) -> usize {
+        match self {
+            Self::Control => MAX_INBOUND_CONNS_PER_KEY,
+            Self::Lane => MAX_INBOUND_LANES_PER_KEY,
+        }
+    }
+}
+
+/// Count `conn` against its key's cap (`kind`), closing the oldest ones
+/// past it. The entry leaves the map when the guard drops (the connection
+/// ended, however it did).
 fn register_inbound(
     inner: &Arc<Inner>,
+    kind: InboundKind,
     hex: &str,
     conn: &iroh::endpoint::Connection,
 ) -> InboundRegistration {
     let evicted = {
-        let mut map = inner.inbound.lock().unwrap();
+        let mut map = kind.map(inner).lock().unwrap();
         let list = map.entry(hex.to_string()).or_default();
         list.retain(|c| c.close_reason().is_none());
         list.push(conn.clone());
-        let excess = list.len().saturating_sub(MAX_INBOUND_CONNS_PER_KEY);
+        let excess = list.len().saturating_sub(kind.cap());
         list.drain(..excess).collect::<Vec<_>>()
     };
     for old in evicted {
-        tracing::warn!(peer = %hex, "closing the oldest connection of a key past its connection cap");
+        tracing::warn!(peer = %hex, ?kind, "closing the oldest connection of a key past its connection cap");
         old.close(TOO_MANY_CONNECTIONS.into(), b"too many connections");
     }
     InboundRegistration {
         inner: Arc::downgrade(inner),
+        kind,
         hex: hex.to_string(),
         id: conn.stable_id(),
     }
@@ -1749,6 +1926,7 @@ fn register_inbound(
 
 struct InboundRegistration {
     inner: std::sync::Weak<Inner>,
+    kind: InboundKind,
     hex: String,
     id: usize,
 }
@@ -1758,7 +1936,7 @@ impl Drop for InboundRegistration {
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
-        let mut map = inner.inbound.lock().unwrap();
+        let mut map = self.kind.map(&inner).lock().unwrap();
         if let Some(list) = map.get_mut(&self.hex) {
             list.retain(|c| c.stable_id() != self.id);
             if list.is_empty() {
@@ -2465,34 +2643,7 @@ async fn handle_stream<S: PeerService>(
                 }
             }
             Payload::ChunkRequest { hash } => {
-                // The whole serve (the cache read, the reply and the body
-                // write) is bounded, and the serving budget rides with
-                // the chunk until the write has finished or failed: a
-                // requester that reads slowly, or never, cannot keep a
-                // body in memory past it, nor take its budget for ever.
-                let serve = async {
-                    let served = service.serve_chunk(hash, hex.to_string()).await;
-                    let status = match &served {
-                        Ok(_) => crate::message::ChunkStatus::Found,
-                        Err(why) => crate::message::ChunkStatus::Declined(*why),
-                    };
-                    let reply = Payload::ChunkResponse { hash, status };
-                    write_payload(&mut send, &reply).await?;
-                    if let Ok(chunk) = &served {
-                        use tokio::io::AsyncWriteExt;
-                        send.write_u64(chunk.bytes().len() as u64).await?;
-                        send.write_all(chunk.bytes()).await?;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                };
-                match tokio::time::timeout(CHUNK_REQUEST_TIMEOUT, serve).await {
-                    Ok(done) => done?,
-                    Err(_) => {
-                        let _ = send.reset(CHUNK_SERVE_TIMED_OUT.into());
-                        anyhow::bail!("chunk serve to {hex} ran past its bound");
-                    }
-                }
-                let _ = send.finish();
+                serve_chunk_stream(service, hex, hash, &mut send).await?;
                 return Ok(None);
             }
             Payload::Pong { .. }
@@ -2552,6 +2703,44 @@ async fn handle_stream<S: PeerService>(
         total_us = t0.elapsed().as_micros() as u64,
         "stream served"
     );
+    Ok(())
+}
+
+/// Serve one chunk request on `send`: the reply, then the body.
+///
+/// The whole serve (the cache read, the reply and the body write) is
+/// bounded, and the serving budget rides with the chunk until the write has
+/// finished or failed: a requester that reads slowly, or never, cannot keep
+/// a body in memory past it, nor take its budget for ever.
+async fn serve_chunk_stream<S: PeerService>(
+    service: &S,
+    hex: &str,
+    hash: [u8; 32],
+    send: &mut iroh::endpoint::SendStream,
+) -> Result<()> {
+    let serve = async {
+        let served = service.serve_chunk(hash, hex.to_string()).await;
+        let status = match &served {
+            Ok(_) => crate::message::ChunkStatus::Found,
+            Err(why) => crate::message::ChunkStatus::Declined(*why),
+        };
+        let reply = Payload::ChunkResponse { hash, status };
+        write_payload(send, &reply).await?;
+        if let Ok(chunk) = &served {
+            use tokio::io::AsyncWriteExt;
+            send.write_u64(chunk.bytes().len() as u64).await?;
+            send.write_all(chunk.bytes()).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    match tokio::time::timeout(CHUNK_REQUEST_TIMEOUT, serve).await {
+        Ok(done) => done?,
+        Err(_) => {
+            let _ = send.reset(CHUNK_SERVE_TIMED_OUT.into());
+            anyhow::bail!("chunk serve to {hex} ran past its bound");
+        }
+    }
+    let _ = send.finish();
     Ok(())
 }
 
@@ -3709,6 +3898,12 @@ mod tests {
         /// Served chunks not yet dropped: the budget `coop` holds until
         /// the body is written.
         held: Arc<AtomicU32>,
+        /// Lease requests that reached the service.
+        leases: AtomicU32,
+        /// While set, a serve waits for a permit of `release` (after it
+        /// counts itself in flight).
+        hold_serves: std::sync::atomic::AtomicBool,
+        release: tokio::sync::Semaphore,
     }
 
     /// One entry of [`ChunkServer::held`].
@@ -3727,6 +3922,9 @@ mod tests {
                 in_flight: AtomicU32::new(0),
                 peak: AtomicU32::new(0),
                 held: Arc::new(AtomicU32::new(0)),
+                leases: AtomicU32::new(0),
+                hold_serves: std::sync::atomic::AtomicBool::new(false),
+                release: tokio::sync::Semaphore::new(0),
             })
         }
     }
@@ -3740,6 +3938,7 @@ mod tests {
             _epoch_applied: Option<u64>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
             Box::pin(async move {
+                self.leases.fetch_add(1, AtomicOrder::SeqCst);
                 Payload::LeaseHandoff {
                     part,
                     epoch: 0,
@@ -3773,6 +3972,9 @@ mod tests {
                 let n = self.in_flight.fetch_add(1, AtomicOrder::SeqCst) + 1;
                 let slot = Slot(&self.in_flight);
                 self.peak.fetch_max(n, AtomicOrder::SeqCst);
+                if self.hold_serves.load(AtomicOrder::SeqCst) {
+                    self.release.acquire().await.unwrap().forget();
+                }
                 tokio::time::sleep(self.delay).await;
                 drop(slot);
                 self.data
@@ -3791,15 +3993,42 @@ mod tests {
 
     /// Stand up a chunk-serving holder and return the asker's handle.
     async fn chunk_pair(service: Arc<ChunkServer>) -> Peers {
+        chunk_pair_with(service, true).await.0
+    }
+
+    /// The asker's and the holder's handles; the holder speaks the chunk
+    /// lane ALPN only if `holder_lanes` (else it is as one built before
+    /// lanes).
+    async fn chunk_pair_with(service: Arc<ChunkServer>, holder_lanes: bool) -> (Peers, Peers) {
+        lane_pair(service, holder_lanes, false).await
+    }
+
+    /// [`chunk_pair_with`], with the asker's control dials held from the
+    /// start (`hold_dials`; `release_dials` lets them go): nothing is
+    /// connected until the test says so.
+    async fn lane_pair(
+        service: Arc<ChunkServer>,
+        holder_lanes: bool,
+        hold_asker_dials: bool,
+    ) -> (Peers, Peers) {
         let topic = crate::topic_for(Some(&[8u8; 32]), "fs");
-        let a = P2p::spawn(iroh::SecretKey::generate(), topic)
-            .await
-            .unwrap();
+        let a = if holder_lanes {
+            P2p::spawn(iroh::SecretKey::generate(), topic)
+                .await
+                .unwrap()
+        } else {
+            P2p::spawn_without_lanes(iroh::SecretKey::generate(), topic)
+                .await
+                .unwrap()
+        };
         let b = P2p::spawn(iroh::SecretKey::generate(), topic)
             .await
             .unwrap();
         let (a_key, b_key) = (a.pubkey_hex(), b.pubkey_hex());
         let (a_addr, b_addr) = (a.addr(), b.addr());
+        if hold_asker_dials {
+            b.hold_dials();
+        }
         let holder = Peers::new(a, 1);
         let asker = Peers::new(b, 2);
         let registry = vec![
@@ -3808,8 +4037,9 @@ mod tests {
         ];
         holder.refresh_registry(registry.clone());
         asker.refresh_registry(registry);
-        tokio::spawn(async move { holder.serve(service).await });
-        asker
+        let serving = holder.clone();
+        tokio::spawn(async move { serving.serve(service).await });
+        (asker, holder)
     }
 
     fn a_hash() -> [u8; 32] {
@@ -4016,6 +4246,8 @@ mod tests {
     async fn chunk_streams_on_the_control_connection_are_capped() {
         let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(200));
         let asker = chunk_pair(service.clone()).await;
+        // Lanes down: the streams all run on the control connection.
+        asker.inner.as_ref().unwrap().p2p.hold_lane_dials();
         // Warm the connection, so the waves are not skewed by the dial.
         asker
             .request_chunk(1, &a_hash(), TEST_MAX_LEN)
@@ -4067,6 +4299,879 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ok.data.len(), 8 * 1024 * 1024);
+    }
+
+    // ---- chunk lanes ------------------------------------------------
+
+    fn holder_id(asker: &Peers) -> iroh::EndpointId {
+        asker.inner.as_ref().unwrap().peers.lock().unwrap()[&1]
+            .addr
+            .id
+    }
+
+    fn holder_addr(asker: &Peers) -> iroh::EndpointAddr {
+        asker.inner.as_ref().unwrap().peers.lock().unwrap()[&1]
+            .addr
+            .clone()
+    }
+
+    fn open_lanes(asker: &Peers) -> usize {
+        let inner = asker.inner.as_ref().unwrap();
+        inner
+            .p2p
+            .lane_ids(holder_id(asker))
+            .iter()
+            .flatten()
+            .count()
+    }
+
+    /// Fetch two chunks at a time until `n` lanes are open.
+    async fn lanes_up(asker: &Peers, n: usize) {
+        let started = Instant::now();
+        let hash = a_hash();
+        while open_lanes(asker) < n && started.elapsed() < Duration::from_secs(20) {
+            let (a, b) = tokio::join!(
+                asker.request_chunk(1, &hash, TEST_MAX_LEN),
+                asker.request_chunk(1, &hash, TEST_MAX_LEN)
+            );
+            a.unwrap().unwrap();
+            b.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(open_lanes(asker), n, "the lanes did not come up");
+    }
+
+    async fn lane_wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() && started.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(done(), "timed out waiting for {what}");
+    }
+
+    /// A chunk fetch is carried by a lane once one is open, and the first
+    /// fetch to a peer does not wait for the lane's handshake.
+    #[tokio::test]
+    async fn chunks_go_on_lanes_once_they_are_open() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service.clone()).await;
+        let inner = asker.inner.as_ref().unwrap();
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
+        let control = inner
+            .p2p
+            .pooled_connection_id(holder_id(&asker))
+            .await
+            .unwrap();
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let sent = |asker: &Peers| -> Vec<u64> {
+            let inner = asker.inner.as_ref().unwrap();
+            inner
+                .p2p
+                .lane_connections(holder_id(asker))
+                .iter()
+                .map(|c| c.stats().udp_rx.datagrams)
+                .collect()
+        };
+        let before = sent(&asker);
+        for _ in 0..8 {
+            asker
+                .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let after = sent(&asker);
+        assert!(
+            before.iter().zip(&after).any(|(b, a)| a > b),
+            "no chunk was carried by a lane"
+        );
+        assert_eq!(
+            inner.p2p.pooled_connection_id(holder_id(&asker)).await,
+            Some(control),
+            "the control connection must be the one it was"
+        );
+        // The probe of a silent control connection looks at the lanes too:
+        // one receiving proves the peer alive.
+        assert!(
+            inner.p2p.probe_others(holder_id(&asker)).await >= crate::endpoint::BULK_LANES,
+            "lanes are among the connections a probe looks at"
+        );
+    }
+
+    /// (test 1) A caller of the control connection is never handed a bulk
+    /// connection, and a lane never a control one: a lane dial held open
+    /// while requests run leaves the control slot on its ALPN, and a
+    /// connection of the wrong ALPN is refused as a lane.
+    #[tokio::test]
+    async fn a_control_caller_never_gets_a_bulk_connection() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        inner.p2p.hold_lane_dials();
+        let hash = a_hash();
+        let (a, b, ping) = tokio::join!(
+            asker.request_chunk(1, &hash, TEST_MAX_LEN),
+            asker.request_chunk(1, &hash, TEST_MAX_LEN),
+            ping_within(&asker, Duration::from_secs(20)),
+        );
+        assert!(a.unwrap().is_ok() && b.unwrap().is_ok() && ping);
+        lane_wait_for("a lane dial to start", || {
+            inner.p2p.lane_dial_attempts() >= 1
+        })
+        .await;
+        assert_eq!(open_lanes(&asker), 0, "setup: the lane dials are held");
+        assert_eq!(
+            inner.p2p.pooled_alpn(peer).await.as_deref(),
+            Some(crate::message::ALPN),
+            "the control slot must hold a control connection"
+        );
+        // A control-ALPN connection offered as a lane is refused.
+        let wrong = inner
+            .p2p
+            .endpoint()
+            .connect(holder_addr(&asker), crate::message::ALPN)
+            .await
+            .unwrap();
+        let verdict = inner.p2p.install_lane_for_test(peer, 0, &wrong);
+        assert_eq!(verdict, Err("not a chunk lane connection"));
+        assert_eq!(open_lanes(&asker), 0, "the wrong connection was installed");
+        // Released, the lanes come up and the control slot is unchanged.
+        inner.p2p.release_lane_dials(16);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        assert_eq!(
+            inner.p2p.pooled_alpn(peer).await.as_deref(),
+            Some(crate::message::ALPN)
+        );
+    }
+
+    /// (test 2) The chunk lane ALPN serves chunk requests and pings, and
+    /// closes the connection on any other request without reaching the
+    /// service.
+    #[tokio::test]
+    async fn the_lane_alpn_refuses_every_request_but_chunks_and_pings() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let asker = chunk_pair(service.clone()).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let addr = holder_addr(&asker);
+        let others = [
+            Payload::LeaseRequest {
+                part: "p".into(),
+                requester: 2,
+                epoch_applied: None,
+            },
+            Payload::MutateRequest {
+                part: "p".into(),
+                requester: 2,
+                req_id: 3,
+                epoch_seen: 0,
+                op: vec![1, 2, 3],
+                rid: (2, 1, 9),
+                acked_through: 8,
+                deps: Vec::new(),
+                pending: Vec::new(),
+                applied: 4,
+                lock_tag: Vec::new(),
+                settle: false,
+                routed_gen: 7,
+                touched_gen: u64::MAX,
+                inbox_ever: true,
+            },
+            Payload::ChunksDurable {
+                from: 2,
+                hashes: vec![[1u8; 32]],
+            },
+            Payload::LogSubscribe {
+                part: "p".into(),
+                requester: 2,
+                req_id: 1,
+                from: 0,
+            },
+            Payload::BackupAppend {
+                holder: 2,
+                req_id: 1,
+                epoch: 1,
+                config_version: 1,
+                candidacy: 1,
+                from: 0,
+                txs: Vec::new(),
+                through: 0,
+                sent_ms: 0,
+                expires_ms: 0,
+                clock: 0,
+            },
+        ];
+        for payload in others {
+            let conn = inner
+                .p2p
+                .endpoint()
+                .connect(addr.clone(), crate::message::BULK_ALPN)
+                .await
+                .unwrap();
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            write_payload(&mut send, &payload).await.unwrap();
+            send.finish().unwrap();
+            let closed = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+                .await
+                .expect("the lane must close on a request it is not for");
+            assert!(
+                format!("{closed:?}").contains("chunk lane"),
+                "closed for another reason: {closed:?}"
+            );
+        }
+        assert_eq!(
+            service.leases.load(AtomicOrder::SeqCst),
+            0,
+            "a lane request reached the service"
+        );
+        // The same lease request on the control ALPN does reach it.
+        assert!(inner
+            .p2p
+            .request(
+                addr.clone(),
+                &Payload::LeaseRequest {
+                    part: "p".into(),
+                    requester: 2,
+                    epoch_applied: None,
+                },
+            )
+            .await
+            .is_ok());
+        assert_eq!(
+            service.leases.load(AtomicOrder::SeqCst),
+            1,
+            "setup: control serves it"
+        );
+        // And a lane serves a ping and a chunk.
+        let conn = inner
+            .p2p
+            .endpoint()
+            .connect(addr, crate::message::BULK_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_payload(&mut send, &Payload::Ping { node_id: 2 })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        assert!(matches!(
+            read_payload(&mut recv).await.unwrap(),
+            Payload::Pong { .. }
+        ));
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_payload(&mut send, &Payload::ChunkRequest { hash: a_hash() })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        assert!(matches!(
+            read_payload(&mut recv).await.unwrap(),
+            Payload::ChunkResponse { .. }
+        ));
+    }
+
+    /// (test 3) A key that is not enrolled is closed at accept with no
+    /// registry read asked for and the refresh cooldown not armed, and a
+    /// key removed between two streams is closed at the next.
+    #[tokio::test]
+    async fn the_lane_allowlist_is_checked_without_the_refresher() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let (asker, holder) = chunk_pair_with(service, true).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let hinner = holder.inner.as_ref().unwrap();
+        let asker_key = inner.p2p.pubkey_hex();
+        // The enrolment pings (control connections) are over.
+        let _ = settled_link(&asker).await;
+        let refreshes = Arc::new(AtomicU32::new(0));
+        {
+            let refreshes = refreshes.clone();
+            holder.set_refresher(Arc::new(move || {
+                let refreshes = refreshes.clone();
+                Box::pin(async move {
+                    refreshes.fetch_add(1, AtomicOrder::SeqCst);
+                })
+            }));
+        }
+        // Not enrolled: the holder's allowlist loses the asker's key.
+        hinner.p2p.set_allowed(std::iter::empty::<String>());
+        let conn = inner
+            .p2p
+            .endpoint()
+            .connect(holder_addr(&asker), crate::message::BULK_ALPN)
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+            .await
+            .expect("an unenrolled key's lane must be closed at accept");
+        assert!(format!("{closed:?}").contains("not allowed"), "{closed:?}");
+        assert_eq!(
+            refreshes.load(AtomicOrder::SeqCst),
+            0,
+            "a lane asked for a registry read"
+        );
+        assert_eq!(
+            hinner.p2p.check(&asker_key),
+            Decision::Refresh,
+            "a lane armed the allowlist's refresh cooldown"
+        );
+        // Enrolled again: a lane works; removed between streams, the
+        // next stream closes it.
+        hinner.p2p.set_allowed([asker_key.clone()]);
+        let conn = inner
+            .p2p
+            .endpoint()
+            .connect(holder_addr(&asker), crate::message::BULK_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        write_payload(&mut send, &Payload::Ping { node_id: 2 })
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        assert!(matches!(
+            read_payload(&mut recv).await.unwrap(),
+            Payload::Pong { .. }
+        ));
+        hinner.p2p.set_allowed(std::iter::empty::<String>());
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let _ = write_payload(&mut send, &Payload::Ping { node_id: 2 }).await;
+        let _ = send.finish();
+        let closed = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+            .await
+            .expect("a key removed between streams must be closed at the next");
+        assert!(format!("{closed:?}").contains("not allowed"), "{closed:?}");
+        assert_eq!(refreshes.load(AtomicOrder::SeqCst), 0);
+    }
+
+    /// (test 4) evict, close_all and reset_using each close the lanes and
+    /// empty the lane map; a lane dial held across a reset does not
+    /// install.
+    #[tokio::test]
+    async fn evict_close_all_and_reset_close_the_lanes() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        for how in ["evict", "close_all", "reset_using"] {
+            lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+            let lanes = inner.p2p.lane_connections(peer);
+            assert_eq!(lanes.len(), crate::endpoint::BULK_LANES, "{how}: setup");
+            match how {
+                "evict" => inner.p2p.evict_for_test(peer).await,
+                "close_all" => {
+                    inner.p2p.close_all_for_test().await;
+                }
+                _ => {
+                    // The lost address that only the lanes used.
+                    inner.p2p.reset_lanes_only_for_test().await;
+                }
+            }
+            assert!(
+                lanes.iter().all(|c| c.close_reason().is_some()),
+                "{how} left a lane open"
+            );
+            assert_eq!(open_lanes(&asker), 0, "{how} left a lane in the map");
+            // Let the control connection and the dial machinery settle.
+            assert!(
+                ping_within(&asker, Duration::from_secs(20)).await,
+                "{how}: redial"
+            );
+        }
+        // A lane dial held across a reset does not install.
+        let started = inner.p2p.lane_dial_attempts();
+        inner.p2p.hold_lane_dials();
+        let counts = inner.p2p.want_lanes_for_test(&holder_addr(&asker), 1);
+        lane_wait_for("the held lane dial", || {
+            inner.p2p.lane_dial_attempts() > started
+        })
+        .await;
+        inner.p2p.reset_lanes_only_for_test().await;
+        inner.p2p.release_lane_dials(8);
+        drop(counts);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            open_lanes(&asker),
+            0,
+            "a dial overtaken by a reset installed its lane"
+        );
+    }
+
+    /// (test 6) A lane is dialed only while the control slot holds an open
+    /// connection; an inbound lane handshake is tracked and starts no
+    /// probe.
+    #[tokio::test]
+    async fn a_lane_waits_for_the_control_connection() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let (asker, holder) = lane_pair(service, true, true).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let hinner = holder.inner.as_ref().unwrap();
+        // No control connection yet (its dial is held): a wanted lane is
+        // not dialed.
+        let _counts = inner.p2p.want_lanes_for_test(&holder_addr(&asker), 2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            inner.p2p.lane_dial_attempts(),
+            0,
+            "a lane was dialed with no control connection"
+        );
+        assert_eq!(open_lanes(&asker), 0);
+        // With it open, the same wish is granted at the next ask. The
+        // holder's own bookkeeping of the control handshake is over first.
+        inner.p2p.release_dials(8);
+        assert!(ping_within(&asker, Duration::from_secs(20)).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let probes = hinner.p2p.probes_started();
+        let tracked = hinner.p2p.tracked_open();
+        let _more = inner.p2p.want_lanes_for_test(&holder_addr(&asker), 0);
+        lane_wait_for("the lanes", || open_lanes(&asker) == 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The holder tracked the two inbound lanes and probed nothing for
+        // them.
+        assert_eq!(
+            hinner.p2p.tracked_open(),
+            tracked + 2,
+            "inbound lanes must be tracked"
+        );
+        assert_eq!(
+            hinner.p2p.probes_started(),
+            probes,
+            "an inbound lane handshake raised a restart probe"
+        );
+    }
+
+    /// A fetch that only queued behind the control connection's cap of
+    /// chunk streams, and timed out there, says nothing about the
+    /// connection: it starts no probe of it.
+    #[tokio::test]
+    async fn a_fetch_that_timed_out_queued_behind_the_stream_cap_starts_no_probe() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let asker = chunk_pair(service.clone()).await;
+        let inner = asker.inner.as_ref().unwrap();
+        inner.p2p.hold_lane_dials();
+        assert!(ping_within(&asker, Duration::from_secs(20)).await);
+        service.hold_serves.store(true, AtomicOrder::SeqCst);
+        let cap = crate::endpoint::MAX_CONTROL_CHUNK_STREAMS;
+        let mut held = Vec::new();
+        for _ in 0..cap {
+            let asker = asker.clone();
+            held.push(tokio::spawn(async move {
+                asker.request_chunk(1, &a_hash(), TEST_MAX_LEN).await
+            }));
+        }
+        lane_wait_for("the cap's worth of streams", || {
+            service.in_flight.load(AtomicOrder::SeqCst) as usize == cap
+        })
+        .await;
+        let probes = inner.p2p.probes_started();
+        let got = asker
+            .request_chunk_with_timeout(1, &a_hash(), TEST_MAX_LEN, Duration::from_millis(100))
+            .await;
+        assert!(
+            got.is_err(),
+            "setup: the fetch queues behind the cap and times out"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            inner.p2p.probes_started(),
+            probes,
+            "a fetch that never reached the connection started a probe of it"
+        );
+        service.hold_serves.store(false, AtomicOrder::SeqCst);
+        service.release.add_permits(cap);
+        for t in held {
+            assert!(t.await.unwrap().unwrap().is_ok());
+        }
+    }
+
+    /// (S4) A suspended node (`before_connect` refuses every ALPN but the
+    /// control one) dials no lanes, so no failed dial grows a backoff or
+    /// writes a log line; its fetches go on the control connection, and
+    /// the lanes come when it resumes.
+    #[tokio::test]
+    async fn a_suspended_node_dials_no_lanes() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(20));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        assert!(ping_within(&asker, Duration::from_secs(20)).await);
+        inner.p2p.set_gossip(false);
+        let hash = a_hash();
+        for _ in 0..5 {
+            let (a, b) = tokio::join!(
+                asker.request_chunk(1, &hash, TEST_MAX_LEN),
+                asker.request_chunk(1, &hash, TEST_MAX_LEN)
+            );
+            assert!(a.unwrap().is_ok() && b.unwrap().is_ok());
+        }
+        assert_eq!(
+            inner.p2p.lane_dial_attempts(),
+            0,
+            "a suspended node dialed a lane"
+        );
+        inner.p2p.set_gossip(true);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+    }
+
+    /// (tests 7 and 9) A dead lane with a live control connection: the lane
+    /// is closed and dropped alone; the control connection, its liveness,
+    /// the evict hook and the link evidence are untouched.
+    #[tokio::test]
+    async fn a_dead_lane_leaves_the_control_plane_alone() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        let evicts = Arc::new(AtomicU32::new(0));
+        {
+            let evicts = evicts.clone();
+            inner.p2p.set_evict_hook(Arc::new(move |_| {
+                evicts.fetch_add(1, AtomicOrder::SeqCst);
+            }));
+        }
+        let _ = settled_link(&asker).await;
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let control = inner.p2p.pooled_connection_id(peer).await.unwrap();
+        let link = link_of(&asker);
+        assert!(
+            inner.p2p.close_lane_for_test(peer, 0),
+            "setup: a lane to kill"
+        );
+        // Fetches go on, over the live lane and the control connection.
+        let hash = a_hash();
+        for _ in 0..4 {
+            asker
+                .request_chunk(1, &hash, TEST_MAX_LEN)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(inner.p2p.pooled_connection_id(peer).await, Some(control));
+        assert!(inner.p2p.connection_alive(peer).await);
+        assert_eq!(
+            evicts.load(AtomicOrder::SeqCst),
+            0,
+            "a lane death ran the evict hook"
+        );
+        assert_eq!(
+            link_of(&asker),
+            link,
+            "a lane death wrote the link evidence"
+        );
+        assert!(
+            inner
+                .p2p
+                .lane_connections(peer)
+                .iter()
+                .all(|c| c.close_reason().is_none()),
+            "a dead lane stayed pooled"
+        );
+    }
+
+    /// A host suspension aborts the lane tasks; the single-flight keys of
+    /// a dial or a probe aborted before it ran (or mid-run) leave with
+    /// them, so after the resume the lane is dialed and probed again.
+    #[tokio::test]
+    async fn a_quiesce_does_not_leak_the_lane_single_flight_keys() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        let addr = holder_addr(&asker);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        // A probe and a dial in flight (none polled yet: this is a
+        // current-thread runtime), then the quiesce aborts them.
+        inner.p2p.spawn_lane_probe_for_test(peer, 0);
+        inner.p2p.quiesce_lanes_for_test();
+        // An aborted task's future is dropped when the runtime next gets to
+        // it.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            inner.p2p.lane_flight_keys(),
+            (0, 0),
+            "an aborted dial or probe kept its single-flight key"
+        );
+        inner.p2p.spawn_lane_dial_for_test(&addr, 0);
+        assert_eq!(
+            inner.p2p.lane_flight_keys().0,
+            1,
+            "setup: a dial is in flight"
+        );
+        inner.p2p.quiesce_lanes_for_test();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(inner.p2p.lane_flight_keys(), (0, 0));
+        // Resumed: the lanes are dialed again, and a cancelled fetch
+        // probes one.
+        assert_eq!(open_lanes(&asker), 0, "setup: the quiesce closed the lanes");
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let probes = inner.p2p.lane_probes_started();
+        let got = asker
+            .request_chunk_with_timeout(1, &a_hash(), TEST_MAX_LEN, Duration::from_millis(10))
+            .await;
+        assert!(got.is_err(), "setup: the serve outlasts the timeout");
+        assert!(
+            inner.p2p.lane_probes_started() > probes,
+            "the lane was not probed again after the quiesce"
+        );
+    }
+
+    /// (test 8) A fetch cancelled on a healthy lane (a hedge won, a
+    /// timeout) leaves the lane pooled, and 100 cancels dial nothing.
+    #[tokio::test]
+    async fn cancelled_fetches_do_not_unpool_a_healthy_lane() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(100));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let lanes = inner.p2p.lane_ids(peer);
+        let dials = inner.p2p.lane_dial_attempts();
+        let probes = inner.p2p.lane_probes_started();
+        for _ in 0..100 {
+            let got = asker
+                .request_chunk_with_timeout(1, &a_hash(), TEST_MAX_LEN, Duration::from_millis(10))
+                .await;
+            assert!(got.is_err(), "setup: the serve outlasts the timeout");
+        }
+        assert!(
+            inner.p2p.lane_probes_started() > probes,
+            "a cancel starts a lane probe"
+        );
+        // The probes find the lanes alive: wait until none is running.
+        lane_wait_for("the lane probes to finish", || {
+            inner.p2p.lane_flight_keys().1 == 0
+        })
+        .await;
+        assert_eq!(
+            inner.p2p.lane_ids(peer),
+            lanes,
+            "a cancelled fetch unpooled a lane"
+        );
+        assert_eq!(
+            inner.p2p.lane_dial_attempts(),
+            dials,
+            "cancels redialed lanes"
+        );
+        assert_eq!(
+            inner.p2p.lane_in_flight(peer),
+            0,
+            "an in-flight counter leaked"
+        );
+    }
+
+    /// (test 13) A holder without the lane ALPN: every fetch succeeds on
+    /// the control connection, lane dials follow the backoff (not one per
+    /// request), and nothing is read as a version mismatch or a stall.
+    #[tokio::test]
+    async fn a_holder_without_lanes_is_served_on_control_with_backed_off_dials() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(20));
+        let (asker, _holder) = chunk_pair_with(service, false).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let hash = a_hash();
+        let started = Instant::now();
+        let mut fetched = 0;
+        while started.elapsed() < Duration::from_millis(1500) {
+            let (a, b) = tokio::join!(
+                asker.request_chunk(1, &hash, TEST_MAX_LEN),
+                asker.request_chunk(1, &hash, TEST_MAX_LEN)
+            );
+            assert!(a.unwrap().is_ok() && b.unwrap().is_ok());
+            fetched += 2;
+        }
+        assert!(fetched > 20, "setup: many fetches ({fetched})");
+        assert_eq!(open_lanes(&asker), 0);
+        // Two lanes, backing off from 100 ms toward 2 s: a handful of
+        // attempts in 1.5 s, nowhere near one per fetch.
+        let attempts = inner.p2p.lane_dial_attempts();
+        assert!(
+            (1..=2 * 6).contains(&attempts),
+            "{attempts} lane dials for {fetched} fetches"
+        );
+        assert!(
+            !inner.p2p.dial_stalled(),
+            "a refused lane dial read as a stall"
+        );
+    }
+
+    /// (test 15) An idle lane is closed by the requester, not while a
+    /// fetch is in flight on it. No clock: the idle bound is given to each
+    /// reap (the pool's own reaper keeps its 5 s one, far off), and the
+    /// fetch in flight is held by the server until the test lets it go.
+    #[tokio::test]
+    async fn an_idle_lane_is_closed_and_a_busy_one_is_not() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(20));
+        let asker = chunk_pair(service.clone()).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        // Not idle for an hour yet.
+        assert_eq!(inner.p2p.reap_idle_lanes_now(Duration::from_secs(3600)), 0);
+        // A fetch in flight on one lane, held by the server.
+        service.hold_serves.store(true, AtomicOrder::SeqCst);
+        let slow = {
+            let asker = asker.clone();
+            tokio::spawn(async move { asker.request_chunk(1, &a_hash(), TEST_MAX_LEN).await })
+        };
+        lane_wait_for("a fetch in flight on a lane", || {
+            inner.p2p.lane_in_flight(peer) == 1
+        })
+        .await;
+        // Everything not in flight counts as idle (a zero bound): only the
+        // other lane may go.
+        let reaped = inner.p2p.reap_idle_lanes_now(Duration::ZERO);
+        assert_eq!(reaped, 1, "only the idle lane may be closed");
+        assert_eq!(open_lanes(&asker), 1);
+        service.release.add_permits(1);
+        assert!(
+            slow.await.unwrap().unwrap().is_ok(),
+            "a fetch racing the close failed"
+        );
+        service.hold_serves.store(false, AtomicOrder::SeqCst);
+        // Idle too, the other goes.
+        assert_eq!(inner.p2p.reap_idle_lanes_now(Duration::ZERO), 1);
+        assert_eq!(open_lanes(&asker), 0);
+        assert_eq!(inner.p2p.lane_stats().idle_closed, 2);
+        // A fetch after the close succeeds, and wants the lanes back.
+        asker
+            .request_chunk(1, &a_hash(), TEST_MAX_LEN)
+            .await
+            .unwrap()
+            .unwrap();
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+    }
+
+    /// (test 16) One key's lane connections past K: the oldest is closed.
+    #[tokio::test]
+    async fn a_key_past_its_lane_cap_loses_its_oldest_lane() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::ZERO);
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let addr = holder_addr(&asker);
+        let mut conns = Vec::new();
+        for _ in 0..crate::endpoint::BULK_LANES + 1 {
+            let conn = inner
+                .p2p
+                .endpoint()
+                .connect(addr.clone(), crate::message::BULK_ALPN)
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            write_payload(&mut send, &Payload::Ping { node_id: 2 })
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            read_payload(&mut recv).await.unwrap();
+            conns.push(conn);
+        }
+        lane_wait_for("the oldest lane to be closed", || {
+            conns[0].close_reason().is_some()
+        })
+        .await;
+        assert!(
+            conns[1..].iter().all(|c| c.close_reason().is_none()),
+            "newer lanes must stay"
+        );
+    }
+
+    /// (test 17) A lane closed under a fetch (mid-transfer): the fetch
+    /// succeeds on the control connection, bytes intact.
+    #[tokio::test]
+    async fn a_lane_closed_mid_fetch_falls_back_to_control() {
+        let data: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let service = ChunkServer::new(Some(data.clone()), Duration::from_millis(300));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let control = inner.p2p.pooled_connection_id(peer).await.unwrap();
+        let fetch = {
+            let asker = asker.clone();
+            tokio::spawn(async move { asker.request_chunk(1, &a_hash(), TEST_MAX_LEN).await })
+        };
+        lane_wait_for("the fetch on a lane", || {
+            inner.p2p.lane_in_flight(peer) == 1
+        })
+        .await;
+        for idx in 0..crate::endpoint::BULK_LANES {
+            inner.p2p.close_lane_for_test(peer, idx);
+        }
+        let got = fetch.await.unwrap().unwrap().unwrap();
+        assert_eq!(got.data, data, "the bytes must be the chunk's");
+        // The failure was the lane's: the control plane is untouched.
+        assert_eq!(
+            inner.p2p.pooled_connection_id(peer).await,
+            Some(control),
+            "a lane failure replaced the control connection"
+        );
+        assert!(inner.p2p.connection_alive(peer).await);
+        assert!(
+            inner.p2p.lane_stats().fallbacks_to_control >= 1,
+            "the fall back to control was not counted"
+        );
+        lane_wait_for("the lane counter", || inner.p2p.lane_in_flight(peer) == 0).await;
+    }
+
+    /// (test 18) Dropping a fetch at any point leaves the lane's in-flight
+    /// counter and the server's charge at zero.
+    #[tokio::test]
+    async fn a_fetch_dropped_anywhere_releases_its_counter_and_the_charge() {
+        let service = ChunkServer::new(Some(vec![3u8; 1024 * 1024]), Duration::from_millis(20));
+        let asker = chunk_pair(service.clone()).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        for ms in [0u64, 1, 3, 6, 10, 15, 20, 25, 30, 40] {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(ms),
+                asker.request_chunk(1, &a_hash(), TEST_MAX_LEN),
+            )
+            .await;
+            assert_eq!(
+                inner.p2p.lane_in_flight(peer),
+                0,
+                "counter leaked at {ms} ms"
+            );
+        }
+        lane_wait_for("the server's charge", || {
+            service.held.load(AtomicOrder::SeqCst) == 0
+        })
+        .await;
+    }
+
+    /// (test 12) A lost local address that only a lane used: the lane is
+    /// closed, the evict hook (the control plane's re-dial) does not run.
+    #[tokio::test]
+    async fn a_lane_that_lost_its_address_does_not_run_the_evict_hook() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        let evicts = Arc::new(AtomicU32::new(0));
+        {
+            let evicts = evicts.clone();
+            inner.p2p.set_evict_hook(Arc::new(move |_| {
+                evicts.fetch_add(1, AtomicOrder::SeqCst);
+            }));
+        }
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let control = inner.p2p.pooled_connection_id(peer).await.unwrap();
+        let (closed, _kept) = inner.p2p.reset_lanes_only_for_test().await;
+        assert!(
+            closed >= crate::endpoint::BULK_LANES,
+            "setup: the lanes were closed ({closed})"
+        );
+        assert_eq!(open_lanes(&asker), 0);
+        assert_eq!(
+            evicts.load(AtomicOrder::SeqCst),
+            0,
+            "a lane's address loss ran the evict hook"
+        );
+        assert_eq!(inner.p2p.pooled_connection_id(peer).await, Some(control));
     }
 
     /// Two chunk fetches issued at once must overlap end to end.

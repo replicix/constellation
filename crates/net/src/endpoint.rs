@@ -14,7 +14,8 @@
 use crate::addrs::{AddrPolicy, PreferredPaths};
 use crate::allowlist::{Allowlist, Decision};
 use crate::message::{
-    read_payload, write_payload, ChunkDecline, ChunkStatus, Payload, Signed, ALPN, OLDER_ALPNS,
+    read_payload, write_payload, ChunkDecline, ChunkStatus, Payload, Signed, ALPN, BULK_ALPN,
+    OLDER_ALPNS,
 };
 use crate::relay::RelayPolicy;
 use anyhow::{Context, Result};
@@ -26,6 +27,10 @@ use iroh_gossip::proto::TopicId;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+mod lanes;
+pub use lanes::LaneStats;
+pub(crate) use lanes::BULK_LANES;
 
 /// What a dial task reports: the pooled connection, or why not.
 type DialOutcome = std::result::Result<iroh::endpoint::Connection, String>;
@@ -171,6 +176,15 @@ enum Suspicion {
 /// address (the registry's current one included) and lands on the new
 /// incarnation. The new incarnation's own fresh connections are closed
 /// too — it re-dials on demand, and gossip re-forms its neighbor link.
+///
+/// The peer's chunk lanes ([`lanes`]) are connections to it like any other:
+/// tracked, so the eviction above closes them and empties the lane map, and
+/// counted by the probe's "another connection received datagrams" rule (a lane
+/// that is receiving proves the peer alive, so a silent control connection
+/// is replaced alone; silent lanes prove nothing and the peer is evicted).
+/// What a lane is not is "the peer's connection": it never fills the control
+/// slot, never feeds `connection_alive`, and its death never runs the evict
+/// hook (it has a probe of its own).
 /// Whether every dial of this endpoint is timing out: the signature of an
 /// endpoint that is stuck itself (the `p2p-restart-auth` stall) rather
 /// than of dead peers, because a peer that is down is one dial and a
@@ -266,6 +280,10 @@ struct TestDial {
     /// [`DIAL_STUCK_AFTER`]; `stuck_looks` counts the looks done.
     stuck_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     stuck_looks: std::sync::atomic::AtomicUsize,
+    /// While set, a chunk lane dial waits (after the control check, before
+    /// the network) for a permit of `lane_release`.
+    lane_hold: std::sync::atomic::AtomicBool,
+    lane_release: tokio::sync::Semaphore,
 }
 
 #[cfg(test)]
@@ -288,6 +306,8 @@ impl Default for TestDial {
             selected_only: Mutex::default(),
             stuck_gate: Mutex::default(),
             stuck_looks: Default::default(),
+            lane_hold: Default::default(),
+            lane_release: tokio::sync::Semaphore::new(0),
         }
     }
 }
@@ -299,6 +319,13 @@ impl TestDial {
         if self.pause.swap(false, SeqCst) {
             self.paused.fetch_add(1, SeqCst);
             self.pause_gate.acquire().await.unwrap().forget();
+        }
+    }
+
+    async fn lane_before(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.lane_hold.load(SeqCst) {
+            self.lane_release.acquire().await.unwrap().forget();
         }
     }
 
@@ -410,6 +437,12 @@ struct Pool {
     /// Per peer, [`MAX_CONTROL_CHUNK_STREAMS`] permits for chunk streams on
     /// the control connection.
     control_chunks: Mutex<HashMap<iroh::EndpointId, Arc<tokio::sync::Semaphore>>>,
+    /// The chunk lanes: see [`lanes`].
+    lanes: lanes::Lanes,
+    /// Tests: `reset_using` treats only chunk lanes as using the lost
+    /// address.
+    #[cfg(test)]
+    affect_only_lanes: std::sync::atomic::AtomicBool,
 }
 
 /// How many chunk streams may run at once on a peer's control connection.
@@ -426,8 +459,11 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
-    fn new() -> Self {
+    fn new(lane_idle: Duration) -> Self {
         Self {
+            lanes: lanes::Lanes::new(lane_idle),
+            #[cfg(test)]
+            affect_only_lanes: Default::default(),
             connections: Mutex::new(HashMap::new()),
             tracked: Mutex::new(HashMap::new()),
             track_seq: std::sync::atomic::AtomicU64::new(0),
@@ -530,11 +566,18 @@ impl Pool {
             .collect();
         if self.alive(&conn, id, window).await {
             tracing::debug!(peer = %id.fmt_short(), ?why, "pooled connection answered its probe");
-        } else if others.iter().any(|(c, rx, at)| {
-            c.close_reason().is_none()
-                && c.stats().udp_rx.datagrams > *rx
-                && at.as_ref().is_some_and(|a| addrs.contains(a))
-        }) {
+        } else if live_elsewhere(
+            &others
+                .iter()
+                .map(|(c, rx, at)| OtherConn {
+                    open: c.close_reason().is_none(),
+                    rx_before: *rx,
+                    rx_now: c.stats().udp_rx.datagrams,
+                    selected: at.clone(),
+                })
+                .collect::<Vec<_>>(),
+            &addrs,
+        ) {
             // This connection is dead, but the peer is not: another
             // connection to the same address (the same incarnation — a
             // restarted one listens on a new port) received datagrams
@@ -700,6 +743,7 @@ impl Pool {
     fn stuck_seen(&self, id: iroh::EndpointId) -> StuckSeen {
         self.live_connections(id)
             .into_iter()
+            .filter(|(_, conn)| conn.alpn() != BULK_ALPN)
             .map(|(seq, conn)| (seq, conn.stats().udp_rx.datagrams))
             .collect()
     }
@@ -744,7 +788,14 @@ impl Pool {
         seen: &mut StuckSeen,
         selected: impl Fn(&iroh::endpoint::Connection) -> bool,
     ) -> usize {
-        let live = self.live_connections(id);
+        // The control dial's stuck timer judges the control plane's
+        // connections: a chunk lane neither holds the selected path it
+        // looks for nor is closed by it.
+        let live: Vec<_> = self
+            .live_connections(id)
+            .into_iter()
+            .filter(|(_, conn)| conn.alpn() != BULK_ALPN)
+            .collect();
         let before = std::mem::take(seen);
         let mut came_up = false;
         let mut stuck = Vec::new();
@@ -783,6 +834,7 @@ impl Pool {
     /// Plan 31 C8: close every pooled and tracked connection.
     async fn close_all(&self, why: &'static str) -> usize {
         self.invalidate_dials();
+        self.drop_all_lanes(why);
         let slots: Vec<ConnectionSlot> =
             self.connections.lock().unwrap().values().cloned().collect();
         let mut closed = 0usize;
@@ -834,6 +886,13 @@ impl Pool {
         // on a lost address, and must not be installed once this is done.
         self.invalidate_dials();
         let affected = |conn: &iroh::endpoint::Connection| {
+            #[cfg(test)]
+            if self
+                .affect_only_lanes
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return conn.alpn() == BULK_ALPN;
+            }
             let paths = conn.paths();
             let mut verdict = Some(false);
             for path in paths.iter() {
@@ -894,11 +953,18 @@ impl Pool {
             if affected(&conn) {
                 conn.close(iroh::endpoint::VarInt::from_u32(0), why.as_bytes());
                 closed += 1;
-                peers.insert(conn.remote_id());
+                // A lane that lost its address says nothing of the peer's
+                // control connection: it is closed (and dropped from the
+                // lane map below), but the evict hook, which re-dials the
+                // peer and re-forms gossip, is for the control plane.
+                if conn.alpn() != BULK_ALPN {
+                    peers.insert(conn.remote_id());
+                }
             } else {
                 kept += 1;
             }
         }
+        self.prune_lanes();
         let hook = self.on_evict.lock().unwrap().clone();
         if let Some(hook) = hook {
             for id in peers {
@@ -922,6 +988,7 @@ impl Pool {
         self.invalidate_dials_to(id);
         close_unless_closed(&conn, why.as_bytes());
         let others = self.tracked.lock().unwrap().remove(&id).unwrap_or_default();
+        self.drop_lanes(id);
         let mut closed = 0usize;
         for other in others.iter().filter_map(|weak| weak.upgrade()) {
             if other.close_reason().is_none() {
@@ -938,6 +1005,27 @@ impl Pool {
             hook(id);
         }
     }
+}
+
+/// What a probe saw of one of the peer's other connections (a chunk lane
+/// counts, as any tracked connection does): open, and how many datagrams it
+/// had received when the probe began and ended, and the address its selected
+/// path goes to.
+#[derive(Debug, Clone)]
+struct OtherConn {
+    open: bool,
+    rx_before: u64,
+    rx_now: u64,
+    selected: Option<iroh::TransportAddr>,
+}
+
+/// Is the peer alive although the connection probed is silent? Another open
+/// connection to one of the same addresses (the same incarnation: a
+/// restarted one listens on a new port) received datagrams meanwhile.
+fn live_elsewhere(others: &[OtherConn], addrs: &[iroh::TransportAddr]) -> bool {
+    others.iter().any(|c| {
+        c.open && c.rx_now > c.rx_before && c.selected.as_ref().is_some_and(|a| addrs.contains(a))
+    })
 }
 
 /// Resets the connections that used a local address on an admitted
@@ -1219,7 +1307,10 @@ impl iroh::endpoint::EndpointHooks for InboundWatch {
                         .unwrap()
                         .contains(&crate::identity::hex32(conn.remote_id().as_bytes()))
                 });
-            if known && pool.track(conn) && inbound {
+            // A chunk lane is not a sign of a restart: a requester dials
+            // them lazily, only after its control connection is up, and the
+            // control connection's own handshake is the one that raises it.
+            if known && pool.track(conn) && inbound && conn.alpn() != BULK_ALPN {
                 pool.suspect(conn.remote_id(), Suspicion::Restarted);
             }
         }
@@ -1993,6 +2084,9 @@ pub struct P2p {
     /// The liveness lane ([`Self::request_liveness`]): one connection per
     /// peer of its own, apart from [`Self::pool`].
     liveness: Mutex<HashMap<iroh::EndpointId, ConnectionSlot>>,
+    /// Whether this endpoint accepts chunk lanes (always, outside tests,
+    /// which build a holder as it was before them).
+    speaks_lanes: bool,
 }
 
 /// Derive the gossip topic. Prefers the `gossip_secret` from
@@ -2019,8 +2113,24 @@ impl P2p {
     }
 
     pub async fn spawn_with(key: SecretKey, topic: TopicId, relay: RelayPolicy) -> Result<Self> {
+        Self::spawn_inner(key, topic, relay, true).await
+    }
+
+    /// A holder that does not speak the chunk lane ALPN, as one built
+    /// before lanes: its handshakes on it are refused.
+    #[cfg(test)]
+    pub(crate) async fn spawn_without_lanes(key: SecretKey, topic: TopicId) -> Result<Self> {
+        Self::spawn_inner(key, topic, RelayPolicy::from_env()?, false).await
+    }
+
+    async fn spawn_inner(
+        key: SecretKey,
+        topic: TopicId,
+        relay: RelayPolicy,
+        speaks_lanes: bool,
+    ) -> Result<Self> {
         let lookup = MemoryLookup::new();
-        let pool = Arc::new(Pool::new());
+        let pool = Arc::new(Pool::new(path_idle_timeout()));
         let allow = Arc::new(Mutex::new(Allowlist::new()));
         let relay_mode = relay.to_iroh()?;
         let relay_label = relay.label();
@@ -2036,6 +2146,7 @@ impl P2p {
             .alpns(
                 [ALPN, iroh_gossip::ALPN]
                     .into_iter()
+                    .chain(speaks_lanes.then_some(BULK_ALPN))
                     .chain(OLDER_ALPNS.iter().copied())
                     .map(<[u8]>::to_vec)
                     .collect(),
@@ -2073,6 +2184,7 @@ impl P2p {
             #[cfg(test)]
             test_dial: Arc::new(TestDial::default()),
             liveness: Mutex::new(HashMap::new()),
+            speaks_lanes,
         })
     }
 
@@ -2234,6 +2346,13 @@ impl P2p {
         if self.pool.track(conn) {
             self.pool.suspect(conn.remote_id(), Suspicion::Restarted);
         }
+    }
+
+    /// An inbound chunk lane whose key is enrolled: track it (the handshake
+    /// hook passed it over if the key was not enrolled yet), and nothing
+    /// else: a lane raises no restart suspicion.
+    pub(crate) fn admitted_bulk(&self, conn: &iroh::endpoint::Connection) {
+        self.pool.track(conn);
     }
 
     /// Is `pubkey_hex` enrolled? Unlike [`P2p::check`], a miss neither
@@ -2429,6 +2548,12 @@ impl P2p {
     /// through [`crate::message::MAX_FRAME`]. `Ok(Err(reason))` is a
     /// clean decline, distinct from a transport failure. A body longer than
     /// `max_len` is refused before anything is allocated for it.
+    ///
+    /// The body goes on one of the peer's chunk lanes when one is open
+    /// ([`lanes`]), else on the control connection, at most
+    /// [`MAX_CONTROL_CHUNK_STREAMS`] at a time. A fetch that fails on a
+    /// lane is tried once on the control connection. Nothing a lane does
+    /// reaches the control slot, the evict hook or the peer directory.
     pub async fn request_chunk(
         &self,
         peer: EndpointAddr,
@@ -2436,14 +2561,49 @@ impl P2p {
         max_len: u64,
     ) -> Result<std::result::Result<ChunkFetch, ChunkDecline>> {
         let expect = peer.id;
+        // The control connection first: a lane is dialed only while it is
+        // open, and it is where the fetch goes when no lane is.
+        let control = self.connection(&peer).await?;
+        let _count = self.pool.lane_request(expect);
+        self.ensure_lanes(&peer);
+        let mut lane_error = None;
+        if let Some(lane) = self.pool.pick_lane(expect) {
+            // A fetch dropped on a lane starts that lane's probe (its
+            // `LaneUse`) and, as on the control connection, the control
+            // probe.
+            let mut in_flight = InFlight::new(&self.pool, expect);
+            match self
+                .request_chunk_on(&lane.conn, expect, hash, max_len)
+                .await
+            {
+                Ok(value) => {
+                    lane.finished();
+                    in_flight.done = true;
+                    return Ok(value);
+                }
+                Err(error) => {
+                    tracing::debug!(peer = %expect.fmt_short(), %error, "chunk fetch failed on a lane; trying the control connection");
+                    lane.failed();
+                    self.pool.lane_fell_back();
+                    in_flight.done = true;
+                    lane_error = Some(error);
+                }
+            }
+        }
         let _stream = self
             .pool
             .control_chunk_streams(expect)
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("the chunk stream limit closed"))?;
-        let first = self.connection(&peer).await?;
+        // After the permit: a fetch that only queued behind the control
+        // cap and timed out says nothing about the connection.
         let mut in_flight = InFlight::new(&self.pool, expect);
+        let first = if control.close_reason().is_none() {
+            control
+        } else {
+            self.connection(&peer).await?
+        };
         let result = match self.request_chunk_on(&first, expect, hash, max_len).await {
             Ok(value) => Ok(value),
             Err(first_error) => {
@@ -2458,7 +2618,12 @@ impl P2p {
                 let retry = self.connection(&peer).await?;
                 self.request_chunk_on(&retry, expect, hash, max_len)
                     .await
-                    .with_context(|| format!("chunk stream failed after redial: {first_error:#}"))
+                    .with_context(|| match &lane_error {
+                        Some(lane) => format!(
+                            "chunk stream failed after redial: {first_error:#} (lane: {lane:#})"
+                        ),
+                        None => format!("chunk stream failed after redial: {first_error:#}"),
+                    })
             }
         };
         in_flight.done = true;
@@ -2602,7 +2767,9 @@ impl P2p {
     /// failure never pools anything, a transport error evicts it, a
     /// peer that closed it closed it, and a peer that died or restarted
     /// fails the probe. Plan 30 §M13 uses it to start a P2P outage only
-    /// from the latter.
+    /// from the latter. It is the control connection's slot and nothing
+    /// else: a chunk stream's failure that leaves the connection open, and
+    /// anything a chunk lane does, leave it as it was.
     pub async fn connection_alive(&self, id: iroh::EndpointId) -> bool {
         let gate = self.pool.gate(&id);
         let Some(gate) = gate else {
@@ -2809,7 +2976,11 @@ impl P2p {
                     #[cfg(test)]
                     test_dial.dialed.lock().unwrap().push(conn.clone());
                     let mut slot = gate.lock().await;
-                    let outcome = if pool.is_closed() || pool.epoch_of(&peer.id) != epoch {
+                    let outcome = if conn.alpn() != ALPN {
+                        // A slot of the control ALPN holds only its own.
+                        close_unless_closed(&conn, b"not a control connection");
+                        Err("the dial did not negotiate the control protocol".to_string())
+                    } else if pool.is_closed() || pool.epoch_of(&peer.id) != epoch {
                         // A reset overtook the handshake (it may have run
                         // over an address the reset tore down): the
                         // callers get an error and dial again.
@@ -2880,6 +3051,230 @@ impl P2p {
             .flatten()
             .filter(|weak| weak.upgrade().is_some_and(|c| c.close_reason().is_none()))
             .count()
+    }
+
+    /// The stable ids of the peer's open lanes, by index.
+    #[cfg(test)]
+    pub(crate) fn lane_ids(&self, peer: iroh::EndpointId) -> Vec<Option<usize>> {
+        self.pool.lane_ids(peer)
+    }
+
+    /// How many lane dials got as far as the network.
+    #[cfg(test)]
+    pub(crate) fn lane_dial_attempts(&self) -> usize {
+        self.pool
+            .lanes
+            .dial_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many lane probes were started.
+    #[cfg(test)]
+    pub(crate) fn lane_probes_started(&self) -> usize {
+        self.pool
+            .lanes
+            .probe_starts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lane dials wait (before the network) for [`Self::release_lane_dials`].
+    #[cfg(test)]
+    pub(crate) fn hold_lane_dials(&self) {
+        self.test_dial
+            .lane_hold
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_lane_dials(&self, n: usize) {
+        self.test_dial.lane_release.add_permits(n);
+    }
+
+    /// Close lane `idx` of `peer` the way the peer would (without
+    /// unpooling it).
+    #[cfg(test)]
+    pub(crate) fn close_lane_for_test(&self, peer: iroh::EndpointId, idx: usize) -> bool {
+        let conn = {
+            let lanes = self.pool.lanes.peers.lock().unwrap();
+            lanes
+                .get(&peer)
+                .and_then(|p| p.slots.get(idx))
+                .and_then(Option::as_ref)
+                .map(|l| l.conn.clone())
+        };
+        conn.inspect(|c| c.close(iroh::endpoint::VarInt::from_u32(7), b"test lane close"))
+            .is_some()
+    }
+
+    /// How many other open connections to `peer` the probe of its control
+    /// connection looks at (lanes are among them).
+    #[cfg(test)]
+    pub(crate) async fn probe_others(&self, peer: iroh::EndpointId) -> usize {
+        let gate = self.pool.gate(&peer).expect("a pooled slot");
+        let stable = gate.lock().await.as_ref().map(|c| c.stable_id());
+        stable.map_or(0, |s| self.pool.other_connections(peer, s).len())
+    }
+
+    /// How many of `peer`'s chunk lanes are open.
+    pub fn open_lanes(&self, peer: iroh::EndpointId) -> usize {
+        self.pool
+            .lanes
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map_or(0, |p| {
+                p.slots
+                    .iter()
+                    .flatten()
+                    .filter(|l| l.conn.close_reason().is_none())
+                    .count()
+            })
+    }
+
+    /// What the chunk lanes have done, one counter per cause.
+    pub fn lane_stats(&self) -> LaneStats {
+        self.pool.lane_stats()
+    }
+
+    /// The lane dial and probe single-flight keys held now.
+    #[cfg(test)]
+    pub(crate) fn lane_flight_keys(&self) -> (usize, usize) {
+        (
+            self.pool.lanes.dialing.lock().unwrap().len(),
+            self.pool.lanes.probing.lock().unwrap().len(),
+        )
+    }
+
+    /// Abort the lane tasks as a quiesce does, closing nothing else.
+    #[cfg(test)]
+    pub(crate) fn quiesce_lanes_for_test(&self) {
+        self.pool.drop_all_lanes("test quiesce");
+    }
+
+    /// Start a probe of lane `idx` of `peer` as a cancelled fetch does.
+    #[cfg(test)]
+    pub(crate) fn spawn_lane_probe_for_test(&self, peer: iroh::EndpointId, idx: usize) {
+        self.pool.spawn_lane_probe(peer, idx);
+    }
+
+    /// Start a dial of lane `idx` of `peer`.
+    #[cfg(test)]
+    pub(crate) fn spawn_lane_dial_for_test(&self, peer: &EndpointAddr, idx: usize) {
+        self.spawn_lane_dial(peer.clone(), idx);
+    }
+
+    /// The open lane connections to `peer`.
+    #[cfg(test)]
+    pub(crate) fn lane_connections(
+        &self,
+        peer: iroh::EndpointId,
+    ) -> Vec<iroh::endpoint::Connection> {
+        self.pool
+            .lanes
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map(|p| p.slots.iter().flatten().map(|l| l.conn.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Fetches in flight on all of `peer`'s lanes.
+    #[cfg(test)]
+    pub(crate) fn lane_in_flight(&self, peer: iroh::EndpointId) -> u32 {
+        self.pool
+            .lanes
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .map(|p| {
+                p.slots
+                    .iter()
+                    .flatten()
+                    .map(|l| {
+                        l.counters
+                            .in_flight
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Close the lanes with no fetch in flight that were idle `idle` or
+    /// longer, once (the pool's own reaper keeps the stored bound).
+    #[cfg(test)]
+    pub(crate) fn reap_idle_lanes_now(&self, idle: Duration) -> usize {
+        self.pool
+            .reap_lanes_idle_for(u64::try_from(idle.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// Ask for the lanes `want` concurrent chunk requests call for, with
+    /// those requests counted until the returned guard drops.
+    #[cfg(test)]
+    pub(crate) fn want_lanes_for_test(
+        &self,
+        peer: &EndpointAddr,
+        want: usize,
+    ) -> Vec<Box<dyn std::any::Any + Send>> {
+        let counts: Vec<Box<dyn std::any::Any + Send>> = (0..want)
+            .map(|_| Box::new(self.pool.lane_request(peer.id)) as Box<dyn std::any::Any + Send>)
+            .collect();
+        self.ensure_lanes(peer);
+        counts
+    }
+
+    /// Offer `conn` as lane `idx` of `peer`, as a lane dial that began now
+    /// would; the verdict.
+    #[cfg(test)]
+    pub(crate) fn install_lane_for_test(
+        &self,
+        peer: iroh::EndpointId,
+        idx: usize,
+        conn: &iroh::endpoint::Connection,
+    ) -> std::result::Result<(), &'static str> {
+        self.pool
+            .install_lane(peer, idx, conn, self.pool.epoch_of(&peer))
+    }
+
+    /// [`Pool::evict`] of the pooled connection, for tests.
+    #[cfg(test)]
+    pub(crate) async fn evict_for_test(&self, peer: iroh::EndpointId) {
+        let gate = self.pool.gate(&peer).expect("a pooled slot");
+        let stable = gate.lock().await.as_ref().map(|c| c.stable_id());
+        if let Some(stable) = stable {
+            self.pool.evict(peer, stable, "test evict").await;
+        }
+    }
+
+    /// [`Pool::close_all`], for tests.
+    #[cfg(test)]
+    pub(crate) async fn close_all_for_test(&self) -> usize {
+        self.pool.close_all("test close all").await
+    }
+
+    /// The pooled control connection's ALPN.
+    #[cfg(test)]
+    pub(crate) async fn pooled_alpn(&self, peer: iroh::EndpointId) -> Option<Vec<u8>> {
+        let gate = self.pool.gate(&peer)?;
+        let alpn = gate.lock().await.as_ref().map(|c| c.alpn().to_vec());
+        alpn
+    }
+
+    /// [`Pool::reset_using`] affecting only chunk lanes, for tests: the
+    /// lost local address that only a lane used.
+    #[cfg(test)]
+    pub(crate) async fn reset_lanes_only_for_test(&self) -> (usize, usize) {
+        self.pool
+            .affect_only_lanes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = self.pool.reset_using(&HashSet::new(), "test reset").await;
+        self.pool
+            .affect_only_lanes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        r
     }
 
     /// Delay every dial by `delay` and fail the first `fail` of them.
@@ -3101,6 +3496,11 @@ impl P2p {
         }
     }
 
+    /// Whether chunk lanes are accepted here ([`crate::message::BULK_ALPN`]).
+    pub(crate) fn speaks_lanes(&self) -> bool {
+        self.speaks_lanes
+    }
+
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
@@ -3143,6 +3543,45 @@ fn ensure_remote(conn: &iroh::endpoint::Connection, expect: iroh::EndpointId) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (test 11) The probe's verdict on a silent control connection: a
+    /// chunk lane (any other connection) that is open, on the same address
+    /// and receiving proves the peer alive, so only the silent connection
+    /// is replaced; silent lanes, closed ones and ones on another address
+    /// prove nothing, so the peer is evicted whole.
+    #[test]
+    fn a_receiving_lane_keeps_the_peer_a_silent_lane_does_not() {
+        let here: iroh::TransportAddr = iroh::TransportAddr::Ip("127.0.0.1:4000".parse().unwrap());
+        let there: iroh::TransportAddr = iroh::TransportAddr::Ip("127.0.0.1:4001".parse().unwrap());
+        let lane = |open, before, now, at: &iroh::TransportAddr| OtherConn {
+            open,
+            rx_before: before,
+            rx_now: now,
+            selected: Some(at.clone()),
+        };
+        let addrs = [here.clone()];
+        assert!(
+            live_elsewhere(&[lane(true, 5, 9, &here)], &addrs),
+            "a receiving lane"
+        );
+        assert!(
+            live_elsewhere(&[lane(true, 5, 5, &here), lane(true, 1, 2, &here)], &addrs),
+            "one of two lanes receiving"
+        );
+        assert!(
+            !live_elsewhere(&[lane(true, 5, 5, &here), lane(true, 3, 3, &here)], &addrs),
+            "silent lanes"
+        );
+        assert!(
+            !live_elsewhere(&[lane(false, 5, 9, &here)], &addrs),
+            "a closed lane"
+        );
+        assert!(
+            !live_elsewhere(&[lane(true, 5, 9, &there)], &addrs),
+            "another incarnation's address"
+        );
+        assert!(!live_elsewhere(&[], &addrs), "no other connection");
+    }
 
     /// Review (p2p-restart-auth): a minute of timed-out dials was silent.
     /// The watch trips only after every dial of a run, longer than

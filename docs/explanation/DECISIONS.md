@@ -7342,3 +7342,63 @@ same memory.
 See: `crates/engine/src/coop.rs` (`try_serve_slot`, `peer_gate`),
 `crates/engine/src/coop/gate.rs`, `crates/net/src/peers.rs` (`handle_stream`,
 `register_inbound`), `crates/net/src/endpoint.rs` (`MAX_CONTROL_CHUNK_STREAMS`).
+
+## ADR-73: Chunk bodies travel on connections of their own, K = 2 per peer
+
+**Status**: decided on 2026-11-30, after the P2P chunk-transfer review (the
+measurements are in the p2pconn and p2pbench reports of that review).
+
+**Context**: one QUIC connection tops out at about 1.0-1.1 GiB/s whatever the
+chunk size, because its driver task is one serial pipeline (a second
+connection on the same endpoint pair gives x1.9, a fourth x2.7), and while
+chunk bodies share the control connection the p99 of a control RPC is 7-12 ms
+at 16 outstanding chunks against 0.2-0.8 ms when they do not. The control
+connection is also the one thing `connection_alive`, the probe and the evict
+hook mean by "the peer's connection": the fence, epoch and lease messages stay
+on it, so spreading them would make that ambiguous.
+
+**Decision**: chunk bodies go on up to two lanes per peer, dialed lazily (the
+first chunk request dials one, a concurrent second the other) and only while
+the control slot holds an open connection, on their own ALPN
+(`constellation/4/chunks`, its own router entry, not an older version).
+
+- A lane carries chunk requests and pings; the holder closes the connection
+  on any other request without reaching the service (an allow-list), checks
+  the registry allowlist with `is_allowed` (never `check`, which would arm the
+  refresh cooldown) at accept, per stream and after the permit wait, tracks
+  it, raises no restart suspicion for it, and holds at most K per key (the
+  oldest goes).
+- A lane never changes control-plane state. A fetch it carries writes nothing
+  to the peer directory (`connected`, `last_seen`, `rtt_ms`); its failure
+  never empties or closes the control slot, bumps the peer's dial epoch or
+  runs the evict hook; its dial has no stuck timer, dial watch or version
+  probe; a lane lost with a local address closes without the hook. It still
+  counts where it should: the source selector (a failed fetch is an error of
+  that peer) and the control probe (a fetch dropped unfinished still triggers
+  it, judged on the control connection's own silence).
+- A lane is judged by its own probe: a fetch dropped unfinished (a hedge won,
+  a timeout) starts a single-flight probe of that lane, and only a lane silent
+  for the probe window is closed, alone. A lane found closed is dropped and the
+  fetch retried once on the control connection inside the same timeout. A
+  failed lane dial backs off 100 ms to 2 s per (peer, lane), and does not read
+  as a version mismatch or a dial stall.
+- `evict`, `close_all` and `reset_using` close the lanes (they are tracked)
+  and empty the lane map; a dial begun before one never installs. An idle lane
+  (no fetch for the path idle timeout) is closed by the requester, under the
+  lane lock. The holder's endpoint keeps every path pinged, so an idle lane
+  would otherwise live for ever.
+- Peer bytes never set `s3_proven`, on a lane or anywhere (ADR-72).
+
+**Rejected**: all connections the same ALPN (the holder could not allow-list,
+cap or skip the restart probe for them); K as a knob (the knee is measured, and
+"no tuned configs"); a lane's failure as outage evidence (a busy or dead lane
+says nothing new about reachability, and it turned a settle's late window into
+an outage); more than two lanes (x2.7 at four costs about +0.9 core per lane
+per side; the UDP socket's drops rise).
+
+**Consequences**: a peer pulling chunks holds up to three connections to its
+holder instead of one, and a holder without the lane ALPN is served on the
+control connection as before, at one connection's rate.
+
+See: `crates/net/src/endpoint/lanes.rs`, `crates/net/src/endpoint.rs`
+(`request_chunk`, `Pool::probe`), `crates/net/src/peers.rs` (`BulkHandler`).

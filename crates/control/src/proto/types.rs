@@ -1618,6 +1618,13 @@ pub struct CoopStatus {
     /// Requests that gave up waiting for our own request window to a peer
     /// (hedges, epoch-member and handoff fetches): not a miss of the peer.
     pub peer_window_timeouts: u64,
+    /// Chunk lanes: dials that failed, lanes dropped as dead (closed under a
+    /// fetch, or silent to their probe), lanes closed idle, and fetches that
+    /// fell back from a lane to the control connection.
+    pub lane_dials_failed: u64,
+    pub lane_dropped_dead: u64,
+    pub lane_idle_closed: u64,
+    pub lane_fallbacks_to_control: u64,
     /// Chunk requests that had to queue for a request slot to a peer, by
     /// class: a fetch with no S3 alternative, a demand read, readahead.
     pub peer_slot_waits_no_alternative: u64,
