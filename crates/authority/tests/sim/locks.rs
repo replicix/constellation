@@ -1762,16 +1762,16 @@ mod landing_tests {
         assert!(v > 0, "the landing is not a violation without an end: no control");
         // A: unaccepted, past a root-set end: not judged, counted, and it
         // would have failed.
-        let (ghost, rid) = ghost(false);
+        let (g, rid) = ghost(false);
         let landed = [Landing {
             rid,
             at: 100,
             row: Some((GEN, END + 1)),
         }];
-        ghost.check_landings(&landed, &Default::default(), &root_set());
-        let c = ghost.counters();
+        g.check_landings(&landed, &Default::default(), &root_set());
+        let c = g.counters();
         assert_eq!(
-            (ghost.violations().len(), c.held_landings_voided, c.held_violations_voided),
+            (g.violations().len(), c.held_landings_voided, c.held_violations_voided),
             (0, 1, 1),
             "A"
         );
