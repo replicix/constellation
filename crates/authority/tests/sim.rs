@@ -26249,7 +26249,10 @@ fn find_r4_repin_seeds() {
             .unwrap_or(d)
     };
     let seeds: Vec<u64> = match std::env::var("R4_SEEDS") {
-        Ok(list) => list.split(',').filter_map(|s| s.trim().parse().ok()).collect(),
+        Ok(list) => list
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect(),
         Err(_) => {
             let start = env("AUTHORITY_SIM_START", 0);
             (start..start + env("AUTHORITY_SIM_SEEDS", 300)).collect()
@@ -26266,7 +26269,12 @@ fn find_r4_repin_seeds() {
                     Ok(note) => eprintln!("R4 {name} {seed} OK {note}"),
                     Err(why) => eprintln!(
                         "R4 {name} {seed} NO {}",
-                        why.lines().next().unwrap_or_default().chars().take(160).collect::<String>()
+                        why.lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
                     ),
                 }
             });
@@ -26313,14 +26321,19 @@ fn r4_check(name: &str, seed: u64) -> Result<String, String> {
             {
                 return Err("unsettled violation".into());
             }
-            Ok(format!("rerouted {}", r4_sum(&r, |s| s.inbox_link_rerouted)))
+            Ok(format!(
+                "rerouted {}",
+                r4_sum(&r, |s| s.inbox_link_rerouted)
+            ))
         }
         "touched" => {
             let config = SimConfig {
                 root_ignores_touched: true,
                 ..sticky_ttl_config()
             };
-            let e = run_seed(seed, config).err().ok_or("no failure with the knob")?;
+            let e = run_seed(seed, config)
+                .err()
+                .ok_or("no failure with the knob")?;
             if !(e.contains("nonholder_refused_a_designee_ran")
                 || e.contains("refused_and_completed")
                 || e.contains("was refused (Erofs) but completed")
