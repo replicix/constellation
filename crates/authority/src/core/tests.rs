@@ -11135,7 +11135,11 @@ fn the_rules_heartbeat_bound_follows_the_ack_policy() {
         ..lease_of(1, 1, holder.now.plus(10_000).0)
     };
     holder.core.lease.adopt(holder.clk(), lease, tag(), None);
-    assert_eq!(holder.core.stream_heartbeat_every(), 300, "S3: a third of the takeover");
+    assert_eq!(
+        holder.core.stream_heartbeat_every(),
+        300,
+        "S3: a third of the takeover"
+    );
 }
 
 /// R4 guards: nothing but a silent live subscription to the failed

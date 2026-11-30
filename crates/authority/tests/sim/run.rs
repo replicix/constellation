@@ -8333,9 +8333,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                                 let o = cluster.get(other);
                                 let rid = m.rid.or_else(|| {
                                     m.tx.records.iter().find_map(|r| match r {
-                                        LogRecord::Completed { rid } | LogRecord::Refused { rid, .. } => {
-                                            Some(*rid)
-                                        }
+                                        LogRecord::Completed { rid }
+                                        | LogRecord::Refused { rid, .. } => Some(*rid),
                                         _ => None,
                                     })
                                 })?;
