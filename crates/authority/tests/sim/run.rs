@@ -8323,9 +8323,40 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                     .filter_map(|e| n.meta.member_copy_rows(*e).ok().flatten())
                     .flat_map(|(_, rows)| rows)
                     .map(|m| {
+                        // Where each node's log carries the row's rid (`Some(Some(pos))`):
+                        // carried everywhere it should be is a drop the rules missed;
+                        // carried nowhere is a commit that was lost.
+                        let carried: Vec<String> = cluster
+                            .ids()
+                            .into_iter()
+                            .filter_map(|other| {
+                                let o = cluster.get(other);
+                                let rid = m.rid.or_else(|| {
+                                    m.tx.records.iter().find_map(|r| match r {
+                                        LogRecord::Completed { rid } | LogRecord::Refused { rid, .. } => {
+                                            Some(*rid)
+                                        }
+                                        _ => None,
+                                    })
+                                })?;
+                                o.alive().then(|| {
+                                    format!(
+                                        "{other}:{:?}/{:?}",
+                                        o.meta.completed_position(rid).ok().flatten(),
+                                        o.meta.refused_code(rid).ok().flatten()
+                                    )
+                                })
+                            })
+                            .collect();
                         format!(
-                            "rows {}..={} origin {:?} class {:?} {:?}",
-                            m.tx.first, m.tx.last, m.tx.origin, m.class, m.tx.records
+                            "rows {}..={} origin {:?} class {:?} {:?} rid {:?} carried [{}]",
+                            m.tx.first,
+                            m.tx.last,
+                            m.tx.origin,
+                            m.class,
+                            m.tx.records,
+                            m.rid,
+                            carried.join(" ")
                         )
                     })
                     .collect();

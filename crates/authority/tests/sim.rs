@@ -16084,7 +16084,7 @@ fn a_delegates_unparked_own_op_is_answered() {
 /// reroutes (2 ops): it is the fail-before. 61 (6 ops) replaces 1505.
 #[test]
 fn a_requester_reroutes_its_inbox_op_when_the_link_comes_back() {
-    /// The seeds that must reroute: 282 fails without the reroute, the others
+    /// The seeds that must reroute: 3982 fails without the reroute, the others
     /// reach it.
     const REACH_SEEDS: [u64; 4] = [3982, 1319, 61, 1595];
     let cfg = SimConfig {
@@ -18161,13 +18161,14 @@ fn a_locker_keeps_its_grant_across_a_seal_and_a_forward_step() {
 /// 76, 98, 113 and 318 to no violation: 12, 18, 20 and 43 took their places;
 /// the sim's recall hold, now half the forward timeout as the daemon's, moved
 /// 15, 18 and 202 to no violation: 60, 98 and 130 took their places; plan 46
-/// M1.4 R4 moved 234 to no violation and 20 to a `member_copies_drained` of
-/// the known refused-row class: 76 and 14, the next of seeds 0..599 with the
-/// control failing and the real run clean, took their places).
+/// M1.4 R4 moved 234 to a clean naive run (no control): 76, the next seed of
+/// 0..599 with the control failing and the real run clean, took its place. 20
+/// stays: under the test's own runner (`pinned`, unclocked) it still qualifies;
+/// only the clocked runner shows a `member_copies_drained` on it with the rule).
 #[test]
 fn a_late_renewal_against_a_stale_mirror_is_refused_and_the_naive_successor_violates() {
     use pinned::run_seed;
-    for seed in [14u64, 34, 43, 60, 98, 106, 130, 76] {
+    for seed in [20u64, 34, 43, 60, 98, 106, 130, 76] {
         run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let e = run_seed(seed, fixed_lane(locks_late_stale_mirror_naive_config()))
@@ -22179,7 +22180,9 @@ fn c2f_a_lone_root_answers_other_nodes_from_the_archive() {
 /// moved `backup-reconfig-doubt` 880 and `strict-isolated-reader-beats` 870 off
 /// the path (no seed of 0..19,999 of either label judges an answer by its
 /// epoch's group now): `locks-core-stall-backup-beats` 2012 and 3516, the next
-/// seeds of that label that do, took their places.
+/// seeds of that label that do, took their places. The table now spans four
+/// labels, not six: no seed of 0..19,999 of the two replaced labels reaches the
+/// path any more.
 const ROOT_GROUP_BY_EPOCH_PINS: [(&str, u64); 9] = [
     ("placement-hot", 378),
     ("placement-hot", 606),
@@ -22223,10 +22226,12 @@ fn root_group_by_epoch_commits_the_pinned_answers() {
 /// and the end-of-run check speaks; under `+report`, the cut oracle and
 /// `member_copies_drained` that are strict by default would fail every
 /// run first): the obligation fires on at least one
-/// pin (locks-core-stall-backup-beats 1399). Of the others, five fail an
+/// pin (locks-core-stall-backup-beats 1399). Of the others, some fail an
 /// earlier end-of-run check first (`member_copies_drained`,
 /// `read_holds_gone`: a deposed answerer's member copy re-created after the
-/// loss) and three pass (the row was re-shipped before the loss).
+/// loss) and some pass (the row was re-shipped before the loss); the counts
+/// (five and three) were taken before plan 46 M1.4 R4 re-seeded two pins and
+/// are not re-measured: the test asserts only that the obligation fires once.
 #[test]
 fn root_group_by_epoch_refuses_unpersisted_acks_and_its_obligation_bites() {
     for (label, seed) in ROOT_GROUP_BY_EPOCH_PINS {
@@ -22392,7 +22397,8 @@ fn c2_a_settled_eio_never_lands_late() {
 /// 0 to 80 000 and on no other; each is clean with the hold and reaches it.
 /// A forward of the root that waits on its unshipped rows now starts its round
 /// at once (`Core::ship_wanted_now`, vfix), which moved 38574 off the path:
-/// it leaves and is not replaced (no seed of 0 to 299 reaches the hold either) Plan 46 M1.4 R4 moved 15798 off the hold:
+/// it leaves and is not replaced (no seed of 0 to 299 reaches the hold either).
+/// Plan 46 M1.4 R4 moved 15798 off the hold:
 /// of seeds 0 to 19,999 the finder gives 618, 698, 781, 1112, 1264 and 29 more,
 /// and 618 takes its place. With the hold removed no seed of 0 to 79,999 fails
 /// I4 any more (15798, 38574 and 50005 did), so the fail-before is the core tests
@@ -22638,7 +22644,8 @@ fn m03_a_reachable_sequencers_requester_is_not_isolated() {
     // refusal's member copy lands) and no seed of 0..299 tells such an EIO any
     // more. Of seeds 0..3,999 the plain run tells one on 449, 615, 685, 736, 779,
     // 826, 976, 978, 1771 and 1950 among others; 449 is the pin: it is in the
-    // accepted frozen-epoch class F, which only ratchets down.)
+    // accepted frozen-epoch class F, which only ratchets down: the pin drifts when
+    // F is fixed, and then wants a new witness.)
     let cfg = flex_tight_config;
     let seed = 449;
     let r = run_seed(seed, cfg()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -26267,6 +26274,9 @@ fn find_r4_repin_seeds() {
                 let Some(&seed) = seeds.get(i) else { break };
                 match r4_check(&name, seed) {
                     Ok(note) => eprintln!("R4 {name} {seed} OK {note}"),
+                    Err(why) if std::env::var("R4_FULL").is_ok() => {
+                        eprintln!("R4 {name} {seed} NO-FULL {why}")
+                    }
                     Err(why) => eprintln!(
                         "R4 {name} {seed} NO {}",
                         why.lines()
@@ -26298,8 +26308,14 @@ fn r4_check(name: &str, seed: u64) -> Result<String, String> {
             run_seed(seed, strict_isolated_reader_skewed_config())?;
             Ok(String::new())
         }
-        "stalemirror" => {
+        "stalemirror-clocked" => {
+            // The runner of the first R4 finder (clocked): the one that shows
+            // `member_copies_drained` on 20 with the rule.
             run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))?;
+            Ok(String::new())
+        }
+        "stalemirror" => {
+            pinned::run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))?;
             let e = pinned::run_seed(seed, fixed_lane(locks_late_stale_mirror_naive_config()))
                 .err()
                 .ok_or("naive run is clean")?;

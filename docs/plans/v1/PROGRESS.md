@@ -73277,7 +73277,7 @@ Attribution of the 13 fix-only seeds (replayed on both trees with the stream deb
 | pin | old, new | evidence |
 |---|---|---|
 | `a_credited_arrival_cap_splits_on_the_strict_side` | 120, 240 | credited run fails `close-to-open violated`, the skewed run is clean |
-| `a_late_renewal_against_a_stale_mirror_...` | 20, 14; 234, 76 | real run clean, naive run violates after a late renewal (20 now fails `member_copies_drained`, the 2961 class) |
+| `a_late_renewal_against_a_stale_mirror_...` | 234, 76 (20 stays) | run with the test's own runners (`pinned`, unclocked, fixed lane): real run clean, naive run violates after a late renewal; 234's naive run is clean now (no control). 20 qualifies under those runners on both trees; only the clocked runner of the first finder showed a `member_copies_drained` on it with the rule |
 | `a_root_that_ignores_touched_fails_sticky_ttl` | 4, 5 | fails under the knob, clean with the rule |
 | `fx3_settle_and_drop_held_agree_at_the_c5_boundary` | 1635, 47 | rule (c) fires on the plain `Held` path (`releasing` 0); fail-before is reach only |
 | `long_delegated_settle_is_not_bounced_...` | 126, 863 | `settles_not_redirected_unheard` 1 |
@@ -73287,14 +73287,19 @@ Attribution of the 13 fix-only seeds (replayed on both trees with the stream deb
 | `a_requester_reroutes_its_inbox_op_when_the_link_comes_back` | 282, 1505 to 3982, 61 | 3982 reroutes 2 ops and passes; with the `inbox_reroute_if_linked` call removed it fails I4 (the fail-before; the only one of 0..5,999 that is clean with the reroute) |
 | `a_settle_waiting_for_a_generations_outwait_...` | 15798, 618 | a settle is held (2); with the hold removed no seed of 0..79,999 fails I4 now, so the fail-before is the two `core::tests` of the hold |
 | `regression_every_inbox_batch_of_a_rid_is_withdrawn` | 25521, 16329 | multi-batch withdrawals 2, converged |
-| `m03_a_reachable_sequencers_requester_is_not_isolated` | 259, 449 | the plain run tells an EIO with a sequencer reachable, `+unsettled` fails with it; 449 is in the accepted class F |
-| `root_group_by_epoch_*` (two tests, one table) | `backup-reconfig-doubt` 880 and `strict-isolated-reader-beats` 870 to `locks-core-stall-backup-beats` 2012 and 3516 | an answer judged by its epoch's group under `+commit`; `+acks-unpersisted` fails I1 as before (no seed of the first two labels in 0..19,999 qualifies now) |
+| `m03_a_reachable_sequencers_requester_is_not_isolated` | 259, 449 | the plain run tells an EIO with a sequencer reachable, `+unsettled` fails with it; 449 is in the accepted class F, so the pin drifts when F is fixed and then needs a new witness |
+| `root_group_by_epoch_*` (two tests, one table) | `backup-reconfig-doubt` 880 and `strict-isolated-reader-beats` 870 to `locks-core-stall-backup-beats` 2012 and 3516 | the table spans four labels now, not six; an answer judged by its epoch's group under `+commit`; `+acks-unpersisted` fails I1 as before (no seed of the first two labels in 0..19,999 qualifies now) |
 | `locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle` | 7927, 81379 | no control seed: of 0..80,000 plain and slow lease reads only plain 81379 fails `held write` without the release settle and passes with it |
 
 m03 ceilings (`m03_the_configurations_at_zero_violations_stay_there`, seeds 0..99, measured on the base and on the fix): only `flex-crash` held-behind-lost-chunk moves, 61 to 58 (the entry 56 to 53, margin included); `locks-unlinked-delegated-blips+unsettled` allowed 1 to 0 (its entry is already 0); the rest are equal. `long-delegated-late-answers` goes from 0 to 1 violation (seed 63, I4 `Root(2)`, requester node 3 with no rule drop on it in the window: a re-roll; the entry stays on its margin). No ceiling went up.
 
 `locks-writer-hold-delegated-unsettled` seeds 20,000..59,999 (plain, the label of the pin above): `mutual exclusion violated ... held write` with the release settle on fails 1 seed on the base (24342) and 2 on the fix (41931, 59476): the same rare class re-rolled, no seed of it in both.
 
-**Exit state.** With R4: 259, 1096 and 1278 pass now; 1638 is accepted as class F. The 13 fix-only seeds are re-rolls of existing I4 classes (`Root(n)`, `LeasePath`), plus `member_copies_drained` for 1859, which matches the known 2961 class.
+**`member_copies_drained` seen with the rule, not on main (attributed).** Two seeds, each replayed with the rule on and off (the off tree is the same code with the call disabled). The oracle now prints, for each left-over row, where every node's log carries its rid (`carried`).
+- `flex-tight+unsettled` 1859 (rule off: clean). Left over: node 1's member copy, rows 20..=21, `[Unlink f1, Completed rid (3,1,7)]`, group class on the root. The rid is carried in the logs of all three nodes (positions 0, 0 and 24): the commit is durable and the row is the copy of a committed transaction that was not dropped. A missed drop, not a lost commit.
+- `locks-late-stale-mirror` 20 under the clocked runner (rule off: clean; the test's own unclocked runner is clean on both). Left over: node 1's copy of row 16, `Refused { rid (1,1,6), EEXIST }`. The refusal outcome is carried in all three nodes' replicas, and a refusal tells the client an error, not a success. A missed drop, not a lost commit.
+Neither row is a commit that was lost (an acknowledged success without a durable row); both are copies of committed outcomes left behind after the rule's early drop re-rolled the schedule. Why the drop is missed in these two is not diagnosed here.
+
+**Exit state.** With R4: 259, 1096 and 1278 pass now; 1638 is accepted as class F. The 13 fix-only seeds are re-rolls of existing I4 classes (`Root(n)`, `LeasePath`), plus `member_copies_drained` for 1859 (a missed drop of a committed row, attributed above; 2961 was not re-analysed here).
 
 Gate (standard, explicit SHA, logs under the hand-back): fmt, clippy -D warnings, lib tests debug and release, the sim suite (0 failed, the 15 drifted pins and the 1278 pin pass), the determinism gate (300), harness lib, build and smoke. The first gate on the tree before the finder was rustfmt-clean failed fmt only (the finder's formatting); every other step passed. The head that carries this section is the gated one.

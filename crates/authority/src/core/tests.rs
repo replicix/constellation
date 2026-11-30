@@ -11096,12 +11096,19 @@ fn an_outage_to_a_silent_followed_holder_drops_the_subscription() {
     assert_eq!(sub.core.stream_view().upstream, 1, "subscribed before");
     let lost = sub.core.stats.stream_lost;
     let errs = sub.core.stats.forwards_err;
-    sub.step(Event::PeerFailed {
+    let out = sub.step(Event::PeerFailed {
         req,
         to: 1,
         outage: true,
     });
     assert_eq!(sub.core.stream_view().upstream, 0, "the stream is gone");
+    // The link is dead: the holder is not told (`unsubscribe` is false).
+    assert!(
+        !sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LogUnsubscribe { .. })),
+        "a rule drop sent a LogUnsubscribe: {out:?}"
+    );
     assert_eq!(sub.core.stats.stream_lost, lost + 1);
     assert_eq!(
         sub.core.stats.forwards_err,
@@ -11111,6 +11118,24 @@ fn an_outage_to_a_silent_followed_holder_drops_the_subscription() {
     // Past the backoff, with the holder reachable: one new subscription.
     sub.advance(sub.core.config().stream_retry_min_ms + 1);
     assert_eq!(r4_subscribes_to_1(&mut sub), 1);
+}
+
+/// R4: the heartbeat bound of the rule is `stream_heartbeat_every`, which
+/// under `ack=s3` is a third of `backup_takeover_ms` when that is shorter
+/// (plan 30 §M9). Only a node holding under S3 has that bound (`ack_policy`
+/// is `Local` for one that holds nothing), so this pins the bound itself.
+#[test]
+fn the_rules_heartbeat_bound_follows_the_ack_policy() {
+    let (mut holder, _requester) = pair();
+    holder.core.cfg.stream_heartbeat_ms = 1_000;
+    holder.core.cfg.backup_takeover_ms = 900;
+    assert_eq!(holder.core.stream_heartbeat_every(), 1_000, "Local");
+    let lease = Lease {
+        ack_policy: replicix_objcas::AckPolicy::S3,
+        ..lease_of(1, 1, holder.now.plus(10_000).0)
+    };
+    holder.core.lease.adopt(holder.clk(), lease, tag(), None);
+    assert_eq!(holder.core.stream_heartbeat_every(), 300, "S3: a third of the takeover");
 }
 
 /// R4 guards: nothing but a silent live subscription to the failed
