@@ -72873,7 +72873,7 @@ authority sim suite (648 passed, 0 failed, the pin included), the 300-seed deter
 - [x] DESIGN §4 ("the epoch hold"), `durability-and-failover.md` (the S3-outage row, the one-member epoch final), ADR-40's note, plan 30 §M10's comment at `durable_jseq_cfg`.
 - [x] The "Deleted" table (above) and the baseline table (above).
 - [x] The accepted ceilings recorded (above and plan 46 §12).
-- [ ] The flex I4 ceilings at zero apart from the accepted ceilings (**637 fixed by R7, `6be2534c`: 5 not accepted left, 259, 942, 1278, 1096, 1638, "After R7" above**): the closing sweep (above) has 10 accepted seeds (F 8, F-cl 2) and **26 not accepted** (classes T and two singletons). After TFIX: 8 accepted (F 6, F-cl 2) and **6 not accepted** (259, 942, 1278, 637, 1096, 1638, "After TFIX" above). **Open.**
+- [ ] The flex I4 ceilings at zero apart from the accepted ceilings (**637 fixed by R7, `6be2534c`: 5 not accepted left, 259, 942, 1278, 1096, 1638, "After R7" above**): the closing sweep (above) has 10 accepted seeds (F 8, F-cl 2) and **26 not accepted** (classes T and two singletons). After TFIX: 8 accepted (F 6, F-cl 2) and **6 not accepted** (259, 942, 1278, 637, 1096, 1638, "After TFIX" above). **Open.** After R4 (narrowed): 259, 1096 and 1278 pass, 1638 is accepted as F ("Plan 46 M1.4, R4" below).
 - [ ] Fable M1.4 review: **pending** (the supervisor runs it after this step).
 
 ## D5: sweep artefacts repaired, no product work (2026-11-27)
@@ -73238,3 +73238,63 @@ Opus review SHOULD S1 (fuse64): a verified entry (hashed once, trusted under `Ca
 - **Fail-before.** The fix sites reverted (the base behaviour): the cut-short tests, the engine test and the coop test red. The exact-end test passes on base by nature and is pinned by a mutation.
 - **Mutations**, each alone: `len != size` back to `<` (grown test red); Pinned kept (Pinned test red); every error is damage (damage test red); no entry id check (re-created test red); Dirty logged on every read (once test red); no length check (3 fs-core, engine and coop tests red); no clip to the accounted size in the range read (exact-end test red); range arm back to `Ok(None)` alone stays green, as the fallback hits the `read_disk` check.
 - **Perf.** None expected: the hot path (verified, `Admit`) adds two `u64` copies under the lock the read already takes and one comparison per whole read, and nothing per range read.
+
+## Plan 46 M1.4, R4: an outage to a silent followed holder ends the log stream (2026-11-29)
+
+`flex-tight+unsettled` 1278: node 1 followed holder 2's stream (live through seq 10) while 2 restarted. Node 1 got no signal for the subscription (the sim bus tells a subscriber nothing when its holder detaches), and its request to 2 failing as an outage did not touch it (`on_peer_failed` only drops a subscription when the failed request is the subscription's own). The subscription stayed "live" until the watchdog 1.4 s later, so the rows 2 refused for good never got a member copy and never committed.
+
+**Rule (Fable's narrowed form; the spec's broad form is rejected).** In `on_peer_failed`, after `on_stream_failed` and without returning, `stream_request_outage(now, to)` drops the subscription (`why = "holder unreachable"`, no unsubscribe, backoff, `stream_lost += 1`) only when all hold: the failure is an outage; `sub.holder == to`; `sub.live`; the last frame is older than `stream_heartbeat_every()` (the existing bound, which follows the ack policy; no new constant). A subscription that is not live is left to its own failure report and the watchdog; repeated failures cost one drop (the subscription is gone after the first). The parked-stream rule (`stream.rs` 857-870), fencing, the holder side and the rest of `on_peer_failed` are unchanged; the failure still reaches the client's forward (`forwards_err`). Integrity: none touched (the stream is availability only; a resubscribe restarts from `ship.next_seq`).
+
+Tests (`core::tests`, next to the stream tests; `tests/sim.rs`). Red on `48bc9fa0` plus the tests (visibility of `stream_heartbeat_every` only), green on the fix:
+
+| test | on the base |
+|---|---|
+| `an_outage_to_a_silent_followed_holder_drops_the_subscription` (live, silent more than a heartbeat, outage of a forward to the holder: subscription gone, `stream_lost` +1, the forward's failure still counted, one `LogSubscribe` past the backoff) | red |
+| `outage_failures_never_drop_a_pending_stream_and_drop_a_live_one_once` (a not-live subscription stays; three outages in a row: one drop) | red |
+| `an_outage_failure_leaves_a_stream_that_is_not_silent_live_and_followed` (a frame within one heartbeat, outage=false, another node: all stay) | guard (green on both) |
+| sim `flex_tight_unsettled_seed_1278_a_stream_to_a_restarted_holder_does_not_stay_live` | red (I4), green |
+
+Mutations on the fix tree, lib tests, one at a time: ignore the outage flag, 1 red (the guards test); drop the holder match, 1 red (guards); drop the live condition, 1 red (pending); drop the age condition, 1 red (guards); `return` after the drop, 1 red (the forward is no longer counted).
+
+**Harness.** The daemon ends a broken stream with `PeerFailed` for the subscription's own request (`authority_driver.rs`, `spawn_subscription`); the sim's `Bus::detach` did not. Tried: the bus fails a detached holder's streams the same way (patch kept, not landed). It closes 1278 on its own, but it re-rolls most seeds and the pins: 12 of the 18 pin drifts below, and the harness-only cells are no better than the base (flex-tight 30 against 29, flex-backup 1 against 0, total 36 against 35; 942, R6's pin seed, and flex-backup 348 start failing). Not landed. A crashed (not cleanly closed) daemon peer is noticed late: a request unanswered 3 s (`PROBE_WINDOW`) closes the connection, a restart 2 s (`RESTART_PROBE_WINDOW`), else the path idle timeout 5 s or the connection's 30 s; the stream watchdog is 3.5 s. So the product rule is not a sim artefact: a request's outage is usually the first signal.
+
+Cells (release sim, base `48bc9fa0`, plain arm, seeds 0..3999, `SWEEP-FAIL ` lines counted), fix / base:
+
+| label | core only (landed) | harness only | both |
+|---|--:|--:|--:|
+| `flex-tight+unsettled` | 22 / 29 | 30 / 29 | 28 / 29 |
+| `flex-crash+unsettled` | 6 / 6 | 5 / 6 | 6 / 6 |
+| `flex-backup+unsettled` | 0 / 0 | 1 / 0 | 0 / 0 |
+| `flex`, `flex-taker-ahead`, `flex-promiser-restart-step-forward`, `flex-zero` | 0 / 0 | 0 / 0 | 0 / 0 |
+| total | 28 / 35 | 36 / 35 | 34 / 35 |
+
+The prototype's flex-crash worsening (7 to 10) is gone: no cell is worse with the narrowed rule. Core only fixes 1278 and closes 20 base seeds (259, 1096, 1278, 1422, 1638, 1691, 2331, 2472, 2615, 2653, 2711, 2787, 2855, 2961, 3668, 3777, 3949, 3965 of flex-tight; 1673, 3170 of flex-crash); 13 fix-only seeds (flex-tight 685, 736, 779, 976, 978, 1859, 2049, 2188, 2462, 3393, 3421; flex-crash 360, 1933).
+
+Attribution of the 13 fix-only seeds (replayed on both trees with the stream debug log; the first line that differs from the base run is a `holder unreachable` drop at t 950 to 1250 in all 13: the early restart of the run, where the rule drops a silent subscription and the schedule diverges from there). Signatures: I4 Root(n) or LeasePath for the 12 seeds with a requester (the base's own two classes), and `member_copies_drained` for 1859 (the class of the old 2961). The rule's own chain (M4: a `holder unreachable` drop of the failing rid's requester followed by a `refused` resubscribe on its path) is in none of them: in 10 of the 12 the requester node has no such drop within 4 s before the failing window (2188, 3393 and 685 have an ordinary `refused` with no rule drop before it), 1859's only drop of its node is the early one, and in 1933 (6445, 350 ms before) and 978 (3953) the drop is followed by `transport` failures of a down holder, not refusals. So they are re-rolls of existing classes, not a new mechanism; this is a divergence-and-chain attribution, not a root cause per seed.
+
+**Re-pins and ceilings.** The rule re-rolls every schedule that has the early restart of a run, so seed-pinned sim tests drifted (the sim suite failed 15 tests on the first tree; none was a product failure). Each is re-seeded with `find_r4_repin_seeds` (`R4_PIN=<pin>`: the test's own per-seed body and asserts, on the final tree); no assertion is weakened:
+
+| pin | old, new | evidence |
+|---|---|---|
+| `a_credited_arrival_cap_splits_on_the_strict_side` | 120, 240 | credited run fails `close-to-open violated`, the skewed run is clean |
+| `a_late_renewal_against_a_stale_mirror_...` | 20, 14; 234, 76 | real run clean, naive run violates after a late renewal (20 now fails `member_copies_drained`, the 2961 class) |
+| `a_root_that_ignores_touched_fails_sticky_ttl` | 4, 5 | fails under the knob, clean with the rule |
+| `fx3_settle_and_drop_held_agree_at_the_c5_boundary` | 1635, 47 | rule (c) fires on the plain `Held` path (`releasing` 0); fail-before is reach only |
+| `long_delegated_settle_is_not_bounced_...` | 126, 863 | `settles_not_redirected_unheard` 1 |
+| `epoch_hold_answer_lost_in_flight_...` | 231, 364 to 272, 798 | one answer lost, nudges and a taken re-offer, all checks pass |
+| `regression_a_grant_handed_back_during_a_release_is_renewed` | tight 1936, 1191 | a release waited, a grant handed back, none lost or fenced |
+| `regression_a_release_in_doubt_waits_and_asks_the_peers` | 1452, 2452, 4012 to 1558, 1754, 2052 | unresolved release, a renewal, no unsettled EIO left |
+| `a_requester_reroutes_its_inbox_op_when_the_link_comes_back` | 282, 1505 to 3982, 61 | 3982 reroutes 2 ops and passes; with the `inbox_reroute_if_linked` call removed it fails I4 (the fail-before; the only one of 0..5,999 that is clean with the reroute) |
+| `a_settle_waiting_for_a_generations_outwait_...` | 15798, 618 | a settle is held (2); with the hold removed no seed of 0..79,999 fails I4 now, so the fail-before is the two `core::tests` of the hold |
+| `regression_every_inbox_batch_of_a_rid_is_withdrawn` | 25521, 16329 | multi-batch withdrawals 2, converged |
+| `m03_a_reachable_sequencers_requester_is_not_isolated` | 259, 449 | the plain run tells an EIO with a sequencer reachable, `+unsettled` fails with it; 449 is in the accepted class F |
+| `root_group_by_epoch_*` (two tests, one table) | `backup-reconfig-doubt` 880 and `strict-isolated-reader-beats` 870 to `locks-core-stall-backup-beats` 2012 and 3516 | an answer judged by its epoch's group under `+commit`; `+acks-unpersisted` fails I1 as before (no seed of the first two labels in 0..19,999 qualifies now) |
+| `locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle` | 7927, 81379 | no control seed: of 0..80,000 plain and slow lease reads only plain 81379 fails `held write` without the release settle and passes with it |
+
+m03 ceilings (`m03_the_configurations_at_zero_violations_stay_there`, seeds 0..99, measured on the base and on the fix): only `flex-crash` held-behind-lost-chunk moves, 61 to 58 (the entry 56 to 53, margin included); `locks-unlinked-delegated-blips+unsettled` allowed 1 to 0 (its entry is already 0); the rest are equal. `long-delegated-late-answers` goes from 0 to 1 violation (seed 63, I4 `Root(2)`, requester node 3 with no rule drop on it in the window: a re-roll; the entry stays on its margin). No ceiling went up.
+
+`locks-writer-hold-delegated-unsettled` seeds 20,000..59,999 (plain, the label of the pin above): `mutual exclusion violated ... held write` with the release settle on fails 1 seed on the base (24342) and 2 on the fix (41931, 59476): the same rare class re-rolled, no seed of it in both.
+
+**Exit state.** With R4: 259, 1096 and 1278 pass now; 1638 is accepted as class F. The 13 fix-only seeds are re-rolls of existing I4 classes (`Root(n)`, `LeasePath`), plus `member_copies_drained` for 1859, which matches the known 2961 class.
+
+Gate (standard, explicit SHA, logs under the hand-back): fmt, clippy -D warnings, lib tests debug and release, the sim suite (0 failed, the 15 drifted pins and the 1278 pin pass), the determinism gate (300), harness lib, build and smoke. The first gate on the tree before the finder was rustfmt-clean failed fmt only (the finder's formatting); every other step passed. The head that carries this section is the gated one.
