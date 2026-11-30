@@ -681,9 +681,12 @@ fn a_held_read_is_refused_after_the_span_never_answered() {
 #[test]
 fn a_row_the_namespace_already_has_does_not_hold_its_readers() {
     let meta = Meta::open_in_memory().unwrap();
-    let r = create("data", ino(1), 10);
-    apply_rows(&meta, 1, 1, 2, &[1, 2], &[r.clone(), completed(rid(1))]);
+    // The successor journaled the re-shipped row itself: its outcome is at
+    // the journal's own seq, not the log's (position 0), so a copy is kept.
+    holder_create(&meta, RowCommit::ROOT_GROUP, "data", 1, 1);
     assert!(meta.lookup(ROOT_INO, "data").unwrap().is_some());
+    assert!(!meta.outcome_from_log(rid(1)).unwrap());
+    let r = create("data", ino(1), 10);
     let row = mtx(1, 2, RowCommit::ROOT_GROUP, vec![r, completed(rid(1))]);
     meta.member_copy_put_rows(1, 1, &[row]).unwrap();
     assert!(meta.member_copy_carries(rid(1)).unwrap());
@@ -1200,9 +1203,11 @@ fn a_rebuild_drops_the_member_rows_its_log_re_shipped() {
         .unwrap();
     let (_, rows) = meta.member_copy_rows(1).unwrap().expect("one row is left");
     assert_eq!(
-        rows.iter().map(|r| r.tx.first).collect::<Vec<_>>(),
-        [5],
-        "the re-shipped row left, the other stays"
+        rows.iter()
+            .map(|r| (r.tx.first, !r.tx.records.is_empty()))
+            .collect::<Vec<_>>(),
+        [(4, false), (5, true)],
+        "the re-shipped row is a span below the other, which stays"
     );
     let reship = vec![
         LogRecord::TailOf { epoch: 1, jseq: 5 },
@@ -2385,11 +2390,12 @@ fn a_rebuild_drops_the_fillers_below_the_rows_it_drops() {
     assert!(meta.read_holds().is_empty(), "{:?}", meta.read_holds());
 }
 
-/// S5 (c): a filler the log settles (a re-ship names a row at or above it)
-/// is refused, and the copy still starts at the next row and stays
-/// contiguous from there.
+/// S5 (c): fillers below a row with records that stays are kept whatever the
+/// log named (the copy stays contiguous to that row, D6); one with no such row
+/// above it is refused (copyleak: the highest identity named no longer
+/// decides a row with records, so a hole below one must not leave a gap).
 #[test]
-fn a_filler_the_log_settles_is_refused_and_the_copy_stays_contiguous() {
+fn a_filler_the_log_settles_is_refused_only_when_no_row_stays_above_it() {
     let meta = Meta::open_in_memory().unwrap();
     // A re-ship of epoch 1's rows through 2 reached the log.
     reship_of(&meta, 1, 2, create("q", ino(2), 11));
@@ -2402,7 +2408,23 @@ fn a_filler_the_log_settles_is_refused_and_the_copy_stays_contiguous() {
             mtx(4, 4, RowCommit::ROOT_GROUP, vec![create("r", ino(3), 12)]),
         ],
     );
-    assert_eq!(shape(&meta, 1), [(3, 3, false), (4, 4, true)]);
+    assert_eq!(
+        shape(&meta, 1),
+        [(1, 1, false), (2, 2, false), (3, 3, false), (4, 4, true)]
+    );
+    let meta = Meta::open_in_memory().unwrap();
+    reship_of(&meta, 1, 2, create("q", ino(2), 11));
+    put(
+        &meta,
+        &[
+            mtx(1, 1, RowCommit::ROOT_GROUP, Vec::new()),
+            mtx(2, 2, RowCommit::ROOT_GROUP, Vec::new()),
+        ],
+    );
+    assert!(meta
+        .member_copy_rows(1)
+        .unwrap()
+        .is_none_or(|(_, r)| r.is_empty()));
 }
 
 /// SH1 (a): a rebuild whose log carries one row leaves the filler below a row
@@ -2464,4 +2486,496 @@ fn an_abandon_keeps_the_holes_below_the_last_kept_row_and_drops_those_above() {
         shape(&meta, 1),
         [(1, 1, false), (2, 2, true), (3, 3, false), (4, 4, true)]
     );
+}
+
+// ------------------------------------------------ copyleak: level coverage
+
+fn exists(r: Rid) -> LogRecord {
+    LogRecord::Refused {
+        rid: r,
+        code: constellation_types::Code::Exists,
+    }
+}
+
+/// The member copy of epoch 1 as the `first` seqs of its rows with records.
+fn kept(meta: &Meta) -> Vec<u64> {
+    meta.member_copy_rows(1)
+        .unwrap()
+        .map(|(_, rows)| {
+            rows.iter()
+                .filter(|r| !r.tx.records.is_empty())
+                .map(|r| r.tx.first)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Cause A (1859): the successor's re-ship was installed ahead of the log
+/// before this node's backup tail became a member copy; the log segment that
+/// carries it skips the installed rows, and its `TailOf` was filtered with
+/// them, so nothing named the copy. Fails before: the copy stayed for good.
+#[test]
+fn a_reship_installed_ahead_still_retires_a_copy_made_after_the_install() {
+    let meta = Meta::open_in_memory().unwrap();
+    let body = vec![create("a", ino(1), 10), completed(rid(1))];
+    let mut reship = vec![LogRecord::TailOf { epoch: 1, jseq: 1 }];
+    reship.extend(body.iter().cloned());
+    streamed(&meta, 2, 1, 3, &reship);
+    put(&meta, &[mtx(1, 2, RowCommit::ROOT_GROUP, body)]);
+    assert_eq!(kept(&meta), [1], "the copy exists before the log has it");
+    // Nothing is dropped by the install alone (it is not the log).
+    apply_rows(&meta, 1, 2, 3, &[1, 2, 3], &reship);
+    assert_eq!(meta.member_copy(1).unwrap(), None);
+    assert!(meta.read_holds().is_empty(), "{:?}", meta.read_holds());
+}
+
+/// Cause B (607): a row the claimed tail never held (a refusal nobody
+/// answered) lies below the identity the re-ship named. It stays while its
+/// rid has no outcome in the log, and goes when the log decides the rid.
+#[test]
+fn a_row_the_log_decided_goes_though_no_reship_named_it() {
+    let meta = Meta::open_in_memory().unwrap();
+    put(
+        &meta,
+        &[
+            mtx(1, 1, RowCommit::ROOT_GROUP, vec![exists(rid(1))]),
+            mtx(
+                2,
+                3,
+                RowCommit::ROOT_GROUP,
+                vec![create("b", ino(2), 11), completed(rid(2))],
+            ),
+        ],
+    );
+    let marker = vec![LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 3,
+    }];
+    meta.apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
+        .unwrap();
+    let reship = vec![
+        LogRecord::TailOf { epoch: 1, jseq: 2 },
+        create("b", ino(2), 11),
+        completed(rid(2)),
+    ];
+    apply_rows(&meta, 2, 2, 3, &[1, 2, 3], &reship);
+    // (The identity named is above the refusal, whose rid the log has not
+    // decided: it stays.)
+    assert_eq!(kept(&meta), [1]);
+    apply_rows(&meta, 3, 2, 4, &[4], &[exists(rid(1))]);
+    assert_eq!(meta.member_copy(1).unwrap(), None);
+    assert!(meta.member_copy_epochs().unwrap().is_empty());
+}
+
+fn out_of_order_rows() -> (
+    Vec<LogRecord>,
+    Vec<LogRecord>,
+    Vec<LogRecord>,
+    Vec<LogRecord>,
+) {
+    let a = vec![create("a", ino(1), 10), completed(rid(1))];
+    let b = vec![create("b", ino(2), 11), completed(rid(2))];
+    let mut named_a = vec![LogRecord::TailOf { epoch: 1, jseq: 1 }];
+    named_a.extend(a.iter().cloned());
+    let mut named_b = vec![LogRecord::TailOf { epoch: 1, jseq: 2 }];
+    named_b.extend(b.iter().cloned());
+    (a, b, named_a, named_b)
+}
+
+/// MUST-2 (the decisive negative): a re-ship is journaled in order but ships
+/// in no order, so the log may name `(1, 2)` while `(1, 1)` (a row whose
+/// upload is pending) is not in it. The copy of the acknowledged row 1 is
+/// the last one but the successor's: it stays, and only its own identity
+/// retires it. (`member_copy.rs`'s `a_covered_hole_goes_with_the_last_row_above_it`
+/// is the same on the other side: row 1 stays when `(1, 3)` is named.)
+#[test]
+fn an_out_of_order_reship_keeps_the_copy_of_the_lower_identity() {
+    let (_, _, named_a, named_b) = out_of_order_rows();
+    let meta = Meta::open_in_memory().unwrap();
+    let keys = deposed_with_two_rows(&meta);
+    assert_eq!(meta.read_hold_stats().holds, 2);
+    apply_rows(&meta, 1, 2, 3, &[3, 4, 5], &named_b);
+    assert_eq!(kept(&meta), [1], "row 2 is carried, row 1 is not");
+    assert!(meta.member_copy_touches(&keys[0]), "its hold stays");
+    assert!(!meta.member_copy_touches(&keys[1]));
+    apply_rows(&meta, 2, 2, 6, &[6, 7, 8], &named_a);
+    assert_eq!(meta.member_copy(1).unwrap(), None);
+    assert!(meta.read_holds().is_empty(), "{:?}", meta.read_holds());
+}
+
+/// ... at put time: the copy is made after the out-of-order segment.
+/// (Fails before: the put refused the row, the highest identity named being
+/// above it.)
+#[test]
+fn a_copy_made_after_an_out_of_order_reship_is_kept() {
+    let (a, _, _, named_b) = out_of_order_rows();
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 3, &[3, 4, 5], &named_b);
+    put(&meta, &[mtx(1, 1, RowCommit::ROOT_GROUP, a)]);
+    assert_eq!(kept(&meta), [1]);
+}
+
+/// A copy made after the log named its own identity is not kept (the fact
+/// is the identity's, so the exact test holds at put time as well).
+#[test]
+fn a_copy_made_after_the_log_named_its_identity_is_not_kept() {
+    let (_, b, _, named_b) = out_of_order_rows();
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 3, &[3, 4, 5], &named_b);
+    put(&meta, &[mtx(2, 2, RowCommit::ROOT_GROUP, b)]);
+    assert!(kept(&meta).is_empty(), "{:?}", kept(&meta));
+}
+
+/// ... and at a rebuild whose log names `(1, 2)` only. (Fails before: the
+/// rebuild dropped the only copy of row 1.)
+#[test]
+fn a_rebuild_whose_log_names_a_higher_identity_keeps_the_copy() {
+    let (a, _, _, named_b) = out_of_order_rows();
+    let meta = Meta::open_in_memory().unwrap();
+    put(&meta, &[mtx(1, 1, RowCommit::ROOT_GROUP, a)]);
+    let side = Meta::open_in_memory().unwrap();
+    apply_rows(&side, 1, 2, 3, &[3, 4, 5], &named_b);
+    meta.replace_ns_from_rebuilt(&side, &Default::default())
+        .unwrap();
+    assert_eq!(kept(&meta), [1]);
+}
+
+/// A gated row with records, below a named identity, whose rid the log has
+/// not decided stays (T2's refusal counterpart, S4d); a rid this node's own
+/// journal completed (position of its own seq, not the log's) is not the
+/// log's outcome either.
+#[test]
+fn an_own_unshipped_outcome_is_not_the_logs() {
+    let meta = Meta::open_in_memory().unwrap();
+    holder_create(&meta, RowCommit::ROOT_GROUP, "own", 7, 1);
+    assert!(!meta.outcome_from_log(rid(1)).unwrap());
+    put(
+        &meta,
+        &[mtx(
+            1,
+            2,
+            RowCommit::ROOT_GROUP,
+            vec![create("own", ino(7), 10), completed(rid(1))],
+        )],
+    );
+    let named = vec![
+        LogRecord::TailOf { epoch: 1, jseq: 5 },
+        create("z", ino(9), 12),
+        completed(rid(9)),
+    ];
+    apply_rows(&meta, 1, 2, 2, &[1, 2, 3], &named);
+    assert_eq!(kept(&meta), [1]);
+}
+
+/// The level rule by the applied position of the copy's own epoch: a copy
+/// put after the epoch's segments passed it (nothing said so at put time) is
+/// dropped by the next segment, whatever it carries.
+#[test]
+fn a_copy_the_own_epochs_log_passed_is_dropped_by_the_next_segment() {
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 1, 3, &[3], &[create("x", ino(8), 13)]);
+    put(
+        &meta,
+        &[mtx(
+            3,
+            3,
+            RowCommit::ROOT_GROUP,
+            vec![create("c", ino(3), 12), completed(rid(3))],
+        )],
+    );
+    assert_eq!(kept(&meta), [3]);
+    apply_rows(&meta, 2, 1, 0, &[], &[]);
+    assert_eq!(meta.member_copy(1).unwrap(), None);
+}
+
+/// F1 with an installed-ahead marker: the rules that read a marker run for
+/// it too (a row past `through` goes).
+#[test]
+fn an_installed_ahead_marker_still_runs_the_marker_rules() {
+    let meta = Meta::open_in_memory().unwrap();
+    let marker = vec![LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 1,
+    }];
+    streamed(&meta, 2, 1, 1, &marker);
+    put(
+        &meta,
+        &[
+            mtx(
+                1,
+                1,
+                RowCommit::ROOT_GROUP,
+                vec![create("a", ino(1), 10), completed(rid(1))],
+            ),
+            mtx(
+                2,
+                2,
+                RowCommit::ROOT_GROUP,
+                vec![create("b", ino(2), 11), completed(rid(2))],
+            ),
+        ],
+    );
+    apply_rows(&meta, 1, 2, 1, &[1], &marker);
+    assert_eq!(kept(&meta), [1], "the row past through is dropped");
+}
+
+/// An epoch the segment abandons keeps the abandon rules even for a row the
+/// log decided in that same segment: not queued (its rid is the log's), and
+/// not counted as carried by a re-ship.
+#[test]
+fn an_abandoned_epochs_decided_row_is_not_counted_as_carried() {
+    let meta = Meta::open_in_memory().unwrap();
+    put(
+        &meta,
+        &[mtx(
+            1,
+            1,
+            RowCommit::ROOT_GROUP,
+            vec![create("a", ino(1), 10), completed(rid(1))],
+        )],
+    );
+    let seg = vec![
+        LogRecord::GroupAbandoned {
+            epoch: 1,
+            gen: 0,
+            through_known: 0,
+        },
+        completed(rid(1)),
+    ];
+    let applied = apply_seg(&meta, 1, 2, 0, &[], &seg);
+    assert_eq!(applied.member.retired, 0);
+    assert_eq!(applied.member.abandoned, 0);
+    assert_eq!(meta.member_copy(1).unwrap(), None);
+    assert!(meta.pending_replays().unwrap().is_empty());
+}
+
+fn apply_seg(
+    meta: &Meta,
+    seq: u64,
+    epoch: u64,
+    through: u64,
+    rows: &[u64],
+    recs: &[LogRecord],
+) -> constellation_meta::SegmentApplied {
+    meta.apply_segment_rows(seq, epoch, through, rows, &[], recs, &TouchSet::default())
+        .unwrap()
+}
+
+/// MUST-1 (Opus): a hole at or below the highest identity the log named stays
+/// while a row with records stays above it, at put time and at a rebuild, so
+/// the copy is contiguous and `backup_acked` reaches the acknowledged rows
+/// past it; one with no such row above it is refused. (Fails before: the
+/// holes were refused and the copy was {2, 4}.)
+#[test]
+fn a_hole_below_a_row_that_stays_is_kept_at_put_and_at_rebuild() {
+    let (a, b, _, _) = out_of_order_rows();
+    let named_5 = vec![
+        LogRecord::TailOf { epoch: 1, jseq: 5 },
+        create("z", ino(9), 12),
+        completed(rid(9)),
+    ];
+    let rows = |a: &[LogRecord], b: &[LogRecord]| {
+        vec![
+            mtx(1, 1, RowCommit::ROOT_GROUP, Vec::new()),
+            mtx(2, 2, RowCommit::ROOT_GROUP, a.to_vec()),
+            mtx(3, 3, RowCommit::ROOT_GROUP, Vec::new()),
+            mtx(4, 4, RowCommit::ROOT_GROUP, b.to_vec()),
+            mtx(5, 5, RowCommit::ROOT_GROUP, Vec::new()),
+        ]
+    };
+    let want = [(1, 1, false), (2, 2, true), (3, 3, false), (4, 4, true)];
+    // put time
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 3, &[3, 4, 5], &named_5);
+    put(&meta, &rows(&a, &b));
+    assert_eq!(shape(&meta, 1), want, "put");
+    // rebuild
+    let meta = Meta::open_in_memory().unwrap();
+    put(&meta, &rows(&a, &b));
+    let side = Meta::open_in_memory().unwrap();
+    apply_rows(&side, 1, 2, 3, &[3, 4, 5], &named_5);
+    meta.replace_ns_from_rebuilt(&side, &Default::default())
+        .unwrap();
+    assert_eq!(shape(&meta, 1), want, "rebuild");
+}
+
+/// S1 (Opus): an adopted transaction decides one rid. A second outcome, or
+/// one of another rid, would stay at position 0 ("the log's") with no log
+/// behind it, so it is refused before anything is journaled.
+#[test]
+fn an_adopted_transaction_with_a_stray_outcome_is_refused() {
+    let meta = Meta::open_in_memory().unwrap();
+    let two = [
+        create("a", ino(1), 10),
+        completed(rid(1)),
+        completed(rid(2)),
+    ];
+    assert!(meta.apply_adopted_records(&two, Some(rid(1))).is_err());
+    let other = [create("b", ino(2), 11), completed(rid(3))];
+    assert!(meta.apply_adopted_records(&other, Some(rid(1))).is_err());
+    assert!(meta.lookup(ROOT_INO, "a").unwrap().is_none());
+    assert!(!meta.outcome_from_log(rid(2)).unwrap());
+    let ok = [create("c", ino(3), 12), completed(rid(4))];
+    meta.apply_adopted_records(&ok, Some(rid(4))).unwrap();
+    assert!(
+        !meta.outcome_from_log(rid(4)).unwrap(),
+        "stamped at its own seq"
+    );
+}
+
+/// S2a (Opus): the F1 note side. A marker installed ahead of the log, then
+/// applied: its `TailFollowsThrough` is noted from the unfiltered records, so
+/// a copy made afterwards past `through` is refused at put time.
+#[test]
+fn an_installed_ahead_markers_through_is_noted_for_a_later_copy() {
+    let meta = Meta::open_in_memory().unwrap();
+    let marker = vec![LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 1,
+    }];
+    streamed(&meta, 2, 1, 1, &marker);
+    apply_rows(&meta, 1, 2, 1, &[1], &marker);
+    let row = |n: u64| {
+        mtx(
+            n,
+            n,
+            RowCommit::ROOT_GROUP,
+            vec![create(&format!("f{n}"), ino(n), 10), completed(rid(n))],
+        )
+    };
+    put(&meta, &[row(1), row(2)]);
+    assert_eq!(kept(&meta), [1], "row 2 is past through");
+}
+
+/// S2b (Opus): a re-ship with no outcome record, installed ahead and then
+/// applied, is named for a copy made afterwards.
+#[test]
+fn an_installed_ahead_reship_without_an_outcome_is_named_for_a_later_copy() {
+    let meta = Meta::open_in_memory().unwrap();
+    let reship = vec![
+        LogRecord::TailOf { epoch: 1, jseq: 3 },
+        create("c", ino(3), 12),
+    ];
+    streamed(&meta, 2, 1, 2, &reship);
+    apply_rows(&meta, 1, 2, 2, &[1, 2], &reship);
+    put(
+        &meta,
+        &[mtx(
+            3,
+            3,
+            RowCommit::ROOT_GROUP,
+            vec![create("c", ino(3), 12)],
+        )],
+    );
+    assert!(kept(&meta).is_empty(), "{:?}", kept(&meta));
+}
+
+/// S6c (Opus): an installed-ahead `TailFollows` is seen by rule 4 (an archive
+/// row of the named epoch stays for its re-ship), and an installed-ahead
+/// `GroupAbandoned` queues the copy exactly once, also when the segment is
+/// applied again.
+#[test]
+fn installed_ahead_markers_run_rules_four_and_the_abandon() {
+    let meta = Meta::open_in_memory().unwrap();
+    let body = vec![create("a", ino(1), 10), completed(rid(1))];
+    let marker = vec![LogRecord::TailFollows { prev_epoch: 1 }];
+    streamed(&meta, 2, 1, 1, &marker);
+    put(&meta, &[mtx(1, 1, RowCommit::ARCHIVE, body.clone())]);
+    apply_rows(&meta, 1, 2, 1, &[1], &marker);
+    assert_eq!(kept(&meta), [1], "a named tail keeps the archive row");
+
+    let meta = Meta::open_in_memory().unwrap();
+    let mut row = mtx(1, 1, RowCommit::ROOT_GROUP, body);
+    row.rid = Some(rid(1));
+    row.op = Some(create_op("a", ino(1)));
+    put(&meta, &[row]);
+    let abandon = vec![LogRecord::GroupAbandoned {
+        epoch: 1,
+        gen: 0,
+        through_known: 0,
+    }];
+    streamed(&meta, 2, 1, 1, &abandon);
+    let applied = apply_seg(&meta, 1, 2, 1, &[1], &abandon);
+    assert_eq!(applied.member.abandoned, 1);
+    apply_seg(&meta, 1, 2, 1, &[1], &abandon);
+    assert_eq!(meta.pending_replays().unwrap().len(), 1);
+}
+
+/// S6e (Opus): across a restart the fact is present if and only if the copy
+/// is gone (one transaction).
+#[test]
+fn the_fact_and_the_dropped_copy_survive_a_restart_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let body = vec![create("a", ino(1), 10)];
+    let named = {
+        let mut v = vec![LogRecord::TailOf { epoch: 1, jseq: 1 }];
+        v.extend(body.iter().cloned());
+        v
+    };
+    {
+        let meta = Meta::open(&db).unwrap();
+        put(&meta, &[mtx(1, 1, RowCommit::ROOT_GROUP, body.clone())]);
+        apply_rows(&meta, 1, 2, 2, &[1, 2], &named);
+        assert!(kept(&meta).is_empty());
+        meta.close().unwrap();
+    }
+    let meta = Meta::open(&db).unwrap();
+    assert!(kept(&meta).is_empty());
+    put(&meta, &[mtx(1, 1, RowCommit::ROOT_GROUP, body)]);
+    assert!(kept(&meta).is_empty(), "the fact is still there");
+}
+
+/// R-MUST-1 (Opus): a single row in the middle of the copy that the log
+/// carries by its identity, or by its rid's outcome, is a span, not a gap: the
+/// copy stays {1 rec, 2 hole, 3 rec}, contiguous for `backup_acked`, at put
+/// time and at a rebuild. (Fails before: the copy was {1, 3}.)
+#[test]
+fn a_carried_row_in_the_middle_of_the_copy_stays_a_span() {
+    let body = |n: u64| vec![create(&format!("f{n}"), ino(n), 10), completed(rid(n))];
+    let rows = || -> Vec<_> {
+        (1..=3)
+            .map(|n| mtx(n, n, RowCommit::ROOT_GROUP, body(n)))
+            .collect()
+    };
+    let want = [(1, 1, true), (2, 2, false), (3, 3, true)];
+    let mut named = vec![LogRecord::TailOf { epoch: 1, jseq: 2 }];
+    named.extend(body(2));
+    // by identity: put after the segment
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 3, &[4, 5, 6], &named);
+    put(&meta, &rows());
+    assert_eq!(shape(&meta, 1), want, "identity, put");
+    // by identity: rebuild
+    let meta = Meta::open_in_memory().unwrap();
+    put(&meta, &rows());
+    let side = Meta::open_in_memory().unwrap();
+    apply_rows(&side, 1, 2, 3, &[4, 5, 6], &named);
+    meta.replace_ns_from_rebuilt(&side, &Default::default())
+        .unwrap();
+    assert_eq!(shape(&meta, 1), want, "identity, rebuild");
+    // by the log's outcome for its rid (no identity named)
+    let decided = vec![completed(rid(2))];
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 1, &[4], &decided);
+    put(&meta, &rows());
+    assert_eq!(shape(&meta, 1), want, "outcome, put");
+    let meta = Meta::open_in_memory().unwrap();
+    put(&meta, &rows());
+    let side = Meta::open_in_memory().unwrap();
+    apply_rows(&side, 1, 2, 1, &[4], &decided);
+    meta.replace_ns_from_rebuilt(&side, &Default::default())
+        .unwrap();
+    assert_eq!(shape(&meta, 1), want, "outcome, rebuild");
+    // with no row with records above it, the span goes
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 3, &[4, 5, 6], &named);
+    put(&meta, &rows()[..2]);
+    assert_eq!(shape(&meta, 1), [(1, 1, true)], "nothing above");
+    // ... also when only the log's outcome carried the row (no identity
+    // named, so the highest identity passed nothing)
+    let meta = Meta::open_in_memory().unwrap();
+    apply_rows(&meta, 1, 2, 1, &[4], &decided);
+    put(&meta, &rows()[..2]);
+    assert_eq!(shape(&meta, 1), [(1, 1, true)], "nothing above, by outcome");
 }

@@ -26598,3 +26598,20 @@ fn r4_root_group(label: &str, seed: u64, acks: bool) -> Result<String, String> {
     }
     Ok(format!("judged {}", r.root_group_by_epoch_config))
 }
+
+/// copyleak: two member copies that outlived the log's carrying of their
+/// rows, with `member_copies_drained` strict. `flex-tight+unsettled` 1859: the
+/// successor's re-ship was installed ahead of the log before the node's backup
+/// tail became a member copy, so the segment's `TailOf` was filtered with the
+/// installed rows. `locks-late-stale-mirror` 607: a refusal nobody answered
+/// below the identity the re-ship named, decided again by the successor.
+/// (Both fail before on f5065ffd.)
+#[test]
+fn member_copies_drain_when_the_log_carries_their_rows() {
+    for (label, seed) in [
+        ("flex-tight+unsettled", 1859),
+        ("locks-late-stale-mirror", 607),
+    ] {
+        run_seed(seed, label_config(label)).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+    }
+}
