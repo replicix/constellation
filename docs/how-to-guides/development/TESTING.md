@@ -3695,6 +3695,19 @@ the doubt lapse (`locks_writer_hold_delegated_doubt_lapses_the_grant`).
 Its released twin cannot fail here through a row release, because a pinned
 commit ends at the node's next store write; a rowless release has no row to
 order it, and is covered by the settle above. The release decision is pinned in core tests.
+
+The held-write landing check skips, and counts, a landing past an end the root
+set by itself that was never answered `Accepted` and whose rid is not in the
+log (`LockCounters::held_landings_voided`, and of them
+`held_violations_voided`, which the pins assert; ADR-71). Seed 2578 and its
+successor 4992 were that artefact, so no seed of the label fails without the
+renewal settle under the production head clock any more: the settle's failing
+control is the own-clock label alone (`deleg_head_at_own_clock`, seeds 2332 and
+1908 and the unclocked 3332, 3777 and 4522), and the sim does not prove the
+settle under the production clock. The release-settle control (seed 81379
+without `settle_tagged_writes_at_release`) is a proxy: its held write is also
+never acknowledged (no delegate answers from its own disk alone), so it
+witnesses the reported-cut miss of ADR-25 F1, not an observed loss.
 `locks-core-stall-backup-long-beats` and its neighbours (plan 41 D3,
 `a_backed_lock_root_stuck_in_a_step_keeps_its_own_grants`,
 `a_probe_that_ignores_what_it_reads_is_caught`): the lease holder of a backed
