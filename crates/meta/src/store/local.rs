@@ -2526,6 +2526,26 @@ impl Meta {
         how: Journaled,
     ) -> Result<JournaledTx, MetaError> {
         let adopted = matches!(how, Journaled::Adopted | Journaled::Tail);
+        if how == Journaled::Adopted {
+            // An adopted transaction decides one rid, the one this node's
+            // journal re-stamps (`completed` at its own seq). Applying the
+            // records writes every outcome at position 0, "the log's"
+            // (`member::row_in_applied_log_tx` trusts that): a second
+            // outcome, or one of another rid, would stay there with no log
+            // behind it. Refused, nothing journaled. (A transaction with a
+            // `Completed` and no rid is not refused: the requeue of a rolled
+            // back drop runs it, and its rid is armed by the journal.)
+            let mut outcomes = records.iter().filter_map(|r| match r {
+                LogRecord::Completed { rid } | LogRecord::Refused { rid, .. } => Some(*rid),
+                _ => None,
+            });
+            let first = outcomes.next();
+            if outcomes.next().is_some() || first.zip(rid).is_some_and(|(o, r)| o != r) {
+                return Err(MetaError::Invalid(
+                    "an adopted transaction carries an outcome besides its rid's".into(),
+                ));
+            }
+        }
         // ADR-59 part B (D2): a replay or an adoption of a re-shipped row whose
         // `TailOf` identity a `DropHeld` of the log retired (the drop rolled it
         // back and this is its redo, or the record came after it was queued)

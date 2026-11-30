@@ -2298,7 +2298,8 @@ fn strand_local_tx(
         // (A shipped row is not a `Local` entry at the gate; if the log
         // carries it all the same it is covered, and not kept either.)
         debug_assert!(
-            !super::member::log_carries_tx(&*tx, meta, row.epoch, (row.epoch, first), row.last)?,
+            !super::member::log_passed_tx(&*tx, meta, row.epoch, row.last)?
+                && !super::member::log_named_tx(&*tx, meta, (row.epoch, first))?,
             "the takeover gate strands an own row the log carries"
         );
         return Ok(Stranding::ArchiveDropped);
@@ -4503,7 +4504,14 @@ pub(crate) fn reset_for_rebuilt_ns_tx(
                     epoch, ident, last, ..
                 } => {
                     rebuilt_pos.is_some_and(|p| p.epoch == epoch && p.jseq >= last)
-                        || super::member::log_carries_tx(&*tx, meta, epoch, ident, last)?
+                        || super::member::log_carries_tx(
+                            &*tx,
+                            meta,
+                            epoch,
+                            ident,
+                            last,
+                            &row.records,
+                        )?
                 }
                 _ => false,
             };
@@ -6350,6 +6358,9 @@ impl Meta {
             .map(|(r, _)| *r)
             .collect();
         skipped_rows.extend(own_rows.keys().filter(|r| !own_rolled_back.contains(r)));
+        // What the log says of the epochs' tails (the member copies' facts)
+        // is in every record of the segment, installed ahead or not.
+        let all_records = records;
         let filtered: Vec<LogRecord>;
         let records: &[LogRecord] = if skipped_rows.is_empty() {
             records
@@ -6585,7 +6596,7 @@ impl Meta {
         }
         // Plan 43 C1-4: what the log delivered tells the member copies
         // (coverage, `TailFollowsThrough`, an abandon, a newer marker).
-        super::member::note_log_tail_tx(&mut tx, self, epoch, records, prev_applied)?;
+        super::member::note_log_tail_tx(&mut tx, self, epoch, all_records, prev_applied)?;
         self.retire_and_hole_tx(&mut tx, &rolled)?;
         let member = super::member::member_rules_tx(
             &mut tx,
@@ -6594,7 +6605,7 @@ impl Meta {
                 epoch,
                 through,
                 rows,
-                records,
+                records: all_records,
                 first_of_epoch,
                 own: false,
             },

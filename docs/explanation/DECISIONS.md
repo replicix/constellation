@@ -1881,7 +1881,10 @@ queueing them for replay; a backup whose holder's lease moved on to a later
 epoch keeps its tail the same way; a successor keeps the copy of the tail it
 re-ships. A copy leaves only when the log carries the rows' identity (each
 re-shipped transaction opens with `LogRecord::TailOf { epoch, jseq }`, kept
-through any number of re-ships), when a marker's `TailFollowsThrough` says
+through any number of re-ships; judged by that exact identity or by the log's
+own outcome for the row's rid, at every segment, at put time and at a rebuild,
+never by the highest identity named: a tail is re-journaled in order but
+shipped in no order), when a marker's `TailFollowsThrough` says
 the sealer's hold did not reach it (never committed), or, for the rows
 nobody acknowledged, at the first marker of a newer epoch that announces no
 tail of theirs, or, for a `DropHeld` no gate would ship (every claimant's

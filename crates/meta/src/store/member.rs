@@ -30,7 +30,13 @@
 //! 1. **Coverage.** A segment that carries `TailOf { epoch, jseq }` — a
 //!    re-shipped transaction's identity — retires the row `(epoch, jseq)`;
 //!    a segment of the copy's own epoch retires the rows it ships (named by
-//!    its `rows`, or at or below its `through`).
+//!    its `rows`, or at or below its `through`). The same facts are judged
+//!    at every segment, at put time and at a rebuild, whenever the log was
+//!    applied: a copy whose exact identity the log named earlier
+//!    (`member_named`), whose rid the log decided (a `completed` row of
+//!    position 0), or whose epoch's own log passed it, is carried. Never by
+//!    the highest identity named: a tail is re-journaled in order but
+//!    shipped in no order, so a higher identity says nothing of a lower one.
 //! 2. `TailFollowsThrough { prev_epoch, through }`: rows past `through` were
 //!    never committed (the sealer's contiguous hold did not reach them).
 //!    A claim that carries no tail at all (every `TailFollowsThrough` of its
@@ -154,8 +160,10 @@ fn member_info_key(epoch: u64) -> String {
 //   through (the last applied position of the epoch, kept when a segment of
 //   a later epoch is the first applied);
 // - `member_reship:{e}`: the highest journal seq of epoch `e` a re-shipped
-//   transaction named (`TailOf`), in the log (a tail is re-journaled in
-//   order, so everything of the epoch at or below it is carried);
+//   transaction named (`TailOf`), in the log. A maximum, not a watermark: a
+//   tail is re-journaled in order but shipped in no order (a row with a
+//   pending upload ships after the rows behind it), so it says nothing of
+//   a lower identity; it only bounds [`reship_progress_tx`];
 // - `member_through:{e}`: how far the sealer's hold of epoch `e` reached
 //   (`TailFollowsThrough`): a row past it was never committed.
 fn shipped_key(epoch: u64) -> String {
@@ -179,6 +187,19 @@ fn through_key(epoch: u64) -> String {
 //   its gate then counts such a row `tail_done`, the conservative side).
 fn reshipped_key(epoch: u64, jseq: u64) -> String {
     format!("member_reshipped:{epoch}:{jseq}")
+}
+
+// - `member_named:{e}:{j}`: the log carried a transaction that names the
+//   identity `(e, j)` (`TailOf`), whatever its records: the exact fact a copy
+//   of that row is carried by. Written once per identity (a few bytes per
+//   re-shipped transaction, never forgotten, as `retired:`). Unlike
+//   `member_reship` (a maximum) it says nothing of any other identity.
+//   It ignores the transaction's records, as the edge rule (`tail_ids`) always
+//   did: two re-ships of one identity with other records both sit in the log,
+//   which carries the identity either way (`member_reshipped` keeps the
+//   fingerprint only for the claimant's gate, which must tell which one).
+fn named_key(epoch: u64, jseq: u64) -> String {
+    format!("member_named:{epoch}:{jseq}")
 }
 
 /// The value of a `member_reshipped` key that two re-ships of one identity
@@ -330,6 +351,11 @@ pub(crate) fn note_log_tail_tx(
         match rec {
             LogRecord::TailOf { epoch, jseq } => {
                 changed |= kv_raise(tx, meta, &reship_key(*epoch), *jseq)?;
+                let named = named_key(*epoch, *jseq);
+                if kv_get_tx(&*tx, &meta.local, &named)?.is_none() {
+                    kv_set_tx(tx, &meta.local, &named, "1");
+                    changed = true;
+                }
                 changed |= note_reship_tx(tx, meta, (*epoch, *jseq), &records[i + 1..])?;
             }
             LogRecord::TailFollowsThrough {
@@ -348,10 +374,10 @@ pub(crate) fn note_log_tail_tx(
 /// Plan 46 M1.4 step 4 (SHOULD-3): how far a re-ship of `epoch`'s own tail
 /// stands, as `(announced, reached)`: `TailFollowsThrough` said the sealed
 /// prefix reaches journal seq `announced`, and the log carries re-shipped
-/// transactions of the epoch through `reached` (a tail is re-journaled in
-/// order). A copy of a transaction at or below `announced` and past
-/// `reached` is still to be named: a segment that passes it without naming
-/// it is not the last word, the re-ship may span several segments (the
+/// transactions of the epoch through `reached` (the highest named so far). A
+/// copy of a transaction at or below `announced` and past `reached` is still
+/// to be named: a segment that passes it without naming it is not the last
+/// word, the re-ship may span several segments (the
 /// shipper cuts them by count and bytes, and a re-journaled transaction sits
 /// after the old journal's seqs, so the first segment of the re-ship
 /// already passes the old rows). `records` is the segment being applied,
@@ -379,6 +405,39 @@ pub(crate) fn reship_progress_tx(
         }
     }
     Ok((announced, reached))
+}
+
+/// The record-less span that stands for `row` once the log carries it: the
+/// copy stays contiguous to a row with records above it (D6).
+fn hole_of(row: &MemberTx) -> MemberTx {
+    MemberTx {
+        tx: BackupTx {
+            first: row.tx.first,
+            last: row.tx.last,
+            records: Vec::new(),
+            origin: row.tx.origin,
+        },
+        class: row.class,
+        rid: None,
+        op: None,
+        lock_tag: LockTag::NONE,
+    }
+}
+
+/// Whether the log carries this one row by its exact identity or outcome (a
+/// single row, possibly in the middle of the copy), as opposed to a prefix
+/// (shipped) or a suffix (past `through`).
+fn row_carried_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+) -> Result<bool, MetaError> {
+    if row.tx.records.is_empty() {
+        return Ok(false);
+    }
+    let ident = tail_identity(&row.tx.records).unwrap_or((epoch, row.tx.first));
+    row_in_applied_log_tx(r, meta, ident, &row.tx.records)
 }
 
 /// Whether the log says a row of `epoch`'s tail needs no copy: it is carried
@@ -411,7 +470,12 @@ fn log_settled_why_tx(
     if kv_u64(r, meta, &through_key(ie))?.is_some_and(|t| ij > t) {
         return Ok(Some(false));
     }
-    if kv_u64(r, meta, &reship_key(ie))?.is_some_and(|m| ij <= m) {
+    // (A record-less hole is not judged by an identity: it holds nothing, but
+    // it keeps the copy contiguous below a row with records that stays, so
+    // [`sweep_settled_holes_tx`] retires it once none stays above it.)
+    let carried =
+        !row.tx.records.is_empty() && row_in_applied_log_tx(r, meta, (ie, ij), &row.tx.records)?;
+    if carried {
         return Ok(Some(false));
     }
     Ok(below_settled_floor_tx(r, meta, ie, None)?.then_some(true))
@@ -431,25 +495,95 @@ fn below_settled_floor_tx(
 }
 
 /// Whether the log this replica applied carries row `ident` of `epoch`'s
-/// tenure, ending at `last`: shipped by its own epoch (at or below the
-/// applied position of that epoch, or of `member_shipped`), or re-shipped by
-/// a successor (`member_reship` reaches its identity). A committed requester
-/// or subscriber entry a namespace rebuild finds is retired by it rather than
-/// redone over a namespace that holds it already.
+/// tenure, ending at `last`, whose records are `records`: shipped by its own
+/// epoch (at or below the applied position of that epoch, or of
+/// `member_shipped`), or carried by a re-ship ([`row_in_applied_log_tx`]). A
+/// committed requester or subscriber entry a namespace rebuild finds is
+/// retired by it rather than redone over a namespace that holds it already.
 pub(crate) fn log_carries_tx(
     r: &impl Readable,
     meta: &Meta,
     epoch: u64,
     ident: (u64, u64),
     last: u64,
+    records: &[LogRecord],
+) -> Result<bool, MetaError> {
+    if log_passed_tx(r, meta, epoch, last)? {
+        return Ok(true);
+    }
+    row_in_applied_log_tx(r, meta, ident, records)
+}
+
+/// Whether the log this replica applied passed `last` of `epoch`'s own
+/// journal: its applied position, or what its segments shipped
+/// (`member_shipped`). Position only; no identity or outcome.
+pub(crate) fn log_passed_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    epoch: u64,
+    last: u64,
 ) -> Result<bool, MetaError> {
     if super::applied_pos_at(r, &meta.local).is_some_and(|p| p.epoch == epoch && p.jseq >= last) {
         return Ok(true);
     }
-    if kv_u64(r, meta, &shipped_key(epoch))?.is_some_and(|s| last <= s) {
+    Ok(kv_u64(r, meta, &shipped_key(epoch))?.is_some_and(|s| last <= s))
+}
+
+/// Whether an applied segment of the log named exactly `ident` (`TailOf`).
+pub(crate) fn log_named_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    ident: (u64, u64),
+) -> Result<bool, MetaError> {
+    Ok(kv_get_tx(r, &meta.local, &named_key(ident.0, ident.1))?.is_some())
+}
+
+/// Whether the log this replica applied carries the transaction `records`
+/// (identity `ident`) as a re-ship, by an exact test: the log named exactly
+/// this identity (`member_named`), or the log's own outcome for every rid the
+/// transaction decides (a `completed` row at position 0, written only by an
+/// applied segment, never by this node's own journal or a streamed
+/// install; an adopted journal transaction stamps its one rid at its own seq
+/// and refuses a second outcome, `Meta::journal_records_tx`): a rid the log
+/// decided is never re-shipped by anyone (the claimant's `done` skip), so a
+/// copy of it protects nothing. Never by
+/// `member_reship`: that is the highest `TailOf` the log named, and a tail
+/// is re-journaled in order but shipped in no order (a manifest row whose
+/// upload is pending ships after the rows behind it), so a higher identity
+/// in the log says nothing of a lower one.
+fn row_in_applied_log_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    ident: (u64, u64),
+    records: &[LogRecord],
+) -> Result<bool, MetaError> {
+    let body = match records.first() {
+        Some(LogRecord::TailOf { .. }) => &records[1..],
+        _ => records,
+    };
+    if log_named_tx(r, meta, ident)? {
         return Ok(true);
     }
-    Ok(kv_u64(r, meta, &reship_key(ident.0))?.is_some_and(|m| ident.1 <= m))
+    let mut decided = false;
+    for rec in body {
+        let rid = match rec {
+            LogRecord::Completed { rid } | LogRecord::Refused { rid, .. } => *rid,
+            _ => continue,
+        };
+        let from_log = match r.get(&meta.completed, rid.to_key())? {
+            Some(v) => v
+                .get(0..8)
+                .ok_or_else(|| MetaError::Invalid("completed row".into()))?
+                .iter()
+                .all(|b| *b == 0),
+            None => false,
+        };
+        if !from_log {
+            return Ok(false);
+        }
+        decided = true;
+    }
+    Ok(decided)
 }
 
 /// The rows of every member copy the log, as this replica now knows it,
@@ -474,6 +608,18 @@ pub(crate) fn drop_settled_rows_tx(
         let mut kept_holes: Vec<u64> = Vec::new();
         for row in rows_in(&*tx, meta, e)? {
             if let Some(by_floor) = log_settled_why_tx(&*tx, meta, e, &row)? {
+                // A single row the log carries stays a span while a row with
+                // records stays above it (put time's rule).
+                if row_carried_tx(&*tx, meta, e, &row)? {
+                    tx.insert(
+                        &meta.backup_tail,
+                        tail_key(member_epoch(e), row.tx.first),
+                        postcard::to_allocvec(&hole_of(&row))?,
+                    );
+                    meta.release_row_tx(tx, member_epoch(e), row.tx.first);
+                    kept_holes.push(row.tx.first);
+                    continue;
+                }
                 tx.remove(&meta.backup_tail, tail_key(member_epoch(e), row.tx.first));
                 // (A record-less hole carries no row: nothing is lost.)
                 if by_floor && row.class.gated() && !row.tx.records.is_empty() {
@@ -527,8 +673,9 @@ fn warn_gated_row_lost(epoch: u64, row: &MemberTx) {
 
 /// Take over what the log told `side` of every epoch's tail (module doc's
 /// `member_shipped`/`member_reship`/`member_through`/`member_settled_below`,
-/// each raised, never lowered): a namespace rebuilt from `side` is a replica that applied that
-/// log.
+/// each raised, never lowered, and `member_named` and `member_reshipped`,
+/// written once): a namespace rebuilt from `side` is a replica that applied
+/// that log.
 pub(crate) fn adopt_log_tail_facts_tx(
     tx: &mut SingleWriterWriteTx,
     meta: &Meta,
@@ -557,6 +704,30 @@ pub(crate) fn adopt_log_tail_facts_tx(
     }
     for (k, v) in facts {
         kv_raise(tx, meta, &k, v)?;
+    }
+    // The re-ships the log carried, by identity: written once, a different
+    // fingerprint of the same identity poisons it, as `note_reship_tx`.
+    let mut prints: Vec<(String, String)> = Vec::new();
+    for guard in side_snap.prefix(&side.local, b"member_named:") {
+        let (k, _) = guard.into_inner()?;
+        if let Ok(k) = String::from_utf8(k.to_vec()) {
+            if kv_get_tx(&*tx, &meta.local, &k)?.is_none() {
+                kv_set_tx(tx, &meta.local, &k, "1");
+            }
+        }
+    }
+    for guard in side_snap.prefix(&side.local, b"member_reshipped:") {
+        let (k, v) = guard.into_inner()?;
+        if let (Ok(k), Ok(v)) = (String::from_utf8(k.to_vec()), String::from_utf8(v.to_vec())) {
+            prints.push((k, v));
+        }
+    }
+    for (k, v) in prints {
+        match kv_get_tx(&*tx, &meta.local, &k)? {
+            None => kv_set_tx(tx, &meta.local, &k, &v),
+            Some(kept) if kept == v || kept == RESHIP_CONFLICT => {}
+            Some(_) => kv_set_tx(tx, &meta.local, &k, RESHIP_CONFLICT),
+        }
     }
     Ok(())
 }
@@ -681,9 +852,11 @@ impl Meta {
         rows: &[MemberTx],
     ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
+        let mut holed = Vec::new();
         for row in rows {
-            put_row_tx(&mut tx, self, epoch, row)?;
+            put_row_inner_tx(&mut tx, self, epoch, row, Some(&mut holed))?;
         }
+        sweep_settled_holes_tx(&mut tx, self, epoch, &holed)?;
         set_info_tx(&mut tx, epoch, self, Some(config_version), 0)?;
         tx.commit()?;
         self.note_member_copies(true);
@@ -1643,10 +1816,47 @@ pub(crate) fn put_rows_tx(
     config_version: u64,
     txs: &[BackupTx],
 ) -> Result<(), MetaError> {
+    let mut holed = Vec::new();
     for t in txs {
-        put_row_tx(tx, meta, epoch, &MemberTx::from_backup(t.clone()))?;
+        put_row_inner_tx(
+            tx,
+            meta,
+            epoch,
+            &MemberTx::from_backup(t.clone()),
+            Some(&mut holed),
+        )?;
     }
+    sweep_settled_holes_tx(tx, meta, epoch, &holed)?;
     set_info_tx(tx, epoch, meta, Some(config_version), 0)
+}
+
+/// After a batch of puts: a record-less hole the batch made from a row the
+/// log carries (`holed`), or whose identity the log's highest re-ship passed,
+/// with no row with records above it, is dropped (it stands for nothing and
+/// pins no row). One with such a row above stays, so the copy is contiguous
+/// to it (D6, `backup_acked`'s `through`).
+fn sweep_settled_holes_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    holed: &[u64],
+) -> Result<(), MetaError> {
+    let rows = rows_in(&*tx, meta, epoch)?;
+    let live_above = rows
+        .iter()
+        .filter(|r| !r.tx.records.is_empty())
+        .map(|r| r.tx.first)
+        .max();
+    let max = kv_u64(&*tx, meta, &reship_key(epoch))?;
+    for row in rows.iter().filter(|r| r.tx.records.is_empty()) {
+        let first = row.tx.first;
+        let passed = max.is_some_and(|m| first <= m) || holed.contains(&first);
+        if passed && !live_above.is_some_and(|live| live > first) {
+            tx.remove(&meta.backup_tail, tail_key(member_epoch(epoch), first));
+            meta.release_row_tx(tx, member_epoch(epoch), first);
+        }
+    }
+    Ok(())
 }
 
 /// Put one row of `epoch`'s member copy in the caller's transaction (a
@@ -1660,6 +1870,19 @@ pub(crate) fn put_row_tx(
     epoch: u64,
     row: &MemberTx,
 ) -> Result<bool, MetaError> {
+    put_row_inner_tx(tx, meta, epoch, row, None)
+}
+
+/// [`put_row_tx`]; `holed` collects the rows the log carries by identity or
+/// outcome that were stored as record-less spans (not kept as rows), for the
+/// batch's [`sweep_settled_holes_tx`].
+fn put_row_inner_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+    row: &MemberTx,
+    holed: Option<&mut Vec<u64>>,
+) -> Result<bool, MetaError> {
     if log_settled_tx(&*tx, meta, epoch, row)? {
         tracing::debug!(
             epoch,
@@ -1667,6 +1890,21 @@ pub(crate) fn put_row_tx(
             last = row.tx.last,
             "a member copy row the log settles already: not kept"
         );
+        // A row in the middle of the copy the log carries is a span, not a
+        // gap: a row with records stays above it or the sweep drops it.
+        let key = tail_key(member_epoch(epoch), row.tx.first);
+        if row_carried_tx(&*tx, meta, epoch, row)? && tx.get(&meta.backup_tail, &key)?.is_none() {
+            tx.insert(
+                &meta.backup_tail,
+                key,
+                postcard::to_allocvec(&hole_of(row))?,
+            );
+            set_info_tx(tx, epoch, meta, None, row.tx.last)?;
+            meta.note_member_copies(true);
+            if let Some(holed) = holed {
+                holed.push(row.tx.first);
+            }
+        }
         return Ok(false);
     }
     tracing::debug!(
@@ -1794,12 +2032,21 @@ pub(crate) fn member_rules_tx(
             // it — its `TailOf` if a takeover re-journaled it, else its own
             // place in this epoch's journal.
             let ident = tail_identity(&row.tx.records).unwrap_or((e, first));
+            // (Level, not only this segment: a copy put before the log said
+            // it, or whose identity an installed-ahead transaction hid from
+            // an earlier segment, is carried all the same. Exact tests only,
+            // see `row_in_applied_log_tx`; a row of an epoch the segment
+            // abandons keeps the abandon rules below, and a hole has no
+            // records to test.)
             let covered = tail_ids.contains(&ident)
                 || tail_ids.contains(&(e, first))
                 || (own_epoch
                     && (f.rows.contains(&last)
                         || f.rows.contains(&first)
-                        || (f.through > 0 && last <= f.through)));
+                        || (f.through > 0 && last <= f.through)))
+                || (!row.tx.records.is_empty()
+                    && !abandoned.contains_key(&e)
+                    && log_carries_tx(&*tx, meta, e, ident, last, &row.tx.records)?);
             if covered {
                 meta.release_row_tx(tx, member_epoch(e), first);
                 // The log carries the row, and a row with records above it
@@ -2381,5 +2628,88 @@ mod release_tests {
             meta.member_copy_touches(&key),
             "the hold key is still there"
         );
+    }
+    fn create_row(first: u64) -> MemberTx {
+        MemberTx {
+            tx: BackupTx {
+                first,
+                last: first,
+                records: vec![
+                    LogRecord::Create {
+                        parent: 1,
+                        name: format!("f{first}"),
+                        ino: 100 + first,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        time_ns: 1,
+                    },
+                    LogRecord::Completed {
+                        rid: Rid {
+                            node: 2,
+                            incarnation: 1,
+                            seq: first,
+                        },
+                    },
+                ],
+                origin: (0, 0),
+            },
+            class: RowCommit::ROOT_GROUP,
+            rid: None,
+            op: None,
+            lock_tag: Default::default(),
+        }
+    }
+
+    fn firsts(meta: &Meta) -> Vec<u64> {
+        meta.member_copy_rows(1)
+            .unwrap()
+            .map(|(_, rows)| rows.iter().map(|r| r.tx.first).collect())
+            .unwrap_or_default()
+    }
+
+    /// An own ship (`own: true`, as `member_cover_shipped_tx` runs it) of a
+    /// higher identity, `TailOf(1, 3)`, ahead of a deferred lower one keeps
+    /// this node's copy of the lower one: nothing names it, the log has not
+    /// decided its rid. The same at a claimant's gate (a marker, `own:
+    /// false`) over the fact an earlier claimant's re-ship left (chain A, B,
+    /// C): the rows the gate just kept survive its pass.
+    #[test]
+    fn a_higher_identity_shipped_first_keeps_the_copy_of_a_deferred_one() {
+        for own in [true, false] {
+            let meta = Meta::open_in_memory().unwrap();
+            let mut tx = meta.db.write_tx();
+            for first in [2, 3] {
+                assert!(put_row_tx(&mut tx, &meta, 1, &create_row(first)).unwrap());
+            }
+            tx.commit().unwrap();
+            let named = [LogRecord::TailOf { epoch: 1, jseq: 3 }];
+            let marker = [LogRecord::TailFollowsThrough {
+                prev_epoch: 1,
+                through: 3,
+            }];
+            let mut tx = meta.db.write_tx();
+            let records: &[LogRecord] = if own {
+                &named
+            } else {
+                note_log_tail_tx(&mut tx, &meta, 2, &named, None).unwrap();
+                &marker
+            };
+            member_rules_tx(
+                &mut tx,
+                &meta,
+                &Facts {
+                    epoch: 2,
+                    through: 0,
+                    rows: &[],
+                    records: if own { &named } else { records },
+                    first_of_epoch: !own,
+                    own,
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(firsts(&meta), [2], "own: {own}");
+        }
     }
 }
