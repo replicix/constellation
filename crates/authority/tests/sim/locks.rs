@@ -34,7 +34,7 @@ use constellation_authority::action::{ControlOk, LockAnswer};
 use constellation_authority::{Control, NodeId};
 use constellation_meta::locks::{Fence, LocalLock, LocalOutcome, LockMode};
 use constellation_meta::{Meta, ReadKey};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -160,6 +160,53 @@ pub struct LockCounters {
     pub parked_requests: u64,
     /// The longest park (simulated ms).
     pub max_park_ms: u64,
+    /// F1 (`LockGhost::check_landings`): held writes that landed locally
+    /// past the end the root itself set on their generation, whose client
+    /// was never answered `Accepted`: the log never carries the row, so the
+    /// landing is not judged. Counted, never skipped silently.
+    pub held_landings_voided: u64,
+    /// Of those, landings that the judgement would have failed (inside
+    /// another node's section, or after its newer acknowledged turn): the
+    /// skips that mattered.
+    pub held_violations_voided: u64,
+}
+
+/// A held write that committed locally (`Shared::landed`).
+#[derive(Clone, Copy, Debug)]
+pub struct Landing {
+    pub rid: constellation_meta::Rid,
+    /// Simulated ms of the local commit.
+    pub at: u64,
+    /// The delegate stream row `(generation, idx)` it was journaled as.
+    pub row: Option<(u64, u64)>,
+}
+
+/// What the run's log and the delegates' own messages say about the end of
+/// each delegate generation (`LockGhost::check_landings`).
+#[derive(Clone, Debug, Default)]
+pub struct GenEnds {
+    /// Generation -> the cut its `DelegateNodeEnded` carries: the rows past
+    /// it are never in the log. Not an operator's abandon.
+    pub end: BTreeMap<u64, u64>,
+    /// Generations a delegate's release note reached the root for before
+    /// the root applied the generation's end: the end may be the cut the
+    /// delegate reported (a sealed release's cut can lie above the root's
+    /// own cursor, which is what the log carries).
+    pub reported: BTreeSet<u64>,
+    /// Held writes whose rid the replayed log executed.
+    pub in_log: BTreeSet<constellation_meta::Rid>,
+}
+
+impl GenEnds {
+    /// The cut the root set on `gen` by itself (a reclaim, an outwait, a
+    /// forward's end), if the log has one: no release of the delegate
+    /// reached the root before it.
+    fn root_set_end(&self, gen: u64) -> Option<u64> {
+        if self.reported.contains(&gen) {
+            return None;
+        }
+        self.end.get(&gen).copied()
+    }
 }
 
 /// A park that has not ended within this much simulated time fails the seed:
@@ -309,33 +356,53 @@ impl LockGhost {
         });
     }
 
-    /// F1: held writes that landed (`(rid, simulated ms)`, the sim
-    /// driver's `Shared::landed`) must not have landed inside another
-    /// node's conflicting critical section on the lock they were written
-    /// under: the next holder's floor then lacked them, and an
-    /// acknowledged or in-doubt write overwrote what it wrote under its
-    /// own lock (the lost update the token at the write and the settle
-    /// prevent). Nor after another node's newer turn into the same file
-    /// was acknowledged: it overwrote that acknowledged write. `skip`: the
-    /// writes rolled back since (tentative), whose effect is gone.
+    /// F1: held writes that landed (the sim driver's `Shared::landed`) must
+    /// not have landed inside another node's conflicting critical section
+    /// on the lock they were written under: the next holder's floor then
+    /// lacked them, and an acknowledged or in-doubt write overwrote what it
+    /// wrote under its own lock (the lost update the token at the write and
+    /// the settle prevent). Nor after another node's newer turn into the
+    /// same file was acknowledged: it overwrote that acknowledged write.
+    /// `skip`: the writes rolled back since (tentative), whose effect is
+    /// gone.
+    ///
+    /// A landing is also not judged when all of these hold: its client was
+    /// never answered `Accepted`; its row lies past the end the log carries
+    /// for its generation and its rid is not executed in the log (the log
+    /// never has it); and the root set that end itself, not a cut the
+    /// delegate reported (`GenEnds`). No delegate answers from its own disk
+    /// alone, so such a row is never acknowledged. It is counted
+    /// (`held_landings_voided`), and those the judgement would have failed
+    /// apart (`held_violations_voided`). A cut the delegate reported that
+    /// misses a pinned write stays judged (ADR-25 F1).
     pub fn check_landings(
         &self,
-        landed: &[(constellation_meta::Rid, u64)],
+        landed: &[Landing],
         skip: &std::collections::HashSet<constellation_meta::Rid>,
+        ends: &GenEnds,
     ) {
         self.with(|g| {
             let seed = g.seed;
             let mut found = Vec::new();
-            for (rid, at) in landed {
-                if skip.contains(rid) {
+            let mut voided = 0u64;
+            let mut voided_violations = 0u64;
+            for Landing { rid, at, row } in landed {
+                let (rid, at) = (*rid, *at);
+                if skip.contains(&rid) {
                     continue;
                 }
-                let Some((ino, node, data, turn)) = g.turn_locks.get(rid).copied() else {
+                let Some((ino, node, data, turn)) = g.turn_locks.get(&rid).copied() else {
                     continue;
                 };
+                let voidable = row.is_some_and(|(gen, idx)| {
+                    !g.turns_accepted.contains(&turn)
+                        && !ends.in_log.contains(&rid)
+                        && ends.root_set_end(gen).is_some_and(|end| idx > end)
+                });
+                let mut here = Vec::new();
                 for (d, t, n, acked_at) in &g.acked_history {
-                    if *d == data && *n != node && *t > turn && *acked_at < *at {
-                        found.push(format!(
+                    if *d == data && *n != node && *t > turn && *acked_at < at {
+                        here.push(format!(
                             "seed {seed}: ino {data:#x}: node {node}'s held write {rid:?} (turn \
                              {turn}) landed at t={at}, after node {n}'s turn {t} was \
                              acknowledged there (t={acked_at}): an acknowledged write lost"
@@ -346,19 +413,43 @@ impl LockGhost {
                     if *i == ino
                         && *n != node
                         && *mode == LockMode::Exclusive
-                        && *from <= *at
-                        && until.is_none_or(|u| *at < u)
+                        && *from <= at
+                        && until.is_none_or(|u| at < u)
                     {
-                        found.push(format!(
+                        here.push(format!(
                             "seed {seed}: ino {ino:#x}: node {node}'s held write {rid:?} under its \
                              lock landed at t={at}, inside node {n}'s critical section \
                              (t={from}..{until:?})"
                         ));
                     }
                 }
+                if voidable {
+                    voided += 1;
+                    if !here.is_empty() {
+                        voided_violations += 1;
+                    }
+                } else {
+                    found.extend(here);
+                }
             }
+            g.counters.held_landings_voided += voided;
+            g.counters.held_violations_voided += voided_violations;
             g.violations.extend(found);
         });
+    }
+
+    /// Whether any landing could be skipped by [`Self::check_landings`]
+    /// (a delegate row whose client was never answered `Accepted`): the
+    /// caller reads the log's ends only then.
+    pub fn has_unaccepted_landing(&self, landed: &[Landing]) -> bool {
+        self.with(|g| {
+            landed.iter().any(|l| {
+                l.row.is_some()
+                    && g.turn_locks
+                        .get(&l.rid)
+                        .is_some_and(|(_, _, _, turn)| !g.turns_accepted.contains(turn))
+            })
+        })
     }
 
     /// F1: a turn's write was answered `Accepted`: its application was
@@ -1610,5 +1701,103 @@ pub async fn client_lock(
                 "lock client t{thread} on node {node}: Control::LockIdle on {ino:#x} unanswered"
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::*;
+    use constellation_meta::Rid;
+
+    const GEN: u64 = 7;
+    const END: u64 = 4;
+
+    /// Node 3's held write `rid` (turn 8, into data 0x10) lands at t=100;
+    /// node 2's turn 9 into the same file was acknowledged at t=50.
+    fn ghost(accepted: bool) -> (LockGhost, Rid) {
+        let rid = Rid {
+            node: 3,
+            incarnation: 1,
+            seq: 8,
+        };
+        let ghost = LockGhost::new(1);
+        ghost.with(|g| {
+            g.turn_locks.insert(rid, (0x20, 3, 0x10, 8));
+            g.acked_history.push((0x10, 9, 2, 50));
+            g.io_history
+                .push((0x20, 2, 1, LockMode::Exclusive, 40, Some(60)));
+        });
+        if accepted {
+            ghost.turn_accepted(8);
+        }
+        (ghost, rid)
+    }
+
+    fn judge(accepted: bool, idx: u64, ends: GenEnds) -> (usize, u64) {
+        let (ghost, rid) = ghost(accepted);
+        let landed = [Landing {
+            rid,
+            at: 100,
+            row: Some((GEN, idx)),
+        }];
+        ghost.check_landings(&landed, &Default::default(), &ends);
+        (
+            ghost.violations().len(),
+            ghost.counters().held_landings_voided,
+        )
+    }
+
+    fn root_set() -> GenEnds {
+        GenEnds {
+            end: BTreeMap::from([(GEN, END)]),
+            ..GenEnds::default()
+        }
+    }
+
+    #[test]
+    fn a_landing_past_an_end_the_root_set_is_judged_only_when_it_could_be_acknowledged() {
+        // The landing is judged by both clauses when it is judged at all:
+        // the control run (no skip) must find a violation first.
+        let (v, _) = judge(false, END + 1, GenEnds::default());
+        assert!(v > 0, "the landing is not a violation without an end: no control");
+        // A: unaccepted, past a root-set end: not judged, counted, and it
+        // would have failed.
+        let (ghost, rid) = ghost(false);
+        let landed = [Landing {
+            rid,
+            at: 100,
+            row: Some((GEN, END + 1)),
+        }];
+        ghost.check_landings(&landed, &Default::default(), &root_set());
+        let c = ghost.counters();
+        assert_eq!(
+            (ghost.violations().len(), c.held_landings_voided, c.held_violations_voided),
+            (0, 1, 1),
+            "A"
+        );
+        // B: accepted, past a root-set end: judged.
+        let (v, n) = judge(true, END + 1, root_set());
+        assert!(v > 0 && n == 0, "B: {v} violations, {n} voided");
+        // C: unaccepted, past an end a delegate's release reached the root
+        // before (whatever cut it named: a sealed release's cut can lie
+        // above the cursor the log carries): judged.
+        let reported = GenEnds {
+            reported: BTreeSet::from([GEN]),
+            ..root_set()
+        };
+        let (v, n) = judge(false, END + 1, reported);
+        assert!(v > 0 && n == 0, "C: {v} violations, {n} voided");
+        // D: unaccepted, its row at the end (in the log): judged.
+        let (v, n) = judge(false, END, root_set());
+        assert!(v > 0 && n == 0, "D: {v} violations, {n} voided");
+        // E: unaccepted, past the end, but its rid is executed in the log:
+        // judged.
+        let (_, rid) = ghost(false);
+        let in_log = GenEnds {
+            in_log: BTreeSet::from([rid]),
+            ..root_set()
+        };
+        let (v, n) = judge(false, END + 1, in_log);
+        assert!(v > 0 && n == 0, "E: {v} violations, {n} voided");
     }
 }

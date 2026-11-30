@@ -9098,7 +9098,7 @@ fn sweep_config() {
     // after a park, lock requests parked, late renewals admitted, refused,
     // final mirrors begun, installed by a successor, mismatched, ms of the
     // longest park], and the seeds with a resume.
-    let parks: std::sync::Arc<[std::sync::atomic::AtomicU64; 10]> =
+    let parks: std::sync::Arc<[std::sync::atomic::AtomicU64; 11]> =
         std::sync::Arc::new(Default::default());
     let park_seeds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     // Plan 43 C7-F: [takeovers, takeovers by a seal, floors armed, floors
@@ -9132,8 +9132,8 @@ fn sweep_config() {
         std::sync::Arc::new(Default::default());
     // Plan 46 M1.2 step 15 (`SWEEP-HELD`): held delegate writes: [held,
     // forced, processed late, refused, accepted, fast-waited, fast-answered,
-    // stale turn reads, late unacknowledged turns].
-    let held_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 9]> =
+    // stale turn reads, late unacknowledged turns, landings voided, of them failing].
+    let held_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 11]> =
         std::sync::Arc::new(Default::default());
     // The lock configurations, per seed `(seed, longest acquisition,
     // longest handoff gap, overtakes, asks, passed over, reserved)`: the
@@ -9295,6 +9295,8 @@ fn sweep_config() {
                         report.fast_answered,
                         report.locks.stale_turn_reads,
                         report.locks.late_unacked_turns,
+                        report.locks.held_landings_voided,
+                        report.locks.held_violations_voided,
                     ]) {
                         t.fetch_add(n, ord);
                     }
@@ -9626,7 +9628,8 @@ fn sweep_config() {
     );
     eprintln!(
         "SWEEP-HELD {label} seeds {}/{seeds}: held {}, forced {}, processed late {}, refused {}, \
-         accepted {}, fast waited {}, fast answered {}, stale turn reads {}, late unacked turns {}",
+         accepted {}, fast waited {}, fast answered {}, stale turn reads {}, late unacked turns {}, \
+         held landings voided {} (would have failed {})",
         seeds - f.len() as u64,
         held_totals[0].load(ord),
         held_totals[1].load(ord),
@@ -9637,6 +9640,8 @@ fn sweep_config() {
         held_totals[6].load(ord),
         held_totals[7].load(ord),
         held_totals[8].load(ord),
+        held_totals[9].load(ord),
+        held_totals[10].load(ord),
     );
     eprintln!(
         "SWEEP-KEPT {label} seeds {}/{seeds}: unions installed {}, gates rebuilt at a re-adoption {} \
@@ -19115,13 +19120,47 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
     }
 }
 
+/// Seeds 12914, 13059, 41931 and 59476 of `locks-writer-hold-delegated-unsettled`
+/// (plain clock mix) failed "held write" for a write that was never
+/// acknowledged and never reached the log: the delegate was cut off, the
+/// root ended its generation itself (reclaim, outwait or a forward) and the
+/// held write then committed locally past that end, behind the next
+/// holder's turn. The product is safe (no delegate answers from its own
+/// disk alone); the oracle skips such a landing and counts it
+/// (`LockCounters::held_landings_voided`), and keeps judging one the client
+/// was answered `Accepted` for, one inside the log and one past a cut the
+/// delegate reported (the release-settle control above).
+#[test]
+fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() {
+    for seed in [12_914, 13_059, 41_931, 59_476] {
+        let r = run_clocked_seed(seed, locks_writer_hold_delegated_unsettled_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(
+            r.locks.held_violations_voided >= 1,
+            "seed {seed}: no landing that the check would have failed was voided (the run took \
+             another path): {:?}",
+            r.locks
+        );
+        run_clocked_seed(seed, locks_writer_hold_delegated_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: not clean with the settle on: {e}"));
+    }
+}
+
 /// Seed 4992 (seed 2578 until a peer heard counted as reached, FX-2) of
 /// `locks-writer-hold-delegated-unsettled` under
-/// `AUTHORITY_SIM_LEASE_READS=0:0:800:1000` is an effect of the control, not
-/// of the release: a release settle that waits for every pinned write (window
-/// open or over) does not clear it, and it is clean with the settle on.
+/// `AUTHORITY_SIM_LEASE_READS=0:0:800:1000` was the control of the renewal
+/// settle: it failed "held write" without it and is clean with it. Its
+/// failure is the artefact of
+/// `locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end`:
+/// the root reclaimed the unrenewed generation (cursor 3) and the held write
+/// committed locally past it, never acknowledged, never in the log. The
+/// checker now skips and counts it, so the seed is no control any more, and
+/// none is left in the label (no failing seed of 0..19,999 under these slow
+/// lease reads, nor of 0..59,999 plain); the renewal settle's control is the
+/// own-clock label (seed 2332 above). The seed stays as the witness of the
+/// skip: clean, with a voided landing, and clean with the settle on.
 #[test]
-fn locks_writer_hold_delegated_unsettled_seed_4992_needs_the_renewal_settle() {
+fn locks_writer_hold_delegated_unsettled_seed_4992_is_a_write_the_log_never_carried() {
     let slow = |cfg: SimConfig| SimConfig {
         lease_reads: sim::store::SlowReads {
             before: (0, 0),
@@ -19129,9 +19168,14 @@ fn locks_writer_hold_delegated_unsettled_seed_4992_needs_the_renewal_settle() {
         },
         ..cfg
     };
-    let e = run_clocked_seed(4992, slow(locks_writer_hold_delegated_unsettled_config()))
-        .expect_err("seed 4992 is clean without the renewal settle: no control");
-    assert!(e.contains("held write"), "{e}");
+    let r = run_clocked_seed(4992, slow(locks_writer_hold_delegated_unsettled_config()))
+        .unwrap_or_else(|e| panic!("seed 4992: {e}"));
+    assert!(
+        r.locks.held_violations_voided >= 1,
+        "seed 4992: no landing that the check would have failed was voided (the run took another \
+         path): {:?}",
+        r.locks
+    );
     run_clocked_seed(4992, slow(locks_writer_hold_delegated_config()))
         .unwrap_or_else(|e| panic!("seed 4992 is not clean with the settle on: {e}"));
 }

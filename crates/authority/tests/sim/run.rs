@@ -7234,10 +7234,32 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 .collect::<Vec<_>>()
         })
         .collect();
-    for id in cluster.ids() {
-        let landed = cluster.get(id).shared.landed.lock().unwrap().clone();
-        cluster.locks.check_landings(&landed, &rolled_back);
+    let landed: Vec<super::locks::Landing> = cluster
+        .ids()
+        .into_iter()
+        .flat_map(|id| cluster.get(id).shared.landed.lock().unwrap().clone())
+        .collect();
+    // The log's ends are read only when a landing could be skipped by them.
+    let mut ends = super::locks::GenEnds::default();
+    if cluster.locks.has_unaccepted_landing(&landed) {
+        let log = check::replay_log(bucket.raw(), &BTreeSet::new()).await;
+        let cuts = super::cut::StreamCuts::of_log(&log);
+        ends.end = cuts
+            .cut
+            .into_iter()
+            .filter(|(gen, _)| !cuts.abandoned.contains(gen))
+            .collect();
+        ends.reported = oracles.released_before_end.lock().unwrap().clone();
+        ends.in_log = landed
+            .iter()
+            .map(|l| l.rid)
+            .filter(|rid| log.completed_at.contains_key(rid))
+            .collect();
     }
+    cluster.locks.check_landings(&landed, &rolled_back, &ends);
+    // The skips are counted by the check: the report's counters are read again.
+    report.locks.held_landings_voided = cluster.locks.counters().held_landings_voided;
+    report.locks.held_violations_voided = cluster.locks.counters().held_violations_voided;
     let lock_violations = cluster.locks.violations();
     if let Some(what) = lock_violations.first() {
         return Err(format!(

@@ -318,10 +318,10 @@ pub struct Shared {
     /// (`(.2)`: the rids fenced so far; `(.3)`: only for a rid that was ever in
     /// an inbox).
     cut_on_answer: Mutex<Option<CutOnAnswer>>,
-    /// F1: every held write that landed (executed), `(rid, simulated ms)`,
-    /// for the ghost's check that none landed inside another node's
-    /// critical section (`LockGhost::check_landings`).
-    pub landed: Mutex<Vec<(Rid, u64)>>,
+    /// F1: every held write that landed (executed), with its simulated
+    /// time and its stream row, for the ghost's check that none landed
+    /// inside another node's critical section (`LockGhost::check_landings`).
+    pub landed: Mutex<Vec<super::locks::Landing>>,
     /// The off-core delegation renewal lane's view of the driver
     /// (`deleg_lane_loop`, the daemon's `OffCore`): when its current step
     /// began, on this node's clock (0: none — only a `StallStep` is
@@ -2635,6 +2635,24 @@ impl Driver {
                 Event::Timer { id } => Some(*id),
                 _ => None,
             };
+            // F1 (`LockGhost::check_landings`): a delegate's release that
+            // reaches the root before the root's end of the generation may
+            // be what ended it (a reported cut). One that arrives after the
+            // end did not.
+            if let Event::Peer {
+                msg:
+                    PeerMsg::DelegateStream {
+                        gen,
+                        released: Some(_),
+                        ..
+                    },
+                ..
+            } = &event
+            {
+                if self.meta.session().void_cut(*gen).is_none() {
+                    self.oracles.released_before_end.lock().unwrap().insert(*gen);
+                }
+            }
             let is_stream = EventKind::DelegateStream.matches(&event);
             let forward_of = match &event {
                 Event::Peer {
@@ -4300,7 +4318,15 @@ impl Driver {
                 self.shared.held_accepted.fetch_add(1, Ordering::Relaxed);
                 // When it landed: a writer may have let it commit before
                 // its time (`Shared::held_ctl`).
-                self.shared.landed.lock().unwrap().push((rid, landed_at));
+                self.shared
+                    .landed
+                    .lock()
+                    .unwrap()
+                    .push(super::locks::Landing {
+                        rid,
+                        at: landed_at,
+                        row: deleg.zip(idx),
+                    });
             }
             _ => {}
         }
@@ -4527,6 +4553,9 @@ impl Driver {
             events.extend(hand.into_iter().map(|e| (at_ms, wait_ms, self.id, e)));
         }
         for (gen, whole, dirs) in self.core.take_self_releases() {
+            if self.meta.session().void_cut(gen).is_none() {
+                self.oracles.released_before_end.lock().unwrap().insert(gen);
+            }
             let mut sent = self.oracles.sticky_released.lock().unwrap();
             let e = sent.entry(gen).or_default();
             e.whole |= whole;

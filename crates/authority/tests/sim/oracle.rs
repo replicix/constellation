@@ -272,6 +272,11 @@ pub struct Oracles {
     /// release (a note on its stream: a row, or the cut a rowless release
     /// ends at; the latter leaves nothing in the log).
     pub sticky_released: Mutex<BTreeMap<u64, super::sticky::SentRelease>>,
+    /// F1: the generations a delegate's release note reached the root for
+    /// (or the root's own holder made one) before the end of the generation
+    /// was applied there: such an end may be a cut the delegate reported
+    /// (`LockGhost::check_landings`).
+    pub released_before_end: Mutex<BTreeSet<u64>>,
     /// Plan 46 M1.3 step 15a (S4): the spans in which a holder's release
     /// waited on read-delegation recalls, per `(node, gen)`. Diagnostic only
     /// (`Unsettled::release_read_recall`).
@@ -822,6 +827,7 @@ impl Oracles {
             release_drain: Mutex::new(ReleaseDrain::default()),
             causal_cut: Mutex::new(Vec::new()),
             sticky_released: Mutex::new(BTreeMap::new()),
+            released_before_end: Mutex::new(BTreeSet::new()),
             held_releases: Mutex::new(HeldReleases::default()),
             cut_releases: Mutex::new(HeldReleases::default()),
             answered_at_cut: Default::default(),
