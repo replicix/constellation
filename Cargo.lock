@@ -1332,6 +1332,7 @@ dependencies = [
  "constellation-types",
  "region",
  "replicix-chunkfmt",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror 2.0.20",

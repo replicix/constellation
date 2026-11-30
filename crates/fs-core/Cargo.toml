@@ -10,6 +10,7 @@ constellation-types.workspace = true
 replicix-chunkfmt.workspace = true
 bytes.workspace = true
 region = "4.0.0"
+rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -143,6 +143,57 @@ enum Durability {
 /// descriptor; the fetch path never waits for the queue.
 const SYNC_QUEUE_MAX: usize = crate::memcache::SHARDS;
 
+/// How a `Clean` commit is confirmed, chosen once at open from the file
+/// system the cache sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    /// The default: the entry is untrusted until the background pass
+    /// confirms the writer's descriptor.
+    Background,
+    /// `tmpfs` and `ramfs`: `fdatasync` there is a no-op and nothing
+    /// survives a power loss to be confirmed, so a `Clean` entry is
+    /// trusted at once and the worker is never involved (the hand-off
+    /// alone cost about 6 percent of an S3-spill stream at 5 GB/s).
+    Immediate,
+}
+
+const TMPFS_MAGIC: i128 = 0x0102_1994;
+const RAMFS_MAGIC: i128 = 0x8584_58f6;
+
+impl SyncMode {
+    /// The mode for a `statfs` `f_type`.
+    fn for_fs_magic(magic: i128) -> Self {
+        if magic == TMPFS_MAGIC || magic == RAMFS_MAGIC {
+            SyncMode::Immediate
+        } else {
+            SyncMode::Background
+        }
+    }
+
+    /// The mode for the file system under `root`. A failed `statfs`
+    /// keeps the safe default. Unit tests always run the background pass
+    /// (their temporary directories are often tmpfs).
+    fn detect(root: &Path) -> Self {
+        #[cfg(test)]
+        {
+            let _ = root;
+            SyncMode::Background
+        }
+        #[cfg(not(test))]
+        match rustix::fs::statfs(root) {
+            Ok(st) => {
+                let mode = Self::for_fs_magic(i128::from(st.f_type));
+                tracing::info!(?mode, magic = i128::from(st.f_type), "cache sync mode");
+                mode
+            }
+            Err(error) => {
+                tracing::warn!(%error, "statfs of the cache directory failed; confirming Clean entries in the background");
+                SyncMode::Background
+            }
+        }
+    }
+}
+
 /// A kept writer descriptor waiting for its confirming `fdatasync`.
 #[derive(Debug)]
 struct SyncJob {
@@ -679,6 +730,9 @@ pub struct DiskCache {
     /// The background sync pass: queue, counters and what its worker
     /// shares with the cache.
     sync: Arc<SyncCtx>,
+    /// [`SyncMode::Immediate`] chosen at open; [`Self::hold_sync`] turns
+    /// it off so tests on a tmpfs temporary directory see the queue.
+    immediate_sync: std::sync::atomic::AtomicBool,
     /// The pass's thread, started by the first queued descriptor and
     /// joined when the cache drops.
     sync_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -906,6 +960,7 @@ impl DiskCache {
             #[cfg(test)]
             data_syncs: Mutex::new(Vec::new()),
         });
+        let root_for_mode = root.clone();
         let cache = Self {
             root,
             budget,
@@ -913,6 +968,9 @@ impl DiskCache {
             state,
             memory: None,
             sync,
+            immediate_sync: std::sync::atomic::AtomicBool::new(
+                SyncMode::detect(&root_for_mode) == SyncMode::Immediate,
+            ),
             sync_worker: Mutex::new(None),
             flights: Mutex::new(HashMap::new()),
             verify: CacheVerify::default(),
@@ -1733,7 +1791,10 @@ impl DiskCache {
         let size = file.metadata()?.len();
         let path = self.path_for(hash);
         fs::create_dir_all(path.parent().unwrap())?;
-        let kept = spill.file.take().filter(|_| state == ChunkState::Clean);
+        let kept = spill
+            .file
+            .take()
+            .filter(|_| state == ChunkState::Clean && !self.immediate_sync.load(Ordering::Relaxed));
 
         let mut dropped = Vec::new();
         let created_id;
@@ -1888,6 +1949,9 @@ impl DiskCache {
     #[doc(hidden)]
     pub fn hold_sync(&self, hold: bool) {
         self.sync.hold.store(hold, Ordering::Relaxed);
+        if hold {
+            self.immediate_sync.store(false, Ordering::Relaxed);
+        }
         if !hold {
             self.sync.wake.notify_all();
         }
@@ -4311,6 +4375,49 @@ mod tests {
     /// or Pinned entry is always synced (a Pinned promotion may wait for
     /// the pass). Uses the worker hold so each test sees the entry between
     /// the commit and its confirmation.
+    #[test]
+    fn the_sync_mode_follows_the_file_system_magic() {
+        assert_eq!(
+            SyncMode::for_fs_magic(0x0102_1994),
+            SyncMode::Immediate,
+            "tmpfs"
+        );
+        assert_eq!(
+            SyncMode::for_fs_magic(0x8584_58f6),
+            SyncMode::Immediate,
+            "ramfs"
+        );
+        for disk in [0xEF53, 0x5846_5342, 0x9123_683E, 0x6969] {
+            assert_eq!(
+                SyncMode::for_fs_magic(disk),
+                SyncMode::Background,
+                "{disk:#x}"
+            );
+        }
+        assert_eq!(SyncMode::for_fs_magic(0), SyncMode::Background);
+    }
+
+    #[test]
+    fn an_immediate_cache_trusts_a_clean_commit_with_no_worker() {
+        let dir = TempDir::new().unwrap();
+        let c = DiskCache::open(dir.path(), 1 << 20).unwrap();
+        c.immediate_sync.store(true, Ordering::Relaxed);
+        let (h, d) = chunk(1, 4096);
+        c.insert(&h, &d, ChunkState::Clean).unwrap();
+        assert_eq!(c.is_synced(&h), Some(true));
+        assert!(c.resident(&h).unwrap().verified);
+        assert_eq!(c.sync_stats().queued, 0);
+        assert!(
+            c.sync_worker.lock().unwrap().is_none(),
+            "no thread was started"
+        );
+        let (h2, d2) = chunk(2, 4096);
+        let mut sp = c.begin_spill().unwrap();
+        sp.write_all(&d2).unwrap();
+        c.commit_spill(&h2, sp, ChunkState::Clean).unwrap();
+        assert_eq!(c.is_synced(&h2), Some(true));
+    }
+
     mod clean_sync {
         use super::*;
 
