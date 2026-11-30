@@ -73342,13 +73342,27 @@ Oracle only (tests/sim); no product change. `locks-writer-hold-delegated-unsettl
 
 Rule (`LockGhost::check_landings`): a landing is skipped only when (1) its turn was never answered `Accepted`, (2) its row `(gen, idx)` is past the cut the log's `DelegateNodeEnded` carries (`idx > through`; not an operator's abandon) and its rid is not executed in the replayed log, and (3) no release note of the delegate (or the root's own holder) for the generation reached the root before the root applied the end (decided in the driver by whether the root's session had the generation's void cut yet). Each skip is counted in `held_landings_voided`, and those that the judgement would have failed in `held_violations_voided` (printed in `SWEEP-HELD`; the pins assert the second).
 
-Seeds on this base (23c17a95): 12914, 13059, 41931 and 59476 fail on the base and are clean with the rule; 24342 and 13421 (main 6b677d73) are clean on this base already (re-rolled). `locks-writer-hold-delegated-unsettled` plain 0..59,999: base 4 failures, fix 0. Same label with `AUTHORITY_SIM_LEASE_READS=0:0:800:1000` 0..19,999: base 4 (4992, 5188, 13059, 16545), fix 0.
+Seeds on this base (c5bb7967 main, 23c17a95 before the rebase): 12914, 13059, 41931 and 59476 fail on the base and are clean with the rule; 24342 and 13421 (main 6b677d73) are clean on the base already (re-rolled).
 
-Pins: `landing_tests::a_landing_past_an_end_the_root_set_is_judged_only_when_it_could_be_acknowledged` (A unaccepted past a root-set end: skipped; A' a late release naming another cut: skipped; B accepted: judged; C unaccepted past a reported cut or past a note naming no cut: judged; D row at the end: judged); `locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end` (the four seeds: clean, `held_landings_voided >= 1`, clean with the settle on). Fail-before: the same tree with the skip disabled (M0, the base behaviour) turns these two and the 4992 pin red.
+Cells (release sim, plain clock mix unless noted; base c5bb7967, fix = the head):
 
-Seed 4992 (the renewal-settle control under slow lease reads) is the same artefact: it turned clean, and no seed of the label fails without the renewal settle any more (none in the sweeps above), so it cannot be re-seeded. The test is kept and renamed (`..._seed_4992_is_a_write_the_log_never_carried`): it pins the skip (clean, voided >= 1, clean with the settle on). The renewal settle's control remains the own-clock label (`locks_writer_hold_delegated_own_clock_without_the_settle_is_caught`, seed 2332). The release-settle control (`..._stays_clean_with_the_release_settle`, seed 81379) still fails `held write` with the release settle off.
+| cell | seeds | base | fix | voided landings (in the fix run) | of them failing without the skip |
+|---|---|---|---|---|---|
+| `locks-writer-hold-delegated-unsettled` plain | 0..59,999 | 4 (12914, 13059, 41931, 59476) | 0 | 1,152 | 4 |
+| same label, `AUTHORITY_SIM_LEASE_READS=0:0:800:1000` | 0..19,999 | 4 (4992, 5188, 13059, 16545) | 0 | 423 | 4 |
+| same label with `settle_tagged_writes_at_release: false` (temporary label, not kept) | 0..19,999 | 2 (12914, 13059) | 0 | 414 | 2 |
+| the same, seed 81379 alone (the release-settle control) | 81379 | 1 | 1 (still fails) | | |
+| `-delegated`, `-delegated-group`, `-delegated-backup`, `-delegated-unsettled`, `locks-delegate-ahead`, `-executor-behind`, `-executor-late` | 0..1,999 each | 0 each | 0 each | 35, 27, 27, 35, 8, 3, 14 | 0 each |
+| `-delegated-unsettled-own-clock` (must-fail control) | 0..1,999 | 1 (1908) | 1 | 37 | 0 |
+| the 9 `locks-writer-hold*` and the 102 other `locks-*` labels | 0..1,999 each | identical (the previous head, before the cause-based rule) | identical | | |
 
-Mutations, each alone on the fix tree (lib tests of `locks_writer_hold_delegated` and `landing_tests`; unmutated: 11 passed):
+The voided landings that the judgement would have failed equal the base-only seeds, cell by cell (4, 4, 2); in the group, backup and the other labels no voided landing would have failed. The rule of the previous head (a note counted when it named the logged cut) and this one give the same results on the seven voiding labels (0 fix-only, 0 base-only).
+
+Pins: `landing_tests::a_landing_past_an_end_the_root_set_is_judged_only_when_it_could_be_acknowledged` (A unaccepted past a root-set end: skipped, counted, and counted as one that would have failed; B accepted: judged; C unaccepted past an end a delegate's release reached the root before: judged whatever cut it named; D row at the end: judged; E rid executed in the log: judged); `locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end` (the four seeds: clean, `held_violations_voided >= 1`, clean with the settle on). Fail-before: the same tree with the skip disabled (M0, the base behaviour) turns these two and the 4992 pin red.
+
+Seed 4992 (the renewal-settle control under slow lease reads) is the same artefact: it turned clean, and no seed of the label fails without the renewal settle any more (none in the sweeps above), so it cannot be re-seeded. The test is kept and renamed (`..._seed_4992_is_a_write_the_log_never_carried`): it pins the skip (clean, voided >= 1, clean with the settle on). Under the production head clock no seed fails without the renewal settle any more, so the sim does not prove the settle there; its failing control is the own-clock label alone (`deleg_head_at_own_clock`: seeds 2332 and 1908, and 3332, 3777, 4522 unclocked), the "inside" clause, which the skip does not touch. The control (`locks_writer_hold_delegated_own_clock_without_the_settle_is_caught`, seed 2332). The release-settle control (`..._stays_clean_with_the_release_settle`, seed 81379) still fails `held write` with the release settle off.
+
+Mutations, each alone on the head (lib tests of `locks_writer_hold_delegated` and `landing_tests`; unmutated: 11 passed; the logs are kept per mutation):
 
 | # | mutation | red tests |
 |---|---|---|
@@ -73356,7 +73370,10 @@ Mutations, each alone on the fix tree (lib tests of `locks_writer_hold_delegated
 | M1 | drop (1), the acceptance check | the unit test (B) |
 | M2 | drop (2), skip whatever the row's place | the unit test (D) |
 | M3 | `idx >= end` | the unit test (D) |
-| M4 | drop (3), skip also past delegate-reported cuts | the unit test (C), the release-settle control |
-| M5 | skip without counting | the unit test, the four-seed pin and the 4992 pin (non-vacuity) |
+| M4 | drop (3), skip also past ends a delegate's release reached the root before | the unit test (C), the release-settle control |
+| M5 | skip without counting | the unit test (counts) |
 | M6 | skip every landing | the unit test, the release-settle control, the own-clock control |
-| M7 | any release note makes the end the delegate's (no cut comparison) | the unit test (A'), the four-seed pin (13059) |
+| M7 | drop the rid-in-log check | the unit test (E) |
+| M8 | a release counts as reported even after the root applied the end (no timing) | the four-seed pin (13059 is judged again) |
+| M9 | no release is ever recorded as reported | the release-settle control |
+| M10 | the skips that mattered are not counted | the unit test, the four-seed pin and the 4992 pin (non-vacuity) |
