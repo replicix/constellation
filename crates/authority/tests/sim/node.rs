@@ -2650,7 +2650,11 @@ impl Driver {
             } = &event
             {
                 if self.meta.session().void_cut(*gen).is_none() {
-                    self.oracles.released_before_end.lock().unwrap().insert(*gen);
+                    self.oracles
+                        .released_before_end
+                        .lock()
+                        .unwrap()
+                        .insert(*gen);
                 }
             }
             let is_stream = EventKind::DelegateStream.matches(&event);

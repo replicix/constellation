@@ -1759,7 +1759,10 @@ mod landing_tests {
         // The landing is judged by both clauses when it is judged at all:
         // the control run (no skip) must find a violation first.
         let (v, _) = judge(false, END + 1, GenEnds::default());
-        assert!(v > 0, "the landing is not a violation without an end: no control");
+        assert!(
+            v > 0,
+            "the landing is not a violation without an end: no control"
+        );
         // A: unaccepted, past a root-set end: not judged, counted, and it
         // would have failed.
         let (g, rid) = ghost(false);
@@ -1771,7 +1774,11 @@ mod landing_tests {
         g.check_landings(&landed, &Default::default(), &root_set());
         let c = g.counters();
         assert_eq!(
-            (g.violations().len(), c.held_landings_voided, c.held_violations_voided),
+            (
+                g.violations().len(),
+                c.held_landings_voided,
+                c.held_violations_voided
+            ),
             (0, 1, 1),
             "A"
         );
