@@ -254,6 +254,9 @@ pub struct Coop {
     digests: Mutex<HashMap<u64, PeerDigest>>,
     counters: Counters,
     budget: Mutex<ServeBudget>,
+    /// Tests: while set, serves wait in their blocking read.
+    #[cfg(test)]
+    read_hold: Arc<(Mutex<bool>, std::sync::Condvar)>,
     /// Requester side of the holder's per-peer serving cap: at most
     /// [`MAX_PER_PEER_SERVES`] of our fetches in flight to one peer, so a
     /// burst (a demand read plus its readahead) queues here instead of
@@ -411,6 +414,8 @@ impl Coop {
             digests: Mutex::new(HashMap::new()),
             counters: Counters::default(),
             budget: Mutex::new(ServeBudget::default()),
+            #[cfg(test)]
+            read_hold: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             peer_slots: Mutex::new(HashMap::new()),
             local: Mutex::new(exact::LocalSet::new(
                 config.recent_grace(),
@@ -657,16 +662,24 @@ impl Coop {
         }
         let slot = self.try_serve_slot(from_hex).ok_or(ChunkDecline::Busy)?;
         let this = self.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            if offered {
+        // The slot travels with the blocking read and comes back with its
+        // result: a serve cancelled while the read runs (the stream
+        // handler's bound, a requester that went away) does not stop the
+        // read, which then allocates a chunk, so the charge must outlive
+        // the cancelled future and drop only when the read has returned.
+        let (read, slot) = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            this.wait_read_hold();
+            let read = if offered {
                 this.cache.get(&ChunkHash(hash))
             } else {
                 this.cache.get_servable(&ChunkHash(hash))
-            }
+            };
+            (read, slot)
         })
         .await
-        .map_err(|_| ChunkDecline::Busy)?
         .map_err(|_| ChunkDecline::Busy)?;
+        let read = read.map_err(|_| ChunkDecline::Busy)?;
         let Some(data) = read else {
             return Err(self.absence_reason(&hash));
         };
@@ -678,6 +691,27 @@ impl Coop {
             .bytes_served
             .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(ServedChunk::new(data, slot))
+    }
+
+    /// Tests: block the cache read of a serve until [`Self::release_reads`].
+    #[cfg(test)]
+    fn wait_read_hold(&self) {
+        let (held, cv) = &*self.read_hold;
+        let mut held = held.lock().unwrap();
+        while *held {
+            held = cv.wait(held).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    fn hold_reads(&self) {
+        *self.read_hold.0.lock().unwrap() = true;
+    }
+
+    #[cfg(test)]
+    fn release_reads(&self) {
+        *self.read_hold.0.lock().unwrap() = false;
+        self.read_hold.1.notify_all();
     }
 
     fn absence_reason(&self, hash: &[u8; 32]) -> ChunkDecline {
@@ -1972,6 +2006,63 @@ mod tests {
             "served chunks not yet written freed their slots"
         );
         held.pop();
+        assert!(c.serve_chunk(hash.0, "peer-a").await.is_ok());
+    }
+
+    /// A serve dropped while its cache read is still running (the stream
+    /// handler's 5 s bound, a requester that left) keeps its charge until
+    /// the read has returned: the read goes on and allocates a chunk, so
+    /// the charge may not drop with the future.
+    #[tokio::test]
+    async fn a_serve_cancelled_in_its_read_keeps_its_charge_until_the_read_returns() {
+        let (c, _dir) = coop();
+        let data = vec![9u8; 4096];
+        let hash = ChunkHash::of(&data);
+        c.cache.insert(&hash, &data, ChunkState::Clean).unwrap();
+        c.hold_reads();
+        // However the test ends, the held reads are let go: a failed
+        // assertion must not leave blocking threads that keep the runtime
+        // from shutting down.
+        struct ReleaseOnDrop(Arc<Coop>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release_reads();
+            }
+        }
+        let _release = ReleaseOnDrop(c.clone());
+        for _ in 0..MAX_PER_PEER_SERVES {
+            let r =
+                tokio::time::timeout(Duration::from_millis(50), c.serve_chunk(hash.0, "peer-a"))
+                    .await;
+            assert!(r.is_err(), "setup: the held read outlasts the bound");
+        }
+        assert_eq!(
+            c.budget.lock().unwrap().global,
+            MAX_PER_PEER_SERVES,
+            "a cancelled serve's charge dropped while its read still runs"
+        );
+        assert_eq!(
+            c.serve_chunk(hash.0, "peer-a")
+                .await
+                .map(|s| s.bytes().to_vec()),
+            Err(ChunkDecline::Busy),
+            "the key's share was free again with its reads still running"
+        );
+        c.release_reads();
+        for _ in 0..200 {
+            if c.budget.lock().unwrap().global == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(c.budget.lock().unwrap().global, 0, "the charge leaked");
+        assert!(c
+            .budget
+            .lock()
+            .unwrap()
+            .per_peer
+            .get("peer-a")
+            .is_none_or(|n| *n == 0));
         assert!(c.serve_chunk(hash.0, "peer-a").await.is_ok());
     }
 

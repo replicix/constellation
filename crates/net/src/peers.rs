@@ -164,7 +164,8 @@ struct Inner {
 /// could hold any number of them (and of chunk bodies in flight). One
 /// more closes the oldest: the newest connection is the live one, and a
 /// requester whose close frame was lost is not locked out by its own
-/// ghost.
+/// ghost. It counts the direct ALPN only: any other ALPN a requester dials
+/// needs a cap of its own.
 const MAX_INBOUND_CONNS_PER_KEY: usize = 4;
 
 /// The close code of a connection closed for the cap above.
@@ -3874,7 +3875,8 @@ mod tests {
             "a stream-scoped error replaced the control connection"
         );
         assert!(inner.p2p.connection_alive(peer).await);
-        // A closed connection does leave the slot.
+        // A closed connection is redialed (this half checks the redial
+        // only: `connection()` discards a closed connection itself).
         inner.p2p.close_pooled_connection(peer).await;
         let r = asker.request_chunk(1, &a_hash()).await;
         assert!(r.is_err(), "the body is still bad");
@@ -3893,6 +3895,8 @@ mod tests {
         let addr = inner.peers.lock().unwrap().get(&1).unwrap().addr.clone();
         let conn = inner.p2p.test_connection(&addr).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        // Measured from before the request: the serve's own 5 s start there.
+        let started = Instant::now();
         write_payload(&mut send, &Payload::ChunkRequest { hash: a_hash() })
             .await
             .unwrap();
@@ -3903,9 +3907,8 @@ mod tests {
             1,
             "the budget was released while the body was still unread"
         );
-        let started = Instant::now();
         while service.held.load(AtomicOrder::SeqCst) != 0
-            && started.elapsed() < Duration::from_secs(10)
+            && started.elapsed() < Duration::from_secs(20)
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -3915,7 +3918,7 @@ mod tests {
             "a body nobody reads kept its budget past the serve bound"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < CHUNK_REQUEST_TIMEOUT + Duration::from_secs(3),
             "released later than the serve bound"
         );
         // The stream was reset, not left open.
