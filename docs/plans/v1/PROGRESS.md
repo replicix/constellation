@@ -73377,3 +73377,82 @@ Mutations, each alone on the head (lib tests of `locks_writer_hold_delegated` an
 | M8 | a release counts as reported even after the root applied the end (no timing) | the four-seed pin (13059 is judged again) |
 | M9 | no release is ever recorded as reported | the release-settle control |
 | M10 | the skips that mattered are not counted | the unit test, the four-seed pin and the 4992 pin (non-vacuity) |
+
+## P2P chunk lanes and byte budgets (stages A, B, C)
+
+Three commits on top of the short-read fix: A (a chunk stream error keeps the control slot; chunk fetches write no link evidence; a serve holds its budget across the body write, bounded by the chunk request timeout, and a cancelled serve keeps its charge until its cache read returns; 4 inbound direct connections per key), B (byte budgets, requester window, classes, 4 chunk streams on the control connection, body-length bound, peer bytes never S3-proven) and C (two chunk lanes per peer on their own ALPN). Decisions: ADR-72 (budgets) and ADR-73 (lanes). Spec: the Fable review of the lane design (16 MUSTs, 10 SHOULDs, 28 tests) and the Opus review of stage A.
+
+Gates (standard set, explicit commit): stage A passed with 649 sim tests; B passed (649/0); C passed with the 11 extra harness scenarios (epoch-member-dies-with-chunk, epoch-member-lost, continuation-epoch, epoch-holder-retired, p2p-handover, p2p-same-identity-restart, p2p-cluster-restart, p2p-partition-tolerance, coop-exact-churn, delegate-backup-handoff-failover, backup-takeover-holds-missing-chunks). The first C gate failed on one clippy lint in a new test (borrow_deref_ref), fixed. The shortest scenarios were checked for real work (p2p-handover reports its first write and a clean 5 of 5 segment decode).
+
+Sweeps: 27 labels (7 flex+unsettled, 20 sticky), plain arm, 2000 seeds each, base against C: 12 failing seeds on each side, fix-only 0, base-only 0. The sim binaries of the two trees are byte-identical (the sim does not link the changed code), so this is no evidence for B or C: the evidence is the gates with the harness scenarios above.
+
+Mutations (each turns the named test red; the tests are in `crates/net/src/peers.rs`, `crates/engine/src/coop.rs` and `crates/engine/src/coop/gate.rs`):
+
+| stage | mutation | test |
+|---|---|---|
+| A | control slot emptied on a stream-scoped error | a_stream_scoped_chunk_error_leaves_the_control_slot |
+| A | chunk fetch writes link evidence (success, error, timeout) | a_chunk_fetch_never_writes_the_link_evidence |
+| A | serve budget released before the body write | the_serving_budget_spans_the_body_write_and_is_bounded |
+| A | no serve bound | the same test |
+| A | no per-key connection cap | a_key_past_its_connection_cap_loses_its_oldest |
+| A | serving slot dropped with the cancelled future, not the read | a_serve_cancelled_in_its_read_keeps_its_charge_until_the_read_returns |
+| B | per-key admission strict (permanent Busy at 64 MiB) | a_requester_at_its_window_is_never_busy_at_any_chunk_size |
+| B | a fresh key refused at the global budget | the_global_budget_holds_across_peers |
+| B | class ignored | waiters_are_served_by_class_then_arrival |
+| B | epoch-member and handoff fetches take no slot | a_handed_off_fetch_waits_for_a_request_slot, an_epoch_member_fetch_waits_for_a_request_slot |
+| B | no cap on control chunk streams | chunk_streams_on_the_control_connection_are_capped |
+| B | no body-length bound | a_body_above_the_bound_is_refused |
+| B | a peer spill proves S3 | peer_bytes_never_prove_s3 |
+| B | no timeout bound on the window | the_budget_table |
+| B | window from one stream's goodput | the_window_follows_the_aggregate_rate_not_a_streams_goodput |
+| B | served slot dropped early | served_chunks_hold_the_peers_share_until_written |
+| B | a cancelled waiter leaks its slot | a_dropped_waiter_gives_its_slot_back |
+| B | starved prefetch goes to S3 | a_starved_prefetch_is_dropped_not_sent_to_s3 |
+| B | prefetch share unbounded | prefetch_gets_a_bounded_share_behind_a_full_demand_queue |
+| B | no-alternative fetch not first | a_fetch_with_no_alternative_never_waits_behind_the_others |
+| B | waits or drops not counted | queued_acquires_are_counted_by_class, a_starved_prefetch_is_dropped_not_sent_to_s3 |
+| B | idle prefetch held back | prefetch_is_admitted_when_demand_leaves_the_budget_unused |
+| C | a control-ALPN connection installs as a lane | a_control_caller_never_gets_a_bulk_connection |
+| C | the lane ALPN serves any request | the_lane_alpn_refuses_every_request_but_chunks_and_pings |
+| C | a lane asks the refresher; no per-stream allowlist check | the_lane_allowlist_is_checked_without_the_refresher |
+| C | evict, close_all, reset keep the lane map | evict_close_all_and_reset_close_the_lanes |
+| C | an install ignores a reset (epoch) | the same test |
+| C | a lane error empties the control slot | a_lane_closed_mid_fetch_falls_back_to_control |
+| C | a lane's address loss runs the evict hook | a_lane_that_lost_its_address_does_not_run_the_evict_hook |
+| C | a cancelled fetch unpools the lane | cancelled_fetches_do_not_unpool_a_healthy_lane |
+| C | no lane dial backoff | a_holder_without_lanes_is_served_on_control_with_backed_off_dials |
+| C | the reaper ignores fetches in flight | an_idle_lane_is_closed_and_a_busy_one_is_not |
+| C | no inbound lane cap | a_key_past_its_lane_cap_loses_its_oldest_lane |
+| C | in-flight counter leaks | a_fetch_dropped_anywhere_releases_its_counter_and_the_charge |
+| C | an inbound lane raises restart suspicion; a lane dials without control | a_lane_waits_for_the_control_connection |
+| C | a suspended node dials lanes | a_suspended_node_dials_no_lanes |
+| C | no fallback to control after a lane error | a_lane_closed_mid_fetch_falls_back_to_control |
+| C | the probe ignores a receiving lane | a_receiving_lane_keeps_the_peer_a_silent_lane_does_not |
+| C | a lane fetch writes link evidence | a_chunk_fetch_never_writes_the_link_evidence |
+| B | a prefetch a demand read waits for is dropped or kept from S3 as readahead is | a_prefetch_a_demand_read_waits_for_is_not_dropped |
+| B | claim_for_demand does not promote the queued prefetch | a_demand_read_promotes_the_queued_prefetch_it_waits_for (prefetch.rs), a_queued_prefetch_a_demand_read_waits_for_is_promoted |
+| B | promote is a no-op | a_prefetch_a_demand_read_waits_for_is_served_as_demand |
+| B | a Busy holder is not noted as starving a prefetch, or the prefetch is hedged to S3 while it answers Busy | a_prefetch_a_busy_holder_starves_is_dropped_not_sent_to_s3 |
+| B | our own full window is not noted, or is counted as a peer miss | a_request_that_times_out_on_our_own_window_is_not_a_peer_miss |
+| B | an epoch member's full window sends a prefetch to S3 | a_prefetch_an_epoch_members_full_window_starves_is_dropped |
+| C | a single-flight guard built inside the task (leaks when a quiesce aborts it) | a_quiesce_does_not_leak_the_lane_single_flight_keys |
+| C | a fall back from a lane is not counted | a_lane_closed_mid_fetch_falls_back_to_control |
+| C | InFlight created before the control stream permit | a_fetch_that_timed_out_queued_behind_the_stream_cap_starts_no_probe |
+
+Fable tests 1-4, 6-10, 12-13, 15-25 are covered by the tests above (test 19 and 21 by the serve-budget and per-size tests; 23 by the gate tests and two wiring tests). Approximations: test 3 does not cover a key removed during the permit wait (the per-stream check is mutated away and caught); test 5 covers a restarted holder with lanes open (chunks served again inside the bound) but not the requester-restart half; test 11 is a unit test of the probe verdict plus a check that lanes are among the connections a probe looks at, since a loopback connection cannot be made silent; test 26 is covered at the net level (`connection_alive` after chunk errors and timeouts) and the driver's rule `outage = !connection_alive` is unchanged; tests 27 and 28 are the gates and the measurements below.
+
+Measurement (two daemons with FUSE, fio randread with one outstanding read per job, a local S3 mock whose GETs are held 5 s so the reader uses the peer; 3 interleaved rounds, n=3 per cell; disk file systems on this box sustain about 125 MiB/s, so those cells are disk-bound and only show "no worse than disk"). Round 1 (A and early B and C) found a regression at 16 outstanding on tmpfs (4 MiB: base 955, B 754, C 764 MiB/s; 3 S3 GETs): prefetch, served strictly after demand, starved behind 16 demand reads until its wait ran out and then took a last-resort S3 GET, so readahead no longer overlapped. A coop-level test with demand reads only did not show it, a daemon reproduction did (B 390 against base 738-947). Fix: prefetch gets a bounded share (one admission per window of demand admissions, at once when no demand waits), a starved prefetch is dropped and counted, never sent to S3, and the no-alternative classes stay first. Round 2 (base, B with the fix, C), MiB/s median with C against base:
+
+| cell | base | B | C | C vs base |
+|---|---|---|---|---|
+| tmpfs 1 MiB x4 | 1018 | 1005 | 1636 | +61% |
+| tmpfs 1 MiB x16 | 1017 | 1015 | 1638 | +61% |
+| tmpfs 4 MiB x4 | 955 | 939 | 1542 | +61% |
+| tmpfs 4 MiB x16 | 949 | 913 | 1534 | +62% |
+| tmpfs 16 MiB x4 | 928 | 909 | 1428 | +54% |
+| tmpfs 16 MiB x16 | 961 | 920 | 1403 | +46% |
+| ext4, xfs, btrfs 4 MiB x4 and x16 | 123-128 | 123-128 | 123-128 | equal (disk-bound) |
+
+B is 0-4% below base on tmpfs (4 MiB x16 -3.8%, 16 MiB x16 -4.2%, with overlapping min-max ranges); C is above base in every cell, p99 completion latency lower, no S3 GETs in any tmpfs cell. Transport only (no daemon), round 1: base 806-938 MiB/s at 4 MiB, C 1592-1756 (x4/x16); a Ping RPC every 5 ms on the control connection during 4 MiB chunk load had p99 2.1 ms (x4) and 10.7 ms (x16) on base, A and B, and 0.8 ms (x4) and 0.9 ms (x16) with lanes.
+
+Out of scope, seen in passing (TRIAGE): while a continuation epoch is open `serve_chunk` serves dirty chunks to any enrolled key, not only to members; `settle` ignores the error of the cache insert (`let _ =`).
