@@ -95860,6 +95860,83 @@ mod late_landing_inbox {
         assert_eq!(h.core.stats.inbox_rerouted_to_p2p, 1);
     }
 
+    /// The settle of `waiting_inbox_op`, its tombstone acknowledged just now
+    /// (its window has not stood), left on the lease path in an active epoch
+    /// with no carrier: the state `flex-tight` seed 615 reached at t=13343.
+    /// The settle enters `lease_path` as `on_acquire_retry` does, with no
+    /// timer armed.
+    fn settle_on_the_lease_path_in_a_carrierless_epoch() -> (Harness, Rid) {
+        let (mut h, rid) = waiting_inbox_op();
+        let (_out, tomb, _) = settle_and_tombstone(&mut h, rid);
+        h.step(Event::S3 {
+            op: tomb,
+            result: S3Result::InboxTombstone(Ok(())),
+        });
+        {
+            let c = h.core.clients.get(&rid).unwrap();
+            assert!(c.settle);
+            assert!(c.withdraw.is_some_and(|w| w.acked_at.is_some()));
+        }
+        h.core.epoch.open = true;
+        h.core.epoch.active = true;
+        h.core.pr.carried = None;
+        assert!(h.core.epoch_refuses_writes());
+        let mut out = Vec::new();
+        if let Some(t) = h.core.clients.get_mut(&rid).and_then(|c| c.timer.take()) {
+            h.core.cancel_timer(t, &mut out);
+        }
+        h.core.clients.get_mut(&rid).unwrap().phase = Phase::AcquireRetry;
+        (h, rid)
+    }
+
+    /// `flex-tight` seed 615: the refusal on the lease path that leaves a
+    /// settle whose tombstones have not stood a window left it in
+    /// `AcquireRetry` with no timer and no job, idle until its deadline (the
+    /// settle cap, 10 s on) although a sequencer was reachable. It waits in
+    /// its backoff now, and the timer routes it again. Fails on the parent:
+    /// no phase change, no timer.
+    #[test]
+    fn a_settle_refused_on_the_lease_path_inside_its_window_is_not_left_idle() {
+        let (mut h, rid) = settle_on_the_lease_path_in_a_carrierless_epoch();
+        let mut out = Vec::new();
+        h.core.lease_path(h.clk(), rid, &h.meta, &mut out);
+        let c = h.core.clients.get(&rid).unwrap();
+        assert_eq!(c.phase, Phase::Backoff);
+        let id = c.timer.expect("the backoff timer is armed");
+        // The epoch ends; the timer routes the settle to the holder.
+        h.core.epoch.active = false;
+        h.core.epoch.open = false;
+        h.core.lease.cached_holder = Some(2);
+        h.advance(h.core.cfg.recall_hold_ms.max(50));
+        let out = h.step(Event::Timer { id });
+        assert_eq!(
+            mutate_rids_to_2(&out),
+            vec![rid],
+            "the settle is routed again: {out:?}"
+        );
+    }
+
+    /// The exception: a settle whose route waits for the withdrawal's last
+    /// acknowledgement is continued by it; a second timer would route it
+    /// twice.
+    #[test]
+    fn a_settle_whose_route_waits_for_the_withdrawal_gets_no_second_timer() {
+        let (mut h, rid) = settle_on_the_lease_path_in_a_carrierless_epoch();
+        h.core
+            .clients
+            .get_mut(&rid)
+            .unwrap()
+            .withdraw
+            .as_mut()
+            .unwrap()
+            .route_waiting = Some((1, 2));
+        let mut out = Vec::new();
+        h.core.lease_path(h.clk(), rid, &h.meta, &mut out);
+        let c = h.core.clients.get(&rid).unwrap();
+        assert_eq!(c.phase, Phase::AcquireRetry);
+        assert!(c.timer.is_none());
+    }
+
     fn mutate_rids_to_2(out: &[Action]) -> Vec<Rid> {
         sends(out)
             .iter()

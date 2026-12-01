@@ -26283,6 +26283,16 @@ fn tfix_o2_a_requester_that_was_the_sequencer_for_three_ms_is_no_sequencer_in_ti
     tfix_pin(&[("flex-tight+unsettled", 936)]);
 }
 
+/// `flex-tight+unsettled` 615 (plan 46 M1.4 exit): a settle refused on the lease
+/// path inside its tombstone window sat idle with no timer until the settle
+/// cap (a sequencer reachable from 14 s, EIO at 23 s). It waits in its backoff
+/// now and is routed again. One I4 violation (an unsettled `EIO` with the root
+/// reachable) on the parent.
+#[test]
+fn inbox_rescue_a_settle_refused_inside_its_window_is_routed_again() {
+    tfix_pin(&[("flex-tight+unsettled", 615)]);
+}
+
 /// Re-pin helper for the pins that plan 46 M1.4 R4 (an outage ends a silent
 /// followed stream) moved off their paths. `R4_PIN=<name>` picks the pin's
 /// per-seed check (the body of its test for one seed, with the same asserts);

@@ -3530,9 +3530,13 @@ impl Core {
             self.finish_as(now, rid, outcome, source, replica, out);
             return;
         }
-        // (A settle whose tombstones have not stood a window yet is answered
-        // at its deadline, which `finish_in_doubt` moved there: refusing it
-        // again here would only send it round its route and back.)
+        // (A settle whose tombstones have not stood a window yet is not
+        // refused again here: that would only send it round its route and
+        // back. It is not left idle either: the deadline that answers it can
+        // be far off (the settle cap), and a sequencer may become reachable
+        // before it (`flex-tight` seed 615). It waits in its backoff, which
+        // routes it again, unless its route waits for the withdrawal's last
+        // acknowledgement, which continues it.)
         if self.clients.get(&rid).is_some_and(|c| {
             c.settle
                 && c.withdraw.is_some_and(|w| {
@@ -3541,6 +3545,13 @@ impl Core {
                             .map_or(w.deadline, |t| t.plus(self.dl_t().settle_window))
                 })
         }) {
+            if self
+                .clients
+                .get(&rid)
+                .is_some_and(|c| c.withdraw.is_none_or(|w| w.route_waiting.is_none()))
+            {
+                self.settle_hold_backoff(now, rid, false, out);
+            }
             return;
         }
         // ADR-58 C2: a sent op that settles is never answered in doubt at
