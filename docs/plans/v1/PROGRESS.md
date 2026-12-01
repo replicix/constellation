@@ -73430,6 +73430,7 @@ Mutations (each turns the named test red; the tests are in `crates/net/src/peers
 | C | the probe ignores a receiving lane | a_receiving_lane_keeps_the_peer_a_silent_lane_does_not |
 | C | a lane fetch writes link evidence | a_chunk_fetch_never_writes_the_link_evidence |
 | B | a prefetch a demand read waits for is dropped or kept from S3 as readahead is | a_prefetch_a_demand_read_waits_for_is_not_dropped |
+| B | a demand read's claim on a prefetch outlives the prefetch (the scheduler's finish does not clear it) | a_claim_on_a_prefetch_is_cleared_when_the_prefetch_ends |
 | B | claim_for_demand does not promote the queued prefetch | a_demand_read_promotes_the_queued_prefetch_it_waits_for (prefetch.rs), a_queued_prefetch_a_demand_read_waits_for_is_promoted |
 | B | promote is a no-op | a_prefetch_a_demand_read_waits_for_is_served_as_demand |
 | B | a Busy holder is not noted as starving a prefetch, or the prefetch is hedged to S3 while it answers Busy | a_prefetch_a_busy_holder_starves_is_dropped_not_sent_to_s3 |
