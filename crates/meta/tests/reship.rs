@@ -106,6 +106,7 @@ fn a_sealed_tail_is_applied_verbatim() {
     let mut want = vec![LogRecord::TailOf {
         epoch: EPOCH_PREV,
         jseq: 1,
+        last: 4,
     }];
     want.extend(recs);
     assert_eq!(journal[0].records, want);
@@ -250,6 +251,7 @@ fn a_row_two_epochs_tails_carry_is_a_dedup_not_a_done_rid() {
     let mut again = vec![LogRecord::TailOf {
         epoch: EPOCH_PREV,
         jseq: 1,
+        last: 2,
     }];
     again.extend(recs.clone());
     assert!(meta.backup_append(EPOCH_PREV, &[tx(1, 2, recs)]).is_ok());
@@ -312,6 +314,7 @@ fn tail_of(jseq: u64) -> LogRecord {
     LogRecord::TailOf {
         epoch: EPOCH_PREV,
         jseq,
+        last: jseq + 1,
     }
 }
 
@@ -916,12 +919,78 @@ fn a_member_row_a_tail_names_is_applied_once() {
     assert!(meta.lookup(ROOT_INO, "held").unwrap().is_some());
 }
 
+/// The takeover's gate over epoch 1's stored tail alone, its sealed hold
+/// reaching `through` (the strand with it, as a successor runs it).
+fn reship_stored_through(meta: &Meta, through: u64) -> constellation_meta::ReshipReport {
+    let proof = Default::default();
+    let carried = Default::default();
+    meta.reship_at_takeover(
+        Some(constellation_meta::StrandArgs {
+            epoch: 2,
+            own_gens: &[],
+            abandoned: None,
+            carried: &carried,
+            proof: &proof,
+            marker: &[],
+            own_lost_from: &Default::default(),
+            reappend_version: 0,
+        }),
+        Some(constellation_meta::TailArgs {
+            epoch: EPOCH_PREV,
+            through,
+            config_version: 3,
+            class: None,
+        }),
+    )
+    .unwrap()
+}
+
 /// Plan 46 M1.4 step 4 (review SHOULD-2): only the transactions the takeover
 /// re-applies name a member copy. One past the sealed prefix (`through`) is
 /// counted `tail_beyond_gap` and never applied, so a copy named only by it
-/// is the only one left: it strands and its rid replays.
+/// is the only one left: it strands and its rid replays. The tail has a real
+/// gap (seq 2 is missing), so the row past it was never acknowledged through
+/// this node: live, not held.
 #[test]
 fn a_member_copy_named_only_by_a_tx_past_the_gap_survives_as_a_replay() {
+    let meta = Meta::open_in_memory().unwrap();
+    let first = vec![
+        create(ROOT_INO, "first", ino(1)),
+        LogRecord::Completed { rid: rid(1, 1) },
+    ];
+    let beyond = vec![
+        create(ROOT_INO, "beyond", ino(2)),
+        LogRecord::Completed { rid: rid(1, 2) },
+    ];
+    meta.install_streamed_committed(EPOCH_PREV, 1, 3, 3, &beyond, true, (0, 0))
+        .unwrap();
+    let txs = [tx(1, 1, first), tx(3, 3, beyond)];
+    assert!(meta.backup_append(EPOCH_PREV, &txs).is_ok());
+    assert_eq!(meta.backup_acked(EPOCH_PREV).unwrap(), 1, "a real gap");
+    let report = reship_stored_through(&meta, 1);
+    assert_eq!(report.tail_applied, 1);
+    assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(
+        report.beyond_gap_live,
+        vec![constellation_meta::BeyondGapTx {
+            epoch: EPOCH_PREV,
+            first: 3,
+            last: 3,
+            rid: Some(rid(1, 2)),
+            held: false,
+        }]
+    );
+    let queued = meta.pending_replays().unwrap();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0].rid, rid(1, 2));
+}
+
+/// The cut twin of the test above: the same tail with no gap, `through`
+/// lowered under it. The row past `through` lies under the store's
+/// contiguous hold: a backup acknowledges what it holds so, so the row is
+/// held, and the core calls it a cut.
+#[test]
+fn a_row_past_through_under_a_contiguous_hold_is_held() {
     let meta = Meta::open_in_memory().unwrap();
     let first = vec![
         create(ROOT_INO, "first", ino(1)),
@@ -935,33 +1004,168 @@ fn a_member_copy_named_only_by_a_tx_past_the_gap_survives_as_a_replay() {
         .unwrap();
     let txs = [tx(1, 1, first), tx(2, 2, beyond)];
     assert!(meta.backup_append(EPOCH_PREV, &txs).is_ok());
-    let proof = Default::default();
-    let carried = Default::default();
-    let report = meta
-        .reship_at_takeover(
-            Some(constellation_meta::StrandArgs {
-                epoch: 2,
-                own_gens: &[],
-                abandoned: None,
-                carried: &carried,
-                proof: &proof,
-                marker: &[],
-                own_lost_from: &Default::default(),
-                reappend_version: 0,
-            }),
-            Some(constellation_meta::TailArgs {
-                epoch: EPOCH_PREV,
-                through: 1,
-                config_version: 3,
-                class: None,
-            }),
-        )
-        .unwrap();
+    assert_eq!(meta.backup_acked(EPOCH_PREV).unwrap(), 2);
+    let report = reship_stored_through(&meta, 1);
     assert_eq!(report.tail_applied, 1);
     assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(report.beyond_gap_live.len(), 1, "{report:?}");
+    assert!(report.beyond_gap_live[0].held, "{report:?}");
     let queued = meta.pending_replays().unwrap();
     assert_eq!(queued.len(), 1, "{queued:?}");
-    assert_eq!(queued[0].rid, rid(1, 2));
+}
+
+/// The log carries `rows` of `epoch`'s journal, `records` (a segment of the
+/// epoch applied ahead of its position, as when the owner shipped a row ahead
+/// of a held one), so that `row_in_log(epoch, seq)` holds for each of them.
+fn log_carries(meta: &Meta, epoch: u64, rows: &[u64], records: &[LogRecord]) {
+    meta.apply_segment_rows(
+        1,
+        epoch,
+        0,
+        rows,
+        &vec![(0, 0); rows.len()],
+        records,
+        &Default::default(),
+    )
+    .unwrap();
+    meta.session().advance_rows(
+        1,
+        Some(constellation_meta::JournalPos { epoch, jseq: 0 }),
+        rows,
+    );
+    assert!(meta.session().row_in_log(epoch, rows[0]));
+}
+
+/// W6 T1: a row past `through` whose seq the log carries counts in the log
+/// and is not live, though it lies under the store's hold (the log test comes
+/// before the hold test: a kept merge leaves such a copy above its tip).
+#[test]
+fn a_log_carried_row_past_through_counts_in_the_log_not_live() {
+    let meta = Meta::open_in_memory().unwrap();
+    let recs = vec![create(ROOT_INO, "shipped", ino(1))];
+    // The log carries epoch 1's seq 1 (shipped ahead of a held row).
+    log_carries(&meta, EPOCH_PREV, &[1], &recs);
+    assert!(meta.backup_append(EPOCH_PREV, &[tx(1, 1, recs)]).is_ok());
+    assert_eq!(meta.backup_acked(EPOCH_PREV).unwrap(), 1);
+    let report = reship_stored_through(&meta, 0);
+    assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(report.tail_beyond_gap_in_log, 1, "{report:?}");
+    assert!(report.beyond_gap_live.is_empty(), "{report:?}");
+}
+
+/// W6 T1 (twin, review MUST-5): a copy that carries a re-ship's identity
+/// (`TailOf` of epoch 1) with no rid, held in epoch 2's tail, is in the log
+/// at `(2, last)` the way the kept merge skips it, though the identity's own
+/// epoch shows nothing. By identity alone it would be live and held.
+#[test]
+fn a_re_shipped_copy_without_a_rid_is_in_the_log_by_its_position() {
+    let meta = Meta::open_in_memory().unwrap();
+    let carried = vec![create(ROOT_INO, "y", ino(1))];
+    log_carries(&meta, 2, &[1], &carried);
+    let mut again = vec![LogRecord::TailOf {
+        epoch: EPOCH_PREV,
+        jseq: 5,
+        last: 6,
+    }];
+    again.push(create(ROOT_INO, "x", ino(2)));
+    assert!(meta.backup_append(2, &[tx(1, 1, again)]).is_ok());
+    let report = meta
+        .reship_epochs_at_takeover(
+            None,
+            &[constellation_meta::TailArgs {
+                epoch: 2,
+                through: 0,
+                config_version: 3,
+                class: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(report.tail_beyond_gap_in_log, 1, "{report:?}");
+    assert!(report.beyond_gap_live.is_empty(), "{report:?}");
+}
+
+/// W6 T2: the contiguous hold bridges no gap. A row past a real gap is live
+/// and not held; the one under a contiguous hold is held; the spans past
+/// `through` list every stored transaction there, holes included.
+#[test]
+fn a_row_past_a_real_gap_is_not_held() {
+    let meta = Meta::open_in_memory().unwrap();
+    let a = vec![
+        create(ROOT_INO, "a", ino(1)),
+        LogRecord::Completed { rid: rid(2, 1) },
+    ];
+    let b = vec![
+        create(ROOT_INO, "b", ino(2)),
+        LogRecord::Completed { rid: rid(2, 2) },
+    ];
+    let c = vec![
+        create(ROOT_INO, "c", ino(3)),
+        LogRecord::Completed { rid: rid(2, 3) },
+    ];
+    // a: 1..2, b: 3..4 (contiguous), c: 6..7 (past a gap at 5).
+    let txs = [tx(1, 2, a), tx(3, 4, b), tx(6, 7, c)];
+    assert!(meta.backup_append(EPOCH_PREV, &txs).is_ok());
+    assert_eq!(meta.backup_acked(EPOCH_PREV).unwrap(), 4);
+    let report = reship_stored_through(&meta, 2);
+    assert_eq!(report.tail_beyond_gap, 2);
+    let live: Vec<(u64, bool)> = report
+        .beyond_gap_live
+        .iter()
+        .map(|t| (t.first, t.held))
+        .collect();
+    assert_eq!(live, vec![(3, true), (6, false)], "{report:?}");
+    assert_eq!(
+        report.beyond_gap_spans,
+        vec![(EPOCH_PREV, 3, 4), (EPOCH_PREV, 6, 7)]
+    );
+}
+
+/// Review MUST-4: a row whose rid has an outcome here that no re-ship in the
+/// log proves carried is `tail_beyond_gap_done`, never `_in_log`; and an
+/// outcome of the other kind (a refusal of the rid against a `Completed` row)
+/// proves nothing: the row stays live.
+#[test]
+fn a_done_rid_past_through_is_counted_apart_and_an_outcome_of_another_kind_is_live() {
+    // The log carries the rid completed under another identity: done.
+    let meta = reshipped_and_read_again(&[&reshipped(3, row(7))], row(7));
+    let report = reship_stored_through(&meta, 0);
+    assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(report.tail_beyond_gap_done, 1, "{report:?}");
+    assert_eq!(report.tail_beyond_gap_in_log, 0, "{report:?}");
+    assert!(report.beyond_gap_live.is_empty(), "{report:?}");
+    // The log carries a refusal of the rid, the row says it executed: live.
+    let refusal = vec![LogRecord::Refused {
+        rid: rid(2, 1),
+        code: Code::Exists,
+    }];
+    let meta = reshipped_and_read_again(&[&refusal], row(7));
+    assert!(meta.completed_outcome(rid(2, 1)).unwrap().is_some());
+    let report = reship_stored_through(&meta, 0);
+    assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(report.tail_beyond_gap_done, 0, "{report:?}");
+    assert_eq!(report.beyond_gap_live.len(), 1, "{report:?}");
+}
+
+/// Review SHOULD-1: a row that carries a `DropHeld` the log lacks (its
+/// dropper's undecided drop) is a safe drop of its own class, never live.
+#[test]
+fn an_undecided_drop_held_past_through_is_fenced_not_live() {
+    let meta = Meta::open_in_memory().unwrap();
+    let drop_held = LogRecord::DropHeld {
+        ino: ino(1),
+        chunks: Vec::new(),
+        rolled_back: Vec::new(),
+        fills: Vec::new(),
+        queued: Vec::new(),
+    };
+    assert!(meta
+        .backup_append(EPOCH_PREV, &[tx(1, 1, vec![drop_held])])
+        .is_ok());
+    let report = reship_stored_through(&meta, 0);
+    assert_eq!(report.tail_beyond_gap, 1);
+    assert_eq!(report.tail_beyond_gap_fenced, 1, "{report:?}");
+    assert!(report.beyond_gap_live.is_empty(), "{report:?}");
 }
 
 /// ADR-51 (M5): a member that is not the claimant applies the marker segment
@@ -1586,4 +1790,48 @@ fn a_filler_in_an_appended_copy_supersedes_the_claimants_stored_row() {
         .collect();
     assert_eq!(spans, vec![(1, 1, 2), (2, 2, 0), (3, 3, 2)]);
     assert_eq!(meta.backup_acked(EPOCH_PREV).unwrap(), 3);
+}
+
+/// W6: the extent a re-ship's `TailOf` names is written in the transaction
+/// that applies it, exactly `first..=last` of that epoch, and survives a
+/// restart; a seq past `last`, before `first`, in another epoch, or of a
+/// neighbouring transaction is not carried by it.
+#[test]
+fn a_reshipped_transactions_extent_is_exact_and_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    {
+        let meta = Meta::open(&path).unwrap();
+        let recs = vec![
+            LogRecord::TailOf {
+                epoch: EPOCH_PREV,
+                jseq: 13,
+                last: 14,
+            },
+            create(ROOT_INO, "x", ino(1)),
+            LogRecord::Completed { rid: rid(2, 1) },
+        ];
+        meta.apply_segment_rows(
+            1,
+            2,
+            0,
+            &[1, 2, 3],
+            &[(0, 0); 3],
+            &recs,
+            &Default::default(),
+        )
+        .unwrap();
+        for (seq, want) in [(12, false), (13, true), (14, true), (15, false)] {
+            assert_eq!(meta.log_names_seq(EPOCH_PREV, seq), want, "seq {seq}");
+        }
+        assert!(!meta.log_names_seq(2, 13), "another epoch");
+    }
+    let meta = Meta::open(&path).unwrap();
+    for (seq, want) in [(12, false), (13, true), (14, true), (15, false)] {
+        assert_eq!(
+            meta.log_names_seq(EPOCH_PREV, seq),
+            want,
+            "after restart, seq {seq}"
+        );
+    }
 }

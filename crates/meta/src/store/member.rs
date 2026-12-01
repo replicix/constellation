@@ -27,7 +27,7 @@
 //!    `Archive` row of an older epoch the log does not carry is not kept (it
 //!    was never committed; rule 4's reason, which the claimant never applies
 //!    to its own marker).
-//! 1. **Coverage.** A segment that carries `TailOf { epoch, jseq }` — a
+//! 1. **Coverage.** A segment that carries `TailOf { epoch, jseq, .. }` — a
 //!    re-shipped transaction's identity — retires the row `(epoch, jseq)`;
 //!    a segment of the copy's own epoch retires the rows it ships (named by
 //!    its `rows`, or at or below its `through`). The same facts are judged
@@ -202,6 +202,17 @@ fn named_key(epoch: u64, jseq: u64) -> String {
     format!("member_named:{epoch}:{jseq}")
 }
 
+// - `member_extent:{e}:{first:020}` -> `last`: the log carried a re-ship of
+//   the transaction `first..=last` of epoch `e`'s journal (`TailOf { epoch,
+//   jseq: first, last }`), written in the transaction that applies the
+//   record (the same one that writes `member_named`), so a restart never
+//   sees one without the other. The seqs the log carries by that identity are
+//   exactly `first..=last`, which the claim's coverage check reads
+//   (`Meta::log_names_seq`). The first seq is zero-padded to sort numerically.
+fn extent_key(epoch: u64, first: u64) -> String {
+    format!("member_extent:{epoch}:{first:020}")
+}
+
 /// The value of a `member_reshipped` key that two re-ships of one identity
 /// with different records left: it matches no fingerprint.
 const RESHIP_CONFLICT: &str = "conflict";
@@ -349,13 +360,14 @@ pub(crate) fn note_log_tail_tx(
     }
     for (i, rec) in records.iter().enumerate() {
         match rec {
-            LogRecord::TailOf { epoch, jseq } => {
+            LogRecord::TailOf { epoch, jseq, last } => {
                 changed |= kv_raise(tx, meta, &reship_key(*epoch), *jseq)?;
                 let named = named_key(*epoch, *jseq);
                 if kv_get_tx(&*tx, &meta.local, &named)?.is_none() {
                     kv_set_tx(tx, &meta.local, &named, "1");
                     changed = true;
                 }
+                changed |= kv_raise(tx, meta, &extent_key(*epoch, *jseq), *last)?;
                 changed |= note_reship_tx(tx, meta, (*epoch, *jseq), &records[i + 1..])?;
             }
             LogRecord::TailFollowsThrough {
@@ -398,7 +410,7 @@ pub(crate) fn reship_progress_tx(
             } if *prev_epoch == epoch => {
                 announced = Some(announced.map_or(*through, |o| o.max(*through)));
             }
-            LogRecord::TailOf { epoch: e, jseq } if *e == epoch => {
+            LogRecord::TailOf { epoch: e, jseq, .. } if *e == epoch => {
                 reached = Some(reached.map_or(*jseq, |o| o.max(*jseq)));
             }
             _ => {}
@@ -716,6 +728,21 @@ pub(crate) fn adopt_log_tail_facts_tx(
             }
         }
     }
+    let mut extents: Vec<(String, u64)> = Vec::new();
+    for guard in side_snap.prefix(&side.local, b"member_extent:") {
+        let (k, v) = guard.into_inner()?;
+        if let (Ok(k), Some(v)) = (
+            String::from_utf8(k.to_vec()),
+            std::str::from_utf8(&v)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok()),
+        ) {
+            extents.push((k, v));
+        }
+    }
+    for (k, v) in extents {
+        kv_raise(tx, meta, &k, v)?;
+    }
     for guard in side_snap.prefix(&side.local, b"member_reshipped:") {
         let (k, v) = guard.into_inner()?;
         if let (Ok(k), Ok(v)) = (String::from_utf8(k.to_vec()), String::from_utf8(v.to_vec())) {
@@ -770,7 +797,7 @@ pub struct MemberCopyInfo {
 /// first record if that is a `TailOf` (plan 43 C1-4).
 pub fn tail_identity(records: &[LogRecord]) -> Option<(u64, u64)> {
     match records.first() {
-        Some(LogRecord::TailOf { epoch, jseq }) => Some((*epoch, *jseq)),
+        Some(LogRecord::TailOf { epoch, jseq, .. }) => Some((*epoch, *jseq)),
         _ => None,
     }
 }
@@ -1987,7 +2014,7 @@ pub(crate) fn member_rules_tx(
     let mut abandoned: std::collections::BTreeMap<u64, u64> = Default::default();
     for rec in f.records {
         match rec {
-            LogRecord::TailOf { epoch, jseq } => {
+            LogRecord::TailOf { epoch, jseq, .. } => {
                 tail_ids.insert((*epoch, *jseq));
             }
             LogRecord::TailFollowsThrough {
@@ -2333,6 +2360,39 @@ impl Meta {
         jseq: u64,
     ) -> Result<bool, MetaError> {
         Ok(tx.get(&self.local, retired_key(epoch, jseq))?.is_some())
+    }
+
+    /// Whether the log carries `seq` of `epoch`'s journal as part of a
+    /// re-shipped transaction (`TailOf { epoch, jseq: first, last }` with
+    /// `first <= seq <= last`, the extent that record named): the one
+    /// transaction whose first seq is the highest one at or below `seq`, in
+    /// that epoch. Never a maximum over transactions or a neighbouring seq;
+    /// a read error answers no.
+    pub fn log_names_seq(&self, epoch: u64, seq: u64) -> bool {
+        let r = self.db.read_tx();
+        let prefix = format!("member_extent:{epoch}:");
+        let Some(Ok(guard)) = r
+            .range(
+                &self.local,
+                extent_key(epoch, 0).into_bytes()..=extent_key(epoch, seq).into_bytes(),
+            )
+            .next_back()
+            .map(|g| g.into_inner())
+        else {
+            return false;
+        };
+        let (k, v) = guard;
+        let Some(first) = std::str::from_utf8(&k)
+            .ok()
+            .and_then(|k| k.strip_prefix(prefix.as_str()))
+            .and_then(|f| f.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        let last = std::str::from_utf8(&v)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        last.is_some_and(|last| first <= seq && seq <= last)
     }
 
     /// Whether the transaction `(epoch, jseq)` (by the identity a member
@@ -2683,7 +2743,11 @@ mod release_tests {
                 assert!(put_row_tx(&mut tx, &meta, 1, &create_row(first)).unwrap());
             }
             tx.commit().unwrap();
-            let named = [LogRecord::TailOf { epoch: 1, jseq: 3 }];
+            let named = [LogRecord::TailOf {
+                epoch: 1,
+                jseq: 3,
+                last: 3,
+            }];
             let marker = [LogRecord::TailFollowsThrough {
                 prev_epoch: 1,
                 through: 3,

@@ -4954,6 +4954,14 @@ impl Core {
                 "claimed a lease whose group may hold acknowledged rows without a tail"
             );
         }
+        // W6: what this claim knows to be committed, per epoch, before
+        // `fetched` goes: the lease it read names an inherited tail (a
+        // re-adoption's is the node's own, and survives the loss of
+        // `fetched`), every fetch answer (a source's hold or a union's tip),
+        // and the stored union a re-adoption re-ships. Set at every setup,
+        // never carried over from an earlier gate (`tail_reshipped` clears it).
+        self.bk.gate_claimed =
+            super::backup::claimed_extents(prev.as_ref(), &self.bk.fetched, &kept_tails);
         self.bk.fetched.clear();
         // Plan 43 C1-4: what this gate re-ships reaches `through` (the
         // sealed tail's contiguous hold: its marker says so), and the group

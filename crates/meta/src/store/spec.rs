@@ -908,6 +908,26 @@ pub struct TailArgs {
 /// class each was journaled under): `Meta::appends_behind_own_committed_tx`.
 type FollowingAppends = HashMap<(u64, u64), RowCommit>;
 
+/// [`Meta::appends_behind_own_committed_tx`]'s answer: the following appends,
+/// the own gated rows past `through` and the own ungated ones.
+type OwnPast = (FollowingAppends, HashSet<(u64, u64)>, HashSet<(u64, u64)>);
+
+/// W6: a transaction of a sealed tail past the gate's `through` that the log
+/// does not carry and no own journal row keeps (`ReshipReport::beyond_gap_live`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeyondGapTx {
+    pub epoch: u64,
+    pub first: u64,
+    pub last: u64,
+    /// The rid of its `Completed` (else its `Refused`) record, if any.
+    pub rid: Option<Rid>,
+    /// The store's contiguous hold of the epoch reaches `last`
+    /// ([`crate::store::backup::contiguous_hold`], which bridges no gap): a
+    /// backup acknowledges what it holds so, so this row was acknowledged
+    /// through this node.
+    pub held: bool,
+}
+
 /// What [`Meta::reship_at_takeover`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReshipReport {
@@ -922,8 +942,39 @@ pub struct ReshipReport {
     pub own_halted_gens: BTreeSet<u64>,
     /// Tail transactions journaled.
     pub tail_applied: usize,
-    /// Transactions past the sealed hold's contiguous prefix, not re-shipped.
+    /// Transactions past the sealed hold's contiguous prefix, not re-shipped:
+    /// the sum of the classes below (`tail_beyond_gap_in_log`, `_fenced`,
+    /// `_own_append`, `_done`, `beyond_gap_replayed` and `beyond_gap_live`).
     pub tail_beyond_gap: usize,
+    /// W6 (a): of `tail_beyond_gap`, the log carries the row (its identity or
+    /// its position, a `DropHeld` that retired it, or a re-ship of it whose
+    /// outcome is here). Dropping it loses nothing.
+    pub tail_beyond_gap_in_log: usize,
+    /// W6: of `tail_beyond_gap`, a row that carries a `DropHeld` the log
+    /// lacks (`tail_drop_fenced`'s rule): its dropper's undecided drop, which
+    /// never happened.
+    pub tail_beyond_gap_fenced: usize,
+    /// W6: of `tail_beyond_gap`, this node's own append of a delegate's row
+    /// (not behind a re-journaled row): it stays in the journal and ships by
+    /// the ordinary path.
+    pub tail_beyond_gap_own_append: usize,
+    /// W6: of `tail_beyond_gap`, a row whose rid has an outcome of the same
+    /// kind here and that no re-ship in the log proves carried
+    /// (`tail_done`'s rule): counted apart, never taken for log-carried.
+    pub tail_beyond_gap_done: usize,
+    /// W6: of `tail_beyond_gap`, the rows nothing above shows to be carried:
+    /// the core judges each against the extents its gate claimed
+    /// (`Core::tail_reshipped`).
+    pub beyond_gap_live: Vec<BeyondGapTx>,
+    /// W6: of `tail_beyond_gap`, this node's own ungated rows the strand of
+    /// the same transaction queued for replay by rid (the tail's copy must
+    /// not ship too). Non-fatal in the core; the sim fails the seed unless
+    /// the log ends up carrying the rid's outcome or the row.
+    pub beyond_gap_replayed: Vec<BeyondGapTx>,
+    /// W6: every transaction of the tails past its `through`, a hole
+    /// included, as `(epoch, first, last)`: what is stored above the gate's
+    /// reach, for the core's check that a claimed extent is backed by rows.
+    pub beyond_gap_spans: Vec<(u64, u64, u64)>,
     /// Tripwire (S1 spec 4.3): of `tail_beyond_gap`, this node's own
     /// committed rows (`gen == 0`, gated) of a self-reclaimed tail. They were
     /// answered to their clients and are not re-shipped. Must be 0; behaviour
@@ -5916,7 +5967,7 @@ impl Meta {
         let tail_ids: HashSet<(u64, u64)> = records
             .iter()
             .filter_map(|rec| match rec {
-                LogRecord::TailOf { epoch, jseq } => Some((*epoch, *jseq)),
+                LogRecord::TailOf { epoch, jseq, .. } => Some((*epoch, *jseq)),
                 _ => None,
             })
             .collect();
@@ -6943,14 +6994,18 @@ impl Meta {
     /// row's identity with the class it was journaled under (S1: the
     /// re-journaled row keeps it), and, second, the identities of this
     /// node's own committed (`gen == 0`, gated) rows past `through`, which
-    /// the tail never re-ships (the tripwire of `reship_epochs_at_takeover`).
+    /// the tail never re-ships (the tripwire of `reship_epochs_at_takeover`);
+    /// and, third (W6), the identities of this node's own ungated (`gen ==
+    /// 0`, not gated) rows past `through`, which the strand queues for replay
+    /// by rid and the tail does not re-ship.
     fn appends_behind_own_committed_tx(
         &self,
         tx: &impl Readable,
         tails: &[(TailArgs, Vec<crate::BackupTx>)],
-    ) -> Result<(FollowingAppends, HashSet<(u64, u64)>), MetaError> {
+    ) -> Result<OwnPast, MetaError> {
         let mut out = HashMap::new();
         let mut own_gated_past = HashSet::new();
+        let mut own_ungated_past = HashSet::new();
         for (t, txs) in tails {
             let mut committed_from: Option<u64> = None;
             for bt in txs {
@@ -6958,18 +7013,11 @@ impl Meta {
                     continue;
                 }
                 let has_ident = crate::store::member::tail_identity(&bt.records).is_some();
-                let Some(j) = local::get_journal_tx_head(tx, self, bt.first)? else {
+                let Some(j) = self.own_journal_row_tx(tx, t.epoch, bt)? else {
                     continue;
                 };
-                if j.epoch != t.epoch || j.last != bt.last {
-                    continue;
-                }
-                let own: Vec<LogRecord> = local::journal_records(tx, self, bt.first, bt.last)?
-                    .into_iter()
-                    .map(|(_, rec)| rec)
-                    .collect();
-                if own != bt.records {
-                    continue;
+                if j.gen == 0 && !j.class.gated() && bt.last > t.through {
+                    own_ungated_past.insert((t.epoch, bt.first));
                 }
                 if has_ident {
                     // An own row an earlier gate re-journaled (it carries
@@ -6998,7 +7046,130 @@ impl Meta {
                 }
             }
         }
-        Ok((out, own_gated_past))
+        Ok((out, own_gated_past, own_ungated_past))
+    }
+
+    /// The journal row at `bt.first` when it is this node's own copy of `bt`
+    /// (the same epoch, last seq and records).
+    fn own_journal_row_tx(
+        &self,
+        tx: &impl Readable,
+        epoch: u64,
+        bt: &crate::BackupTx,
+    ) -> Result<Option<local::JournalTxHead>, MetaError> {
+        let Some(j) = local::get_journal_tx_head(tx, self, bt.first)? else {
+            return Ok(None);
+        };
+        if j.epoch != epoch || j.last != bt.last {
+            return Ok(None);
+        }
+        let own: Vec<LogRecord> = local::journal_records(tx, self, bt.first, bt.last)?
+            .into_iter()
+            .map(|(_, rec)| rec)
+            .collect();
+        Ok((own == bt.records).then_some(j))
+    }
+
+    /// W6: the class of a transaction `bt` of tail `t` past `t.through` that
+    /// the gate does not re-ship (behaviour unchanged: it counts, never
+    /// writes). In this order: the log carries it (by identity, by position,
+    /// by a `DropHeld` that retired it, or as a re-ship whose outcome is
+    /// here); it carries a `DropHeld` the log lacks; it is this node's own
+    /// append of a delegate's row, which stays in the journal; its rid has an
+    /// outcome of its own kind here (counted apart from the log-carried);
+    /// else it is live and goes to the core with whether the store's
+    /// contiguous hold `hold` reaches it. The log test comes before the hold
+    /// test: a kept merge leaves out a copy above its tip that the log
+    /// carries, and that copy can lie at or below the hold.
+    #[allow(clippy::too_many_arguments)] // the one row's context, read once per tail
+    fn classify_beyond_gap_tx(
+        &self,
+        tx: &impl Readable,
+        t: &TailArgs,
+        bt: &crate::BackupTx,
+        hold: u64,
+        replayable: bool,
+        queued_now: &HashSet<Rid>,
+        report: &mut ReshipReport,
+    ) -> Result<(), MetaError> {
+        let ident = crate::store::member::tail_identity(&bt.records).unwrap_or((t.epoch, bt.first));
+        let last_of = if ident == (t.epoch, bt.first) {
+            bt.last
+        } else {
+            ident.1
+        };
+        let session = self.session();
+        if session.row_in_log(ident.0, last_of)
+            || session.row_in_log(t.epoch, bt.last)
+            || self.row_retired_tx(tx, ident.0, ident.1)?
+        {
+            report.tail_beyond_gap_in_log += 1;
+            return Ok(());
+        }
+        let completed = bt.records.iter().find_map(|r| match r {
+            LogRecord::Completed { rid } => Some(*rid),
+            _ => None,
+        });
+        let refused = bt.records.iter().find_map(|r| match r {
+            LogRecord::Refused { rid, .. } => Some(*rid),
+            _ => None,
+        });
+        let rid = completed.or(refused);
+        // The row is this node's own ungated one, and the strand of this
+        // very transaction queued its rid for replay: it re-executes there
+        // (plan 30 §M3b), so the tail's copy must not ship. The sim fails the
+        // seed unless the log ends up carrying its outcome or the row.
+        if replayable && rid.is_some_and(|r| queued_now.contains(&r)) {
+            report.beyond_gap_replayed.push(BeyondGapTx {
+                epoch: t.epoch,
+                first: bt.first,
+                last: bt.last,
+                rid,
+                held: bt.last <= hold,
+            });
+            return Ok(());
+        }
+        if bt
+            .records
+            .iter()
+            .any(|r| matches!(r, LogRecord::DropHeld { .. }))
+        {
+            report.tail_beyond_gap_fenced += 1;
+            return Ok(());
+        }
+        if self
+            .own_journal_row_tx(tx, t.epoch, bt)?
+            .is_some_and(|j| j.gen != 0 && j.appended)
+        {
+            report.tail_beyond_gap_own_append += 1;
+            return Ok(());
+        }
+        if let Some(r) = rid {
+            if let Some(outcome) = crate::store::inbox::completed_outcome_tx(tx, self, r)? {
+                if self.reship_in_log_tx(tx, ident, &bt.records)? {
+                    report.tail_beyond_gap_in_log += 1;
+                    return Ok(());
+                }
+                // (The outcome must be the row's own kind: a refusal of the
+                // rid is no proof that its executed row is carried.)
+                let same_kind = match outcome {
+                    crate::store::inbox::CompletedOutcome::Executed { .. } => completed.is_some(),
+                    crate::store::inbox::CompletedOutcome::Refused { .. } => completed.is_none(),
+                };
+                if same_kind {
+                    report.tail_beyond_gap_done += 1;
+                    return Ok(());
+                }
+            }
+        }
+        report.beyond_gap_live.push(BeyondGapTx {
+            epoch: t.epoch,
+            first: bt.first,
+            last: bt.last,
+            rid,
+            held: bt.last <= hold,
+        });
+        Ok(())
     }
 
     /// Whether the log carried a re-ship of identity `ident` whose
@@ -7073,7 +7244,7 @@ impl Meta {
         // of its own stream that moves. Computed before `tail_idents`: the
         // moved rows are re-applied by this gate, so they name a copy too.
         // (Only with a strand: it is the strand that takes the moved rows out.)
-        let (follows, own_gated_past) = if strand.is_some() {
+        let (follows, own_gated_past, own_ungated_past) = if strand.is_some() {
             self.appends_behind_own_committed_tx(&tx, &tail_txs)?
         } else {
             Default::default()
@@ -7104,16 +7275,39 @@ impl Meta {
             Some(args) if reappends_own => self.own_delegate_rows_tx(&tx, args.own_gens)?,
             _ => Vec::new(),
         };
+        // W6: the replays the strand queues, found by the queue before and
+        // after it (only with an own ungated row past `through` to judge).
+        let queued_before: HashSet<Rid> = if own_ungated_past.is_empty() {
+            HashSet::new()
+        } else {
+            read_pending_replays(&tx, self)?
+                .into_iter()
+                .map(|o| o.rid)
+                .collect()
+        };
         if let Some(args) = strand {
             part = self.strand_part_tx(&mut tx, &staged, args, &tail_idents, &follows)?;
             report.stranded = part.stranded;
         }
+        let queued_now: HashSet<Rid> = if own_ungated_past.is_empty() {
+            HashSet::new()
+        } else {
+            read_pending_replays(&tx, self)?
+                .into_iter()
+                .map(|o| o.rid)
+                .filter(|r| !queued_before.contains(r))
+                .collect()
+        };
         let mut journaled: Vec<((u64, u64), local::JournaledTx)> = Vec::new();
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
         for (t, txs) in &tail_txs {
             let _class = t.class.map(crate::store::journal::PendingClass::set);
             let mut moved: Vec<crate::BackupTx> = Vec::new();
+            let hold = super::backup::contiguous_hold(txs.iter().map(|x| (x.first, x.last)));
             for bt in txs {
+                if bt.last > t.through {
+                    report.beyond_gap_spans.push((t.epoch, bt.first, bt.last));
+                }
                 if bt.records.is_empty() {
                     // A hole: rows the holder had shipped (or rolled back)
                     // before it streamed past them; nothing to re-apply.
@@ -7143,6 +7337,16 @@ impl Meta {
                         );
                     }
                     report.tail_beyond_gap += 1;
+                    let replayable = own_ungated_past.contains(&(t.epoch, bt.first));
+                    self.classify_beyond_gap_tx(
+                        &tx,
+                        t,
+                        bt,
+                        hold,
+                        replayable,
+                        &queued_now,
+                        &mut report,
+                    )?;
                     continue;
                 }
                 // ADR-51: an identity an earlier epoch's tail re-journaled
@@ -7304,6 +7508,7 @@ impl Meta {
                         r.push(LogRecord::TailOf {
                             epoch: t.epoch,
                             jseq: bt.first,
+                            last: bt.last,
                         });
                         r.extend(bt.records.iter().cloned());
                         std::borrow::Cow::Owned(r)

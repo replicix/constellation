@@ -3672,7 +3672,7 @@ fn journal_rows<'a>(
 ) -> super::history::JournalOrder {
     let mut out = super::history::JournalOrder::new();
     // ADR-59: a transaction a takeover re-shipped from its predecessor's
-    // tail begins with `TailOf { epoch, jseq }`: the tenure that first held
+    // tail begins with `TailOf { epoch, jseq, .. }`: the tenure that first held
     // it, `(epoch, the epoch's node, jseq)` (the node of any unfenced
     // segment of that epoch, 0 when none is left), is its origin row. The
     // gate's own segment carries no rows list, and then the origin is all
@@ -3687,7 +3687,7 @@ fn journal_rows<'a>(
             continue;
         };
         let tail = |back: usize| match idx.checked_sub(back).and_then(|i| seg.records.get(i)) {
-            Some(LogRecord::TailOf { epoch, jseq }) => Some((*epoch, *jseq)),
+            Some(LogRecord::TailOf { epoch, jseq, .. }) => Some((*epoch, *jseq)),
             _ => None,
         };
         let tailed = match seg.records.get(*idx) {
@@ -3718,7 +3718,7 @@ fn journal_rows<'a>(
 /// The execution identity of every completed rid and every `Refused` row
 /// (`session::ExecIdentity`): `(epoch, journal seq)` of the journal that
 /// first held its transaction. A transaction a takeover re-shipped from its
-/// predecessor's tail begins with `TailOf { epoch, jseq }` (kept through any
+/// predecessor's tail begins with `TailOf { epoch, jseq, .. }` (kept through any
 /// number of re-ships), the transaction's first record: it is the record
 /// right before a `Refused` (`TailOf`, `Refused`), and one or two before a
 /// `Completed`, which sits right behind the transaction's first record
@@ -3758,7 +3758,7 @@ fn exec_identity(oracle: &check::Oracle) -> super::session::ExecIdentity {
             return super::session::ExecIdentity::new();
         };
         let tail = |back: usize| match idx.checked_sub(back).and_then(|i| seg.records.get(i)) {
-            Some(LogRecord::TailOf { epoch, jseq }) => Some((*epoch, *jseq)),
+            Some(LogRecord::TailOf { epoch, jseq, .. }) => Some((*epoch, *jseq)),
             _ => None,
         };
         let id = match seg.records.get(*idx) {
@@ -8174,6 +8174,14 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 stats.tail_own_gated_beyond_gap, report.stats
             ));
         }
+        // W6: the last incarnation's own count (the oracle's sum over every
+        // incarnation, `oracles.gate`, is checked below as well).
+        if stats.tail_beyond_gap_cut > 0 {
+            return Err(format!(
+                "node {id}: {} committed row(s) of a sealed tail cut at the gate (tail_beyond_gap_cut)\n  stats: {:#?}",
+                stats.tail_beyond_gap_cut, report.stats
+            ));
+        }
         // A tail answer (a self-sealed claim's member copy, a fetched tail)
         // whose contiguous hold stops below its tip: the gate would drop the
         // rows past the gap. Any fails the seed.
@@ -8211,6 +8219,13 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             ));
         }
     }
+    // W6: the sealed-tail gates over every incarnation, in every configuration
+    // and for every kind of gate (`check::gate_verdict`).
+    oracles.gate.verdict(
+        |epoch, first, last| check::log_carries_row(&oracle, epoch, first, last),
+        |rid| oracle.completed.contains_key(&rid) || oracle.refused_at.contains_key(&rid),
+        cfg.abandon_after_ms.is_some(),
+    )?;
     // The causal cut: a refusal for lacking deps at the current root (see
     // `Oracles::note_deps_refused`; a deposed root's refusal is no
     // violation, `long-delegated-late-answers` seed 4947).
@@ -9866,22 +9881,42 @@ mod exec_identity_tests {
     fn identity_is_the_transactions_own_tail_only() {
         let (a, b, c, r, sr) = (rid(3, 1), rid(4, 1), rid(6, 1), rid(2, 1), rid(5, 1));
         let records = vec![
-            LogRecord::TailOf { epoch: 1, jseq: 5 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 5,
+                last: 5,
+            },
             create("f"),
             create("g"),
             LogRecord::Completed { rid: b },
-            LogRecord::TailOf { epoch: 1, jseq: 3 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 3,
+                last: 3,
+            },
             create("h"),
             LogRecord::Completed { rid: a },
-            LogRecord::TailOf { epoch: 1, jseq: 9 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 9,
+                last: 9,
+            },
             LogRecord::Completed { rid: c },
             create("i"),
-            LogRecord::TailOf { epoch: 1, jseq: 7 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 7,
+                last: 7,
+            },
             LogRecord::Refused {
                 rid: r,
                 code: Code::Exists,
             },
-            LogRecord::TailOf { epoch: 1, jseq: 11 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 11,
+                last: 11,
+            },
             create("k"),
             LogRecord::Refused {
                 rid: sr,

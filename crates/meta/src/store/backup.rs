@@ -184,6 +184,31 @@ pub(super) fn decode_tail_key(k: &[u8]) -> Result<(u64, u64), MetaError> {
     Ok((epoch, first))
 }
 
+/// Whether a span starting at `first` continues a hold that reached `prev`
+/// (`None`: it is the oldest span, which always does): the rule of
+/// [`Meta::backup_acked`] and of [`contiguous_hold`].
+pub(crate) fn extends_hold(prev: Option<u64>, first: u64) -> bool {
+    prev.is_none_or(|p| p.checked_add(1) == Some(first))
+}
+
+/// The highest `last` reached contiguously from the oldest of `spans`
+/// (`(first, last)`, oldest first; a record-less hole counts like any
+/// other): what the takeover's classification of a row past the gate's
+/// `through` calls held (`ReshipReport::beyond_gap_live`). It never bridges a
+/// gap, nor a seq the log carries instead.
+pub(crate) fn contiguous_hold(spans: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let mut hold = 0;
+    let mut prev: Option<u64> = None;
+    for (first, last) in spans {
+        if !extends_hold(prev, first) {
+            break;
+        }
+        hold = last;
+        prev = Some(last);
+    }
+    hold
+}
+
 impl Meta {
     // ---------------------------------------------------------- holder
 
@@ -526,7 +551,9 @@ impl Meta {
         ) {
             let (_, v) = guard.into_inner()?;
             let t: BackupTx = crate::record::from_bytes_exact(&v)?;
-            if prev.is_some_and(|p| t.first != p + 1) {
+            // (Stops at the first gap before the next row is decoded: a row
+            // past it that cannot be read does not fail the hold.)
+            if !extends_hold(prev, t.first) {
                 break;
             }
             acked = t.last;
@@ -1670,6 +1697,32 @@ mod tests {
         );
         // The log past everything held.
         assert_eq!(backup.deleg_backup_acked(9, 20).unwrap(), 20);
+    }
+
+    /// W6 review MUST-1: the hold stops at the first gap, so a row further
+    /// past it that cannot be read does not fail `backup_acked` (a version
+    /// that collected every row before walking them did).
+    #[test]
+    fn the_hold_stops_at_a_gap_and_reads_no_further() {
+        let meta = Meta::open_in_memory().unwrap();
+        let tx = |first, last| BackupTx {
+            first,
+            last,
+            records: Vec::new(),
+            origin: (0, 0),
+        };
+        meta.backup_append(1, &[tx(1, 2), tx(3, 4), tx(7, 8)])
+            .unwrap();
+        let mut w = meta.db.write_tx();
+        w.insert(
+            &meta.backup_tail,
+            tail_key(1, 12),
+            b"not a backup tx".to_vec(),
+        );
+        w.commit().unwrap();
+        assert_eq!(meta.backup_acked(1).unwrap(), 4);
+        assert!(super::extends_hold(Some(4), 5));
+        assert!(!super::extends_hold(Some(4), 7));
     }
 }
 

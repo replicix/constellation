@@ -183,7 +183,11 @@ fn a_committed_row_moved_to_the_member_copy_holds_its_readers() {
     // The successor re-ships the row with its identity: visible again, and
     // nothing holds the read any more.
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("data", ino(1), 10),
         completed(rid(1)),
     ];
@@ -221,7 +225,11 @@ fn a_recovery_strand_holds_its_readers_until_the_reship() {
     apply_rows(&meta, 1, 2, 2, &[1, 2], &other);
     assert!(meta.member_copy_touches(&key));
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("data", ino(1), 10),
         completed(rid(1)),
     ];
@@ -273,7 +281,11 @@ fn a_hold_survives_a_restart() {
     assert!(!meta.member_copy_touches(&other));
     // The re-ship of the own row releases its hold, only its own.
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("data", ino(1), 10),
         completed(rid(1)),
     ];
@@ -658,7 +670,11 @@ fn a_held_read_is_refused_after_the_span_never_answered() {
         let waiter = scope.spawn(|| meta.session_wait(&key));
         std::thread::sleep(Duration::from_millis(100));
         let reship = vec![
-            LogRecord::TailOf { epoch: 1, jseq: 1 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 1,
+                last: 1,
+            },
             create("data", ino(1), 10),
             completed(rid(1)),
         ];
@@ -723,7 +739,11 @@ fn a_committed_shadow_survives_a_takeover_and_retires_by_the_re_ship() {
     assert!(meta.lookup(ROOT_INO, "a").unwrap().is_some());
     // The successor re-ships the row (with its identity): retired.
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("a", ino(1), 10),
         completed(rid(1)),
     ];
@@ -756,7 +776,11 @@ fn a_tail_origin_retires_a_streamed_entry() {
     let tx1 = vec![create("a", ino(1), 10), completed(rid(1))];
     let reference = Meta::open_in_memory().unwrap();
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("a", ino(1), 10),
         completed(rid(1)),
     ];
@@ -1038,7 +1062,11 @@ fn a_rebuild_holds_reads_of_the_acknowledged_rows_its_log_lacks() {
         &[1, 2, 3],
         &[(0, 0), (0, 0), (5, 1)],
         &[
-            LogRecord::TailOf { epoch: 1, jseq: 1 },
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 1,
+                last: 1,
+            },
             create("g", ino(4), 10),
             create("d", ino(6), 12),
         ],
@@ -1062,7 +1090,11 @@ fn a_rebuild_holds_reads_of_the_acknowledged_rows_its_log_lacks() {
 fn a_rebuild_retires_a_committed_streamed_entry_the_log_carries() {
     let tx1 = vec![create("a", ino(1), 10)];
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("a", ino(1), 10),
     ];
     for (epoch, recs) in [(1u64, tx1.clone()), (2, reship)] {
@@ -1195,7 +1227,11 @@ fn a_rebuild_drops_the_member_rows_its_log_re_shipped() {
     );
     let side = Meta::open_in_memory().unwrap();
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 4 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 4,
+            last: 4,
+        },
         create("a", ino(1), 10),
     ];
     apply_rows(&side, 1, 2, 2, &[1, 2], &reship);
@@ -1210,7 +1246,11 @@ fn a_rebuild_drops_the_member_rows_its_log_re_shipped() {
         "the re-shipped row is a span below the other, which stays"
     );
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 5 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 5,
+            last: 5,
+        },
         create("b", ino(2), 11),
     ];
     let side2 = Meta::open_in_memory().unwrap();
@@ -1306,7 +1346,11 @@ fn the_member_copy_is_dropped_when_the_archive_carries_it() {
     );
     // A re-ship names the first by identity.
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("a", ino(1), 10),
     ];
     let applied = meta
@@ -1329,7 +1373,11 @@ fn the_member_copy_is_dropped_when_the_archive_carries_it() {
     );
     // The last by another re-ship; the copy is gone.
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 4 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 4,
+            last: 4,
+        },
         create("c", ino(3), 12),
     ];
     apply_rows(&meta, 3, 2, 4, &[3, 4], &reship);
@@ -1357,7 +1405,14 @@ fn confirm_own(meta: &Meta, seq: u64, first: u64, rec: LogRecord) {
 
 /// The log carries a row of epoch 1 by identity (a re-ship's `TailOf`).
 fn reship_of(meta: &Meta, seq: u64, jseq: u64, rec: LogRecord) {
-    let recs = vec![LogRecord::TailOf { epoch: 1, jseq }, rec];
+    let recs = vec![
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq,
+            last: jseq,
+        },
+        rec,
+    ];
     apply_rows(meta, seq, 2, jseq, &[jseq], &recs);
 }
 
@@ -1709,7 +1764,11 @@ fn a_hole_below_a_kept_row_stays_across_a_restart_and_the_epoch_change() {
     // The row above is carried: nothing stays above the hole, and it goes
     // (else it outlives the archive, member_copies_drained).
     let carried = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 4 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 4,
+            last: 4,
+        },
         create("b", ino(2), 11),
     ];
     meta.apply_segment_rows(2, 2, 0, &[], &[], &carried, &TouchSet::default())
@@ -1795,7 +1854,11 @@ fn an_abandoned_rid_less_row_is_queued_under_one_rid_on_every_member() {
     // member, of whichever epoch's copy (here a successor's, epoch 2, which
     // re-journaled epoch 1's row 3 as its own row 3).
     let reshipped = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 3 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 3,
+        },
         create("m", ino(7), 10),
     ];
     assert_eq!(queued_on(6, 2, reshipped), holder);
@@ -1863,7 +1926,11 @@ fn a_member_copy_is_ruled_after_a_restart() {
     }
     let meta = Meta::open(&db).unwrap();
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        },
         create("a", ino(1), 10),
     ];
     let applied = meta
@@ -1890,7 +1957,11 @@ fn a_streamed_committed_row_named_by_rolled_back_is_retracted() {
     let meta = Meta::open_in_memory().unwrap();
     let before = raw_ns(&meta);
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 3 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 3,
+        },
         create("a", ino(1), 10),
         completed(rid(1)),
     ];
@@ -2082,7 +2153,11 @@ fn an_appended_rolled_back_record_turns_the_tail_transactions_into_holes() {
                 3,
                 4,
                 vec![
-                    LogRecord::TailOf { epoch: 1, jseq: 7 },
+                    LogRecord::TailOf {
+                        epoch: 1,
+                        jseq: 7,
+                        last: 7,
+                    },
                     create("b", ino(2), 11),
                     completed(rid(2)),
                 ],
@@ -2144,7 +2219,11 @@ fn an_appended_rolled_back_record_turns_the_tail_transactions_into_holes() {
 fn an_uncommitted_rolled_back_record_retracts_nothing_until_the_log_carries_it() {
     let meta = Meta::open_in_memory().unwrap();
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 3 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 3,
+        },
         create("a", ino(1), 10),
         completed(rid(1)),
     ];
@@ -2233,14 +2312,22 @@ fn a_reship_spanning_segments_keeps_the_copies_it_has_not_named_yet() {
             prev_epoch: 2,
             through: 2,
         },
-        LogRecord::TailOf { epoch: 2, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 2,
+            jseq: 1,
+            last: 1,
+        },
     ];
     seg1.extend(a.iter().cloned());
     apply_rows(&meta, 1, 2, 3, &[3], &seg1);
     assert!(meta.pending_replays().unwrap().is_empty());
     assert!(meta.lookup(ROOT_INO, "a").unwrap().is_some());
     assert!(meta.lookup(ROOT_INO, "b").unwrap().is_some());
-    let mut seg2 = vec![LogRecord::TailOf { epoch: 2, jseq: 2 }];
+    let mut seg2 = vec![LogRecord::TailOf {
+        epoch: 2,
+        jseq: 2,
+        last: 2,
+    }];
     seg2.extend(b.iter().cloned());
     apply_rows(&meta, 2, 2, 4, &[4], &seg2);
     assert!(meta.pending_replays().unwrap().is_empty());
@@ -2262,7 +2349,11 @@ fn a_reship_does_not_wait_for_a_copy_past_the_sealed_prefix() {
             prev_epoch: 2,
             through: 1,
         },
-        LogRecord::TailOf { epoch: 2, jseq: 1 },
+        LogRecord::TailOf {
+            epoch: 2,
+            jseq: 1,
+            last: 1,
+        },
     ];
     seg1.extend(a.iter().cloned());
     apply_rows(&meta, 1, 2, 3, &[3], &seg1);
@@ -2330,7 +2421,11 @@ fn a_retired_rows_hole_still_replaces_a_row_with_records() {
             3,
             RowCommit::ROOT_GROUP,
             vec![
-                LogRecord::TailOf { epoch: 1, jseq: 9 },
+                LogRecord::TailOf {
+                    epoch: 1,
+                    jseq: 9,
+                    last: 9,
+                },
                 create("d", ino(4), 13),
             ],
         )],
@@ -2369,7 +2464,11 @@ fn a_row_with_records_replaces_a_filler_of_any_class() {
 fn a_rebuild_drops_the_fillers_below_the_rows_it_drops() {
     let meta = Meta::open_in_memory().unwrap();
     let foreign = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 7 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 7,
+            last: 7,
+        },
         create("a", ino(1), 10),
     ];
     meta.member_copy_put_rows(
@@ -2434,7 +2533,11 @@ fn a_filler_the_log_settles_is_refused_only_when_no_row_stays_above_it() {
 fn a_rebuild_keeps_the_filler_below_a_row_that_stays() {
     let meta = Meta::open_in_memory().unwrap();
     let foreign = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 7 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 7,
+            last: 7,
+        },
         create("a", ino(1), 10),
     ];
     meta.member_copy_put_rows(
@@ -2518,7 +2621,11 @@ fn kept(meta: &Meta) -> Vec<u64> {
 fn a_reship_installed_ahead_still_retires_a_copy_made_after_the_install() {
     let meta = Meta::open_in_memory().unwrap();
     let body = vec![create("a", ino(1), 10), completed(rid(1))];
-    let mut reship = vec![LogRecord::TailOf { epoch: 1, jseq: 1 }];
+    let mut reship = vec![LogRecord::TailOf {
+        epoch: 1,
+        jseq: 1,
+        last: 1,
+    }];
     reship.extend(body.iter().cloned());
     streamed(&meta, 2, 1, 3, &reship);
     put(&meta, &[mtx(1, 2, RowCommit::ROOT_GROUP, body)]);
@@ -2554,7 +2661,11 @@ fn a_row_the_log_decided_goes_though_no_reship_named_it() {
     meta.apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
         .unwrap();
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 2 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 2,
+            last: 2,
+        },
         create("b", ino(2), 11),
         completed(rid(2)),
     ];
@@ -2575,9 +2686,17 @@ fn out_of_order_rows() -> (
 ) {
     let a = vec![create("a", ino(1), 10), completed(rid(1))];
     let b = vec![create("b", ino(2), 11), completed(rid(2))];
-    let mut named_a = vec![LogRecord::TailOf { epoch: 1, jseq: 1 }];
+    let mut named_a = vec![LogRecord::TailOf {
+        epoch: 1,
+        jseq: 1,
+        last: 1,
+    }];
     named_a.extend(a.iter().cloned());
-    let mut named_b = vec![LogRecord::TailOf { epoch: 1, jseq: 2 }];
+    let mut named_b = vec![LogRecord::TailOf {
+        epoch: 1,
+        jseq: 2,
+        last: 2,
+    }];
     named_b.extend(b.iter().cloned());
     (a, b, named_a, named_b)
 }
@@ -2659,7 +2778,11 @@ fn an_own_unshipped_outcome_is_not_the_logs() {
         )],
     );
     let named = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 5 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 5,
+            last: 5,
+        },
         create("z", ino(9), 12),
         completed(rid(9)),
     ];
@@ -2770,7 +2893,11 @@ fn apply_seg(
 fn a_hole_below_a_row_that_stays_is_kept_at_put_and_at_rebuild() {
     let (a, b, _, _) = out_of_order_rows();
     let named_5 = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 5 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 5,
+            last: 5,
+        },
         create("z", ino(9), 12),
         completed(rid(9)),
     ];
@@ -2853,7 +2980,11 @@ fn an_installed_ahead_markers_through_is_noted_for_a_later_copy() {
 fn an_installed_ahead_reship_without_an_outcome_is_named_for_a_later_copy() {
     let meta = Meta::open_in_memory().unwrap();
     let reship = vec![
-        LogRecord::TailOf { epoch: 1, jseq: 3 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 3,
+        },
         create("c", ino(3), 12),
     ];
     streamed(&meta, 2, 1, 2, &reship);
@@ -2909,7 +3040,11 @@ fn the_fact_and_the_dropped_copy_survive_a_restart_together() {
     let db = dir.path().join("m.db");
     let body = vec![create("a", ino(1), 10)];
     let named = {
-        let mut v = vec![LogRecord::TailOf { epoch: 1, jseq: 1 }];
+        let mut v = vec![LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 1,
+        }];
         v.extend(body.iter().cloned());
         v
     };
@@ -2939,7 +3074,11 @@ fn a_carried_row_in_the_middle_of_the_copy_stays_a_span() {
             .collect()
     };
     let want = [(1, 1, true), (2, 2, false), (3, 3, true)];
-    let mut named = vec![LogRecord::TailOf { epoch: 1, jseq: 2 }];
+    let mut named = vec![LogRecord::TailOf {
+        epoch: 1,
+        jseq: 2,
+        last: 2,
+    }];
     named.extend(body(2));
     // by identity: put after the segment
     let meta = Meta::open_in_memory().unwrap();

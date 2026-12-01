@@ -289,6 +289,10 @@ pub struct Oracles {
     /// a store fence refused under a cut (`deleg_exec_in_cut`, must be 0),
     /// over every incarnation.
     pub cut_releases: Mutex<HeldReleases>,
+    /// W6: the sealed-tail gates' counters over every incarnation, the
+    /// holders' released high-water and the rows the gates dropped as
+    /// unacked (`check::gate_verdict`).
+    pub gate: super::check::GateOracle,
     pub answered_at_cut: std::sync::atomic::AtomicU64,
     pub rowless_held: std::sync::atomic::AtomicU64,
     pub exec_in_cut: std::sync::atomic::AtomicU64,
@@ -830,6 +834,7 @@ impl Oracles {
             released_before_end: Mutex::new(BTreeSet::new()),
             held_releases: Mutex::new(HeldReleases::default()),
             cut_releases: Mutex::new(HeldReleases::default()),
+            gate: Default::default(),
             answered_at_cut: Default::default(),
             rowless_held: Default::default(),
             exec_in_cut: Default::default(),
@@ -2702,7 +2707,7 @@ fn is_reship_of(x: &BackupTx, x_epoch: u64, e: u64, t: &BackupTx) -> bool {
         return x.records == t.records;
     }
     match x.records.split_first() {
-        Some((LogRecord::TailOf { epoch, jseq }, rest)) => {
+        Some((LogRecord::TailOf { epoch, jseq, .. }, rest)) => {
             *epoch == e && *jseq == t.first && rest == t.records.as_slice()
         }
         _ => false,
@@ -4249,7 +4254,7 @@ pub fn newly_queued(seen: &mut BTreeSet<(Rid, u64)>, queue: &[(Rid, u64)]) -> Ve
 /// Why the log does not carry `t` as it was committed (`None`: it does).
 ///
 /// Plan 43 C1-4 (D9): a transaction a takeover re-ships carries its identity
-/// as its first record (`TailOf { epoch, jseq }`: the journal that first held
+/// as its first record (`TailOf { epoch, jseq, .. }`: the journal that first held
 /// it, kept through any number of re-ships). The transaction `t` is judged by
 /// that identity — its own `TailOf` if it is a re-shipped one, else its place
 /// in its epoch's journal — against the log's completing transaction's, and
@@ -4294,7 +4299,7 @@ fn not_verbatim(
         }
     }
     let log_ident = run.and_then(|(st, _)| match st.checked_sub(1).map(|p| &seg.records[p]) {
-        Some(LogRecord::TailOf { epoch, jseq }) => Some((*epoch, *jseq)),
+        Some(LogRecord::TailOf { epoch, jseq, .. }) => Some((*epoch, *jseq)),
         _ => None,
     });
     let t_ident = constellation_meta::tail_identity(&t.records).unwrap_or((t.epoch, t.first));
@@ -4665,7 +4670,13 @@ mod tests {
             records: head.into_iter().chain(records.iter().cloned()).collect(),
             origin: (0, 0),
         };
-        let tail_of = |epoch, jseq| Some(LogRecord::TailOf { epoch, jseq });
+        let tail_of = |epoch, jseq| {
+            Some(LogRecord::TailOf {
+                epoch,
+                jseq,
+                last: jseq,
+            })
+        };
         // A row of epoch 3 re-shipping epoch 2's row 40.
         assert!(is_reship_of(&with(tail_of(2, 40)), 3, 2, &t));
         // Journaled in epoch 2 itself or earlier: no re-ship of it.

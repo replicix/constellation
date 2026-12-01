@@ -7439,6 +7439,7 @@ fn regression_a_self_sealed_copy_stays_contiguous_seed_218() {
     for (id, stats) in &report.stats {
         assert_eq!(stats.tail_answer_gaps, 0, "node {id}");
         assert_eq!(stats.tail_beyond_gap_dropped, 0, "node {id}");
+        assert_eq!(stats.tail_beyond_gap_cut, 0, "node {id}");
     }
 }
 
@@ -7475,6 +7476,7 @@ fn regression_a_successors_member_copy_keeps_the_tails_holes_seed_1238() {
     for (id, stats) in &report.stats {
         assert_eq!(stats.tail_answer_gaps, 0, "node {id}");
         assert_eq!(stats.tail_beyond_gap_dropped, 0, "node {id}");
+        assert_eq!(stats.tail_beyond_gap_cut, 0, "node {id}");
     }
 }
 
@@ -7498,6 +7500,7 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
     );
     for (id, stats) in &report.stats {
         assert_eq!(stats.tail_beyond_gap_dropped, 0, "node {id}");
+        assert_eq!(stats.tail_beyond_gap_cut, 0, "node {id}");
     }
 }
 
@@ -9127,8 +9130,10 @@ fn sweep_config() {
     let guard_base_rises = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // ADR-51 (keptfix): over the sweep's nodes, [kept unions installed, gates
     // rebuilt from the store at a re-adoption, seeds with one, tail rows
-    // dropped as beyond a gap, kept rows past a gap] (`SWEEP-KEPT`).
-    let kept_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 5]> =
+    // dropped past through (all), kept rows past a gap, then the tail rows by
+    // class: in the log, done, fenced or own append, unacked, abandoned]
+    // (`SWEEP-KEPT`; a cut fails its seed).
+    let kept_totals: std::sync::Arc<[std::sync::atomic::AtomicU64; 10]> =
         std::sync::Arc::new(Default::default());
     // Plan 46 M1.2 step 15 (`SWEEP-HELD`): held delegate writes: [held,
     // forced, processed late, refused, accepted, fast-waited, fast-answered,
@@ -9276,10 +9281,26 @@ fn sweep_config() {
                         kept_totals[2].fetch_add((readoptions > 0) as u64, ord);
                         kept_totals[3].fetch_add(beyond, ord);
                         kept_totals[4].fetch_add(sum(|s| s.kept_past_gap), ord);
+                        let in_log = sum(|s| s.tail_beyond_gap_in_log);
+                        let done = sum(|s| s.tail_beyond_gap_done);
+                        let aside = sum(|s| {
+                            s.tail_beyond_gap_fenced
+                                + s.tail_beyond_gap_own_append
+                                + s.tail_beyond_gap_replayed
+                        });
+                        let unacked = sum(|s| s.tail_beyond_gap_unacked);
+                        let abandoned = sum(|s| s.tail_beyond_gap_abandoned);
+                        let cut = sum(|s| s.tail_beyond_gap_cut);
+                        for (i, n) in [in_log, done, aside, unacked, abandoned].into_iter().enumerate()
+                        {
+                            kept_totals[5 + i].fetch_add(n, ord);
+                        }
                         if readoptions > 0 || beyond > 0 {
                             eprintln!(
                                 "SWEEP-KEPT-SEED {label} seed {seed}: kept_readoptions {readoptions} \
-                                 tail_beyond_gap_dropped {beyond}"
+                                 tail_beyond_gap_dropped {beyond} (in_log {in_log}, done {done}, \
+                                 fenced, own append or replayed {aside}, unacked {unacked}, abandoned {abandoned}, \
+                                 cut {cut})"
                             );
                         }
                     }
@@ -9645,12 +9666,18 @@ fn sweep_config() {
     );
     eprintln!(
         "SWEEP-KEPT {label} seeds {}/{seeds}: unions installed {}, gates rebuilt at a re-adoption {} \
-         (in {} seeds), tail rows dropped beyond a gap {}, kept rows past a gap {}",
+         (in {} seeds), tail rows past through {} (in-log {}, done {}, fenced, own append or replayed {}, \
+         unacked {}, abandoned {}, cut 0: a cut fails its seed), kept rows past a gap {}",
         seeds - f.len() as u64,
         kept_totals[0].load(ord),
         kept_totals[1].load(ord),
         kept_totals[2].load(ord),
         kept_totals[3].load(ord),
+        kept_totals[5].load(ord),
+        kept_totals[6].load(ord),
+        kept_totals[7].load(ord),
+        kept_totals[8].load(ord),
+        kept_totals[9].load(ord),
         kept_totals[4].load(ord),
     );
     eprintln!(
@@ -10787,6 +10814,16 @@ fn fingerprint(result: &Result<Report, String>) -> String {
             "replay_gated_enqueued",
             "deleg_append_queued",
             "tail_beyond_gap_dropped",
+            "tail_beyond_gap_in_log",
+            "tail_beyond_gap_done",
+            "tail_beyond_gap_fenced",
+            "tail_beyond_gap_own_append",
+            "tail_beyond_gap_unacked",
+            "tail_beyond_gap_abandoned",
+            "tail_beyond_gap_cut",
+            "tail_beyond_gap_replayed",
+            "beyond_gap_notes_lost",
+            "tail_claim_short",
             "tail_own_gated_beyond_gap",
             "tail_answer_gaps",
             "inherited_tails_cleared",

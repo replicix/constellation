@@ -817,6 +817,98 @@ impl AckState {
     }
 }
 
+/// W6: how many [`BeyondGapNote`]s the core keeps for the sim's oracle (a
+/// diagnostic ring; the sim takes them after every step, so a real node never
+/// grows it past a takeover or two).
+pub(crate) const BEYOND_GAP_NOTES_MAX: usize = 64;
+
+/// W6: the class of a row of a sealed tail past its gate's `through` that no
+/// log, no own journal row and no outcome carries (the live rows
+/// `constellation_meta::ReshipReport::beyond_gap_live`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeyondGapClass {
+    /// Past the store's contiguous hold and past every extent the gate
+    /// claimed: never acknowledged through this node.
+    Unacked,
+    /// Past the cut the operator's abandon of the epoch's group recorded: the
+    /// operator gave it up (`GroupAbandoned`), and a copy replays by rid.
+    Abandoned,
+    /// Held, or at or below a claimed extent: committed, not re-shipped.
+    Cut,
+    /// This node's own ungated row, queued for replay by rid by the strand of
+    /// the same transaction (plan 30 §M3b): not re-shipped, because the
+    /// replay carries it. The sim fails the seed unless the log ends up
+    /// carrying its outcome or the row.
+    Replayed,
+}
+
+/// W6: a row judged [`BeyondGapClass::Unacked`] or
+/// [`BeyondGapClass::Abandoned`], for the sim's cross-check against what the
+/// holder released (`Core::take_beyond_gap_notes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeyondGapNote {
+    pub node: NodeId,
+    pub epoch: Epoch,
+    pub first: u64,
+    pub last: u64,
+    pub rid: Option<Rid>,
+    pub class: BeyondGapClass,
+}
+
+/// W6: what a claim knows to be committed, per epoch (the highest journal
+/// seq): the inherited tail the lease it read names (a re-adoption's is the
+/// node's own, and survives the loss of `fetched`), every fetch answer (a
+/// source's hold or a union's tip), and the stored union a re-adoption
+/// re-ships.
+pub(super) fn claimed_extents(
+    prev: Option<&Lease>,
+    fetched: &[super::seal_tail::FetchedTail],
+    kept_tails: &[(Epoch, u64)],
+) -> BTreeMap<Epoch, u64> {
+    let mut claimed: BTreeMap<Epoch, u64> = BTreeMap::new();
+    for (e, through) in prev
+        .and_then(|p| p.inherited_tail.as_deref())
+        .map(|t| (t.epoch, t.through))
+        .into_iter()
+        .chain(fetched.iter().map(|f| (f.epoch, f.through)))
+        .chain(kept_tails.iter().copied())
+    {
+        let c = claimed.entry(e).or_insert(through);
+        *c = (*c).max(through);
+    }
+    claimed
+}
+
+impl BeyondGapClass {
+    /// The class of a live row `tx` (not carried by the log, not an own
+    /// journal row, no outcome): `claimed` is the highest seq of its epoch
+    /// that an extent of the gate names, `abandoned` the epoch the operator
+    /// gave up with the cut it recorded.
+    ///
+    /// A held row is acknowledged through this node, whatever else is known.
+    /// A row at or below a claimed extent is the claim's own. Of those, only
+    /// a row past the abandon's cut is excused; a row past every extent
+    /// stays unacked whether or not its epoch was abandoned.
+    pub(crate) fn of(
+        tx: &constellation_meta::BeyondGapTx,
+        claimed: Option<u64>,
+        abandoned: Option<(Epoch, u64)>,
+    ) -> Self {
+        if tx.held {
+            return Self::Cut;
+        }
+        // (A transaction that straddles the claim, `first <= c < last`, is
+        // the claim's too: fail closed.)
+        if claimed.is_some_and(|c| tx.first <= c) {
+            return match abandoned {
+                Some((e, through)) if e == tx.epoch && tx.first > through => Self::Abandoned,
+                _ => Self::Cut,
+            };
+        }
+        Self::Unacked
+    }
+}
+
 /// This node as a backup, and as a pre-S3 stream subscriber.
 #[derive(Debug, Default)]
 pub(crate) struct BackupState {
@@ -973,6 +1065,19 @@ pub(crate) struct BackupState {
     /// one below the claim's, `tail_through` being the first's).
     pub(crate) gate_tails: Vec<(Epoch, u64)>,
     pub(crate) gate_tails_kept: bool,
+    /// W6: the highest journal seq of each epoch that an extent this gate
+    /// knows says is committed: the lease the claim read names it as an
+    /// inherited tail, a fetch answered it (a source's hold or a union's
+    /// tip), or the stored union a re-adoption re-ships holds it. Set at
+    /// every gate setup (never kept from an earlier gate), kept across a
+    /// failed re-ship's retries, cleared with `gate_tails` once the re-ship
+    /// committed. What a row of the tail past `through` is judged against.
+    pub(crate) gate_claimed: BTreeMap<Epoch, u64>,
+    /// W6: the rows of the last re-ships that were judged unacked or
+    /// abandoned, for the sim's oracle (`Core::take_beyond_gap_notes`).
+    /// A diagnostic ring: the oldest go once it holds
+    /// [`BEYOND_GAP_NOTES_MAX`].
+    pub(crate) beyond_gap_notes: VecDeque<BeyondGapNote>,
     /// With `gate_tails_kept`: the lowest tenure epoch of the fetch (the
     /// marker names every epoch from it).
     pub(crate) gate_tails_from: Epoch,
@@ -1743,6 +1848,25 @@ impl Core {
         m.sort_unstable();
         m.dedup();
         Some((epoch, m))
+    }
+
+    /// W6 (the sim's oracle): the epoch this node holds and the journal seq
+    /// its answers rest on now ([`Self::durable_jseq`]: the counted backups'
+    /// acknowledgements and the archive, or the member-acked seq of an epoch
+    /// hold). `None`: nothing held, the lease lost, or a holder that gates
+    /// nothing (`u64::MAX`: a singleton, a lone root). Its answers rest on its
+    /// own disk and no backup holds them (ADR-50: a lone holder's rows are not
+    /// carried to a successor by a tail, which names none), so the witness
+    /// does not judge them.
+    pub fn released_through(&self) -> Option<(Epoch, u64)> {
+        if self.lease.lost {
+            return None;
+        }
+        let epoch = self.lease.epoch()?;
+        match self.durable_jseq() {
+            u64::MAX => None,
+            d => Some((epoch, d)),
+        }
     }
 
     /// The highest journal seq any member of the epoch has acknowledged
@@ -7115,6 +7239,7 @@ impl Core {
         replica: &dyn Replica,
     ) {
         self.stats.tail_beyond_gap_dropped += report.tail_beyond_gap as u64;
+        self.note_beyond_gap(args, report, replica);
         self.stats.tail_own_gated_beyond_gap += report.tail_own_gated_beyond_gap as u64;
         self.stats.tail_done_skipped += report.tail_done as u64;
         self.stats.tail_dedup += report.tail_dedup as u64;
@@ -7134,6 +7259,8 @@ impl Core {
             prev_epoch = args.epoch,
             applied = report.tail_applied,
             beyond_gap = report.tail_beyond_gap,
+            beyond_gap_in_log = report.tail_beyond_gap_in_log,
+            beyond_gap_live = report.beyond_gap_live.len(),
             done = report.tail_done,
             dedup = report.tail_dedup,
             "re-shipped the predecessor's backup tail under the new epoch"
@@ -7156,6 +7283,170 @@ impl Core {
         self.bk.gate_tails.clear();
         self.bk.gate_tails_kept = false;
         self.bk.gate_tails_from = 0;
+        self.bk.gate_claimed.clear();
+    }
+
+    /// W6: judge the rows of the tails this re-ship left behind the gate's
+    /// `through` against the extents the gate claimed
+    /// (`BackupState::gate_claimed`), count each class, and fail loud on a
+    /// cut: a committed row the claim named and the gate did not re-ship.
+    /// Counters and logs only; nothing here changes what the re-ship did.
+    /// (The `debug_assert` is on the classes adding up to the total; the cut
+    /// itself only counts, so a unit test can build one.)
+    fn note_beyond_gap(
+        &mut self,
+        args: constellation_meta::TailArgs,
+        report: &constellation_meta::ReshipReport,
+        replica: &dyn Replica,
+    ) {
+        let st = &mut self.stats;
+        st.tail_beyond_gap_in_log += report.tail_beyond_gap_in_log as u64;
+        st.tail_beyond_gap_done += report.tail_beyond_gap_done as u64;
+        st.tail_beyond_gap_fenced += report.tail_beyond_gap_fenced as u64;
+        st.tail_beyond_gap_own_append += report.tail_beyond_gap_own_append as u64;
+        let node = self.cfg.node_id;
+        let abandoned = self
+            .bk
+            .gate_abandoned
+            .map(|e| (e, self.bk.gate_abandoned_through));
+        let (mut unacked, mut gave_up, mut cut) = (0u64, 0u64, 0u64);
+        for tx in &report.beyond_gap_live {
+            let claimed = self.bk.gate_claimed.get(&tx.epoch).copied();
+            let class = BeyondGapClass::of(tx, claimed, abandoned);
+            let note = BeyondGapNote {
+                node,
+                epoch: tx.epoch,
+                first: tx.first,
+                last: tx.last,
+                rid: tx.rid,
+                class,
+            };
+            match class {
+                BeyondGapClass::Unacked => unacked += 1,
+                BeyondGapClass::Abandoned => gave_up += 1,
+                BeyondGapClass::Replayed => {}
+                BeyondGapClass::Cut => {
+                    cut += 1;
+                    tracing::error!(
+                        node,
+                        epoch = tx.epoch,
+                        first = tx.first,
+                        last = tx.last,
+                        through = ?self.gate_tail_throughs(args).get(&tx.epoch),
+                        held = tx.held,
+                        claimed = ?claimed,
+                        rid = ?tx.rid,
+                        kept = self.bk.gate_tails_kept,
+                        "a committed row of the sealed tail lies past the gate's through: not re-shipped"
+                    );
+                }
+            }
+            if class != BeyondGapClass::Cut {
+                self.push_beyond_gap_note(note);
+            }
+        }
+        for tx in &report.beyond_gap_replayed {
+            self.push_beyond_gap_note(BeyondGapNote {
+                node,
+                epoch: tx.epoch,
+                first: tx.first,
+                last: tx.last,
+                rid: tx.rid,
+                class: BeyondGapClass::Replayed,
+            });
+        }
+        self.stats.tail_beyond_gap_replayed += report.beyond_gap_replayed.len() as u64;
+        self.stats.tail_beyond_gap_unacked += unacked;
+        self.stats.tail_beyond_gap_abandoned += gave_up;
+        self.stats.tail_beyond_gap_cut += cut;
+        debug_assert_eq!(
+            report.tail_beyond_gap,
+            report.tail_beyond_gap_in_log
+                + report.tail_beyond_gap_done
+                + report.tail_beyond_gap_fenced
+                + report.tail_beyond_gap_own_append
+                + report.beyond_gap_replayed.len()
+                + report.beyond_gap_live.len(),
+            "the classes of the rows past through do not add up"
+        );
+        self.note_claim_short(args, report, replica);
+    }
+
+    /// Keep a note for the sim's oracle. A ring: at the bound the oldest goes
+    /// and `beyond_gap_notes_lost` counts it (the sim fails a seed that lost
+    /// one: a judged row must not vanish unseen).
+    fn push_beyond_gap_note(&mut self, note: BeyondGapNote) {
+        if self.bk.beyond_gap_notes.len() >= BEYOND_GAP_NOTES_MAX {
+            self.bk.beyond_gap_notes.pop_front();
+            self.stats.beyond_gap_notes_lost += 1;
+        }
+        self.bk.beyond_gap_notes.push_back(note);
+    }
+
+    /// The `through` of every tail the gate re-ships, by epoch.
+    fn gate_tail_throughs(&self, args: constellation_meta::TailArgs) -> BTreeMap<Epoch, u64> {
+        if self.bk.gate_tails.is_empty() {
+            return BTreeMap::from([(args.epoch, args.through)]);
+        }
+        self.bk.gate_tails.iter().copied().collect()
+    }
+
+    /// W6: a claimed extent of a gate's tail above its `through` where a seq
+    /// has neither a stored row nor the log's copy: the claim names rows no
+    /// store holds, and the row-wise check above cannot see a row that is
+    /// gone. Counts once per epoch. The abandon's cut bounds the extent of an
+    /// abandoned epoch.
+    fn note_claim_short(
+        &mut self,
+        args: constellation_meta::TailArgs,
+        report: &constellation_meta::ReshipReport,
+        replica: &dyn Replica,
+    ) {
+        for (epoch, through) in self.gate_tail_throughs(args) {
+            let Some(mut claimed) = self.bk.gate_claimed.get(&epoch).copied() else {
+                continue;
+            };
+            if self.bk.gate_abandoned == Some(epoch) {
+                claimed = claimed.min(self.bk.gate_abandoned_through);
+            }
+            let mut spans: Vec<(u64, u64)> = report
+                .beyond_gap_spans
+                .iter()
+                .filter(|s| s.0 == epoch)
+                .map(|s| (s.1, s.2))
+                .collect();
+            spans.sort_unstable();
+            let mut seq = through.saturating_add(1);
+            let mut missing = None;
+            while seq <= claimed {
+                if let Some(&(_, last)) = spans.iter().find(|(f, l)| *f <= seq && seq <= *l) {
+                    seq = last.saturating_add(1);
+                } else if replica.row_in_log(epoch, seq) || replica.log_names_seq(epoch, seq) {
+                    seq = seq.saturating_add(1);
+                } else {
+                    missing = Some(seq);
+                    break;
+                }
+            }
+            if let Some(seq) = missing {
+                self.stats.tail_claim_short += 1;
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    epoch,
+                    through,
+                    claimed,
+                    missing = seq,
+                    kept = self.bk.gate_tails_kept,
+                    "the gate claims rows of the sealed tail that neither the store nor the log holds"
+                );
+            }
+        }
+    }
+
+    /// W6 (the sim's oracle): the rows judged unacked or abandoned since the
+    /// last call.
+    pub fn take_beyond_gap_notes(&mut self) -> Vec<BeyondGapNote> {
+        std::mem::take(&mut self.bk.beyond_gap_notes).into()
     }
 
     /// The tail alone, as before the strand joined it (the core tests that

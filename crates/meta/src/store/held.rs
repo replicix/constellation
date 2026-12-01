@@ -3815,7 +3815,14 @@ mod tests {
             },
         }];
         assert_eq!(rolled_back_ident(Some(3), 7, &recs), Some((3, 7)));
-        let tail = [LogRecord::TailOf { epoch: 1, jseq: 4 }, recs[0].clone()];
+        let tail = [
+            LogRecord::TailOf {
+                epoch: 1,
+                jseq: 4,
+                last: 4,
+            },
+            recs[0].clone(),
+        ];
         assert_eq!(rolled_back_ident(Some(3), 7, &tail), Some((1, 4)));
         assert_eq!(rolled_back_ident(None, 7, &recs), None, "no head: no name");
     }

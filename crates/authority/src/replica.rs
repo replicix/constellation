@@ -389,6 +389,9 @@ pub trait Replica {
     /// was retired by a `DropHeld` this replica applied from the log: it
     /// never lands.
     fn row_retired(&self, epoch: Epoch, jseq: u64) -> bool;
+    /// W6: `seq` of `epoch`'s journal lies in the extent of a transaction an
+    /// applied segment of the log re-shipped (`TailOf { jseq..=last }`).
+    fn log_names_seq(&self, epoch: Epoch, seq: u64) -> bool;
     /// The journal seq of epoch `epoch`'s tenure this replica has applied
     /// the log through (0: none, or the log's last applied segment is of
     /// another epoch).
@@ -1495,6 +1498,10 @@ impl Replica for Meta {
 
     fn row_retired(&self, epoch: Epoch, jseq: u64) -> bool {
         Meta::row_retired(self, epoch, jseq)
+    }
+
+    fn log_names_seq(&self, epoch: Epoch, seq: u64) -> bool {
+        Meta::log_names_seq(self, epoch, seq)
     }
 
     fn applied_jseq_of(&self, epoch: Epoch) -> u64 {

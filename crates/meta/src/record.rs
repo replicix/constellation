@@ -324,7 +324,11 @@ pub enum LogRecord {
     /// Appended at the end of the enum, as the postcard ordering comment on
     /// this type requires (no envelope or `BackupTx` field: a trailing
     /// field would make every earlier segment undecodable).
-    TailOf { epoch: u64, jseq: u64 },
+    /// `last` is the last journal seq of that transaction in the tenure's
+    /// journal (its extent, `jseq..=last`): the log carries every seq of it,
+    /// not only the first. (Re-ships keep the first identity, extent
+    /// included.)
+    TailOf { epoch: u64, jseq: u64, last: u64 },
     /// Plan 43 C1-4 (D10, Q11): the marker of a takeover that re-ships the
     /// predecessor's tail, with the extent of what it holds: the sealed
     /// tail's contiguous prefix reaches journal seq `through`. A member copy

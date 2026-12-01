@@ -82,8 +82,8 @@ use constellation_types::Code;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use backup::{
-    ack_counter, beat_sent_ms, commit_name, liveness_fresh, AckView, Asker, CommitRule, GroupOn,
-    RuleStream, SealRecord, ACK_COUNTERS,
+    ack_counter, beat_sent_ms, commit_name, liveness_fresh, AckView, Asker, BeyondGapClass,
+    BeyondGapNote, CommitRule, GroupOn, RuleStream, SealRecord, ACK_COUNTERS,
 };
 pub use client::{ClientPhase, ABANDONED_CODE};
 pub use deleg_windows::{
@@ -2597,6 +2597,40 @@ pub struct Stats {
     /// Plan 43 C1-4: tail transactions past a gap, not re-shipped (never
     /// acknowledged; their clients retry by rid).
     pub tail_beyond_gap_dropped: u64,
+    /// W6 (a): of `tail_beyond_gap_dropped`, the log carries the row.
+    pub tail_beyond_gap_in_log: u64,
+    /// W6: of `tail_beyond_gap_dropped`, the row's rid has an outcome of its
+    /// own kind here that no re-ship in the log proves (kept apart from
+    /// `tail_beyond_gap_in_log`).
+    pub tail_beyond_gap_done: u64,
+    /// W6: of `tail_beyond_gap_dropped`, a row that carries a `DropHeld` the
+    /// log lacks (its dropper's undecided drop never happened).
+    pub tail_beyond_gap_fenced: u64,
+    /// W6: of `tail_beyond_gap_dropped`, this node's own append of a
+    /// delegate's row: it stays in the journal and ships as it is.
+    pub tail_beyond_gap_own_append: u64,
+    /// W6 (b): of `tail_beyond_gap_dropped`, a row past the contiguous hold
+    /// and past every extent the gate claimed: never acknowledged through
+    /// this node (its client retries by rid).
+    pub tail_beyond_gap_unacked: u64,
+    /// W6: of `tail_beyond_gap_dropped`, a row the operator's abandon of its
+    /// epoch's group gave up, past the cut it recorded.
+    pub tail_beyond_gap_abandoned: u64,
+    /// W6: of `tail_beyond_gap_dropped`, this node's own ungated rows queued
+    /// for replay by the strand of the same re-ship.
+    pub tail_beyond_gap_replayed: u64,
+    /// W6: judged rows whose note went before the sim drained it (the ring is
+    /// full). Must stay 0: the sim fails a seed that lost one.
+    pub beyond_gap_notes_lost: u64,
+    /// W6 (c): of `tail_beyond_gap_dropped`, a row the gate's own claim
+    /// covers (held, or at or below a claimed extent): committed, possibly
+    /// answered, and not re-shipped. Must stay 0: the sim fails a seed that
+    /// has one.
+    pub tail_beyond_gap_cut: u64,
+    /// W6: a claimed extent of the gate's tail that the store and the log do
+    /// not back with a row (`tail_beyond_gap_cut`'s twin for a row that is
+    /// gone). Must stay 0: the sim fails a seed that has one.
+    pub tail_claim_short: u64,
     /// S1 tripwire: of the tail transactions past a gap, this node's own
     /// committed rows of a self-reclaimed tail (answered, and not
     /// re-shipped). Must stay 0; the sim fails a seed that has one.

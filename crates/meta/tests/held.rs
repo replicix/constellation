@@ -2550,7 +2550,7 @@ fn a_drop_of_a_re_shipped_tail_row_leaves_nothing_of_its_identity_to_ship() {
             .unwrap()
             .iter()
             .filter(|t| {
-                matches!(t.records.first(), Some(LogRecord::TailOf { epoch: 1, jseq }) if *jseq == 3 || *jseq == 5)
+                matches!(t.records.first(), Some(LogRecord::TailOf { epoch: 1, jseq, .. }) if *jseq == 3 || *jseq == 5)
             })
             .count()
     };
@@ -2642,7 +2642,11 @@ fn a_replay_of_a_re_shipped_row_whose_identity_was_retired_journals_without_it()
     assert!(meta.row_retired(1, 3));
     meta.set_holder_epoch(2);
     meta.apply_records_journaled(&[
-        LogRecord::TailOf { epoch: 1, jseq: 3 },
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 3,
+            last: 3,
+        },
         LogRecord::Create {
             parent: ROOT_INO,
             name: "redo".into(),

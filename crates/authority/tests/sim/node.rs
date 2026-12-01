@@ -1065,6 +1065,7 @@ impl NodeHandle {
             settles_seen: 0,
             releases_seen: 0,
             cut_counters_seen: [0; 7],
+            gate_seen: Default::default(),
             deps_refused_seen: 0,
             deleg_rows_from: 0,
             deleg_sig: Mutex::new(Vec::new()),
@@ -1451,6 +1452,9 @@ struct Driver {
     /// deleg_exec_in_cut}` as last seen (ADR-64's counters, summed over the
     /// run's incarnations in `Oracles`).
     cut_counters_seen: [u64; 7],
+    /// W6: `Stats`' sealed-tail gate counters as last seen (summed over the
+    /// run's incarnations in `Oracles::gate`).
+    gate_seen: super::check::GateCounts,
     /// `Stats::deleg_deps_refused` already judged (the causal-cut oracle).
     deps_refused_seen: u64,
     /// The next journal seq to scan for a delegate's rows the root appended
@@ -2245,26 +2249,24 @@ impl Driver {
         let bootstrap = OpId(u64::MAX);
         self.bootstrap = Some(bootstrap);
         self.step_now = now;
-        let out = self.core.handle(
+        let out = self.core_handle(
             now,
             Event::Control {
                 op: bootstrap,
                 req: Control::TailToHead,
             },
-            &*self.meta,
         );
         self.dispatch(out);
         // Plan 30 §M10: a restarted member reports its persisted epoch.
         let epoch = self.shared.epoch.lock().unwrap().clone();
         if epoch.open || epoch.flushing {
             self.step_now = now;
-            let out = self.core.handle(
+            let out = self.core_handle(
                 now,
                 Event::Control {
                     op: OpId(self.shared.next_control.fetch_add(1, Ordering::SeqCst)),
                     req: epoch.control(),
                 },
-                &*self.meta,
             );
             self.dispatch(out);
         }
@@ -2431,13 +2433,12 @@ impl Driver {
             if let Some((from, until)) = self.own_lapse.take() {
                 self.shared.lapses_handed.fetch_add(1, Ordering::SeqCst);
                 self.step_now = now;
-                let actions = self.core.handle(
+                let actions = self.core_handle(
                     now,
                     Event::OwnLag {
                         from: constellation_authority::WaitMs(from),
                         until: constellation_authority::WaitMs(until),
                     },
-                    &*self.meta,
                 );
                 self.dispatch(actions);
             }
@@ -2453,13 +2454,12 @@ impl Driver {
                     self.freeze_handed = (from, until);
                     // (A step like any other: `handle` may emit actions.)
                     self.step_now = now;
-                    let actions = self.core.handle(
+                    let actions = self.core_handle(
                         now,
                         Event::OwnFreeze {
                             from: constellation_authority::WaitMs(from),
                             until: constellation_authority::WaitMs(until),
                         },
-                        &*self.meta,
                     );
                     self.dispatch(actions);
                 }
@@ -2671,7 +2671,7 @@ impl Driver {
                 } => Some((*rid, *routed_gen, *inbox_ever)),
                 _ => None,
             };
-            let actions = self.core.handle(now, event, &*self.meta);
+            let actions = self.core_handle(now, event);
             // ADR-47 (`CutOnAnswer`): the answer of an op that ran from a
             // stale route goes out after the cut, so it is lost; the op ran.
             // The op is a forward of the peer routed by no generation that
@@ -3867,6 +3867,29 @@ impl Driver {
         }
     }
 
+    /// `Core::handle` for this node's meta, and the sealed-tail gates' sample
+    /// right after it: a re-ship runs in any event, and a crash or the end of
+    /// the run before the next main-loop step must not lose its counters, the
+    /// rows it judged or what this node's answers rested on.
+    fn core_handle(&mut self, now: constellation_authority::Now, event: Event) -> Vec<Action> {
+        let meta = self.meta.clone();
+        let out = self.core.handle(now, event, &*meta);
+        self.sample_gate();
+        out
+    }
+
+    /// Mirror the gate counters, the released seq and the judged rows into
+    /// `Oracles::gate` (the verdict reads the sums over every incarnation).
+    fn sample_gate(&mut self) {
+        self.oracles.gate.note_step(
+            self.id,
+            super::check::GateCounts::of(&self.core.stats),
+            &mut self.gate_seen,
+            self.core.released_through(),
+            self.core.take_beyond_gap_notes(),
+        );
+    }
+
     /// M12 round 2: the daemon's FUSE fast path (`SimConfig::fast_path`).
     /// A client op of a node whose lease is open for a new mutation, and
     /// which holds no delegation and is not acknowledgement-gated,
@@ -3946,7 +3969,7 @@ impl Driver {
         if journaled.is_some_and(|r| !r.class.gated()) && !session.durable_lone_ok() {
             session.count_ungated_unexpected();
             self.step_now = now;
-            return Some(self.core.handle(
+            return Some(self.core_handle(
                 now,
                 Event::SubmitInDoubt {
                     rid: *rid,
@@ -3954,7 +3977,6 @@ impl Driver {
                     policy: Policy::Client,
                     tag: tag.clone(),
                 },
-                &*self.meta,
             ));
         }
         if let Some(actions) = self.stale_root_ack(now, *rid, op, tag, &outcome) {
@@ -3997,7 +4019,7 @@ impl Driver {
         }
         self.meta.session().count_fast_ack_stale_lease();
         self.step_now = now;
-        Some(self.core.handle(
+        Some(self.core_handle(
             now,
             Event::SubmitInDoubt {
                 rid,
@@ -4005,7 +4027,6 @@ impl Driver {
                 policy: Policy::Client,
                 tag: tag.clone(),
             },
-            &*self.meta,
         ))
     }
 
@@ -4381,13 +4402,12 @@ impl Driver {
         self.core
             .place_note_local(&[TouchSet::from_op(op)], &*self.meta);
         self.step_now = now;
-        let mut actions = self.core.handle(
+        let mut actions = self.core_handle(
             now,
             Event::Activity {
                 last_write: now.wait,
                 acked_seqs: vec![rid.seq],
             },
-            &*self.meta,
         );
         actions.push(Action::Reply {
             rid,
@@ -4469,7 +4489,7 @@ impl Driver {
     /// against the row it journaled and answers when that row is committed.
     fn resubmit_in_doubt(&mut self, now: constellation_authority::Now, w: FastWait) {
         self.step_now = now;
-        let actions = self.core.handle(
+        let actions = self.core_handle(
             now,
             Event::SubmitInDoubt {
                 rid: w.rid,
@@ -4477,7 +4497,6 @@ impl Driver {
                 policy: Policy::Client,
                 tag: w.tag,
             },
-            &*self.meta,
         );
         self.dispatch(actions);
     }

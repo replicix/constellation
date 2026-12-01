@@ -64079,13 +64079,13 @@ mod c1_member_copy {
         assert_eq!(h.core.stats.tails_kept_as_member_copy, 0);
     }
 
-    /// A tail a node re-ships: each transaction starts with the identity of
-    /// the journal that first held it; a transaction past the sealed hold's
-    /// contiguous prefix is not re-shipped (never acknowledged); the group's
-    /// copy of what was re-shipped is kept as a member copy of its epoch.
-    /// Fails on the parent: no identity, no member copy, the gap applied.
-    #[test]
-    fn a_tail_is_re_shipped_with_identity_and_a_beyond_the_gap_row_is_not() {
+    /// Three committed rows of node 1's epoch 1, as its backup stores them.
+    /// With `gap`, the second is missing from the store (a real gap: the
+    /// contiguous hold stops at the first) and, with `log`, the applied log
+    /// carries it (the owner shipped it ahead of a held one). Returns the
+    /// harness, the rows as journaled and the last seq the store holds
+    /// contiguously.
+    fn tail_of_three(gap: bool, log: bool) -> (Harness, Vec<constellation_meta::BackupTx>, u64) {
         let holder = Harness::new(1);
         holder.meta.set_holder_epoch(1);
         for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
@@ -64099,30 +64099,315 @@ mod c1_member_copy {
         }
         let txs = holder.meta.journal_txs_from(1, 1000).unwrap();
         assert!(txs.len() >= 3, "{txs:?}");
-        let mut h = Harness::new(2);
-        assert!(crate::Replica::backup_append(&h.meta, 1, &txs));
-        // The sealer's hold reaches the second transaction.
-        h.core.bk.tail_through = txs[1].last;
+        let h = Harness::new(2);
+        let mut stored = txs.clone();
+        if gap {
+            stored.remove(1);
+        }
+        assert!(crate::Replica::backup_append(&h.meta, 1, &stored));
+        if log {
+            let rows: Vec<u64> = (txs[1].first..=txs[1].last).collect();
+            h.meta
+                .apply_segment_rows(
+                    1,
+                    1,
+                    0,
+                    &rows,
+                    &vec![(0, 0); rows.len()],
+                    &txs[1].records,
+                    &Default::default(),
+                )
+                .unwrap();
+            h.meta.session().advance_rows(
+                1,
+                Some(constellation_meta::JournalPos { epoch: 1, jseq: 0 }),
+                &rows,
+            );
+            assert!(crate::Replica::row_in_log(&h.meta, 1, txs[1].first));
+        }
+        let hold = h.meta.backup_acked(1).unwrap();
+        assert_eq!(hold, if gap { txs[0].last } else { txs[2].last });
+        (h, txs, hold)
+    }
+
+    /// A tail a node re-ships: each transaction starts with the identity of
+    /// the journal that first held it; a transaction past the sealed hold's
+    /// contiguous prefix is not re-shipped (never acknowledged: the store has
+    /// a real gap before it, and no extent the gate claims reaches it); the
+    /// group's copy of what was re-shipped is kept as a member copy of its
+    /// epoch. Fails on the parent: no identity, no member copy, the gap
+    /// applied.
+    #[test]
+    fn a_tail_is_re_shipped_with_identity_and_a_beyond_the_gap_row_is_not() {
+        let (mut h, txs, hold) = tail_of_three(true, true);
+        // The sealer's hold reaches the first transaction; the gate claims
+        // no more.
+        h.core.bk.tail_through = hold;
+        h.core.bk.gate_claimed.insert(1, hold);
         h.core.apply_backup_tail(1, &h.meta).unwrap();
         assert!(h.meta.lookup(ROOT_INO, "a").unwrap().is_some());
-        assert!(h.meta.lookup(ROOT_INO, "b").unwrap().is_some());
         assert!(
             h.meta.lookup(ROOT_INO, "c").unwrap().is_none(),
             "past the gap: not re-shipped"
         );
         assert_eq!(h.core.stats.tail_beyond_gap_dropped, 1);
+        // W6 T5: past the hold and past every extent the gate claimed.
+        assert_eq!(h.core.stats.tail_beyond_gap_unacked, 1);
+        assert_eq!(h.core.stats.tail_beyond_gap_cut, 0);
+        assert_eq!(h.core.stats.tail_claim_short, 0);
+        let notes = h.core.take_beyond_gap_notes();
+        assert_eq!(
+            notes.iter().map(|n| (n.epoch, n.class)).collect::<Vec<_>>(),
+            vec![(1, crate::BeyondGapClass::Unacked)]
+        );
         // Each re-shipped transaction opens with its identity.
         let journal = h.meta.journal_txs_from(1, 1000).unwrap();
         let ids: Vec<(u64, u64)> = journal
             .iter()
             .filter_map(|t| constellation_meta::tail_identity(&t.records))
             .collect();
-        assert_eq!(ids, vec![(1, txs[0].first), (1, txs[1].first)]);
+        assert_eq!(ids, vec![(1, txs[0].first)]);
         // The group's copy is kept, until the log carries the identities.
         let (_, copy) = h.meta.member_copy(1).unwrap().expect("a member copy");
-        assert_eq!(copy.iter().map(|t| t.first).collect::<Vec<_>>(), {
-            vec![txs[0].first, txs[1].first]
-        });
+        assert_eq!(
+            copy.iter().map(|t| t.first).collect::<Vec<_>>(),
+            vec![txs[0].first]
+        );
+    }
+
+    /// W6 T3 (the cut twin of the test above, the 1822 shape): the gate
+    /// claims an extent that reaches the row past the gap (a lease or a fetch
+    /// named it committed). Its total is unchanged; it counts as a cut, and
+    /// the claimed extent is backed (the log carries the seqs between).
+    #[test]
+    fn a_row_past_the_gap_that_a_claimed_extent_reaches_is_a_cut() {
+        let (mut h, txs, hold) = tail_of_three(true, true);
+        h.core.bk.tail_through = hold;
+        h.core.bk.gate_claimed.insert(1, txs[2].last);
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert!(h.meta.lookup(ROOT_INO, "c").unwrap().is_none());
+        assert_eq!(h.core.stats.tail_beyond_gap_dropped, 1);
+        assert_eq!(h.core.stats.tail_beyond_gap_cut, 1);
+        assert_eq!(h.core.stats.tail_beyond_gap_unacked, 0);
+        assert_eq!(h.core.stats.tail_claim_short, 0);
+        assert!(
+            h.core.take_beyond_gap_notes().is_empty(),
+            "a cut is no note"
+        );
+        assert!(
+            h.core.bk.gate_claimed.is_empty(),
+            "the claimed extents go with the gate's tails"
+        );
+    }
+
+    /// Review SHOULD-6: a row under the store's contiguous hold, past a
+    /// lowered `through`, is held: acknowledged through this node, a cut
+    /// with no extent claimed at all.
+    #[test]
+    fn a_held_row_past_through_is_a_cut_without_a_claim() {
+        let (mut h, txs, _) = tail_of_three(false, false);
+        h.core.bk.tail_through = txs[1].last;
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert_eq!(h.core.stats.tail_beyond_gap_dropped, 1);
+        assert_eq!(h.core.stats.tail_beyond_gap_cut, 1);
+    }
+
+    /// W6 T4: under the operator's abandon of the epoch, a row past the
+    /// abandon's cut that a claimed extent reaches is abandoned; a held row
+    /// under the same abandon is still a cut.
+    #[test]
+    fn an_abandon_excuses_a_claimed_row_past_its_cut_and_not_a_held_one() {
+        let (mut h, txs, hold) = tail_of_three(true, true);
+        h.core.bk.tail_through = hold;
+        h.core.bk.gate_claimed.insert(1, txs[2].last);
+        h.core.bk.gate_abandoned = Some(1);
+        h.core.bk.gate_abandoned_through = hold;
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert_eq!(h.core.stats.tail_beyond_gap_abandoned, 1);
+        assert_eq!(h.core.stats.tail_beyond_gap_cut, 0);
+        // Review SHOULD-3: past every extent, the abandon excuses nothing.
+        let (mut h, _, hold) = tail_of_three(true, true);
+        h.core.bk.tail_through = hold;
+        h.core.bk.gate_claimed.insert(1, hold);
+        h.core.bk.gate_abandoned = Some(1);
+        h.core.bk.gate_abandoned_through = hold;
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert_eq!(h.core.stats.tail_beyond_gap_abandoned, 0);
+        assert_eq!(h.core.stats.tail_beyond_gap_unacked, 1);
+        // A held row of the abandoned epoch is still a cut.
+        let (mut h, txs, _) = tail_of_three(false, false);
+        h.core.bk.tail_through = txs[1].last;
+        h.core.bk.gate_claimed.insert(1, txs[2].last);
+        h.core.bk.gate_abandoned = Some(1);
+        h.core.bk.gate_abandoned_through = txs[1].last;
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert_eq!(h.core.stats.tail_beyond_gap_abandoned, 0);
+        assert_eq!(h.core.stats.tail_beyond_gap_cut, 1);
+    }
+
+    /// Review MUST-3: a claimed extent above the gate's `through` that no
+    /// stored row and no log row backs is `tail_claim_short`, a row that is
+    /// not there to be counted as a cut. The seqs the log carries do back it.
+    #[test]
+    fn a_claimed_extent_no_row_backs_is_counted_short() {
+        // The claim reaches past the stored third row.
+        let (mut h, txs, hold) = tail_of_three(true, true);
+        h.core.bk.tail_through = hold;
+        h.core.bk.gate_claimed.insert(1, txs[2].last + 9);
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert_eq!(h.core.stats.tail_claim_short, 1);
+        // The seqs between the hold and the stored row are in no log.
+        let (mut h, txs, hold) = tail_of_three(true, false);
+        h.core.bk.tail_through = hold;
+        h.core.bk.gate_claimed.insert(1, txs[2].last);
+        h.core.apply_backup_tail(1, &h.meta).unwrap();
+        assert_eq!(h.core.stats.tail_claim_short, 1);
+    }
+
+    /// Opus review SHOULD-3: a transaction that straddles a claimed extent
+    /// (`first <= claimed < last`) is the claim's: a cut, not unacked; one
+    /// that straddles the abandon's cut is not excused by it.
+    #[test]
+    fn a_row_straddling_the_claim_or_the_abandon_cut_is_a_cut() {
+        use crate::BeyondGapClass as C;
+        let tx = constellation_meta::BeyondGapTx {
+            epoch: 1,
+            first: 5,
+            last: 9,
+            rid: None,
+            held: false,
+        };
+        assert_eq!(C::of(&tx, Some(7), None), C::Cut);
+        assert_eq!(C::of(&tx, Some(4), None), C::Unacked);
+        assert_eq!(C::of(&tx, Some(9), Some((1, 7))), C::Cut);
+        assert_eq!(C::of(&tx, Some(9), Some((1, 4))), C::Abandoned);
+    }
+
+    /// Opus review SHOULD-2: a re-ship that judges more unacked rows than
+    /// the note ring holds loses the oldest notes loudly (counted, which the
+    /// sim fails), never silently.
+    #[test]
+    fn an_overflowing_note_ring_counts_what_it_loses() {
+        let mut h = Harness::new(2);
+        let live: Vec<_> = (0..65)
+            .map(|i| constellation_meta::BeyondGapTx {
+                epoch: 1,
+                first: 10 + i,
+                last: 10 + i,
+                rid: None,
+                held: false,
+            })
+            .collect();
+        let report = constellation_meta::ReshipReport {
+            tail_beyond_gap: 65,
+            beyond_gap_live: live,
+            ..Default::default()
+        };
+        let args = h.core.tail_args(1);
+        h.core.tail_reshipped(args, &report, &h.meta);
+        assert_eq!(h.core.stats.tail_beyond_gap_unacked, 65);
+        assert_eq!(h.core.stats.beyond_gap_notes_lost, 1);
+        assert_eq!(h.core.take_beyond_gap_notes().len(), 64);
+    }
+
+    /// A segment of epoch 2 that carries a re-ship of the transaction
+    /// `first..=last` of `epoch`'s journal (`TailOf`), applied to the
+    /// harness's log.
+    fn log_names(h: &Harness, epoch: u64, first: u64, last: u64) {
+        h.meta
+            .apply_segment_rows(
+                1,
+                2,
+                0,
+                &[1, 2],
+                &[(0, 0), (0, 0)],
+                &[
+                    LogRecord::TailOf {
+                        epoch,
+                        jseq: first,
+                        last,
+                    },
+                    LogRecord::Create {
+                        parent: ROOT_INO,
+                        name: format!("named{first}"),
+                        ino: (7 << 40) | first,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        time_ns: 1,
+                    },
+                ],
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(h.meta.log_names_seq(epoch, first));
+    }
+
+    /// Opus/coordinator W6: a claimed seq is backed by the log when a
+    /// re-ship of a transaction of the same epoch names an extent that
+    /// contains it (`first <= seq <= last`): the second seq of a two-seq
+    /// transaction included, which the first seq's identity alone does not
+    /// show. Twins: another transaction's seq, a seq past `last` and another
+    /// epoch's extent back nothing.
+    #[test]
+    fn a_claimed_seq_is_backed_by_the_extent_of_a_reshipped_transaction_only() {
+        let run = |epoch: u64, first_off: u64, last_off: u64, claim_off: u64| -> u64 {
+            let (mut h, _txs, hold) = tail_of_three(true, false);
+            log_names(&h, epoch, hold + first_off, hold + last_off);
+            h.core.bk.tail_through = hold;
+            h.core.bk.gate_claimed.insert(1, hold + claim_off);
+            h.core.apply_backup_tail(1, &h.meta).unwrap();
+            h.core.stats.tail_claim_short
+        };
+        // The tx hold+1..=hold+2 is re-shipped; the claim reaches its second seq.
+        assert_eq!(run(1, 1, 2, 2), 0);
+        // A re-ship of another transaction (hold+5..=hold+6): nothing backs hold+1.
+        assert_eq!(run(1, 5, 6, 2), 1);
+        // The extent ends at hold+1; the claim reaches hold+2.
+        assert_eq!(run(1, 1, 1, 2), 1);
+        // The extent starts after the claimed seq (hold+2..=hold+3): a neighbour backs nothing.
+        assert_eq!(run(1, 2, 3, 1), 1);
+        // The same extent in another epoch backs nothing of epoch 1.
+        assert_eq!(run(2, 1, 2, 2), 1);
+    }
+
+    /// Review SHOULD-1: a `DropHeld` the log lacks and an own append stay
+    /// out of the live classes (they are safe drops of their own).
+    #[test]
+    fn the_safe_drops_have_counters_of_their_own() {
+        let mut h = Harness::new(2);
+        let report = constellation_meta::ReshipReport {
+            tail_beyond_gap: 4,
+            tail_beyond_gap_fenced: 1,
+            tail_beyond_gap_own_append: 1,
+            tail_beyond_gap_done: 1,
+            beyond_gap_replayed: vec![constellation_meta::BeyondGapTx {
+                epoch: 1,
+                first: 1,
+                last: 2,
+                rid: None,
+                held: true,
+            }],
+            ..Default::default()
+        };
+        let args = h.core.tail_args(1);
+        h.core.tail_reshipped(args, &report, &h.meta);
+        let s = &h.core.stats;
+        assert_eq!(
+            (
+                s.tail_beyond_gap_dropped,
+                s.tail_beyond_gap_fenced,
+                s.tail_beyond_gap_own_append,
+                s.tail_beyond_gap_done,
+                s.tail_beyond_gap_cut + s.tail_beyond_gap_unacked,
+            ),
+            (4, 1, 1, 1, 0)
+        );
+        // A replayed row is non-fatal in the core and noted for the sim.
+        assert_eq!(h.core.stats.tail_beyond_gap_replayed, 1);
+        let notes = h.core.take_beyond_gap_notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].class, crate::BeyondGapClass::Replayed);
     }
 
     /// Plan 46 M1.2 step 5 (c3-spec D3): a sealed tail with a record that
@@ -64269,9 +64554,14 @@ mod c1_member_copy {
         constellation_meta::execute_mutate(&holder.meta, &holder.create("a"), Some(rid)).unwrap();
         let mut txs = holder.meta.journal_txs_from(1, 1000).unwrap();
         // B's journal held it as a re-ship of A's (7, 3).
-        txs[0]
-            .records
-            .insert(0, LogRecord::TailOf { epoch: 7, jseq: 3 });
+        txs[0].records.insert(
+            0,
+            LogRecord::TailOf {
+                epoch: 7,
+                jseq: 3,
+                last: 3,
+            },
+        );
         let mut h = Harness::new(3);
         assert!(crate::Replica::backup_append(&h.meta, 2, &txs));
         h.core.bk.tail_through = txs[0].last;
@@ -77699,9 +77989,14 @@ mod kept_fetch {
             )
             .unwrap();
         assert!(h.meta.row_retired(7, 40));
-        txs[0]
-            .records
-            .insert(0, LogRecord::TailOf { epoch: 7, jseq: 40 });
+        txs[0].records.insert(
+            0,
+            LogRecord::TailOf {
+                epoch: 7,
+                jseq: 40,
+                last: 40,
+            },
+        );
         answer_all(&mut h, &a, 2, 1, txs.clone(), vec![vec![1, 2, 4]]);
         let out = answer_all(&mut h, &a, 4, 1, txs, vec![vec![1, 2, 4]]);
         let landed = finish(&mut h, out, &fenced());
@@ -78526,6 +78821,100 @@ mod kept_fetch {
         assert!(got.contains(&(1, txs[2].first)), "{got:?}");
         assert!(got.contains(&(2, upper[0].first)), "{got:?}");
         assert_eq!(h.core.stats.tail_beyond_gap_dropped, 0);
+    }
+
+    /// The re-adopted claim of [`in_doubt_kept_claim`] over the store of a
+    /// node whose copy lacks the union's middle row (the one the log carries:
+    /// the store before the keptfix's install kept it contiguous), run
+    /// through the real claim and gate setup. `stored` picks the rows the
+    /// store holds (indexes into the union's three transactions).
+    fn readopted_over(stored: &[usize]) -> (Harness, Vec<BackupTx>) {
+        let (mut h, sent, txs) = in_doubt_kept_claim(None);
+        assert!(h.core.bk.fetched.is_empty(), "the failed claim dropped it");
+        let t = sent.inherited_tail.clone().expect("names the union");
+        assert_eq!((t.epoch, t.through, t.kept), (1, txs[2].last, true));
+        h.meta.backup_clear().unwrap();
+        let rows: Vec<BackupTx> = stored.iter().map(|i| txs[*i].clone()).collect();
+        assert!(Replica::backup_append(&h.meta, 1, &rows));
+        let out = acquire(&mut h, &sent);
+        let _ = win(&mut h, out, &sent);
+        (h, txs)
+    }
+
+    /// W6 T3 through the real setup (review MUST: the capture), the 1822
+    /// shape: the node re-adopts its own lease, which names the kept union
+    /// through its tip, with `bk.fetched` gone and a store that holds the
+    /// first row and the last, the log carrying the middle one. The gate
+    /// re-ships from the store's hold; the last row lies past it and past the
+    /// gap, and only the lease's inherited tail says it was committed: a cut.
+    /// Fails (counts `unacked`) without the inherited tail in the capture.
+    #[test]
+    fn a_readopted_union_cut_below_its_lease_is_a_cut_not_an_unacked_row() {
+        let (h, txs) = readopted_over(&[0, 2]);
+        let got = reshipped(&h);
+        assert!(got.contains(&(1, txs[0].first)), "{got:?}");
+        assert!(!got.contains(&(1, txs[2].first)), "{got:?}");
+        let s = &h.core.stats;
+        assert_eq!(s.tail_beyond_gap_dropped, 1);
+        assert_eq!(s.tail_beyond_gap_cut, 1);
+        assert_eq!(s.tail_beyond_gap_unacked, 0);
+        assert_eq!(s.tail_claim_short, 0);
+    }
+
+    /// Review MUST-3 through the same setup: the store holds the first row
+    /// alone, so the lease's claimed extent reaches seqs that neither the
+    /// store nor the log has (the log carries the middle row only): the
+    /// last row's seqs. Counted short, and no row exists to be counted cut.
+    #[test]
+    fn a_readopted_union_the_store_lost_the_tail_of_is_counted_short() {
+        let (h, txs) = readopted_over(&[0]);
+        let got = reshipped(&h);
+        assert_eq!(got, vec![(1, txs[0].first)], "{got:?}");
+        let s = &h.core.stats;
+        assert_eq!(s.tail_beyond_gap_dropped, 0);
+        assert_eq!(s.tail_beyond_gap_cut, 0);
+        assert_eq!(s.tail_claim_short, 1);
+    }
+
+    /// The extents a gate claims, one source at a time (review MUST, M8):
+    /// the lease's inherited tail, a fetch answer (kept or not), and the
+    /// stored union a re-adoption re-ships; the highest per epoch.
+    #[test]
+    fn the_claimed_extents_come_from_the_lease_the_fetch_and_the_readopted_union() {
+        use crate::core::backup::claimed_extents;
+        use crate::core::seal_tail::FetchedTail;
+        let mut lease = lease_of(6, 3, 0);
+        lease.inherited_tail = Some(Box::new(InheritedTail {
+            epoch: 1,
+            config_version: 1,
+            members: vec![2],
+            through: 83,
+            kept: true,
+            holder: 1,
+        }));
+        let fetched = |epoch, through, kept_owner| FetchedTail {
+            epoch,
+            config_version: 1,
+            members: vec![2],
+            through,
+            kept_owner,
+        };
+        assert!(claimed_extents(None, &[], &[]).is_empty());
+        let by_lease = claimed_extents(Some(&lease), &[], &[]);
+        assert_eq!(by_lease.into_iter().collect::<Vec<_>>(), vec![(1, 83)]);
+        let by_fetch = claimed_extents(None, &[fetched(2, 40, None), fetched(3, 7, Some(5))], &[]);
+        assert_eq!(
+            by_fetch.into_iter().collect::<Vec<_>>(),
+            vec![(2, 40), (3, 7)]
+        );
+        let by_union = claimed_extents(None, &[], &[(1, 80), (2, 9)]);
+        assert_eq!(
+            by_union.into_iter().collect::<Vec<_>>(),
+            vec![(1, 80), (2, 9)]
+        );
+        // The highest of them, per epoch.
+        let all = claimed_extents(Some(&lease), &[fetched(1, 90, None)], &[(1, 80)]);
+        assert_eq!(all.into_iter().collect::<Vec<_>>(), vec![(1, 90)]);
     }
 
     /// A re-adoption whose kept union's stored tail cannot be read has no

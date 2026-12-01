@@ -10,7 +10,7 @@
 
 use super::history::NsRet;
 use super::node::CommitRecord;
-use constellation_authority::{segment, Replica, Seq};
+use constellation_authority::{segment, BeyondGapClass, BeyondGapNote, Replica, Seq, Stats};
 use constellation_meta::{LogRecord, Meta, Rid};
 use constellation_store_s3::LogStore;
 use object_store::ObjectStore;
@@ -504,6 +504,239 @@ pub fn inode_numbers_unique<'a>(
     Ok(())
 }
 
+/// W6: what the sealed-tail gates of one node did, summed over its
+/// incarnations (a restart builds a new core whose `Stats` start at zero, and
+/// the re-ship that counted a cut cleared the tail in its own transaction:
+/// nothing recounts it, so the end verdict must not read the last
+/// incarnation's stats alone).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateCounts {
+    /// `Stats::tail_beyond_gap_cut`.
+    pub cut: u64,
+    /// `Stats::tail_claim_short`.
+    pub claim_short: u64,
+    /// `Stats::tail_beyond_gap_abandoned`.
+    pub abandoned: u64,
+    /// `Stats::tail_own_gated_beyond_gap`.
+    pub own_gated: u64,
+    /// `Stats::tail_diverged`.
+    pub diverged: u64,
+    /// `Stats::beyond_gap_notes_lost`.
+    pub notes_lost: u64,
+}
+
+impl GateCounts {
+    pub fn of(s: &Stats) -> Self {
+        GateCounts {
+            cut: s.tail_beyond_gap_cut,
+            claim_short: s.tail_claim_short,
+            abandoned: s.tail_beyond_gap_abandoned,
+            own_gated: s.tail_own_gated_beyond_gap,
+            diverged: s.tail_diverged,
+            notes_lost: s.beyond_gap_notes_lost,
+        }
+    }
+
+    fn since(self, seen: GateCounts) -> GateCounts {
+        GateCounts {
+            cut: self.cut.saturating_sub(seen.cut),
+            claim_short: self.claim_short.saturating_sub(seen.claim_short),
+            abandoned: self.abandoned.saturating_sub(seen.abandoned),
+            own_gated: self.own_gated.saturating_sub(seen.own_gated),
+            diverged: self.diverged.saturating_sub(seen.diverged),
+            notes_lost: self.notes_lost.saturating_sub(seen.notes_lost),
+        }
+    }
+
+    fn add(&mut self, d: GateCounts) {
+        self.cut += d.cut;
+        self.claim_short += d.claim_short;
+        self.abandoned += d.abandoned;
+        self.own_gated += d.own_gated;
+        self.diverged += d.diverged;
+        self.notes_lost += d.notes_lost;
+    }
+}
+
+/// W6: a row of a sealed tail a gate dropped as never acknowledged
+/// (unacked) or given up by the operator (abandoned), with the journal seq
+/// its epoch's holder had released when the gate judged it.
+#[derive(Clone, Debug)]
+pub struct BeyondNote {
+    pub note: BeyondGapNote,
+    /// The highest journal seq of `note.epoch` that any holder's answers
+    /// rested on at that moment (`Core::released_through`), 0 when none.
+    pub released: u64,
+}
+
+/// W6: the sim's side of the kept-gate oracle: per-node counters across
+/// restarts, the holders' released high-water per epoch, and the rows the
+/// gates dropped as unacked or abandoned.
+#[derive(Default)]
+pub struct GateOracle {
+    counts: std::sync::Mutex<BTreeMap<u64, GateCounts>>,
+    released: std::sync::Mutex<BTreeMap<u64, u64>>,
+    notes: std::sync::Mutex<Vec<BeyondNote>>,
+}
+
+impl GateOracle {
+    /// After one core step of `node`: the stats counted since `seen` (the
+    /// incarnation's last look), the epoch and journal seq its answers rest
+    /// on, and the rows its gates judged this step.
+    pub fn note_step(
+        &self,
+        node: u64,
+        now: GateCounts,
+        seen: &mut GateCounts,
+        released: Option<(u64, u64)>,
+        notes: Vec<BeyondGapNote>,
+    ) {
+        let d = now.since(*seen);
+        *seen = now;
+        if d != GateCounts::default() {
+            self.counts.lock().unwrap().entry(node).or_default().add(d);
+        }
+        let mut hw = self.released.lock().unwrap();
+        if let Some((epoch, jseq)) = released {
+            let e = hw.entry(epoch).or_insert(0);
+            *e = (*e).max(jseq);
+        }
+        if !notes.is_empty() {
+            let mut out = self.notes.lock().unwrap();
+            out.extend(notes.into_iter().map(|note| BeyondNote {
+                released: hw.get(&note.epoch).copied().unwrap_or(0),
+                note,
+            }));
+        }
+    }
+
+    pub fn verdict(
+        &self,
+        log_carries: impl Fn(u64, u64, u64) -> bool,
+        rid_in_log: impl Fn(Rid) -> bool,
+        operator_abandon: bool,
+    ) -> Result<(), String> {
+        gate_verdict(
+            &self.counts.lock().unwrap(),
+            &self.notes.lock().unwrap(),
+            &self.released.lock().unwrap(),
+            log_carries,
+            rid_in_log,
+            operator_abandon,
+        )
+    }
+}
+
+/// W6: the end verdict on the sealed-tail gates (the same function the sim
+/// run calls; the unit tests below call it too). Every case here fails the
+/// seed in every configuration and for every kind of gate:
+/// - a committed row the gate's own claim covered and did not re-ship
+///   (`cut`), and a claimed extent no row backs (`claim_short`);
+/// - an own committed row or a diverged tail, of any incarnation;
+/// - a row judged unacked or abandoned whose holder had released it and
+///   whose identity the log does not carry: the gate's knowledge was wrong;
+/// - an abandoned row where the configuration issues no operator abandon.
+pub fn gate_verdict(
+    counts: &BTreeMap<u64, GateCounts>,
+    notes: &[BeyondNote],
+    released_final: &BTreeMap<u64, u64>,
+    log_carries: impl Fn(u64, u64, u64) -> bool,
+    rid_in_log: impl Fn(Rid) -> bool,
+    operator_abandon: bool,
+) -> Result<(), String> {
+    for (id, c) in counts {
+        if c.cut > 0 {
+            return Err(format!(
+                "node {id}: {} committed row(s) of a sealed tail cut at the gate (tail_beyond_gap_cut): \
+                 a row its own claim covers lies past the gate's through and was not re-shipped",
+                c.cut
+            ));
+        }
+        if c.claim_short > 0 {
+            return Err(format!(
+                "node {id}: {} claimed extent(s) of a sealed tail that no stored row or log row backs \
+                 (tail_claim_short)",
+                c.claim_short
+            ));
+        }
+        if c.own_gated > 0 {
+            return Err(format!(
+                "node {id}: {} own committed row(s) of a self-reclaimed tail lay past the sealed hold \
+                 in an earlier incarnation or this one (tail_own_gated_beyond_gap)",
+                c.own_gated
+            ));
+        }
+        if c.diverged > 0 {
+            return Err(format!(
+                "node {id}: the sealed tail did not apply in an earlier incarnation or this one \
+                 ({} gate pass(es), TailDiverged)",
+                c.diverged
+            ));
+        }
+        if c.notes_lost > 0 {
+            return Err(format!(
+                "node {id}: {} judged row(s) of a sealed tail lost before the oracle saw them \
+                 (beyond_gap_notes_lost)",
+                c.notes_lost
+            ));
+        }
+        if c.abandoned > 0 && !operator_abandon {
+            return Err(format!(
+                "node {id}: {} row(s) of a sealed tail counted abandoned in a configuration that \
+                 issues no operator abandon (tail_beyond_gap_abandoned)",
+                c.abandoned
+            ));
+        }
+    }
+    for n in notes {
+        let r = &n.note;
+        match r.class {
+            BeyondGapClass::Replayed => {
+                // The excuse holds only if it is proven by the end of the
+                // run: the log carries the replay's outcome, or the row.
+                let carried =
+                    r.rid.is_some_and(&rid_in_log) || log_carries(r.epoch, r.first, r.last);
+                if !carried {
+                    return Err(format!(
+                        "node {}: row {}..{} of epoch {} was queued for replay at its gate (rid {:?}), \
+                         but the log never carried its outcome or the row",
+                        r.node, r.first, r.last, r.epoch, r.rid
+                    ));
+                }
+            }
+            BeyondGapClass::Unacked | BeyondGapClass::Abandoned | BeyondGapClass::Cut => {
+                // What the holder had released when the gate judged the row,
+                // or by the end of the run, whichever is more: a release after
+                // the drop is itself the loss.
+                let released = n
+                    .released
+                    .max(released_final.get(&r.epoch).copied().unwrap_or(0));
+                if released >= r.last && !log_carries(r.epoch, r.first, r.last) {
+                    return Err(format!(
+                        "node {}: row {}..{} of epoch {} counted {:?} at its gate, but its holder had released \
+                         through {} and the log does not carry it (rid {:?})",
+                        r.node, r.first, r.last, r.epoch, r.class, released, r.rid
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// W6: whether the applied log carries the row `first..=last` of `epoch`'s
+/// journal: a segment of that epoch lists one of its seqs, or a re-ship names
+/// the row's first seq (`TailOf`).
+pub fn log_carries_row(oracle: &Oracle, epoch: u64, first: u64, last: u64) -> bool {
+    oracle.unfenced.values().any(|seg| {
+        (seg.epoch == epoch && seg.rows.iter().any(|r| (first..=last).contains(r)))
+            || seg.records.iter().any(|rec| {
+                matches!(rec, LogRecord::TailOf { epoch: e, jseq, .. }
+                    if *e == epoch && (first..=last).contains(jseq))
+            })
+    })
+}
+
 #[cfg(test)]
 mod inode_unique_tests {
     use super::*;
@@ -580,5 +813,251 @@ mod exactly_once_erofs_tests {
         let err = check_exactly_once(&returned, &none, &oracle(&[(rid(1), 1)]), true)
             .expect_err("the refused rid ran");
         assert!(err.contains("Erofs") && err.contains("seq: 1"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod gate_verdict_tests {
+    use super::*;
+
+    fn note(class: BeyondGapClass, last: u64, released: u64) -> BeyondNote {
+        BeyondNote {
+            note: BeyondGapNote {
+                node: 2,
+                epoch: 1,
+                first: last,
+                last,
+                rid: None,
+                class,
+            },
+            released,
+        }
+    }
+
+    fn one(c: GateCounts) -> BTreeMap<u64, GateCounts> {
+        BTreeMap::from([(2, c)])
+    }
+
+    fn carries_none(_: u64, _: u64, _: u64) -> bool {
+        false
+    }
+
+    /// `gate_verdict` with no release after the notes and no rid in the log.
+    fn gate_verdict(
+        counts: &BTreeMap<u64, GateCounts>,
+        notes: &[BeyondNote],
+        log_carries: impl Fn(u64, u64, u64) -> bool,
+        operator_abandon: bool,
+    ) -> Result<(), String> {
+        super::gate_verdict(
+            counts,
+            notes,
+            &BTreeMap::new(),
+            log_carries,
+            |_| false,
+            operator_abandon,
+        )
+    }
+
+    /// W6 (M5, lib level): the verdict `run_seed` calls. A cut fails in every
+    /// configuration; the empty run passes.
+    #[test]
+    fn a_cut_fails_the_seed_and_nothing_passes() {
+        assert!(gate_verdict(&BTreeMap::new(), &[], carries_none, false).is_ok());
+        let cut = GateCounts {
+            cut: 1,
+            ..Default::default()
+        };
+        let err = gate_verdict(&one(cut), &[], carries_none, true).expect_err("a cut");
+        assert!(err.contains("tail_beyond_gap_cut"), "{err}");
+    }
+
+    /// The other counters a restart must not lose, and a claimed extent no
+    /// row backs.
+    #[test]
+    fn a_short_claim_an_own_row_and_a_diverged_tail_fail() {
+        for (c, what) in [
+            (
+                GateCounts {
+                    claim_short: 1,
+                    ..Default::default()
+                },
+                "tail_claim_short",
+            ),
+            (
+                GateCounts {
+                    own_gated: 1,
+                    ..Default::default()
+                },
+                "tail_own_gated_beyond_gap",
+            ),
+            (
+                GateCounts {
+                    diverged: 1,
+                    ..Default::default()
+                },
+                "TailDiverged",
+            ),
+        ] {
+            let err = gate_verdict(&one(c), &[], carries_none, true).expect_err(what);
+            assert!(err.contains(what), "{what}: {err}");
+        }
+    }
+
+    /// An abandoned row is an excuse only where an operator abandons.
+    #[test]
+    fn an_abandoned_row_fails_where_no_operator_abandons() {
+        let c = GateCounts {
+            abandoned: 1,
+            ..Default::default()
+        };
+        assert!(gate_verdict(&one(c), &[], carries_none, true).is_ok());
+        assert!(gate_verdict(&one(c), &[], carries_none, false).is_err());
+    }
+
+    /// The witness: a row the gate called unacked or abandoned that its
+    /// holder had released fails unless the log carries it.
+    #[test]
+    fn an_unacked_row_its_holder_released_fails_unless_the_log_carries_it() {
+        for class in [BeyondGapClass::Unacked, BeyondGapClass::Abandoned] {
+            let released = [note(class, 58, 58)];
+            let err = gate_verdict(&BTreeMap::new(), &released, carries_none, true)
+                .expect_err("released");
+            assert!(err.contains("holder had released"), "{err}");
+            assert!(gate_verdict(
+                &BTreeMap::new(),
+                &released,
+                |e, f, l| (e, f, l) == (1, 58, 58),
+                true
+            )
+            .is_ok());
+            let held_back = [note(class, 58, 49)];
+            assert!(gate_verdict(&BTreeMap::new(), &held_back, carries_none, true).is_ok());
+        }
+    }
+
+    /// Opus review MUST-2: a holder that releases the row after the gate
+    /// dropped it (its high-water by the end of the run) fails the seed
+    /// though the snapshot at the gate was below the row.
+    #[test]
+    fn a_release_after_the_drop_fails_the_seed() {
+        let notes = [note(BeyondGapClass::Unacked, 58, 49)];
+        let later = BTreeMap::from([(1, 58)]);
+        let err = super::gate_verdict(
+            &BTreeMap::new(),
+            &notes,
+            &later,
+            carries_none,
+            |_| false,
+            true,
+        )
+        .expect_err("released later");
+        assert!(err.contains("holder had released"), "{err}");
+        // Another epoch's high-water is no witness.
+        let other = BTreeMap::from([(2, 90)]);
+        assert!(super::gate_verdict(
+            &BTreeMap::new(),
+            &notes,
+            &other,
+            carries_none,
+            |_| false,
+            true
+        )
+        .is_ok());
+    }
+
+    /// A row the strand queued for replay is excused only if the log ends up
+    /// carrying its rid's outcome or the row; the twin where the replay never
+    /// lands fails; a lost note fails.
+    #[test]
+    fn a_replayed_row_must_land_in_the_log_by_the_end() {
+        let rid = Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 14,
+        };
+        let mut n = note(BeyondGapClass::Replayed, 3, 0);
+        n.note.rid = Some(rid);
+        let run = |in_log: bool, row: bool| {
+            super::gate_verdict(
+                &BTreeMap::new(),
+                std::slice::from_ref(&n),
+                &BTreeMap::new(),
+                |_, _, _| row,
+                |r| in_log && r == rid,
+                true,
+            )
+        };
+        assert!(run(true, false).is_ok());
+        assert!(run(false, true).is_ok());
+        let err = run(false, false).expect_err("never landed");
+        assert!(err.contains("queued for replay"), "{err}");
+        let lost = GateCounts {
+            notes_lost: 1,
+            ..Default::default()
+        };
+        assert!(gate_verdict(&one(lost), &[], carries_none, true).is_err());
+    }
+
+    /// The counters are carried across an incarnation: a new core's stats
+    /// start at zero, and what the first one counted stays.
+    #[test]
+    fn counts_survive_a_restart() {
+        let o = GateOracle::default();
+        let mut seen = GateCounts::default();
+        let cut = GateCounts {
+            cut: 1,
+            ..Default::default()
+        };
+        o.note_step(2, cut, &mut seen, None, Vec::new());
+        // The node restarts: a fresh core, a fresh `seen`, stats at zero.
+        let mut seen = GateCounts::default();
+        o.note_step(2, GateCounts::default(), &mut seen, None, Vec::new());
+        assert!(o.verdict(|_, _, _| false, |_| false, true).is_err());
+    }
+
+    #[test]
+    fn the_applied_log_carries_a_row_by_its_seq_or_its_re_ship() {
+        use constellation_authority::segment::Segment;
+        let seg = |epoch, rows: Vec<u64>, records| {
+            Arc::new(Segment {
+                node: 1,
+                epoch,
+                records,
+                through: 0,
+                rows,
+                origins: Vec::new(),
+            })
+        };
+        let mut o = Oracle {
+            head: 0,
+            final_dump: Vec::new(),
+            at: BTreeMap::new(),
+            completed: HashMap::new(),
+            completed_at: HashMap::new(),
+            refused_at: HashMap::new(),
+            segments: 0,
+            fenced: 0,
+            unfenced: BTreeMap::new(),
+            describe: Vec::new(),
+        };
+        assert!(!log_carries_row(&o, 1, 25, 26));
+        o.unfenced.insert(1, seg(1, vec![24, 26], Vec::new()));
+        assert!(log_carries_row(&o, 1, 25, 26));
+        assert!(!log_carries_row(&o, 2, 25, 26));
+        o.unfenced.clear();
+        o.unfenced.insert(
+            2,
+            seg(
+                2,
+                vec![],
+                vec![LogRecord::TailOf {
+                    epoch: 1,
+                    jseq: 25,
+                    last: 25,
+                }],
+            ),
+        );
+        assert!(log_carries_row(&o, 1, 25, 26));
     }
 }

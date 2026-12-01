@@ -2554,7 +2554,7 @@ impl Meta {
         // checked against the retired set by the gate, before it gets here.)
         let fresh;
         let records = match records.first() {
-            Some(LogRecord::TailOf { epoch, jseq })
+            Some(LogRecord::TailOf { epoch, jseq, .. })
                 if matches!(how, Journaled::Plain | Journaled::Adopted)
                     && self.any_retired.load(std::sync::atomic::Ordering::Relaxed)
                     && self.row_retired_tx(&*tx, *epoch, *jseq)? =>
@@ -6628,12 +6628,8 @@ mod verbatim_append_tests {
         // b's re-journaled row names the journal row it was (`TailOf`) and
         // keeps its delegation origin.
         let (_, _, recs_b) = row_of(&meta, rid(16));
-        assert_eq!(
-            recs_b.first(),
-            Some(&LogRecord::TailOf {
-                epoch: 1,
-                jseq: first_b
-            })
+        assert!(
+            matches!(recs_b.first(), Some(LogRecord::TailOf { epoch: 1, jseq, .. }) if *jseq == first_b)
         );
         let (at_a, ..) = row_of(&meta, rid(14));
         let (at_b, ..) = row_of(&meta, rid(16));
@@ -6795,6 +6791,10 @@ mod verbatim_append_tests {
         let report = seal_and_reclaim(&meta, |_| 0);
         assert_eq!(report.tail_beyond_gap, 1);
         assert_eq!(report.tail_applied, 0);
+        // W6: an own append of a delegate's row stays in the journal: a safe
+        // drop of its own class, never live.
+        assert_eq!(report.tail_beyond_gap_own_append, 1, "{report:?}");
+        assert!(report.beyond_gap_live.is_empty(), "{report:?}");
         let (_, _, recs) = row_of(&meta, rid(16));
         assert_eq!(first_of(&meta, rid(16)), first_before);
         assert!(!matches!(recs.first(), Some(LogRecord::TailOf { .. })));
@@ -6817,9 +6817,82 @@ mod verbatim_append_tests {
         let report = seal_and_reclaim(&meta, |_| 0);
         assert_eq!(report.tail_beyond_gap, 2);
         assert_eq!(report.tail_applied, 0);
+        // W6: the append stays in the journal. The own row `c` (a `LONE`
+        // one: no group committed it) was queued for replay by the gate's
+        // strand in the same transaction (it re-executes there), so the
+        // tail's copy is counted replayed, not live, though the store is
+        // contiguous and holds it.
+        assert_eq!(report.tail_beyond_gap_own_append, 1, "{report:?}");
+        assert_eq!(report.stranded.locals, 1, "{report:?}");
+        assert_eq!(report.beyond_gap_replayed.len(), 1, "{report:?}");
+        assert_eq!(report.beyond_gap_replayed[0].rid, Some(rid(14)));
+        assert!(report.beyond_gap_live.is_empty(), "{report:?}");
+        assert!(
+            meta.pending_replays()
+                .unwrap()
+                .iter()
+                .any(|o| o.rid == rid(14)),
+            "the strand queued it"
+        );
         let (_, _, recs) = row_of(&meta, rid(16));
         assert_eq!(first_of(&meta, rid(16)), first_before);
         assert!(!matches!(recs.first(), Some(LogRecord::TailOf { .. })));
+    }
+
+    /// W6 (review): the replay must be the strand's own, in this very
+    /// transaction. An own ungated row whose rid was queued before the gate
+    /// ran is not shown to be carried by this gate's strand: it stays live.
+    #[test]
+    fn a_replay_queued_before_the_gate_does_not_excuse_the_row() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        own_row(&meta, "c", 14, RowCommit::LONE);
+        let op = crate::mutate::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "c".into(),
+            ino: meta.allocate_ino(ROOT_INO).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let report = seal_and_reclaim_as(
+            &meta,
+            |_| 0,
+            None,
+            |m| {
+                m.queue_replay(rid(14), &op, &Default::default()).unwrap();
+            },
+        );
+        assert_eq!(report.tail_beyond_gap, 1);
+        assert!(report.beyond_gap_replayed.is_empty(), "{report:?}");
+        assert_eq!(report.beyond_gap_live.len(), 1, "{report:?}");
+    }
+
+    /// W6: only this node's own ungated rows can be excused as replayed. A
+    /// tail row of another journal that happens to carry the rid the strand
+    /// queued (the own row `c`, a different transaction) stays live.
+    #[test]
+    fn a_rid_the_strand_queued_does_not_excuse_another_transactions_row() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        own_row(&meta, "c", 14, RowCommit::LONE);
+        let other = crate::BackupTx {
+            first: 50,
+            last: 51,
+            records: vec![create("x", 9), LogRecord::Completed { rid: rid(14) }],
+            origin: (0, 0),
+        };
+        let report = seal_and_reclaim_as(
+            &meta,
+            |_| 0,
+            None,
+            |m| m.backup_append(1, std::slice::from_ref(&other)).unwrap(),
+        );
+        assert_eq!(report.stranded.locals, 1, "{report:?}");
+        assert_eq!(report.beyond_gap_replayed.len(), 1, "{report:?}");
+        assert_eq!(report.beyond_gap_replayed[0].first, 1, "{report:?}");
+        let live: Vec<u64> = report.beyond_gap_live.iter().map(|t| t.first).collect();
+        assert_eq!(live, vec![50], "{report:?}");
     }
 
     /// S1 tripwire: an own committed row past `through` is not re-shipped
@@ -6842,6 +6915,11 @@ mod verbatim_append_tests {
         let report = seal_and_reclaim(&meta, |_| 0);
         assert_eq!(report.tail_beyond_gap, 2);
         assert_eq!(report.tail_own_gated_beyond_gap, 1);
+        // W6: both counters. The append stays; the own committed row is live
+        // and, the store being contiguous, held (the core calls it a cut).
+        assert_eq!(report.tail_beyond_gap_own_append, 1, "{report:?}");
+        assert_eq!(report.beyond_gap_live.len(), 1, "{report:?}");
+        assert!(report.beyond_gap_live[0].held, "{report:?}");
         let (_, _, recs) = row_of(&meta, rid(16));
         assert_eq!(first_of(&meta, rid(16)), first_before);
         assert!(!matches!(recs.first(), Some(LogRecord::TailOf { .. })));
@@ -6921,10 +6999,10 @@ mod verbatim_append_tests {
         };
         let c_rows = carrying(16);
         let c_once = c_rows.len() == 1
-            && c_rows[0].1.contains(&LogRecord::TailOf {
-                epoch: 1,
-                jseq: c_first,
-            });
+            && c_rows[0]
+                .1
+                .iter()
+                .any(|r| matches!(r, LogRecord::TailOf { epoch: 1, jseq, .. } if *jseq == c_first));
         GapRun {
             tip,
             through,
