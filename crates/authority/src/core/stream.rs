@@ -700,7 +700,15 @@ impl Core {
         if !self.cursor_free() {
             return;
         }
+        // W2: an acquisition's lease read leaves the cursor free only while
+        // no gate is pending (the gate's tail and marker own it).
+        let in_read = self.in_acquire_read();
+        debug_assert!(
+            !in_read || self.lease.gate.is_none(),
+            "a stream apply during an acquisition's lease read with a gate pending"
+        );
         let mut applied = 0u64;
+        let mut applied_in_read = 0u64;
         loop {
             let next = self.ship.next_seq;
             let Some(sub) = self.stream.sub.as_mut() else {
@@ -721,6 +729,10 @@ impl Core {
             match self.apply_incoming(now, seq, &payload, replica, out) {
                 Ok(()) => {
                     applied += 1;
+                    // (Counted after the apply succeeded; `in_read` is the
+                    // state the drain started in, and the apply does not
+                    // start jobs before it returns.)
+                    applied_in_read += u64::from(in_read);
                     tracing::debug!(
                         target: "constellation_authority::stream",
                         node = self.cfg.node_id,
@@ -744,6 +756,7 @@ impl Core {
         if applied > 0 {
             self.stats.segments_applied += applied;
             self.stats.stream_applied += applied;
+            self.stats.stream_applied_in_acquire_read += applied_in_read;
             self.answer_awaiting_log(now, replica, out);
         }
         // Missing a sequence the stream will not deliver: S3 has it. (Not
@@ -759,6 +772,7 @@ impl Core {
             let gap = sub.buf.first_key_value().is_some_and(|(s, _)| *s > next);
             if sub.live && (gap || next <= sub.head) {
                 self.nudge(now, out);
+                self.stats.stream_nudges_in_acquire_read += u64::from(in_read);
             }
         }
     }

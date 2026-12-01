@@ -134,6 +134,10 @@ pub struct EpochGroupAnswer {
     pub want: Option<Code>,
     pub epoch: u64,
     pub backups: Vec<NodeId>,
+    /// How many of `backups` were judged to hold the row by their member
+    /// copy of `epoch` alone (not by the acknowledged tail): the arm of the
+    /// rule that `backup-two` seed 1152 used to pin.
+    pub by_member_copy: usize,
 }
 
 /// Everything the oracles share in one run (`NodeEnv::oracles`).
@@ -2643,17 +2647,19 @@ fn root_group_by_epoch(
             "the last configuration of epoch {e} lists nobody: not this rule's"
         ));
     }
+    let mut by_member_copy = 0;
     for b in &backups {
         let Some(store) = o.store(*b) else {
             return Err(format!("backup {b} of epoch {e} has no registered store"));
         };
-        if !holds_as_copy_of(&store, e, t) {
+        let Some(arm) = holds_as_copy_of(&store, e, t) else {
             return Err(format!(
                 "backup {b} of epoch {e} holds journal {}..={} neither in its acknowledged \
                  tail, nor in its member copy, nor re-shipped",
                 t.first, t.last
             ));
-        }
+        };
+        by_member_copy += usize::from(arm == CopyArm::MemberCopy);
     }
     Ok(EpochGroupJudged::Committed(EpochGroupAnswer {
         answerer,
@@ -2661,6 +2667,7 @@ fn root_group_by_epoch(
         want,
         epoch: e,
         backups,
+        by_member_copy,
     }))
 }
 
@@ -2668,7 +2675,7 @@ fn root_group_by_epoch(
 /// at `t`'s position in its tail of `e` at or below `backup_acked(e)`, or in
 /// its member copy of `e`; or in its own journal as the re-ship, a row of a
 /// later epoch.
-fn holds_as_copy_of(store: &Meta, e: u64, t: &BackupTx) -> bool {
+fn holds_as_copy_of(store: &Meta, e: u64, t: &BackupTx) -> Option<CopyArm> {
     let same = |x: &BackupTx| x.first == t.first && x.last == t.last && x.records == t.records;
     // (A read fault reads as nothing held: the answer is not judged by it.)
     let acked = store.backup_acked(e).unwrap_or(0);
@@ -2676,7 +2683,7 @@ fn holds_as_copy_of(store: &Meta, e: u64, t: &BackupTx) -> bool {
         .backup_tail(e)
         .is_ok_and(|tail| tail.iter().any(|x| x.last <= acked && same(x)));
     if in_tail {
-        return true;
+        return Some(CopyArm::Tail);
     }
     let in_member_copy = store
         .member_copy(e)
@@ -2684,15 +2691,26 @@ fn holds_as_copy_of(store: &Meta, e: u64, t: &BackupTx) -> bool {
         .flatten()
         .is_some_and(|(_, txs)| txs.iter().any(same));
     if in_member_copy {
-        return true;
+        return Some(CopyArm::MemberCopy);
     }
     // (A read fault reads as no audit row: no re-ship is counted.)
     let audit = store.journal_rows_for_audit().unwrap_or_default();
-    journal_of(store).iter().any(|x| {
-        audit
-            .iter()
-            .any(|a| a.first == x.first && is_reship_of(x, a.epoch, e, t))
-    })
+    journal_of(store)
+        .iter()
+        .any(|x| {
+            audit
+                .iter()
+                .any(|a| a.first == x.first && is_reship_of(x, a.epoch, e, t))
+        })
+        .then_some(CopyArm::Reship)
+}
+
+/// Which of `holds_as_copy_of`'s arms held the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyArm {
+    Tail,
+    MemberCopy,
+    Reship,
 }
 
 /// Whether `x`, a journal row of epoch `x_epoch`, is the re-ship of journal
@@ -3463,6 +3481,8 @@ pub struct Findings {
     /// no operator's `GroupAbandoned` names the epoch (strict on every
     /// configuration).
     pub root_group_by_epoch: usize,
+    /// Backups of those answers judged by their member copy alone.
+    pub root_group_by_epoch_member_copy: usize,
     pub root_group_by_epoch_unarchived: Vec<String>,
     /// Plan 43 C1-2: answers whose class claim is not borne out
     /// (`strict_commit` fails the run on one).
@@ -3862,6 +3882,7 @@ pub fn end_of_run(
     {
         let answers = o.root_group_by_epoch.lock().unwrap();
         f.root_group_by_epoch = answers.len();
+        f.root_group_by_epoch_member_copy = answers.iter().map(|a| a.by_member_copy).sum();
         f.root_group_by_epoch_unarchived = epoch_group_unarchived(o, log, &answers, converged);
     }
     {
@@ -4846,6 +4867,46 @@ mod tests {
         // The current root: judged.
         o.note_deps_refused(3, Some(5), 1, 200);
         assert_eq!(o.causal_cut.lock().unwrap().len(), 1);
+    }
+
+    /// W2 round 1: the member-copy arm of the RootGroup-by-epoch rule, which
+    /// `backup-two` seed 1152 was the only sim pin of (no seed of the by-epoch
+    /// labels reaches it now: `find4.out`, kept with the finder). A backup that
+    /// holds the row only in its member copy of the epoch is judged by that
+    /// arm (`CopyArm::MemberCopy`, counted per answer in
+    /// `EpochGroupAnswer::by_member_copy`); one that holds nothing is not.
+    #[test]
+    fn a_row_held_only_in_a_member_copy_is_judged_by_the_member_copy_arm() {
+        let t = BackupTx {
+            first: 3,
+            last: 4,
+            records: vec![LogRecord::Completed {
+                rid: Rid {
+                    node: 1,
+                    incarnation: 1,
+                    seq: 9,
+                },
+            }],
+            origin: (0, 0),
+        };
+        let store = Meta::open_in_memory().unwrap();
+        assert_eq!(holds_as_copy_of(&store, 5, &t), None, "nothing held");
+        store
+            .member_copy_put(5, 1, std::slice::from_ref(&t))
+            .unwrap();
+        assert_eq!(holds_as_copy_of(&store, 5, &t), Some(CopyArm::MemberCopy));
+        assert_eq!(
+            holds_as_copy_of(&store, 6, &t),
+            None,
+            "a member copy of another epoch is no copy of this one"
+        );
+        // The same row at another position is another row.
+        let moved = BackupTx {
+            first: 5,
+            last: 6,
+            ..t
+        };
+        assert_eq!(holds_as_copy_of(&store, 5, &moved), None);
     }
 
     fn seg(epoch: u64, rids: &[Rid]) -> Segment {

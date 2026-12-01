@@ -1864,7 +1864,22 @@ impl Core {
         }
         let object = match result {
             S3Result::LeaseGet(Ok(Some((lease, _)))) => {
-                self.lease.note_object(&lease);
+                // W2 (M5): a body older than what this node has seen
+                // (`note_object`'s verdict; `adopt` records the node's own
+                // tenure, so this covers a read served before it) is a read
+                // served before a later write; routing by it forwards to a
+                // holder that has since released. The op reads again.
+                if !self.lease.note_object(&lease) {
+                    self.stats.learn_holder_stale_reads += 1;
+                    tracing::debug!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        epoch = lease.epoch,
+                        "holder read older than what this node has seen: reading again"
+                    );
+                    self.issue_s3(S3Op::LeaseGet, S3For::LearnHolder(rid), out);
+                    return;
+                }
                 Some(lease)
             }
             _ => None,
@@ -4802,6 +4817,11 @@ impl Core {
     /// (`on_forward_backoff`), up to a back-off later, and a deadline can
     /// fall in between (`sticky-s4-merge` seed 73).
     ///
+    /// W2: also an op waiting on a lease read to learn the holder
+    /// (`LearnHolder`; any op, as `AcquireRetry`): this node holds, so the
+    /// read could only name it. The read is not cancelled; the op's phase
+    /// moves to `WaitingLease` first so its late answer routes nothing.
+    ///
     /// Also: an inbox op durable under an older epoch (the gate drained
     /// that epoch's inbox, so the same rule holds; before, it waited for
     /// the next recheck), and an op backing off between acquisitions.
@@ -4832,6 +4852,12 @@ impl Core {
             // off between forwards; its timer would resolve it so
             // (`on_forward_backoff`), up to a backoff later.
             Phase::Backoff => c.settle,
+            // W2 (Fix 2): an op waiting for a lease read to learn who holds.
+            // This node holds with its view open, and the acquisition
+            // tailed to head first, so the answer would only say "this
+            // node" (`lease_path`). The read is not cancelled; its late
+            // answer finds the phase moved on (`on_holder_learned`).
+            Phase::LearnHolder => true,
             _ => false,
         };
         let mut rids: Vec<(u64, Rid)> = self
@@ -4859,6 +4885,29 @@ impl Core {
             let c = self.clients.get_mut(&rid).expect("present");
             let kind = c.phase_kind();
             let backing_off = matches!(c.phase, Phase::Backoff);
+            let learning = matches!(c.phase, Phase::LearnHolder);
+            if learning {
+                // The read stays out and cannot be cancelled: leave the
+                // phase before anything else, as `lease_path` does, so an
+                // exit that keeps the op (a recall's park, a lost-deps
+                // hold) cannot let the late answer route it again. The op's
+                // forward ended before it entered `LearnHolder`, but its
+                // requests may still be mapped: a timed-out settle's kept
+                // late requests (TFIX R2, `keep_late_req`) and an ADR-58
+                // probe in flight. This node holds now, so none of their
+                // answers is adopted: unmap them with the phase.
+                for late in c.late_reqs.drain(..) {
+                    self.by_req.remove(&late.req);
+                }
+                if let Some((req, ..)) = c.probe.take() {
+                    self.by_req.remove(&req);
+                }
+                c.phase = Phase::WaitingLease;
+            }
+            debug_assert!(
+                !learning || !self.by_req.values().any(|r| *r == rid),
+                "a mooted LearnHolder op with a request still mapped"
+            );
             if let Some(t) = c.timer.take() {
                 self.cancel_timer(t, out);
             }
@@ -4871,6 +4920,9 @@ impl Core {
             if backing_off {
                 self.stats.settles_backoff_resolved += 1;
             }
+            if learning {
+                self.stats.learn_holder_waits_resolved += 1;
+            }
             tracing::debug!(
                 node = self.cfg.node_id,
                 ?rid,
@@ -4880,6 +4932,12 @@ impl Core {
             );
             let outcome = self.resolve_in_doubt_then_execute(now, rid, epoch, replica, out);
             self.finish(now, rid, outcome, replica, out);
+            debug_assert!(
+                self.clients
+                    .get(&rid)
+                    .is_none_or(|c| c.phase != Phase::LearnHolder),
+                "a mooted LearnHolder op left in LearnHolder"
+            );
         }
     }
 

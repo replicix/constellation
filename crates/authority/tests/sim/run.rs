@@ -1809,6 +1809,9 @@ pub struct Report {
     /// the answerer's epoch's configuration after the lease moved past it,
     /// and those the archive did not carry by the end of the run.
     pub root_group_by_epoch_config: usize,
+    /// Of those answers' backups, how many were judged by their member copy
+    /// alone (the member-copy arm of the rule).
+    pub root_group_by_epoch_member_copy: usize,
     pub root_group_by_epoch_unarchived: usize,
     /// Plan 43 C1-2: answers that claim a commit no class bears out, or
     /// whose row is tagged with another class than the answer names
@@ -8744,6 +8747,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     report.mismatched_acks = found.mismatched_acks.clone();
     report.unverified_relays = found.unverified_relays;
     report.root_group_by_epoch_config = found.root_group_by_epoch;
+    report.root_group_by_epoch_member_copy = found.root_group_by_epoch_member_copy;
     report.root_group_by_epoch_unarchived = found.root_group_by_epoch_unarchived.len();
     report.class_claim_mismatch = found.class_claim.len();
     report.row_version_mismatch = found.row_version.len();

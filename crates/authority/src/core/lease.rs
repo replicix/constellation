@@ -1077,12 +1077,16 @@ impl LeaseState {
     /// ([`Self::cached_at`], a holder signal carries no epoch) does not
     /// replace that holder. A read sent after it always wins, so a stale
     /// redirect is corrected by the next read.
-    pub fn note_object(&mut self, lease: &Lease) {
+    ///
+    /// Returns whether the body passed the epoch guard: `false` for one
+    /// older than the last seen (it is dropped, and no caller may route by
+    /// it).
+    pub fn note_object(&mut self, lease: &Lease) -> bool {
         if self.last_seen.as_ref().is_some_and(|seen| {
             (lease.epoch, lease.config_version) < (seen.epoch, seen.config_version)
         }) {
             self.guard_drops_epoch += 1;
-            return;
+            return false;
         }
         if lease.holder != 0 {
             let older = match (self.reading_sent, self.cached_at) {
@@ -1102,6 +1106,7 @@ impl LeaseState {
             }
         }
         self.last_seen = Some(lease.clone());
+        true
     }
 
     /// What a read that passed the guard confirms (`read_named`): a holder

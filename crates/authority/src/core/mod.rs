@@ -2339,6 +2339,19 @@ pub struct Stats {
     /// backing off (`Backoff`) when its acquisition opened the view, resolved
     /// then and not at the back-off timer.
     pub settles_backoff_resolved: u64,
+    /// W2 (Fix 1): streamed segments applied while this node's acquisition
+    /// had its lease read out (counted after the apply succeeded).
+    pub stream_applied_in_acquire_read: u64,
+    /// W2 (Fix 1): stream-ahead batches installed, and polls asked for by
+    /// the stream drain's tail, while an acquisition's lease read was out.
+    pub stream_ahead_in_acquire_read: u64,
+    pub stream_nudges_in_acquire_read: u64,
+    /// W2 (Fix 2): ops waiting to learn the holder (`LearnHolder`) that this
+    /// node's own acquisition resolved when it opened the view.
+    pub learn_holder_waits_resolved: u64,
+    /// W2 (M5): holder-learning lease reads dropped unrouted because the
+    /// body is older than what this node has seen or than its held epoch.
+    pub learn_holder_stale_reads: u64,
     /// Plan 46 M0.3 (S1): settles a takeover gate answered on the keys it
     /// owns (a refusal journaled, or a dedup'd outcome), settles it left
     /// `Held` because its journal work was not done yet, and settles of a

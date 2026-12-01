@@ -7753,6 +7753,7 @@ impl Core {
                         "streamed transaction installed ahead of the log"
                     );
                     self.stats.streamed_installed += 1;
+                    self.stats.stream_ahead_in_acquire_read += u64::from(self.in_acquire_read());
                     held_through = held_through.max(Some(tx.last));
                     if self.epoch.open {
                         self.stats.epoch_streamed_installed += 1;

@@ -268,6 +268,19 @@ enum Phase {
     EpochCarrierCheck,
 }
 
+/// The phases `cursor_free_for_test` probes.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestCursorPhase {
+    Get,
+    Cas,
+    CasReread,
+    ReadoptReread,
+    TailFetch,
+    PromiseCheck,
+    EpochCarrierCheck,
+}
+
 /// The tails `start_tail_for_test` can start.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -534,20 +547,71 @@ impl Core {
     /// uploading or tailing does not — applying the next sequence during a
     /// tail is what the tail itself would do (`apply_incoming` skips a
     /// run's segments below the cursor).
+    ///
+    /// W2: an acquisition whose lease read is out (`Phase::Get` with its
+    /// `LeaseGet` issued) is free too, like its `LeaseRequest` wait. The
+    /// read touches no replica state until its answer, and
+    /// `acquire_classified` reads everything it decides from at the answer
+    /// (the lease note, `bk.sealed`, sealer keys, role, member epochs, the
+    /// ship cursor), so a segment applied meanwhile is simply part of that
+    /// state. Nothing is captured at the issue: a takeover claim tails from
+    /// `ship.next_seq` before its CAS, a non-takeover claim follows the
+    /// catch-up tail and is tailed by its gate (`claim_plan`). A slow read
+    /// must not hold back the root's segments (a `ReleaseCut` row woken at
+    /// its arrival, ADR-64 R5b). Not free: the initial `Phase::Get` (no
+    /// read out yet; `begin_acquire` can go on to the gate from it), and
+    /// every phase past the decision (`Cas`, `CasReread`, `ReadoptReread`,
+    /// `TailFetch`, `PromiseCheck`, `EpochCarrierCheck`). The second caller,
+    /// `on_stream_ahead` (backup.rs), installs pre-S3 stream-ahead batches
+    /// during that read instead of parking them, as during a `Tail`
+    /// (counted `stream_ahead_in_acquire_read`). Also during that read,
+    /// `stream_drain`'s tail asks for an immediate poll (`nudge`: it sets
+    /// `nudged` while a job is out, so a round follows the acquisition) when
+    /// the stream shows a gap or a head ahead of the cursor (counted
+    /// `stream_nudges_in_acquire_read`), as it does after a `Tail`.
     pub(crate) fn cursor_free(&self) -> bool {
-        match &self.job {
-            None => true,
+        let Some(job) = &self.job else {
+            return true;
+        };
+        // Exhaustive: a new phase defaults to owning the cursor.
+        match &job.phase {
             // (An acquisition waiting for the holder's answer to its
             // lease request touches no replica state until the answer
             // comes, and then tails anyway: a claim of a placement offer
             // must not freeze this node's view of the holder's writes
             // for as long as the holder takes to answer — up to the
             // request timeout, `visibility-s3-latency`.)
-            Some(job) => matches!(
-                job.phase,
-                Phase::Upload | Phase::Tail { .. } | Phase::LeaseRequest { .. }
-            ),
+            Phase::Upload | Phase::Tail { .. } | Phase::LeaseRequest { .. } => true,
+            Phase::Get => job.kind() == JobKind::Acquire && job.op.is_some(),
+            Phase::GapCheck { .. }
+            | Phase::RetentionRebuild { .. }
+            | Phase::Renew { .. }
+            | Phase::RenewReread { .. }
+            | Phase::Marker { .. }
+            | Phase::InboxDrain
+            | Phase::Ship { .. }
+            | Phase::FlushPublish { .. }
+            | Phase::Release
+            | Phase::RecallBeforeRelease
+            | Phase::PersistRelease { .. }
+            | Phase::ReleaseReread { .. }
+            | Phase::ReleaseRenew { .. }
+            | Phase::Recover { .. }
+            | Phase::TailFetch
+            | Phase::Cas { .. }
+            | Phase::CasReread { .. }
+            | Phase::ReadoptReread { .. }
+            | Phase::PromiseCheck
+            | Phase::EpochCarrierCheck => false,
         }
+    }
+
+    /// Whether the cursor is free only because an acquisition's lease read
+    /// is out (W2): the segments applied now are counted.
+    pub(crate) fn in_acquire_read(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| {
+            matches!(j.phase, Phase::Get) && j.kind() == JobKind::Acquire && j.op.is_some()
+        })
     }
 
     fn set_phase(&mut self, phase: Phase, op: Option<OpId>) {
@@ -646,6 +710,62 @@ impl Core {
             width: 0,
         });
         self.issue_tail(out);
+    }
+
+    /// `cursor_free` of an acquisition (`acquire`) or a round parked in
+    /// `phase`, with its S3 request out (`with_op`) or not; the job in place
+    /// is put back.
+    #[cfg(test)]
+    pub(crate) fn cursor_free_for_test(
+        &mut self,
+        acquire: bool,
+        phase: TestCursorPhase,
+        with_op: bool,
+    ) -> bool {
+        let lease = || Box::new(Lease::granted("p0", 1, 1, 1000));
+        let phase = match phase {
+            TestCursorPhase::Get => Phase::Get,
+            TestCursorPhase::Cas => Phase::Cas {
+                plan: Plan::Create,
+                sent: lease(),
+            },
+            TestCursorPhase::CasReread => Phase::CasReread {
+                plan: Plan::Create,
+                sent: lease(),
+            },
+            TestCursorPhase::ReadoptReread => Phase::ReadoptReread { epoch: 1 },
+            TestCursorPhase::TailFetch => Phase::TailFetch,
+            TestCursorPhase::PromiseCheck => Phase::PromiseCheck,
+            TestCursorPhase::EpochCarrierCheck => Phase::EpochCarrierCheck,
+        };
+        let what = if acquire {
+            What::Acquire {
+                reason: "test",
+                ask_handoff: false,
+                attempts: 0,
+                catch_up: None,
+            }
+        } else {
+            What::Round {
+                poll_triggered: false,
+                head_before: 0,
+                published: false,
+                epoch_closed: false,
+                epoch_flush_release: false,
+                recover_rolled: 0,
+                epoch_probed: false,
+            }
+        };
+        let op = with_op.then(|| self.op_id());
+        let saved = self.job.replace(Job {
+            what,
+            phase,
+            op,
+            width: 0,
+        });
+        let free = self.cursor_free();
+        self.job = saved;
+        free
     }
 
     fn issue_tail(&mut self, out: &mut Vec<Action>) {
@@ -6040,7 +6160,9 @@ impl Core {
                 match other {
                     // The lease just read is what the node knows of the
                     // holder now: forwards get that hint, not this node.
-                    Ok(Some((cur, _))) => self.lease.note_object(&cur),
+                    Ok(Some((cur, _))) => {
+                        self.lease.note_object(&cur);
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         tracing::warn!(node = self.cfg.node_id, error = %e.0, "lease re-read failed after a re-adoption's lost CAS");

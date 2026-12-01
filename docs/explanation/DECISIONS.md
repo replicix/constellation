@@ -6641,6 +6641,29 @@ executed, so the cut is a row.
   `Forwarded` (a reply or a timeout moves it to `Backoff`, and the resolver runs
   after every event) and a non-settle op (its lost dependencies are checked
   first). Counted `settles_backoff_resolved`.
+- **The cut's wake under slow lease reads (W2 round 1, plan 46 WP6.6).** With
+  every lease GET answering 0.8 to 1.0 s late (`AUTHORITY_SIM_LEASE_READS`),
+  R5b's assumption that the segment carrying the cut row is applied when it
+  arrives failed in two ways, both leaving a requester's settle to run out
+  while the root was reachable (`s4_release_read_recall`, liveness only: the
+  op never ran). (1) The requester's own acquisition owned the stream cursor
+  during its lease read, so the cut segment sat buffered until the read
+  answered, after the root had handed off. An acquisition in `Phase::Get`
+  with its read out now leaves the cursor free, as its `LeaseRequest` wait
+  already did: the read touches no replica state, and `acquire_classified`
+  reads what it decides from at the answer. The initial `Get` (no read out)
+  and every phase past the decision keep the cursor; a stream apply during
+  the read asserts that no gate is pending. (2) Once this node's acquisition
+  opened its view, an op still in `LearnHolder` was routed by the late read,
+  which named the old root. `resolve_moot_waits` now takes it (it leaves the
+  phase for `WaitingLease` first, as `lease_path` does, so the read it cannot
+  cancel routes nothing), and `on_holder_learned` reads again when the body
+  is older than the last lease sighting (which includes this node's own tenure).
+  Counted `stream_applied_in_acquire_read`, `learn_holder_waits_resolved`,
+  `learn_holder_stale_reads`. No timer, window, ceiling, tag, oracle or
+  answer rule moved. Two shapes remain (a restarted root's takeover gate that
+  cannot ship, and a root that hands off or idle-releases the instant its last
+  generation ends); W2 stays open.
 - **F2c kept, with its cost (round 9).** "The root whose segment carried the
   cut is alive" is taken from a segment delivered by the stream or polled from
   S3 alike. A polled segment proves that the root shipped it, not that this

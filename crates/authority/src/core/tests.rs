@@ -10285,6 +10285,277 @@ fn segment_frame(req: OpId, n: u64, seq: Seq, payload: Vec<u8>) -> PeerMsg {
     }
 }
 
+/// W2: a subscriber (node 2) whose acquisition has its `LeaseGet` out
+/// (`Phase::Get`, no claim in sight): `(holder, subscriber, the stream's
+/// request, the read's op)`.
+fn subscriber_in_the_lease_read() -> (Harness, Harness, OpId, OpId) {
+    let (holder, mut sub, req) = stream_pair();
+    let mut out = Vec::new();
+    sub.core.enqueue_job(
+        sub.clk(),
+        super::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &sub.meta,
+        &mut out,
+    );
+    let (get, read) = only_s3(&out);
+    assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
+    assert_eq!(sub.core.job_phase().as_deref(), Some("Get"));
+    (holder, sub, req, get)
+}
+
+/// W2 (Fix 1): an acquisition's lease read touches no replica state until
+/// its answer, so the holder's segments are applied while it is out (the
+/// read can take a second under load) instead of waiting for it; after the
+/// answer the counter stops. Fails on the parent: the segment stays
+/// buffered until the read answers.
+#[test]
+fn an_acquisitions_lease_read_does_not_hold_the_stream_cursor() {
+    use constellation_meta::MetaStore;
+    let (mut holder, mut sub, req, get) = subscriber_in_the_lease_read();
+    let payload = holder_segment(&mut holder, "a", 1);
+    sub.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 1, 1, payload),
+    });
+    assert!(
+        MetaStore::lookup(&sub.meta, ROOT_INO, "a")
+            .unwrap()
+            .is_some(),
+        "the segment waited for the lease read"
+    );
+    assert_eq!(sub.core.stats.stream_applied, 1);
+    assert_eq!(sub.core.stats.stream_applied_in_acquire_read, 1);
+    assert_eq!(sub.core.ship().next_seq, 2);
+    // The answer (a live holder) is classified as ever: the acquisition
+    // goes on from the read, with the segment part of what it saw.
+    sub.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(1, 1, sub.now.plus(10_000).0), tag())))),
+    });
+    assert_ne!(
+        sub.core.job_phase().as_deref(),
+        Some("Get"),
+        "the acquisition did not leave its read"
+    );
+    // Not counted once the read is answered.
+    let payload = holder_segment(&mut holder, "b", 2);
+    sub.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 2, 2, payload),
+    });
+    assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "b")
+        .unwrap()
+        .is_some());
+    assert_eq!(sub.core.stats.stream_applied, 2);
+    assert_eq!(sub.core.stats.stream_applied_in_acquire_read, 1);
+}
+
+/// W2 (M2): only an acquisition's `Get` with its read out frees the
+/// cursor; the same phase without the read (the job's initial phase, which
+/// `begin_acquire` can leave for the gate), another job's, and every phase
+/// past the decision own it. Fails on the parent for the first row.
+#[test]
+fn only_an_acquisitions_lease_read_in_flight_frees_the_cursor() {
+    use super::jobs::TestCursorPhase::*;
+    let mut h = Harness::new(2);
+    for (acquire, phase, with_op, free) in [
+        (true, Get, true, true),
+        (true, Get, false, false),
+        (false, Get, true, false),
+        (true, Cas, true, false),
+        (true, CasReread, true, false),
+        (true, ReadoptReread, true, false),
+        (true, TailFetch, true, false),
+        (true, PromiseCheck, true, false),
+        (true, EpochCarrierCheck, true, false),
+    ] {
+        assert_eq!(
+            h.core.cursor_free_for_test(acquire, phase, with_op),
+            free,
+            "acquire {acquire} {phase:?} op {with_op}"
+        );
+    }
+    assert!(h.core.job().is_none(), "the job in place was not restored");
+}
+
+/// W2 (M2, real path): the acquisition's CAS owns the cursor, so a segment
+/// that arrives while it is out waits for the CAS's answer.
+#[test]
+fn a_segment_waits_while_the_acquisitions_cas_is_out() {
+    let (mut holder, mut sub, req, get) = subscriber_in_the_lease_read();
+    // No lease object: the acquisition creates it.
+    let out = sub.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    let (_create, op) = only_s3(&out);
+    assert!(matches!(op, S3Op::LeaseCreate { .. }), "{op:?}");
+    let payload = holder_segment(&mut holder, "a", 1);
+    sub.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 1, 1, payload),
+    });
+    assert_eq!(sub.core.stats.stream_applied, 0, "applied under the CAS");
+    assert_eq!(sub.core.stats.stream_applied_in_acquire_read, 0);
+    assert_eq!(sub.core.ship().next_seq, 1);
+}
+
+/// W2 (M1, `on_stream_ahead`'s `cursor_free` caller): a pre-S3 stream-ahead
+/// batch delivered while an acquisition's lease read is out is installed
+/// (the segment it follows was applied on arrival), not parked behind the
+/// job (`park_gapped`). Fails on the parent: the batch is parked.
+#[test]
+fn a_stream_ahead_batch_is_installed_during_an_acquisitions_lease_read() {
+    use constellation_meta::MetaStore;
+    let (mut holder, mut sub, req, _get) = subscriber_in_the_lease_read();
+    submit_create(&mut holder, 1, "a");
+    let (p1, through) = holder_ship(&mut holder, 1, 100);
+    submit_create(&mut holder, 2, "b");
+    let txs = Replica::journal_txs_from(&holder.meta, through + 1, 100);
+    assert_eq!(txs.len(), 1);
+    sub.core.ship.max_epoch = 1;
+    sub.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 1, 1, p1),
+    });
+    assert!(MetaStore::lookup(&sub.meta, ROOT_INO, "a")
+        .unwrap()
+        .is_some());
+    sub.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::StreamAhead {
+            epoch: 1,
+            base: 1,
+            txs,
+            committed: false,
+        },
+    });
+    assert!(
+        MetaStore::lookup(&sub.meta, ROOT_INO, "b")
+            .unwrap()
+            .is_some(),
+        "the batch was parked behind the acquisition"
+    );
+    assert_eq!(sub.core.stats.streamed_installed, 1);
+    assert_eq!(sub.core.stats.stream_ahead_in_acquire_read, 1);
+    assert_eq!(sub.core.stats.streamed_dropped, 0);
+    assert_eq!(sub.core.job_phase().as_deref(), Some("Get"));
+}
+
+/// W2 (Fix 1 with ADR-64 R5b, `sticky-s4-merge` under slow lease reads): a
+/// settle of this node's own backing off is woken when the segment carrying
+/// the delegate's cut row is applied, and that segment is applied on its
+/// arrival although this node's acquisition has its lease read out. A
+/// segment that arrives with a gap before it is buffered and drained in
+/// order (the free cursor does not skip ahead). Fails on the parent: nothing
+/// is sent until the read answers.
+#[test]
+fn a_settle_is_woken_at_the_cut_while_its_node_reads_the_lease() {
+    let (mut h, dir, rid) = waiting_settle_at_a_delegate();
+    let mut out = Vec::new();
+    h.core.on_forward_failed(h.clk(), rid, &h.meta, &mut out);
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::Backoff,
+        "{out:?}"
+    );
+    // The node follows the root's stream.
+    h.core.cfg.log_streams = true;
+    h.core.ship.next_seq = 2;
+    let out = h.step(Event::Peers {
+        registry_complete: true,
+        links: [1, 3]
+            .into_iter()
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: true,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            })
+            .collect(),
+        lapses: 0,
+    });
+    let req = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| match m {
+            PeerMsg::LogSubscribe { req, .. } if to == 1 => Some(*req),
+            _ => None,
+        })
+        .expect("no subscription to the root");
+    h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::LogStream {
+            req,
+            n: 0,
+            epoch: 1,
+            head: 1,
+            segment: None,
+        },
+    });
+    // The acquisition's lease read is out.
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        super::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    assert_eq!(h.core.job_phase().as_deref(), Some("Get"), "{out:?}");
+    let cut = LogRecord::ReleaseCut {
+        node: 3,
+        gen: 7,
+        dirs: vec![dir],
+        at: 0,
+    };
+    let cut_payload = crate::segment::encode(1, 1, 0, &[], &[], &[cut]).unwrap();
+    let ino = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let later = crate::segment::encode(
+        1,
+        1,
+        0,
+        &[],
+        &[],
+        &[LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "x".into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        }],
+    )
+    .unwrap();
+    // The later segment first: buffered, the cut row not applied yet.
+    let out = h.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 1, 3, later),
+    });
+    assert_eq!(h.core.stats.stream_applied, 0);
+    assert_eq!(h.core.stats.stream_nudges_in_acquire_read, 1);
+    assert!(!settle_sent_to(&out, rid, 1), "{out:?}");
+    assert_eq!(h.core.ship().next_seq, 2);
+    // The cut's segment: both apply, in order, and the settle is woken.
+    let out = h.step(Event::Peer {
+        from: 1,
+        msg: segment_frame(req, 2, 2, cut_payload),
+    });
+    assert_eq!(h.core.stats.stream_applied, 2);
+    assert_eq!(h.core.stats.stream_applied_in_acquire_read, 2);
+    assert_eq!(h.core.ship().next_seq, 4);
+    assert!(settle_sent_to(&out, rid, 1), "no settle sent to 1: {out:?}");
+    assert!(!settle_sent_to(&out, rid, 3), "sent to node 3: {out:?}");
+    assert_eq!(h.core.stats.settles_woken_at_cut, 1);
+    assert_eq!(h.core.job_phase().as_deref(), Some("Get"));
+}
+
 /// The small-file fix: the holder streams a transaction ahead of S3 right
 /// after shipping the segment it follows, and the batch (another QUIC
 /// stream) often overtakes that segment. It waits for it and installs
@@ -46556,6 +46827,314 @@ fn a_non_settle_backing_off_is_not_resolved_by_the_acquisition() {
         h.core.clients[&rid].phase,
         crate::core::client::Phase::Backoff
     );
+}
+
+/// W2: this node's op (a settle, or not) waiting for a lease read to learn
+/// the holder (`LearnHolder`): `(harness, rid, the read's op)`.
+fn op_learning_the_holder(settle: bool) -> (Harness, Rid, OpId) {
+    let mut h = Harness::new(1);
+    assert!(h.core.lease.cached_holder.is_none());
+    let rid = h.rid(1);
+    let out = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: h.create("own"),
+        tag: Default::default(),
+    });
+    h.core.clients.get_mut(&rid).expect("in flight").settle = settle;
+    let (get, read) = only_s3(&out);
+    assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::LearnHolder,
+        "{out:?}"
+    );
+    (h, rid, get)
+}
+
+/// Whether `out` carries a `MutateRequest` of any kind (a forward).
+fn forward_sent(out: &[Action]) -> bool {
+    sends(out)
+        .into_iter()
+        .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { .. }))
+}
+
+/// W2 (Fix 2, `sticky-s4-merge` under slow lease reads, seeds 21 and 1238):
+/// an op waiting to learn the holder while this node's own acquisition wins
+/// the lease and opens the view is resolved then (answered or executed once
+/// by rid), not left for the read, which names the old holder. The late read
+/// then routes nothing. Fails on the parent: the op stays in `LearnHolder`
+/// and the late read forwards it to the old holder.
+#[test]
+fn own_acquisition_resolves_an_op_waiting_to_learn_the_holder() {
+    for settle in [true, false] {
+        let (mut h, rid, get) = op_learning_the_holder(settle);
+        // (Not yet the holder: nothing resolves it.)
+        h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        });
+        assert_eq!(h.core.stats.learn_holder_waits_resolved, 0);
+        assert_eq!(
+            h.core.clients[&rid].phase,
+            crate::core::client::Phase::LearnHolder
+        );
+        h.hold(2, None);
+        let out = h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        });
+        assert_eq!(
+            h.core.stats.learn_holder_waits_resolved, 1,
+            "settle {settle}: {out:?}"
+        );
+        assert!(
+            h.core
+                .clients
+                .get(&rid)
+                .is_none_or(|c| c.phase != crate::core::client::Phase::LearnHolder),
+            "settle {settle}: still learning the holder: {out:?}"
+        );
+        // The read comes back late, naming a holder (the old root).
+        let out = h.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(Some((lease_of(3, 5, h.now.plus(10_000).0), tag())))),
+        });
+        assert!(!forward_sent(&out), "settle {settle}: forwarded: {out:?}");
+        assert!(
+            s3_ops(&out)
+                .iter()
+                .all(|(_, r)| !matches!(r, S3Op::LeaseGet)),
+            "settle {settle}: read again: {out:?}"
+        );
+        assert_eq!(h.core.stats.learn_holder_stale_reads, 0);
+    }
+}
+
+/// An op of node 1 whose settle's forward to node 2 timed out (the request
+/// stays mapped as a late one, TFIX R2), and whose back-off ended with no
+/// holder to ask: it waits in `LearnHolder` on the lease read `get`.
+fn settle_learning_the_holder_after_a_timed_out_forward() -> (Harness, Rid, OpId, OpId) {
+    let mut h = Harness::new(1);
+    h.core.lease.cached_holder = Some(2);
+    let rid = h.rid(1);
+    let out = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: h.create("own"),
+        tag: Default::default(),
+    });
+    let req = match sends(&out).as_slice() {
+        [(2, PeerMsg::MutateRequest { req, .. })] => *req,
+        other => panic!("expected one forward to 2: {other:?}"),
+    };
+    {
+        let c = h.core.clients.get_mut(&rid).expect("in flight");
+        c.settle = true;
+        c.fwd_settle = Some(req);
+    }
+    // The forward times out: the request stays mapped as a late one.
+    let timeout = timers(&out, TimerKind::ForwardTimeout)[0];
+    h.advance(500);
+    let out = h.step(Event::Timer { id: timeout });
+    assert_eq!(h.core.clients[&rid].late_reqs.len(), 1, "{out:?}");
+    assert!(h.core.by_req.contains_key(&req), "not kept: {out:?}");
+    // The back-off ends with no holder to forward to: the lease is read.
+    h.core.lease.cached_holder = None;
+    let backoff = timers(&out, TimerKind::ForwardBackoff)[0];
+    h.advance(100);
+    let out = h.step(Event::Timer { id: backoff });
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::LearnHolder,
+        "{out:?}"
+    );
+    let (get, read) = only_s3(&out);
+    assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
+    (h, rid, req, get)
+}
+
+/// W2 (review MUST-1): a settle whose forward timed out keeps that request
+/// mapped for a late answer (TFIX R2); when it then reaches `LearnHolder` and
+/// this node's own acquisition opens the view, the moot unmaps it with the
+/// phase (and trips no assert in a debug build): the late committed answer
+/// is dropped, nothing is forwarded, and the rid has one journaled row. Fails
+/// on the parent: the debug assert fires (the request is still mapped).
+#[test]
+fn a_mooted_learn_holder_settle_unmaps_its_timed_out_forward() {
+    let (mut h, rid, req, get) = settle_learning_the_holder_after_a_timed_out_forward();
+    h.hold(2, None);
+    let out = h.step(Event::Activity {
+        last_write: WaitMs(0),
+        acked_seqs: Vec::new(),
+    });
+    assert_eq!(h.core.stats.learn_holder_waits_resolved, 1, "{out:?}");
+    assert!(
+        h.core.by_req.values().all(|r| *r != rid),
+        "a request of the mooted op is still mapped"
+    );
+    assert!(h
+        .core
+        .clients
+        .get(&rid)
+        .is_none_or(|c| c.late_reqs.is_empty() && c.probe.is_none()));
+    let rows = h.meta.journal_classes_of_rid(rid).unwrap().len();
+    // The late committed answer of the old forward, and the late lease read.
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::MutateReply {
+            req,
+            outcome: MutateOutcome::Abandoned,
+            base: None,
+            position: constellation_meta::Position::ZERO,
+            gen: 0,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: true,
+            non_stealable: false,
+        },
+    });
+    assert!(!forward_sent(&out), "{out:?}");
+    assert!(replies(&out).is_empty(), "adopted: {out:?}");
+    let out = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 5, h.now.plus(10_000).0), tag())))),
+    });
+    assert!(!forward_sent(&out), "{out:?}");
+    assert_eq!(h.meta.journal_classes_of_rid(rid).unwrap().len(), rows);
+    assert_eq!(rows, 1, "one execution");
+}
+
+/// W2 (opus recheck SHOULD-A): the same moot unmaps an ADR-58 probe in flight
+/// beside the op's forward. Its answer, arriving after the moot, is dropped:
+/// it does not turn the parked op into a forwarded one, and the rid has one
+/// journaled row. The probe is placed in the state `settle_probe` leaves
+/// (set on the op and mapped in `by_req`) rather than sent by a settle round,
+/// which needs a full settle window; the moot and the late answer are real.
+/// Fails with the probe left mapped: the debug assert fires, and in release
+/// the answer sets `Phase::Forwarded`.
+#[test]
+fn a_mooted_learn_holder_settle_unmaps_its_probe() {
+    let (mut h, rid, _req, get) = settle_learning_the_holder_after_a_timed_out_forward();
+    let probe = h.core.op_id();
+    let at = WaitMs(h.now.0 + h.wait_off);
+    h.core.clients.get_mut(&rid).expect("in flight").probe = Some((probe, 3, at));
+    h.core.by_req.insert(probe, rid);
+    h.hold(2, None);
+    let out = h.step(Event::Activity {
+        last_write: WaitMs(0),
+        acked_seqs: Vec::new(),
+    });
+    assert_eq!(h.core.stats.learn_holder_waits_resolved, 1, "{out:?}");
+    assert!(
+        !h.core.by_req.contains_key(&probe),
+        "the probe of the mooted op is still mapped"
+    );
+    assert!(h.core.clients.get(&rid).is_none_or(|c| c.probe.is_none()));
+    let rows = h.meta.journal_classes_of_rid(rid).unwrap().len();
+    // The probe's answer comes late: a node that says an outcome.
+    let out = h.step(Event::Peer {
+        from: 3,
+        msg: PeerMsg::MutateReply {
+            req: probe,
+            outcome: MutateOutcome::Abandoned,
+            base: None,
+            position: constellation_meta::Position::ZERO,
+            gen: 0,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: true,
+            non_stealable: false,
+        },
+    });
+    assert!(!forward_sent(&out), "{out:?}");
+    assert!(replies(&out).is_empty(), "adopted: {out:?}");
+    assert!(h
+        .core
+        .clients
+        .get(&rid)
+        .is_none_or(|c| !matches!(c.phase, crate::core::client::Phase::Forwarded { .. })));
+    let out = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 5, h.now.plus(10_000).0), tag())))),
+    });
+    assert!(!forward_sent(&out), "{out:?}");
+    assert_eq!(h.meta.journal_classes_of_rid(rid).unwrap().len(), rows);
+    assert_eq!(rows, 1, "one execution");
+}
+
+/// W2 (M5): a holder read older than a later sighting of the lease (a
+/// body served before a write this node has since seen) routes nothing: the
+/// op reads again, and the newer read routes it. Fails on the parent: the op
+/// is forwarded to the old holder.
+#[test]
+fn a_holder_read_older_than_a_later_sighting_is_not_routed_by() {
+    let (mut h, rid, get) = op_learning_the_holder(false);
+    let expires = h.now.plus(10_000).0;
+    // A later read (epoch 5, holder 3) was seen while this one was out.
+    h.core.lease.note_object(&lease_of(3, 5, expires));
+    let out = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(2, 3, expires), tag())))),
+    });
+    assert!(!forward_sent(&out), "forwarded by the old body: {out:?}");
+    assert_eq!(h.core.stats.learn_holder_stale_reads, 1);
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::LearnHolder
+    );
+    let (again, read) = only_s3(&out);
+    assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
+    let out = h.step(Event::S3 {
+        op: again,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 5, expires), tag())))),
+    });
+    assert!(
+        sends(&out)
+            .into_iter()
+            .any(|(to, m)| to == 3
+                && matches!(m, PeerMsg::MutateRequest { rid: r, .. } if *r == rid)),
+        "not forwarded to the holder the newer read names: {out:?}"
+    );
+    assert_eq!(h.core.stats.learn_holder_stale_reads, 1);
+}
+
+/// W2 (M5): a holder read below the epoch this node itself holds (its view
+/// still closed behind a pending gate, so the op keeps waiting for the read)
+/// is a read served before this node's tenure: it routes nothing, and the op
+/// reads again. Fails on the parent: the op is forwarded to the old holder.
+#[test]
+fn a_holder_read_below_the_nodes_own_epoch_is_not_routed_by() {
+    let (mut h, rid, get) = op_learning_the_holder(false);
+    h.hold(
+        2,
+        Some(super::lease::PendingGate {
+            epoch: 2,
+            takeover: true,
+            marker_shipped: false,
+            drained: false,
+            fast_prev: false,
+            backup_tail_epoch: None,
+            shippable: false,
+        }),
+    );
+    h.step(Event::Activity {
+        last_write: WaitMs(0),
+        acked_seqs: Vec::new(),
+    });
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::LearnHolder,
+        "mooted behind the gate"
+    );
+    let out = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 1, h.now.plus(10_000).0), tag())))),
+    });
+    assert!(!forward_sent(&out), "forwarded by the old body: {out:?}");
+    assert_eq!(h.core.stats.learn_holder_stale_reads, 1);
+    let (_, read) = only_s3(&out);
+    assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
 }
 
 /// ADR-64 (R5b, round 8, seed 60): the cut row and the release row of the
@@ -97795,6 +98374,81 @@ mod stale_lease {
             got[0].1,
             AnswerSource::Sequenced(constellation_meta::RowCommit::ARCHIVE)
         );
+    }
+
+    /// W2 (Fix 2, M4): an op mooted out of `LearnHolder` whose execution is
+    /// held on (here: its answer parked for a fresh lease reading, `Recalling`)
+    /// is not routed by the late read that was out for it: no forward, no
+    /// second execution (one journaled row for the rid).
+    #[test]
+    fn a_mooted_learn_holder_op_whose_answer_is_parked_is_not_routed_by_the_late_read() {
+        let mut h = Harness::new(1);
+        let (rid, out) = submit(&mut h, 1, "a");
+        let (get, read) = only_s3(&out);
+        assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
+        h.hold(1, None);
+        h.core.set_clock(clock_ahead(&h, 20_000));
+        let out = h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        });
+        assert_eq!(h.core.stats.learn_holder_waits_resolved, 1, "{out:?}");
+        assert!(answers(&out).is_empty(), "{out:?}");
+        assert!(matches!(
+            h.core.clients().next(),
+            Some((r, ClientPhase::Recalling)) if r == rid
+        ));
+        assert_eq!(h.meta.journal_classes_of_rid(rid).unwrap().len(), 1);
+        let out = h.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(Some((lease_of(2, 9, h.now.plus(10_000).0), tag())))),
+        });
+        assert!(
+            sends(&out)
+                .into_iter()
+                .all(|(_, m)| !matches!(m, PeerMsg::MutateRequest { .. })),
+            "{out:?}"
+        );
+        assert_eq!(h.meta.journal_classes_of_rid(rid).unwrap().len(), 1);
+        assert!(matches!(
+            h.core.clients().next(),
+            Some((r, ClientPhase::Recalling)) if r == rid
+        ));
+    }
+
+    /// The same where the execution is parked by the core itself (the
+    /// continuation finishes it, `dl.pending_exec`): `finish` leaves the
+    /// phase alone, so the op must have left `LearnHolder` before; the phase
+    /// is `WaitingLease`, as `lease_path` leaves it. Approximates a recall's
+    /// park (the rid is put in `pending_exec` by hand). Fails when the phase
+    /// is not moved (debug assert), and the late read then forwards the op.
+    #[test]
+    fn a_mooted_learn_holder_op_parked_by_the_core_leaves_learn_holder() {
+        let mut h = Harness::new(1);
+        let (rid, out) = submit(&mut h, 1, "a");
+        let (get, _) = only_s3(&out);
+        h.hold(1, None);
+        h.core.dl.pending_exec.insert(rid);
+        h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        });
+        assert_eq!(h.core.stats.learn_holder_waits_resolved, 1);
+        assert!(matches!(
+            h.core.clients().next(),
+            Some((r, ClientPhase::WaitingLease)) if r == rid
+        ));
+        let out = h.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(Some((lease_of(2, 9, h.now.plus(10_000).0), tag())))),
+        });
+        assert!(
+            sends(&out)
+                .into_iter()
+                .all(|(_, m)| !matches!(m, PeerMsg::MutateRequest { .. })),
+            "{out:?}"
+        );
+        assert_eq!(h.meta.journal_classes_of_rid(rid).unwrap().len(), 1);
     }
 
     /// A reading inside the lease answers at once, as before.
