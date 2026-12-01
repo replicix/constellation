@@ -199,6 +199,11 @@ impl Scheduler {
         if finished {
             self.stats.inflight.fetch_sub(1, Ordering::Relaxed);
         }
+        // However the transfer ended (a fetch, or the cache short-circuit
+        // that never reaches the coop), no demand read waits for it now.
+        if let Some(coop) = &self.coop {
+            coop.clear_wanted(hash);
+        }
         self.wake.notify_one();
     }
 
@@ -798,6 +803,37 @@ mod tests {
         );
         drop(held);
         assert!(queued.await.unwrap());
+    }
+
+    /// A demand read's claim on an in-flight prefetch ends with the
+    /// prefetch, also when it ends without reaching the coop (the cache
+    /// already holds the chunk): the set of wanted chunks does not grow.
+    #[tokio::test]
+    async fn a_claim_on_a_prefetch_is_cleared_when_the_prefetch_ends() {
+        let dir = TempDir::new().unwrap();
+        let cache = Arc::new(DiskCache::open(dir.path(), 1 << 20).unwrap());
+        let store = Arc::new(ChunkStore::new(Arc::new(InMemory::new())));
+        let coop = crate::coop::Coop::new_for_upload_test(cache.clone(), store);
+        let mut sched = Arc::try_unwrap(scheduler(cache)).ok().unwrap();
+        sched.coop = Some(coop.clone());
+        let sched = Arc::new(sched);
+        let x = hash(6);
+        {
+            let mut queues = sched.queues.lock().unwrap();
+            queues.active.insert(x, 1);
+            queues.active_by_stream.insert(1, 1);
+        }
+        sched.stats.inflight.fetch_add(1, Ordering::Relaxed);
+        assert!(sched.claim_for_demand(&x));
+        assert!(
+            coop.test_is_wanted(&x),
+            "setup: the claim marks the chunk wanted"
+        );
+        sched.finish(&x);
+        assert!(
+            !coop.test_is_wanted(&x),
+            "the claim outlived the prefetch it was for"
+        );
     }
 
     fn adaptive_scheduler(cache: Arc<DiskCache>) -> Arc<Scheduler> {

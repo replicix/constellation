@@ -1124,6 +1124,16 @@ impl Coop {
         }
     }
 
+    /// The prefetch of `hash` has ended: no demand read waits for it.
+    pub(crate) fn clear_wanted(&self, hash: &ChunkHash) {
+        self.wanted.lock().unwrap().remove(hash);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_wanted(&self, hash: &ChunkHash) -> bool {
+        self.wanted.lock().unwrap().contains(hash)
+    }
+
     /// May this fetch be dropped for load, and kept from S3, as readahead
     /// is: it is readahead, and no demand read has come to wait for it.
     fn droppable(&self, hash: &ChunkHash, read_back: bool) -> bool {
