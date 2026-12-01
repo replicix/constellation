@@ -2602,6 +2602,7 @@ mod tests {
     /// names A, and S3 has the chunk.
     async fn busy_holder_pair(
         chunk: usize,
+        answer_after: Duration,
     ) -> (
         Arc<Coop>,
         Arc<Coop>,
@@ -2654,7 +2655,7 @@ mod tests {
         cache_a.insert(&hash, &data, ChunkState::Clean).unwrap();
         tokio::time::sleep(Duration::from_millis(1600)).await;
         let (_, published) = a.drain_digest_events(true);
-        let service = Arc::new(ServeOnly(a.clone()));
+        let service = Arc::new(SlowServe(a.clone(), answer_after));
         tokio::spawn(async move { peers_a.serve(service).await });
         let cache_b = Arc::new(DiskCache::open(dir.path().join("b"), 64 << 20).unwrap());
         let b = Coop::new_with_config(
@@ -2682,7 +2683,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_prefetch_a_busy_holder_starves_is_dropped_not_sent_to_s3() {
         const CHUNK: usize = 16 << 20;
-        let (a, b, hash, data, keep) = busy_holder_pair(CHUNK).await;
+        let (a, b, hash, data, keep) = busy_holder_pair(CHUNK, Duration::ZERO).await;
         // S3 is half a second away, so B asks the peer (and waits for it as
         // long as S3 would take).
         {
@@ -2705,6 +2706,42 @@ mod tests {
         drop((a, keep));
     }
 
+    /// The first `Busy` answer of a holder that is slow to say so comes
+    /// after the bound (the S3 ETA the peer was ranked against): the
+    /// prefetch is dropped at that answer, not sent to S3, though no retry
+    /// ever noted the holder as busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_prefetch_whose_first_busy_answer_comes_after_the_bound_is_dropped() {
+        const CHUNK: usize = 64 << 10;
+        let (a, b, hash, data, keep) = busy_holder_pair(CHUNK, Duration::from_millis(6)).await;
+        // S3 is about as far as the peer, so the bound is 3 ms: the first
+        // answer, 6 ms in, is past it (no retry ever noted the holder as
+        // busy) and before the peer's hedge deadline (about 13 ms from the
+        // priors), so the answer at the bound is what decides.
+        {
+            let mut sel = b.selector.lock().unwrap();
+            for _ in 0..8 {
+                sel.record_ok(SourceId::S3, 3.0, CHUNK as u64, 3.001);
+            }
+        }
+        // The connection is up, so the answer's 6 ms is the holder's, not a dial's.
+        assert!(b.peers.ping_node(1).await, "setup: B reaches A");
+        let got = b.fetch_for_prefetch(&hash).await;
+        let status = b.report();
+        assert!(
+            matches!(got, Ok(None)),
+            "dropped at the late Busy, not sent to S3: {got:?} ({status:?})"
+        );
+        assert_eq!(status.prefetch_dropped, 1);
+        assert_eq!(status.s3_fetches, 0);
+        assert_eq!(
+            status.hedges_fired, 0,
+            "setup: the hedge did not fire first"
+        );
+        let _ = data;
+        drop((a, keep));
+    }
+
     /// A prefetch a demand read comes to wait for is a demand read's fetch:
     /// with the holder answering `Busy`, it is not dropped at the bound but
     /// falls back to S3 as a demand read does, and nothing is counted as a
@@ -2712,7 +2749,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_prefetch_a_demand_read_waits_for_is_not_dropped() {
         const CHUNK: usize = 16 << 20;
-        let (a, b, hash, data, taken) = busy_holder_pair(CHUNK).await;
+        let (a, b, hash, data, taken) = busy_holder_pair(CHUNK, Duration::ZERO).await;
         {
             let mut sel = b.selector.lock().unwrap();
             for _ in 0..8 {
@@ -3241,6 +3278,44 @@ mod tests {
             Box<dyn std::future::Future<Output = Result<ServedChunk, ChunkDecline>> + Send + '_>,
         > {
             Box::pin(async move { self.0.serve_chunk(hash, &from_hex).await })
+        }
+        fn node_id(&self) -> u64 {
+            self.0.node_id
+        }
+    }
+
+    /// [`ServeOnly`] that takes its time to answer.
+    struct SlowServe(Arc<Coop>, Duration);
+
+    impl constellation_net::PeerService for SlowServe {
+        fn segment_published(&self, _part: &str, _seq: u64, _epoch: u64) {}
+        fn lease_requested(
+            &self,
+            part: String,
+            _requester: u64,
+            _epoch_applied: Option<u64>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
+            Box::pin(async move {
+                Payload::LeaseHandoff {
+                    part,
+                    epoch: 0,
+                    released: false,
+                    etag: None,
+                    head_seq: None,
+                }
+            })
+        }
+        fn serve_chunk(
+            &self,
+            hash: [u8; 32],
+            from_hex: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<ServedChunk, ChunkDecline>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                tokio::time::sleep(self.1).await;
+                self.0.serve_chunk(hash, &from_hex).await
+            })
         }
         fn node_id(&self) -> u64 {
             self.0.node_id
