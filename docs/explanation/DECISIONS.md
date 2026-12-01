@@ -5662,6 +5662,33 @@ and 1924: a holder lapsed by a forward wall step); flex, flex-crash and
 flex-tight unchanged; the classifier floor's flex-tight entry goes from 1 to 0
 (its one EIO was a lapsed holder's run, in the new column now).
 
+**Amendment, 2026-11-28 to 2026-12-01: three oracle corrections, O1 to O3**
+(approved by the user; each makes the judgement of a run's reachable window
+stricter about what the requester could do in it, never looser about
+integrity; the oracle is the sim's, no product code). They sit in `judge_runs`
+and the reachability history (`sim/reach.rs`):
+
+- **O1, slow replies hold a root's answers back.** `FaultKind::SlowReplies`
+  holds every answer of the lease holder back by its delay (the bus tells the
+  oracle). A root or delegate run counts only if its floor still fits after
+  what the delay holds back: the least over the asks of the run, a forward
+  timeout `T` apart, of `k * T` plus the delay in force when ask `k` is
+  answered; a delay that lifts soon after the run began is credited at most
+  `T`. A run held back past its floor but not past the run itself ends `no
+  sequencer in time` under the ask-cycle cause, in the floor column, where it
+  used to end `isolated`.
+- **O2, a requester that was the sequencer for a moment needs the ask cycle
+  too.** `Via::Itself` had floor 0; it now has the root's floor.
+- **O3, a claim by TTL waits for its promise check.** A takeover of a live
+  lease by TTL passes only if `f` other roster nodes promise; a node in an
+  open epoch, retired or flushing its journal refuses. The claim is done no
+  earlier than the first instant `f` other nodes could promise (an upper bound
+  on what the product's check can count).
+
+The class counts after them, and the classes the user accepted (F 8, F-cl 2,
+G 0, and the tracked settle-ask/inbox class, 4, to be fixed in M1.5), are in
+plan 46 section 12 and PROGRESS, "M1.4 exit, close records".
+
 **May revert**: no.
 
 See: `crates/authority/src/core/holder.rs` (`settle_refusal`),

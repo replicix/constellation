@@ -72635,7 +72635,7 @@ Class L of the flex failures (`flex-crash+commit+identity+settle+durability+unse
 ## Plan 46 M1.4 exit (2026-11-27)
 
 M1.4 (the epoch hold as a group) is code-complete on `main` at `5bae9b89`; this section is step 7: harness runs, the four-file-system latency, the docs and the exit
-write-up. **Not closed: the Fable M1.4 review is pending.** Step 7 added only a measure-only harness topology (`ack-latency` topology 10) and a code comment (the
+write-up. **Closed on `b9dfecfa` with the accepted ceilings: see "M1.4 exit, close records (2026-12-01)" after the checklist. The text up to the checklist is the state of 2026-11-27.** Step 7 added only a measure-only harness topology (`ack-latency` topology 10) and a code comment (the
 `durable_jseq_cfg` comment, plan 30 §M10).
 
 ### Harness runs (release build of `5bae9b89`, `--s3-backend docker`, seeds 42, 43, 44, quiet timing box)
@@ -72868,13 +72868,74 @@ authority sim suite (648 passed, 0 failed, the pin included), the 300-seed deter
 - [x] The hold as a group: `StreamAheadAck`; the hold's answers wait for one member; a one-member epoch's hold is `Final` (steps 1 to 4).
 - [x] The flex strict flags on by default on every flex configuration (D9, step 6d); the C2h deferral closed.
 - [x] I1, I2, I2c and I5 strict on every flex configuration at 2,000 seeds (step 6d; table above); `flex-crash` zero I2(b).
-- [x] Harness `epoch-member-dies-with-chunk` and `epoch-member-lost` (`flex-crash`'s scenario), three seeds each: all passed.
-- [x] The S3-outage own-op latency on ext4, xfs, btrfs and tmpfs measured (above). **It does not meet +1 LAN RTT (about 7 ms per serial op); recorded for the review.**
+- [x] Harness `epoch-member-dies-with-chunk` and `epoch-member-lost` (`flex-crash`'s scenario), three seeds each: all passed on `5bae9b89`; **re-run on `b9dfecfa` (close records below): six of six passed**
+- [x] The S3-outage own-op latency on ext4, xfs, btrfs and tmpfs measured (above). **It did not meet +1 LAN RTT (about 7 ms per serial op) at `5bae9b89`; the cure (holdlat, `e39b455f`) measures 0.25 to 0.44 ms at the median on all four file systems, so the item is met.**
 - [x] DESIGN §4 ("the epoch hold"), `durability-and-failover.md` (the S3-outage row, the one-member epoch final), ADR-40's note, plan 30 §M10's comment at `durable_jseq_cfg`.
 - [x] The "Deleted" table (above) and the baseline table (above).
 - [x] The accepted ceilings recorded (above and plan 46 §12).
-- [ ] The flex I4 ceilings at zero apart from the accepted ceilings (**637 fixed by R7, `6be2534c`: 5 not accepted left, 259, 942, 1278, 1096, 1638, "After R7" above**): the closing sweep (above) has 10 accepted seeds (F 8, F-cl 2) and **26 not accepted** (classes T and two singletons). After TFIX: 8 accepted (F 6, F-cl 2) and **6 not accepted** (259, 942, 1278, 637, 1096, 1638, "After TFIX" above). **Open.** After R4 (narrowed): 259, 1096 and 1278 pass, 1638 is accepted as F ("Plan 46 M1.4, R4" below).
-- [ ] Fable M1.4 review: **pending** (the supervisor runs it after this step).
+- [x] The flex I4 ceilings at zero apart from the accepted ceilings: closed on `b9dfecfa` by the close records below. The residue is F 7 of 8, settle-ask/inbox 4 of 4 (a new tracked class, fixed in M1.5), F-cl 0 of 2, G 0, `backup-lag-keeps-its-backup` 3 of 3, and no non-I4 failure (the `member_copies_drained` seeds 1859 and 607 were fixed by copyleak). The earlier lines of this item (36 failing, 26 not accepted; 6 not accepted after TFIX) are the history of how the count fell.
+- [x] Fable M1.4 review (2026-11-30): close with conditions; M1 to M5 answered in the close records below.
+
+### M1.4 exit, close records (2026-12-01, constellation `b9dfecfa`)
+
+The Fable M1.4 review (2026-11-30, on `f5065ffd`) closed with conditions M1 to M5. This section answers them on the tree that closes, `b9dfecfa`. Where the checklist above says
+"open" or "pending", this section is the later and binding record.
+
+**Fixes that landed after the closing sweep (`e39b455f`), each with its commit.**
+
+| fix | commit | what it did |
+|---|---|---|
+| tfix (R1 to R3, O1 to O3) | `469194d6`, `d8dcbbdf`, `5ba1a6c0` | a thaw reaches every epoch member, a late committed settle answer counts (daemon too), an empty cache routes to the carrier; three oracle corrections; class T 26 to 6 not accepted |
+| FX-NA, FX-LK | `37fe19fe`, `2267f837`, `0c4ab21d`, `30025f8f` | a delegate refused by its root reads the lease; a stale lease read does not set the delegate's root back; the lock oracle's idle bound counts running time |
+| fuse64 | `dec9b4bc` | a verified chunk the memory tier refuses is read by byte range, not whole (64 MiB read amplification) |
+| cachedur | `ea55c9c9` | a peer copy or a Dirty entry with no row is not known durable; restart re-marks pending; pin and unpin keep Dirty |
+| R7 | `6be2534c`, `bb16f6ca` | a log tail keeps the segments that arrived before a failed GET (`flex-crash` 637) |
+| R6 | `c865e8bb`, `48bc9fa0` | a claim's tail fetch ends at once when no source can answer (942) |
+| dirsync | `20bbc011`, `78ca8547` | the chunk directories are fsynced before a Dirty or Pinned commit returns; a failed directory sync undoes only its own entry |
+| p2ptrace | `6261981c`, `182537ef`, `f7b4665f` | per-layer tracing filter; the hedge deadline budgets this node's own cache write |
+| shortread | `b592a3e7`, `2956095a`, `af170979` | a short, grown or damaged read of a verified entry is never served; Clean and Pinned are dropped, Dirty kept |
+| p2planes A | `97e05ae0`, `6b677d73` | a stream error keeps the control slot, fetches are not link evidence, serves hold their budget |
+| R4 | `107a91d7`, `23c17a95` | an outage to a silent followed holder ends the log stream (259, 1096, 1278, 1638 pass) |
+| cleansync | `c5bb7967` | a Clean cache commit does not fdatasync, a background sync confirms it (ADR-70); review items closed |
+| mutexoracle | `f5065ffd` | lock oracle: a held write that landed past an end the root set is skipped and counted (ADR-71) |
+| copyleak | `7934ad23` | member copies are judged by exact identity and the log's outcome, not by the re-ship maximum; closes `flex-tight` 1859 and `locks-late-stale-mirror` 607 (`member_copies_drained`) and the pre-existing hole at put and rebuild |
+| inboxfix615 | `d052f99b` | a settle refused inside its tombstone window arms its backoff timer instead of going idle (615) |
+| P2P B and C | `b9dfecfa` (stack `086bae58`, `4d18fe07`, `cbfda679`, `b9dfecfa`; ADR-72, ADR-73) | chunk serving budgeted in bytes; bodies on two lanes per peer; sim-neutral (identical sim binary) |
+
+**Decisions recorded (user, 2026-11-26 to 2026-12-01; ceilings only ratchet down).**
+
+- Class F (frozen epoch, ADR-58's column): ceiling **8**. Seen on the closing evidence: 7 seeds, `flex-tight` 449, 826, 976, 978, 1771, 1950 and `flex-crash` 1933. **1638 is class F, accepted by the user on 2026-11-29**
+  (it passes since R4; it holds the eighth place). 976, 978 and 1933 were unclassified until the `f5065ffd` replays and are F (an epoch frozen with its carrier silent).
+- F-cl ceiling **2** (1631 and 1691 earlier; 0 on the later cells). Class G ceiling **0** (0 failing).
+- New tracked class **settle-ask/inbox**, ceiling **4**: `flex-crash` 360, `flex-tight` 685, 736 and 779 (root path: the requester's settle never reached the root that could answer, or an inbox op was not rerouted).
+  Accepted on 2026-11-30 and 2026-12-01 as availability only (`EIO` is the safe answer); **to be fixed in M1.5**. 615 (the inbox rescue) was fixed now by inboxfix615; 779's reroute fix is kept on a branch for M1.5.
+- `backup-lag-keeps-its-backup`: accepted count **3** (362, 1045, 1552; measured 3 on `f5065ffd`).
+- Sim ceilings in the tests, unchanged by this step and equal to these records: `flex-crash` `held_lost_chunk` **53** (55 to 56 by the user on 2026-11-28, then 53 after R4), `flex-tight` (violations, allowed) **(0, 10)**,
+  `flex-crash` (0, 2), `flex-backup` (0, 0), `flex-tight` lapsed 1.
+- Oracle corrections O1 to O3 (user-approved, in TESTING.md and ADR-58's amendments): slow replies hold a root's answers back; a requester that was the sequencer for a moment needs the ask cycle; a claim by TTL waits for its promise check.
+- ADR-71, the lock oracle: a held write past an end the root set, never acknowledged, is skipped and counted.
+
+**Exit evidence.**
+
+- `f5065ffd` (m14exit): seven flex labels `+unsettled`, plain arm, seeds 0..1999, 14,000 runs: 13 failing label-seeds (`flex-tight` 11, `flex-crash` 2), every one replayed alone and classified: F 7, settle-ask/inbox 4 (360, 685, 736 and 779), 615 (the inbox rescue gap, fixed later by inboxfix615) and `flex-tight` 1859 (`member_copies_drained`, not I4). No I1, I2, I2c, I5 or panic. `backup-lag-keeps-its-backup` 0..1999: 3, the accepted count.
+- copyleak sw3 (33 labels x 2,000 seeds, `7934ad23` against `f5065ffd`): fix-only 0; base-only 1859 and 607. The residue is 12 seeds: F 7, 360, 685 and 736, and the two inbox seeds 615 and 779.
+- inboxfix615 (164 cells x 2,000, `d052f99b` against `7934ad23`): 4,827 against 4,835 failing label-seeds; base-only 615; fix-only only the naive control 1268 (it fails on the base alone too). Residue: **F 7 of 8, settle-ask/inbox 4 of 4, G 0, non-I4 0.**
+- Standard gates passed on every fix's own tree; the last gates before `b9dfecfa`: standard on the P2P stack (653 sims, 11 harness scenarios), quick on `b9dfecfa` (654).
+- Harness on `b9dfecfa` (m14rec; release build from a fresh archive, `--s3-backend docker`, seeds 42, 43, 44, the shared build box):
+
+| scenario | seed 42 | seed 43 | seed 44 |
+|---|---|---|---|
+| `epoch-member-dies-with-chunk` | PASSED (195 s) | PASSED (195 s) | PASSED (192 s) |
+| `epoch-member-lost` (`flex-crash`'s scenario) | PASSED (15 s) | PASSED (14 s) | PASSED (15 s) |
+
+Six of six passed.
+
+**Open SHOULDs carried to M1.5 (Fable, 2026-11-30).**
+
+- S1: an all-label sweep before M1.3's exit; tfix, FX-NA, R7, R6 and R4 act in every configuration and were swept on the seven flex labels, three `lr` cells and the lock labels only.
+- S2: the control `locks-core-stall-backup-long-beats-unprobed` passes 2,000 of 2,000 (vacuous in a sweep; its suite pin still runs); `locks-writer-hold-delegated-unsettled-own-clock` is at 1 of 2,000. Re-seed or strengthen.
+- S4: encode the sweep-level ceilings (F 8, F-cl 2, G 0, settle-ask/inbox 4, backup drop 3, over 0..1999) in a file the sweep tool checks; today they are in documents only, because `m03_the_configurations_at_zero_violations_stay_there` measures seeds 0..99.
+- S3, S5 and S6 stay on the review's list (latency confirmation with the daemon's newer RPC path, the carried items by name, send-at-once with three or more members).
 
 ## D5: sweep artefacts repaired, no product work (2026-11-27)
 

@@ -662,10 +662,13 @@ its journal to every member; a member answers `StreamAheadAck` once its store
 has committed a batch, and a row of the hold is answered, to the owner's own
 clients and to a member's forward alike, once a member has acknowledged it
 (`durable_jseq_cfg` is the highest acknowledged seq): one LAN round trip more
-than the answer from the owner's disk the hold gave before, by design. Measured
-at the M1.4 exit, a serial writer pays about 7 ms per op on every file system:
-the stream-ahead holdoff (5 ms) the answer now waits behind, plus the round
-trip and the member's commit. A batch no member
+than the answer from the owner's disk the hold gave before, by design. The
+first measurement at the M1.4 exit, about 7 ms per op for a serial writer, was
+the stream-ahead holdoff (5 ms) the answer waited behind; an open hold with a
+group now sends a batch at once when none awaits a member's acknowledgement,
+and a serial writer's own ops take 0.25 to 0.44 ms at the median on four file
+systems with two nodes (an epoch of three or more nodes loses the speed-up when
+one member is slow). A batch no member
 has acknowledged is sent again after 250 ms. An epoch of one member has no one
 to wait for: its hold is `Final` and answers at once. A member that does not
 answer parks the epoch's answers until the client's deadline or the hold's
