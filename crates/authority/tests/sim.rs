@@ -3163,6 +3163,31 @@ fn settles_asked_again_behind_the_roots_own_grant_do_not_storm_in_the_sim() {
     }
 }
 
+/// W3c, seeds 340, 610 and 1532 of `delegated-epoch` under slow lease reads
+/// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): the root, cut from S3, held
+/// its lease through a continuation epoch; at its close a slow read of an
+/// older renewal settled the owed re-claim as if the lease had moved, so the
+/// root's own claim asked the members for their kept rows and the member
+/// whose epoch stayed open until the lease moved refused it on every attempt
+/// (`EpochOpen`): the root's journal never shipped and the run never reached
+/// quiescence within its 90 s bound. Each seed runs about a second.
+#[test]
+fn a_late_read_of_an_older_renewal_leaves_the_carriers_reclaim_due_in_the_sim() {
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..delegated_epoch_config()
+    };
+    for seed in [340u64, 610, 1532] {
+        run_seed(seed, config.clone()).unwrap_or_else(|e| {
+            panic!(
+                "delegated-epoch seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=delegated-epoch \
+                 AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+            )
+        });
+    }
+}
+
 /// Two stalls of `sticky-root-designee-inbox`, pinned on the seeds that showed
 /// them: seed 216, 1025 and 1128, a delegate that held the lease itself (no
 /// root in view) and then met a root whose cursor was behind the old root's

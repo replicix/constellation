@@ -80692,6 +80692,102 @@ mod kept_member {
             .hold_ended_is(h.core.pr.carried.unwrap(), Reclaim::Settled));
     }
 
+    /// `delegated-epoch` seeds 340, 610 and 1532 under slow lease reads: the
+    /// carrier closed its epoch as the hold owner (`Ended { Owed }`) after a
+    /// slow lease read of an older renewal of the carried lease had landed
+    /// and replaced the body last seen. Taken for a move, it settled the
+    /// owed re-claim: no re-claim was due, the carrier's own claim ran the
+    /// kept phase as one that handed its hold on, and the member whose epoch
+    /// stays open until the lease moves refused it for good (`EpochOpen`,
+    /// 600-800 attempts, the journal never shipped). In 1532 the older
+    /// renewal had the later expiry (the holder's wall clock stepped back
+    /// between renewals): only the holder's wait clock orders them. An older
+    /// renewal does not replace the body last seen; a later one does, and
+    /// settles the re-claim.
+    #[test]
+    fn an_older_renewal_read_late_does_not_settle_the_carriers_owed_reclaim() {
+        let mut h = Harness::new(1);
+        let carried = Lease {
+            holder_wait_ms: 13_904,
+            ..lease_of(1, 1, 11_670)
+        };
+        h.core.lease.note_object(&carried);
+        h.core.pr.carried = Some(carrier_of(&carried));
+        poke_ended(&mut h, Reclaim::Owed);
+        assert!(h.core.epoch_reclaim_due(), "due before the late reads");
+        let mut out = Vec::new();
+        // 1532: renewed earlier, with the later expiry.
+        let earlier_later_expiry = Lease {
+            holder_wait_ms: 12_523,
+            ..lease_of(1, 1, 12_525)
+        };
+        // 340 and 610: renewed earlier, with the earlier expiry.
+        let earlier = lease_of(1, 1, 5_000);
+        for (i, older) in [earlier_later_expiry, earlier].iter().enumerate() {
+            assert!(
+                h.core.lease.note_object(older),
+                "the holder it names stands"
+            );
+            h.core.promise_after_event(h.clk(), &h.meta, &mut out);
+            assert_eq!(
+                h.core.lease.last_seen.as_ref().map(|l| l.renewal_key()),
+                Some(carried.renewal_key()),
+                "read {i}: the body last seen is kept"
+            );
+            assert!(
+                h.core.hold_ended_is(carrier_of(&carried), Reclaim::Owed),
+                "read {i}: an older renewal is no move: {:?}",
+                h.core.hold_record()
+            );
+            assert!(h.core.epoch_reclaim_due());
+            assert!(h.core.owner_reclaims(&carried));
+            assert!(!h.core.kept_needed(&carried), "the carrier's own re-claim");
+        }
+        // Not older: an edit that copies the renewal (another claimant's
+        // `wanted_by`), a reconfiguration, a restarted holder's clock.
+        let edited = Lease {
+            wanted_by: vec![3],
+            ..carried.clone()
+        };
+        h.core.lease.note_object(&edited);
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.wanted_by.clone()),
+            Some(vec![3])
+        );
+        let reconfigured = Lease {
+            config_version: 2,
+            holder_wait_ms: 13_000,
+            ..carried.clone()
+        };
+        h.core.lease.note_object(&reconfigured);
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.config_version),
+            Some(2)
+        );
+        let restarted = Lease {
+            config_version: 2,
+            holder_clock: 2,
+            holder_wait_ms: 100,
+            ..carried.clone()
+        };
+        h.core.lease.note_object(&restarted);
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.renewal_key()),
+            Some(restarted.renewal_key())
+        );
+        // The re-claim landed (a later renewal, its expiry moved): settled.
+        let reclaimed = Lease {
+            holder_wait_ms: 20_000,
+            expires_unix_ms: 21_000,
+            holder_expires_ms: 21_000,
+            ..restarted.clone()
+        };
+        assert!(h.core.lease.note_object(&reclaimed));
+        assert!(!h.core.epoch_reclaim_due());
+        h.core.promise_after_event(h.clk(), &h.meta, &mut out);
+        assert!(h.core.hold_ended_is(carrier_of(&carried), Reclaim::Settled));
+    }
+
     /// M1 (stale key): a member that saw a renewal of the tenure's lease newer
     /// than the claimant's key refuses: the claim's CAS cannot land, and
     /// sealing would stall a healthy holder's stream.
