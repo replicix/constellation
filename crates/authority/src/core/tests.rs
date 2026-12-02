@@ -94010,6 +94010,72 @@ mod route_fence_executor {
         assert_eq!(h.core.stats.deleg_fenced_forwards, 1);
     }
 
+    /// s4fence (`sticky-s4-suspend+unsettled` seed 38): a non-stealable
+    /// holder suspended past its renewal window reads, on waking, a forward
+    /// queued while it slept. Its requester may have told the client `EIO`
+    /// meanwhile (the root answered its settle `HolderUnreachable`, ADR-45's
+    /// exception), and its later ops have landed: running the forward now
+    /// lands the rid after them (I4 late landing). The holder does not run
+    /// or park a peer's forward while it holds no renewal answered within
+    /// `ttl - margin` of its send; nothing is journaled. Once a renewal is
+    /// answered, a forward (the waiting requester's resend) runs. Fails on
+    /// the parent: the stale forward runs.
+    #[test]
+    fn a_non_stealable_holder_back_past_its_renewal_window_runs_no_queued_forward() {
+        let (mut h, d1) = designee();
+        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "a renewed holder did not run the forward: {out:?}"
+        );
+        assert!(ran(&h, 2, 1));
+        // Away (suspended) for longer than a delegation ttl, no renewal.
+        let ttl = h.core.cfg.delegation_ttl_ms;
+        h.advance(ttl);
+        let out = forward(&mut h, d1, 2, 2, (2, false), (7, 7), Position::ZERO);
+        assert!(
+            !matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "the holder ran a forward read past its renewal window: {out:?}"
+        );
+        assert!(!ran(&h, 2, 2), "the stale forward was journaled");
+        assert_eq!(h.core.dl.mine[&7].executed, 1);
+        assert!(h.core.dl.mine[&7].parked.is_empty(), "the stale forward was parked");
+        // The root answered a renewal sent now: the resend runs.
+        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        let out = forward(&mut h, d1, 2, 3, (2, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "the renewed holder did not run the resend: {out:?}"
+        );
+        assert!(ran(&h, 2, 2));
+    }
+
+    /// s4fence, the shape of seed 38 itself: the grant was made while the
+    /// holder slept, so it installs the generation from the log on waking and
+    /// reads the queued forward before any renewal of it was answered. It
+    /// neither runs nor parks it. Fails on the parent: it runs.
+    #[test]
+    fn a_non_stealable_holder_runs_no_forward_before_its_first_renewal_answer() {
+        let (mut h, d1) = designee();
+        assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            !matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "the holder ran a forward before its first renewal answer: {out:?}"
+        );
+        assert!(!ran(&h, 2, 1));
+        assert!(h.core.dl.mine[&7].parked.is_empty());
+        // A renewal answered: the requester's resend runs.
+        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+        assert!(ran(&h, 2, 1));
+    }
+
     /// Plan 46 M1.3 step 7 (D-c, ADR-47 rule 1): the placement converts a
     /// placed grant that turned far to a sticky one, a new generation over
     /// the same directory. A forward its requester routed by the old placed

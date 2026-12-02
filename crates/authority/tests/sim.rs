@@ -26052,6 +26052,29 @@ fn s4_suspend_settle_answered_at_the_cut() {
     s4_pin("sticky-s4-suspend", sticky_s4_suspend_config, 3);
 }
 
+/// s4fence: on `sticky-s4-suspend+unsettled` the requester sends an op to the
+/// sticky holder while the holder is suspended, its settle is answered
+/// `HolderUnreachable` (ADR-45: an unsettled `EIO`, allowed), and the holder
+/// wakes after the `EIO` and the requester's later ops. The forward queued
+/// while it slept must not run then (I4 `unacked_fails_never_lands_late`).
+/// Seeds 38, 101 and 200 fail on the parent with that late landing.
+#[test]
+fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
+    for seed in [38, 101, 200] {
+        let report = run_seed(
+            seed,
+            config_variant(sticky_s4_suspend_config(), "unsettled"),
+        )
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0, "seed {seed}");
+        assert!(
+            report.unsettled_nonstealable_holder > 0,
+            "seed {seed}: no unsettled EIO under the non-stealable holder: the pin no longer \
+             exercises the in-doubt rid"
+        );
+    }
+}
+
 /// ADR-64: the first release of a merged series (`d2`) is answered at its own
 /// cut row, not when the last release (`d5`) clears the held note. Fails with
 /// the control (a `d2` settle outlives its cap).
