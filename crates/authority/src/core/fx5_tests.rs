@@ -2199,3 +2199,100 @@ fn a_kept_closed_carried_retry_does_not_hold_another_lease() {
         "holds a lease that is not the carried one"
     );
 }
+
+/// Brehold (`flex-tight-late-applied` lr seeds 136 and 1812): a lease whose
+/// takeover gate is still pending (its marker PUT failed; the tail it
+/// re-ships not yet back) when its continuation epoch closes. The close
+/// lets the lease go locally and keeps it as the closed claim; the next
+/// activation carries it and the node holds it again (`ClosedCarried`).
+/// The re-held tenure is the gated one: nothing may settle or execute in it
+/// before the gate's journal work is done. Fails before: the re-hold
+/// adopted the lease with no gate, a forwarded settle was refused for good
+/// (`Abandoned` journaled) and a forwarded op executed ahead of the tail.
+/// Approximates the gate with a fixture (`takeover`, marker not shipped,
+/// no tail epoch); the sim pins take the real path.
+#[test]
+fn a_closed_carried_rehold_keeps_the_pending_takeover_gate() {
+    let mut c = Cluster::new(&[1, 2]);
+    let gate = PendingGate {
+        epoch: 1,
+        takeover: true,
+        marker_shipped: false,
+        drained: true,
+        fast_prev: false,
+        backup_tail_epoch: None,
+        shippable: false,
+    };
+    c.node(1).core.lease.gate = Some(gate);
+    assert!(c.node(1).core.lease.fenced(), "the fixture is not gated");
+    let rec = c.ended(3, Reclaim::Owed);
+    close_the_epoch_with(&mut c, rec);
+    assert!(c.node(1).core.lease.held.is_none(), "the close let go");
+    assert!(
+        c.node(1).core.pr.closed_lease.is_some(),
+        "the close kept no closed claim (the test is vacuous)"
+    );
+    c.report(1, true, true, false);
+    assert!(
+        c.node(1).core.lease.epoch_held(),
+        "not held again (the test is vacuous)"
+    );
+    assert_eq!(c.node(1).core.stats.epoch_closed_leases_reheld, 1);
+    // A peer's settle of an op this node never ran: not refused for good
+    // while the gate's journal work is pending.
+    let rid = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 40,
+    };
+    let forward = |req: u64, rid: Rid, op: MutateOp, settle: bool| Event::Peer {
+        from: 2,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(req),
+            rid,
+            op,
+            acked_through: 0,
+            deps: constellation_meta::Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle,
+            routed_gen: 0,
+            touched_gen: 0,
+            inbox_ever: false,
+        },
+    };
+    let op = c.node(1).create("settled");
+    let out = c.node(1).step(forward(900, rid, op, true));
+    assert_eq!(
+        c.node(1).core.stats.settles_refused,
+        0,
+        "a settle was refused for good in the ungated re-hold: {out:?}"
+    );
+    assert!(
+        c.node(1)
+            .meta
+            .completed_outcome(rid)
+            .expect("read the outcome")
+            .is_none(),
+        "the settle journaled an outcome before the gate's re-ship"
+    );
+    // A peer's new op: not executed ahead of the gate.
+    let rid = Rid { seq: 41, ..rid };
+    let op = c.node(1).create("ahead");
+    let out = c.node(1).step(forward(901, rid, op, false));
+    assert!(
+        c.node(1)
+            .meta
+            .lookup(ROOT_INO, "ahead")
+            .expect("lookup")
+            .is_none(),
+        "an op executed in the re-held tenure before its gate: {out:?}"
+    );
+    // The tenure is the gated one still.
+    let carried = c.node(1).core.lease.gate;
+    assert!(
+        carried.is_some_and(|g| g.epoch == 1 && g.takeover && !g.marker_shipped && !g.shippable),
+        "the re-hold dropped the pending gate: {carried:?}"
+    );
+    assert!(c.node(1).core.lease.fenced(), "the re-held tenure is open");
+}

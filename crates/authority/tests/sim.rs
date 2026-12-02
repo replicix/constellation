@@ -14363,6 +14363,56 @@ fn flex_tight_unsettled_seed_1278_a_stream_to_a_restarted_holder_does_not_stay_l
     run_seed(1278, cfg).unwrap_or_else(|e| panic!("flex-tight+unsettled 1278: {e}"));
 }
 
+/// The sweeps' `lr` arm (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`) on `label`.
+fn lr_config(label: &str) -> SimConfig {
+    SimConfig {
+        lease_reads: sim::store::SlowReads {
+            before: (0, 0),
+            reply: (800, 1_000),
+        },
+        ..label_config(label)
+    }
+}
+
+/// Brehold, `flex-tight*` lr seed 136: node 2's own claim at epoch 2 lands
+/// with its marker PUT failed (gate pending, the epoch-1 tail not re-shipped);
+/// a continuation epoch closes and lets the lease go with the gate; the next
+/// activation re-holds it (`ClosedCarried`) with no gate. Node 2 then settled
+/// rids of the tail `Abandoned` and executed forwarded ops before the tail was
+/// back; the later gate skipped the tail's rows as done, and an acknowledged
+/// op (rid 1:1:5) was ordered after one invoked after it returned. The
+/// directed test is `a_closed_carried_rehold_keeps_the_pending_takeover_gate`.
+#[test]
+fn flex_tight_lr_seed_136_a_closed_carried_rehold_keeps_its_pending_gate() {
+    for label in [
+        "flex-tight",
+        "flex-tight-late-applied",
+        "flex-tight-late-applied-nocut",
+        "flex-tight-late-applied-shortcut",
+    ] {
+        run_seed(136, lr_config(label)).unwrap_or_else(|e| {
+            panic!(
+                "{label} lr 136: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+                 AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+            )
+        });
+    }
+}
+
+/// Brehold, `flex-tight-late-applied-nocut` lr seed 1350: the same re-hold
+/// with a pending gate dropped (the other main seed of the class in 2000);
+/// here an op answered in doubt lands late (I4). Passes with the gate carried.
+#[test]
+fn flex_tight_late_applied_nocut_lr_seed_1350_a_rehold_does_not_drop_its_gate() {
+    let label = "flex-tight-late-applied-nocut";
+    run_seed(1350, lr_config(label)).unwrap_or_else(|e| {
+        panic!(
+            "{label} lr 1350: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+             AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+        )
+    });
+}
+
 /// FX-5, S1 (option B): the lost answer of class S through the sim's own
 /// wiring. `+holdloss` loses the first answer that hands an epoch hold over
 /// (the giver has recorded the give; the requester never hears of it), on
