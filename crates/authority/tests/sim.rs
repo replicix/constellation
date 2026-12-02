@@ -9359,6 +9359,32 @@ fn sweep_config() {
                             report.guard_rises
                         );
                     }
+                    // Brehold: the fenced holds of a lease whose takeover gate
+                    // was owed, and what clients were told. Read by the sweep
+                    // reports (per-cell sums, the liveness comparison), not by
+                    // any check.
+                    {
+                        let st = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
+                            report.stats.values().map(f).sum()
+                        };
+                        let carried = st(|s| s.epoch_rehold_gate_carried);
+                        let restored = st(|s| s.epoch_restore_fenced);
+                        let late = st(|s| s.epoch_adopt_late_fenced);
+                        let refused_done = st(|s| s.tail_done_refused_skipped);
+                        if carried + restored + late + refused_done > 0
+                            || report.erofs_returned + report.abandoned_returned > 0
+                        {
+                            eprintln!(
+                                "SWEEP-BREHOLD {label} seed {seed}: rehold_gate_carried {carried} \
+                                 restore_fenced {restored} adopt_late_fenced {late} \
+                                 tail_done_refused {refused_done} \
+                                 erofs {} abandoned {} ops {}",
+                                report.erofs_returned,
+                                report.abandoned_returned,
+                                report.ops_returned
+                            );
+                        }
+                    }
                     // ADR-59 part B: decisions the log carried and the dropper
                     // applied; the ones it never applied (it died with the
                     // record in the log, or was deposed before it shipped)
@@ -14374,6 +14400,23 @@ fn lr_config(label: &str) -> SimConfig {
     }
 }
 
+/// Brehold: a pin ran the path it pins (`epoch_rehold_gate_carried` summed
+/// over the nodes: a closed-carried re-hold came back fenced by the gate it
+/// had pending); a pin whose seed no longer reaches it would be vacuous.
+fn assert_rehold_carried_a_gate(label: &str, seed: u64, report: &Report) {
+    let carried: u64 = report
+        .stats
+        .values()
+        .map(|s| s.epoch_rehold_gate_carried)
+        .sum();
+    assert!(
+        carried >= 1,
+        "{label} lr {seed}: no closed-carried re-hold came back fenced (the pin is vacuous)\n  \
+         stats: {:#?}",
+        report.stats
+    );
+}
+
 /// Brehold, `flex-tight*` lr seed 136: node 2's own claim at epoch 2 lands
 /// with its marker PUT failed (gate pending, the epoch-1 tail not re-shipped);
 /// a continuation epoch closes and lets the lease go with the gate; the next
@@ -14390,12 +14433,13 @@ fn flex_tight_lr_seed_136_a_closed_carried_rehold_keeps_its_pending_gate() {
         "flex-tight-late-applied-nocut",
         "flex-tight-late-applied-shortcut",
     ] {
-        run_seed(136, lr_config(label)).unwrap_or_else(|e| {
+        let report = run_seed(136, lr_config(label)).unwrap_or_else(|e| {
             panic!(
                 "{label} lr 136: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
                  AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
             )
         });
+        assert_rehold_carried_a_gate(label, 136, &report);
     }
 }
 
@@ -14405,9 +14449,30 @@ fn flex_tight_lr_seed_136_a_closed_carried_rehold_keeps_its_pending_gate() {
 #[test]
 fn flex_tight_late_applied_nocut_lr_seed_1350_a_rehold_does_not_drop_its_gate() {
     let label = "flex-tight-late-applied-nocut";
-    run_seed(1350, lr_config(label)).unwrap_or_else(|e| {
+    let report = run_seed(1350, lr_config(label)).unwrap_or_else(|e| {
         panic!(
             "{label} lr 1350: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+             AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+        )
+    });
+    assert_rehold_carried_a_gate(label, 1350, &report);
+}
+
+/// Brehold, `flex-tight-late-applied-shortcut` lr seed 1812: rows of the
+/// tail lost behind `Abandoned` answers journaled by an ungated re-hold, on
+/// the tree where b677 moved the own claim into the cut. On main with b677
+/// landed the seed's trajectory has moved on and no longer reaches the
+/// re-hold (`epoch_rehold_gate_carried` 0 on the fix). It PASSES ON THE BASE
+/// TOO: it does not fail before the fix and pins nothing by itself, a class
+/// sentinel kept without the path assert the other two carry (recorded in
+/// TRIAGE); the re-hold's own coverage is the directed tests and seeds 136
+/// and 1350.
+#[test]
+fn flex_tight_late_applied_shortcut_lr_seed_1812_a_rehold_does_not_lose_tail_rows() {
+    let label = "flex-tight-late-applied-shortcut";
+    run_seed(1812, lr_config(label)).unwrap_or_else(|e| {
+        panic!(
+            "{label} lr 1812: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
     });

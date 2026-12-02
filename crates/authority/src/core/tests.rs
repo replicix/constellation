@@ -1340,6 +1340,7 @@ fn a_peers_forward_is_busy_while_fenced_and_executes_once_the_gate_opens() {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         }),
     );
     let rid = Rid {
@@ -3032,6 +3033,7 @@ fn a_tenure_inside_its_takeover_floor_is_not_idle_released() {
             fast_prev: true,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         h.hold(1, gate);
         idle(&mut h);
@@ -3969,6 +3971,7 @@ fn a_flush_or_shutdown_inside_the_takeover_floor_waits_for_it() {
         fast_prev: true,
         backup_tail_epoch: None,
         shippable: false,
+        fence_only: false,
     };
     for (stop, what) in [
         (false, "floor"),
@@ -4234,6 +4237,7 @@ fn an_epoch_flush_holds_for_a_fast_or_foreign_takeovers_gate_only() {
                 fast_prev: fast,
                 backup_tail_epoch: tail.then_some(1),
                 shippable: false,
+                fence_only: false,
             }),
         );
         h.core.lease.prev_holder = foreign.then_some(2);
@@ -8290,6 +8294,7 @@ fn an_awaiting_log_forward_is_answered_from_completed_once_this_node_holds() {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         }),
     );
     let out = activity(&mut requester);
@@ -21678,6 +21683,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         assert!(!h.core.dl.mine[&7].stopped);
@@ -21756,6 +21762,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.bk.tail_through = 2;
@@ -21849,6 +21856,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.bk.tail_through = 2;
@@ -21948,6 +21956,7 @@ mod locks {
             fast_prev: false,
             backup_tail_epoch: Some(1),
             shippable: true,
+            fence_only: false,
         };
         h.hold(2, Some(gate));
         h.core.bk.tail_through = 2;
@@ -22096,6 +22105,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.complete_gate(h.clk(), &h.meta, &mut out);
@@ -22168,6 +22178,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.bk.tail_through = 1;
@@ -22210,6 +22221,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.complete_gate(h.clk(), &h.meta, &mut out);
@@ -22314,6 +22326,7 @@ mod locks {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         }
     }
 
@@ -22776,6 +22789,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         let mut out = Vec::new();
@@ -22823,6 +22837,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.complete_gate(h.clk(), &h.meta, &mut out);
@@ -26159,6 +26174,7 @@ mod locks {
             fast_prev: false,
             backup_tail_epoch: Some(1),
             shippable: false,
+            fence_only: false,
         });
         h.advance(100);
         let out = renew(&mut h, 2, 40, ino, id);
@@ -29783,6 +29799,7 @@ mod locks {
                 fast_prev: true,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         assert!(h.core.lease.fenced());
@@ -35510,6 +35527,7 @@ mod locks {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: false,
+                fence_only: false,
             }),
         );
         assert!(h.core.lease.fenced());
@@ -41047,6 +41065,7 @@ mod s3_no_loops {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         h.advance(h.core.deleg_request_timeout_ms() + 1);
         let out = h.step(Event::Timer { id: timer });
@@ -42148,6 +42167,7 @@ fn a_gate_drain_wait_rearms_the_renewal_while_the_own_cas_is_out() {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         }),
     );
     h.core.lease.held.as_mut().unwrap().0.granted_delegations = false;
@@ -45013,6 +45033,7 @@ fn a_gated_root_leaves_a_renewal_unanswered() {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable,
+                fence_only: false,
             }),
         );
         let out = h.step(deleg_renew_from(2, 77));
@@ -45042,6 +45063,7 @@ fn a_releasing_gated_root_still_refuses_a_renewal() {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: true,
+            fence_only: false,
         }),
     );
     h.core.lease.releasing = true;
@@ -47135,6 +47157,7 @@ fn a_holder_read_below_the_nodes_own_epoch_is_not_routed_by() {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         }),
     );
     h.step(Event::Activity {
@@ -52824,6 +52847,7 @@ mod beat_cap {
             fast_prev: true,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         };
         h.hold(2, Some(gate));
         assert_eq!(h.core.beat_guard_wait_ms(&h.meta), i64::MAX);
@@ -53767,6 +53791,7 @@ mod answer_sources {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         let _ = h.step(Event::Peer {
             from: 2,
@@ -55267,6 +55292,7 @@ mod deleg_group {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         peers_on_roster(&mut h, eligible);
@@ -55379,6 +55405,7 @@ mod deleg_group {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         peers_on_roster(&mut h, true);
@@ -55468,6 +55495,7 @@ mod deleg_group {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         peers_on_roster(&mut h, true);
@@ -56285,6 +56313,7 @@ mod deleg_group {
                     fast_prev: false,
                     backup_tail_epoch: Some(1),
                     shippable: true,
+                    fence_only: false,
                 }),
             );
             h.core.roster.make_singleton_for_test(h.core.cfg.node_id);
@@ -56331,6 +56360,7 @@ mod deleg_group {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.roster.make_singleton_for_test(h.core.cfg.node_id);
@@ -56439,6 +56469,7 @@ mod deleg_group {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.roster.make_singleton_for_test(h.core.cfg.node_id);
@@ -63468,6 +63499,7 @@ mod c1_tail_fetch {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         h.core.clear_covered_tail(&mut lease);
         assert!(lease.inherited_tail.is_some(), "the gate is not done");
@@ -64468,6 +64500,7 @@ mod c1_class {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         let out = h.step(request(&h, 3));
         assert!(sends(&out).iter().all(|(_, m)| !matches!(
@@ -65063,6 +65096,7 @@ mod c1_member_copy {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: false,
+                fence_only: false,
             }),
         );
         for pass in 1..=2u64 {
@@ -65119,6 +65153,7 @@ mod c1_member_copy {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: false,
+                fence_only: false,
             }),
         );
         constellation_meta::fail_next_reship_sync_on_this_thread_for_tests();
@@ -68418,6 +68453,7 @@ mod c2g_settle {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable,
+                fence_only: false,
             }),
         );
         h
@@ -68591,6 +68627,7 @@ mod c2g_settle {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.ack.peers.clear();
@@ -68693,6 +68730,7 @@ mod c2g_settle {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.ack.peers.clear();
@@ -69412,6 +69450,7 @@ mod c2g_settle {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.ack.peers.clear();
@@ -70040,6 +70079,7 @@ mod c2g_settle {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         let before = h.core.stats.deleg_root_resyncs;
@@ -70265,6 +70305,7 @@ mod c2g_settle {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.clients.get_mut(&rid).unwrap().phase = client::Phase::InboxWaiting { epoch: 1 };
@@ -93001,6 +93042,7 @@ mod step14_release_seal {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         assert!(!h.core.root_usable(h.clk()));
@@ -97869,6 +97911,7 @@ mod late_landing_inbox {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: false,
+                fence_only: false,
             }),
         );
         let mut out = Vec::new();
@@ -102019,6 +102062,7 @@ mod root_own_sticky {
                 fast_prev: false,
                 backup_tail_epoch: Some(1),
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.complete_gate(h.clk(), &h.meta, &mut out);
@@ -105124,6 +105168,7 @@ mod released_stream_end {
                     fast_prev: false,
                     backup_tail_epoch: None,
                     shippable,
+                    fence_only: false,
                 }),
             );
             h.core.roster.mark_seen_for_test(true);
@@ -105157,6 +105202,7 @@ mod released_stream_end {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: true,
+                fence_only: false,
             }),
         );
         h.core.roster.mark_seen_for_test(true);

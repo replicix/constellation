@@ -1615,6 +1615,8 @@ pub struct Report {
     pub ops_returned: usize,
     /// Calls answered `EROFS` (`NsRet::Erofs`): refused, no effect.
     pub erofs_returned: usize,
+    /// Calls settled `Abandoned` (the client hears `EIO`).
+    pub abandoned_returned: usize,
     /// The simulated milliseconds the run took (throughput reports).
     pub sim_ms: u64,
     /// Plan 45 follow-up (`SimConfig::link_ratio`): links and exchanges
@@ -7781,6 +7783,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         .iter()
         .filter(|(_, ret)| *ret == NsRet::Erofs)
         .count();
+    report.abandoned_returned = history
+        .returned()
+        .iter()
+        .filter(|(_, ret)| *ret == NsRet::Abandoned)
+        .count();
     report.sim_ms = SIM_START
         .with(|t| t.get())
         .map_or(0, |t| t.elapsed().as_millis() as u64);
@@ -8254,6 +8261,32 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             return Err(format!(
                 "node {id}: {} kept union(s) would be stored below their tip (kept_install_gaps)\n  stats: {:#?}",
                 stats.kept_install_gaps, report.stats
+            ));
+        }
+        // Brehold (F-c): a tail row that executed was skipped because its rid
+        // already has an `Abandoned` refusal here: a settle was answered
+        // ahead of the tail's re-ship. Fails every configuration (a refusal
+        // over an executed row by a repair drop is designed and not counted).
+        if stats.tail_abandoned_over_executed > 0 {
+            return Err(format!(
+                "node {id}: {} executed row(s) of the sealed tail met an Abandoned refusal of their rid (tail_abandoned_over_executed)\n  stats: {:#?}",
+                stats.tail_abandoned_over_executed, report.stats
+            ));
+        }
+        // Brehold tripwires (all configurations): an execution or settle on an
+        // epoch hold whose takeover gate is owed; a settle refused for good
+        // over a row this node holds in a tail it owes; a re-claim that lost
+        // its predecessor's tail.
+        if stats.ungated_exec_on_gated_hold > 0
+            || stats.settle_refused_with_row_in_unshipped_tail > 0
+            || stats.reclaim_gate_lost_tail > 0
+        {
+            return Err(format!(
+                "node {id}: brehold tripwire (ungated_exec_on_gated_hold {}, settle_refused_with_row_in_unshipped_tail {}, reclaim_gate_lost_tail {})\n  stats: {:#?}",
+                stats.ungated_exec_on_gated_hold,
+                stats.settle_refused_with_row_in_unshipped_tail,
+                stats.reclaim_gate_lost_tail,
+                report.stats
             ));
         }
         // A row of the tail whose rid the log had already carried is skipped,

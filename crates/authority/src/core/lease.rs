@@ -42,6 +42,31 @@ pub struct PendingGate {
     /// durable again, and a successor that crashed during a multi-second
     /// horizon wait lost it (backup-strict seed 1328).
     pub shippable: bool,
+    /// Brehold: a gate that only fences. A tenure whose takeover gate was
+    /// still pending when its epoch closed (or restarted) is held again
+    /// with this one: the gate's journal work (marker, strand, tail) cannot
+    /// run inside an epoch, and the re-claim after the epoch's close redoes
+    /// it all through a fresh gate (`Plan::Claim` takeover). Nothing in the
+    /// gate machinery drives it (`complete_gate` waits, no marker is issued,
+    /// no drain is read); only a close, a loss or the re-claim ends it.
+    pub fence_only: bool,
+}
+
+impl PendingGate {
+    /// The gate a node holds again with while its takeover gate of `epoch`
+    /// is owed ([`Self::fence_only`]).
+    pub fn fence_only(epoch: Epoch) -> Self {
+        Self {
+            epoch,
+            takeover: true,
+            marker_shipped: false,
+            drained: false,
+            fast_prev: false,
+            backup_tail_epoch: None,
+            shippable: false,
+            fence_only: true,
+        }
+    }
 }
 
 /// Plan 43 C7b: this node's observation of the lease object's renewal key:
@@ -2078,6 +2103,7 @@ mod tests {
                 fast_prev: false,
                 backup_tail_epoch: None,
                 shippable: false,
+                fence_only: false,
             }),
         );
         // Gate pending: closed to everything, nothing ships.

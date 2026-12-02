@@ -1428,6 +1428,107 @@ fn a_tail_row_whose_rid_was_refused_here_is_done() {
     assert!(meta.lookup(ROOT_INO, "x").unwrap().is_none());
 }
 
+/// Brehold (F-c): the skipped row is told apart by what the rid's outcome
+/// here is. A refusal over an executed tail row is designed when it is a
+/// repair drop's (`Code::Io` here: counted `tail_done_refused`, no
+/// violation); an `ABANDONED_CODE` refusal over it is a settle answered
+/// ahead of the tail (`tail_abandoned_over_executed`), which the sim fails a
+/// seed for. A tail row that is itself a refusal is never the violation.
+#[test]
+fn a_tail_row_that_executed_over_an_abandoned_refusal_is_the_violation() {
+    for (code, violation) in [
+        (Code::Io, false),
+        (constellation_meta::ABANDONED_CODE, true),
+    ] {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.apply_segment_rows(
+            1,
+            EPOCH_PREV,
+            0,
+            &[],
+            &[],
+            &[LogRecord::Refused {
+                rid: rid(2, 1),
+                code,
+            }],
+            &Default::default(),
+        )
+        .unwrap();
+        let seed = vec![
+            create(ROOT_INO, "x", ino(7)),
+            LogRecord::Completed { rid: rid(2, 1) },
+        ];
+        let report = reship(&meta, &[tx(1, 2, seed)]).unwrap();
+        assert_eq!(
+            (
+                report.tail_done,
+                report.tail_done_refused,
+                report.tail_abandoned_over_executed
+            ),
+            (1, 1, usize::from(violation)),
+            "{code:?}: {report:?}"
+        );
+    }
+    // The tail row is itself a refusal and the log's outcome is a refusal:
+    // skipped as done, and not the violation (nothing executed).
+    let meta = Meta::open_in_memory().unwrap();
+    let abandoned = LogRecord::Refused {
+        rid: rid(2, 1),
+        code: constellation_meta::ABANDONED_CODE,
+    };
+    meta.apply_segment_rows(
+        1,
+        EPOCH_PREV,
+        0,
+        &[],
+        &[],
+        std::slice::from_ref(&abandoned),
+        &Default::default(),
+    )
+    .unwrap();
+    let report = reship(&meta, &[tx(1, 1, vec![abandoned])]).unwrap();
+    assert_eq!(
+        (
+            report.tail_done,
+            report.tail_done_refused,
+            report.tail_abandoned_over_executed
+        ),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    // The tail row is a refusal of the rid and the log's outcome is an
+    // execution: skipped, not the violation (the op ran; its refusal is the
+    // tail's late copy).
+    let meta = Meta::open_in_memory().unwrap();
+    execute_mutate(
+        &meta,
+        &MutateOp::Create {
+            parent: ROOT_INO,
+            name: "x".into(),
+            ino: ino(7),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        },
+        Some(rid(2, 1)),
+    )
+    .unwrap();
+    let refusal = vec![LogRecord::Refused {
+        rid: rid(2, 1),
+        code: constellation_meta::ABANDONED_CODE,
+    }];
+    let report = reship(&meta, &[tx(1, 1, refusal)]).unwrap();
+    assert_eq!(
+        (
+            report.tail_done,
+            report.tail_done_refused,
+            report.tail_abandoned_over_executed
+        ),
+        (1, 0, 0),
+        "{report:?}"
+    );
+}
+
 /// B2 (D2): a `DropHeld` in the sealed tail that the log does not carry is
 /// its deposed dropper's undecided drop: fenced, and what it names is not
 /// retired (the rows re-ship as the acknowledged rows they are).

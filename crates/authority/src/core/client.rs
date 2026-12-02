@@ -593,7 +593,7 @@ pub(crate) const LAPSED_CODE: Code = Code::NoLock;
 /// which no mutation refuses with otherwise, so a dedup of the rid answers
 /// [`MutateOutcome::Abandoned`] again (`refused_as_outcome`). Not a new
 /// portable code: the errno table has no hole, and the client hears `EIO`.
-pub const ABANDONED_CODE: Code = Code::Canceled;
+pub const ABANDONED_CODE: Code = constellation_meta::ABANDONED_CODE;
 
 /// The inert op of a settle of a rid `repair drop-held` dropped: the
 /// refusal the settle journals if the rid has no outcome (plan 46 M0.2
@@ -4246,6 +4246,7 @@ impl Core {
                 }
             }
         } else {
+            self.tripwire_ungated_exec(replica);
             let executed = constellation_meta::locks::TokenPath::Local
                 .scope(|| replica.execute(&op, Some(rid), &tag, now));
             // The op ran (or was refused): grants on its inodes may resume.

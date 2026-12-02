@@ -7,7 +7,8 @@ use super::*;
 use crate::core::hold::Adopt;
 use crate::core::{HoldRecord, Reclaim};
 use crate::event::{Carrier, HoldOffer, OfferKind, XferNo};
-use crate::replica::hold_faults;
+use crate::replica::{hold_faults, GateFact};
+use constellation_meta::BackupTx;
 
 /// Epoch members 1..=N, node 1 the carrier and the first hold owner.
 struct Cluster {
@@ -2200,52 +2201,9 @@ fn a_kept_closed_carried_retry_does_not_hold_another_lease() {
     );
 }
 
-/// Brehold (`flex-tight-late-applied` lr seeds 136 and 1812): a lease whose
-/// takeover gate is still pending (its marker PUT failed; the tail it
-/// re-ships not yet back) when its continuation epoch closes. The close
-/// lets the lease go locally and keeps it as the closed claim; the next
-/// activation carries it and the node holds it again (`ClosedCarried`).
-/// The re-held tenure is the gated one: nothing may settle or execute in it
-/// before the gate's journal work is done. Fails before: the re-hold
-/// adopted the lease with no gate, a forwarded settle was refused for good
-/// (`Abandoned` journaled) and a forwarded op executed ahead of the tail.
-/// Approximates the gate with a fixture (`takeover`, marker not shipped,
-/// no tail epoch); the sim pins take the real path.
-#[test]
-fn a_closed_carried_rehold_keeps_the_pending_takeover_gate() {
-    let mut c = Cluster::new(&[1, 2]);
-    let gate = PendingGate {
-        epoch: 1,
-        takeover: true,
-        marker_shipped: false,
-        drained: true,
-        fast_prev: false,
-        backup_tail_epoch: None,
-        shippable: false,
-    };
-    c.node(1).core.lease.gate = Some(gate);
-    assert!(c.node(1).core.lease.fenced(), "the fixture is not gated");
-    let rec = c.ended(3, Reclaim::Owed);
-    close_the_epoch_with(&mut c, rec);
-    assert!(c.node(1).core.lease.held.is_none(), "the close let go");
-    assert!(
-        c.node(1).core.pr.closed_lease.is_some(),
-        "the close kept no closed claim (the test is vacuous)"
-    );
-    c.report(1, true, true, false);
-    assert!(
-        c.node(1).core.lease.epoch_held(),
-        "not held again (the test is vacuous)"
-    );
-    assert_eq!(c.node(1).core.stats.epoch_closed_leases_reheld, 1);
-    // A peer's settle of an op this node never ran: not refused for good
-    // while the gate's journal work is pending.
-    let rid = Rid {
-        node: 2,
-        incarnation: 1,
-        seq: 40,
-    };
-    let forward = |req: u64, rid: Rid, op: MutateOp, settle: bool| Event::Peer {
+/// A peer's forwarded request (node 2), a settle or an op.
+fn forward(req: u64, rid: Rid, op: MutateOp, settle: bool) -> Event {
+    Event::Peer {
         from: 2,
         msg: PeerMsg::MutateRequest {
             req: OpId(req),
@@ -2260,39 +2218,1094 @@ fn a_closed_carried_rehold_keeps_the_pending_takeover_gate() {
             touched_gen: 0,
             inbox_ever: false,
         },
+    }
+}
+
+/// The fact `acquire_won` writes for the claim at `epoch` (tail epoch `tail`).
+fn gate_fact(epoch: Epoch, tail: Option<Epoch>) -> GateFact {
+    GateFact { epoch, tail }
+}
+
+fn pend(h: &Harness, epoch: Epoch) {
+    h.meta
+        .persist_takeover_gate_pending(Some(gate_fact(epoch, None)))
+        .expect("write the pending-gate fact");
+}
+
+/// The takeover gate of a claim whose marker PUT failed (what is pending
+/// when the epoch closes in the pins).
+fn pending_gate(epoch: Epoch) -> PendingGate {
+    PendingGate {
+        epoch,
+        takeover: true,
+        marker_shipped: false,
+        drained: true,
+        fast_prev: false,
+        backup_tail_epoch: None,
+        shippable: false,
+        fence_only: false,
+    }
+}
+
+/// `node`'s hold is fenced by a gate that only fences, and nothing settles,
+/// executes or is refused for good in it: a settle of a rid this node never
+/// ran, and a new op, both forwarded (`seq` makes the names unique).
+fn assert_fenced_and_quiet(c: &mut Cluster, node: NodeId, seq: u64, what: &str) {
+    let before = c.node(node).core.stats.settles_refused;
+    let rid = Rid {
+        node: 2,
+        incarnation: 1,
+        seq,
     };
-    let op = c.node(1).create("settled");
-    let out = c.node(1).step(forward(900, rid, op, true));
+    let name = format!("settled{seq}");
+    let op = c.node(node).create(&name);
+    let out = c.node(node).step(forward(900 + seq, rid, op, true));
     assert_eq!(
-        c.node(1).core.stats.settles_refused,
-        0,
-        "a settle was refused for good in the ungated re-hold: {out:?}"
+        c.node(node).core.stats.settles_refused,
+        before,
+        "{what}: a settle was refused for good in a fenced hold: {out:?}"
     );
     assert!(
-        c.node(1)
+        c.node(node)
             .meta
             .completed_outcome(rid)
             .expect("read the outcome")
             .is_none(),
-        "the settle journaled an outcome before the gate's re-ship"
+        "{what}: the settle journaled an outcome before the gate's re-ship"
     );
-    // A peer's new op: not executed ahead of the gate.
-    let rid = Rid { seq: 41, ..rid };
-    let op = c.node(1).create("ahead");
-    let out = c.node(1).step(forward(901, rid, op, false));
+    let rid = Rid {
+        seq: seq + 1,
+        ..rid
+    };
+    let name = format!("ahead{seq}");
+    let op = c.node(node).create(&name);
+    let out = c.node(node).step(forward(901 + seq, rid, op, false));
+    assert!(
+        c.node(node)
+            .meta
+            .lookup(ROOT_INO, &name)
+            .expect("lookup")
+            .is_none(),
+        "{what}: an op executed in a fenced hold: {out:?}"
+    );
+    let gate = c.node(node).core.lease.gate;
+    assert!(
+        gate.is_some_and(|g| g.fence_only && !g.shippable),
+        "{what}: the hold is not fenced by a fence-only gate: {gate:?}"
+    );
+    assert!(c.node(node).core.lease.fenced(), "{what}: not fenced");
+    assert_eq!(
+        c.node(node).core.stats.ungated_exec_on_gated_hold,
+        0,
+        "{what}: the tripwire fired"
+    );
+}
+
+/// Brehold (`flex-tight-late-applied` lr seeds 136 and 1812): a lease whose
+/// takeover gate is still pending (its marker PUT failed; the tail it
+/// re-ships not yet back) when its continuation epoch closes. The close
+/// lets the lease go locally and keeps it as the closed claim; the next
+/// activation carries it and the node holds it again (`ClosedCarried`).
+/// The re-held tenure is the gated one: nothing may settle or execute in it
+/// before the gate's journal work is done. Fails before: the re-hold
+/// adopted the lease with no gate, a forwarded settle was refused for good
+/// (`Abandoned` journaled) and a forwarded op executed ahead of the tail.
+/// Approximates the gate with a fixture (`takeover`, marker not shipped,
+/// no tail epoch) and the claim's durable fact; the sim pins take the real
+/// path.
+#[test]
+fn a_closed_carried_rehold_keeps_the_pending_takeover_gate() {
+    let mut c = Cluster::new(&[1, 2]);
+    c.node(1).core.lease.gate = Some(pending_gate(1));
+    pend(c.node(1), 1);
+    assert!(c.node(1).core.lease.fenced(), "the fixture is not gated");
+    let rec = c.ended(3, Reclaim::Owed);
+    close_the_epoch_with(&mut c, rec);
+    assert!(c.node(1).core.lease.held.is_none(), "the close let go");
+    assert!(
+        c.node(1).core.pr.closed_lease.is_some(),
+        "the close kept no closed claim (the test is vacuous)"
+    );
+    c.report(1, true, true, false);
+    assert!(
+        c.node(1).core.lease.epoch_held(),
+        "not held again (the test is vacuous)"
+    );
+    assert_eq!(c.node(1).core.stats.epoch_closed_leases_reheld, 1);
+    assert_eq!(
+        c.node(1).core.stats.epoch_rehold_gate_carried,
+        1,
+        "the path did not run"
+    );
+    assert_fenced_and_quiet(&mut c, 1, 40, "the re-hold");
+    // The tenure is the gated one still: owed, not driven.
+    let carried = c.node(1).core.lease.gate;
+    assert!(
+        carried.is_some_and(|g| g.epoch == 1 && g.takeover && !g.marker_shipped),
+        "the re-hold dropped the pending gate: {carried:?}"
+    );
+}
+
+/// The re-hold's `Held` write fails after the lease was adopted (a retry is
+/// pending): the lease stands fenced meanwhile, and the retry, by a poll or
+/// by a report, keeps the gate (N1: the retry goes through `carries_mine`,
+/// not the closed-claim branch). A close that arrives before the retry lets
+/// the lease go again, and the next re-hold is fenced as well.
+#[test]
+fn a_closed_carried_rehold_whose_write_fails_keeps_the_gate() {
+    let _faults = Faults;
+    for close_first in [false, true] {
+        let mut c = Cluster::new(&[1, 2]);
+        c.node(1).core.lease.gate = Some(pending_gate(1));
+        pend(c.node(1), 1);
+        let rec = c.ended(3, Reclaim::Owed);
+        close_the_epoch_with(&mut c, rec);
+        Faults::write(true);
+        c.report(1, true, true, false);
+        assert!(!c.node(1).core.lease.epoch_held(), "held without a record");
+        assert!(
+            c.node(1).core.lease.held.is_some(),
+            "the lease was not adopted (the test is vacuous)"
+        );
+        assert!(
+            c.node(1)
+                .core
+                .lease
+                .gate
+                .is_some_and(|g| g.fence_only && g.epoch == 1),
+            "adopted open while its hold is retried (close first {close_first})"
+        );
+        if close_first {
+            Faults::write(false);
+            c.report(1, false, false, false);
+            assert!(c.node(1).core.lease.held.is_none(), "the close let go");
+            c.report(1, true, true, false);
+        } else {
+            Faults::write(false);
+            c.report(1, true, true, false);
+        }
+        assert!(
+            c.node(1).core.lease.epoch_held(),
+            "not re-held (close first {close_first})"
+        );
+        assert_fenced_and_quiet(&mut c, 1, 50, "the retried re-hold");
+    }
+}
+
+/// A restarted hold owner whose lease's takeover gate was pending comes
+/// back fenced (hole (i): the restore adopted no gate). The fact is written
+/// after the `Held` record here (a re-claim in doubt that lands in the
+/// epoch, over a hold recorded earlier), so no record could carry a flag.
+#[test]
+fn a_restarted_hold_owner_with_a_pending_gate_is_restored_fenced() {
+    let mut c = Cluster::new(&[1, 2]);
+    assert_eq!(c.rec(1), Some(c.held(0, 1)), "the record is the hold's");
+    pend(c.node(1), 1);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(
+        c.node(1).core.lease.epoch_held(),
+        "not restored (the test is vacuous)"
+    );
+    assert_eq!(c.node(1).core.stats.epoch_restore_fenced, 1);
+    assert_fenced_and_quiet(&mut c, 1, 60, "the restore");
+    // Without the fact the same restart is not fenced (the test is not a
+    // blanket fence).
+    let mut c = Cluster::new(&[1, 2]);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held());
+    assert!(c.node(1).core.lease.gate.is_none(), "fenced without a fact");
+    assert_eq!(c.node(1).core.stats.epoch_restore_fenced, 0);
+}
+
+/// A restart into the open epoch before the hold was recorded (the
+/// activation carried the gated claim, the `Held` write never landed): the
+/// late adoption is fenced too (hole (a): there is no record that could
+/// carry a flag).
+#[test]
+fn a_late_adoption_of_a_pending_gate_is_fenced() {
+    let mut c = Cluster::new(&[1, 2]);
+    c.node(1)
+        .meta
+        .persist_epoch_hold_record(None)
+        .expect("erase the record");
+    pend(c.node(1), 1);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(
+        c.node(1).core.lease.epoch_held(),
+        "not adopted late (the test is vacuous)"
+    );
+    assert_eq!(c.node(1).core.stats.epoch_holds_adopted_late, 1);
+    assert_eq!(c.node(1).core.stats.epoch_adopt_late_fenced, 1);
+    assert_fenced_and_quiet(&mut c, 1, 70, "the late adoption");
+}
+
+/// An unreadable fact is a pending gate (fail closed), and a fact of
+/// another epoch is none of this lease's.
+#[test]
+fn an_unreadable_or_foreign_gate_fact_decides_on_the_safe_side() {
+    let _faults = Faults;
+    let mut c = Cluster::new(&[1, 2]);
+    hold_faults::GATE_READ.with(|f| f.set(true));
+    c.restart(1);
+    c.report(1, true, true, false);
+    hold_faults::GATE_READ.with(|f| f.set(false));
+    assert!(c.node(1).core.lease.epoch_held());
+    assert_eq!(
+        c.node(1).core.stats.epoch_restore_fenced,
+        1,
+        "an unreadable fact did not fence"
+    );
+    // (d) A fact of another epoch (a lost tenure's, a closed claim that was
+    // taken over): an unrelated re-hold carries no gate.
+    let mut c = Cluster::new(&[1, 2]);
+    let foreign = c.key.epoch + 7;
+    pend(c.node(1), foreign);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held());
+    assert!(
+        c.node(1).core.lease.gate.is_none(),
+        "a foreign fact fenced the hold"
+    );
+}
+
+/// (f) A gate that completes in the epoch hold clears the fact: the close
+/// and the next re-hold carry no gate (a finished gate is not resurrected).
+/// A failed clear leaves the fact (a restart fences, the safe side) and this
+/// process, whose gate did complete, neither fences nor fires the tripwire
+/// (S3).
+#[test]
+fn a_completed_gate_is_not_carried_to_a_later_rehold() {
+    let _faults = Faults;
+    for clear_fails in [false, true] {
+        let mut c = Cluster::new(&[1, 2]);
+        let done = PendingGate {
+            marker_shipped: true,
+            takeover: false,
+            ..pending_gate(1)
+        };
+        c.node(1).core.lease.gate = Some(done);
+        pend(c.node(1), 1);
+        hold_faults::GATE_WRITE.with(|f| f.set(clear_fails));
+        let mut out = Vec::new();
+        let (now, h) = (c.node(1).clk(), c.node(1));
+        let step = h.core.complete_gate(now, &h.meta, &mut out);
+        hold_faults::GATE_WRITE.with(|f| f.set(false));
+        assert!(
+            matches!(step, crate::core::jobs::GateStep::Done),
+            "the fixture gate did not complete"
+        );
+        assert!(c.node(1).core.lease.gate.is_none());
+        let fact = c
+            .node(1)
+            .meta
+            .takeover_gate_pending()
+            .expect("read the fact");
+        if clear_fails {
+            assert_eq!(
+                fact,
+                Some(gate_fact(1, None)),
+                "the failed clear dropped it"
+            );
+            assert_eq!(c.node(1).core.stats.gate_fact_clear_failed, 1);
+        } else {
+            assert_eq!(fact, None, "the completed gate left its fact");
+        }
+        // Close, then another activation re-holds: no gate; no tripwire.
+        let rec = c.ended(3, Reclaim::Owed);
+        close_the_epoch_with(&mut c, rec);
+        c.report(1, true, true, false);
+        assert!(
+            c.node(1).core.lease.epoch_held(),
+            "not re-held (clear fails {clear_fails})"
+        );
+        assert!(
+            c.node(1).core.lease.gate.is_none(),
+            "a finished gate was carried (clear fails {clear_fails})"
+        );
+        let h = c.node(1);
+        h.core.tripwire_ungated_exec(&h.meta);
+        assert_eq!(h.core.stats.ungated_exec_on_gated_hold, 0);
+        if clear_fails {
+            // A restart forgets the exemption: the fact fences.
+            c.restart(1);
+            c.report(1, true, true, false);
+            assert!(
+                c.node(1).core.lease.gate.is_some_and(|g| g.fence_only),
+                "a restart ignored the fact a failed clear left"
+            );
+        }
+    }
+}
+
+/// MUST1: a claim whose "takeover gate pending" write fails is not adopted.
+/// The real claim job (tail read, gap check, CAS) lands the lease, the fact
+/// cannot be written, and the node adopts nothing, ships no marker, claims
+/// nothing for an epoch (`epoch_claim_view`) and, restarted, holds no epoch
+/// unfenced: the fact must be durable before any adopt, `Held` write or
+/// claim ack.
+#[test]
+fn a_claim_whose_gate_fact_write_fails_is_not_adopted() {
+    let _faults = Faults;
+    let mut h = Harness::new(1);
+    h.core.cfg.takeover_promise_check = false;
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    let (get, _) = only_s3(&out);
+    let acts = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 1, h.now.0 - 1), tag())))),
+    });
+    hold_faults::GATE_WRITE.with(|f| f.set(true));
+    let seen = drive_job_from(&mut h, acts);
+    hold_faults::GATE_WRITE.with(|f| f.set(false));
+    assert!(seen.contains("LeaseSwap"), "the CAS never went out: {seen}");
+    assert_eq!(h.core.stats.gate_fact_write_failed, 1, "{seen}");
+    assert!(
+        h.core.lease.held.is_none(),
+        "the claim was adopted unfenced"
+    );
+    assert!(h.core.lease.gate.is_none() && !h.core.lease.epoch_held());
+    assert!(
+        !seen.contains("SegmentPut"),
+        "a marker shipped for an unadopted claim: {seen}"
+    );
+    assert!(
+        h.core.epoch_claim_view(h.clk()).held.is_none(),
+        "the node would ack a lease whose fact is not durable"
+    );
+    assert_eq!(h.meta.takeover_gate_pending().expect("read the fact"), None);
+    // A restart: the node holds nothing and claims nothing for an epoch (an
+    // activation can carry only a lease some member acked, and this node
+    // acked none), so no hold of the unadopted lease can come unfenced; its
+    // own re-claim (M4) re-gates the lease and writes the fact again.
+    let mut c = Cluster::new(&[1, 2]);
+    c.hs[0] = h;
+    c.restart(1);
+    let n = c.node(1);
+    assert!(!n.core.lease.epoch_held() && n.core.lease.held.is_none());
+    assert!(n.core.epoch_claim_view(n.clk()).held.is_none());
+}
+
+/// The set point failing after the lease landed is covered above; a clear
+/// that meets another epoch's fact leaves it alone (a transferee's gate sets
+/// none), and a gate that completed and cleared its own fact leaves a restart
+/// unfenced.
+#[test]
+fn a_completed_gate_clears_only_its_own_epochs_fact() {
+    let mut c = Cluster::new(&[1, 2]);
+    pend(c.node(1), 9);
+    let done = PendingGate {
+        marker_shipped: true,
+        takeover: false,
+        ..pending_gate(1)
+    };
+    c.node(1).core.lease.gate = Some(done);
+    let mut out = Vec::new();
+    let (now, h) = (c.node(1).clk(), c.node(1));
+    let step = h.core.complete_gate(now, &h.meta, &mut out);
+    assert!(matches!(step, crate::core::jobs::GateStep::Done));
+    assert_eq!(
+        c.node(1)
+            .meta
+            .takeover_gate_pending()
+            .expect("read the fact"),
+        Some(gate_fact(9, None)),
+        "another epoch's fact was cleared"
+    );
+    // Its own fact, cleared by its completion: a restart is not fenced.
+    let mut c = Cluster::new(&[1, 2]);
+    pend(c.node(1), 1);
+    c.node(1).core.lease.gate = Some(PendingGate {
+        marker_shipped: true,
+        takeover: false,
+        ..pending_gate(1)
+    });
+    let mut out = Vec::new();
+    let (now, h) = (c.node(1).clk(), c.node(1));
+    let step = h.core.complete_gate(now, &h.meta, &mut out);
+    assert!(matches!(step, crate::core::jobs::GateStep::Done));
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held(), "not restored");
+    assert!(
+        c.node(1).core.lease.gate.is_none(),
+        "a restart after a completed gate was fenced"
+    );
+}
+
+/// M2: a gate that only fences is never driven: a restored fenced hold with
+/// an acquisition job queued and S3 reachable ships no marker and the gate
+/// stays pending (a marker built from emptied state would name no tail, and
+/// the pass would unfence the epoch before the tail is back).
+#[test]
+fn a_fence_only_gate_is_never_driven() {
+    let mut c = Cluster::new(&[1, 2]);
+    pend(c.node(1), 1);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.gate.is_some_and(|g| g.fence_only));
+    for reason in ["fenced-hold-1", "fenced-hold-2"] {
+        let h = c.node(1);
+        h.core
+            .queued_jobs
+            .push_back(crate::core::jobs::JobReq::Acquire {
+                reason,
+                ask_handoff: false,
+            });
+        let (now, mut out) = (h.clk(), Vec::new());
+        h.core.nudge(now, &mut out);
+        let mut acts = out;
+        for _ in 0..30 {
+            acts.extend(poll_if_armed(h));
+            let Some((op, req)) = acts.iter().find_map(|a| match a {
+                Action::S3 { op, req } => Some((*op, req.clone())),
+                _ => None,
+            }) else {
+                break;
+            };
+            assert!(
+                !matches!(req, S3Op::SegmentPut { .. }),
+                "a fence-only gate shipped a marker: {req:?}"
+            );
+            let result = match req {
+                S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                S3Op::LeaseGet => {
+                    let l = h.core.lease.held.as_ref().map(|(l, _)| l.clone());
+                    S3Result::LeaseGet(Ok(l.map(|l| (l, tag()))))
+                }
+                _ => break,
+            };
+            acts = h.step(Event::S3 { op, result });
+        }
+        assert!(
+            h.core
+                .lease
+                .gate
+                .is_some_and(|g| g.fence_only && !g.marker_shipped),
+            "the fence-only gate was driven"
+        );
+        assert!(h.core.lease.epoch_held(), "the hold went");
+    }
+}
+
+/// The poll timer's firing, when one is armed.
+fn poll_if_armed(h: &mut Harness) -> Vec<Action> {
+    match h.core.poll_timer {
+        Some(id) => h.step(Event::Timer { id }),
+        None => Vec::new(),
+    }
+}
+
+/// S5, crash at each step: gate pending (the fact) -> `Held` -> `Ended{Owed}`
+/// -> re-hold -> `Held` -> close -> re-claim. At each state a restart brings
+/// the node back with nothing settled or executed before the tail is back:
+/// fenced where it holds, not holding where the record says the epoch
+/// closed.
+#[test]
+fn a_crash_at_each_step_of_a_pending_gate_comes_back_fenced_or_not_holding() {
+    let mut c = Cluster::new(&[1, 2]);
+    // 1. The gate is pending and the first epoch's hold is recorded.
+    c.node(1).core.lease.gate = Some(pending_gate(1));
+    pend(c.node(1), 1);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held(), "step 1: not restored");
+    assert_fenced_and_quiet(&mut c, 1, 80, "crash in the first epoch");
+    // 2. The epoch closed (`Ended{Owed}`): a crash re-holds nothing.
+    let rec = c.ended(0, Reclaim::Owed);
+    c.node(1).core.lease.gate = Some(pending_gate(1));
+    c.node(1)
+        .meta
+        .persist_epoch_hold_record(Some(&rec))
+        .expect("write the end");
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(
+        !c.node(1).core.lease.epoch_held() && c.node(1).core.lease.gate.is_none(),
+        "step 2: held after a close that was recorded"
+    );
+    // 3. The in-process re-hold (closed claim) is fenced; a crash in it
+    // restores fenced.
+    let mut c = Cluster::new(&[1, 2]);
+    c.node(1).core.lease.gate = Some(pending_gate(1));
+    pend(c.node(1), 1);
+    let rec = c.ended(3, Reclaim::Owed);
+    close_the_epoch_with(&mut c, rec);
+    c.report(1, true, true, false);
+    assert_fenced_and_quiet(&mut c, 1, 90, "the re-hold");
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held(), "step 3: not restored");
+    assert_fenced_and_quiet(&mut c, 1, 100, "crash in the re-held epoch");
+    // 4. The re-held epoch closes: the claim is let go with no gate (the
+    // re-claim's own gate does the work); the fact stays until that gate
+    // completes, so a third re-hold is fenced again.
+    c.report(1, false, false, false);
+    assert!(
+        c.node(1).core.lease.gate.is_none(),
+        "step 4: the gate stayed"
+    );
     assert!(
         c.node(1)
             .meta
-            .lookup(ROOT_INO, "ahead")
-            .expect("lookup")
-            .is_none(),
-        "an op executed in the re-held tenure before its gate: {out:?}"
+            .takeover_gate_pending()
+            .expect("read the fact")
+            .is_some(),
+        "step 4: the fact went before the gate completed"
     );
-    // The tenure is the gated one still.
-    let carried = c.node(1).core.lease.gate;
+}
+
+/// The claim at node 1 of node 3's expired lease, driven through the real
+/// job: tail read, gap check, CAS, then the marker's PUT, which is returned
+/// as `marker`. The harness has node 1 as a backup of node 3's epoch 1 when
+/// `tail` rows are given (the role and the rows are on disk).
+fn claim_up_to_the_marker(tail: &[BackupTx]) -> (Harness, OpId) {
+    let mut h = Harness::new(1);
+    h.core.cfg.takeover_promise_check = false;
+    if !tail.is_empty() {
+        let role = constellation_meta::BackupRole {
+            holder: 3,
+            epoch: 1,
+            config_version: 2,
+        };
+        Replica::set_backup_role(&h.meta, role).expect("set the role");
+        assert!(
+            Replica::backup_append(&h.meta, 1, tail),
+            "the tail was not stored"
+        );
+        // (As the watch's seal of the epoch it backed, before the claim.)
+        assert!(Replica::backup_seal(&h.meta, 1), "the seal was not stored");
+        h.core.bk.sealed = 1;
+        h.core.bk.role = Some(role);
+        h.core.bk.acked = tail.iter().map(|t| t.last).max().unwrap_or(0);
+    }
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    let (get, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+    let out = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 1, h.now.0 - 1), tag())))),
+    });
+    let (tail_get, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+    let out = h.step(Event::S3 {
+        op: tail_get,
+        result: S3Result::SegmentRun(Ok(Vec::new())),
+    });
+    let (gap, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentGap { from: 1 }), "{req:?}");
+    let out = h.step(Event::S3 {
+        op: gap,
+        result: S3Result::SegmentGap(Ok(None)),
+    });
+    let (cas, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::LeaseSwap { .. }), "{req:?}");
+    let out = h.step(Event::S3 {
+        op: cas,
+        result: S3Result::LeasePut(Ok(tag())),
+    });
+    let (marker, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentPut { .. }), "{req:?}");
+    (h, marker)
+}
+
+/// A tail row of node 2's op `seq`, a create of `name`.
+fn tail_row(first: u64, seq: u64, name: &str) -> BackupTx {
+    BackupTx {
+        first,
+        last: first,
+        records: vec![
+            constellation_meta::LogRecord::Create {
+                parent: ROOT_INO,
+                name: name.into(),
+                ino: (1 << 40) | seq,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 10,
+            },
+            constellation_meta::LogRecord::Completed {
+                rid: Rid {
+                    node: 2,
+                    incarnation: 1,
+                    seq,
+                },
+            },
+        ],
+        origin: (0, 0),
+    }
+}
+
+/// A real claim writes the pending-gate fact before it adopts the lease
+/// (with the tail epoch its gate re-ships) and the gate's completion clears
+/// it: the fact is level-triggered at the gate's own set and clear sites.
+#[test]
+fn a_claim_writes_the_pending_gate_fact_and_the_completed_gate_clears_it() {
+    let (mut h, marker) = claim_up_to_the_marker(&[tail_row(1, 11, "carried")]);
+    let gate = h.core.lease.gate.expect("the claim carries no gate");
+    assert_eq!(gate.backup_tail_epoch, Some(1), "the claim names no tail");
+    assert_eq!(
+        h.meta.takeover_gate_pending().expect("read the fact"),
+        Some(gate_fact(gate.epoch, Some(1))),
+        "the claim wrote no fact before it adopted the lease"
+    );
+    let acts = h.step(Event::S3 {
+        op: marker,
+        result: S3Result::SegmentPut(Ok(())),
+    });
+    let d = drive_job_from(&mut h, acts);
     assert!(
-        carried.is_some_and(|g| g.epoch == 1 && g.takeover && !g.marker_shipped && !g.shippable),
-        "the re-hold dropped the pending gate: {carried:?}"
+        h.core.lease.gate.is_none(),
+        "the gate did not complete: {d}"
     );
-    assert!(c.node(1).core.lease.fenced(), "the re-held tenure is open");
+    assert_eq!(
+        h.meta.takeover_gate_pending().expect("read the fact"),
+        None,
+        "the completed gate left its fact"
+    );
+}
+
+/// The S3 requests of a job answered as an empty, healthy store would,
+/// until it asks for nothing more.
+fn drive_job_from(h: &mut Harness, mut acts: Vec<Action>) -> String {
+    let mut seen = String::new();
+    for _ in 0..40 {
+        let Some((op, req)) = s3_ops(&acts)
+            .into_iter()
+            .find(|(_, r)| !matches!(r, S3Op::HeartbeatRead))
+            .map(|(o, r)| (o, r.clone()))
+        else {
+            break;
+        };
+        seen.push_str(&format!("{req:?};"));
+        let result = match req {
+            S3Op::SegmentPut { .. } => S3Result::SegmentPut(Ok(())),
+            S3Op::LeaseSwap { .. } => S3Result::LeasePut(Ok(tag())),
+            S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+            S3Op::InboxDrain { .. } => S3Result::InboxDrain(Ok(Vec::new())),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            other => panic!("unexpected S3 op: {other:?}"),
+        };
+        acts = h.step(Event::S3 { op, result });
+    }
+    seen
+}
+
+/// S1, the re-claim's equivalence end to end, with a real tail: a claim of
+/// a predecessor's lease with a stored backup tail whose marker PUT fails
+/// (gate pending), an epoch that closes and carries the lease again (held
+/// fenced, a settle of a tail row held), and a second close; the re-claim
+/// then re-ships the same tail (the same `backup_tail_epoch`), the tail's
+/// rows are executed (none skipped as done, none lost: `reclaim_gate_lost_
+/// tail` 0), and the settle held meanwhile is answered from the dedup, not
+/// refused. In-memory state the first setup consumed (`abandoned_claim`,
+/// `fetched`, the permit) is not rebuilt: as after a crash inside the gate.
+#[test]
+fn a_re_claim_after_a_fenced_hold_re_ships_the_same_tail() {
+    let (mut h, marker) = claim_up_to_the_marker(&[tail_row(1, 11, "carried")]);
+    let first = h.core.lease.gate.expect("no gate");
+    // The marker PUT fails: the gate stays pending (S3 cut).
+    let _ = h.step(Event::S3 {
+        op: marker,
+        result: S3Result::SegmentPut(Err(crate::event::CasFailure::Failed("cut".into()))),
+    });
+    assert_eq!(
+        h.core.lease.gate,
+        Some(first),
+        "the gate did not stay pending"
+    );
+    assert!(
+        h.core.bk.sealed >= 1 || h.core.bk.role.is_some(),
+        "the claim kept no role (the test is vacuous)"
+    );
+    let lease = h.core.lease.held.as_ref().expect("no lease").0.clone();
+    let mut c = Cluster::new(&[1, 2]);
+    c.hs[0] = h;
+    c.key = carrier_of(&lease);
+    // The continuation epoch carries the claim: held with the real gate.
+    let acts = c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held(), "the epoch was not held");
+    assert_eq!(c.node(1).core.lease.gate, Some(first));
+    drop(acts);
+    // It closes, and carries the same lease again: held fenced.
+    close_the_epoch(&mut c, 1);
+    c.report(1, false, false, false);
+    c.report(1, true, true, false);
+    assert!(c.node(1).core.lease.epoch_held(), "not re-held");
+    assert_eq!(c.node(1).core.stats.epoch_rehold_gate_carried, 1);
+    assert_fenced_and_quiet(&mut c, 1, 110, "the re-hold");
+    // A settle of a row of the tail waits: held, not refused for good.
+    let rid = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 11,
+    };
+    let op = c.node(1).create("carried");
+    let before = c.node(1).core.stats.settles_refused;
+    c.node(1).step(forward(120, rid, op.clone(), true));
+    assert_eq!(c.node(1).core.stats.settles_refused, before);
+    // The second close, then the re-claim of the same lease (its flush's
+    // re-claim reads the lease first).
+    let out = c.report(1, false, false, false);
+    assert!(c.node(1).core.lease.held.is_none(), "the close let go");
+    let h = c.node(1);
+    let mut out = out;
+    if !s3_ops(&out)
+        .iter()
+        .any(|(_, r)| matches!(r, S3Op::LeaseGet))
+    {
+        h.core.enqueue_job(
+            h.clk(),
+            crate::core::jobs::JobReq::Acquire {
+                reason: "test",
+                ask_handoff: false,
+            },
+            &h.meta,
+            &mut out,
+        );
+    }
+    let mut own = lease.clone();
+    own.expires_unix_ms = h.now.0 + 5_000;
+    // (A round of the closed epoch, its S3 request never answered by this
+    // test's close: it ends, as a cut S3 ends it.)
+    h.core.job = None;
+    h.core.queued_jobs.clear();
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    let mut acts = out;
+    // (The tail read, the gap check, the CAS, as for any claim.)
+    let mut puts = 0;
+    let mut idle = 0;
+    let mut seen = String::new();
+    for _ in 0..120 {
+        if let Some(op) = acts.iter().find_map(|a| match a {
+            Action::UploadDirtyChunks { op, .. } => Some(*op),
+            _ => None,
+        }) {
+            acts = h.step(Event::UploadsDone {
+                op,
+                result: UploadResult::Done { held: 0 },
+            });
+            continue;
+        }
+        let Some((op, req)) = s3_ops(&acts)
+            .into_iter()
+            .find(|(_, r)| !matches!(r, S3Op::HeartbeatRead))
+            .map(|(o, r)| (o, r.clone()))
+        else {
+            // (A round in flight, or the queued re-claim not started yet.)
+            idle += 1;
+            if idle > 40 || (puts == 1 && h.core.lease.gate.is_none()) {
+                break;
+            }
+            h.advance(300);
+            acts = poll_if_armed(h);
+            continue;
+        };
+        seen.push_str(&format!(
+            "{};",
+            format!("{req:?}").split(' ').next().unwrap_or("")
+        ));
+        let result = match req {
+            S3Op::SegmentPut { .. } => {
+                puts += 1;
+                // The re-claim's gate carries the same tail.
+                let g = h.core.lease.gate.expect("no gate at the marker");
+                assert_eq!(
+                    g.backup_tail_epoch, first.backup_tail_epoch,
+                    "the re-claim's gate lost the tail"
+                );
+                assert!(!g.fence_only && g.takeover, "{g:?}");
+                S3Result::SegmentPut(Ok(()))
+            }
+            S3Op::LeaseSwap { .. } => S3Result::LeasePut(Ok(tag())),
+            S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+            S3Op::InboxDrain { .. } => S3Result::InboxDrain(Ok(Vec::new())),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            S3Op::LeaseGet => {
+                let body = h
+                    .core
+                    .lease
+                    .held
+                    .as_ref()
+                    .map_or(own.clone(), |(l, _)| l.clone());
+                S3Result::LeaseGet(Ok(Some((body, tag()))))
+            }
+            other => panic!("unexpected S3 op: {other:?}"),
+        };
+        acts = h.step(Event::S3 { op, result });
+    }
+    assert_eq!(
+        puts, 1,
+        "the re-claim shipped no marker of its own: {seen} job {:?} gate {:?} held {} stats takeovers {}",
+        h.core.job(),
+        h.core.lease.gate,
+        h.core.lease.held.is_some(),
+        h.core.stats.takeovers
+    );
+    assert!(
+        h.core.lease.gate.is_none(),
+        "the re-claim's gate did not complete"
+    );
+    assert_eq!(h.core.stats.reclaim_gate_lost_tail, 0);
+    assert_eq!(
+        h.core.stats.tail_done_skipped, 0,
+        "tail rows skipped as done"
+    );
+    assert_eq!(h.core.stats.tail_abandoned_over_executed, 0);
+    assert!(
+        matches!(
+            h.meta.completed_outcome(rid).expect("read the outcome"),
+            Some(constellation_meta::CompletedOutcome::Executed { .. })
+        ),
+        "the tail's row was not executed by the re-claim's gate"
+    );
+    assert!(h
+        .meta
+        .lookup(ROOT_INO, "carried")
+        .expect("lookup")
+        .is_some());
+    assert_eq!(h.meta.takeover_gate_pending().expect("read the fact"), None);
+    // The held settle, asked again, is answered from the dedup.
+    let out = h.step(forward(121, rid, op, true));
+    let refused = h.core.stats.settles_refused;
+    assert_eq!(refused, 0, "the settle was refused for good: {out:?}");
+}
+
+/// A restored, fenced hold of node 1.
+fn restored_fenced() -> Cluster {
+    let mut c = Cluster::new(&[1, 2]);
+    pend(c.node(1), 1);
+    c.restart(1);
+    c.report(1, true, true, false);
+    assert!(
+        c.node(1).core.lease.gate.is_some_and(|g| g.fence_only),
+        "not restored fenced (the test is vacuous)"
+    );
+    c
+}
+
+/// An inbox drain that lands on a fence-only gate runs nothing: the drain is
+/// a step of the gate's journal work, which cannot run inside an epoch (it
+/// would execute older epochs' batches before the tail is back).
+#[test]
+fn a_drain_landing_on_a_fence_only_gate_runs_nothing() {
+    let mut c = restored_fenced();
+    let h = c.node(1);
+    let now = h.clk();
+    h.core.gate_drain = Some((1, OpId(77), now.wait));
+    let mut out = Vec::new();
+    h.core.on_gate_drain(
+        now,
+        1,
+        OpId(77),
+        S3Result::InboxDrain(Ok(Vec::new())),
+        &h.meta,
+        &mut out,
+    );
+    assert!(
+        h.core.lease.gate.is_some_and(|g| !g.drained),
+        "the drain ran under the fence"
+    );
+}
+
+/// A marker PUT's landing is no step of a fence-only gate: no bookkeeping,
+/// nothing announced, the sequence untouched.
+#[test]
+fn a_marker_landing_on_a_fence_only_gate_changes_nothing() {
+    let mut c = restored_fenced();
+    let h = c.node(1);
+    let (now, next) = (h.clk(), h.core.ship.next_seq);
+    let mut out = Vec::new();
+    h.core
+        .marker_landed(now, next, &h.meta, &mut out)
+        .expect("marker_landed");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(h.core.ship.next_seq, next);
+    assert!(h.core.lease.gate.is_some_and(|g| !g.marker_shipped));
+}
+
+/// A marker asked of a fence-only gate (a retry of the first epoch's gate,
+/// in flight when the lease was held again) ships nothing and ends its job
+/// rather than holding the slot.
+#[test]
+fn a_marker_for_a_fence_only_gate_ships_nothing_and_ends_its_job() {
+    let mut c = restored_fenced();
+    let h = c.node(1);
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    let (now, mut out) = (h.clk(), Vec::new());
+    h.core.issue_marker(now, 0, &h.meta, &mut out);
+    assert!(
+        out.iter().all(|a| !matches!(
+            a,
+            Action::S3 {
+                req: S3Op::SegmentPut { .. },
+                ..
+            }
+        )),
+        "a marker shipped for a fence-only gate: {out:?}"
+    );
+    assert!(h.core.job().is_none(), "the job holds the slot");
+    assert!(h.core.lease.gate.is_some_and(|g| g.fence_only));
+}
+
+/// The ungated-execution tripwire fires on a hold whose lease's gate is
+/// owed and which has none in force, counts, and is silent when the gate is
+/// there or nothing is owed (`debug_assert` panics in debug builds, after
+/// the counter).
+#[test]
+fn the_ungated_execution_tripwire_counts_only_an_owed_gate_in_force_of_none() {
+    let mut c = restored_fenced();
+    let fire = |h: &mut Harness| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.core.tripwire_ungated_exec(&h.meta)
+        }));
+    };
+    let h = c.node(1);
+    fire(h);
+    assert_eq!(
+        h.core.stats.ungated_exec_on_gated_hold, 0,
+        "fired under a gate"
+    );
+    h.core.lease.gate = None;
+    fire(h);
+    assert_eq!(h.core.stats.ungated_exec_on_gated_hold, 1, "did not fire");
+    h.meta
+        .persist_takeover_gate_pending(None)
+        .expect("clear the fact");
+    // (This process is the fact's only writer: the cached view is dropped
+    // for the edit made behind its back.)
+    h.core.bk.gate_fact_cache = crate::core::backup::GateFactCache::Unknown;
+    fire(h);
+    assert_eq!(
+        h.core.stats.ungated_exec_on_gated_hold, 1,
+        "fired with nothing owed"
+    );
+}
+
+/// F-b as a tripwire: a settle about to be refused for good while this node
+/// holds the rid's row in a tail it owes, within the tail's contiguous
+/// hold, is counted (the op happened in that tail); a rid with no row, or
+/// whose row lies above the hold, is not.
+#[test]
+fn a_settle_refused_over_a_row_of_an_owed_tail_is_counted() {
+    let rid = |seq| Rid {
+        node: 2,
+        incarnation: 1,
+        seq,
+    };
+    // Rows 1 and 3 (a gap at 2): contiguous through 1.
+    let (mut h, _) = claim_up_to_the_marker(&[tail_row(1, 11, "a"), tail_row(3, 13, "c")]);
+    assert_eq!(
+        Replica::backup_acked(&h.meta, 1),
+        Some(1),
+        "the tail is not as the test needs it"
+    );
+    let op = h.create("x");
+    let refuse = |h: &mut Harness, seq| {
+        let _ = h
+            .core
+            .settle_refusal(rid(seq), Some(&op), crate::core::Asker::Remote, &h.meta);
+        h.core.stats.settle_refused_with_row_in_unshipped_tail
+    };
+    assert_eq!(refuse(&mut h, 99), 0, "a rid with no row was counted");
+    assert_eq!(refuse(&mut h, 13), 0, "a row above the hold was counted");
+    assert_eq!(
+        refuse(&mut h, 11),
+        1,
+        "a row within the hold was not counted"
+    );
+}
+
+/// S1's tripwire: a re-claim whose gate names no tail although the fact of
+/// the gate it follows named one and the tail is still stored is counted.
+#[test]
+fn a_re_claim_that_lost_its_tail_is_counted() {
+    // (The tail is stored; the claim finds no role to name it by.)
+    let mut h = Harness::new(1);
+    h.core.cfg.takeover_promise_check = false;
+    assert!(Replica::backup_append(
+        &h.meta,
+        1,
+        &[tail_row(1, 11, "carried")]
+    ));
+    h.meta
+        .persist_takeover_gate_pending(Some(gate_fact(2, Some(1))))
+        .expect("write the fact");
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    let (get, _) = only_s3(&out);
+    let acts = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 1, h.now.0 - 1), tag())))),
+    });
+    let seen = drive_job_from(&mut h, acts);
+    assert!(
+        h.core.stats.takeovers >= 1,
+        "the claim did not land: {seen}"
+    );
+    assert_eq!(h.core.stats.reclaim_gate_lost_tail, 1);
+}
+
+/// A gate that only fences fences, and ships nothing: the view's gates.
+#[test]
+fn a_fence_only_gate_fences_and_nothing_ships() {
+    let cfg = Config::defaults(1, 1);
+    let now = Now::same(5_000_000);
+    let mut h = Harness::new(1);
+    h.hold(1, Some(PendingGate::fence_only(1)));
+    assert!(h.core.lease.fenced());
+    assert_eq!(h.core.lease.new_mutation_epoch(now, &cfg), None);
+    assert_eq!(h.core.lease.ship_epoch(now, &cfg), None);
+    assert_eq!(h.core.lease.journal_ship_epoch(now, &cfg), None);
 }

@@ -61,7 +61,7 @@ use super::{Core, HoldRecord, Reclaim, S3For, Timer};
 use crate::action::{Action, S3Op};
 use crate::event::{Carrier, PeerMsg, S3Result};
 use crate::ids::{Epoch, HonourMs, NodeId, Now, OpId, TimerId, WaitMs};
-use crate::replica::Replica;
+use crate::replica::{GateFact, Replica};
 use constellation_store_s3::heartbeat::{
     effective_slack, takeover_check, Evidence, Promise, PromiseConfig, PROMISE_TTL_LEASE_DIVISOR,
 };
@@ -1396,7 +1396,171 @@ impl Core {
         self.epoch_tenure_resumed(carried, true, replica);
         self.settle_owed_move(replica);
         self.lease.adopt_epoch_hold(now, epoch);
+        // Brehold: a hold of a lease whose takeover gate is still owed comes
+        // fenced, whichever way it comes (a re-hold after a close, a
+        // restart, a late adoption). A gate the lease already carries (the
+        // first epoch of the tenure) is kept as it is.
+        if self.lease.gate.is_none() {
+            if let Some(lease_epoch) = self.own_hold_lease_epoch() {
+                if self.takeover_gate_owed(lease_epoch, replica) {
+                    self.lease.gate = Some(super::lease::PendingGate::fence_only(lease_epoch));
+                    self.stats.epoch_holds_fenced += 1;
+                    tracing::info!(
+                        node = self.cfg.node_id,
+                        epoch = lease_epoch,
+                        hold = epoch,
+                        "holding the epoch fenced: the takeover gate of this node's lease did not complete"
+                    );
+                }
+            }
+        }
         replica.set_holder_epoch(self.lease.epoch_hold().unwrap_or(0));
+    }
+
+    /// The epoch of this node's own lease that an epoch hold being adopted
+    /// stands on: the carried lease's, or (no activation seen yet) the
+    /// persisted hold record's key. `None`: the hold is not of this node's
+    /// own lease (a transferee's).
+    fn own_hold_lease_epoch(&self) -> Option<Epoch> {
+        let me = self.cfg.node_id;
+        match self.pr.carried {
+            Some(c) => (c.node == me).then_some(c.epoch),
+            None => self
+                .hold_record()
+                .map(|r| r.key())
+                .filter(|k| k.node == me)
+                .map(|k| k.epoch),
+        }
+    }
+
+    /// Brehold: whether this node's own lease at `lease_epoch` has a takeover
+    /// gate that did not complete (the durable fact). An unreadable fact is
+    /// owed: fail closed.
+    pub(crate) fn takeover_gate_owed(&self, lease_epoch: Epoch, replica: &dyn Replica) -> bool {
+        if self.bk.gate_fact_clear_failed == Some(lease_epoch) {
+            return false;
+        }
+        match replica.takeover_gate_pending() {
+            Ok(fact) => fact.is_some_and(|f| f.epoch == lease_epoch),
+            Err(error) => {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    epoch = lease_epoch,
+                    %error,
+                    "the takeover gate fact is unreadable: the hold is fenced"
+                );
+                true
+            }
+        }
+    }
+
+    /// Brehold: the gate a hold of this node's own lease at `lease_epoch`
+    /// starts with while its takeover gate is owed (`None`: nothing owed).
+    pub(crate) fn owed_gate_fence(
+        &self,
+        lease_epoch: Epoch,
+        replica: &dyn Replica,
+    ) -> Option<super::lease::PendingGate> {
+        self.takeover_gate_owed(lease_epoch, replica)
+            .then(|| super::lease::PendingGate::fence_only(lease_epoch))
+    }
+
+    /// Brehold: write (or clear, `None`) the "takeover gate pending" fact and
+    /// keep the in-memory view in step. Synced before it returns; a failure
+    /// is the caller's to handle and drops the view (the disk may say either).
+    pub(crate) fn gate_fact_write(
+        &mut self,
+        fact: Option<GateFact>,
+        replica: &dyn Replica,
+    ) -> Result<(), constellation_meta::MetaError> {
+        match replica.persist_takeover_gate_pending(fact) {
+            Ok(()) => {
+                self.bk.gate_fact_cache = super::backup::GateFactCache::Known(fact);
+                Ok(())
+            }
+            Err(error) => {
+                self.bk.gate_fact_cache = super::backup::GateFactCache::Unknown;
+                Err(error)
+            }
+        }
+    }
+
+    /// Brehold: the gate completed: the fact goes. A failed clear leaves it
+    /// (a restart holds the lease fenced, the safe side) and is remembered,
+    /// so this process, whose gate did complete, neither fences nor fires
+    /// the tripwire for it. (Two local syncs per claim, the set and this
+    /// clear: claim rate, never a hot path.)
+    pub(crate) fn gate_fact_clear(&mut self, epoch: Epoch, replica: &dyn Replica) {
+        // (Only this gate's own fact: a transferee's gate of an epoch hold
+        // sets none, and another epoch's fact is not this gate's to clear.)
+        match replica.takeover_gate_pending() {
+            Ok(None) => {
+                self.bk.gate_fact_clear_failed = None;
+                self.bk.gate_fact_cache = super::backup::GateFactCache::Known(None);
+                return;
+            }
+            Ok(Some(f)) if f.epoch != epoch => return,
+            // (Its own, or unreadable: cleared below, or the clear fails.)
+            Ok(Some(_)) | Err(_) => {}
+        }
+        match self.gate_fact_write(None, replica) {
+            Ok(()) => self.bk.gate_fact_clear_failed = None,
+            Err(error) => {
+                self.bk.gate_fact_clear_failed = Some(epoch);
+                self.stats.gate_fact_clear_failed += 1;
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    epoch,
+                    %error,
+                    "the takeover gate fact could not be cleared; a restart holds the lease fenced"
+                );
+            }
+        }
+    }
+
+    /// The cached view of the fact, read from the disk once.
+    fn gate_fact_cached(&mut self, replica: &dyn Replica) -> super::backup::GateFactCache {
+        use super::backup::GateFactCache;
+        if self.bk.gate_fact_cache == GateFactCache::Unknown {
+            self.bk.gate_fact_cache = match replica.takeover_gate_pending() {
+                Ok(fact) => GateFactCache::Known(fact),
+                Err(error) => {
+                    tracing::warn!(node = self.cfg.node_id, %error, "the takeover gate fact is unreadable");
+                    GateFactCache::Unreadable
+                }
+            };
+        }
+        self.bk.gate_fact_cache
+    }
+
+    /// Brehold tripwire: a settle or an execution on an epoch hold of a
+    /// lease whose takeover gate is owed, with no gate in force. Must stay 0
+    /// (`ungated_exec_on_gated_hold`); behaviour is unchanged.
+    pub(crate) fn tripwire_ungated_exec(&mut self, replica: &dyn Replica) {
+        use super::backup::GateFactCache;
+        if !self.lease.epoch_held() || self.lease.gate.is_some() {
+            return;
+        }
+        let Some(lease_epoch) = self.own_hold_lease_epoch() else {
+            return;
+        };
+        if self.bk.gate_fact_clear_failed == Some(lease_epoch) {
+            return;
+        }
+        // (The cached view: this runs per op while an epoch is held.)
+        let owed = match self.gate_fact_cached(replica) {
+            GateFactCache::Known(fact) => fact.is_some_and(|f| f.epoch == lease_epoch),
+            GateFactCache::Unreadable | GateFactCache::Unknown => true,
+        };
+        if owed {
+            self.stats.ungated_exec_on_gated_hold += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch = lease_epoch,
+                "settled or executed on an epoch hold whose takeover gate is owed"
+            );
+            debug_assert!(false, "ungated execution on a gated epoch hold");
+        }
     }
 
     /// The epoch a hold this node takes over P2P journals under: the
@@ -1487,6 +1651,9 @@ impl Core {
         );
         self.skip_ship = true;
         self.adopt_epoch_hold_in_memory(now, at, replica);
+        if self.lease.gate.is_some_and(|g| g.fence_only) {
+            self.stats.epoch_restore_fenced += 1;
+        }
     }
 
     /// The activation's resolution says this node's claim is stale.

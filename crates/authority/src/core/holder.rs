@@ -1426,6 +1426,7 @@ impl Core {
             return (outcome, None);
         }
         self.audit_root_path_execution(op, replica);
+        self.tripwire_ungated_exec(replica);
         tracing::debug!(
             node = self.cfg.node_id,
             ?rid,
@@ -1595,10 +1596,14 @@ impl Core {
             ?rid,
             "settle: no outcome here; refused for good"
         );
+        self.tripwire_ungated_exec(replica);
         let committed = super::Asker::Remote;
         // (`ABANDONED_CODE`, or the dropped code of a settle that
         // `repair drop-held`'s refused entry sends: `client::settle_code`.)
         let code = super::client::settle_code(rid, op);
+        if code == super::client::ABANDONED_CODE {
+            self.tripwire_settle_with_row_in_tail(rid, replica);
+        }
         // ADR-58 C1: an `ABANDONED` refusal says "this op did not happen",
         // not "this state produced an errno": it observes no keys, so the
         // ship plan never holds it behind a held transaction.

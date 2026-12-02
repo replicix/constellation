@@ -2791,6 +2791,45 @@ pub struct Stats {
     /// close let go, claimed while its re-claim was pending: held again
     /// (`epoch_closed_claim`).
     pub epoch_closed_leases_reheld: u64,
+    // ---- Brehold: the takeover gate of a lease that an epoch holds again ----
+    /// Epoch holds adopted fenced by the durable fact
+    /// (`Replica::takeover_gate_pending`) while the lease carried no gate
+    /// (a restore, a late adoption, a retry after the gate was lost). A
+    /// closed-carried re-hold takes the fence with its lease instead.
+    pub epoch_holds_fenced: u64,
+    /// Closed-carried re-holds that came back fenced by the pending gate
+    /// (counted once the `Held` record was written; the path ran).
+    pub epoch_rehold_gate_carried: u64,
+    /// Restarted hold owners that re-adopted the persisted hold fenced.
+    pub epoch_restore_fenced: u64,
+    /// Late adoptions (restart before the hold was recorded) that came fenced.
+    pub epoch_adopt_late_fenced: u64,
+    /// The pending-gate fact could not be written / cleared.
+    /// The fact could not be written at a claim that landed: the lease is
+    /// not adopted (the M4 claim re-gates it).
+    pub gate_fact_write_failed: u64,
+    /// The fact could not be cleared when its gate completed.
+    pub gate_fact_clear_failed: u64,
+    /// Tripwire (must stay 0; the sim fails a seed that has one): a settle or
+    /// an execution on an epoch hold whose lease's takeover gate is owed,
+    /// with no gate in force.
+    pub ungated_exec_on_gated_hold: u64,
+    /// Tripwire (must stay 0): a settle refused for good while this node
+    /// holds the rid's row in a tail it still owes (its role's or its claim's
+    /// tails, within what is held contiguously). Behaviour is unchanged.
+    pub settle_refused_with_row_in_unshipped_tail: u64,
+    /// Tripwire (must stay 0): a re-claim whose gate carries no tail epoch
+    /// although the fenced hold it follows named one and the tail is still
+    /// stored.
+    pub reclaim_gate_lost_tail: u64,
+    /// Tail rows skipped for an outcome here that is a refusal (a repair
+    /// drop's, or an `Abandoned` one), of `tail_done_skipped`.
+    pub tail_done_refused_skipped: u64,
+    /// Tripwire (must stay 0; every sim configuration fails a seed that has
+    /// one): a tail row that executed, skipped because its rid already has an
+    /// `Abandoned` refusal here: the op both happened and was refused for
+    /// good.
+    pub tail_abandoned_over_executed: u64,
     // ---- FX-5: the epoch hold's transfer numbers (`hold.rs`); one counter
     // per cause, counted after the write succeeded or at the decision ----
     /// Gives declined because the in-memory hold and its record disagree
@@ -5377,7 +5416,12 @@ impl Core {
                 // wrote its mark is not known here, so it is its own.
                 self.ack.mark_own = lease.granted_delegations;
                 self.ack.mark_inherited = false;
-                self.lease.adopt(now, lease, tag, None);
+                // Brehold: not an open lease unless its takeover gate had
+                // completed: a gate pending at the close (the durable fact
+                // names this lease's epoch) comes back as a fence, and the
+                // re-claim after this epoch's close redoes the gate's work.
+                let gate = self.owed_gate_fence(lease.epoch, replica);
+                self.lease.adopt(now, lease, tag, gate);
                 self.sync_cfg_spans(replica);
             }
             self.skip_ship = true;
@@ -5529,6 +5573,9 @@ impl Core {
                 self.skip_ship = true;
                 if self.adopt_epoch_hold(now, c.epoch, Adopt::Fresh, replica) {
                     self.stats.epoch_holds_adopted_late += 1;
+                    if self.lease.gate.is_some_and(|g| g.fence_only) {
+                        self.stats.epoch_adopt_late_fenced += 1;
+                    }
                 }
             }
         }

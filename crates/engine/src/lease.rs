@@ -526,6 +526,7 @@ mod tests {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         view.mirror(&state, Now::same(now.0), &cfg, false);
         assert!(view.gate_pending());

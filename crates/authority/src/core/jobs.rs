@@ -21,7 +21,7 @@ use crate::event::{
     SegmentRunFailure, UploadResult,
 };
 use crate::ids::{Epoch, NodeId, Now, OpId, Seq, WaitMs};
-use crate::replica::Replica;
+use crate::replica::{GateFact, Replica};
 use crate::segment;
 use constellation_fs_core::Ino;
 use constellation_meta::{JournalPos, LogRecord};
@@ -1129,7 +1129,7 @@ impl Core {
                 )
             }) {
                 if let Some(gate) = self.lease.gate.as_mut() {
-                    if gate.epoch == seg.epoch {
+                    if gate.epoch == seg.epoch && !gate.fence_only {
                         gate.marker_shipped = true;
                     }
                 }
@@ -1685,6 +1685,19 @@ impl Core {
         let Some(gate) = self.lease.gate else {
             return;
         };
+        if gate.fence_only {
+            // Never driven: the re-claim after the epoch's close ships the
+            // marker of a gate of its own. A job that got here (a marker
+            // retry of the first epoch's gate, still in flight when the
+            // lease was held again) ends as one whose gate was voided does
+            // (`TailThen::Marker`).
+            match self.job.as_ref().map(|j| j.kind()) {
+                Some(JobKind::Acquire) => self.finish_acquire(now, false, replica, out),
+                Some(_) => self.round_tail(now, replica, out),
+                None => {}
+            }
+            return;
+        }
         // Plan 30 §M6: the new tenure's journal position starts here, above
         // every position of the tenure it ends.
         let through = replica.journal_acked_seq().unwrap_or(0);
@@ -1889,7 +1902,11 @@ impl Core {
         if let Some(id) = self.gate_drain_timer.take() {
             self.cancel_timer(id, out);
         }
-        let current = !self.lease.lost && self.lease.gate.is_some_and(|g| g.epoch == epoch);
+        let current = !self.lease.lost
+            && self
+                .lease
+                .gate
+                .is_some_and(|g| g.epoch == epoch && !g.fence_only);
         let ok = match result {
             // Deposed (or the gate gone) while it was read: the gate is
             // void and nothing of the read runs; the batches stay for the
@@ -2039,6 +2056,11 @@ impl Core {
         let Some(gate) = self.lease.gate else {
             return GateStep::Done;
         };
+        if gate.fence_only {
+            // Brehold: a gate that only fences (`PendingGate::fence_only`)
+            // is ended by the epoch's close or a loss, never by a pass.
+            return GateStep::Wait;
+        }
         if !gate.marker_shipped {
             return GateStep::NeedMarker;
         }
@@ -2243,6 +2265,9 @@ impl Core {
             return GateStep::NeedDrain;
         }
         self.lease.gate = None;
+        // (A P2P transferee's gate sets no fact: the clear is guarded by the
+        // epoch, and finds nothing of its own to clear.)
+        self.gate_fact_clear(gate.epoch, replica);
         self.bk.gate_abandoned = None;
         self.bk.gate_names_tail = false;
         self.bk.gate_orphan_proof = None;
@@ -2284,14 +2309,14 @@ impl Core {
         }
     }
 
-    fn marker_landed(
+    pub(super) fn marker_landed(
         &mut self,
         now: Now,
         seq: Seq,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> Result<(), String> {
-        let Some(gate) = self.lease.gate.as_mut() else {
+        let Some(gate) = self.lease.gate.as_mut().filter(|g| !g.fence_only) else {
             return Ok(());
         };
         let epoch = gate.epoch;
@@ -2307,7 +2332,7 @@ impl Core {
                 }),
             )
             .map_err(|e| e.to_string())?;
-        let Some(gate) = self.lease.gate.as_mut() else {
+        let Some(gate) = self.lease.gate.as_mut().filter(|g| !g.fence_only) else {
             return Ok(());
         };
         gate.marker_shipped = true;
@@ -4886,6 +4911,38 @@ impl Core {
                 return;
             }
         }
+        // Brehold: the "takeover gate pending" fact is durable before anything
+        // of this tenure is adopted, held or acknowledged (the Held write, the
+        // activation's claim ack, a restart's restore all read it). A write
+        // that fails ends the attempt as the sealed case above does: the lease
+        // it landed is read as this node's own untracked lease, and the M4
+        // claim that follows re-gates it and writes the fact again. Unfenced
+        // is never the way out: a hold of this lease after a restart would
+        // settle and execute ahead of the tail its gate has yet to re-ship.
+        // (The tail epoch the gate names is added where the gate is built.)
+        let prior_fact = replica.takeover_gate_pending().ok().flatten();
+        let kept_tail = prior_fact
+            .filter(|f| f.epoch == sent.epoch)
+            .and_then(|f| f.tail);
+        if let Err(error) = self.gate_fact_write(
+            Some(GateFact {
+                epoch: sent.epoch,
+                tail: kept_tail,
+            }),
+            replica,
+        ) {
+            self.stats.gate_fact_write_failed += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch = sent.epoch,
+                %error,
+                "the takeover gate fact could not be written: the claim that landed is not adopted"
+            );
+            self.note_acquire_cas_in_doubt(&plan, &sent);
+            self.finish_acquire(now, false, replica, out);
+            return;
+        }
+        self.bk.gate_fact_clear_failed = None;
         // A re-adoption of this node's own kept union that cannot read the
         // union's tails from the store ends here, as a re-adoption that is
         // not adopted (the lease it wrote is read again at the next attempt):
@@ -5208,9 +5265,27 @@ impl Core {
             fast_prev: fast_prev || floor_restart,
             backup_tail_epoch,
             shippable: false,
+            fence_only: false,
         };
         if takeover {
             self.stats.takeovers += 1;
+        }
+        // Brehold: durable before the lease is adopted with the gate pending
+        // (an epoch hold of this lease, here or after a restart, is fenced
+        // until the gate completes: `gate_fact_clear`).
+        self.reclaim_tripwire(&gate, prior_fact, replica);
+        if backup_tail_epoch != kept_tail {
+            // (The fact is durable already; the tail epoch it names only
+            // feeds `reclaim_gate_lost_tail`.)
+            if let Err(error) = self.gate_fact_write(
+                Some(GateFact {
+                    epoch,
+                    tail: backup_tail_epoch,
+                }),
+                replica,
+            ) {
+                tracing::warn!(node = self.cfg.node_id, epoch, %error, "the takeover gate fact's tail epoch could not be updated");
+            }
         }
         self.lease.adopt(now, lease, tag, Some(gate));
         self.lease.resumed_tenure = resumed;
@@ -5245,6 +5320,47 @@ impl Core {
         }
     }
 
+    /// Brehold tripwire: the claim re-claims a lease whose takeover gate was
+    /// owed (the fact the fenced hold left) and named a backup tail, but the
+    /// new gate re-ships none while that tail is still stored. The fenced
+    /// hold's re-claim must rebuild the gate's tail from the stored copies
+    /// (`reclaim_gate_lost_tail`, must stay 0). In-memory state the earlier
+    /// setup consumed (`abandoned_claim`, `fetched`, the permit) is not
+    /// rebuilt: as after a crash inside the gate.
+    fn reclaim_tripwire(
+        &mut self,
+        gate: &PendingGate,
+        prior: Option<GateFact>,
+        replica: &dyn Replica,
+    ) {
+        let Some(GateFact {
+            epoch,
+            tail: Some(tail),
+        }) = prior
+        else {
+            return;
+        };
+        if epoch != gate.epoch
+            || !gate.takeover
+            || gate.backup_tail_epoch.is_some()
+            || !self.bk.gate_tails.is_empty()
+        {
+            return;
+        }
+        if replica
+            .backup_tail(tail)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            self.stats.reclaim_gate_lost_tail += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch,
+                tail,
+                "a re-claim of a lease whose gate owed a tail names none, and the tail is stored"
+            );
+        }
+    }
+
     fn acquire_gate(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         if self.lease.lost {
             // Deposed while the gate's marker or drain was in flight: the
@@ -5261,10 +5377,12 @@ impl Core {
                 self.finish_acquire(now, false, replica, out);
             }
             GateStep::Wait => {
-                tracing::info!(
-                    node = self.cfg.node_id,
-                    "takeover gate waits out the read-delegation quarantine"
-                );
+                if !self.lease.gate.is_some_and(|g| g.fence_only) {
+                    tracing::info!(
+                        node = self.cfg.node_id,
+                        "takeover gate waits out the read-delegation quarantine"
+                    );
+                }
                 self.finish_acquire(now, false, replica, out);
             }
         }
@@ -6968,6 +7086,7 @@ impl Core {
             fast_prev: false,
             backup_tail_epoch: None,
             shippable: false,
+            fence_only: false,
         });
         self.acquire_gate(now, replica, out);
     }

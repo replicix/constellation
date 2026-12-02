@@ -42,7 +42,21 @@ pub(crate) mod hold_faults {
         /// sync after the set failed): the store has what the caller was
         /// told did not happen. One shot: it turns `WRITE` on.
         pub(crate) static WRITE_LANDS: Cell<bool> = const { Cell::new(false) };
+        /// `takeover_gate_pending` fails (unreadable).
+        pub(crate) static GATE_READ: Cell<bool> = const { Cell::new(false) };
+        /// `persist_takeover_gate_pending` fails.
+        pub(crate) static GATE_WRITE: Cell<bool> = const { Cell::new(false) };
     }
+}
+
+/// Brehold: the durable fact "this node's takeover gate has not completed"
+/// ([`Replica::takeover_gate_pending`]): the lease epoch of the claim, and
+/// the epoch of the predecessor's backup tail its gate was to re-ship (what a
+/// re-claim after a fenced hold must name again, `Core::acquire_won`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateFact {
+    pub epoch: Epoch,
+    pub tail: Option<Epoch>,
 }
 
 /// What applying a foreign segment did (`Meta::apply_segment`).
@@ -1114,6 +1128,15 @@ pub trait Replica {
         &self,
         marker: Option<(Epoch, &[constellation_meta::LogRecord])>,
     ) -> Result<(), MetaError>;
+    /// Brehold: the lease epoch of this node's own claim whose takeover gate
+    /// has not completed (`local["takeover_gate_pending"]`): written (and
+    /// synced) before the claim's lease is adopted and cleared when the gate
+    /// completes. A node that holds an epoch (a re-hold after a close, a
+    /// restart, a late adoption) of a lease at that epoch holds it fenced:
+    /// the gate's journal work did not finish, and nothing may settle or
+    /// execute before it does. `Err`: unreadable; callers fail closed.
+    fn takeover_gate_pending(&self) -> Result<Option<GateFact>, MetaError>;
+    fn persist_takeover_gate_pending(&self, fact: Option<GateFact>) -> Result<(), MetaError>;
 }
 
 impl Replica for Meta {
@@ -2714,6 +2737,52 @@ impl Replica for Meta {
         };
         Meta::kv_set_durable(self, "gate_marker", &v)
     }
+
+    fn takeover_gate_pending(&self) -> Result<Option<GateFact>, MetaError> {
+        #[cfg(test)]
+        if hold_faults::GATE_READ.with(std::cell::Cell::get) {
+            return Err(MetaError::Invalid(
+                "injected takeover gate fact read fault".into(),
+            ));
+        }
+        match Meta::kv_get(self, "takeover_gate_pending")? {
+            None => Ok(None),
+            Some(v) if v.is_empty() => Ok(None),
+            Some(v) => {
+                let bad =
+                    || MetaError::Invalid(format!("takeover_gate_pending is not a fact: {v:?}"));
+                let (epoch, tail) = match v.split_once(':') {
+                    Some((e, t)) => (e, Some(t)),
+                    None => (v.as_str(), None),
+                };
+                Ok(Some(GateFact {
+                    epoch: epoch.parse().map_err(|_| bad())?,
+                    tail: match tail {
+                        Some(t) => Some(t.parse().map_err(|_| bad())?),
+                        None => None,
+                    },
+                }))
+            }
+        }
+    }
+
+    fn persist_takeover_gate_pending(&self, fact: Option<GateFact>) -> Result<(), MetaError> {
+        #[cfg(test)]
+        if hold_faults::GATE_WRITE.with(std::cell::Cell::get) {
+            return Err(MetaError::Invalid(
+                "injected takeover gate fact write fault".into(),
+            ));
+        }
+        let v = match fact {
+            None => String::new(),
+            Some(GateFact { epoch, tail: None }) => epoch.to_string(),
+            Some(GateFact {
+                epoch,
+                tail: Some(t),
+            }) => format!("{epoch}:{t}"),
+        };
+        Meta::kv_set_durable(self, "takeover_gate_pending", &v)
+    }
 }
 
 #[cfg(test)]
@@ -2802,5 +2871,35 @@ mod tests {
         assert!(!meta.session().is_voided(g), "not voided yet");
         assert!(Replica::deps_lost(&meta, &deps));
         assert!(meta.session().is_voided(g));
+    }
+
+    /// Brehold: the pending-gate fact round-trips, clears, and a value that
+    /// is not a fact is an error (callers fail closed), not "none".
+    #[test]
+    fn the_takeover_gate_fact_round_trips_and_a_malformed_one_is_unreadable() {
+        let meta = Meta::open_in_memory().unwrap();
+        assert_eq!(Replica::takeover_gate_pending(&meta).unwrap(), None);
+        for fact in [
+            GateFact {
+                epoch: 7,
+                tail: None,
+            },
+            GateFact {
+                epoch: 7,
+                tail: Some(6),
+            },
+        ] {
+            Replica::persist_takeover_gate_pending(&meta, Some(fact)).unwrap();
+            assert_eq!(Replica::takeover_gate_pending(&meta).unwrap(), Some(fact));
+        }
+        Replica::persist_takeover_gate_pending(&meta, None).unwrap();
+        assert_eq!(Replica::takeover_gate_pending(&meta).unwrap(), None);
+        for bad in ["x", "7:", "7:y", ":3"] {
+            meta.kv_set("takeover_gate_pending", bad).unwrap();
+            assert!(
+                Replica::takeover_gate_pending(&meta).is_err(),
+                "{bad:?} read as a fact"
+            );
+        }
     }
 }

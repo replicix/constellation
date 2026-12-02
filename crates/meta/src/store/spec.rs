@@ -937,6 +937,11 @@ pub struct BeyondGapTx {
     pub held: bool,
 }
 
+/// The code a settled op's refusal is journaled under (`Refused { rid,
+/// ABANDONED_CODE }`): `ECANCELED`, which no mutation refuses with
+/// otherwise (the authority's `ABANDONED_CODE` is this).
+pub const ABANDONED_CODE: constellation_types::Code = constellation_types::Code::Canceled;
+
 /// What [`Meta::reship_at_takeover`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReshipReport {
@@ -993,6 +998,16 @@ pub struct ReshipReport {
     /// carried the effect under another identity. Not a normal sight (the
     /// sim fails a seed for it under strict identity).
     pub tail_done: usize,
+    /// Of `tail_done`: the outcome the rid has here is a refusal (a repair
+    /// drop's, or an `Abandoned` settle's), not an execution.
+    pub tail_done_refused: usize,
+    /// Of `tail_done_refused`: the tail row executed (it carries the rid's
+    /// `Completed`) and the refusal here is `ABANDONED_CODE`: the op both
+    /// happened and was refused for good, a settle answered ahead of the
+    /// tail's re-ship. A refusal over an executed row by a repair drop
+    /// (`DropHeld`, ADR-59 part B) is designed and not counted here. The
+    /// sim fails a seed that has one.
+    pub tail_abandoned_over_executed: usize,
     /// ADR-51: transactions whose identity an earlier epoch's tail of the
     /// same takeover re-journaled already (a later epoch's union carries the
     /// re-ship of an earlier one's rows), skipped. Normal, and no outcome of
@@ -7460,12 +7475,11 @@ impl Meta {
                 // Any outcome of the rid here is done (ADR-59 part B, MUST-B2):
                 // a `Refused` one is the drop's, and a row journaled before it
                 // must not land as `Completed` after its own refusal.
-                let done = match rid.or(refused) {
-                    Some(rid) => {
-                        crate::store::inbox::completed_outcome_tx(&tx, self, rid)?.is_some()
-                    }
-                    None => false,
+                let existing = match rid.or(refused) {
+                    Some(rid) => crate::store::inbox::completed_outcome_tx(&tx, self, rid)?,
+                    None => None,
                 };
+                let done = existing.is_some();
                 // The row is this node's own journal row, still unshipped
                 // (a root's append of a delegate's row stays through the
                 // node's own takeover, unless it follows a re-journaled own
@@ -7541,6 +7555,20 @@ impl Meta {
                         "a row of the sealed tail already has an outcome here; not re-shipped"
                     );
                     report.tail_done += 1;
+                    if let Some(crate::store::inbox::CompletedOutcome::Refused { code }) = existing
+                    {
+                        report.tail_done_refused += 1;
+                        if rid.is_some() && code == ABANDONED_CODE {
+                            tracing::error!(
+                                epoch = t.epoch,
+                                first = bt.first,
+                                rid = ?rid,
+                                "a row of the sealed tail executed, and its rid was refused \
+                                 Abandoned here: a settle was answered ahead of the tail"
+                            );
+                            report.tail_abandoned_over_executed += 1;
+                        }
+                    }
                     continue;
                 }
                 // Plan 43 C1-4 (D10): the transaction's identity travels with

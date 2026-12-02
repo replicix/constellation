@@ -73518,3 +73518,39 @@ Measurement (two daemons with FUSE, fio randread with one outstanding read per j
 B is 0-4% below base on tmpfs (4 MiB x16 -3.8%, 16 MiB x16 -4.2%, with overlapping min-max ranges); C is above base in every cell, p99 completion latency lower, no S3 GETs in any tmpfs cell. Transport only (no daemon), round 1: base 806-938 MiB/s at 4 MiB, C 1592-1756 (x4/x16); a Ping RPC every 5 ms on the control connection during 4 MiB chunk load had p99 2.1 ms (x4) and 10.7 ms (x16) on base, A and B, and 0.8 ms (x4) and 0.9 ms (x16) with lanes.
 
 Out of scope, seen in passing (TRIAGE): while a continuation epoch is open `serve_chunk` serves dirty chunks to any enrolled key, not only to members; `settle` ignores the error of the cache insert (`let _ =`).
+
+## Brehold: a closed-carried re-hold, a restore and a late adoption keep a takeover gate that did not complete (2026-12-02)
+
+Fault (pre-existing, `flex-tight*` lr seeds 136 and 1350 on main): a tenure whose takeover gate was pending when its continuation epoch closed (its marker PUT failed in an S3 cut) was held again by the next activation (`ClosedCarried`) with no gate. The re-held tenure settled rids of the tail it had not re-shipped `Abandoned`, executed forwarded ops ahead of it, and the re-claim's gate then counted the refusals as done and skipped the executed rows (`tail_done`): an acknowledged op ordered after one invoked after it returned (136), an op answered in doubt landing late (1350).
+
+Fix:
+- One durable fact, `local["takeover_gate_pending"]` (`Replica::takeover_gate_pending`, a `GateFact`: the claim's lease epoch and the epoch of the backup tail its gate re-ships). Written and synced in `acquire_won` before the lease is adopted with the gate, cleared in `complete_gate` once the gate is done. A failed write at the claim ends the attempt before anything is adopted (the lease that landed is read as this node's own untracked lease and the M4 claim re-gates it): the fact is durable before any adopt, `Held` write or claim ack. A failed clear leaves the fact (a restart holds fenced) and is remembered so this process neither fences nor fires the tripwire. An unreadable fact is a pending gate (fail closed). The hold record format is unchanged.
+- Every way a node comes to hold an epoch (`adopt_epoch_hold_in_memory`: the closed-carried re-hold, the carried adoption, a restart's restore, a late adoption) consults the fact against its own carried lease's epoch and, with no gate in force, installs `PendingGate::fence_only`. That gate is a distinct state the gate machinery never drives: `complete_gate` waits, `issue_marker` ships nothing and ends its job, a landing marker or inbox drain changes nothing; only the epoch's close, a loss or the re-claim ends it. The re-claim after the close is the M4 takeover claim and redoes marker, strand and tail through a fresh gate. The fact is level-triggered, so a gate that completed in the re-held epoch leaves no fence at the next re-hold.
+- A fenced epoch hold keeps answering a forward `Busy`: answering `Held` (as A-1 does) was tried and raised client errors in 6 of 14 liveness cells (forwards that kept waiting ended `Abandoned`), so it is not part of the fix.
+- Tripwires, no behaviour: `ungated_exec_on_gated_hold` (a settle or execution on a hold whose gate is owed, none in force), `settle_refused_with_row_in_unshipped_tail` (an `Abandoned` settle over a row held within an owed tail's contiguous hold), `reclaim_gate_lost_tail` (a re-claim of an owed gate names no tail although the fact named one and it is stored). The sim fails a seed that has one.
+- Oracle tightening: `ReshipReport` splits `tail_done` (`tail_done_refused`, `tail_abandoned_over_executed`); a tail row that executed, skipped because its rid already has an `ABANDONED_CODE` refusal, fails every configuration. A refusal over an executed row by a repair drop is designed and is not counted.
+- Counters: `epoch_rehold_gate_carried`, `epoch_restore_fenced`, `epoch_adopt_late_fenced`, `epoch_holds_fenced`, `gate_fact_write_failed`, `gate_fact_clear_failed`, `tail_done_refused_skipped`; the sweeps print `SWEEP-BREHOLD` per seed (those counters, client `EROFS` and `Abandoned` returns).
+- Not covered: the P2P hold-transfer gate of a transferee (`take_epoch_hold`) writes no fact; it completes in the epoch and a gated owner never gives. A refused re-hold (b677's seal guard) leaves no gate behind.
+
+Tests: the directed core tests in `fx5_tests.rs` (carry, failed `Held` write, restore, late adoption, unreadable and foreign fact, completed gate and failed clear, failed fact write, fence-only never driven, crash at each step, the real re-claim with a stored tail), `the_takeover_gate_fact_round_trips_and_a_malformed_one_is_unreadable`, the meta test `a_tail_row_that_executed_over_an_abandoned_refusal_is_the_violation`, and the sim pins `flex_tight_lr_seed_136_*` (four labels), `flex_tight_late_applied_nocut_lr_seed_1350_*` (each asserts `epoch_rehold_gate_carried >= 1`) and seed 1812 (passes on the landed base without reaching the re-hold; a regression pin of the class).
+
+Mutations, each turned red by the named test (the mutation run's raw logs are kept with the job):
+
+| mutation | killed by |
+|---|---|
+| closed-carried arm adopts with no gate | a_closed_carried_rehold_whose_write_fails_keeps_the_gate |
+| hold adoption ignores the fact | a_restarted_hold_owner_with_a_pending_gate_is_restored_fenced, a_late_adoption_of_a_pending_gate_is_fenced |
+| no fence anywhere | the two above, a_closed_carried_rehold_keeps_the_pending_takeover_gate, pins 136 and 1350 |
+| claim writes no fact | a_claim_writes_the_pending_gate_fact_and_the_completed_gate_clears_it, a_re_claim_after_a_fenced_hold_re_ships_the_same_tail |
+| completion clears no fact | the claim test above, a_completed_gate_is_not_carried_to_a_later_rehold |
+| fence-only gate driven (complete_gate and issue_marker) | a_fence_only_gate_is_never_driven |
+| issue_marker serves a fence-only gate | a_marker_for_a_fence_only_gate_ships_nothing_and_ends_its_job |
+| marker landing on a fence-only gate | a_marker_landing_on_a_fence_only_gate_changes_nothing |
+| drain runs on a fence-only gate | a_drain_landing_on_a_fence_only_gate_runs_nothing |
+| failed clear not remembered | a_completed_gate_is_not_carried_to_a_later_rehold |
+| unreadable fact read as none / any fact fences | an_unreadable_or_foreign_gate_fact_decides_on_the_safe_side |
+| a failed fact write adopts the claim anyway | a_claim_whose_gate_fact_write_fails_is_not_adopted |
+| a clear takes another epoch's fact | a_completed_gate_clears_only_its_own_epochs_fact |
+| tripwires silent | the three tripwire tests |
+| fact carries no tail | the claim test above |
+| F-c counts every refusal / refused tail rows | a_tail_row_that_executed_over_an_abandoned_refusal_is_the_violation |

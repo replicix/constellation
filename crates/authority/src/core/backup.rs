@@ -909,6 +909,16 @@ impl BeyondGapClass {
     }
 }
 
+/// The in-memory view of the pending-gate fact (`BackupState::gate_fact_cache`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GateFactCache {
+    /// Not read yet, or a write failed and the disk may say otherwise.
+    #[default]
+    Unknown,
+    Known(Option<crate::replica::GateFact>),
+    Unreadable,
+}
+
 /// This node as a backup, and as a pre-S3 stream subscriber.
 #[derive(Debug, Default)]
 pub(crate) struct BackupState {
@@ -1097,6 +1107,16 @@ pub(crate) struct BackupState {
     /// its member copies by them, not by a marker recomputed from state a
     /// restart has rebuilt.
     pub(crate) gate_marker: Option<(Epoch, Vec<constellation_meta::LogRecord>)>,
+    /// Brehold: what this process last knew of the "takeover gate pending"
+    /// fact (`Replica::takeover_gate_pending`), for the per-op tripwire. This
+    /// process is the fact's only writer: loaded on first use, then updated
+    /// at every set and clear. Decisions that fence (adoptions) read the disk.
+    pub(crate) gate_fact_cache: GateFactCache,
+    /// Brehold: the epoch whose gate completed but whose fact could not be
+    /// cleared. The fact stays (a restart holds that lease fenced: the safe
+    /// side); in this process the gate is done, so a hold of it is not
+    /// fenced and the tripwire does not fire.
+    pub(crate) gate_fact_clear_failed: Option<Epoch>,
     pub(crate) member_epochs: Vec<Epoch>,
     /// b677: the epoch a deposition sealed for the tenure's committed rows,
     /// persisted with the seal (0: none). While the lease names it, with no
@@ -7202,6 +7222,53 @@ impl Core {
         self.tail_args_through(prev_epoch, self.bk.tail_through)
     }
 
+    /// Brehold tripwire (F-b as a counter, no behaviour): a settle is about
+    /// to be refused for good while this node still holds the rid's row in a
+    /// tail it owes, within what that tail holds contiguously (its role's
+    /// epoch, or an epoch its pending claim re-ships). The op happened in
+    /// that tail, so `Abandoned` is wrong; a rid above the contiguous hold
+    /// may still be refused rightly, and is not counted. Must stay 0.
+    pub(crate) fn tripwire_settle_with_row_in_tail(&mut self, rid: Rid, replica: &dyn Replica) {
+        let mut tails: Vec<(Epoch, Option<u64>)> = self
+            .bk
+            .gate_tails
+            .iter()
+            .map(|(e, through)| (*e, Some(*through)))
+            .collect();
+        if let Some(role) = self.bk.role {
+            if !tails.iter().any(|(e, _)| *e == role.epoch) {
+                tails.push((role.epoch, replica.backup_acked(role.epoch)));
+            }
+        }
+        for (epoch, through) in tails {
+            let (Some(through), Some(rows)) = (through, replica.backup_tail(epoch)) else {
+                continue;
+            };
+            let carried = rows.iter().any(|tx| {
+                tx.last <= through
+                    && tx.records.iter().any(|r| {
+                        matches!(
+                            r,
+                            constellation_meta::LogRecord::Completed { rid: c }
+                                | constellation_meta::LogRecord::Refused { rid: c, .. }
+                                if *c == rid
+                        )
+                    })
+            });
+            if carried {
+                self.stats.settle_refused_with_row_in_unshipped_tail += 1;
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    epoch,
+                    through,
+                    "a settle is refused for good while this node holds the rid's row in a tail it owes"
+                );
+                return;
+            }
+        }
+    }
+
     /// [`Self::tail_args`] for a tail that reaches `through`.
     fn tail_args_through(&self, prev_epoch: Epoch, through: u64) -> constellation_meta::TailArgs {
         constellation_meta::TailArgs {
@@ -7249,6 +7316,8 @@ impl Core {
         self.note_beyond_gap(args, report, replica);
         self.stats.tail_own_gated_beyond_gap += report.tail_own_gated_beyond_gap as u64;
         self.stats.tail_done_skipped += report.tail_done as u64;
+        self.stats.tail_done_refused_skipped += report.tail_done_refused as u64;
+        self.stats.tail_abandoned_over_executed += report.tail_abandoned_over_executed as u64;
         self.stats.tail_dedup += report.tail_dedup as u64;
         self.stats.tail_retired += report.tail_retired as u64;
         self.stats.tail_drop_fenced += report.tail_drop_fenced as u64;
