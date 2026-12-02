@@ -1844,6 +1844,17 @@ pub enum LocalOutcome {
     Parked,
 }
 
+/// What [`LockTables::take_where_outside_not_of_gen`] did.
+#[must_use]
+#[derive(Debug)]
+pub struct TakenOutside {
+    /// The grants taken (the lapsed memories taken are forgotten).
+    pub taken: Vec<Grant>,
+    /// The records and lapsed memories of the generation that the predicate
+    /// chose and the take left in place.
+    pub kept_of_gen: u64,
+}
+
 impl LockTables {
     fn lock(&self) -> Guard<'_> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3003,7 +3014,8 @@ impl LockTables {
     }
 
     /// Every grant record and every lapsed memory, as `(id, inode)`: the
-    /// snapshot [`Self::take_ids`] works from.
+    /// snapshot [`Self::take_ids`] works from (tests).
+    #[cfg(test)]
     pub fn snapshot_inos(&self) -> Vec<(GrantId, u64)> {
         let g = self.lock();
         g.grants
@@ -3019,32 +3031,94 @@ impl LockTables {
     /// snapshot is not in `ids` and stays: the core's next event handles it,
     /// as it would one installed a moment later.
     pub fn take_ids(&self, ids: &std::collections::HashSet<GrantId>) -> Vec<Grant> {
+        self.take_ids_not_of(ids, None)
+    }
+
+    /// [`Self::take_ids`] that leaves the records and memories of
+    /// `skip_gen` alone even when their id is among `ids` (a memory of
+    /// another generation sharing it): the take's "kept" holds by
+    /// construction.
+    fn take_ids_not_of(
+        &self,
+        ids: &std::collections::HashSet<GrantId>,
+        skip_gen: Option<u64>,
+    ) -> Vec<Grant> {
         if ids.is_empty() {
             return Vec::new();
         }
         let mut g = self.lock();
-        let taken = g.grants.remove_where(|e| ids.contains(&e.id));
-        g.supersede_where(|e| ids.contains(&e.id));
+        let chosen = |e: &Grant| ids.contains(&e.id) && skip_gen != Some(e.gen);
+        let taken = g.grants.remove_where(|e| chosen(e));
+        g.supersede_where(|e| chosen(e));
         taken
     }
 
     /// [`Self::take_where`] for a predicate that is not store-free or not
     /// cheap (it reads the store: `resolve_ownership`): the predicate runs
     /// *outside* the table's mutex, once per inode of a snapshot
-    /// ([`Self::snapshot_inos`]), and [`Self::take_ids`] takes what it
+    /// (a snapshot of the records and memories), and [`Self::take_ids`] takes what it
     /// chose. Nothing of the table is blocked for as long as the store
     /// takes (plan 41 L1b; on a stalled device an uncached read blocked
     /// every FUSE fence check and every renewal of the lane behind the
     /// mutex).
     pub fn take_where_outside(&self, under: impl Fn(u64) -> bool) -> Vec<Grant> {
-        let snapshot = self.snapshot_inos();
+        self.take_outside_skipping(None, under).taken
+    }
+
+    /// [`Self::take_where_outside`] that leaves the records (and lapsed
+    /// memories) of generation `gen` where they are, and counts them. A node
+    /// that is both the root and the holder of its own stream (ADR-55) keeps
+    /// the root's records and the generation's in this one table: the root's
+    /// move of grants into the generation must not take the ones the
+    /// generation already holds (it installed them once, and skips a
+    /// re-sent copy). The filter is `!= gen`, not `== 0`, on purpose: a
+    /// record of another generation (a mirror copy of a node that was the
+    /// holder of its own stream) is not this generation's, and moves with
+    /// its subtree as it always did. The predicate is evaluated for the
+    /// inodes of `gen`'s records too (to count what was kept): the same
+    /// number of reads as the unfiltered take.
+    pub fn take_where_outside_not_of_gen(
+        &self,
+        gen: u64,
+        under: impl Fn(u64) -> bool,
+    ) -> TakenOutside {
+        self.take_outside_skipping(Some(gen), under)
+    }
+
+    /// The one body of the outside takes: snapshot under the mutex, the
+    /// predicate outside it (plan 41 L1b), [`Self::take_ids`] for what it
+    /// chose. Records and memories of `skip_gen` that the predicate chose
+    /// are counted, not taken.
+    fn take_outside_skipping(
+        &self,
+        skip_gen: Option<u64>,
+        under: impl Fn(u64) -> bool,
+    ) -> TakenOutside {
+        let snapshot: Vec<(GrantId, u64, u64)> = {
+            let g = self.lock();
+            g.grants
+                .values()
+                .map(|e| (e.id, e.ino, e.gen))
+                .chain(g.lapsed.values().map(|e| (e.id, e.ino, e.gen)))
+                .collect()
+        };
         let mut verdict: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
-        let ids: std::collections::HashSet<GrantId> = snapshot
-            .into_iter()
-            .filter(|(_, ino)| *verdict.entry(*ino).or_insert_with(|| under(*ino)))
-            .map(|(id, _)| id)
-            .collect();
-        self.take_ids(&ids)
+        let mut ids: std::collections::HashSet<GrantId> = std::collections::HashSet::new();
+        let mut kept_of_gen = 0;
+        for (id, ino, gen) in snapshot {
+            if !*verdict.entry(ino).or_insert_with(|| under(ino)) {
+                continue;
+            }
+            if skip_gen == Some(gen) {
+                kept_of_gen += 1;
+            } else {
+                ids.insert(id);
+            }
+        }
+        TakenOutside {
+            taken: self.take_ids_not_of(&ids, skip_gen),
+            kept_of_gen,
+        }
     }
 
     /// Remove and return the grants whose inode satisfies `under`.
@@ -8414,6 +8488,94 @@ mod window_tests {
         assert_eq!(taken.len(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 2, "once per inode");
         assert_eq!(t.grants_len(), 1);
+    }
+
+    fn memory_of(seq: u64, node: u64, ino: u64, gen: u64) -> Grant {
+        Grant {
+            id: GrantId { node: 1, seq },
+            node,
+            ino,
+            mode: S,
+            until: WaitMs(50),
+            recalled: false,
+            gen,
+            confirmed: Grant::MINTED,
+            settled: true,
+        }
+    }
+
+    /// B128: the root that holds its own stream (ADR-55) shares the table
+    /// with the generation. The take leaves the generation's records and
+    /// lapsed memories, and takes every other one: the root's (generation 0)
+    /// and a third generation's (a mirror copy of another node's stream),
+    /// which must still move with its subtree (`!= gen`, not `== 0`).
+    #[test]
+    fn take_where_outside_not_of_gen_leaves_only_that_generations_records() {
+        let t = LockTables::default();
+        // Inode 1: a record of each of three generations (shared mode, so
+        // they coexist); inode 2: a lapsed memory of each; inode 3: a
+        // record of the generation outside the predicate.
+        let root = t.grant(1, 2, 1, S, WaitMs(1_000), 0);
+        let own = t.grant(1, 3, 1, S, WaitMs(1_000), 5);
+        let third = t.grant(1, 4, 1, S, WaitMs(1_000), 9);
+        let outside = t.grant(1, 2, 3, S, WaitMs(1_000), 5);
+        t.install_lapsed(memory_of(90, 5, 2, 0));
+        t.install_lapsed(memory_of(91, 6, 2, 5));
+        t.install_lapsed(memory_of(92, 7, 2, 9));
+        assert_eq!(t.lapsed_len(), 3);
+        let calls = AtomicUsize::new(0);
+        let r = t.take_where_outside_not_of_gen(5, |ino| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // Outside the mutex (a std mutex is not reentrant).
+            assert_eq!(t.grants_len(), 4);
+            ino != 3
+        });
+        let mut taken: Vec<GrantId> = r.taken.iter().map(|g| g.id).collect();
+        taken.sort();
+        let mut want = vec![root, third];
+        want.sort();
+        assert_eq!(taken, want, "the root's and the third generation's move");
+        assert_eq!(r.kept_of_gen, 2, "the record and the memory of gen 5");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "once per inode");
+        assert!(t.get(own).is_some(), "the generation's record stays");
+        assert!(t.get(outside).is_some());
+        assert!(t.get(root).is_none() && t.get(third).is_none());
+        assert!(t.lapsed_get(GrantId { node: 1, seq: 91 }).is_some());
+        assert!(t.lapsed_get(GrantId { node: 1, seq: 90 }).is_none());
+        assert!(t.lapsed_get(GrantId { node: 1, seq: 92 }).is_none());
+    }
+
+    /// A lapsed memory of another generation that shares an id with a kept
+    /// record must not take the record with it (the take is by id).
+    #[test]
+    fn take_where_outside_not_of_gen_keeps_a_record_whose_id_a_taken_memory_shares() {
+        let t = LockTables::default();
+        let shared = GrantId { node: 1, seq: 77 };
+        let record = Grant {
+            id: shared,
+            node: 3,
+            ino: 1,
+            mode: S,
+            until: WaitMs(1_000),
+            recalled: false,
+            gen: 5,
+            confirmed: Grant::MINTED,
+            settled: true,
+        };
+        t.install(record);
+        t.install_lapsed(Grant {
+            node: 6,
+            ino: 2,
+            gen: 0,
+            until: WaitMs(50),
+            ..record
+        });
+        assert_eq!(t.lapsed_len(), 1);
+        let r = t.take_where_outside_not_of_gen(5, |_| true);
+        assert!(r.taken.is_empty(), "taken: {:?}", r.taken);
+        assert_eq!(r.kept_of_gen, 1);
+        assert_eq!(t.get(shared), Some(record), "the kept record was taken");
+        assert_eq!(t.lapsed_len(), 0, "the memory of generation 0 goes");
     }
 
     #[cfg(debug_assertions)]

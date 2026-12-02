@@ -706,6 +706,36 @@ impl Core {
         self.lk.waiters.len()
     }
 
+    /// Root: the ids waiting in the handoff of `gen` (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_handoff_ids(&self, gen: u64) -> Vec<GrantId> {
+        self.lk
+            .handoff
+            .get(&gen)
+            .map(|v| v.iter().map(|g| g.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Root: the ids handed to `gen` and kept for a re-send (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_handed_ids(&self, gen: u64) -> Vec<GrantId> {
+        self.lk
+            .handed
+            .get(&gen)
+            .map(|v| v.iter().map(|g| g.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Delegate: `gen` installed the moved grant `id` and has not forgotten
+    /// it (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_moved_seen_has(&self, gen: u64, id: GrantId) -> bool {
+        self.lk
+            .moved_seen
+            .get(&gen)
+            .is_some_and(|seen| seen.contains(&id))
+    }
+
     /// Owner side: how many grants served to `node` in a row went unused
     /// and were outwaited (tests).
     #[cfg(test)]
@@ -6354,13 +6384,63 @@ impl Core {
         // as a stalled device): it runs outside the tables' mutex, which
         // every FUSE fence check and every renewal takes
         // (`LockTables::take_where_outside`, plan 41 L1b).
-        let moved = replica.locks().take_where_outside(|ino| {
+        // The generation's own records stay where they are: a root that
+        // holds its own stream (ADR-55) shares this table with it, and
+        // those records are the stream's already (moved with an earlier
+        // grant of it, installed once; a re-sent copy is skipped,
+        // `LockState::moved_seen`). Taken again, they would be in no table
+        // while `lock_reserve_all` grants a waiter beside them (sim
+        // `locks-root-own-unlinked-partition` seed 128, a grow). The filter
+        // is `!= gen`, not `== 0`, on purpose: a record of a third
+        // generation (a mirror copy of another node's stream,
+        // `lock_install_mirror` keeps its tag) is not the stream's and
+        // moves with its subtree.
+        let taken = replica.locks().take_where_outside_not_of_gen(gen, |ino| {
             let keys = Self::read_keys(ino, None);
             matches!(
                 replica.resolve_ownership(&keys),
                 constellation_meta::delegation::Ownership::Delegated(d) if d.gen == gen
             )
         });
+        // Whether this node holds the stream (a root that grows its own).
+        let own = self
+            .dl
+            .gens
+            .get(&gen)
+            .is_some_and(|g| g.node == self.cfg.node_id);
+        if taken.kept_of_gen > 0 {
+            // Own stream (a grow at a root-own node) or a foreign one (a
+            // mirror copy of its records stays here): one cause each.
+            if own {
+                self.stats.lock_move_kept_of_gen += taken.kept_of_gen;
+            } else {
+                self.stats.lock_move_kept_foreign += taken.kept_of_gen;
+            }
+        }
+        let moved = taken.taken;
+        // Tripwire (expected 0, the sim fails a seed that counts one): a
+        // record taken from an inode this node's own stream already
+        // serves leaves a serving table in a step that ends with
+        // `lock_reserve_all`: the shape of the fault above, whatever put
+        // such a record there. Ops cannot reach it (a cross-boundary op
+        // releases the root's own subtree first, ADR-55 Q3).
+        if own && self.dl.mine.contains_key(&gen) {
+            for g in &moved {
+                let keys = Self::read_keys(g.ino, None);
+                if !self.deleg_parked_for(&keys, gen, replica)
+                    && !self.deleg_lock_waits(g.ino, gen, replica)
+                {
+                    self.stats.lock_move_took_served += 1;
+                    tracing::error!(
+                        node = self.cfg.node_id,
+                        gen = %constellation_meta::delegation::GenLabel::of(gen),
+                        ino = g.ino,
+                        holder = g.node,
+                        "a lock record left the table of an inode this node's own stream serves"
+                    );
+                }
+            }
+        }
         if !moved.is_empty() {
             self.lk.mirror_dirty = true;
             self.lk.handoff.entry(gen).or_default().extend(moved);
@@ -6611,6 +6691,31 @@ impl Core {
                         .locks()
                         .install_keeping_later(Grant { until, gen: 0, ..e });
                     retagged |= e.gen != 0;
+                    if e.gen == gen {
+                        // The stream's own record is the root's now, in
+                        // this one table: its id is not "installed here
+                        // once" any longer. An inode that came back under
+                        // the stream (a rename out of the subtree and back)
+                        // leaves a root record on an inode it serves, which
+                        // the next grow moves again: the re-sent copy must
+                        // be installed, not skipped as seen.
+                        // The root's own copies of the id go too (the
+                        // frozen re-send in `handed`, a waiting handoff, a
+                        // deferred install): none may be installed again
+                        // over, or after the end of, the root's record.
+                        if let Some(seen) = self.lk.moved_seen.get_mut(&gen) {
+                            seen.remove(&g.id);
+                        }
+                        for copies in [self.lk.handoff.get_mut(&gen), self.lk.handed.get_mut(&gen)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            copies.retain(|c| c.id != g.id);
+                        }
+                        if let Some(d) = self.lk.deferred.get_mut(&gen) {
+                            d.remove(&g.id);
+                        }
+                    }
                 }
                 continue;
             }

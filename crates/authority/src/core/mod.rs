@@ -2118,6 +2118,17 @@ pub struct Stats {
     /// Of those, the grants that carried what was left of their record
     /// instead of a restamp (every moved grant does).
     pub lock_moved_carried: u64,
+    /// Root: the records and lapsed memories of a generation that a move
+    /// of grants into it left in place (`Core::lock_on_delegated`): the
+    /// stream's own, at a root that holds it (`..._of_gen`), or a mirror
+    /// copy of another node's stream (`..._foreign`).
+    pub lock_move_kept_of_gen: u64,
+    /// The same, a mirror copy of a stream another node holds.
+    pub lock_move_kept_foreign: u64,
+    /// Tripwire, expected 0: a record the move took that this node's own
+    /// stream already serves (the shared table held something it should
+    /// not). The sim fails a seed when it is not.
+    pub lock_move_took_served: u64,
     /// Root: a delegate's grants on inodes that left its subtree
     /// (unlinked under their lock), installed with the batch that carried
     /// them (`Core::lock_install_leaving`).

@@ -9444,6 +9444,8 @@ fn sweep_config() {
                             passed_over: sum(|s| s.lock_ask_again_passed_over),
                             reserved_waits: sum(|s| s.lock_reserved_waits),
                             carried: sum(|s| s.lock_moved_carried),
+                            kept_of_gen: sum(|s| s.lock_move_kept_of_gen),
+                            kept_foreign: sum(|s| s.lock_move_kept_foreign),
                             acquired: report.locks.acquired,
                             ios: report.locks.ios,
                         });
@@ -9589,8 +9591,9 @@ fn sweep_config() {
                 "SWEEP-LOCKS {label}: {} seeds; per-seed longest acquisition p50/p90/p99/max \
                  {w50}/{w90}/{w99}/{wmax} ms; longest handoff gap {g50}/{g90}/{g99}/{gmax} ms; \
                  overtakes {} (in {} seeds); asked again {}; passed over {} (in {} seeds); \
-                 reserved waits {}; grants carried across a move {} (in {} seeds); locks acquired {}, \
-                 I/Os {}; seeds with the owner node's \
+                 reserved waits {}; grants carried across a move {} (in {} seeds); records a move left \
+                 in place: of the own stream {} (in {} seeds), of a foreign one {} (in {} seeds); \
+                 locks acquired {}, I/Os {}; seeds with the owner node's \
                  longest wait over 45 s / 50 s: {} / {}, the other nodes': {} / {}",
                 seeds.len(),
                 seeds.iter().map(|e| e.overtaken).sum::<u64>(),
@@ -9601,6 +9604,10 @@ fn sweep_config() {
                 seeds.iter().map(|e| e.reserved_waits).sum::<u64>(),
                 seeds.iter().map(|e| e.carried).sum::<u64>(),
                 seeds.iter().filter(|e| e.carried > 0).count(),
+                seeds.iter().map(|e| e.kept_of_gen).sum::<u64>(),
+                seeds.iter().filter(|e| e.kept_of_gen > 0).count(),
+                seeds.iter().map(|e| e.kept_foreign).sum::<u64>(),
+                seeds.iter().filter(|e| e.kept_foreign > 0).count(),
                 seeds.iter().map(|e| e.acquired).sum::<u64>(),
                 seeds.iter().map(|e| e.ios).sum::<u64>(),
                 seeds
@@ -17216,6 +17223,11 @@ struct SeedLocks {
     reserved_waits: u64,
     /// Moved grants that carried what was left of their record.
     carried: u64,
+    /// Records a move of grants into a generation left in place: the
+    /// stream's own at its root, and mirror copies of a foreign stream
+    /// (`Core::lock_on_delegated`).
+    kept_of_gen: u64,
+    kept_foreign: u64,
     /// Locks acquired and I/Os done in the critical sections (fenced ones
     /// apart).
     acquired: u64,
@@ -17251,6 +17263,12 @@ fn run_lock_seeds(
             passed_over: 0,
             reserved_waits: 0,
             carried: report.stats.values().map(|s| s.lock_moved_carried).sum(),
+            kept_of_gen: report.stats.values().map(|s| s.lock_move_kept_of_gen).sum(),
+            kept_foreign: report
+                .stats
+                .values()
+                .map(|s| s.lock_move_kept_foreign)
+                .sum(),
             acquired: report.locks.acquired,
             ios: report.locks.ios,
         });
@@ -20304,6 +20322,29 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
         panic!(
             "locks-root-own-unlinked-partition seed 1404: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition"
+        )
+    });
+}
+
+/// `locks-root-own-unlinked-partition` seed 128 with the idle release on
+/// (`AUTHORITY_SIM_STICKY_IDLE_MS=1200`): the root took its own sticky stream
+/// on `d1` and moved node 1's exclusive grant on `lk1` into it; the stream
+/// grew by `d2`, and the root's move at the grow took every record of the
+/// generation from the table it shares with the stream (the grant again).
+/// The stream had installed that id once already and skipped the re-sent
+/// handoff: the grant was in no table, and the same step granted node 3
+/// `lk1` beside node 1's section (two exclusive holders).
+#[test]
+fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
+    let config = SimConfig {
+        sticky_idle_ms: Some(1_200),
+        ..locks_root_own_unlinked_partition_config(true)
+    };
+    run_seed(128, config).unwrap_or_else(|e| {
+        panic!(
+            "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
+             AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
+             AUTHORITY_SIM_STICKY_IDLE_MS=1200"
         )
     });
 }

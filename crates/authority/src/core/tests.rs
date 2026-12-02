@@ -99857,6 +99857,797 @@ mod root_own_sticky {
         id
     }
 
+    /// What the root sends itself, delivered as the driver does, until
+    /// nothing more goes to it (bounded). Returns every action the
+    /// deliveries produced.
+    fn deliver_to_self(h: &mut Harness, mut out: Vec<Action>) -> Vec<Action> {
+        let mut all = Vec::new();
+        for _ in 0..8 {
+            let to_self: Vec<PeerMsg> = sends(&out)
+                .into_iter()
+                .filter(|(to, _)| *to == 1)
+                .map(|(_, m)| m.clone())
+                .collect();
+            all.extend(out);
+            if to_self.is_empty() {
+                return all;
+            }
+            out = to_self
+                .into_iter()
+                .flat_map(|msg| h.step(Event::Peer { from: 1, msg }))
+                .collect();
+        }
+        all.extend(out);
+        all
+    }
+
+    /// Whether `out` carries a grant answer to `to`: a pushed `LockGranted`
+    /// on `ino`, or the reply to request `req`.
+    fn grant_sent_to(out: &[Action], to: NodeId, ino: Ino, req: OpId) -> bool {
+        sends(out).into_iter().any(|(n, m)| {
+            n == to
+                && match m {
+                    PeerMsg::LockGranted {
+                        ino: i,
+                        outcome: LockOutcome::Granted { .. },
+                        ..
+                    } => *i == ino,
+                    PeerMsg::LockReply {
+                        req: r,
+                        outcome: LockOutcome::Granted { .. },
+                    } => *r == req,
+                    _ => false,
+                }
+        })
+    }
+
+    fn lock_request_from(
+        h: &mut Harness,
+        from: NodeId,
+        req: OpId,
+        ino: Ino,
+        blocking: bool,
+    ) -> Vec<Action> {
+        h.step(Event::Peer {
+            from,
+            msg: PeerMsg::LockRequest {
+                req,
+                ino,
+                mode: constellation_meta::locks::LockMode::Exclusive,
+                blocking,
+                sent: h.honour(),
+                incarnation: 1,
+                waited_ms: 0,
+            },
+        })
+    }
+
+    /// Sim `locks-root-own-unlinked-partition` seed 128 (idle release on):
+    /// the root holds its own sticky stream (ADR-55) on `w1`, so the root and
+    /// the generation share one lock table, and node 2's exclusive grant on
+    /// `w1` moved into the stream with the delegation (installed there under
+    /// the generation). The stream grows by `w2`: the root's move of the new
+    /// subtree's grants (`Core::lock_on_delegated`) took every record on an
+    /// inode of the generation, the stream's own among them, and the stream,
+    /// which had installed that id once, skipped the re-sent handoff
+    /// (`LockState::moved_seen`). The grant was then in no table: the same
+    /// step granted the inode to another node beside node 2's section, and
+    /// node 2's next renewal was answered `Lost`. Fail-before: the record is
+    /// gone after the grow, and the root grants the inode to itself.
+    ///
+    /// Both halves of the rule are pinned: the record the generation holds
+    /// stays (mutations: the take is unfiltered, or filters the wrong
+    /// records), and a root grant on the NEW subtree still moves, to be
+    /// installed by the stream's own answer (mutation: a root-own grow takes
+    /// nothing, leaving a generation-0 record on an inode the stream serves).
+    #[test]
+    fn growing_the_roots_own_stream_keeps_the_grants_it_already_holds() {
+        use constellation_meta::locks::{Grant, GrantId, LockMode};
+        let (mut h, dirs) = root_with_peer(Some(500));
+        // Node 2 holds `w1` exclusively, a grant of the root's (generation
+        // 0), before the root takes the subtree for itself.
+        let id = GrantId { node: 1, seq: 4343 };
+        h.meta.locks().install(Grant {
+            id,
+            node: 2,
+            ino: dirs[0],
+            mode: LockMode::Exclusive,
+            until: w(h.now).plus(600_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::MINTED,
+            settled: true,
+        });
+        // (`root_dominates`, keeping what the placement sends: the own
+        // stream's first renewal goes to the root itself.)
+        for _ in 0..40 {
+            h.core.place_note(1, [dirs[0]]);
+        }
+        let out = tick(&mut h);
+        let gen = own_grant_of(&h, dirs[0]).expect("granted").gen;
+        deliver_to_self(&mut h, out);
+        let out = archive_and_step(&mut h);
+        deliver_to_self(&mut h, out);
+        assert!(h.core.dl.mine.contains_key(&gen), "not installed");
+        // The delegation's move: the stream installed the grant under the
+        // generation (the move the grow must not repeat).
+        let moved = h
+            .meta
+            .locks()
+            .get(id)
+            .expect("the first move lost the grant: the test proves nothing");
+        assert_eq!(moved.gen, gen, "the stream has not installed the move");
+        assert!(h.core.lock_moved_seen_has(gen, id), "the id is not seen");
+        assert_eq!(h.core.stats.deleg_grows, 0);
+        // Node 2 renews its grant (as its holder does every few hundred ms);
+        // the answer to it.
+        let renew = |h: &mut Harness, req: u64| {
+            let out = h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LockRenew {
+                    req: OpId(req),
+                    entries: vec![crate::event::LockRenewEntry {
+                        ino: dirs[0],
+                        grant: id,
+                        mode: LockMode::Exclusive,
+                        late: false,
+                    }],
+                    sent: HonourMs(h.now.0),
+                    clock: 1,
+                },
+            });
+            sends(&out).into_iter().find_map(|(n, m)| match m {
+                PeerMsg::LockRenewed { results, .. } if n == 2 => {
+                    Some(results.iter().map(|r| r.2).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+        };
+        assert!(
+            matches!(
+                renew(&mut h, 60).as_deref(),
+                Some([crate::event::LockRenewResult::Ok { .. }])
+            ),
+            "node 2's grant not renewed under the stream: the test proves nothing"
+        );
+        // Node 3 waits for `w1` exclusively (parked behind node 2's grant):
+        // the sim's symptom is `lock_reserve_all`, in the grow's own step,
+        // granting this waiter.
+        let waiter = OpId(700);
+        let out = lock_request_from(&mut h, 3, waiter, dirs[0], true);
+        assert!(!grant_sent_to(&out, 3, dirs[0], waiter), "{out:?}");
+        assert_eq!(h.core.lock_waiters(), 1, "node 3 is not parked");
+        // A grant of the root's (generation 0) of node 3 on the subtree the
+        // stream is about to grow by.
+        let id_new = GrantId { node: 1, seq: 4344 };
+        h.meta.locks().install(Grant {
+            id: id_new,
+            node: 3,
+            ino: dirs[1],
+            mode: LockMode::Exclusive,
+            until: w(h.now).plus(600_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::MINTED,
+            settled: true,
+        });
+        // The root dominates `w2` now: the stream grows by it. (No cool-down
+        // to wait out: node 2's grant stays live without a renewal loop.)
+        h.core.cfg.placement_cooldown_ms = 0;
+        let mut grow_out = None;
+        for _ in 0..3 {
+            h.advance(100);
+            h.hold(1, None);
+            for _ in 0..40 {
+                h.core.place_note(1, [dirs[1]]);
+            }
+            let out = tick(&mut h);
+            if own_grant_of(&h, dirs[1]).is_some() {
+                grow_out = Some(out);
+                break;
+            }
+            deliver_to_self(&mut h, out);
+        }
+        let grow_out = grow_out.expect("the stream did not grow: the test proves nothing");
+        assert_eq!(own_grant_of(&h, dirs[1]).map(|d| d.gen), Some(gen));
+        assert_eq!(h.core.stats.deleg_grows, 1);
+        // The grow's own step grants nobody beside node 2's grant.
+        assert!(
+            !grant_sent_to(&grow_out, 3, dirs[0], waiter),
+            "the grow granted the parked waiter beside node 2's grant: {grow_out:?}"
+        );
+        // Move side: what the stream already holds stays, as it is, and is
+        // not queued for a second install ...
+        let kept = h
+            .meta
+            .locks()
+            .get(id)
+            .expect("node 2's grant is in no table: its renewal is answered Lost");
+        // (Node 3's request recalled it: the flag is the one change.)
+        assert_eq!(
+            Grant {
+                recalled: false,
+                ..kept
+            },
+            Grant {
+                recalled: false,
+                ..moved
+            },
+            "the record changed"
+        );
+        assert!(!h.core.lock_handoff_ids(gen).contains(&id));
+        assert!(
+            h.core
+                .lock_handed_ids(gen)
+                .iter()
+                .filter(|g| **g == id)
+                .count()
+                <= 1,
+            "a second copy of the record was handed over"
+        );
+        // ... and the root's grant on the new subtree moves with the grow,
+        // to be installed by the stream's own answer: until then it is in
+        // the handoff and in no table, and nobody is granted the inode.
+        assert!(h.meta.locks().get(id_new).is_none(), "not moved");
+        assert!(
+            h.core.lock_handoff_ids(gen).contains(&id_new),
+            "not in the handoff"
+        );
+        let out = lock_request_from(&mut h, 2, OpId(701), dirs[1], false);
+        assert!(!grant_sent_to(&out, 2, dirs[1], OpId(701)), "{out:?}");
+        assert_eq!(h.core.stats.lock_move_kept_of_gen, 1);
+        assert_eq!(h.core.stats.lock_move_kept_foreign, 0);
+        assert_eq!(h.core.stats.lock_move_took_served, 0);
+        // The stream's own answer installs it under the generation.
+        let mut later = deliver_to_self(&mut h, grow_out);
+        let out = archive_and_step(&mut h);
+        later.extend(deliver_to_self(&mut h, out));
+        assert!(
+            !grant_sent_to(&later, 3, dirs[0], waiter),
+            "the waiter was granted beside node 2's grant: {later:?}"
+        );
+        let installed = h
+            .meta
+            .locks()
+            .get(id_new)
+            .expect("the moved grant did not reach the stream");
+        assert_eq!((installed.node, installed.gen), (3, gen));
+        assert!(installed.until > w(h.now), "the record lapsed");
+        let kept = h.meta.locks().get(id).expect("node 2's grant is gone");
+        assert_eq!(kept.node, 2);
+        assert_eq!(kept.gen, gen, "the record left the generation");
+        assert!(
+            kept.until > w(h.now),
+            "the record lapsed: the test proves nothing"
+        );
+        assert!(
+            h.core
+                .lock_handed_ids(gen)
+                .iter()
+                .filter(|g| **g == id)
+                .count()
+                <= 1,
+            "a second copy of the record was handed over"
+        );
+        // Nobody else is granted the inode while node 2 holds it.
+        let out = h.step(Event::Control {
+            op: OpId(953),
+            req: Control::Lock {
+                ino: dirs[0],
+                mode: LockMode::Exclusive,
+                blocking: false,
+                waited_ms: 0,
+            },
+        });
+        assert!(
+            !out.iter().any(|a| matches!(
+                a,
+                Action::ControlDone {
+                    result: Ok(crate::action::ControlOk::Lock(
+                        crate::action::LockAnswer::Granted { .. }
+                    )),
+                    ..
+                }
+            )),
+            "the root granted the inode beside node 2's exclusive grant: {out:?}"
+        );
+        // And node 2's next renewal is honoured (the sim's symptom: `Lost`).
+        assert!(
+            matches!(
+                renew(&mut h, 61).as_deref(),
+                Some([crate::event::LockRenewResult::Ok { .. }])
+            ),
+            "node 2's renewal after the grow is not honoured"
+        );
+    }
+
+    /// The reachable path to the same shape (Opus MUST 1): node 2 holds
+    /// `sub` under the root's own stream; a rename of `sub` out of the
+    /// subtree releases the stream first (ADR-55 Q3) and the grant is the
+    /// root's again; `sub` is renamed back (a plain root op); the placement
+    /// grants `w1` to the root again (a new generation), node 3 parks a
+    /// request on `sub`, and the stream grows by `w2`. The tripwire reads 0,
+    /// the grow step grants nobody, and the record is installed once.
+    #[test]
+    fn a_grant_that_went_out_with_a_release_and_came_back_is_kept_by_the_next_grow() {
+        use constellation_meta::locks::{Grant, GrantId, LockMode};
+        let (mut h, dirs) = root_with_peer(Some(500));
+        let sub = h.meta.allocate_ino(dirs[0]).unwrap();
+        let mkdir = LogRecord::Mkdir {
+            parent: dirs[0],
+            name: "sub".into(),
+            ino: sub,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 3,
+        };
+        Replica::apply_segment(&h.meta, 3, 1, 0, &[], &[], &[mkdir]).unwrap();
+        let id = GrantId { node: 1, seq: 4848 };
+        h.meta.locks().install(Grant {
+            id,
+            node: 2,
+            ino: sub,
+            mode: LockMode::Exclusive,
+            until: w(h.now).plus(600_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::MINTED,
+            settled: true,
+        });
+        for _ in 0..40 {
+            h.core.place_note(1, [dirs[0]]);
+        }
+        let out = tick(&mut h);
+        let first = own_grant_of(&h, dirs[0]).expect("granted").gen;
+        deliver_to_self(&mut h, out);
+        let out = archive_and_step(&mut h);
+        deliver_to_self(&mut h, out);
+        assert_eq!(
+            h.meta.locks().get(id).map(|g| g.gen),
+            Some(first),
+            "the stream has not installed the move: the test proves nothing"
+        );
+        // A rename of `sub` to the root's own directory, across the boundary.
+        let rename = |h: &mut Harness, seq: u64, from: Ino, to: Ino| {
+            let rid = h.rid(seq);
+            let out = h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: MutateOp::Rename {
+                    parent: from,
+                    name: "sub".into(),
+                    new_parent: to,
+                    new_name: "sub".into(),
+                    noreplace: false,
+                },
+                tag: Default::default(),
+            });
+            let mut all = out;
+            for _ in 0..8 {
+                if replies(&all).iter().any(|(r, reply)| {
+                    *r == rid
+                        && matches!(reply, ClientReply::Outcome(MutateOutcome::Accepted { .. }))
+                }) {
+                    return;
+                }
+                all.extend(archive_and_step(h));
+                h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+                if let Some(t) = h.core.dl.stream_timer {
+                    all.extend(h.step(Event::Timer { id: t }));
+                }
+            }
+            panic!("the rename did not run: {all:?}");
+        };
+        rename(&mut h, 1, dirs[0], ROOT_INO);
+        assert!(
+            h.meta.delegation_table().get(dirs[0]).is_none(),
+            "the subtree is still the stream's"
+        );
+        assert_eq!(
+            h.meta.locks().get(id).map(|g| g.gen),
+            Some(0),
+            "the grant is not the root's after the release"
+        );
+        rename(&mut h, 2, ROOT_INO, dirs[0]);
+        // The placement grants `w1` again once the quarantine is over.
+        h.core.cfg.placement_cooldown_ms = 0;
+        let mut second = None;
+        for round in 0..40 {
+            h.advance(5_000);
+            h.hold(1, None);
+            // Node 2 keeps renewing its grant at the root meanwhile.
+            h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LockRenew {
+                    req: OpId(900 + round),
+                    entries: vec![crate::event::LockRenewEntry {
+                        ino: sub,
+                        grant: id,
+                        mode: LockMode::Exclusive,
+                        late: false,
+                    }],
+                    sent: HonourMs(h.now.0),
+                    clock: 1,
+                },
+            });
+            for _ in 0..40 {
+                h.core.place_note(1, [dirs[0]]);
+            }
+            let out = tick(&mut h);
+            deliver_to_self(&mut h, out);
+            if let Some(d) = own_grant_of(&h, dirs[0]) {
+                second = Some(d.gen);
+                break;
+            }
+        }
+        let second = second.expect("w1 was not granted again: the test proves nothing");
+        assert_ne!(second, first);
+        let out = archive_and_step(&mut h);
+        deliver_to_self(&mut h, out);
+        assert_eq!(
+            h.meta.locks().get(id).map(|g| (g.node, g.gen)),
+            Some((2, second)),
+            "the grant did not move into the new stream"
+        );
+        // Node 3 waits for `sub` behind node 2's grant.
+        let waiter = OpId(710);
+        let out = lock_request_from(&mut h, 3, waiter, sub, true);
+        assert!(!grant_sent_to(&out, 3, sub, waiter), "{out:?}");
+        assert_eq!(h.core.lock_waiters(), 1, "node 3 is not parked");
+        // The stream grows by `w2`.
+        let mut grow_out = None;
+        for _ in 0..20 {
+            h.advance(500);
+            h.hold(1, None);
+            for _ in 0..40 {
+                h.core.place_note(1, [dirs[1]]);
+            }
+            let out = tick(&mut h);
+            if own_grant_of(&h, dirs[1]).is_some() {
+                grow_out = Some(out);
+                break;
+            }
+            deliver_to_self(&mut h, out);
+            let out = archive_and_step(&mut h);
+            deliver_to_self(&mut h, out);
+        }
+        let grow_out = grow_out.expect("the stream did not grow: the test proves nothing");
+        assert_eq!(h.core.stats.lock_move_took_served, 0, "the tripwire");
+        assert!(
+            !grant_sent_to(&grow_out, 3, sub, waiter),
+            "the grow granted the waiter beside node 2's grant: {grow_out:?}"
+        );
+        assert!(h.meta.locks().get(id).is_some(), "node 2's grant left");
+        assert!(!h.core.lock_handoff_ids(second).contains(&id));
+        let mut later = deliver_to_self(&mut h, grow_out);
+        let out = archive_and_step(&mut h);
+        later.extend(deliver_to_self(&mut h, out));
+        assert!(!grant_sent_to(&later, 3, sub, waiter), "{later:?}");
+        let kept = h.meta.locks().get(id).expect("node 2's grant is gone");
+        assert_eq!((kept.node, kept.gen), (2, second));
+        assert!(
+            h.core
+                .lock_handed_ids(second)
+                .iter()
+                .filter(|g| **g == id)
+                .count()
+                <= 1,
+            "handed twice"
+        );
+        assert!(h.core.stats.lock_move_kept_of_gen >= 1);
+        assert_eq!(h.core.stats.lock_move_took_served, 0);
+    }
+
+    /// The tripwire's firing test (Fable SHOULD 2, Opus MUST 1). The state
+    /// is NOT reachable through ops: a rename across the boundary of the
+    /// root's own sticky subtree releases it first (ADR-55 Q3), so an inode
+    /// never leaves and comes back under a stream that keeps honouring the
+    /// subtree. Here the records are applied straight to the replica and the
+    /// leaving batch is installed by hand. In that state the grant of the
+    /// stream on the inode that left is the root's (re-tagged generation 0,
+    /// its id forgotten by `moved_seen` and by the root's copies), the inode
+    /// comes back, and the next grow takes the root's record from an inode
+    /// the stream serves: the tripwire counts it (`lock_move_took_served`,
+    /// which fails a sim seed), and the stream's answer still installs the
+    /// record again instead of skipping it as seen (mutations: the id stays
+    /// seen, the root's copies stay).
+    #[test]
+    fn a_record_taken_from_an_inode_the_own_stream_serves_fires_the_tripwire_and_is_moved_in_again()
+    {
+        use constellation_meta::locks::{Grant, GrantId, LockMode};
+        let (mut h, dirs) = root_with_peer(Some(500));
+        let sub = h.meta.allocate_ino(dirs[0]).unwrap();
+        let mkdir = LogRecord::Mkdir {
+            parent: dirs[0],
+            name: "sub".into(),
+            ino: sub,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 3,
+        };
+        crate::replica::Replica::apply_segment(&h.meta, 3, 1, 0, &[], &[], &[mkdir]).unwrap();
+        let id = GrantId { node: 1, seq: 4747 };
+        h.meta.locks().install(Grant {
+            id,
+            node: 2,
+            ino: sub,
+            mode: LockMode::Exclusive,
+            until: w(h.now).plus(600_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::MINTED,
+            settled: true,
+        });
+        for _ in 0..40 {
+            h.core.place_note(1, [dirs[0]]);
+        }
+        let out = tick(&mut h);
+        let gen = own_grant_of(&h, dirs[0]).expect("granted").gen;
+        deliver_to_self(&mut h, out);
+        let out = archive_and_step(&mut h);
+        deliver_to_self(&mut h, out);
+        assert_eq!(
+            h.meta.locks().get(id).map(|g| g.gen),
+            Some(gen),
+            "the stream has not installed the move: the test proves nothing"
+        );
+        assert!(h.core.lock_moved_seen_has(gen, id));
+        // The inode leaves the subtree: the batch that carries the rename
+        // carries the grant out, and the root's table keeps it as the
+        // root's.
+        let rename = |parent, new_parent, time_ns| LogRecord::Rename {
+            parent,
+            name: "sub".into(),
+            new_parent,
+            new_name: "sub".into(),
+            time_ns,
+        };
+        crate::replica::Replica::apply_segment(
+            &h.meta,
+            4,
+            1,
+            0,
+            &[],
+            &[],
+            &[rename(dirs[0], ROOT_INO, 4)],
+        )
+        .unwrap();
+        assert!(matches!(
+            h.meta.resolve_ownership(&Core::read_keys(sub, None)),
+            constellation_meta::delegation::Ownership::Root
+        ));
+        assert!(
+            h.core.lock_handed_ids(gen).contains(&id),
+            "the root holds no frozen copy: the test proves nothing"
+        );
+        let wire = h.meta.locks().get(id).unwrap().to_wire(h.clk());
+        let now = h.clk();
+        h.core.lock_install_leaving(now, gen, vec![wire], &h.meta);
+        assert_eq!(h.meta.locks().get(id).map(|g| g.gen), Some(0));
+        assert!(
+            !h.core.lock_handed_ids(gen).contains(&id),
+            "the root's frozen copy would be re-sent over its own record"
+        );
+        // It comes back under the stream's subtree.
+        crate::replica::Replica::apply_segment(
+            &h.meta,
+            5,
+            1,
+            0,
+            &[],
+            &[],
+            &[rename(ROOT_INO, dirs[0], 5)],
+        )
+        .unwrap();
+        assert!(matches!(
+            h.meta.resolve_ownership(&Core::read_keys(sub, None)),
+            constellation_meta::delegation::Ownership::Delegated(d) if d.gen == gen
+        ));
+        // The stream grows by `w2`.
+        h.core.cfg.placement_cooldown_ms = 0;
+        let mut grown = false;
+        for _ in 0..3 {
+            h.advance(100);
+            h.hold(1, None);
+            for _ in 0..40 {
+                h.core.place_note(1, [dirs[1]]);
+            }
+            let out = tick(&mut h);
+            deliver_to_self(&mut h, out);
+            if own_grant_of(&h, dirs[1]).is_some() {
+                grown = true;
+                break;
+            }
+        }
+        assert!(grown, "the stream did not grow: the test proves nothing");
+        assert_eq!(h.core.stats.lock_move_took_served, 1, "the tripwire");
+        let out = archive_and_step(&mut h);
+        deliver_to_self(&mut h, out);
+        let back = h
+            .meta
+            .locks()
+            .get(id)
+            .expect("the grant is in no table: skipped as already installed");
+        assert_eq!((back.node, back.gen), (2, gen));
+    }
+
+    /// Generation 7 of far node 2 on `dirs[0]`, granted as the log shows it
+    /// (the records are applied directly, as the tests of the root's move
+    /// do), `between` run, and the stream grown by `dirs[1]`: the root's
+    /// move of grants (`lock_on_delegated`) runs after each record. The
+    /// root has no `GenState` for it: not this node's stream.
+    fn far_stream_and_grow(
+        h: &mut Harness,
+        dirs: &[Ino],
+        between: impl FnOnce(&mut Harness, u64),
+    ) -> u64 {
+        let gen = 7;
+        let grant = |h: &mut Harness, seq, dir| {
+            crate::replica::Replica::apply_segment(
+                &h.meta,
+                seq,
+                1,
+                0,
+                &[],
+                &[],
+                &[LogRecord::delegate_one(2, gen, dir, SubtreeKind::Placed)],
+            )
+            .unwrap();
+            h.core.lock_on_delegated(gen, &h.meta);
+        };
+        grant(h, 3, dirs[0]);
+        between(h, gen);
+        grant(h, 4, dirs[1]);
+        gen
+    }
+
+    /// B128, `!= gen` and not `== 0` (Fable MUST 1): a record tagged with a
+    /// generation that is not the one being granted (a mirror copy of a node
+    /// that held its own stream, `lock_install_mirror` keeps the tag) on an
+    /// inode the root delegates to a far node still moves with its subtree.
+    /// Left in the root's table it never reaches the delegate, which then
+    /// serves the inode from an empty table.
+    #[test]
+    fn a_record_of_another_generation_moves_with_its_subtree_to_a_far_node() {
+        use constellation_meta::locks::{Grant, GrantId, LockMode};
+        let (mut h, dirs) = root_with_peer(Some(2));
+        let foreign = u64::MAX - 5;
+        let id = GrantId { node: 1, seq: 4545 };
+        h.meta.locks().install(Grant {
+            id,
+            node: 3,
+            ino: dirs[0],
+            mode: LockMode::Exclusive,
+            until: w(h.now).plus(600_000),
+            recalled: false,
+            gen: foreign,
+            confirmed: Grant::MINTED,
+            settled: true,
+        });
+        h.core.cfg.placement_cooldown_ms = 0;
+        for _ in 0..40 {
+            h.core.place_note(2, [dirs[0]]);
+        }
+        tick(&mut h);
+        let gen = h
+            .meta
+            .delegation_table()
+            .get(dirs[0])
+            .filter(|d| d.node == 2)
+            .expect("node 2 was not granted /w1")
+            .gen;
+        assert_ne!(gen, foreign);
+        assert!(
+            h.core.lock_handoff_ids(gen).contains(&id),
+            "the record stayed at the root: the delegate serves the inode without it"
+        );
+        assert!(h.meta.locks().get(id).is_none(), "and in the table too");
+        assert_eq!(h.core.stats.lock_move_kept_of_gen, 0);
+        assert_eq!(h.core.stats.lock_move_kept_foreign, 0);
+    }
+
+    /// Risk 8 of the B128 spec: a record tagged G that a root (not G's
+    /// holder) has in its table on an inode of G's subtree (a mirror copy)
+    /// stays there when G grows: the delegate holds that grant itself, and a
+    /// copy moved to it would be skipped or revive a released grant. The
+    /// root does not renew it while G serves the inode, and renews it as an
+    /// ordinary record of its own once G has ended.
+    #[test]
+    fn a_mirror_copy_of_a_far_streams_record_stays_when_the_stream_grows() {
+        use constellation_meta::locks::{Grant, GrantId, LockMode};
+        let (mut h, dirs) = root_with_peer(Some(2));
+        let id = GrantId { node: 1, seq: 4646 };
+        let mut copy = None;
+        let gen = far_stream_and_grow(&mut h, &dirs, |h, gen| {
+            // The mirror's copy, as `lock_install_mirror` leaves it.
+            let g = Grant {
+                id,
+                node: 3,
+                ino: dirs[0],
+                mode: LockMode::Exclusive,
+                until: w(h.now).plus(600_000),
+                recalled: false,
+                gen,
+                confirmed: Grant::MINTED,
+                settled: true,
+            };
+            h.meta.locks().install(g);
+            copy = Some(g);
+        });
+        let copy = copy.expect("the copy was not installed");
+        assert_eq!(h.meta.locks().get(id), Some(copy), "the copy changed");
+        assert!(!h.core.lock_handoff_ids(gen).contains(&id), "moved");
+        assert_eq!(h.core.stats.lock_move_kept_foreign, 1);
+        assert_eq!(h.core.stats.lock_move_kept_of_gen, 0);
+        assert_eq!(h.core.stats.lock_move_took_served, 0);
+        let renew = |h: &mut Harness, req: u64| {
+            let out = h.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::LockRenew {
+                    req: OpId(req),
+                    entries: vec![crate::event::LockRenewEntry {
+                        ino: dirs[0],
+                        grant: id,
+                        mode: LockMode::Exclusive,
+                        late: false,
+                    }],
+                    sent: HonourMs(h.now.0),
+                    clock: 1,
+                },
+            });
+            sends(&out).into_iter().find_map(|(n, m)| match m {
+                PeerMsg::LockRenewed { results, .. } if n == 3 => {
+                    Some(results.iter().map(|r| r.2).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+        };
+        // The generation serves the inode: the root points the holder there
+        // and does not extend its copy.
+        assert!(
+            matches!(
+                renew(&mut h, 80).as_deref(),
+                Some([crate::event::LockRenewResult::NotOwner { owner: 2, .. }])
+            ),
+            "the root answered a renewal of a record of a live generation"
+        );
+        assert_eq!(h.meta.locks().get(id), Some(copy), "the copy was extended");
+        // The generation ends: the inode is the root's, and the copy is an
+        // ordinary record there.
+        crate::replica::Replica::apply_segment(
+            &h.meta,
+            5,
+            1,
+            0,
+            &[],
+            &[],
+            &[LogRecord::DelegateNodeEnded {
+                node: 2,
+                gen,
+                through: 0,
+            }],
+        )
+        .unwrap();
+        let now = h.now;
+        h.core
+            .lock_on_generation_ended(Now::same(now.0), gen, &h.meta);
+        let after = renew(&mut h, 81);
+        assert!(
+            matches!(
+                after.as_deref(),
+                Some([crate::event::LockRenewResult::Ok { .. }])
+            ),
+            "the copy is not renewed once its generation ended: {after:?}"
+        );
+        let out = lock_request_from(&mut h, 2, OpId(82), dirs[0], false);
+        assert!(
+            !grant_sent_to(&out, 2, dirs[0], OpId(82)),
+            "a conflicting request was granted beside the copy: {out:?}"
+        );
+    }
+
     /// The root's own stream on `dirs[0]`, a lock grant under it, and the
     /// root refusing its own batches (a root not usable for a moment):
     /// returns the harness, the directories, the stream and the grant.
