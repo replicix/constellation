@@ -215,6 +215,12 @@ pub(crate) struct ClientOp {
     /// TFIX R2: forwards of this settle that timed out and whose request
     /// stays mapped to it, oldest first (at most [`MAX_LATE_REQS`]).
     pub late_reqs: Vec<LateReq>,
+    /// W2hang: the epoch under which `resolve_moot_waits` last resolved this
+    /// op (it may have gone straight back to `Backoff`). Its own back-off timer drives it from there: a
+    /// settle that went back to `Backoff` (asked again, waiting for the
+    /// sequencer's row or its own stream) is not resolved again by every
+    /// event of the epoch.
+    pub moot_backoff_epoch: Option<Epoch>,
     /// ADR-58 follow-up: when this settle first asked a node in a frozen
     /// epoch (the latency of the answer it gets is measured from here).
     pub frozen_since: Option<WaitMs>,
@@ -972,6 +978,7 @@ impl Core {
                 probe_settle: false,
                 fwd_settle: None,
                 late_reqs: Vec::new(),
+                moot_backoff_epoch: None,
                 frozen_since: None,
                 held_by: None,
                 touched_gen,
@@ -4851,7 +4858,15 @@ impl Core {
             // Round 9 (review 3, MUST-2): a settle of this node's own backing
             // off between forwards; its timer would resolve it so
             // (`on_forward_backoff`), up to a backoff later.
-            Phase::Backoff => c.settle,
+            //
+            // W2hang: once per epoch. The resolution can end in `Backoff`
+            // again (the op was sent to a sequencer that may have run it, and
+            // this node's own stream does not take it: the answer is the
+            // sequencer's row or the stream's release, neither of which this
+            // pass brings). Resolving it again on every event re-armed its
+            // timer each time, and an event that is a stale timer's own fire
+            // re-armed two: the events multiplied without end.
+            Phase::Backoff => c.settle && c.moot_backoff_epoch != Some(epoch),
             // W2 (Fix 2): an op waiting for a lease read to learn who holds.
             // This node holds with its view open, and the acquisition
             // tailed to head first, so the answer would only say "this
@@ -4885,6 +4900,7 @@ impl Core {
             let c = self.clients.get_mut(&rid).expect("present");
             let kind = c.phase_kind();
             let backing_off = matches!(c.phase, Phase::Backoff);
+            c.moot_backoff_epoch = Some(epoch);
             let learning = matches!(c.phase, Phase::LearnHolder);
             if learning {
                 // The read stays out and cannot be cancelled: leave the
@@ -4937,6 +4953,13 @@ impl Core {
                     .get(&rid)
                     .is_none_or(|c| c.phase != Phase::LearnHolder),
                 "a mooted LearnHolder op left in LearnHolder"
+            );
+            // Every moot arm resolves an op once per view: it must not come
+            // out of the resolution in a moot phase again (the Backoff arm
+            // is gated by `moot_backoff_epoch`, the others by their phase).
+            debug_assert!(
+                self.clients.get(&rid).is_none_or(|c| !moot(c)),
+                "a resolved op is still moot"
             );
         }
     }

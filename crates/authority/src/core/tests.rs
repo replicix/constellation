@@ -102691,6 +102691,143 @@ mod root_own_sticky {
             );
         }
     }
+
+    /// Two settles of the root's own ops under its own sticky grant, in
+    /// `Backoff` (sent to a sequencer that may have run them, so the stream
+    /// does not take them: asked again after a back-off).
+    fn settles_asked_again_under_the_own_grant() -> (Harness, Vec<Rid>) {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        own_grant_of(&h, dirs[0]).expect("granted");
+        archive_and_step(&mut h);
+        let mut rids = Vec::new();
+        for (seq, name) in [(1, "a"), (2, "b")] {
+            let rid = h.rid(seq);
+            h.core.note_in_doubt(rid);
+            let op = create_in(&h, dirs[0], name);
+            h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            let c = h.core.clients.get_mut(&rid).expect("in flight");
+            assert_eq!(
+                c.phase,
+                crate::core::client::Phase::Backoff,
+                "{name}: not asked again after a back-off"
+            );
+            assert!(c.timer.is_some(), "{name}: no back-off timer");
+            c.settle = true;
+            rids.push(rid);
+        }
+        (h, rids)
+    }
+
+    /// W2hang (`far-root-writes-held-own` under slow lease reads, seeds 4600
+    /// and 4666): two settles of the root's own ops, asked again behind its
+    /// own sticky grant, were resolved by `resolve_moot_waits` on every event
+    /// of the epoch, each time back into `Backoff` with a new timer. A
+    /// cancelled timer's fire is an event too, so every event armed two more
+    /// and the events multiplied at one instant, without end. Delivered as
+    /// the simulation does (a cancelled timer's fire reaches the core), the
+    /// timers in flight stay bounded and each settle is resolved once; then,
+    /// once the sequencer has said the op is this node's own, the settle's own
+    /// live timer hands it to the stream (it does not stall). Approximations:
+    /// the settle flag is set directly (not through the client deadline), and
+    /// the timers fire in order, not by due time. Fails on the parent: the
+    /// timers double with every round.
+    #[test]
+    fn settles_asked_again_under_the_own_grant_do_not_multiply_their_timers() {
+        let (mut h, rids) = settles_asked_again_under_the_own_grant();
+        let timers_of = |out: &[Action]| -> Vec<TimerId> {
+            out.iter()
+                .filter_map(|a| match a {
+                    Action::SetTimer { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut pending: std::collections::VecDeque<TimerId> = rids
+            .iter()
+            .map(|rid| h.core.clients[rid].timer.expect("armed"))
+            .collect();
+        let mut fired = 0;
+        let mut most = pending.len();
+        while let Some(id) = pending.pop_front() {
+            fired += 1;
+            let out = h.step(Event::Timer { id });
+            pending.extend(timers_of(&out));
+            most = most.max(pending.len());
+            assert!(
+                pending.len() <= 8,
+                "{} timers in flight after {fired} events: every event re-arms them",
+                pending.len()
+            );
+            h.advance(1);
+            // The settles wait for the sequencer's row or the stream; the
+            // run is long enough when the back-off timers have gone round.
+            if fired >= 40 {
+                break;
+            }
+        }
+        assert!(most >= 2, "no timer was ever in flight");
+        assert!(
+            h.core.stats.settles_backoff_resolved <= rids.len() as u64,
+            "a settle was resolved out of its back-off {} times",
+            h.core.stats.settles_backoff_resolved
+        );
+        for rid in &rids {
+            assert!(
+                h.core.clients.contains_key(rid),
+                "the settle was answered: the scenario does not hold it"
+            );
+        }
+        // No stall: the answer exists now (the sequencer says the op is
+        // ours and has not run it); the settle's live timer takes it.
+        let resolved = h.core.stats.settles_backoff_resolved;
+        let taken = h.core.stats.deleg_retry_executed;
+        let c = h.core.clients.get_mut(&rids[0]).expect("held");
+        c.sequencer_says_mine();
+        let timer = c.timer.expect("the settle has its live timer");
+        h.step(Event::Timer { id: timer });
+        assert_eq!(
+            h.core.stats.deleg_retry_executed,
+            taken + 1,
+            "the live timer did not hand the settle to the stream"
+        );
+        assert_eq!(h.core.stats.settles_backoff_resolved, resolved);
+    }
+
+    /// W2hang: the once-per-epoch gate is per epoch. A settle resolved under
+    /// epoch 1 is not resolved again by later events of epoch 1, and is
+    /// resolved at once when this node holds again under epoch 2 (round 9,
+    /// seed 73: the acquisition's own resolution).
+    #[test]
+    fn a_settle_backing_off_is_resolved_once_per_epoch() {
+        let (mut h, rids) = settles_asked_again_under_the_own_grant();
+        let activity = |h: &mut Harness| {
+            h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: Vec::new(),
+            })
+        };
+        let n = rids.len() as u64;
+        activity(&mut h);
+        assert_eq!(h.core.stats.settles_backoff_resolved, n, "epoch 1, first");
+        activity(&mut h);
+        activity(&mut h);
+        assert_eq!(h.core.stats.settles_backoff_resolved, n, "epoch 1, again");
+        h.hold(2, None);
+        activity(&mut h);
+        assert_eq!(h.core.stats.settles_backoff_resolved, 2 * n, "epoch 2");
+        activity(&mut h);
+        assert_eq!(
+            h.core.stats.settles_backoff_resolved,
+            2 * n,
+            "epoch 2, again"
+        );
+    }
 }
 
 /// Plan 46 M1.3 step 8 (ADR-56), C4: the root's side of a sticky grant's

@@ -3138,6 +3138,31 @@ fn an_unhonoured_own_release_does_not_wait_for_the_ops_its_honour_parks_in_the_s
     }
 }
 
+/// W2hang, seeds 4600 and 4666 of `far-root-writes-held-own` under slow lease
+/// reads (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): the root's two own
+/// settles, asked again behind its own sticky grant while it released it, were
+/// resolved by `resolve_moot_waits` on every event, each time with a new
+/// back-off timer; a cancelled timer's fire is an event, so the events
+/// multiplied at one instant (17 GB without an end). The driver's per-instant
+/// event bound turns a return of that into a failed seed; on the parent it
+/// fails here.
+#[test]
+fn settles_asked_again_behind_the_roots_own_grant_do_not_storm_in_the_sim() {
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..far_root_writes_held_own_config()
+    };
+    for seed in [4600u64, 4666] {
+        run_seed(seed, config.clone()).unwrap_or_else(|e| {
+            panic!(
+                "far-root-writes-held-own seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=far-root-writes-held-own \
+                 AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+            )
+        });
+    }
+}
+
 /// Two stalls of `sticky-root-designee-inbox`, pinned on the seeds that showed
 /// them: seed 216, 1025 and 1128, a delegate that held the lease itself (no
 /// root in view) and then met a root whose cursor was behind the old root's

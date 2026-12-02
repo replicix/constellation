@@ -41,6 +41,10 @@ pub const PEERS_TICK_MS: i64 = 500;
 /// as a request loop (see `Driver::run`).
 const S3_IN_FLIGHT_BOUND: usize = 10_000;
 
+/// The most events one node's driver may handle at one simulated instant
+/// before the run fails as an event storm (see `Driver::run`).
+const EVENTS_PER_INSTANT_BOUND: u64 = 20_000;
+
 /// The event each node's driver is handling right now, for the stall
 /// watchdog (`AUTHORITY_SIM_WATCHDOG=1`): a `Core::handle` that never
 /// returns blocks the whole current-thread runtime, so only another OS
@@ -1049,6 +1053,7 @@ impl NodeHandle {
             bootstrap: None,
             deferred: Vec::new(),
             events_handled: 0,
+            same_instant: (None, 0),
             panic_after_events: env.panic_after_events,
             fast_path: env.fast_path,
             held: None,
@@ -1410,6 +1415,11 @@ struct Driver {
     deferred: Vec<Event>,
     /// Events this driver has handled, for `panic_after_events`.
     events_handled: u64,
+    /// The simulation's (paused runtime) time of the last event, and how many
+    /// events in a row were handled at it (`EVENTS_PER_INSTANT_BOUND`). Not a
+    /// node's own clock: a stepped or suspended one may stand still for good
+    /// reason.
+    same_instant: (Option<tokio::time::Instant>, u64),
     panic_after_events: Option<u64>,
     fast_path: super::run::FastPath,
     /// F1: the fast-path write held behind the slow writer, if any.
@@ -2585,6 +2595,23 @@ impl Driver {
                 }
             }
             self.events_handled += 1;
+            // Events beget events at one simulated instant (w2hang: a settle
+            // re-armed its back-off timer on every event, and a stale timer's
+            // fire re-armed two): time stops, the timers multiply, and the run
+            // grew past 17 GB without an end. It fails the run here instead.
+            let instant = tokio::time::Instant::now();
+            if self.same_instant.0 == Some(instant) {
+                self.same_instant.1 += 1;
+            } else {
+                self.same_instant = (Some(instant), 1);
+            }
+            assert!(
+                self.same_instant.1 <= EVENTS_PER_INSTANT_BOUND,
+                "node {}: {} events at one simulated instant, wall={} (an event storm: time does not advance)",
+                self.id,
+                self.same_instant.1,
+                now.wall.0
+            );
             // A core's S3 requests in flight stay bounded. A request loop
             // (long-delegated-backup seed 1682: a lease read after every
             // event, each answer issuing the next) grew them past 250,000
