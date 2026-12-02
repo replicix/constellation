@@ -10938,7 +10938,7 @@ struct OracleTotals {
     root_own_core: [u64; 15],
     /// `Report::observed_tentative` and `own_stream_observed_rolled_back`, summed over the seeds that passed (the
     /// second is always 0 there: under strict gating a non-zero count fails the seed).
-    observed_own: (usize, usize),
+    observed_own: (usize, usize, usize),
     ll_core: [u64; 11],
     hold_core: [u64; 12],
     quarantine_core: [u64; 6],
@@ -11438,6 +11438,12 @@ impl OracleTotals {
         for e in &r.unsettled_all {
             eprintln!("SWEEP-UNSETTLED-ALL {label} seed {seed}: {e}");
         }
+        if r.own_observed_operator_cost > 0 {
+            eprintln!(
+                "SWEEP-OWN-OPERATOR-COST {label} seed {seed}: {}",
+                r.own_observed_operator_cost
+            );
+        }
         // (The cores' `client_unsettled_eio` below counts the last
         // incarnation of each node only; the classification covers every
         // incarnation, so its total can exceed it in a run with restarts.)
@@ -11448,6 +11454,7 @@ impl OracleTotals {
         }
         self.observed_own.0 += r.observed_tentative;
         self.observed_own.1 += r.own_stream_observed_rolled_back;
+        self.observed_own.2 += r.own_observed_operator_cost;
         self.i2 += r.identity_copies;
         self.i2c += r.non_verbatim;
         self.i2c_abandon_rerun.0 += r.i2c_abandon_rerun as u64;
@@ -11807,8 +11814,8 @@ impl OracleTotals {
             self.root_own_core[14]
         );
         eprintln!(
-            "OWN-OBSERVED-TOTALS {label} seeds {}/{seeds}: observed_tentative {}, own_stream_observed_rolled_back {}",
-            self.seeds, self.observed_own.0, self.observed_own.1
+            "OWN-OBSERVED-TOTALS {label} seeds {}/{seeds}: observed_tentative {}, own_stream_observed_rolled_back {}, own_observed_operator_cost {}",
+            self.seeds, self.observed_own.0, self.observed_own.1, self.observed_own.2
         );
         eprintln!(
             "HANDOVER-TOTALS {label} seeds {}/{seeds}: requested {} (`deleg_handovers_requested`), granted after the row {} (`place_handover_granted`), \
@@ -24703,6 +24710,34 @@ fn the_own_stream_observer_oracle_fails_the_control_seeds() {
         );
         run_seed(seed, far_root_writes_held_own_config())
             .unwrap_or_else(|e| panic!("seed {seed} fails without the knob: {e}"));
+    }
+}
+
+/// ADR-55 D3: a refusal of the root's own stream that rests only on rows an
+/// operator's `repair abandon --force` gave up (the holder died, its stream
+/// was abandoned, the refusal's own row lies past the same cut) saw the
+/// operator's accepted cost, as `ack_given_up` already treats the same
+/// generation's OK answers. Seeds 753 and 1999 of `sticky-leave-root` under
+/// slow lease reads failed `own_stream_observed_rolled_back` before the
+/// correction; now each passes and counts the excuse.
+#[test]
+fn an_abandons_own_stream_refusals_are_the_operators_cost() {
+    for seed in [753u64, 1999] {
+        let cfg = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..sticky_leave_root_config()
+        };
+        let r = run_seed(seed, cfg).unwrap_or_else(|e| {
+            panic!(
+                "seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=sticky-leave-root \
+                 AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+            )
+        });
+        assert_eq!(
+            r.own_observed_operator_cost, 1,
+            "seed {seed}: exactly one refusal rests on the abandoned rows"
+        );
+        assert_eq!(r.own_stream_observed_rolled_back, 0, "seed {seed}");
     }
 }
 

@@ -7,7 +7,9 @@ use super::check;
 use super::chunks::{ChunkWorld, CHUNK_SIZE};
 use super::clock::Clock;
 use super::history::dir_of;
-use super::history::{check_linearizable, check_linearizable_witnessed_with, History, NsOp, NsRet};
+use super::history::{
+    check_linearizable, check_linearizable_witnessed_costed, History, NsOp, NsRet,
+};
 use super::node::{read_lease, CommitRecord, NodeEnv, NodeHandle, PEERS_TICK_MS};
 use super::oracle::S4_MARK;
 use super::store::{Bucket, Fault, OpKind, Rule, When};
@@ -1678,6 +1680,8 @@ pub struct Report {
     pub observed_tentative: usize,
     /// ADR-55 R-H: `Final` answers of the root's own stream that only a rolled-back effect explains (`own_stream_observed_rolled_back`).
     pub own_stream_observed_rolled_back: usize,
+    /// ADR-55 D3: refusals of the root's own stream that only the operator's `repair abandon --force` explains (excused, counted).
+    pub own_observed_operator_cost: usize,
     /// Plan 30 §M6: the per-node session checks.
     pub sessions: super::session::SessionReport,
     /// Plan 30 §M8: close-to-open (enforced under `strict`).
@@ -7947,18 +7951,31 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // fault is written for, as it did, and every run the history alone fails
     // still fails with its message.
     let mut history_err: Option<String> = None;
+    let abandon_acks = oracles.acks.lock().unwrap().clone();
+    let abandon_cuts = super::cut::StreamCuts::of_log(&oracle);
+    let abandon_cost = |observer: &Rid, explainer: &Rid| {
+        super::oracle::own_observed_operator_cost(
+            &abandon_acks,
+            &abandon_cuts,
+            &operator_lost_rids,
+            observer,
+            explainer,
+        )
+    };
     for (i, proj) in projections.iter().enumerate() {
-        match check_linearizable_witnessed_with(
+        match check_linearizable_witnessed_costed(
             proj,
             &tentative,
             &dropped_rids,
             &operator_cost,
             &oracle.completed_at,
             &journal,
+            &abandon_cost,
         ) {
             Ok(w) => {
                 witness.observed_tentative += w.observed_tentative;
                 witness.observed_dropped += w.observed_dropped;
+                witness.merge_abandon(&w);
                 witness.observers.extend(w.observers);
             }
             Err(e) => {
@@ -8002,6 +8019,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // (A refusal that the ops of an operator's `repair drop-held` explain on
     // their own saw the operator's cost, ADR-59 part A: not counted, as
     // `strict_durability` below subtracts `observed_dropped`.)
+    // (A refusal whose every explaining op is an answer the operator's
+    // `repair abandon --force` gave up, from the same generation at a lower
+    // index, with its own row past the same cut, saw the operator's cost,
+    // ADR-55 D3: counted in `own_observed_operator_cost`, never dropped
+    // silently; the refusals of an abandon align with `ack_given_up`.)
     let mut observed_own: Vec<Rid> = witness
         .observers
         .difference(&witness.dropped_observers)
@@ -8009,6 +8031,12 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         .copied()
         .collect();
     observed_own.sort();
+    let excusable = witness.excused_abandon_observers();
+    let (excused, counted): (Vec<Rid>, Vec<Rid>) = observed_own
+        .into_iter()
+        .partition(|rid| excusable.contains(rid));
+    let observed_own = counted;
+    report.own_observed_operator_cost = excused.len();
     report.own_stream_observed_rolled_back = observed_own.len();
     if !observed_own.is_empty() && (cfg.strict_lone || cfg.strict_durability) {
         let acks = oracles.acks.lock().unwrap();

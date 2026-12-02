@@ -3776,6 +3776,49 @@ pub fn ack_given_up(
         })
 }
 
+/// The origins `(g, idx)` of the non-relay answers of `rid` that were judged
+/// `class`, with a transaction.
+fn answer_origins(acks: &[AckEntry], rid: &Rid, class: Judged, ok_only: bool) -> Vec<(u64, u64)> {
+    acks.iter()
+        .filter(|a| a.rid == *rid && !a.is_relay())
+        .filter(|a| !ok_only || a.kind == OutcomeKind::Ok)
+        .filter_map(|a| {
+            let j = a.judged.as_ref()?;
+            (j.class == Some(class)).then_some(())?;
+            Some(j.tx.as_ref()?.origin)
+        })
+        .collect()
+}
+
+/// ADR-55 D3's accepted cost: whether `explainer` (a tentative op) is one the
+/// operator's `repair abandon --force` gave up that may explain the refusal
+/// `observer` saw on the root's own stream. All must hold: every `Final`
+/// answer of `observer` is a row `(g, idx)` of a generation the log shows
+/// abandoned with `idx` past the cut of its end; `explainer` is in
+/// `operator_lost`; and every `Final` OK answer of `explainer` (it needs one)
+/// is a row of the same `g` with a lower index than the observer's. Aligns an abandon's
+/// refusals with [`ack_given_up`], which moves only OK answers.
+pub fn own_observed_operator_cost(
+    acks: &[AckEntry],
+    cuts: &super::cut::StreamCuts,
+    operator_lost: &BTreeSet<Rid>,
+    observer: &Rid,
+    explainer: &Rid,
+) -> bool {
+    let seen = answer_origins(acks, observer, Judged::Final, false);
+    let said = answer_origins(acks, explainer, Judged::Final, true);
+    let past_cut = |(g, idx): &(u64, u64)| {
+        *g != 0 && cuts.abandoned.contains(g) && cuts.cut.get(g).is_some_and(|cut| idx > cut)
+    };
+    operator_lost.contains(explainer)
+        && !seen.is_empty()
+        && !said.is_empty()
+        && seen.iter().all(past_cut)
+        && seen
+            .iter()
+            .all(|(g, idx)| said.iter().all(|(g2, idx2)| g2 == g && idx2 < idx))
+}
+
 /// The Group answers (rid and the origin of the abandoned row) of an abandon
 /// that the log nevertheless completes (the maintainer decided this
 /// allowance on 2026-11-15, I2 (c)): the op was
@@ -6957,6 +7000,93 @@ mod tests {
         assert_eq!(lost, BTreeSet::from([r]));
         let lost = unlogged_delegate_rows(&o, &log_with(seg(1, &[]), &[(r, (1, 0))]));
         assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    /// An answer of rid `r` judged `class` for the row `(g, idx)`.
+    fn row_ack(r: Rid, kind: OutcomeKind, class: Judged, g: u64, idx: u64) -> AckEntry {
+        AckEntry {
+            judged: Some(Judgement {
+                class: Some(class),
+                expected: Expected::Class(class),
+                tx: Some(TxRef {
+                    node: 1,
+                    first: idx,
+                    last: idx,
+                    origin: (g, idx),
+                    epoch: 1,
+                    records: Vec::new(),
+                }),
+                detail: String::new(),
+                mismatch: None,
+            }),
+            ..ack(1, r, idx, kind, false)
+        }
+    }
+
+    /// ADR-55 D3, an abandon's refusals (aligned with `ack_given_up`): the
+    /// excuse of a refusal on the root's own stream holds exactly when every
+    /// condition does; each twin breaks one and keeps counting.
+    #[test]
+    fn own_observed_operator_cost_needs_every_condition() {
+        use super::super::cut::StreamCuts;
+        const G: u64 = 9;
+        let (obs, op) = (rid(1, 2), rid(1, 1));
+        let cuts = StreamCuts {
+            cut: BTreeMap::from([(G, 3), (G + 1, 3)]),
+            abandoned: BTreeSet::from([G]),
+        };
+        let lost = BTreeSet::from([op]);
+        let acks = |op_g: u64, op_idx: u64, obs_g: u64, obs_idx: u64| {
+            vec![
+                row_ack(op, OutcomeKind::Ok, Judged::Final, op_g, op_idx),
+                row_ack(obs, OutcomeKind::Exists, Judged::Final, obs_g, obs_idx),
+            ]
+        };
+        let excused = |a: &[AckEntry], c: &StreamCuts, l: &BTreeSet<Rid>| {
+            own_observed_operator_cost(a, c, l, &obs, &op)
+        };
+        // Positive: same generation, abandoned, both rows past the cut, the
+        // explaining op lower and operator-lost.
+        assert!(excused(&acks(G, 4, G, 5), &cuts, &lost));
+        // Different generation for the explaining op.
+        assert!(!excused(&acks(G + 1, 4, G, 5), &cuts, &lost));
+        // The observer's row at the cut, not past it.
+        assert!(!excused(&acks(G, 2, G, 3), &cuts, &lost));
+        // The generation not abandoned.
+        let kept = StreamCuts {
+            abandoned: BTreeSet::new(),
+            ..cuts.clone()
+        };
+        assert!(!excused(&acks(G, 4, G, 5), &kept, &lost));
+        // The explaining op not operator-lost.
+        assert!(!excused(&acks(G, 4, G, 5), &cuts, &BTreeSet::new()));
+        // The explaining op at a higher (or the same) index than the observer.
+        assert!(!excused(&acks(G, 6, G, 5), &cuts, &lost));
+        assert!(!excused(&acks(G, 5, G, 5), &cuts, &lost));
+        // A non-Final observer answer is not the holder's own disk.
+        let mut weak = acks(G, 4, G, 5);
+        weak[1] = row_ack(obs, OutcomeKind::Exists, Judged::Group, G, 5);
+        assert!(!excused(&weak, &cuts, &lost));
+        // No answer of the observer or explainer: nothing to excuse.
+        assert!(!excused(&[], &cuts, &lost));
+        // Two Final answers of the observer, one of them at the cut.
+        let mut two_seen = acks(G, 4, G, 5);
+        two_seen.push(row_ack(obs, OutcomeKind::Exists, Judged::Final, G, 3));
+        assert!(!excused(&two_seen, &cuts, &lost));
+        // The same, with the explainer below both rows: only the observer's
+        // row at the cut keeps it counting (every Final answer must be past it).
+        let mut at_cut = acks(G, 2, G, 5);
+        at_cut.push(row_ack(obs, OutcomeKind::Exists, Judged::Final, G, 3));
+        assert!(!excused(&at_cut, &cuts, &lost));
+        assert!(excused(&acks(G, 2, G, 5), &cuts, &lost));
+        // Two Final OK answers of the explainer, one of another generation.
+        let mut two_said = acks(G, 4, G, 5);
+        two_said.push(row_ack(op, OutcomeKind::Ok, Judged::Final, G + 1, 4));
+        assert!(!excused(&two_said, &cuts, &lost));
+        // A refusal of the explainer is no OK answer: it cannot be the cost.
+        let mut refused = acks(G, 4, G, 5);
+        refused[0] = row_ack(op, OutcomeKind::Exists, Judged::Final, G, 4);
+        assert!(!excused(&refused, &cuts, &lost));
     }
 
     /// Plan 46 M1.3, maintainer decision 2026-11-15: an op the abandon gave

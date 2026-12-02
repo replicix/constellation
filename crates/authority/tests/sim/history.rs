@@ -717,6 +717,33 @@ pub fn check_linearizable_witnessed_with(
     completed_at: &std::collections::HashMap<Rid, (u64, usize)>,
     journal: &JournalOrder,
 ) -> Result<Witness, String> {
+    check_linearizable_witnessed_costed(
+        events,
+        tentative,
+        dropped,
+        operator_cost,
+        completed_at,
+        journal,
+        &|_, _| false,
+    )
+}
+
+/// [`check_linearizable_witnessed_with`], with `abandon_cost(observer, op)`:
+/// whether the tentative `op` is one the operator's abandon gave up that may
+/// explain the refusal `observer` saw (ADR-55 D3's accepted cost). An
+/// observer is listed in [`Witness::abandon_observers`] exactly when the
+/// tentative ops for which `abandon_cost` holds explain it alone and the
+/// others do not: every op that explains it is the operator's cost.
+#[allow(clippy::too_many_arguments)] // the `_with` signature plus one predicate
+pub fn check_linearizable_witnessed_costed(
+    events: &[HistEvt],
+    tentative: &HashSet<Rid>,
+    dropped: &HashSet<Rid>,
+    operator_cost: &HashSet<Rid>,
+    completed_at: &std::collections::HashMap<Rid, (u64, usize)>,
+    journal: &JournalOrder,
+    abandon_cost: &dyn Fn(&Rid, &Rid) -> bool,
+) -> Result<Witness, String> {
     use std::collections::HashMap;
     let mut invoke_at: HashMap<Rid, (usize, NsOp)> = HashMap::new();
     let mut return_at: HashMap<Rid, (usize, NsRet)> = HashMap::new();
@@ -831,79 +858,94 @@ pub fn check_linearizable_witnessed_with(
                 _ => None,
             })
             .collect();
-        let mut early: Vec<(usize, &NsOp, bool)> = invoke_at
-            .iter()
-            .filter(|(t, (inv_t, _))| tentative.contains(*t) && inv_t < ret_i)
-            .map(|(t, (inv_t, op_t))| {
-                (
-                    *inv_t,
-                    first_runs.get(t).unwrap_or(op_t),
-                    dropped.contains(t),
-                )
-            })
-            .collect();
-        early.sort_by_key(|(i, _, _)| *i);
-        // The ones `repair drop-held` rolled back, and the other tentative
-        // ones (a deposition's), each in invocation order.
-        let by_drop: Vec<(usize, &NsOp)> = early
-            .iter()
-            .filter(|(_, _, d)| *d)
-            .map(|(i, t, _)| (*i, *t))
-            .collect();
-        let others: Vec<(usize, &NsOp)> = early
-            .iter()
-            .filter(|(_, _, d)| !*d)
-            .map(|(i, t, _)| (*i, *t))
-            .collect();
-        let explained = (lo..=hi).any(|i| {
-            let all = {
-                let mut st = states[i].clone();
-                for (_, t, _) in &early {
-                    st.invoke(t);
-                }
-                st.is_valid_step(op, ret)
-            };
-            // A subset of the ops an operator's drop rolled back
-            // (`dropped`), with the other tentative ones (a deposition's)
-            // either all applied or none, in any order when few (the
-            // sequencer executed them in the order they reached it, not
-            // the order they were invoked in): the holder executed the
-            // ones it had when it refused, and not the ones that reached
-            // it later — a chain the drop rolls back whole and replays by
-            // rid, each in its own turn. The other tentative ops are tried
-            // all together or one alone, never as a subset of their own: a
-            // long list of them would explain anything.
-            let subset = || {
-                by_drop.len() <= TENTATIVE_SUBSET_MAX
-                    && (1u32..(1u32 << by_drop.len())).any(|mask| {
-                        [false, true].into_iter().any(|with_others| {
-                            let chain: Vec<&NsOp> = by_drop
-                                .iter()
-                                .enumerate()
-                                .filter(|(k, _)| mask & (1 << k) != 0)
-                                .map(|(_, (_, t))| *t)
-                                .collect();
-                            // (The other tentative ones, if any, are
-                            // in force first, in invocation order.)
-                            let mut base = states[i].clone();
-                            if with_others {
-                                for (_, t) in &others {
-                                    base.invoke(t);
+        let early_of = |keep: &dyn Fn(&Rid) -> bool| -> Vec<(usize, &NsOp, bool)> {
+            let mut early: Vec<(usize, &NsOp, bool)> = invoke_at
+                .iter()
+                .filter(|(t, (inv_t, _))| tentative.contains(*t) && inv_t < ret_i && keep(t))
+                .map(|(t, (inv_t, op_t))| {
+                    (
+                        *inv_t,
+                        first_runs.get(t).unwrap_or(op_t),
+                        dropped.contains(t),
+                    )
+                })
+                .collect();
+            early.sort_by_key(|(i, _, _)| *i);
+            early
+        };
+        let explain_early = |early: &[(usize, &NsOp, bool)]| -> bool {
+            // The ones `repair drop-held` rolled back, and the other tentative
+            // ones (a deposition's), each in invocation order.
+            let by_drop: Vec<(usize, &NsOp)> = early
+                .iter()
+                .filter(|(_, _, d)| *d)
+                .map(|(i, t, _)| (*i, *t))
+                .collect();
+            let others: Vec<(usize, &NsOp)> = early
+                .iter()
+                .filter(|(_, _, d)| !*d)
+                .map(|(i, t, _)| (*i, *t))
+                .collect();
+            (lo..=hi).any(|i| {
+                let all = {
+                    let mut st = states[i].clone();
+                    for (_, t, _) in early.iter() {
+                        st.invoke(t);
+                    }
+                    st.is_valid_step(op, ret)
+                };
+                // A subset of the ops an operator's drop rolled back
+                // (`dropped`), with the other tentative ones (a deposition's)
+                // either all applied or none, in any order when few (the
+                // sequencer executed them in the order they reached it, not
+                // the order they were invoked in): the holder executed the
+                // ones it had when it refused, and not the ones that reached
+                // it later — a chain the drop rolls back whole and replays by
+                // rid, each in its own turn. The other tentative ops are tried
+                // all together or one alone, never as a subset of their own: a
+                // long list of them would explain anything.
+                let subset = || {
+                    by_drop.len() <= TENTATIVE_SUBSET_MAX
+                        && (1u32..(1u32 << by_drop.len())).any(|mask| {
+                            [false, true].into_iter().any(|with_others| {
+                                let chain: Vec<&NsOp> = by_drop
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(k, _)| mask & (1 << k) != 0)
+                                    .map(|(_, (_, t))| *t)
+                                    .collect();
+                                // (The other tentative ones, if any, are
+                                // in force first, in invocation order.)
+                                let mut base = states[i].clone();
+                                if with_others {
+                                    for (_, t) in &others {
+                                        base.invoke(t);
+                                    }
                                 }
-                            }
-                            any_order(&chain, &base, op, ret)
+                                any_order(&chain, &base, op, ret)
+                            })
                         })
-                    })
-            };
-            all || early.iter().any(|(_, t, _)| {
-                let mut st = states[i].clone();
-                st.invoke(t);
-                st.is_valid_step(op, ret)
-            }) || subset()
-        });
+                };
+                all || early.iter().any(|(_, t, _)| {
+                    let mut st = states[i].clone();
+                    st.invoke(t);
+                    st.is_valid_step(op, ret)
+                }) || subset()
+            })
+        };
+        let early = early_of(&|_| true);
+        let explained = explain_early(&early);
         if explained {
             witness.observed_tentative += 1;
             witness.observers.insert(*rid);
+            // ADR-55 D3: every op that explains it is one the operator's
+            // abandon gave up: the allowed ones explain it alone, the rest
+            // cannot.
+            if explain_early(&early_of(&|t| abandon_cost(rid, t)))
+                && !explain_early(&early_of(&|t| !abandon_cost(rid, t)))
+            {
+                witness.abandon_observers.insert(*rid);
+            }
             // Whether the ops an operator's drop rolled back explain it
             // alone (none of a deposition's): the operator's action, not
             // the protocol's, took the effect it saw away.
@@ -1031,6 +1073,34 @@ pub struct Witness {
     /// own (counted in `observed_dropped`): what the drop took away is the
     /// operator's cost, not a rollback of the protocol's.
     pub dropped_observers: HashSet<Rid>,
+    /// The rids among `observers` whose every explaining op is one the
+    /// operator's abandon gave up (see [`check_linearizable_witnessed_costed`]).
+    pub abandon_observers: HashSet<Rid>,
+    /// Across projections: the rids some projection lists as an observer that
+    /// its abandon-given-up ops do not explain alone (see
+    /// [`Witness::merge_abandon`]).
+    pub not_abandon_observers: HashSet<Rid>,
+}
+
+impl Witness {
+    /// Fold one directory projection's witness `w` into the run's: a rid is
+    /// excused as the operator's abandon cost only if every projection that
+    /// saw it as an observer found all its explainers given up (a cross-
+    /// directory rename can be an observer in two projections).
+    pub fn merge_abandon(&mut self, w: &Witness) {
+        self.abandon_observers
+            .extend(w.abandon_observers.iter().copied());
+        self.not_abandon_observers
+            .extend(w.observers.difference(&w.abandon_observers).copied());
+    }
+
+    /// The observers excused as the operator's abandon cost.
+    pub fn excused_abandon_observers(&self) -> HashSet<Rid> {
+        self.abandon_observers
+            .difference(&self.not_abandon_observers)
+            .copied()
+            .collect()
+    }
 }
 
 /// Plan 30 §M6/§M11 (EC2 campaign 7, finding B-1): the log keeps every
@@ -1444,6 +1514,97 @@ mod tests {
         let resumed: HashMap<Rid, (u64, u64, u64)> = [(rid(1), (1, 1, 5))].into_iter().collect();
         let err = check_session_order(&events, &none, &at, &journal, &resumed).unwrap_err();
         assert!(err.contains(&format!("{:?} returned", rid(2))), "{err}");
+    }
+
+    /// A rid that one directory's projection excuses but another's lists as
+    /// an observer of a non-given-up op is not excused.
+    #[test]
+    fn a_cross_directory_observer_is_excused_only_if_every_projection_excuses_it() {
+        let w = |observers: &[u64], abandon: &[u64]| Witness {
+            observers: observers.iter().map(|r| rid(*r)).collect(),
+            abandon_observers: abandon.iter().map(|r| rid(*r)).collect(),
+            ..Witness::default()
+        };
+        let mut run = Witness::default();
+        run.merge_abandon(&w(&[2, 3], &[2, 3]));
+        run.merge_abandon(&w(&[3], &[]));
+        assert_eq!(run.excused_abandon_observers(), HashSet::from([rid(2)]));
+    }
+
+    /// ADR-55 D3, an abandon's cost: a refusal is listed in
+    /// `abandon_observers` only when every op that explains it is allowed by
+    /// the predicate; an op that explains it alone and is not allowed keeps
+    /// it counting.
+    #[test]
+    fn abandon_observers_need_every_explainer_allowed() {
+        let evt = |thread, r: u64, op: Option<NsOp>, ret: Option<NsRet>| match (op, ret) {
+            (Some(op), _) => HistEvt::Invoke {
+                thread,
+                rid: rid(r),
+                op,
+            },
+            (_, Some(ret)) => HistEvt::Return {
+                thread,
+                rid: rid(r),
+                ret,
+            },
+            _ => unreachable!("an event is an invoke or a return"),
+        };
+        let create = || Some(NsOp::Create("f0".into()));
+        // t1 and t4 are both rolled back; each alone explains the refusal.
+        let two = vec![
+            evt(1, 1, create(), None),
+            evt(1, 1, None, Some(NsRet::Ok)),
+            evt(3, 4, create(), None),
+            evt(3, 4, None, Some(NsRet::Ok)),
+            evt(2, 2, create(), None),
+            evt(2, 2, None, Some(NsRet::Eexist)),
+        ];
+        let run = |events: &[HistEvt], tentative: &[u64], allowed: &[u64]| {
+            let tentative: HashSet<Rid> = tentative.iter().map(|r| rid(*r)).collect();
+            let allowed: HashSet<Rid> = allowed.iter().map(|r| rid(*r)).collect();
+            check_linearizable_witnessed_costed(
+                events,
+                &tentative,
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &JournalOrder::new(),
+                &|_, t| allowed.contains(t),
+            )
+            .expect("witnessed")
+        };
+        // The only explainer is allowed.
+        let w = run(
+            &two[..2]
+                .iter()
+                .chain(&two[4..])
+                .cloned()
+                .collect::<Vec<_>>(),
+            &[1],
+            &[1],
+        );
+        assert!(w.observers.contains(&rid(2)));
+        assert!(w.abandon_observers.contains(&rid(2)));
+        // The only explainer is not allowed.
+        let w = run(
+            &two[..2]
+                .iter()
+                .chain(&two[4..])
+                .cloned()
+                .collect::<Vec<_>>(),
+            &[1],
+            &[],
+        );
+        assert!(w.observers.contains(&rid(2)));
+        assert!(w.abandon_observers.is_empty());
+        // Another explainer that is not allowed also explains it alone.
+        let w = run(&two, &[1, 4], &[1]);
+        assert!(w.observers.contains(&rid(2)));
+        assert!(w.abandon_observers.is_empty());
+        // Both allowed.
+        let w = run(&two, &[1, 4], &[1, 4]);
+        assert!(w.abandon_observers.contains(&rid(2)));
     }
 
     #[test]
