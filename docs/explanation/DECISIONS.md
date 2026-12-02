@@ -6010,6 +6010,11 @@ before-images re-enter the same keys); treating a seed that changes the mode
 as exclusive on it (`WriteManifest` carries no mode); shipping part B's redo
 with part A (the oracle gate it needs does not converge).
 
+**Note (2026-12-02)**: the sim's refusal excuse for a drop-held's own-stream
+observers (`dropped_observers`) was never wired at run level, so it excused
+nothing; it was removed and the check stays as strict as it was. Only the
+`strict_durability` subtraction of `observed_dropped` remains.
+
 **May revert**: no. `flex-crash+durability` seeds 26, 283, 860, 1258 and 1751
 pin part A. Part B is pinned by `drop-held-chain-backed` seeds 1714, 1529 and
 1818 and by the five seeds above under the strict gate; drop contiguity by

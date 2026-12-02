@@ -8016,9 +8016,9 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         &oracles.acks.lock().unwrap(),
         &oracles.own_stream_rows.lock().unwrap(),
     );
-    // (A refusal that the ops of an operator's `repair drop-held` explain on
-    // their own saw the operator's cost, ADR-59 part A: not counted, as
-    // `strict_durability` below subtracts `observed_dropped`.)
+    // (No excuse for a refusal the ops of a `repair drop-held` explain: only
+    // `strict_durability` below subtracts `observed_dropped`; the refusal
+    // itself stays counted here.)
     // (A refusal whose every explaining op is an answer the operator's
     // `repair abandon --force` gave up, from the same generation at a lower
     // index, with its own row past the same cut, saw the operator's cost,
@@ -8026,7 +8026,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // silently; the refusals of an abandon align with `ack_given_up`.)
     let mut observed_own: Vec<Rid> = witness
         .observers
-        .difference(&witness.dropped_observers)
+        .iter()
         .filter(|rid| own_answered.contains(rid))
         .copied()
         .collect();
