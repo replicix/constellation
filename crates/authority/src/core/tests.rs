@@ -35106,6 +35106,25 @@ mod locks {
         assert_eq!(h.meta.locks().grants_len(), 2, "the grants stand");
     }
 
+    /// b677 (review M3): the same closed lease is not held again when this
+    /// node sealed its epoch (a deposition that kept the tenure's committed
+    /// rows as a member copy): no hold, no re-adoption, the move is owed.
+    #[test]
+    fn a_closed_lease_at_or_below_the_nodes_seal_is_not_held_again() {
+        let (mut h, _ino, _peer_ino, _peer_grant, object) = holder_with_grants_in_an_epoch();
+        let carrier = h.core.pr.carried;
+        h.step(epoch_report(false, false, false, &[1, 2], carrier));
+        assert!(h.core.epoch_claim_view(h.clk()).held.is_some());
+        h.step(epoch_report(true, false, false, &[1, 2], carrier));
+        h.core.bk.sealed = object.epoch;
+        h.step(epoch_report(true, true, false, &[1, 2], carrier));
+        assert!(!h.core.lease.epoch_held(), "not held again");
+        assert!(h.core.lease.held.is_none());
+        assert_eq!(h.core.stats.epoch_closed_leases_reheld, 0);
+        assert!(h.core.stats.epoch_hold_sealed_refused >= 1);
+        assert!(h.core.owes_carried_move());
+    }
+
     /// The refusing side: a CAS in doubt of the kept tenure wrote another
     /// lease epoch, so the object may be one no claim covers. Carried
     /// only by an epoch of this node alone; activated with others
@@ -72555,10 +72574,13 @@ mod await_retry {
     fn a_deposed_droppers_record_whose_put_lands_after_the_lease_went_is_followed() {
         let (mut h, broken) = holder_with_a_seed();
         h.meta.set_parent_taint_conservative(false);
-        put_member_copy_of_the_seed(&h);
         let _ = drop_held_decide_via_core(&mut h, broken);
         assert_eq!(h.meta.drop_plans().unwrap().len(), 1);
         let put = round_to_put(&mut h);
+        // (The copy is put once the segment is out, as the deposition's
+        // strand would: a holder never ships an epoch whose member copy it
+        // holds, `ship_over_own_member_copy`.)
+        put_member_copy_of_the_seed(&h);
         // The lease goes with the record's segment out.
         let mut out = Vec::new();
         h.core.deposed(h.clk(), 2, 2, 1, &h.meta, &mut out);
@@ -105785,6 +105807,852 @@ mod tail_prefix {
         assert_eq!(waiter.len(), 1, "the strict read is told once: {out:?}");
         assert!(waiter[0].is_err(), "never answered as fresh: {waiter:?}");
         no_follow_up(&out);
+    }
+}
+
+/// b677 (sim `locks-blips-tight-delegated` seed 677, lr arm): a holder whose
+/// group-acked rows are unshipped is deposed by a continuation epoch's stale
+/// claim (`stale_below` 2: a member sealed the tenure for a claim that never
+/// landed, so the S3 object still names this node). Its recovery rolls the
+/// rows back into the member copy of epoch 1 (plan 43 C1-4) and seals the
+/// epoch in the same transaction, so the tenure is never revived: the next
+/// claim of the lease is a takeover at epoch 2 that re-ships the copy
+/// verbatim before its first write.
+mod readopt_after_deposition {
+    use super::*;
+    use constellation_meta::RowCommit;
+
+    fn epoch_report(h: &mut Harness, open: bool, stale_below: Epoch) -> Vec<Action> {
+        h.step(Event::Control {
+            op: OpId(9_677),
+            req: Control::Epoch {
+                open,
+                active: open,
+                frozen: false,
+                flushing: !open,
+                base: 0,
+                members: vec![1, 2, 3],
+                carrier: None,
+                stale_below,
+            },
+        })
+    }
+
+    /// Answers every S3 request and upload in `out` (a lease read with
+    /// `own`), collecting the records of every segment put, until nothing
+    /// more is asked or `done` holds.
+    fn drive(
+        h: &mut Harness,
+        out: Vec<Action>,
+        own: &Lease,
+        puts: &mut Vec<Vec<LogRecord>>,
+        done: impl Fn(&Harness) -> bool,
+    ) -> Vec<Action> {
+        drive_cas(h, out, own, puts, done, &mut |_| {
+            S3Result::LeasePut(Ok(tag()))
+        })
+    }
+
+    /// [`drive`], with `cas` answering every lease CAS (it sees the lease
+    /// the CAS writes).
+    fn drive_cas(
+        h: &mut Harness,
+        mut out: Vec<Action>,
+        own: &Lease,
+        puts: &mut Vec<Vec<LogRecord>>,
+        done: impl Fn(&Harness) -> bool,
+        cas: &mut dyn FnMut(&Lease) -> S3Result,
+    ) -> Vec<Action> {
+        for _ in 0..60 {
+            if done(h) {
+                return out;
+            }
+            h.settle(&mut out);
+            if let Some(op) = out.iter().find_map(|a| match a {
+                Action::UploadDirtyChunks { op, .. } => Some(*op),
+                _ => None,
+            }) {
+                out = h.step(Event::UploadsDone {
+                    op,
+                    result: UploadResult::Done { held: 0 },
+                });
+                continue;
+            }
+            let Some((op, req)) = s3_ops(&out)
+                .into_iter()
+                .find(|(_, r)| !matches!(r, S3Op::HeartbeatRead))
+                .map(|(op, r)| (op, r.clone()))
+            else {
+                return out;
+            };
+            let result = match req {
+                S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((own.clone(), tag())))),
+                S3Op::LeaseSwap { lease, .. } => cas(&lease),
+                S3Op::SegmentPut { payload, .. } => {
+                    puts.push(crate::segment::decode(&payload).unwrap().records);
+                    S3Result::SegmentPut(Ok(()))
+                }
+                S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                S3Op::InboxDrain { .. } => S3Result::InboxDrain(Ok(Vec::new())),
+                S3Op::InboxPut { .. } => S3Result::InboxPut(Ok(())),
+                S3Op::InboxDelete { .. } => S3Result::InboxDelete(Ok(())),
+                S3Op::InboxTombstone { .. } => S3Result::InboxTombstone(Ok(())),
+                S3Op::InboxLastN { .. } => S3Result::InboxLastN(Ok(None)),
+                S3Op::HeartbeatPut { .. } => S3Result::HeartbeatPut(Ok(())),
+                other => panic!("unexpected S3 request {other:?}"),
+            };
+            out = h.step(Event::S3 { op, result });
+        }
+        panic!("the job did not settle");
+    }
+
+    /// A node deposed by a stale claim with unshipped rows, recovered.
+    struct Deposed {
+        h: Harness,
+        /// What S3 still holds: this node's lease at epoch 1.
+        own: Lease,
+        puts: Vec<Vec<LogRecord>>,
+        rids: Vec<Rid>,
+        /// The journal seq each row started at.
+        firsts: Vec<u64>,
+        /// Every lease CAS of `readopt` loses to a peer's claim.
+        cas_conflicts: bool,
+        /// What S3 holds when the claim reads it (default: `own`, the lease
+        /// this node's re-adoption was told of).
+        s3: Option<Lease>,
+        /// The lease epochs the CASes `readopt` sent wrote.
+        swaps: Vec<Epoch>,
+    }
+
+    /// Node 1 holds epoch 1, accepts one create per class in `classes`
+    /// (re-classed as the group or the lone rule would have them), then a
+    /// continuation epoch's stale claim (`stale_below` 2) deposes it and its
+    /// recovery round runs. `backups` makes the lease a `Backup` one listing
+    /// them. `crash_after_strand`: the node restarts between the strand's
+    /// commit and the end of the recovery (`persist_lost(false)`): the
+    /// second pass strands nothing.
+    fn deposed(classes: &[RowCommit], backups: Vec<NodeId>, crash_after_strand: bool) -> Deposed {
+        deposed_with(classes, backups, crash_after_strand, false)
+    }
+
+    /// [`deposed`]; `sealed_first`: a claimant's seal (`SealTail` with this
+    /// node's lease key) is answered before the deposition, so the seal
+    /// already stands when the strand runs and the node holds a sealer's key.
+    fn deposed_with(
+        classes: &[RowCommit],
+        backups: Vec<NodeId>,
+        crash_after_strand: bool,
+        sealed_first: bool,
+    ) -> Deposed {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let mut rids = Vec::new();
+        for (i, _) in classes.iter().enumerate() {
+            let rid = h.rid(i as u64 + 1);
+            let out = h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: h.create(&format!("f{i}")),
+                tag: Default::default(),
+            });
+            assert!(
+                matches!(
+                    replies(&out)[0].1,
+                    ClientReply::Outcome(MutateOutcome::Accepted { .. })
+                ),
+                "{out:?}"
+            );
+            rids.push(rid);
+        }
+        let txs = h.meta.journal_txs_from(1, usize::MAX).unwrap();
+        assert_eq!(txs.len(), classes.len(), "one journal transaction per op");
+        let firsts: Vec<u64> = txs.iter().map(|t| t.first).collect();
+        for (first, class) in firsts.iter().zip(classes) {
+            h.meta.reclass_journal_tx(*first, *class).unwrap();
+        }
+
+        if sealed_first {
+            let key = h.core.lease.held.as_ref().unwrap().0.renewal_key();
+            let _ = h.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::SealTail {
+                    req: OpId(40),
+                    epoch: 1,
+                    config_version: 1,
+                    from: 0,
+                    key,
+                    kept: false,
+                    tenure: (0, 0),
+                    closed_hold: false,
+                },
+            });
+            assert!(h.core.lease.lost, "deposed by the claimant's seal");
+            assert_eq!(h.core.bk.sealed, 1);
+            assert!(!h.core.bk.sealer_keys.is_empty());
+        } else {
+            // The continuation epoch's stale claim deposes it
+            // (core/mod.rs:5292).
+            let _ = epoch_report(&mut h, true, 2);
+            assert!(h.core.lease.lost, "deposed by the stale claim");
+            assert_eq!(h.core.stats.epoch_stale_claims, 1);
+        }
+        let out = epoch_report(&mut h, false, 2);
+
+        let mut own = lease_of(1, 1, h.now.plus(30_000).0);
+        if !backups.is_empty() {
+            own.ack_policy = replicix_objcas::AckPolicy::Backup;
+            own.backups = backups;
+        }
+        let mut out = out;
+        if crash_after_strand {
+            // The recovery's strand committed; the node died before the
+            // deposition was cleared.
+            Replica::strand_deposed(&h.meta, 1 + 1, false).unwrap();
+            assert!(Replica::lost_persisted(&h.meta));
+            h.core = Core::new(h.core.cfg.clone());
+            out = Vec::new();
+        }
+        let mut d = Deposed {
+            h,
+            own,
+            puts: Vec::new(),
+            rids,
+            firsts,
+            cas_conflicts: false,
+            s3: None,
+            swaps: Vec::new(),
+        };
+        // The recovery round (`recover_deposed`): the S3 object still names
+        // this node at epoch 1.
+        let mut seen: Vec<String> = vec![format!("{out:?}")];
+        let mut start = out;
+        d.h.core.start(d.h.clk(), &d.h.meta, &mut start);
+        let mut rest = Vec::new();
+        for _ in 0..6 {
+            if !d.h.core.lease.lost {
+                break;
+            }
+            seen.push(format!("{start:?}"));
+            let poll = timers(&start, TimerKind::Poll).last().copied();
+            rest = drive(&mut d.h, start, &d.own, &mut d.puts, |h| !h.core.lease.lost);
+            let Some(poll) = poll else {
+                break;
+            };
+            d.h.advance(6_000);
+            start = d.h.step(Event::Timer { id: poll });
+        }
+        assert!(
+            !d.h.core.lease.lost,
+            "the recovery ran: job {:?} {:#?}",
+            d.h.core.job(),
+            seen
+        );
+        // The round finishes (nothing to ship).
+        let _ = drive(&mut d.h, rest, &d.own, &mut d.puts, |h| {
+            h.core.job().is_none()
+        });
+        assert_eq!(d.h.core.job(), None);
+        assert!(d.h.core.lease.held.is_none() || d.h.core.lease.lost);
+        d
+    }
+
+    fn forward(h: &mut Harness, req: u64) -> Vec<Action> {
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(req),
+                rid: Rid {
+                    node: 2,
+                    incarnation: 1,
+                    seq: 1,
+                },
+                op: h.create("b"),
+                acked_through: 0,
+                deps: constellation_meta::Position::ZERO,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 0,
+                touched_gen: 0,
+                inbox_ever: false,
+            },
+        })
+    }
+
+    impl Deposed {
+        /// A peer's forward re-adopts the lease that still names this node
+        /// (holder.rs: `readopt_own_lease_for_forward`), retried past each
+        /// observation TTL until the lease is held again (a claim of the
+        /// ended tenure is a takeover, after the observation rule's TTL).
+        /// Returns the number of forwards sent.
+        fn readopt(&mut self) -> u64 {
+            self.h.core.lease.note_object(&self.own);
+            let mut sent = 0;
+            for req in 77..90 {
+                if self.h.core.lease.held.is_some() {
+                    break;
+                }
+                sent += 1;
+                let out = forward(&mut self.h, req);
+                if sent == 1 {
+                    assert_eq!(self.h.core.job(), Some(JobKind::Acquire), "{out:?}");
+                    assert!(self.h.core.stats.readopt_for_forward >= 1);
+                    self.puts.clear();
+                }
+                let conflicts = self.cas_conflicts;
+                let swaps = &mut self.swaps;
+                let _ = drive_cas(
+                    &mut self.h,
+                    out,
+                    self.s3.as_ref().unwrap_or(&self.own),
+                    &mut self.puts,
+                    |_| false,
+                    &mut |l| {
+                        swaps.push(l.epoch);
+                        if conflicts {
+                            S3Result::LeasePut(Err(CasFailure::Conflict))
+                        } else {
+                            S3Result::LeasePut(Ok(tag()))
+                        }
+                    },
+                );
+                if self.h.core.lease.held.is_none() {
+                    self.h.advance(self.h.core.cfg.ttl_ms + 1_000);
+                    continue;
+                }
+                // The claim's gate re-journals the tail and the rounds ship it.
+                for _ in 0..6 {
+                    let mut nudge = Vec::new();
+                    self.h.core.nudge(self.h.clk(), &mut nudge);
+                    let Some(poll) = timers(&nudge, TimerKind::Poll).last().copied() else {
+                        break;
+                    };
+                    self.h.advance(1_000);
+                    let out = self.h.step(Event::Timer { id: poll });
+                    let _ = drive(&mut self.h, out, &self.own, &mut self.puts, |_| false);
+                }
+            }
+            sent
+        }
+
+        fn carried_tail_ids(&self) -> Vec<(Epoch, u64)> {
+            self.puts
+                .iter()
+                .flatten()
+                .filter_map(|r| match r {
+                    LogRecord::TailOf { epoch, jseq, .. } => Some((*epoch, *jseq)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn marker_through(&self) -> Option<u64> {
+            self.puts.iter().flatten().find_map(|r| match r {
+                LogRecord::TailFollowsThrough {
+                    prev_epoch: 1,
+                    through,
+                } => Some(*through),
+                _ => None,
+            })
+        }
+    }
+
+    /// Fails on c04a4def: the own lease skips the kept phase (`kept_needed`)
+    /// and takes its member copy as the tail only when self-sealed
+    /// (`prepare_tail_for_claim`), so the re-adoption names no tail and the
+    /// acknowledged create is in neither the journal nor the namespace; its
+    /// next segment's `through` then retires the members' copies of it.
+    /// Fixed: the deposition's strand seals the epoch it kept rows of, in
+    /// its own transaction; the re-adoption is a takeover at epoch 2 that
+    /// re-ships the copy verbatim (`TailOf` of the row's identity), not a
+    /// replay by rid.
+    #[test]
+    fn a_readoption_after_a_stale_claim_deposition_carries_the_member_copy() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], Vec::new(), false);
+        let (rid, first) = (d.rids[0], d.firsts[0]);
+        assert!(
+            d.h.meta.member_copy_carries(rid).unwrap(),
+            "the deposition kept the acknowledged row as the member copy of epoch 1"
+        );
+        assert!(d.h.meta.completed_position(rid).unwrap().is_none());
+        assert!(MetaStore::lookup(&d.h.meta, ROOT_INO, "f0")
+            .unwrap()
+            .is_none());
+        // The seal: exactly the tenure's epoch, persisted, in memory, and
+        // the copy is known as held (the claim reads it from there).
+        assert_eq!(d.h.meta.backup_sealed_epoch().unwrap(), 1);
+        assert_eq!(d.h.core.bk.sealed, 1);
+        assert_eq!(d.h.core.bk.member_epochs, vec![1]);
+        assert_eq!(d.h.core.stats.deposed_tenure_sealed, 1);
+
+        assert_eq!(d.h.core.bk.deposed_mark, 1, "the strand's mark");
+        assert_eq!(
+            d.h.meta.deposed_seal_mark().unwrap(),
+            1,
+            "persisted with the seal"
+        );
+        let sent = d.readopt();
+        // (Pinned: the first forward's re-adoption claims the next epoch at
+        // once: the deposition's mark, no sealer answered, no TTL wait.)
+        assert_eq!(sent, 1, "claimed at once");
+        assert_eq!(d.swaps, vec![2], "one CAS, at the next epoch");
+        assert_eq!(d.h.core.bk.deposed_mark, 0, "cleared by the claim");
+        assert_eq!(d.h.meta.deposed_seal_mark().unwrap(), 0);
+        assert_eq!(d.h.core.stats.deposed_mark_claims, 1);
+        assert!(
+            d.h.core.lease.held.is_some() && !d.h.core.lease.lost,
+            "re-adopted: {:?}",
+            d.h.core.lease.held
+        );
+        assert_eq!(
+            d.h.core.lease.epoch(),
+            Some(2),
+            "a takeover above the sealed epoch"
+        );
+        assert_eq!(d.h.core.bk.sealed, 1, "sealed exactly the deposed epoch");
+        assert_eq!(d.h.core.stats.sealed_own_epoch_rewrites, 0);
+        assert_eq!(d.h.core.stats.tail_answer_gaps, 0);
+        assert_eq!(d.h.core.stats.ship_over_own_member_copy, 0);
+        // The marker names the copy as the tail, and the copy is re-shipped
+        // verbatim under its identity: the create is carried, not replayed.
+        assert!(
+            d.marker_through().is_some_and(|t| t >= first),
+            "the marker announces the member copy as the tail: {:?}",
+            d.puts
+        );
+        assert!(
+            d.carried_tail_ids().contains(&(1, first)),
+            "the row is re-shipped under its identity (TailOf): {:?}",
+            d.puts
+        );
+        assert!(
+            d.h.meta
+                .pending_replays()
+                .unwrap()
+                .iter()
+                .all(|q| q.rid != rid),
+            "the group-acked row is not queued for replay by rid"
+        );
+        assert!(
+            MetaStore::lookup(&d.h.meta, ROOT_INO, "f0")
+                .unwrap()
+                .is_some(),
+            "the acknowledged create is carried: {:?}",
+            d.puts
+        );
+    }
+
+    /// Negative control (a lone row nobody was told is committed): replayed
+    /// by rid, no seal, no copy, and the re-adoption is the plain one at the
+    /// same epoch with no TTL wait.
+    #[test]
+    fn a_lone_row_seals_nothing_and_the_lease_is_readopted_at_once() {
+        let mut d = deposed(&[RowCommit::LONE], Vec::new(), false);
+        assert_eq!(d.h.meta.backup_sealed_epoch().unwrap(), 0);
+        assert_eq!(d.h.core.bk.sealed, 0);
+        assert!(d.h.core.bk.member_epochs.is_empty());
+        assert_eq!(d.h.core.stats.deposed_tenure_sealed, 0);
+        assert!(!d.h.meta.member_copy_carries(d.rids[0]).unwrap());
+        assert!(d
+            .h
+            .meta
+            .pending_replays()
+            .unwrap()
+            .iter()
+            .any(|q| q.rid == d.rids[0]));
+        let sent = d.readopt();
+        assert_eq!(sent, 1, "no observation wait");
+        assert_eq!(d.h.core.lease.epoch(), Some(1));
+    }
+
+    /// Review M1: rows of the tenure that are not kept in the copy (a lone
+    /// row, queued for replay) leave record-less spans in it, so the copy is
+    /// contiguous and a claim that takes it as its tail does not end on a gap
+    /// (`tail_answer_gaps`); the marker's `through` reaches the top row.
+    #[test]
+    fn a_copy_with_a_queued_row_between_two_group_rows_is_contiguous() {
+        let mut d = deposed(
+            &[
+                RowCommit::ROOT_GROUP,
+                RowCommit::LONE,
+                RowCommit::ROOT_GROUP,
+            ],
+            Vec::new(),
+            false,
+        );
+        let (_, rows) = d.h.meta.member_copy(1).unwrap().expect("the member copy");
+        let mut prev: Option<u64> = None;
+        for t in &rows {
+            if let Some(p) = prev {
+                assert_eq!(t.first, p + 1, "a gap in the copy: {rows:?}");
+            }
+            prev = Some(t.last);
+        }
+        assert_eq!(rows.first().map(|t| t.first), Some(d.firsts[0]));
+        assert!(d
+            .h
+            .meta
+            .pending_replays()
+            .unwrap()
+            .iter()
+            .any(|q| q.rid == d.rids[1]));
+        d.readopt();
+        assert_eq!(d.h.core.lease.epoch(), Some(2));
+        assert_eq!(d.h.core.stats.tail_answer_gaps, 0);
+        let top = d.firsts[2];
+        assert!(
+            d.marker_through().is_some_and(|t| t >= top),
+            "through reaches the top row: {:?}",
+            d.puts
+        );
+        let ids = d.carried_tail_ids();
+        assert!(
+            ids.contains(&(1, d.firsts[0])) && ids.contains(&(1, d.firsts[2])),
+            "{ids:?}"
+        );
+    }
+
+    /// Review M2: a claim of a `Backup` lease that lists a backup takes the
+    /// node's own copy as the tail (the copy is known as held,
+    /// `bk.member_epochs`), not a fetch with itself as the first source.
+    #[test]
+    fn a_backup_lease_with_a_listed_backup_claims_from_the_own_copy() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], vec![2], false);
+        assert_eq!(d.h.core.bk.member_epochs, vec![1]);
+        assert_eq!(d.h.core.bk.deposed_mark, 1, "the mark is loaded too");
+        assert_eq!(d.readopt(), 1, "claimed at once after the restart");
+        assert_eq!(d.h.core.lease.epoch(), Some(2));
+        assert!(
+            d.carried_tail_ids().contains(&(1, d.firsts[0])),
+            "{:?}",
+            d.puts
+        );
+    }
+
+    /// Review S3: the node dies between the strand's commit and the end of
+    /// the recovery; the second pass strands nothing and the claim is still
+    /// the takeover at epoch 2 (the seal was loaded from the store).
+    #[test]
+    fn a_restart_between_the_strand_and_the_end_of_the_recovery_still_claims_above() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], Vec::new(), true);
+        assert_eq!(d.h.core.bk.sealed, 1, "loaded at the restart");
+        assert_eq!(d.h.core.bk.member_epochs, vec![1]);
+        d.readopt();
+        assert_eq!(d.h.core.lease.epoch(), Some(2));
+        assert!(
+            d.carried_tail_ids().contains(&(1, d.firsts[0])),
+            "{:?}",
+            d.puts
+        );
+    }
+
+    /// Review S2: a peer already holds the next epoch (its claim landed
+    /// before this node's read): nothing is claimed, the mark is moot and
+    /// forgotten, and no CAS goes out (no second holder).
+    #[test]
+    fn a_peer_that_took_the_next_epoch_ends_the_mark_and_nothing_is_claimed() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], Vec::new(), false);
+        d.s3 = Some(lease_of(2, 2, d.h.now.plus(30_000).0));
+        d.readopt();
+        assert!(d.h.core.lease.held.is_none());
+        assert!(
+            d.swaps.is_empty(),
+            "no CAS over a peer's lease: {:?}",
+            d.swaps
+        );
+        assert_eq!(d.h.core.bk.deposed_mark, 0);
+        assert_eq!(d.h.meta.deposed_seal_mark().unwrap(), 0);
+    }
+
+    /// Review S2: this node's CAS at the next epoch loses to a peer's claim
+    /// that landed after the read: not held; once S3 shows the peer's lease
+    /// the mark goes.
+    #[test]
+    fn a_claim_that_loses_the_cas_to_a_peer_holds_nothing() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], Vec::new(), false);
+        d.cas_conflicts = true;
+        d.readopt();
+        assert!(d.h.core.lease.held.is_none(), "{:?}", d.h.core.lease.held);
+        assert!(!d.swaps.is_empty());
+        assert!(d.swaps.iter().all(|e| *e == 2), "{:?}", d.swaps);
+        assert_eq!(d.h.core.stats.deposed_mark_claims, 0);
+        assert_eq!(d.h.core.bk.deposed_mark, 1, "not cleared by a lost claim");
+        d.s3 = Some(lease_of(2, 2, d.h.now.plus(30_000).0));
+        d.cas_conflicts = false;
+        d.swaps.clear();
+        // (A re-adoption that did not land: forwards hear NotHolder for a TTL.)
+        d.h.advance(d.h.core.cfg.ttl_ms + 1_000);
+        d.readopt();
+        assert!(d.h.core.lease.held.is_none());
+        assert!(d.swaps.is_empty());
+        assert_eq!(d.h.core.bk.deposed_mark, 0);
+        assert_eq!(d.h.meta.deposed_seal_mark().unwrap(), 0);
+    }
+
+    /// Review S2: a claimant's seal was answered for the epoch (its key is
+    /// recorded): the ordinary sealer rules decide, not the mark; the mark
+    /// is forgotten and the claim waits its TTL.
+    #[test]
+    fn a_sealer_answered_for_the_epoch_ends_the_mark() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], Vec::new(), false);
+        let key = d.own.renewal_key();
+        let out = d.h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::SealTail {
+                req: OpId(40),
+                epoch: 1,
+                config_version: 1,
+                from: 0,
+                key,
+                kept: false,
+                tenure: (0, 0),
+                closed_hold: false,
+            },
+        });
+        assert!(!d.h.core.bk.sealer_keys.is_empty(), "{out:?}");
+        assert_eq!(d.h.core.bk.deposed_mark, 0);
+        assert_eq!(d.h.meta.deposed_seal_mark().unwrap(), 0);
+        let sent = d.readopt();
+        assert!(
+            sent >= 2,
+            "the sealer's claim may land: the TTL rule {sent}"
+        );
+        assert_eq!(d.h.core.lease.epoch(), Some(2));
+    }
+
+    /// Review S2: the mark and the seal survive a restart after the recovery
+    /// finished (before the claim): the restarted node claims at once.
+    #[test]
+    fn a_restart_after_the_recovery_keeps_the_mark_and_claims_at_once() {
+        let mut d = deposed(&[RowCommit::ROOT_GROUP], Vec::new(), false);
+        d.h.core = Core::new(d.h.core.cfg.clone());
+        let mut out = Vec::new();
+        d.h.core.start(d.h.clk(), &d.h.meta, &mut out);
+        assert_eq!(d.h.core.bk.deposed_mark, 1, "loaded at the start");
+        assert_eq!(d.h.core.bk.sealed, 1);
+        assert_eq!(d.readopt(), 1, "claimed at once");
+        assert_eq!(d.h.core.lease.epoch(), Some(2));
+        assert_eq!(d.h.core.bk.deposed_mark, 0);
+    }
+
+    /// Opus review S1: a claimant's seal was answered before the deposition,
+    /// so the seal already stood when the strand ran: no mark is written (it
+    /// would outlive the forgotten sealer key at a restart and skip the
+    /// sealer's grace), and after a restart the claim waits its TTL.
+    #[test]
+    fn a_deposition_after_an_answered_seal_writes_no_mark_and_a_restart_waits() {
+        let mut d = deposed_with(&[RowCommit::ROOT_GROUP], Vec::new(), false, true);
+        assert_eq!(d.h.core.bk.sealed, 1);
+        assert_eq!(
+            d.h.core.bk.deposed_mark, 0,
+            "the seal was not this strand's"
+        );
+        assert_eq!(d.h.meta.deposed_seal_mark().unwrap(), 0);
+        d.h.core = Core::new(d.h.core.cfg.clone());
+        let mut out = Vec::new();
+        d.h.core.start(d.h.clk(), &d.h.meta, &mut out);
+        assert_eq!(d.h.core.bk.sealed, 1);
+        assert_eq!(d.h.core.bk.deposed_mark, 0);
+        let sent = d.readopt();
+        assert!(
+            sent >= 2,
+            "the sealer's claim may land: the TTL rule {sent}"
+        );
+        assert_eq!(d.h.core.lease.epoch(), Some(2));
+    }
+
+    /// F3 tripwire (review M4): a holder never ships a segment of an epoch
+    /// whose member copy it holds; it ends the tenure instead.
+    #[test]
+    fn a_holder_does_not_ship_over_its_own_member_copy() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        h.core.bk.member_epochs.push(1);
+        let rid = h.rid(1);
+        let mut out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: h.create("a"),
+            tag: Default::default(),
+        });
+        let own = lease_of(1, 1, h.now.plus(30_000).0);
+        let mut puts = Vec::new();
+        let poll = timers(&out, TimerKind::Poll)
+            .last()
+            .copied()
+            .expect("a poll timer");
+        out = h.step(Event::Timer { id: poll });
+        let _ = drive(&mut h, out, &own, &mut puts, |_| false);
+        assert!(puts.is_empty(), "{puts:?}");
+        assert_eq!(h.core.stats.ship_over_own_member_copy, 1);
+        assert!(h.core.lease.lost, "the tenure ended");
+        assert_eq!(h.meta.backup_sealed_epoch().unwrap(), 1);
+    }
+
+    /// The same node with no copy ships (control for the test above).
+    #[test]
+    fn a_holder_without_a_member_copy_ships() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let rid = h.rid(1);
+        let mut out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: h.create("a"),
+            tag: Default::default(),
+        });
+        let own = lease_of(1, 1, h.now.plus(30_000).0);
+        let mut puts = Vec::new();
+        let poll = timers(&out, TimerKind::Poll)
+            .last()
+            .copied()
+            .expect("a poll timer");
+        out = h.step(Event::Timer { id: poll });
+        let _ = drive(&mut h, out, &own, &mut puts, |_| false);
+        assert!(!puts.is_empty(), "the control ships");
+        assert_eq!(h.core.stats.ship_over_own_member_copy, 0);
+    }
+
+    fn carried_epoch(h: &Harness, open: bool) -> Event {
+        let l = h.core.lease.held.as_ref().map(|(l, _)| l.clone());
+        let l = l.unwrap_or_else(|| lease_of(1, 1, h.now.plus(10_000).0));
+        Event::Control {
+            op: OpId(1 << 40),
+            req: Control::Epoch {
+                open,
+                active: open,
+                frozen: false,
+                flushing: !open,
+                base: 0,
+                members: vec![1, 2],
+                carrier: Some(crate::event::Carrier {
+                    node: 1,
+                    epoch: l.epoch,
+                    expires_unix_ms: l.expires_unix_ms,
+                }),
+                stale_below: 1,
+            },
+        }
+    }
+
+    /// Review M3: an activation that carries this node's lease does not
+    /// make it the epoch's hold owner when the node sealed that epoch.
+    #[test]
+    fn an_epoch_hold_at_or_below_the_nodes_own_seal_is_not_adopted() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        h.core.bk.sealed = 1;
+        let ev = carried_epoch(&h, true);
+        h.step(ev);
+        assert!(!h.core.lease.epoch_held());
+        assert_eq!(h.core.stats.epoch_hold_sealed_refused, 1);
+        assert!(
+            h.core.owes_carried_move(),
+            "the epoch's move is owed instead"
+        );
+    }
+
+    /// Control: the same activation adopts the hold when the epoch is not
+    /// sealed.
+    #[test]
+    fn an_epoch_hold_above_the_nodes_seal_is_adopted() {
+        let mut h = Harness::new(1);
+        h.hold(2, None);
+        h.core.bk.sealed = 1;
+        let ev = carried_epoch(&h, true);
+        h.step(ev);
+        assert!(h.core.lease.epoch_held());
+        assert_eq!(h.core.stats.epoch_hold_sealed_refused, 0);
+    }
+
+    /// Review S1: a self-sealed claim of this node's own lease whose epoch
+    /// hold it gave away is checked like any taker's (a live transferee
+    /// journals under the epoch the claim would land at); without the seal,
+    /// or with a hold it ended itself, the own lease needs no promises.
+    #[test]
+    fn a_sealed_own_claim_after_a_handed_over_hold_runs_the_promise_check() {
+        let mut h = Harness::new(1);
+        h.core.cfg.takeover_promise_check = true;
+        let prev = lease_of(1, 3, h.now.plus(10_000).0);
+        let key = crate::event::Carrier {
+            node: 1,
+            epoch: 3,
+            expires_unix_ms: prev.expires_unix_ms,
+        };
+        assert!(h.core.persist_hold_rec(
+            &h.meta,
+            HoldRecord::Given {
+                key,
+                n: crate::event::XferNo(0),
+                to: 2,
+            }
+        ));
+        let now = h.clk();
+        assert!(
+            !h.core.promise_check_needed(now, &prev),
+            "not sealed: exempt"
+        );
+        h.core.bk.sealed = 3;
+        assert!(
+            h.core.promise_check_needed(now, &prev),
+            "sealed, handed over: checked"
+        );
+        assert_eq!(h.core.stats.sealed_own_handed_over_checked, 1);
+        // A hold this node ended itself (no transferee): still exempt.
+        assert!(h.core.persist_hold_rec(
+            &h.meta,
+            HoldRecord::Ended {
+                key,
+                n: crate::event::XferNo(0),
+                reclaim: Reclaim::Settled,
+            }
+        ));
+        assert!(!h.core.promise_check_needed(now, &prev));
+    }
+
+    /// Review M3 (restart): a persisted `Held` record of an epoch at or
+    /// below the node's seal is not restored.
+    #[test]
+    fn a_persisted_epoch_hold_at_or_below_the_seal_is_not_restored() {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let carried = h.core.lease.held.as_ref().unwrap().0.clone();
+        let key = crate::event::Carrier {
+            node: 1,
+            epoch: 1,
+            expires_unix_ms: carried.expires_unix_ms,
+        };
+        assert!(h.core.persist_hold_rec(
+            &h.meta,
+            HoldRecord::Held {
+                key,
+                n: crate::event::XferNo(0),
+                at: 1,
+            }
+        ));
+        h.meta.backup_seal(1).unwrap();
+        h.core = Core::new(h.core.cfg.clone());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        assert_eq!(h.core.bk.sealed, 1);
+        let ev = Event::Control {
+            op: OpId(1 << 40),
+            req: Control::Epoch {
+                open: true,
+                active: true,
+                frozen: false,
+                flushing: false,
+                base: 0,
+                members: vec![1, 2],
+                carrier: Some(key),
+                stale_below: 1,
+            },
+        };
+        h.step(ev);
+        assert!(!h.core.lease.epoch_held());
+        assert!(h.core.stats.epoch_hold_sealed_refused >= 1);
     }
 }
 

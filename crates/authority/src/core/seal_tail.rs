@@ -246,7 +246,7 @@ impl Core {
                 self.bk.member_epochs.push(epoch);
             }
             if own_key {
-                self.note_sealer_key(now, key);
+                self.note_sealer_key(now, key, replica);
             }
             self.stats.seal_tail_holder += 1;
             tracing::warn!(
@@ -306,7 +306,7 @@ impl Core {
         // (A re-ask of the holder's own sealed epoch: this claimant's CAS
         // can land too, whichever key it read.)
         if own_key && self.bk.sealed >= epoch {
-            self.note_sealer_key(now, key);
+            self.note_sealer_key(now, key, replica);
         }
         Some((txs, through))
     }
@@ -315,7 +315,10 @@ impl Core {
     /// node sealed was answered: its claim CAS can land while the lease sits
     /// at `key` (`LeaseState::sealer_doomed`). Only the keys of the sealed
     /// epoch are kept.
-    fn note_sealer_key(&mut self, now: Now, key: RenewalKey) {
+    fn note_sealer_key(&mut self, now: Now, key: RenewalKey, replica: &dyn Replica) {
+        // b677: a sealer answered for the epoch a deposition sealed: the
+        // ordinary sealer rules decide the own claim, not the mark.
+        self.clear_deposed_mark(key.epoch, replica);
         self.bk.sealer_at = now.wait;
         self.bk.sealer_keys.retain(|k| k.epoch == key.epoch);
         if !self.bk.sealer_keys.contains(&key) {

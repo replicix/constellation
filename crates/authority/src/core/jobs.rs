@@ -1320,6 +1320,28 @@ impl Core {
             );
             return Ok(false);
         };
+        // b677 tripwire: a tenure whose committed rows left the journal for
+        // this node's member copy of its epoch is over (`recover_deposed`
+        // sealed it); a segment of that epoch from here would pass the copy
+        // (`member.rs` rule 1) and strand the members' streamed rows. No
+        // path revives it; if one does, the node ends the tenure it holds
+        // (deposed -> strand -> claim at the next epoch) instead of
+        // shipping. The sim fails a seed that counts one.
+        if self.bk.member_epochs.contains(&epoch) {
+            self.stats.ship_over_own_member_copy += 1;
+            tracing::error!(
+                node = self.cfg.node_id,
+                epoch,
+                "a segment of an epoch this node holds the member copy of: not shipped, the tenure ends"
+            );
+            if self.bk.sealed < epoch && replica.backup_seal(epoch) {
+                self.bk.sealed = epoch;
+            }
+            if self.lease.held.is_some() {
+                self.deposed(now, 0, epoch.saturating_add(1), epoch, replica, out);
+            }
+            return Ok(false);
+        }
         let batch = replica
             .take_journal(self.cfg.segment_batch)
             .map_err(|e| e.to_string())?;
@@ -2337,6 +2359,22 @@ impl Core {
         })
     }
 
+    /// b677: forget the deposition's seal mark once the lease is at `epoch`,
+    /// which is the marked epoch (a sealer answered for it) or above it (a
+    /// claim landed, ours or a peer's). The mark is persisted; one that
+    /// survives a failed clear is inert once the lease is past its epoch.
+    pub(crate) fn clear_deposed_mark(&mut self, epoch: Epoch, replica: &dyn Replica) -> bool {
+        let mark = self.bk.deposed_mark;
+        if mark == 0 || epoch < mark {
+            return false;
+        }
+        if !replica.clear_deposed_seal_mark(mark) {
+            return false;
+        }
+        self.bk.deposed_mark = 0;
+        true
+    }
+
     /// `LeaseKeeper::mark_lost` plus what the keeper's callers do next.
     /// Plan 30 §M9: every acknowledgement parked for durability is
     /// answered as not given (the requester retries by rid).
@@ -2434,9 +2472,48 @@ impl Core {
         // Plan 46 M1.2 step 7 (c3-spec §6.2): the delegates' rows this node
         // appended as the root go to the member copy of their generation
         // (`JournalTx::appended`); its own rows as a delegate stay.
-        let stranded = replica
-            .strand_deposed(floor, self.cfg.deposed_root_strands_own_stream)
-            .map_err(|e| e.to_string())?;
+        let stranded = match replica.strand_deposed(floor, self.cfg.deposed_root_strands_own_stream)
+        {
+            Ok(stranded) => stranded,
+            Err(error) => {
+                // The strand may have committed its seal and copy before it
+                // failed (the sync after the commit): read both again.
+                self.bk.sealed_unread = true;
+                self.bk.member_epochs = replica.member_copy_epochs();
+                self.bk.deposed_mark = self
+                    .bk
+                    .deposed_mark
+                    .max(replica.deposed_seal_mark().unwrap_or(0));
+                return Err(error.to_string());
+            }
+        };
+        // b677: the strand that moved committed rows of epoch `e` into the
+        // member copy sealed `e` in its own transaction (`Meta::strand_deposed`):
+        // the tenure is never revived, and a claim of this node's lease
+        // takes the copy as the tail and lands above it (plan 43 C1-3 D7).
+        if stranded.member_copied_epoch > 0 {
+            self.bk.sealed = self.bk.sealed.max(stranded.member_copied_epoch);
+            // (The strand wrote the mark only if its own seal rose: read it.)
+            self.bk.deposed_mark = self
+                .bk
+                .deposed_mark
+                .max(replica.deposed_seal_mark().unwrap_or(0));
+            if !self
+                .bk
+                .member_epochs
+                .contains(&stranded.member_copied_epoch)
+            {
+                self.bk.member_epochs.push(stranded.member_copied_epoch);
+            }
+            self.stats.deposed_tenure_sealed += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch = stranded.member_copied_epoch,
+                rows = stranded.member_copied,
+                "a deposition kept committed rows as the member copy of its tenure: the epoch is sealed, \
+                 never revived"
+            );
+        }
         rolled += (stranded.locals + stranded.member_copied + stranded.deleg_member_copied) as u64;
         self.stats.speculation_rolled_back += (stranded.shadows + stranded.hints) as u64;
         self.note_committed_stranded(&stranded);
@@ -4180,6 +4257,11 @@ impl Core {
     ) {
         if let Some((lease, _)) = &object {
             self.lease.note_object(lease);
+            // b677: the lease moved past the epoch a deposition sealed (a
+            // peer holds or claimed above it): the mark is moot.
+            if lease.epoch > self.bk.deposed_mark {
+                self.clear_deposed_mark(lease.epoch, replica);
+            }
         }
         if self.acquire_overtaken_by_epoch(now, replica, out) {
             return;
@@ -4189,6 +4271,7 @@ impl Core {
         self.lease.sealed_own = self.bk.sealed;
         self.lease.sealer_keys = self.bk.sealer_keys.clone();
         self.lease.sealer_at = self.bk.sealer_at;
+        self.lease.deposed_mark = self.bk.deposed_mark;
         self.lease.tail_held.clear();
         if let Some(r) = self.bk.role {
             self.lease.tail_held.push((r.holder, r.epoch));
@@ -4592,6 +4675,7 @@ impl Core {
         // this CAS.)
         if *takeover {
             self.lease.sealed_own = self.bk.sealed;
+            self.lease.deposed_mark = self.bk.deposed_mark;
         }
         // Plan 43 C7-F F-a0: a takeover that will wait out what its
         // predecessor granted (a seal of a tenure that granted: the floor
@@ -4775,6 +4859,15 @@ impl Core {
         // the lease it wrote is read as the self-sealed holder's own, which
         // claims the next epoch at once from its member copy.
         if let Plan::Claim { prev, .. } = &plan {
+            // b677: this node's claim above the epoch its deposition sealed
+            // landed: the mark has done its work.
+            if prev.holder == self.cfg.node_id
+                && prev.epoch == self.bk.deposed_mark
+                && sent.epoch > prev.epoch
+                && self.clear_deposed_mark(sent.epoch, replica)
+            {
+                self.stats.deposed_mark_claims += 1;
+            }
             if prev.holder == self.cfg.node_id
                 && sent.holder == self.cfg.node_id
                 && sent.epoch == prev.epoch

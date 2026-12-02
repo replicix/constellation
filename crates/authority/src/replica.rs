@@ -917,6 +917,12 @@ pub trait Replica {
     /// The highest epoch sealed here; `None`: the flag could not be read
     /// (not "none": the backup acknowledges nothing until it reads).
     fn backup_sealed_epoch(&self) -> Option<Epoch>;
+    /// b677: the epoch a deposition sealed after keeping the tenure's committed
+    /// rows as the member copy (0: none; `None`: unreadable, read as none:
+    /// the claim then waits its TTL).
+    fn deposed_seal_mark(&self) -> Option<Epoch>;
+    /// b677: forget that mark when it is at or below `upto`; whether it did.
+    fn clear_deposed_seal_mark(&self, upto: Epoch) -> bool;
     /// Plan 43 C1-3: this node's member copy of `epoch` (`Meta::member_copy*`):
     /// the rows a sealed holder handed a claimant, kept for the next claimant
     /// of the same lease. `put` is persisted and synced before it returns
@@ -2423,6 +2429,18 @@ impl Replica for Meta {
                 |error| tracing::warn!(%error, epoch, "reading the journal's epochs failed"),
             )
             .ok()
+    }
+
+    fn deposed_seal_mark(&self) -> Option<Epoch> {
+        Meta::deposed_seal_mark(self)
+            .inspect_err(|error| tracing::warn!(%error, "reading the deposition seal mark failed"))
+            .ok()
+    }
+
+    fn clear_deposed_seal_mark(&self, upto: Epoch) -> bool {
+        Meta::clear_deposed_seal_mark(self, upto)
+            .inspect_err(|error| tracing::warn!(%error, "clearing the deposition seal mark failed"))
+            .is_ok()
     }
 
     fn backup_sealed_epoch(&self) -> Option<Epoch> {

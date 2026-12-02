@@ -98,6 +98,7 @@ pub use store::spec::{
 pub use store::spec::{
     fail_next_reship_before_commit_on_this_thread_for_tests,
     fail_next_reship_sync_on_this_thread_for_tests,
+    fail_next_strand_after_commit_on_this_thread_for_tests,
     fail_next_strand_appended_on_this_thread_for_tests,
 };
 pub use store::{

@@ -2558,6 +2558,25 @@ pub struct Stats {
     pub seal_tail_empty: u64,
     /// A listed backup that claimed at the expiry and sealed its role first.
     pub claim_seals: u64,
+    /// b677: a deposition's strand kept committed rows of this node's own
+    /// tenure as the member copy of its epoch and sealed the epoch with it
+    /// (the tenure is never revived; the next claim is a takeover above it).
+    pub deposed_tenure_sealed: u64,
+    /// b677 (review S2): own claims above the epoch a deposition sealed that
+    /// landed after going at once (the mark, no TTL wait).
+    pub deposed_mark_claims: u64,
+    /// b677: a self-sealed claim of this node's own lease whose epoch hold it
+    /// gave away went through the promise check (no own-lease exemption).
+    pub sealed_own_handed_over_checked: u64,
+    /// b677: an epoch hold (the activation's, a closed lease's re-hold, a
+    /// restart's restore) at or below this node's own seal, refused; the
+    /// epoch's move is owed instead.
+    pub epoch_hold_sealed_refused: u64,
+    /// b677 tripwire: a holder was about to ship a segment of an epoch whose
+    /// member copy this node holds (its tenure was ended by a deposition or
+    /// a seal). It deposes itself instead. Must stay 0; the sim fails a seed
+    /// that has one.
+    pub ship_over_own_member_copy: u64,
     pub tail_fetch_attempts: u64,
     pub tail_fetches: u64,
     /// Plan 46 M0.3 (G): of those, claims whose every source proved it
@@ -5279,6 +5298,24 @@ impl Core {
             // first: a rollback that can land now costs no owed move.
             self.hold_rec_load(replica);
             let mut closed_carried = self.epoch_closed_carried();
+            // b677 (review M3): not the re-hold of a lease at or below this
+            // node's own seal: a deposition that kept the tenure's committed
+            // rows as a member copy sealed it, and `deposed()` keeps the
+            // closed claim. No hold; the epoch's move is owed.
+            let mut sealed_carried = false;
+            if closed_carried
+                .as_ref()
+                .is_some_and(|(l, _)| l.epoch <= self.bk.sealed)
+            {
+                self.stats.epoch_hold_sealed_refused += 1;
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    sealed = self.bk.sealed,
+                    "the continuation epoch carries a lease at or below this node's own seal: not held again"
+                );
+                closed_carried = None;
+                sealed_carried = true;
+            }
             // FX-5: the record decides before the lease is touched. A
             // record that forbids the re-hold (a `Given` of the carried
             // lease: a peer may hold a later number; an unknown one)
@@ -5310,7 +5347,7 @@ impl Core {
                 // close and the lease's re-claim instead (`owes_move`),
                 // as for a lease it was releasing at the activation.
                 self.owe_epoch_move(replica);
-            } else if record_unknown {
+            } else if record_unknown || sealed_carried {
                 // The record cannot be read: fail closed. No hold and no
                 // lease; this node owes the epoch's close and the lease's
                 // re-claim, as in the doubt above.

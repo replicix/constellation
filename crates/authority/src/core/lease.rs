@@ -158,6 +158,8 @@ pub struct LeaseState {
     /// When (this node's wait clock) it last answered such a seal
     /// (`BackupState::sealer_at`).
     pub sealer_at: WaitMs,
+    /// b677: `BackupState::deposed_mark`, set with `sealed_own`.
+    pub deposed_mark: Epoch,
     /// Plan 43 C1-3: the group's tails this node holds a copy of, as
     /// `(holder, epoch)`: its backup role's, and `(this node, epoch)` for
     /// each member copy it keeps (set by the core before it classifies). A
@@ -510,7 +512,9 @@ impl LeaseState {
         let sealed_own = prev.holder == cfg.node_id && self.sealed_own >= prev.epoch;
         // Amends D7 (plan 43 Q13, ADR-33): a self-sealed holder whose lease
         // moved off every key a sealer read claims at once.
-        let sealer_doomed = self.sealer_doomed(&prev, cfg) || self.sealer_overdue(&prev, now, cfg);
+        let sealer_doomed = self.sealer_doomed(&prev, cfg)
+            || self.sealer_overdue(&prev, now, cfg)
+            || self.deposition_doomed(&prev, cfg);
         if prev.holder == cfg.node_id && !prev.released && !sealed_own {
             // Plan 43 C7b: the own body's end is on this node's honour
             // clock (a mixed compare of the body's wall stamp is gone).
@@ -688,6 +692,24 @@ impl LeaseState {
             && !self.sealer_keys.contains(&prev.renewal_key())
     }
 
+    /// b677 (review S2): `prev` is this node's own lease at the epoch its own
+    /// deposition sealed (the strand kept the tenure's committed rows as the
+    /// member copy and persisted the mark with the seal), and no claimant's
+    /// seal was answered for it. Nobody else may claim the lease before its
+    /// TTL has been observed, and any claim of a sealer that did read it
+    /// races this node's on the same tag, which S3 (If-Match) decides; this
+    /// node, fenced by its own seal and serving nothing, claims at once, at
+    /// the next epoch, as a takeover from its member copy (the argument of
+    /// `sealer_doomed`; its grants are covered by the early-own floor in
+    /// process, and after a restart by the restart and deposal quarantines).
+    pub fn deposition_doomed(&self, prev: &Lease, cfg: &Config) -> bool {
+        prev.holder == cfg.node_id
+            && !prev.released
+            && self.sealed_own >= prev.epoch
+            && self.deposed_mark == prev.epoch
+            && !self.sealer_keys.iter().any(|k| k.epoch == prev.epoch)
+    }
+
     /// Amends D7 (plan 43 Q13, ADR-33): `prev` is this node's own lease at
     /// an epoch it sealed, still at a key a sealer read, and the last seal
     /// it answered is [`backup_claim_grace_ms`] old (twice the backups'
@@ -742,7 +764,15 @@ impl LeaseState {
             // ends (a hold handed to a transferee journals under the epoch
             // above): the successor's identities `(epoch, seq)` must not
             // collide with the rows the members keep of them.
-            Some(prev) => prev.epoch.max(self.claim_floor) + 1,
+            //
+            // b677 (review M6): and above every epoch this node sealed: a
+            // node's own seal can lie above the lease it takes over (a hold
+            // transferee journals under the carried epoch + 1, and its
+            // deposition seals that epoch; a refused stream seals the
+            // streaming tenure's). A lease at or below its own seal would be
+            // deposed as stale by its own claim view, and a segment of it
+            // would pass the member copy it holds.
+            Some(prev) => prev.epoch.max(self.claim_floor).max(self.sealed_own) + 1,
         };
         Lease {
             v: LEASE_VERSION,
@@ -2301,5 +2331,74 @@ mod tests {
         st.renewed(t0.plus(500 + cfg.wanted_grace_ms), lease, tag());
         assert!(st.wanted.is_empty() && st.wanted_since.is_none());
         assert!(!st.wants_handoff(t0.plus(60_000), &cfg));
+    }
+    /// b677 (review M6): a takeover lands above every epoch this node sealed,
+    /// not only above the lease it takes over (a hold transferee's
+    /// deposition seals the epoch above the carried lease's).
+    #[test]
+    fn a_takeover_lands_above_the_nodes_own_seal() {
+        let cfg = cfg();
+        let t0 = Now::same(1_000_000);
+        let mut prev = foreign(&cfg, t0, 10_000);
+        prev.epoch = 3;
+        let epoch_with = |sealed_own: Epoch, prev: &Lease| {
+            let st = LeaseState {
+                sealed_own,
+                ..LeaseState::default()
+            };
+            st.granted_lease(t0, &cfg, Some(prev), false, false).epoch
+        };
+        assert_eq!(epoch_with(0, &prev), 4, "no seal: the next epoch");
+        assert_eq!(epoch_with(3, &prev), 4);
+        assert_eq!(
+            epoch_with(4, &prev),
+            5,
+            "sealed the epoch above the lease's"
+        );
+        // Its own sealed lease: above the seal as well.
+        let mut own = prev.clone();
+        own.holder = cfg.node_id;
+        assert_eq!(epoch_with(3, &own), 4);
+        assert_eq!(epoch_with(5, &own), 6);
+    }
+
+    /// b677 (review S2): the mark makes the own claim of the deposition's
+    /// sealed epoch go at once, and only for that epoch, that holder, an
+    /// unreleased lease and a node that sealed it.
+    #[test]
+    fn a_deposition_mark_makes_the_own_claim_of_that_epoch_immediate() {
+        let cfg = cfg();
+        let t0 = Now::same(1_000_000);
+        let mut own = foreign(&cfg, t0, 10_000);
+        own.holder = cfg.node_id;
+        own.epoch = 3;
+        let mut st = LeaseState {
+            sealed_own: 3,
+            deposed_mark: 3,
+            ..LeaseState::default()
+        };
+        assert!(st.deposition_doomed(&own, &cfg));
+        let obj = (own.clone(), tag());
+        assert!(is_claim(&st.classify(t0, &cfg, Some(obj.clone()), 3)));
+        st.deposed_mark = 0;
+        assert!(!st.deposition_doomed(&own, &cfg), "no mark");
+        assert!(
+            !is_claim(&st.classify(t0, &cfg, Some(obj), 3)),
+            "the TTL rule"
+        );
+        st.deposed_mark = 3;
+        st.sealer_keys.push(own.renewal_key());
+        assert!(!st.deposition_doomed(&own, &cfg), "a sealer was answered");
+        st.sealer_keys.clear();
+        st.sealed_own = 5;
+        let mut other = own.clone();
+        other.epoch = 4;
+        assert!(!st.deposition_doomed(&other, &cfg), "another epoch");
+        other.epoch = 3;
+        other.holder = 3;
+        assert!(!st.deposition_doomed(&other, &cfg), "another holder");
+        other.holder = cfg.node_id;
+        other.released = true;
+        assert!(!st.deposition_doomed(&other, &cfg), "released");
     }
 }

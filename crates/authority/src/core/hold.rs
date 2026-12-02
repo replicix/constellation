@@ -558,6 +558,22 @@ impl Core {
         let Some(key) = self.my_carried_key() else {
             return false;
         };
+        // b677 (review M3/M6): never an epoch at or below this node's own
+        // seal. A deposition that kept committed rows as the member copy of
+        // the tenure sealed it (`recover_deposed`); a hold over it would
+        // journal and ship over that copy. The epoch's move is owed instead
+        // (its close, the lease's re-claim above the seal).
+        if epoch <= self.bk.sealed {
+            self.stats.epoch_hold_sealed_refused += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch,
+                sealed = self.bk.sealed,
+                "an epoch hold at or below this node's own seal is not adopted: the move is owed"
+            );
+            self.owe_epoch_move(replica);
+            return false;
+        }
         // (A write that failed earlier is rolled back first: the retry is
         // then not one event late. A record still unknown is not a refusal
         // of the record: the adoption is tried again, the way it was.)

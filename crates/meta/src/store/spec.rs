@@ -831,6 +831,7 @@ thread_local! {
     static FAIL_RESHIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_STRAND_APPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RESHIP_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_STRAND_AFTER_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DELAY_RESHIP_BEFORE_COMMIT_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -853,6 +854,14 @@ pub fn fail_next_reship_before_commit_on_this_thread_for_tests() {
 #[cfg(any(test, feature = "test-util"))]
 pub fn fail_next_strand_appended_on_this_thread_for_tests() {
     FAIL_STRAND_APPENDED.with(|c| c.set(true));
+}
+
+/// Test hook (b677): the next deposition strand on this thread fails right
+/// after its transaction committed, before the sync: what it kept and sealed
+/// stands, as after a crash in between.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fail_next_strand_after_commit_on_this_thread_for_tests() {
+    FAIL_STRAND_AFTER_COMMIT.with(|c| c.set(true));
 }
 
 /// Test hook: the next sync after a re-ship's commit on this thread fails.
@@ -1054,6 +1063,10 @@ pub struct Stranded {
     /// epoch instead of queued for replay (a deposed group tenure replays
     /// nothing it was told is committed). Not in `locals`.
     pub member_copied: usize,
+    /// b677: the highest epoch of the rows `member_copied` counts (0: none).
+    /// A deposition strand that kept rows of epoch `e` in the member copy
+    /// ends that tenure for good (`strand_deposed_with` seals it).
+    pub member_copied_epoch: u64,
     /// Plan 43 C1-4: committed requester and subscriber entries a
     /// takeover gate took out because the tail it re-applies carries their
     /// rows; rolled back, not queued. Not in `shadows`/`hints`.
@@ -1189,8 +1202,8 @@ impl OrphanProof {
 enum Stranding {
     /// Its op (if any) was queued for replay.
     Queued,
-    /// A gated row, moved to the member copy of its epoch.
-    Member,
+    /// A gated row, moved to the member copy of its epoch (the epoch).
+    Member(u64),
     /// Plan 46 M1.2 step 7: a delegate's row this root appended, moved to
     /// the member copy of its generation (`Stranded::deleg_member_copied`).
     DelegMember,
@@ -2386,7 +2399,7 @@ fn strand_local_tx(
                 row.rid,
             )?;
         }
-        return Ok(Stranding::Member);
+        return Ok(Stranding::Member(row.epoch));
     }
     // Plan 43 C2 (§3.8): a delegate's own row whose client was told nothing
     // (gated: the answer waits for the row's commit) and which the log's
@@ -2813,7 +2826,10 @@ fn redo_row_tx(
                     ..strand
                 };
                 match strand_local_tx(tx, meta, first, row.origin, &row.before, undone, strand)? {
-                    Stranding::Member => out.member_copied += 1,
+                    Stranding::Member(epoch) => {
+                        out.member_copied += 1;
+                        out.member_copied_epoch = out.member_copied_epoch.max(epoch);
+                    }
                     Stranding::DelegMember => out.deleg_member_copied += 1,
                     Stranding::Queued => out.locals += 1,
                     Stranding::GatedQueued => {
@@ -6801,11 +6817,42 @@ impl Meta {
         if !stranded.any() {
             return Ok(stranded);
         }
+        // b677: the rows this tenure's clients were told are committed left
+        // its journal for the member copy of their epoch, so the tenure can
+        // never be revived (its journal no longer holds them): the epoch is
+        // sealed in the same transaction (a later claim of the lease takes
+        // the copy as the tail and lands above it), and the copy is made
+        // contiguous for that claim.
+        let mut sealed = false;
+        if stranded.member_copied_epoch > 0 {
+            super::member::fill_gaps_tx(&mut tx, self, stranded.member_copied_epoch)?;
+            sealed = super::backup::raise_seal_tx(&mut tx, self, stranded.member_copied_epoch)?;
+            // The mark says "this deposition sealed the epoch, nobody was
+            // answered": only where the seal rose here. A seal that already
+            // stood came from a claimant's seal this node answered (its key
+            // is forgotten at a restart), and that sealer's claim keeps the
+            // ordinary rules. Synced with the seal below.
+            if sealed {
+                super::backup::raise_deposed_mark_tx(&mut tx, self, stranded.member_copied_epoch)?;
+            }
+        }
         let from = journal_from(&tx, self)?;
         compact_tx(&mut tx, self, from)?;
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         tx.commit()?;
+        #[cfg(any(test, feature = "test-util"))]
+        if FAIL_STRAND_AFTER_COMMIT.with(|c| c.replace(false)) {
+            return Err(MetaError::Io(std::io::Error::other(
+                "injected strand fault after the commit (testing only)",
+            )));
+        }
+        if sealed {
+            // On stable storage before the caller acts on the strand (M16,
+            // as `backup_seal`): a seal forgotten on a power loss would let
+            // the claim revive the tenure over a journal without its rows.
+            self.sync()?;
+        }
         self.report_rolled_back();
         staged.drain_into(self.usage_tracker());
         // The strand took rows out of the journal: an appends' tip left above

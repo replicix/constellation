@@ -46,6 +46,11 @@ use serde::{Deserialize, Serialize};
 
 const KV_BACKUP_ROLE: &str = "backup_role";
 const KV_BACKUP_SEALED: &str = "backup_sealed";
+/// b677: the epoch of this node's own tenure that a deposition sealed after
+/// moving its committed rows to the member copy (written in the strand's
+/// own transaction, with the seal). While the lease still names that epoch
+/// and no sealer was answered for it, the node claims the next epoch at once.
+const KV_DEPOSED_SEAL: &str = "deposed_seal_mark";
 /// ADR-51: the `(epoch, source)` streams this node sealed for a claimant's
 /// kept fetch, as `holder:epoch` pairs joined by commas.
 const KV_SEALED_TENURES: &str = "sealed_tenures";
@@ -763,13 +768,7 @@ impl Meta {
     /// Seal `epoch`: persisted before the caller refuses its first append.
     pub fn backup_seal(&self, epoch: u64) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        let current: u64 = kv_get_tx(&tx, &self.local, KV_BACKUP_SEALED)?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let raises = epoch > current;
-        if raises {
-            kv_set_tx(&mut tx, &self.local, KV_BACKUP_SEALED, &epoch.to_string());
-        }
+        let raises = raise_seal_tx(&mut tx, self, epoch)?;
         tx.commit()?;
         // M16: on stable storage before the caller acts on it (refuses an
         // append, reads the lease to take over): a seal forgotten on a
@@ -779,6 +778,65 @@ impl Meta {
         }
         Ok(())
     }
+}
+
+/// Record, in the caller's transaction, that a deposition sealed `epoch` (the
+/// highest such epoch is kept).
+pub(super) fn raise_deposed_mark_tx(
+    tx: &mut fjall::SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+) -> Result<(), MetaError> {
+    let current: u64 = kv_get_tx(&*tx, &meta.local, KV_DEPOSED_SEAL)?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if epoch > current {
+        kv_set_tx(tx, &meta.local, KV_DEPOSED_SEAL, &epoch.to_string());
+    }
+    Ok(())
+}
+
+impl Meta {
+    /// The epoch a deposition sealed for the rows it kept (0: none).
+    pub fn deposed_seal_mark(&self) -> Result<u64, MetaError> {
+        let r = self.db.read_tx();
+        Ok(kv_get_tx(&r, &self.local, KV_DEPOSED_SEAL)?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Forget the mark when it is at or below `upto` (the lease moved past
+    /// it, or this node's claim above it landed). Not synced: a mark that
+    /// survives a power loss is inert once the lease is past its epoch.
+    pub fn clear_deposed_seal_mark(&self, upto: u64) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let current: u64 = kv_get_tx(&tx, &self.local, KV_DEPOSED_SEAL)?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if current != 0 && current <= upto {
+            tx.remove(&self.local, KV_DEPOSED_SEAL.as_bytes().to_vec());
+            tx.commit()?;
+        }
+        Ok(())
+    }
+}
+
+/// Raise the persisted backup seal to at least `epoch` in the caller's
+/// transaction (never lowers it). Whether it grew: the caller syncs after
+/// the commit.
+pub(super) fn raise_seal_tx(
+    tx: &mut fjall::SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+) -> Result<bool, MetaError> {
+    let current: u64 = kv_get_tx(&*tx, &meta.local, KV_BACKUP_SEALED)?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let raises = epoch > current;
+    if raises {
+        kv_set_tx(tx, &meta.local, KV_BACKUP_SEALED, &epoch.to_string());
+    }
+    Ok(raises)
 }
 
 // ------------------------------------------- plan 30 §M11 phase 2b: delegate backups

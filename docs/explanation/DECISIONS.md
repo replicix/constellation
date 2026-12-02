@@ -1796,6 +1796,30 @@ rule refuses) and `+copies-lost-after-judged` (the obligation fires).
 claim cannot land re-claims at once, at the next epoch from its member copy;
 one whose sealer's claim can still land waits the sealer's grace, not a TTL.
 
+**Amended 2026-12-01** (b677): a deposition whose recovery moves committed
+rows of its own tenure `e` into the member copy of `e` ends that tenure like a
+seal does, in the same store transaction as the strand (the persisted backup
+seal rises to `e`, never lowers, and the copy gets record-less spans for the
+rows it did not keep, so it is contiguous). The epoch is never revived: the
+next claim of the lease is a takeover above the seal that re-ships the copy
+verbatim before its first write. Before, the node re-adopted its own lease at
+the same epoch from a journal that no longer held the rows the group had
+acknowledged, and its next segment's `through` retired the members' copies of
+them. A node never takes an epoch hold at or below its own seal, never ships a
+segment of an epoch it holds the member copy of (the tripwire ends the tenure
+and counts `ship_over_own_member_copy`), and a takeover lands above every
+epoch the node sealed.
+
+The same transaction persists a mark naming the epoch it sealed (only when the
+seal rose there, so no claimant's seal had been answered for it). While the
+lease still names that epoch and no sealer's key is recorded, the node claims
+the next epoch at once, by a CAS on the lease's own tag instead of waiting an
+observation TTL: it is the lease's only holder and is fenced by its own seal,
+and a claimant that read the same tag races the CAS, which S3 decides. The
+mark is cleared when the claim lands, when a sealer is answered for the epoch,
+or when the lease is seen above it; an unreadable or surviving mark only
+makes the claim wait its TTL, never claim wrongly.
+
 **Amended by [ADR-41](#adr-41-a-delegate-counts-the-roots-copy-only-through-rows-the-roots-tenure-has-committed-interim-rule-for-q16)
 (2026-11-02)**: the root's copy in the group `{delegate, root}` counts only
 through the rows its own tenure has committed, not its journaled cursor.

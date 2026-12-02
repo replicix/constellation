@@ -1098,6 +1098,11 @@ pub(crate) struct BackupState {
     /// restart has rebuilt.
     pub(crate) gate_marker: Option<(Epoch, Vec<constellation_meta::LogRecord>)>,
     pub(crate) member_epochs: Vec<Epoch>,
+    /// b677: the epoch a deposition sealed for the tenure's committed rows,
+    /// persisted with the seal (0: none). While the lease names it, with no
+    /// sealer answered, this node's claim is the takeover at the next epoch
+    /// at once (`LeaseState::deposition_doomed`).
+    pub(crate) deposed_mark: Epoch,
     /// Plan 46 M1.2 step 5: when the ERROR of a diverged tail was last
     /// logged and how many passes it has stood for since (it repeats every
     /// round of the closed gate, `Core::reship_failed`).
@@ -1639,6 +1644,8 @@ impl Core {
             }
         }
         self.bk.member_epochs = replica.member_copy_epochs();
+        // (Unreadable: no mark, the claim waits its TTL: the safe side.)
+        self.bk.deposed_mark = replica.deposed_seal_mark().unwrap_or(0);
         let role = match replica.backup_role() {
             Ok(role) => role,
             Err(error) => {

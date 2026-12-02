@@ -8233,6 +8233,15 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 stats.tail_answer_gaps, report.stats
             ));
         }
+        // b677 tripwire: a holder about to ship a segment of an epoch whose
+        // member copy it holds (a tenure a deposition or a seal ended,
+        // revived). Any fails the seed.
+        if stats.ship_over_own_member_copy > 0 {
+            return Err(format!(
+                "node {id}: {} segment(s) of an epoch this node holds the member copy of were about to ship (ship_over_own_member_copy)\n  stats: {:#?}",
+                stats.ship_over_own_member_copy, report.stats
+            ));
+        }
         // (The sim injects no store read fault: an unreadable store here is a
         // bug, not a fault.)
         if stats.kept_install_unreadable > 0 || stats.kept_readopt_unreadable > 0 {

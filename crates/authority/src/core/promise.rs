@@ -1459,6 +1459,20 @@ impl Core {
         if replica.lost_persisted() || self.pr.owes_move == Some((key.epoch, key.expires_unix_ms)) {
             return;
         }
+        // b677 (review M3): not a hold at or below this node's own seal (the
+        // deposition that kept the tenure's committed rows as a member copy
+        // ended it; its `Held` record may still stand after a restart).
+        if at <= self.bk.sealed {
+            self.stats.epoch_hold_sealed_refused += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch = at,
+                sealed = self.bk.sealed,
+                "the persisted epoch hold is at or below this node's own seal: not restored, the move is owed"
+            );
+            self.owe_epoch_move(replica);
+            return;
+        }
         if self.epoch_carries_let_go() {
             // Its lease's release CAS went out before the crash and may
             // have landed (`PromiseState::released`, from the persisted
@@ -1508,6 +1522,26 @@ impl Core {
             return false;
         }
         if prev.holder == self.cfg.node_id {
+            // b677 (review S1): a self-sealed claim of a lease whose hold this
+            // node gave away lands at the epoch a live transferee journals
+            // under (`epoch_hold_epoch_for`: carried epoch + 1). Its kept
+            // phase would be the only thing to place the claim above that
+            // transferee's rows; the claim is checked like any other taker's
+            // instead (a transferee that holds the hold still is reached by
+            // the members' promises).
+            let key = Carrier {
+                node: prev.holder,
+                epoch: prev.epoch,
+                expires_unix_ms: prev.expires_unix_ms,
+            };
+            let handed_over = matches!(
+                self.hold_record(),
+                Some(HoldRecord::Given { key: k, .. }) if *k == key
+            );
+            if self.bk.sealed >= prev.epoch && handed_over {
+                self.stats.sealed_own_handed_over_checked += 1;
+                return true;
+            }
             // (This node's own lease needs no promises. Counted when it is the
             // re-claim of the carried lease by the hold owner that closed the
             // epoch, E1.)

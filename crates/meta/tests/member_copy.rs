@@ -3118,3 +3118,214 @@ fn a_carried_row_in_the_middle_of_the_copy_stays_a_span() {
     put(&meta, &rows()[..2]);
     assert_eq!(shape(&meta, 1), [(1, 1, true)], "nothing above, by outcome");
 }
+
+// ------------------------------------------- b677: a deposition seals its tenure
+
+/// The copy's spans are contiguous from its oldest row to its tip (what a
+/// claim that takes the copy as its tail needs).
+fn assert_contiguous(meta: &Meta, epoch: u64) -> Vec<BackupTx> {
+    let (_, txs) = meta.member_copy(epoch).unwrap().expect("a member copy");
+    assert!(!txs.is_empty());
+    let mut prev: Option<u64> = None;
+    for t in &txs {
+        if let Some(p) = prev {
+            assert_eq!(t.first, p + 1, "a gap in the copy: {txs:?}");
+        }
+        prev = Some(t.last);
+    }
+    txs
+}
+
+/// b677: the deposition strand that kept committed rows of epoch 1 as the
+/// member copy seals epoch 1 in the same transaction: the tenure is never
+/// revived over a journal that no longer holds its rows.
+#[test]
+fn a_deposition_strand_seals_the_epoch_of_the_rows_it_copies() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::ROOT_GROUP, "a", 1, 1);
+    meta.set_holder_epoch(0);
+    assert_eq!(meta.backup_sealed_epoch().unwrap(), 0);
+    let syncs = meta.sync_count();
+    let stranded = meta.strand_deposed(2).unwrap();
+    assert_eq!(stranded.member_copied, 1);
+    assert_eq!(stranded.member_copied_epoch, 1);
+    assert_eq!(meta.backup_sealed_epoch().unwrap(), 1);
+    assert!(
+        meta.sync_count() > syncs,
+        "the seal is on stable storage before the strand returns"
+    );
+}
+
+/// A lone row is replayed by rid, kept nowhere: nothing ends the tenure.
+#[test]
+fn a_deposition_strand_of_lone_rows_seals_nothing() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::LONE, "a", 1, 1);
+    meta.set_holder_epoch(0);
+    let stranded = meta.strand_deposed(2).unwrap();
+    assert_eq!(stranded.locals, 1);
+    assert_eq!(stranded.member_copied_epoch, 0);
+    assert_eq!(meta.backup_sealed_epoch().unwrap(), 0);
+    assert!(meta.member_copy(1).unwrap().is_none());
+}
+
+/// The seal never goes down: a node that sealed a higher epoch (a hold
+/// transferee's, a refused stream's) keeps it.
+#[test]
+fn a_deposition_strand_never_lowers_the_seal() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.backup_seal(5).unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::ROOT_GROUP, "a", 1, 1);
+    meta.set_holder_epoch(0);
+    meta.strand_deposed(2).unwrap();
+    assert_eq!(meta.backup_sealed_epoch().unwrap(), 5);
+}
+
+/// The seal is the highest epoch of the rows kept, not the floor below the
+/// new epoch (`lost_floor` can exceed the tenure's epoch + 1).
+#[test]
+fn the_seal_is_the_epoch_of_the_rows_not_the_floor() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::ROOT_GROUP, "a", 1, 1);
+    meta.set_holder_epoch(0);
+    let stranded = meta.strand_deposed(4).unwrap();
+    assert_eq!(stranded.member_copied_epoch, 1);
+    assert_eq!(meta.backup_sealed_epoch().unwrap(), 1);
+}
+
+/// Review M1: GROUP, LONE, GROUP: the lone row is queued for replay and
+/// leaves a record-less span, so the copy has no gap.
+#[test]
+fn a_copy_with_a_lone_row_between_group_rows_is_contiguous() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::ROOT_GROUP, "a", 1, 1);
+    holder_create(&meta, RowCommit::LONE, "b", 2, 2);
+    holder_create(&meta, RowCommit::ROOT_GROUP, "c", 3, 3);
+    meta.set_holder_epoch(0);
+    let stranded = meta.strand_deposed(2).unwrap();
+    assert_eq!((stranded.member_copied, stranded.locals), (2, 1));
+    let txs = assert_contiguous(&meta, 1);
+    assert_eq!(txs.len(), 3);
+    assert!(
+        txs[1].records.is_empty(),
+        "the lone row's span holds no records"
+    );
+    assert_eq!(
+        meta.pending_replays()
+            .unwrap()
+            .iter()
+            .map(|q| q.rid)
+            .collect::<Vec<_>>(),
+        vec![rid(2)]
+    );
+    // And a claim can adopt it as a tail in one append.
+    let adopter = Meta::open_in_memory().unwrap();
+    assert!(matches!(
+        adopter.backup_append_contiguous(1, &txs).unwrap(),
+        constellation_meta::TailAppend::Held
+    ));
+}
+
+/// Review M1: GROUP, a delegate's appended row (kept in its generation's
+/// copy), GROUP: the epoch's copy has no gap where it stood.
+#[test]
+fn a_copy_with_a_delegates_appended_row_between_group_rows_is_contiguous() {
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_holder_epoch(1);
+    holder_create(&meta, RowCommit::ROOT_GROUP, "a", 1, 1);
+    meta.apply_delegate_tx(
+        &[create("d", ino(9), 11), completed(rid(9))],
+        Some(rid(9)),
+        5,
+        1,
+        Position::ZERO,
+    )
+    .unwrap();
+    holder_create(&meta, RowCommit::ROOT_GROUP, "c", 3, 3);
+    meta.set_holder_epoch(0);
+    let stranded = meta.strand_deposed(2).unwrap();
+    assert_eq!(
+        (stranded.member_copied, stranded.deleg_member_copied),
+        (2, 1)
+    );
+    let txs = assert_contiguous(&meta, 1);
+    assert_eq!(txs.len(), 3);
+}
+
+/// Review S3 / crash safety: the strand fails after its commit (before the
+/// sync): the copy and the seal stand together, never the copy alone.
+#[test]
+fn a_strand_that_fails_after_its_commit_leaves_the_copy_and_the_seal_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    {
+        let meta = Meta::open(&db).unwrap();
+        meta.set_holder_epoch(1);
+        holder_create(&meta, RowCommit::ROOT_GROUP, "a", 1, 1);
+        meta.set_holder_epoch(0);
+        constellation_meta::fail_next_strand_after_commit_on_this_thread_for_tests();
+        assert!(meta.strand_deposed(2).is_err());
+        assert!(meta.member_copy(1).unwrap().is_some());
+        assert_eq!(
+            meta.backup_sealed_epoch().unwrap(),
+            1,
+            "sealed with the copy"
+        );
+        meta.close().unwrap();
+    }
+    let meta = Meta::open(&db).unwrap();
+    assert!(meta.member_copy(1).unwrap().is_some());
+    assert_eq!(
+        meta.backup_sealed_epoch().unwrap(),
+        1,
+        "loaded after a restart"
+    );
+}
+
+/// b677 sibling S7 (delegation, no fix): a deposed root's append of a
+/// delegate's row is kept as the member copy of its generation and the
+/// generation's index retracts below it; the root that holds the lease again
+/// appends the delegate's re-stream of the same index exactly once, under the
+/// new epoch, and the row is in the namespace. (The own-epoch seal of the
+/// deposition strand is not involved: the copy of the generation is read by
+/// the next root's `DelegSeal`, not by a claim of epoch 1.)
+#[test]
+fn a_deposed_roots_generation_copy_is_appended_again_by_exact_index() {
+    let meta = Meta::open_in_memory().unwrap();
+    deposed_with_a_delegate_row(&meta);
+    assert_eq!(
+        meta.log_stream_idx(5).unwrap(),
+        0,
+        "retracted below the row"
+    );
+    assert_eq!(
+        meta.backup_sealed_epoch().unwrap(),
+        0,
+        "no own gated row: no seal"
+    );
+    assert!(meta.lookup(ROOT_INO, "a").unwrap().is_none());
+    meta.set_holder_epoch(2);
+    meta.apply_delegate_tx(
+        &[create("a", ino(2), 11), completed(rid(2))],
+        Some(rid(2)),
+        5,
+        1,
+        Position::ZERO,
+    )
+    .unwrap();
+    assert_eq!(meta.log_stream_idx(5).unwrap(), 1);
+    assert!(meta.lookup(ROOT_INO, "a").unwrap().is_some());
+    let appended = meta
+        .journal_txs_from(1, usize::MAX)
+        .unwrap()
+        .iter()
+        .flat_map(|t| t.records.iter())
+        .filter(|r| matches!(r, LogRecord::Create { name, .. } if name == "a"))
+        .count();
+    assert_eq!(appended, 1, "appended once");
+}

@@ -135,7 +135,11 @@ impl Core {
     /// re-adoption, the carrier's re-claim) serves from its journal, which
     /// holds every row of the hold it ran itself, but not those of a hold it
     /// handed over: [`Self::carrier_handed_over`] runs the phase for the
-    /// transferee's streams.
+    /// transferee's streams. The own exemption also stands on a deposition
+    /// that took committed rows out of the journal sealing the tenure in the
+    /// same transaction (b677, `Meta::strand_deposed`): such a lease is
+    /// claimed as a sealed own claim, a takeover of the member copy at the
+    /// next epoch, never as a re-adoption over a journal without its rows.
     pub(crate) fn kept_needed(&self, prev: &Lease) -> bool {
         !self.cfg.kept_fetch_skipped
             && self.cfg.p2p

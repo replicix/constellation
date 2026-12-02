@@ -1983,6 +1983,52 @@ fn put_row_inner_tx(
     Ok(!retired)
 }
 
+/// A deposition's strand (b677): the strand moved only the rows its client
+/// was told were committed into `epoch`'s copy, and queued, dropped or kept
+/// elsewhere (a generation's copy) the others; the journal seqs they held
+/// are record-less spans here, so the copy is contiguous from its oldest row
+/// to its tip, as a snapshot of the whole journal is (a claim that takes the
+/// copy as its tail ends on a gap). Returns the spans added.
+pub(crate) fn fill_gaps_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+) -> Result<usize, MetaError> {
+    let rows = rows_in(&*tx, meta, epoch)?;
+    let mut added = 0;
+    let mut prev_last: Option<u64> = None;
+    for row in &rows {
+        if let Some(p) = prev_last.filter(|p| row.tx.first > p.saturating_add(1)) {
+            let (first, last) = (p + 1, row.tx.first - 1);
+            // (Unlike the other holes, a span of rows nobody kept has no
+            // origin to carry; it holds no records, so nothing reads it.)
+            let span = MemberTx {
+                tx: BackupTx {
+                    first,
+                    last,
+                    records: Vec::new(),
+                    origin: (0, 0),
+                },
+                class: row.class,
+                rid: None,
+                op: None,
+                lock_tag: LockTag::NONE,
+            };
+            tx.insert(
+                &meta.backup_tail,
+                tail_key(member_epoch(epoch), first),
+                postcard::to_allocvec(&span)?,
+            );
+            added += 1;
+        }
+        prev_last = Some(prev_last.map_or(row.tx.last, |p| p.max(row.tx.last)));
+    }
+    if added > 0 {
+        meta.note_member_copies(true);
+    }
+    Ok(added)
+}
+
 fn drop_epoch_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, epoch: u64) -> Result<(), MetaError> {
     let e = member_epoch(epoch);
     let keys: Vec<Vec<u8>> = tx
