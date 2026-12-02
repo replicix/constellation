@@ -20340,13 +20340,16 @@ fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
     };
-    run_seed(128, config).unwrap_or_else(|e| {
+    let report = run_seed(128, config).unwrap_or_else(|e| {
         panic!(
             "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
              AUTHORITY_SIM_STICKY_IDLE_MS=1200"
         )
     });
+    // The grow's take left the stream's own record in place: the path ran.
+    let kept: u64 = report.stats.values().map(|s| s.lock_move_kept_of_gen).sum();
+    assert!(kept >= 1, "the grow kept no record of the stream: {kept}");
 }
 
 /// `locks-unlinked-delegated-partition` without the unlinks: the lock
