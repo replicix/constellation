@@ -3045,7 +3045,11 @@ mod tests {
         let batch = c.take_digest_events();
         assert_eq!(batch.events, vec![DigestChange::Add(dirty_h)]);
 
-        c.set_state(&clean_h, ChunkState::Dirty);
+        // Marking a chunk Dirty is refused while the sync worker has its
+        // confirmation in flight (the caller retries); let it finish, or
+        // a loaded machine makes the refusal a flaky failure here.
+        c.sync_pass();
+        assert!(c.set_state(&clean_h, ChunkState::Dirty), "marked Dirty");
         let batch = c.take_digest_events();
         assert_eq!(batch.events, vec![DigestChange::Remove(clean_h)]);
         assert!(c.take_digest_events().events.is_empty());

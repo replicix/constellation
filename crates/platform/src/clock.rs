@@ -530,8 +530,11 @@ mod tests {
             after.wall.0 - before.wall.0 >= 4_000,
             "{before:?} {after:?}"
         );
+        // HONOUR runs ahead of the wall by design (its rate budget and its
+        // rounding up, more the older the clock), so its own reading moves
+        // by the step less that lead; it must reach the stepped wall.
         assert!(
-            after.honour.0 - before.honour.0 >= 4_000,
+            after.honour.0 >= before.wall.0 + 4_000,
             "{before:?} {after:?}"
         );
         assert!(after.wait.0 - wait_before.0 < 1_000, "{before:?} {after:?}");
@@ -632,19 +635,31 @@ mod tests {
     fn a_skewed_source_runs_at_the_injected_rate() {
         let fast = SkewedSources::new(100_000);
         let slow = SkewedSources::new(-100_000);
-        let (f0, s0, r0) = (fast.read(), slow.read(), elapsed::raw_ns());
+        // Each pair of readings is bracketed by host readings, so the real
+        // time between the pairs is known to lie between `x1 - y0` and
+        // `y1 - x0` however long the thread is descheduled between reads.
+        let x0 = elapsed::raw_ns();
+        let (f0, s0) = (fast.read(), slow.read());
+        let y0 = elapsed::raw_ns();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let (f1, s1, r1) = (fast.read(), slow.read(), elapsed::raw_ns());
-        // (The host's own elapsed time bounds the reading to within the
-        // gaps between the reads: a few ms at most on a busy box, hence the 10 ms.)
-        let real = (r1 - r0) as f64;
-        let near = |got: u64, want: f64| (got as f64 - want).abs() < 0.03 * real + 10_000_000.0;
-        assert!(near(f1.raw_ns - f0.raw_ns, real * 1.1), "{f0:?} {f1:?}");
-        assert!(near(s1.raw_ns - s0.raw_ns, real * 0.9), "{s0:?} {s1:?}");
-        assert!(near(f1.boot_ns - f0.boot_ns, real * 1.1), "{f0:?} {f1:?}");
-        assert!(near(s1.mono_ns - s0.mono_ns, real * 0.9), "{s0:?} {s1:?}");
+        let x1 = elapsed::raw_ns();
+        let (f1, s1) = (fast.read(), slow.read());
+        let y1 = elapsed::raw_ns();
+        let (least, most) = ((x1 - y0) as f64, (y1 - x0) as f64);
+        assert!(least > 0.0, "setup: the sleep elapsed");
+        // The skew is exact; 2 ms covers the rounding of the readings.
+        let within = |got: u64, rate: f64| {
+            let got = got as f64;
+            got >= rate * least - 2e6 && got <= rate * most + 2e6
+        };
+        assert!(within(f1.raw_ns - f0.raw_ns, 1.1), "{f0:?} {f1:?}");
+        assert!(within(s1.raw_ns - s0.raw_ns, 0.9), "{s0:?} {s1:?}");
+        assert!(within(f1.boot_ns - f0.boot_ns, 1.1), "{f0:?} {f1:?}");
+        assert!(within(s1.mono_ns - s0.mono_ns, 0.9), "{s0:?} {s1:?}");
+        // The wall is not skewed: it spans no more than the real time (a
+        // millisecond of rounding at each reading).
         assert!(
-            (f1.wall_ms - f0.wall_ms) as f64 * 1e6 < real * 1.05 + 10e6,
+            ((f1.wall_ms - f0.wall_ms) as f64) * 1e6 <= most + 2e6,
             "the wall is not skewed"
         );
     }
