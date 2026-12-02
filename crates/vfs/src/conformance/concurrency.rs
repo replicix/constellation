@@ -13,6 +13,20 @@ use std::sync::Barrier;
 
 const THREADS: usize = 8;
 
+/// Run `list` until `done` is set, and at least once: on a loaded machine
+/// the workers can all finish before the lister thread first runs, and a
+/// lister that never listed would check nothing.
+fn listings_until(done: &AtomicBool, mut list: impl FnMut()) -> usize {
+    let mut listings = 0;
+    loop {
+        list();
+        listings += 1;
+        if done.load(Ordering::Acquire) {
+            return listings;
+        }
+    }
+}
+
 pub(super) fn creates_in_one_directory_are_all_visible(env: &Env<'_>) -> TestResult {
     let fx = env.fresh();
     let c = fx.client();
@@ -27,14 +41,11 @@ pub(super) fn creates_in_one_directory_are_all_visible(env: &Env<'_>) -> TestRes
         // A lister running alongside must never see a name twice.
         let lister = s.spawn(|| {
             let c = fx.client();
-            let mut listings = 0;
-            while !done.load(Ordering::Acquire) {
+            listings_until(&done, || {
                 let names = must("readdir", c.readdir_all(d, 16));
                 let unique: BTreeSet<_> = names.iter().map(|e| e.name.clone()).collect();
                 assert_eq!(unique.len(), names.len(), "a name was listed twice");
-                listings += 1;
-            }
-            listings
+            })
         });
         let workers: Vec<_> = seeds
             .iter()
@@ -530,4 +541,17 @@ pub(super) fn model_replay_concurrent(env: &Env<'_>) -> TestResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lister_that_starts_after_the_workers_finished_still_lists_once() {
+        let done = AtomicBool::new(true);
+        let mut ran = 0;
+        let listings = listings_until(&done, || ran += 1);
+        assert_eq!((listings, ran), (1, 1));
+    }
 }

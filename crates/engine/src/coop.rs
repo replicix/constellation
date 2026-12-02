@@ -2713,18 +2713,43 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_prefetch_whose_first_busy_answer_comes_after_the_bound_is_dropped() {
         const CHUNK: usize = 64 << 10;
-        let (a, b, hash, data, keep) = busy_holder_pair(CHUNK, Duration::from_millis(6)).await;
-        // S3 is about as far as the peer, so the bound is 3 ms: the first
-        // answer, 6 ms in, is past it (no retry ever noted the holder as
-        // busy) and before the peer's hedge deadline (about 13 ms from the
-        // priors), so the answer at the bound is what decides.
+        // The bound is S3's ETA and the answer comes just after it; the
+        // hedge deadline must stay far past the answer, or a loaded machine
+        // that delays the reply fires the hedge first (and S3 is asked
+        // before the Busy is known). The deadline is a multiple of the
+        // peer's 95th-percentile first byte, which one sample sets to twice
+        // its first byte, plus an own-write time as long as S3's ETA.
+        const S3_MS: f64 = 500.0;
+        const PEER_TTFB_MS: f64 = 450.0;
+        const ANSWER_AFTER: Duration = Duration::from_millis(550);
+        const MARGIN_MS: u64 = 1000;
+        let (a, b, hash, data, keep) = busy_holder_pair(CHUNK, ANSWER_AFTER).await;
         {
             let mut sel = b.selector.lock().unwrap();
             for _ in 0..8 {
-                sel.record_ok(SourceId::S3, 3.0, CHUNK as u64, 3.001);
+                sel.record_ok(SourceId::S3, S3_MS, CHUNK as u64, S3_MS + 0.001);
             }
+            let peer = SourceId::Peer(1);
+            sel.record_ok(peer, PEER_TTFB_MS, 0, PEER_TTFB_MS);
+            sel.record_local_write(S3_MS);
+            let size = CHUNK as u64;
+            // Setup, from the selector's own numbers (no clock): the peer
+            // is ranked first, the answer is past the bound, and the hedge
+            // deadline is a margin past the answer.
+            assert!(
+                sel.eta_ms(peer, size) < sel.eta_ms(SourceId::S3, size),
+                "setup: the peer is ranked first"
+            );
+            assert!(
+                ANSWER_AFTER.as_secs_f64() * 1000.0 > sel.eta_ms(SourceId::S3, size),
+                "setup: the answer is past the bound"
+            );
+            assert!(
+                sel.hedge_deadline_ms(peer, size) >= ANSWER_AFTER.as_millis() as u64 + MARGIN_MS,
+                "setup: the hedge deadline leaves a margin after the answer"
+            );
         }
-        // The connection is up, so the answer's 6 ms is the holder's, not a dial's.
+        // The connection is up, so the answer's delay is the holder's, not a dial's.
         assert!(b.peers.ping_node(1).await, "setup: B reaches A");
         let got = b.fetch_for_prefetch(&hash).await;
         let status = b.report();
