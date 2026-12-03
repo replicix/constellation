@@ -3629,6 +3629,19 @@ impl Core {
                 return;
             }
         };
+        // The table may have delegated the keys while the lease was read:
+        // their index is the delegate's then, not the lease holder's and
+        // not the log in S3, which lacks the delegate's unshipped rows.
+        if self
+            .rd
+            .reads
+            .get(&op)
+            .and_then(|r| self.deleg_read_owner(now, r.ino, r.name.as_deref(), replica))
+            .is_some()
+        {
+            self.read_route(now, op, replica, out);
+            return;
+        }
         // Plan 43 C7b: live on this node's own observation (a cold reader
         // treats the holder as live: it sends a ReadIndex, and if the holder
         // is dead the retry finds the lease claimable one TTL later and
@@ -3829,10 +3842,18 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        if !self.rd.reads.get(&op).is_some_and(|r| r.req.is_none()) {
+        let Some(r) = self.rd.reads.get(&op).filter(|r| r.req.is_none()) else {
             return;
-        }
-        if self.lease.usable(now, &self.cfg) && !self.lease.fenced() {
+        };
+        // As at the first attempt: the index of a delegated subtree is its
+        // delegate's, which the root's replica trails. A delegate that did
+        // not answer is asked again until the deadline degrades the read;
+        // the lease does not answer for its keys (the root read a delegate's
+        // acknowledged, unshipped create as absent).
+        let delegate = self
+            .deleg_read_owner(now, r.ino, r.name.as_deref(), replica)
+            .filter(|n| *n != self.cfg.node_id);
+        if delegate.is_none() && self.lease.usable(now, &self.cfg) && !self.lease.fenced() {
             let Some(r) = self.rd.reads.remove(&op) else {
                 return;
             };

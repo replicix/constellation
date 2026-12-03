@@ -13461,6 +13461,101 @@ mod cto {
         assert_eq!(answer(&out, 70), ReadAnswer::Degraded);
     }
 
+    /// Job c2o-fix: the retry's other side. A read first sent to the lease
+    /// holder, whose node became the delegate of the keys before the retry
+    /// (its delegation renewed meanwhile), is answered from its own replica
+    /// at the retry, as the delegate: nothing is sent.
+    #[test]
+    fn a_retried_read_on_the_keys_delegate_answers_from_its_own_replica() {
+        let mut h = Harness::new(3);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        let d = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let out = h.step(Event::Control {
+            op: OpId(71),
+            req: Control::ReadIndex {
+                ino: d,
+                dir: true,
+                name: Some("f".into()),
+                ahead: ReadAhead::None,
+            },
+        });
+        assert!(
+            matches!(sends(&out).as_slice(), [(1, PeerMsg::ReadIndex { .. })]),
+            "undelegated: the first attempt goes to the holder: {out:?}"
+        );
+        let timeout = timer_of(&out, TimerKind::ReadIndexTimeout);
+        super::delegated_dir_to(&h.meta, 3, d);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let renew = renew_req(&out, 7).expect("no renewal on install");
+        h.step(renewed(&h, renew, 7, 5_000));
+        h.advance(h.core.cfg.forward_timeout_ms);
+        let out = h.step(Event::Timer { id: timeout });
+        let retry = timer_of(&out, TimerKind::ReadIndexRetry);
+        h.advance(h.core.dl_t().lock_poll);
+        let clk = h.clk();
+        assert_eq!(
+            h.core.deleg_read_owner(clk, d, Some("f"), &h.meta),
+            Some(3),
+            "this node is the honoured delegate of the entry at the retry"
+        );
+        let served = h.core.stats.deleg_read_index_served;
+        let out = h.step(Event::Timer { id: retry });
+        assert_eq!(answer(&out, 71), ReadAnswer::Holder);
+        assert!(
+            !sends(&out)
+                .iter()
+                .any(|(_, m)| matches!(m, PeerMsg::ReadIndex { .. })),
+            "the delegate asked another node: {out:?}"
+        );
+        assert_eq!(h.core.stats.deleg_read_index_served, served + 1);
+    }
+
+    /// Job c2o-fix: a reader that learns the lease (nobody holds it) after
+    /// its table delegated the keys asks their delegate; it does not tail
+    /// S3, which lacks the delegate's acknowledged, unshipped rows.
+    #[test]
+    fn a_read_whose_keys_were_delegated_during_its_lease_read_asks_the_delegate() {
+        let mut r = Harness::new(2);
+        r.core.cfg.delegation = true;
+        r.core.cfg.p2p = true;
+        let d = r.meta.allocate_ino(ROOT_INO).unwrap();
+        let out = r.step(Event::Control {
+            op: OpId(72),
+            req: Control::ReadIndex {
+                ino: d,
+                dir: true,
+                name: Some("f".into()),
+                ahead: ReadAhead::None,
+            },
+        });
+        let (get, req) = only_s3(&out);
+        assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+        super::delegated_dir_to(&r.meta, 3, d);
+        let clk = r.clk();
+        assert_eq!(
+            r.core.deleg_read_owner(clk, d, Some("f"), &r.meta),
+            Some(3),
+            "the table now delegates the entry to node 3"
+        );
+        let out = r.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(None)),
+        });
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::ControlDone { op: OpId(72), .. })),
+            "answered without the delegate: {out:?}"
+        );
+        assert!(
+            matches!(sends(&out).as_slice(), [(3, PeerMsg::ReadIndex { .. })]),
+            "the read asks the delegate: {out:?}"
+        );
+        assert_eq!(r.core.stats.read_index_tailed, 0, "the read tailed S3");
+    }
+
     /// Plan 43 C7-H1 (2/4): a read delegation the holder grants is capped by
     /// its lease's end on its honour clock, not by the wall expiry: a
     /// backward wall step of 3 s must not let a reader count on 3 s more of
