@@ -161,6 +161,56 @@ impl SimEpoch {
 /// See `Shared::cut_on_answer`.
 type CutOnAnswer = (NodeId, u64, HashSet<Rid>, bool);
 
+/// R2 (`FaultKind::DarkOnAnswer`): what an armed node waits for. The node
+/// goes dark (cut from every node in `others`) at the step that sends `peer`
+/// the `Accepted` answer of one of its non-settle forwards (`reqs`, by the
+/// request's id), with probability `permille` per such answer (drawn from
+/// the run's seed and the rid), for a length drawn from `ms`.
+#[derive(Debug)]
+pub struct DarkArm {
+    pub peer: NodeId,
+    pub others: Vec<NodeId>,
+    pub ms: (u64, u64),
+    pub permille: u64,
+    reqs: HashMap<OpId, Rid>,
+}
+
+impl DarkArm {
+    pub fn new(peer: NodeId, others: Vec<NodeId>, ms: (u64, u64), permille: u64) -> Self {
+        Self {
+            peer,
+            others,
+            ms,
+            permille,
+            reqs: HashMap::new(),
+        }
+    }
+}
+
+/// R2: the answer a [`DarkArm`] took. `executed`: the node's store held the
+/// rid's outcome when its answer was lost (the op ran here).
+#[derive(Debug, Clone, Copy)]
+pub struct DarkFire {
+    pub rid: Rid,
+    pub peer: NodeId,
+    pub ms: u64,
+    pub executed: bool,
+}
+
+/// R2: a deterministic draw in `0..n` from the run's seed and a rid.
+fn r2_draw(seed: u64, rid: Rid, salt: u64, n: u64) -> u64 {
+    let mut x = seed
+        ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (rid.node << 48)
+        ^ (u64::from(rid.incarnation) << 32)
+        ^ rid.seq;
+    // (splitmix64's finaliser.)
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x % n.max(1)
+}
+
 pub struct Shared {
     /// The run's seed: a crash derives its own wake-order RNG from it.
     seed: u64,
@@ -322,6 +372,10 @@ pub struct Shared {
     /// (`(.2)`: the rids fenced so far; `(.3)`: only for a rid that was ever in
     /// an inbox).
     cut_on_answer: Mutex<Option<CutOnAnswer>>,
+    /// R2 (`FaultKind::DarkOnAnswer`): see [`DarkArm`]; and the answer it
+    /// took, once it fired.
+    dark_on_answer: Mutex<Option<DarkArm>>,
+    pub dark_fired: Mutex<Option<DarkFire>>,
     /// F1: every held write that landed (executed), with its simulated
     /// time and its stream row, for the ghost's check that none landed
     /// inside another node's critical section (`LockGhost::check_landings`).
@@ -814,6 +868,8 @@ impl NodeHandle {
             held_processed_late: AtomicU64::new(0),
             hold_partition: Mutex::new(None),
             cut_on_answer: Mutex::new(None),
+            dark_on_answer: Mutex::new(None),
+            dark_fired: Mutex::new(None),
             landed: Mutex::new(Vec::new()),
             busy_since: AtomicI64::new(0),
             swallow_lock_idle: env.swallow_lock_idle,
@@ -1332,6 +1388,16 @@ impl NodeHandle {
     pub fn cut_on_answer(&self, peer: NodeId, for_ms: u64, inbox_ever_only: bool) {
         *self.shared.cut_on_answer.lock().unwrap() =
             Some((peer, for_ms, HashSet::new(), inbox_ever_only));
+    }
+
+    /// R2 (`FaultKind::DarkOnAnswer`): see [`DarkArm`].
+    pub fn dark_on_answer(&self, arm: DarkArm) {
+        *self.shared.dark_on_answer.lock().unwrap() = Some(arm);
+    }
+
+    /// R2: disarm what [`Self::dark_on_answer`] armed.
+    pub fn dark_on_answer_off(&self) {
+        *self.shared.dark_on_answer.lock().unwrap() = None;
     }
 
     /// F1 (`DelegateWriteHold`): the next tagged write this delegate
@@ -2698,7 +2764,27 @@ impl Driver {
                 } => Some((*rid, *routed_gen, *inbox_ever)),
                 _ => None,
             };
+            // R2 (`DarkOnAnswer`): the armed node's non-settle forwards
+            // from its peer, by request id.
+            if let Event::Peer {
+                from,
+                msg:
+                    PeerMsg::MutateRequest {
+                        req,
+                        rid,
+                        settle: false,
+                        ..
+                    },
+            } = &event
+            {
+                if let Some(arm) = self.shared.dark_on_answer.lock().unwrap().as_mut() {
+                    if *from == arm.peer {
+                        arm.reqs.insert(*req, *rid);
+                    }
+                }
+            }
             let actions = self.core_handle(now, event);
+            self.dark_on_answer(&actions);
             // ADR-47 (`CutOnAnswer`): the answer of an op that ran from a
             // stale route goes out after the cut, so it is lost; the op ran.
             // The op is a forward of the peer routed by no generation that
@@ -3898,6 +3984,65 @@ impl Driver {
     /// right after it: a re-ship runs in any event, and a crash or the end of
     /// the run before the next main-loop step must not lose its counters, the
     /// rows it judged or what this node's answers rested on.
+    /// R2 (`FaultKind::DarkOnAnswer`): when this step sends the armed peer
+    /// the `Accepted` answer of one of its forwards and the draw takes it,
+    /// cut the node from every other node before the step's sends leave, so
+    /// the answer (and whatever else the step sends, its stream's frames
+    /// included) is lost, and heal the cuts after the drawn length.
+    fn dark_on_answer(&mut self, actions: &[Action]) {
+        let mut armed = self.shared.dark_on_answer.lock().unwrap();
+        let Some(arm) = armed.as_mut() else {
+            return;
+        };
+        let answered: Vec<Rid> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Send {
+                    to,
+                    msg:
+                        PeerMsg::MutateReply {
+                            req,
+                            outcome: MutateOutcome::Accepted { .. },
+                            ..
+                        },
+                } if *to == arm.peer => arm.reqs.get(req).copied(),
+                _ => None,
+            })
+            .collect();
+        let seed = self.shared.seed;
+        let Some(rid) = answered
+            .into_iter()
+            .find(|rid| r2_draw(seed, *rid, 1, 1_000) < arm.permille)
+        else {
+            return;
+        };
+        let (lo, hi) = arm.ms;
+        let ms = lo + r2_draw(seed, rid, 2, hi.saturating_sub(lo) + 1);
+        let others = arm.others.clone();
+        let peer = arm.peer;
+        *armed = None;
+        drop(armed);
+        let executed = self.meta.completed_position(rid).ok().flatten().is_some()
+            || self.meta.recent_outcome(rid).is_some();
+        *self.shared.dark_fired.lock().unwrap() = Some(DarkFire {
+            rid,
+            peer,
+            ms,
+            executed,
+        });
+        let me = self.id;
+        for &o in &others {
+            self.bus.set_partition(me, o, true);
+        }
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            for o in others {
+                bus.set_partition(me, o, false);
+            }
+        });
+    }
+
     fn core_handle(&mut self, now: constellation_authority::Now, event: Event) -> Vec<Action> {
         let meta = self.meta.clone();
         let out = self.core.handle(now, event, &*meta);

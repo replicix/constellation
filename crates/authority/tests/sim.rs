@@ -343,6 +343,10 @@ fn replay_seed() {
         Ok("sticky-s4-suspend") => sticky_s4_suspend_config(),
         Ok("sticky-s4-merge") => sticky_s4_merge_config(),
         Ok("sticky-s4-root-restart") => sticky_s4_root_restart_config(),
+        Ok("sticky-r2-directed") => sticky_r2_directed_config(false),
+        Ok("sticky-r2-directed-susp") => sticky_r2_directed_config(true),
+        Ok("sticky-r2-part") => sticky_r2_config(false),
+        Ok("sticky-r2-susp") => sticky_r2_config(true),
         Ok("sticky-holder-restarts-placed") => sticky_holder_restarts_placed_config(),
         Ok("sticky-holder-fresh") => sticky_holder_fresh_config(),
         Ok("sticky-holder-restarts-cut") => sticky_holder_restarts_cut_config(),
@@ -2760,6 +2764,59 @@ fn sticky_s4_root_restart_config() -> SimConfig {
         },
     });
     config
+}
+
+/// R2 (the late landing the echo cannot close, ADR-75's proof 2.5): node 2
+/// holds sticky `d2`, every node writes, node 3's writes in `d2` are
+/// forwards to node 2. `dark`: node 2 runs one of node 3's forwards, its
+/// answer is lost, and node 2 goes dark (cut from both peers, and suspended
+/// with `suspend`) at that very step, so the row has not left either. Node 3
+/// settles through the root, which cannot decide a rid a non-stealable
+/// holder may have run (ADR-47 rule 2): its client is told `EIO` (ADR-45),
+/// and node 3's later ops land before node 2 comes back and ships the row.
+fn sticky_r2_with(dark: FaultKind) -> SimConfig {
+    SimConfig {
+        reader_nodes: Vec::new(),
+        client_plan: Vec::new(),
+        faults: vec![ScheduledFault {
+            at_ms: 1_500,
+            kind: dark,
+        }],
+        ..sticky_holder_restarts_config()
+    }
+}
+
+/// R2, directed: the first of node 3's forwards node 2 answers `Accepted`
+/// from 1.5 s on, and 15 s of darkness: longer than the requester's whole
+/// deadline (12 s from the submit: attempts to 9 s, then the 3 s settle
+/// window), so the requester answers before the holder is back. No clock
+/// mix.
+fn sticky_r2_directed_config(suspend: bool) -> SimConfig {
+    SimConfig {
+        clock_faults: false,
+        ..sticky_r2_with(FaultKind::DarkOnAnswer {
+            node: 2,
+            peer: 3,
+            ms: (15_000, 15_000),
+            permille: 1_000,
+            suspend,
+        })
+    }
+}
+
+/// R2, randomized (`sticky-r2-part`, `sticky-r2-susp`): each of node 3's
+/// forwards node 2 answers `Accepted` from 1.5 s on is taken with
+/// probability 1/20, once, and the darkness lasts 0.5 to 20 s (drawn per
+/// seed and rid): below and above the requester's settle window (3 s) and
+/// deadline (12 s). The default clock mix stays on for the partition arm.
+fn sticky_r2_config(suspend: bool) -> SimConfig {
+    sticky_r2_with(FaultKind::DarkOnAnswer {
+        node: 2,
+        peer: 3,
+        ms: (500, 20_000),
+        permille: 50,
+        suspend,
+    })
 }
 
 /// Plan 46 M1.3 step 7: `sticky-holder-restarts` with the placement on
@@ -8418,6 +8475,10 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-s4-suspend" => sticky_s4_suspend_config(),
         "sticky-s4-merge" => sticky_s4_merge_config(),
         "sticky-s4-root-restart" => sticky_s4_root_restart_config(),
+        "sticky-r2-directed" => sticky_r2_directed_config(false),
+        "sticky-r2-directed-susp" => sticky_r2_directed_config(true),
+        "sticky-r2-part" => sticky_r2_config(false),
+        "sticky-r2-susp" => sticky_r2_config(true),
         "sticky-holder-restarts-placed" => sticky_holder_restarts_placed_config(),
         "sticky-holder-fresh" => sticky_holder_fresh_config(),
         "sticky-holder-restarts-cut" => sticky_holder_restarts_cut_config(),
@@ -26318,6 +26379,88 @@ fn the_s4fence_variants_edit_the_configurations_faults() {
                 for_ms: 8_000
             }
         )));
+}
+
+/// R2 (ADR-75 proof 2.5), directed: node 2 (sticky `d2`) runs one of node
+/// 3's forwards, its `Accepted` answer is lost and node 2 goes dark at that
+/// step (`sticky-r2-directed`: cut from both peers for 15 s;
+/// `-susp`: and suspended), so the row stays in its journal. Node 3 settles
+/// through the root, which cannot decide the rid (ADR-47 rule 2): its client
+/// is told `EIO`, node 3 then runs a later op at the root, and node 2 ships
+/// the row only when it is back. Non-vacuity: the holder's store held the
+/// outcome when the answer was lost, node 3 answered that rid in doubt after
+/// it, and the later op was answered.
+///
+/// Pins the status quo until the R2 decision (D-R2): I4 names the rid (a
+/// late landing; strict under `+unsettled`), no other oracle speaks, and the
+/// row is visible nowhere but the holder until the holder is back. A closure
+/// of R2 turns this red on purpose.
+#[test]
+fn r2_a_lost_answer_and_a_dark_holder_land_the_row_after_the_requesters_eio() {
+    for (label, suspend) in [
+        ("sticky-r2-directed", false),
+        ("sticky-r2-directed-susp", true),
+    ] {
+        let seed = 1;
+        let report = run_seed(seed, sticky_r2_directed_config(suspend))
+            .unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        let p = &report.r2;
+        let fire = p.fire.unwrap_or_else(|| {
+            panic!("{label} seed {seed}: node 2 lost no answer: the pin no longer reaches R2")
+        });
+        assert!(
+            fire.executed,
+            "{label} seed {seed}: node 2's store did not hold rid {:?} when its answer was lost",
+            fire.rid
+        );
+        assert_eq!((p.holder, fire.peer), (2, 3), "{label} seed {seed}: {p:?}");
+        let eio = p.eio_at_ms.unwrap_or_else(|| {
+            panic!(
+                "{label} seed {seed}: node 3 never answered rid {:?} in doubt: {p:?}",
+                fire.rid
+            )
+        });
+        assert!(eio > p.fired_at_ms, "{label} seed {seed}: {p:?}");
+        let (later, _, answered) = p
+            .later_op
+            .unwrap_or_else(|| panic!("{label} seed {seed}: no later op answered: {p:?}"));
+        let back = p.fired_at_ms + fire.ms;
+        assert!(answered < back, "{label} seed {seed}: {p:?}");
+        // The status quo.
+        let root_sees = p.visible_ms.get(&1).map(|v| v.0);
+        assert!(
+            root_sees.is_some_and(|ms| ms >= back),
+            "{label} seed {seed}: the root held the rid before the holder was back: {p:?}"
+        );
+        assert!(
+            p.late && report.late_landings == 1 && p.landed.is_some(),
+            "{label} seed {seed}: I4 no longer names the R2 rid: {p:?}, late landings {}",
+            report.late_landings
+        );
+        assert!(report.oracle_examples.iter().all(|e| e.starts_with("I4 ")));
+        assert_eq!(report.unsettled_violations, 0, "{label} seed {seed}");
+        assert_eq!(report.non_lone_rollbacks, 0, "{label} seed {seed}");
+        assert!(
+            report.unsettled_nonstealable_holder >= 1,
+            "{label} seed {seed}"
+        );
+        let strict = run_seed(
+            seed,
+            config_variant(sticky_r2_directed_config(suspend), "unsettled"),
+        );
+        let e = strict.err().unwrap_or_default();
+        assert!(
+            e.starts_with("I4 unacked_fails_never_lands_late: ")
+                && e.contains(&format!("rid {:?} answered in doubt on node 3", fire.rid))
+                && e.contains(&format!("after rid {later:?}")),
+            "{label} seed {seed} +unsettled: {e}"
+        );
+        eprintln!(
+            "R2-DIRECTED {label} seed {seed}: {p:?}\n  late landings {}, unsettled non-stealable \
+             holder {}\n  examples {:?}",
+            report.late_landings, report.unsettled_nonstealable_holder, report.oracle_examples,
+        );
+    }
 }
 
 /// ADR-64: the first release of a merged series (`d2`) is answered at its own

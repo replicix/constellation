@@ -156,6 +156,22 @@ pub enum FaultKind {
         for_ms: u64,
         inbox_ever_only: bool,
     },
+    /// R2: from the fault's time, `node`'s step that sends `peer` the
+    /// `Accepted` answer of one of its non-settle forwards (the op ran) is
+    /// taken with probability `permille`/1000 per answer (a draw from the
+    /// seed and the rid); then `node` is cut from every other node for a
+    /// length drawn from `ms` before the step's sends leave: the answer and
+    /// the step's stream frames are lost. With `suspend`, its host is also
+    /// suspended for that length. Once. The fault's task records the rid's
+    /// in-doubt answer at `peer` and when each node's store holds the rid
+    /// (`Oracles::r2`).
+    DarkOnAnswer {
+        node: NodeId,
+        peer: NodeId,
+        ms: (u64, u64),
+        permille: u64,
+        suspend: bool,
+    },
     /// Fence C9: `node` is cut from S3 for `for_ms` at the moment the lease
     /// object first names it as holder (its claim lands; what it does next,
     /// such as the journal work of a takeover gate, cannot reach S3). Armed
@@ -1956,6 +1972,8 @@ pub struct Report {
     pub acked_past_cut_refusals: usize,
     /// I4: in-doubt rids that landed after an op invoked later.
     pub late_landings: usize,
+    /// R2 (`FaultKind::DarkOnAnswer`): the probe's record.
+    pub r2: super::oracle::R2Probe,
     /// Plan 43 C2: of those, a settled `EIO`'s rid the log completes
     /// (`check::no_settled_landing`); the rest are unsettled ones landing
     /// late (I4's isolated-requester exception when it is one).
@@ -2091,6 +2109,9 @@ impl Report {
 }
 
 pub struct Cluster {
+    /// The run's namespace history (an op a fault submits, `DarkOnAnswer`'s
+    /// later op, is recorded in it like a client's).
+    pub history: Arc<History>,
     pub nodes: Mutex<BTreeMap<NodeId, Arc<NodeHandle>>>,
     pub env: NodeEnv,
     /// Plan 30 §M10: epochs formed (members), and single-authority
@@ -3532,6 +3553,35 @@ async fn submit_until_answered(
     }
 }
 
+/// R2 (`FaultKind::DarkOnAnswer`): `node`'s client creates `r2-after-eio`
+/// under the root, recorded in the history; up to three attempts (a fresh
+/// rid each). The rid, and the run's ms at its invocation and its answer,
+/// for the last attempt that was answered with an outcome.
+async fn r2_later_op(cluster: &Arc<Cluster>, node: NodeId) -> Option<(Rid, u64, u64)> {
+    let thread = 1 << 21;
+    let op = NsOp::Create("r2-after-eio".into());
+    for _ in 0..3 {
+        let handle = cluster.get(node);
+        if !handle.alive() {
+            return None;
+        }
+        let rid = handle.next_rid();
+        let mop = mutate_op(&handle.meta, &op)?;
+        let at = cluster.env.clock.elapsed_ms();
+        cluster.history.invoke(thread, rid, op.clone());
+        match handle.submit(rid, mop).await {
+            Ok(ClientReply::Outcome(o)) => {
+                if let Ok(ret) = ns_ret(&o) {
+                    cluster.history.ret(thread, rid, ret);
+                }
+                return Some((rid, at, cluster.env.clock.elapsed_ms()));
+            }
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+    None
+}
+
 /// Plan 46 M0.3 (`Step::TruncCommit`): the open with `O_TRUNC` (a size-only
 /// `Setattr`) and the close that commits the written file (a `SetManifest`),
 /// two client ops in sequence, both recorded in `Cluster::trunc`.
@@ -4080,6 +4130,7 @@ fn injects_clock_faults(cfg: &SimConfig) -> bool {
                     | FaultKind::RateSkew { .. }
                     | FaultKind::Suspend { .. }
                     | FaultKind::SuspendWhenReleaseHeld { .. }
+                    | FaultKind::DarkOnAnswer { suspend: true, .. }
                     | FaultKind::RebootNode { .. }
                     | FaultKind::CrashHolderStepped { .. }
                     | FaultKind::CrashHolderWhileLockedStepped { .. }
@@ -4918,6 +4969,125 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             cluster
                 .get(node)
                 .cut_on_answer(peer, for_ms, inbox_ever_only);
+        }
+        FaultKind::DarkOnAnswer {
+            node,
+            peer,
+            ms,
+            permille,
+            suspend,
+        } => {
+            if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
+                return;
+            }
+            let others: Vec<NodeId> = cluster.ids().into_iter().filter(|&o| o != node).collect();
+            note(format!(
+                "t={} r2: node {node} goes dark ({ms:?} ms, suspend {suspend}) at an executed \
+                 answer to {peer} (p {permille}/1000)",
+                fault.at_ms
+            ));
+            cluster
+                .get(node)
+                .dark_on_answer(super::node::DarkArm::new(peer, others, ms, permille));
+            let poll = Duration::from_millis(2);
+            // (Up to 30 s of the run's clock for an answer the draw takes.)
+            let fire = loop {
+                let n = cluster.get(node);
+                let fired = *n.shared.dark_fired.lock().unwrap();
+                if let Some(f) = fired {
+                    break Some(f);
+                }
+                if !n.alive() || cluster.env.clock.elapsed_ms() > fault.at_ms + 30_000 {
+                    n.dark_on_answer_off();
+                    break None;
+                }
+                tokio::time::sleep(poll).await;
+            };
+            let Some(fire) = fire else {
+                note(format!("t={} r2: node {node} took no answer", fault.at_ms));
+                return;
+            };
+            let fired_at = cluster.env.clock.elapsed_ms();
+            note(format!(
+                "t={fired_at} r2: node {node} lost its answer of rid {:?} to {peer} (executed {}) \
+                 and is dark for {} ms",
+                fire.rid, fire.executed, fire.ms
+            ));
+            *cluster.env.oracles.r2.lock().unwrap() = super::oracle::R2Probe {
+                holder: node,
+                fire: Some(fire),
+                fired_at_ms: fired_at,
+                ..Default::default()
+            };
+            if suspend {
+                Box::pin(run_fault(
+                    cluster.clone(),
+                    ScheduledFault {
+                        at_ms: 0,
+                        kind: FaultKind::Suspend {
+                            who: StepOf::Node(node),
+                            ms: fire.ms,
+                        },
+                    },
+                    log.clone(),
+                ))
+                .await;
+            }
+            // Until every live node's store holds the rid and the peer told
+            // its answer, or 20 s past the dark span.
+            let until = fired_at + fire.ms + 20_000;
+            loop {
+                let now = cluster.env.clock.elapsed_ms();
+                let eio = cluster
+                    .env
+                    .in_doubt
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(n, r, _, _)| *n == peer && *r == fire.rid);
+                let first_eio = eio && cluster.env.oracles.r2.lock().unwrap().eio_at_ms.is_none();
+                if first_eio {
+                    cluster.env.oracles.r2.lock().unwrap().eio_at_ms = Some(now);
+                    // The peer's application, told `EIO`, goes on: one later
+                    // op outside the dark holder's subtree (a create at the
+                    // root, which the lease holder sequences). I4 judges the
+                    // rid's landing against it.
+                    let after = r2_later_op(&cluster, peer).await;
+                    note(format!(
+                        "t={} r2: node {peer}'s later op after the EIO: {after:?}",
+                        cluster.env.clock.elapsed_ms()
+                    ));
+                    cluster.env.oracles.r2.lock().unwrap().later_op = after;
+                }
+                let mut all = true;
+                {
+                    let mut probe = cluster.env.oracles.r2.lock().unwrap();
+                    for id in cluster.ids() {
+                        let n = cluster.get(id);
+                        if !n.alive() || probe.visible_ms.contains_key(&id) {
+                            continue;
+                        }
+                        if n.meta.completed_position(fire.rid).ok().flatten().is_some() {
+                            let from_log = n.meta.outcome_from_log(fire.rid).unwrap_or(false);
+                            probe.visible_ms.insert(id, (now, from_log));
+                        } else {
+                            all = false;
+                        }
+                    }
+                }
+                if (all && eio) || now > until {
+                    break;
+                }
+                tokio::time::sleep(poll).await;
+            }
+            let probe = cluster.env.oracles.r2.lock().unwrap().clone();
+            note(format!(
+                "t={} r2: rid {:?}: EIO at {:?} ms; visible at {:?}",
+                cluster.env.clock.elapsed_ms(),
+                fire.rid,
+                probe.eio_at_ms,
+                probe.visible_ms
+            ));
         }
         FaultKind::DelegateWriteHold {
             node,
@@ -6383,8 +6553,10 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     env.world
         .hold_ms
         .store(cfg.upload_hold_ms, std::sync::atomic::Ordering::Relaxed);
+    let history = Arc::new(History::default());
     let cluster = Arc::new(Cluster {
         nodes: Mutex::new(BTreeMap::new()),
+        history: history.clone(),
         env,
         failovers: Mutex::new(Vec::new()),
         longest_submit_ms: Default::default(),
@@ -6419,7 +6591,6 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     for id in 1..=cfg.nodes {
         cluster.restart(id, None);
     }
-    let history = Arc::new(History::default());
     let abandoned = Arc::new(Mutex::new(HashSet::new()));
     let failures = Arc::new(Mutex::new(Vec::new()));
     let fault_log = Arc::new(Mutex::new(Vec::new()));
@@ -9112,6 +9283,30 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     report.sticky_ended_unexcused = found.sticky.len();
     report.acked_past_cut_refusals = found.cut_refusals;
     report.late_landings = found.i4.len();
+    {
+        let mut probe = oracles.r2.lock().unwrap().clone();
+        if let Some(fire) = probe.fire {
+            probe.landed = oracle.completed_at.get(&fire.rid).copied();
+            let named = format!("rid {:?} ", fire.rid);
+            probe.late = found.i4.iter().any(|m| m.contains(&named));
+            // (One line per seed whose probe fired, printed before the
+            // verdict: a failing seed shows it too.)
+            eprintln!(
+                "SWEEP-R2 seed {seed}: rid {:?} dark {} ms executed {} fired {} eio {:?} later {:?} \
+                 visible {:?} landed {:?} late {}",
+                fire.rid,
+                fire.ms,
+                fire.executed,
+                probe.fired_at_ms,
+                probe.eio_at_ms,
+                probe.later_op.map(|(_, at, done)| (at, done)),
+                probe.visible_ms,
+                probe.landed,
+                probe.late
+            );
+        }
+        report.r2 = probe;
+    }
     report.settled_landings = found.i4.iter().filter(|m| m.starts_with("I4: rid")).count();
     report.landings_isolated_from_s3 = found.i4_isolated_from_s3;
     let unsettled_violations = count_unsettled(

@@ -327,6 +327,32 @@ pub struct Oracles {
     /// I5 on the root's own stream: the row's rollback is the holder's, not
     /// a requester's shadow of its answer).
     pub rolled_back_nodes: Mutex<BTreeMap<Rid, BTreeSet<NodeId>>>,
+    /// R2 (`FaultKind::DarkOnAnswer`): what the probe saw.
+    pub r2: Mutex<R2Probe>,
+}
+
+/// R2 (`FaultKind::DarkOnAnswer`): a holder ran a peer's forward, its answer
+/// was lost and the holder went dark. The run's times (ms) of what followed;
+/// the end of the run fills `landed` and `late`. Diagnostic: no oracle reads
+/// it.
+#[derive(Debug, Default, Clone)]
+pub struct R2Probe {
+    pub holder: NodeId,
+    pub fire: Option<super::node::DarkFire>,
+    pub fired_at_ms: u64,
+    /// When the peer told its client the rid's `EIO` (an in-doubt answer).
+    pub eio_at_ms: Option<u64>,
+    /// The peer's later op (`run::r2_later_op`): its rid, invoked and
+    /// answered at (ms).
+    pub later_op: Option<(Rid, u64, u64)>,
+    /// When each node's store first held the rid's outcome, and whether
+    /// from an applied log segment (`outcome_from_log`) then.
+    pub visible_ms: BTreeMap<NodeId, (u64, bool)>,
+    /// The rid's completion in the log at the end of the run (segment,
+    /// record).
+    pub landed: Option<(u64, usize)>,
+    /// I4 named the rid (a late landing).
+    pub late: bool,
 }
 
 /// The note a violation's description carries when `release_read_recall`.
@@ -877,6 +903,7 @@ impl Oracles {
             row_versions,
             own_stream_rows: Mutex::new(HashMap::new()),
             acks_unsourced: AtomicU64::new(0),
+            r2: Mutex::new(R2Probe::default()),
         })
     }
 
