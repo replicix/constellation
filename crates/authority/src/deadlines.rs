@@ -32,6 +32,8 @@ pub struct Base {
     pub takeover: u64,
     /// k: `delegation_stream_tick_ms`.
     pub stream_tick: u64,
+    /// `ns_renew_period_ms` (simulation only; `0`: none).
+    pub ns_renew_period: u64,
     pub forward_backoff: u64,
     pub acquire_retry_max: u64,
     pub s3_less_deadline: u64,
@@ -60,6 +62,7 @@ impl Base {
             forward_timeout: cfg.forward_timeout_ms,
             takeover: cfg.backup_takeover_ms,
             stream_tick: cfg.delegation_stream_tick_ms,
+            ns_renew_period: cfg.ns_renew_period_ms,
             forward_backoff: cfg.forward_backoff_ms,
             acquire_retry_max: cfg.acquire_retry_max_ms,
             s3_less_deadline: cfg.s3_less_deadline_ms,
@@ -90,6 +93,16 @@ pub struct Deadlines {
     /// node's own wait clock: half a settle window. A drain discards older
     /// bytes and reads the key again (the I4-safety rule of the inbox path).
     pub inbox_read_fresh: u64,
+    /// s4fence: how long after the send of the latest renewal the root
+    /// answered a non-stealable holder still runs a peer's forward: `w - m`.
+    /// A non-stealable holder honours its grant whatever the root says, so
+    /// it runs input it read after a stall (a suspend, a backlog) as if it
+    /// were fresh. A peer's non-settle forward is sent at the latest at the
+    /// end of the requester's attempts window, `w` before its in-doubt `EIO`
+    /// (`A - w`, then the settle), so a forward read within `w - m` of a
+    /// renewal sent by the holder cannot have waited out its requester by
+    /// more than the margin the holder's clock may skew by.
+    pub ns_forward_fresh: u64,
     /// A client op's own attempts end this long after its submit: `A - w`.
     pub attempts: u64,
     pub inbox_attempts: u64,
@@ -402,6 +415,7 @@ impl Deadlines {
             client_deadline: a,
             settle_window: w,
             inbox_read_fresh: w / 2,
+            ns_forward_fresh: w.saturating_sub(m),
             attempts: a - w,
             inbox_attempts: b.inbox_deadline.saturating_sub(w).max(b.inbox_deadline / 2),
             settle_cap_span: 2 * w + h + t + (2 * f).max(seal) + drt,
@@ -647,6 +661,28 @@ impl Deadlines {
                 self.held_forward_wait
             ),
         );
+        fail(
+            "D20",
+            Class::Warn,
+            self.ns_forward_fresh > self.ns_renew_after(false) + self.deleg_request_timeout,
+            format!(
+                "a non-stealable holder runs a peer's forward for {} ms after a renewal it sent, \
+                 renews every {} ms and waits {} ms for the answer: it would refuse peers' \
+                 forwards between two renewals",
+                self.ns_forward_fresh,
+                self.ns_renew_after(false),
+                self.deleg_request_timeout
+            ),
+        );
+        fail(
+            "D21",
+            Class::Refuse,
+            self.ns_forward_fresh > 0,
+            format!(
+                "the settle window ({w} ms) is not above the expiry margin ({m}): a non-stealable \
+                 holder would refuse every peer's forward"
+            ),
+        );
         v
     }
 
@@ -734,6 +770,17 @@ impl Deadlines {
         self.base.deleg_ttl.saturating_sub(self.base.margin)
     }
 
+    /// The renewal period of a non-stealable generation after a grant's
+    /// send: [`Self::renew_after`], at most the simulation's
+    /// `ns_renew_period_ms` when one is set.
+    pub fn ns_renew_after(&self, locks_out: bool) -> u64 {
+        let p = self.renew_after(locks_out);
+        match self.base.ns_renew_period {
+            0 => p,
+            cap => p.min(cap),
+        }
+    }
+
     /// The renewal point after a grant's send: a quarter of the TTL while
     /// lock grants are out under it, else half.
     pub fn renew_after(&self, locks_out: bool) -> u64 {
@@ -773,6 +820,7 @@ impl Deadlines {
                 "A/4, or the knob clamped to A/2",
             ),
             ("inbox_read_fresh", self.inbox_read_fresh, "w/2"),
+            ("ns_forward_fresh", self.ns_forward_fresh, "w - m"),
             ("attempts", self.attempts, "A - w"),
             (
                 "inbox_attempts",
@@ -900,6 +948,7 @@ mod tests {
         c.acquire_retry_max_ms = 1_000;
         c.inbox_deadline_ms = 8_000;
         c.lock_ttl_ms = 1_500;
+        c.ns_renew_period_ms = 1_000;
         c
     }
 
@@ -1010,6 +1059,8 @@ mod tests {
                 // A/4.
                 ("settle_window", 30_000),
                 ("inbox_read_fresh", 15_000),
+                // 30000 - 1000.
+                ("ns_forward_fresh", 29_000),
                 // 120000 - 30000.
                 ("attempts", 90_000),
                 // max(120000 - 30000, 60000).
@@ -1094,6 +1145,8 @@ mod tests {
                 ("leftover_hold", 480_000),
                 ("settle_window", 30_000),
                 ("inbox_read_fresh", 15_000),
+                // 30000 - 1000.
+                ("ns_forward_fresh", 29_000),
                 ("attempts", 90_000),
                 ("inbox_attempts", 90_000),
                 // H = 20000 + 1000; 60000 + 21000 + 1500 + max(1000, 1500) + 500.
@@ -1161,6 +1214,8 @@ mod tests {
                 // 12000/4.
                 ("settle_window", 3_000),
                 ("inbox_read_fresh", 1_500),
+                // 3000 - 500.
+                ("ns_forward_fresh", 2_500),
                 ("attempts", 9_000),
                 // max(8000 - 3000, 4000).
                 ("inbox_attempts", 5_000),
@@ -1242,6 +1297,8 @@ mod tests {
                 // 60000/4.
                 ("settle_window", 15_000),
                 ("inbox_read_fresh", 7_500),
+                // 15000 - 500.
+                ("ns_forward_fresh", 14_500),
                 // 60000 - 15000.
                 ("attempts", 45_000),
                 // max(8000 - 15000 floored at 0, 4000).
@@ -1311,6 +1368,8 @@ mod tests {
                 ("leftover_hold", 48_000),
                 ("settle_window", 3_000),
                 ("inbox_read_fresh", 1_500),
+                // 3000 - 500.
+                ("ns_forward_fresh", 2_500),
                 ("attempts", 9_000),
                 ("inbox_attempts", 5_000),
                 // T = 1000, seal = max(1000, 400) = 1000, DRT 400:
@@ -1379,6 +1438,8 @@ mod tests {
                 // 2000/4.
                 ("settle_window", 500),
                 ("inbox_read_fresh", 250),
+                // 500 - 0.
+                ("ns_forward_fresh", 500),
                 ("attempts", 1_500),
                 // max(100 - 500 -> 0, 50).
                 ("inbox_attempts", 50),
@@ -1500,6 +1561,17 @@ mod tests {
         assert_eq!(d.grant_until_span(), 4_000);
         assert_eq!(d.renew_after(true), 1_250);
         assert_eq!(d.renew_after(false), 2_500);
+        // Without the simulation's cap a non-stealable generation renews as
+        // any other; with it, at most that often.
+        assert_eq!(d.ns_renew_after(false), 2_500);
+        let mut c = engine();
+        c.ns_renew_period_ms = 1_000;
+        let capped = Deadlines::new(&c);
+        assert_eq!(capped.ns_renew_after(false), 1_000);
+        assert_eq!(capped.ns_renew_after(true), 1_000);
+        // (The engine's ttl is 20 s: half of it, 10 s, is under this cap.)
+        c.ns_renew_period_ms = 20_000;
+        assert_eq!(Deadlines::new(&c).ns_renew_after(false), 10_000);
         // 8500 (reads), 23500 (locks); plus H 6000 with delegations.
         assert_eq!(d.ack_floor(false, false), 8_500);
         assert_eq!(d.ack_floor(false, true), 14_500);
@@ -1621,6 +1693,30 @@ mod tests {
         c.settle_window_ms = 5_000;
         let d = Deadlines::new(&c);
         assert!(has(&d, "D17") && has(&d, "D18"), "{:?}", d.check());
+        // D20: the window a non-stealable holder runs a peer's forward after
+        // a renewal (w - m) must exceed the renewal period.
+        let mut c = Config::defaults(1, 1);
+        // (The renewal's answer takes up to a request timeout, 500 ms.)
+        c.delegation_ttl_ms = 57_000;
+        assert!(has(&Deadlines::new(&c), "D20"));
+        c.delegation_ttl_ms = 56_998;
+        assert!(!has(&Deadlines::new(&c), "D20"));
+        // D21: a window that is not above the margin leaves no forward to run.
+        let mut c = Config::defaults(1, 1);
+        c.settle_window_ms = c.expiry_margin_ms;
+        let d = Deadlines::new(&c);
+        assert_eq!(d.ns_forward_fresh, 0);
+        assert!(has(&d, "D21"));
+        assert_eq!(
+            d.check().iter().find(|v| v.id == "D21").unwrap().class,
+            Class::Refuse
+        );
+        // The simulation's cap brings the period under it.
+        let mut c = sim();
+        c.ns_renew_period_ms = 0;
+        assert!(has(&Deadlines::new(&c), "D20"), "ttl/2 = 2500 = w - m");
+        c.ns_renew_period_ms = 1_000;
+        assert!(!has(&Deadlines::new(&c), "D20"));
         let mut c = Config::defaults(1, 1);
         c.backup_takeover_ms = 40_000;
         assert!(!has(&Deadlines::new(&c), "D5"));

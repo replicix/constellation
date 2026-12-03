@@ -1206,6 +1206,10 @@ pub fn sim_core_config(node_id: NodeId, incarnation: u32) -> Config {
     // Plan 30 §M14: a lock grant lives 1.5 s (renewed every 750 ms); the
     // expiry margin (500 ms) stays below half of it.
     c.lock_ttl_ms = 1_500;
+    // s4fence: a non-stealable holder runs a peer's forward for `w - m`
+    // (2.5 s here) after a renewal the root answered, so it renews at least
+    // every second.
+    c.ns_renew_period_ms = 1_000;
     c.lock_cache_idle_ms = 15_000;
     // Plan 30 §M11 phase 2b: the placement is opted into per configuration
     // (`placement_core_config`); the 2a configurations are what they were.

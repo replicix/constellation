@@ -1410,6 +1410,7 @@ rewrites it).
 | `client_deadline` | 120000 | `2L` | `REPLICIX_LEASE_TTL_MS` |
 | `settle_window` | 30000 | `A/4, or the knob clamped to A/2` | `REPLICIX_LEASE_TTL_MS` |
 | `inbox_read_fresh` | 15000 | `w/2` | `REPLICIX_LEASE_TTL_MS` |
+| `ns_forward_fresh` | 29000 | `w - m` | `REPLICIX_LEASE_TTL_MS` |
 | `attempts` | 90000 | `A - w` | `REPLICIX_LEASE_TTL_MS` |
 | `inbox_attempts` | 90000 | `max(inbox_deadline - w, inbox_deadline/2)` | `REPLICIX_LEASE_TTL_MS` |
 | `settle_cap_span` | 84500 | `2w + H + T + max(2F, max(T, F)) + DRT` | `CONSTELLATION_BACKUP_TAKEOVER_MS`, `CONSTELLATION_DELEGATION_TTL_MS`, `CONSTELLATION_FORWARD_TIMEOUT_MS`, `CONSTELLATION_LOCK_TTL_MS`, `REPLICIX_LEASE_TTL_MS` |

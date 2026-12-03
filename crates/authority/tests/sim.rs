@@ -11332,7 +11332,8 @@ impl OracleTotals {
         eprintln!(
             "SWEEP-FENCE {label} seed {seed}: fenced {} resends {} bounce-limit {} held {} unsettled-eio {} \
              root-holds {} inbox-halts {} outcome-answers {} own-grant-halts {} ever-fenced {} ever-rerouted {} ever-settle-rerouted {} \
-             local-withdrawals {} holds-by-reason [root u/s/l {}/{}/{}, nonplaced {}/{}/{}, cross {}/{}/{}]",
+             local-withdrawals {} holds-by-reason [root u/s/l {}/{}/{}, nonplaced {}/{}/{}, cross {}/{}/{}] \
+             ns-stale-fenced {} ns-stale-parks-aged {} ns-stale-parks-unrenewed {} stale-parks {}",
             r.stats.values().map(|s| s.deleg_fenced_forwards).sum::<u64>(),
             r.stats.values().map(|s| s.fenced_resends).sum::<u64>(),
             r.stats.values().map(|s| s.fence_bounce_limit).sum::<u64>(),
@@ -11354,7 +11355,11 @@ impl OracleTotals {
             r.stats.values().map(|s| s.inbox_hold_nonplaced_local).sum::<u64>(),
             r.stats.values().map(|s| s.inbox_hold_cross_unknown).sum::<u64>(),
             r.stats.values().map(|s| s.inbox_hold_cross_sent).sum::<u64>(),
-            r.stats.values().map(|s| s.inbox_hold_cross_local).sum::<u64>()
+            r.stats.values().map(|s| s.inbox_hold_cross_local).sum::<u64>(),
+            r.stats.values().map(|s| s.ns_stale_forwards_fenced).sum::<u64>(),
+            r.stats.values().map(|s| s.ns_stale_parks_aged).sum::<u64>(),
+            r.stats.values().map(|s| s.ns_stale_parks_unrenewed).sum::<u64>(),
+            r.stats.values().map(|s| s.stale_parks_dropped).sum::<u64>()
         );
         eprintln!(
             "SWEEP-TP {label} seed {seed}: sim_ms {} returned {}",
@@ -16878,6 +16883,65 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             faults.push(fault);
             SimConfig { faults, ..cfg }
         }
+        // s4fence: `s4susp<ms>`: the suspend `SuspendWhenReleaseHeld` makes
+        // lasts `ms` (the fence's window `w - m` is 2.5 s in the sim, the
+        // requester's budget after a forward 3 s, the ttl 5 s).
+        other if other.starts_with("s4susp") => {
+            let len: u64 = other["s4susp".len()..]
+                .parse()
+                .unwrap_or_else(|_| panic!("bad variant +{other}"));
+            let mut faults = cfg.faults.clone();
+            let mut found = false;
+            for f in faults.iter_mut() {
+                if let FaultKind::SuspendWhenReleaseHeld { ms, .. } = &mut f.kind {
+                    *ms = len;
+                    found = true;
+                }
+            }
+            assert!(found, "+{other}: the configuration has no such suspend");
+            SimConfig { faults, ..cfg }
+        }
+        // s4fence: `susp<node>_<at_ms>_<ms>`: one more scheduled `Suspend`
+        // of `node` (a stall that may fall while a forward is parked).
+        other if other.starts_with("susp") => {
+            let parse = || -> Option<ScheduledFault> {
+                let (node, rest) = other["susp".len()..].split_once('_')?;
+                let (at, ms) = rest.split_once('_')?;
+                Some(ScheduledFault {
+                    at_ms: at.parse().ok()?,
+                    kind: FaultKind::Suspend {
+                        who: sim::run::StepOf::Node(node.parse().ok()?),
+                        ms: ms.parse().ok()?,
+                    },
+                })
+            };
+            let fault = parse().unwrap_or_else(|| panic!("bad variant +{other}"));
+            let mut faults = cfg.faults.clone();
+            faults.push(fault);
+            SimConfig { faults, ..cfg }
+        }
+        // s4fence: `part<a>-<b>_<at_ms>_<for_ms>`: one more scheduled
+        // `Partition` of the P2P link between `a` and `b` (the sticky
+        // holder and the root, the requester's link to the holder up).
+        other if other.starts_with("part") => {
+            let parse = || -> Option<ScheduledFault> {
+                let (nodes, rest) = other["part".len()..].split_once('_')?;
+                let (a, b) = nodes.split_once('-')?;
+                let (at, for_ms) = rest.split_once('_')?;
+                Some(ScheduledFault {
+                    at_ms: at.parse().ok()?,
+                    kind: FaultKind::Partition {
+                        a: a.parse().ok()?,
+                        b: b.parse().ok()?,
+                        for_ms: for_ms.parse().ok()?,
+                    },
+                })
+            };
+            let fault = parse().unwrap_or_else(|| panic!("bad variant +{other}"));
+            let mut faults = cfg.faults.clone();
+            faults.push(fault);
+            SimConfig { faults, ..cfg }
+        }
         other => panic!("unknown configuration variant +{other}"),
     }
 }
@@ -19693,7 +19757,7 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
     };
     let mut reads = [0u64; 3];
     for (label, seed, cfg) in [
-        ("sticky-s4-merge", 2u64, sticky_s4_merge_config()),
+        ("sticky-s4-merge", 6u64, sticky_s4_merge_config()),
         (
             "sticky-s4-root-restart",
             1144,
@@ -20513,10 +20577,14 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
 /// `lk1` beside node 1's section (two exclusive holders).
 #[test]
 fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
-    let config = SimConfig {
+    // (s4fence: the simulation's renewal cap of non-stealable generations is
+    // off here, the schedule seed 128 reaches the path on. That configuration
+    // violates check D20 (the renewal period equals the fence's window), which
+    // no label may: do not copy `uncapped_renewals` for a new pin.)
+    let config = uncapped_renewals(SimConfig {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
-    };
+    });
     let report = run_seed(128, config).unwrap_or_else(|e| {
         panic!(
             "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
@@ -25536,7 +25604,9 @@ fn a_release_before_the_drain_fails_the_run() {
     };
     // (Seeds re-pinned when the idle release moved into the core, which
     // changed when the holders release: the oracle is the same.)
-    for seed in [2u64, 3, 8] {
+    // (s4fence: the renewal cap of the simulation moved every sticky schedule;
+    // 3, 8 and 14 fail as 2, 3 and 8 did.)
+    for seed in [3u64, 8, 14] {
         let e = run_seed(seed, config.clone())
             .expect_err("a holder released before its drain and no oracle noticed");
         assert!(
@@ -25739,6 +25809,21 @@ fn the_s4_hazard_configurations_reach_a_cut_and_the_sweep_line_says_so() {
     }
 }
 
+/// s4fence: `cfg` with the simulation's renewal cap of non-stealable
+/// generations off (`Config::ns_renew_period_ms` 0): the schedule a pin was
+/// found on before the cap moved every sticky schedule.
+fn uncapped_renewals(cfg: SimConfig) -> SimConfig {
+    let core = cfg.core.clone();
+    SimConfig {
+        core: std::sync::Arc::new(move |node, inc| {
+            let mut c = core(node, inc);
+            c.ns_renew_period_ms = 0;
+            c
+        }),
+        ..cfg
+    }
+}
+
 /// ADR-64 pin: `seed` of `config` fails with the strict S4 tag with the
 /// control (`no_release_cut`: the held release), and passes on the fix with
 /// settles answered at a cut and nothing tagged.
@@ -25848,8 +25933,9 @@ fn s4_merge_seed_73_a_woken_settle_is_answered_by_the_nodes_own_acquisition() {
     // (of seeds 0..249 the finder also gives 69, 81, 93, 154, 171, 184 and
     // 237); it was chosen by reaching the path, as 73 was not by the tree it
     // fails on.)
+    // (s4fence: 310 for 37, after the renewal cap moved the schedules.)
     let fix = run_seed(
-        37,
+        310,
         SimConfig {
             no_release_cut: false,
             ..sticky_s4_merge_config()
@@ -25923,7 +26009,7 @@ fn s4_merge_seed_841_a_settle_is_routed_again_when_the_cut_row_arrives() {
 /// settle from its acquire wait: the test asserts that path.)
 #[test]
 fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
-    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 287, false);
+    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 633, false);
     // The path the pin is chosen for: a stream resume, and a settle woken
     // from its acquire wait.
     let [sent, ..] = fix.resume_counts;
@@ -25934,7 +26020,7 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
         .sum();
     assert!(
         sent > 0 && phase > 0,
-        "seed 287: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
+        "seed 633: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
     );
 }
 
@@ -25994,7 +26080,11 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // stream cursor) moved them again: of seeds 0..1,499 the same finder gives
     // 375 (a resume and a settle forwarded alive) and 1 (a resume and a settle
     // woken from the acquire waits) now; 980 is unchanged.
-    for seed in [375u64, 1, 980] {
+    // (s4fence: the renewal cap of the simulation moved every sticky schedule;
+    // of seeds 0..1,499 the finder gives 290 (a resume and a settle forwarded
+    // alive) for 375's half, 11 (a settle woken from the acquire waits) for 1's
+    // and 336 for 980's.)
+    for seed in [290u64, 11, 336] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             sticky_s4_root_restart_config,
@@ -26005,13 +26095,13 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            375 => assert!(
+            290 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 375: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 290: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
-            1 => assert!(
+            11 => assert!(
                 phase > 0,
-                "seed 1: no settle woken from the acquire waits: the seed no longer exercises the path"
+                "seed 11: no settle woken from the acquire waits: the seed no longer exercises the path"
             ),
             _ => assert!(
                 alive > 0,
@@ -26060,6 +26150,7 @@ fn s4_suspend_settle_answered_at_the_cut() {
 /// Seeds 38, 101 and 200 fail on the parent with that late landing.
 #[test]
 fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
+    let mut fenced = 0;
     for seed in [38, 101, 200] {
         let report = run_seed(
             seed,
@@ -26072,7 +26163,81 @@ fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
             "seed {seed}: no unsettled EIO under the non-stealable holder: the pin no longer \
              exercises the in-doubt rid"
         );
+        fenced += report
+            .stats
+            .values()
+            .map(|s| {
+                s.ns_stale_forwards_fenced + s.ns_stale_parks_aged + s.ns_stale_parks_unrenewed
+            })
+            .sum::<u64>();
     }
+    assert!(
+        fenced > 0,
+        "the holder fenced no stale forward: the pin no longer exercises the fence"
+    );
+}
+
+/// s4fence: a forward parked at the sticky holder before it is suspended is
+/// not run when the park is released after the wake (`sticky-s4-suspend+unsettled`
+/// under slow lease reads, seeds 1602 and 1695: the requester's settle was
+/// answered `HolderUnreachable`, its client told `EIO`, and the parked forward
+/// landed after its later ops on the parent). The schedule is the one before
+/// the simulation's renewal cap, which makes the park gate fire (a configuration
+/// that violates check D20: do not copy it for a label).
+#[test]
+fn s4_suspend_parked_forward_is_not_run_after_the_wake() {
+    let mut dropped = 0;
+    for seed in [1602u64, 1695] {
+        let config = uncapped_renewals(SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..config_variant(sticky_s4_suspend_config(), "unsettled")
+        });
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0, "seed {seed}");
+        dropped += report
+            .stats
+            .values()
+            .map(|s| s.ns_stale_parks_aged + s.ns_stale_parks_unrenewed)
+            .sum::<u64>();
+    }
+    assert!(
+        dropped > 0,
+        "no parked forward was dropped as stale: the pin no longer exercises the park gate"
+    );
+}
+
+/// s4fence: the variants the fence's sweeps add to a configuration parse: a
+/// suspend of another length, a suspend of a node at a time, a partition of
+/// two nodes.
+#[test]
+fn the_s4fence_variants_edit_the_configurations_faults() {
+    let cfg =
+        label_config("sticky-s4-suspend+unsettled+s4susp3500+susp3_4000_2500+part2-1_3000_8000");
+    assert!(cfg.faults.iter().any(|f| matches!(
+        f.kind,
+        FaultKind::SuspendWhenReleaseHeld {
+            node: 2,
+            ms: 3_500,
+            ..
+        }
+    )));
+    assert!(cfg.faults.iter().any(|f| f.at_ms == 4_000
+        && matches!(
+            f.kind,
+            FaultKind::Suspend {
+                who: sim::run::StepOf::Node(3),
+                ms: 2_500
+            }
+        )));
+    assert!(cfg.faults.iter().any(|f| f.at_ms == 3_000
+        && matches!(
+            f.kind,
+            FaultKind::Partition {
+                a: 2,
+                b: 1,
+                for_ms: 8_000
+            }
+        )));
 }
 
 /// ADR-64: the first release of a merged series (`d2`) is answered at its own
@@ -26296,7 +26461,8 @@ fn the_cto_oracle_catches_a_restart_that_skips_the_write_quarantine() {
     // 159, 391). ADR-50 moved the schedules (159 stopped failing), and a
     // strict read the root's grant horizon does not cover is held for the
     // horizon write now (353 and 659 stopped, 159 came back).
-    for seed in [156u64, 159, 391] {
+    // (s4fence: 79, 156 and 159 after the renewal cap moved the schedules.)
+    for seed in [79u64, 156, 159] {
         let e = run_seed(seed, config.clone())
             .expect_err("the holder skipped the quarantine and no oracle noticed");
         assert!(

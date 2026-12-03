@@ -7481,3 +7481,56 @@ control connection as before, at one connection's rate.
 
 See: `crates/net/src/endpoint/lanes.rs`, `crates/net/src/endpoint.rs`
 (`request_chunk`, `Pool::probe`), `crates/net/src/peers.rs` (`BulkHandler`).
+
+## ADR-74: A non-stealable holder runs a peer's forward only inside a renewal window
+
+**Status**: decided on 2026-12-03, as an interim fence; the wire echo below is
+the planned follow-up.
+
+**Context**: a non-stealable generation (a sticky grant, a designation) is
+honoured whatever the root says or the clock does
+([ADR-45](#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good),
+[ADR-47](#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by)).
+A holder that stalled (a suspend, a backlog behind a partition) therefore ran
+the forwards queued meanwhile as if they were fresh, after their requesters had
+told the client the unsettled `EIO` ADR-45 allows and moved on: the rid landed
+after the requester's later ops (I4 `unacked_fails_never_lands_late`, sim
+`sticky-s4-suspend+unsettled`, 56 of 2000 seeds). The holder has no way to
+know that a rid was given up: the requester cannot reach it (that is why it
+gave up), and the root may not decide a rid a non-stealable holder may have
+run.
+
+**Decision (D1)**: the holder uses the one local fact it has, the root's word.
+A peer's non-settle forward runs only while the root answered a renewal of the
+generation that the holder sent after its install and within
+`ns_forward_fresh = w - m` of now (the requester's shortest residual after a
+send is the settle window `w`; honour clock, no cross-node clock). Otherwise
+the holder answers `Fenced` and parks and journals nothing. A park is judged
+again when it is released (its age on the honour clock, which counts a
+suspend, and the same test). Settles, the holder's own ops, the unexpired lease
+holder, stealable generations and rids the holder already decided (answered
+their outcome) are exempt, and the restart quarantine's `Held` stays first.
+The window is derived from `w`, not from the ttl the root answered with.
+
+**Cost, accepted**: availability. A holder with no renewal answered inside the
+window refuses its peers' forwards and those ops end in doubt at the
+requester. That includes a holder cut from the root but reachable by its peers
+and every sticky holder during a root failover or takeover that outlasts
+`w - m` (29 s at the defaults; the lease TTL is up to 60 s plus the takeover
+gate, so peers' writes into sticky subtrees may end in doubt during a slow
+failover). The holder's own clients keep writing. The simulation renews
+non-stealable generations every second (`ns_renew_period_ms`, simulation only)
+so a fresh holder shows no gap; production renews at half the ttl.
+
+**Not closed** (and so I4 is not recorded as closed for non-stealable holders):
+a forward delayed in the network past the window while the holder keeps
+renewing; a wake backlog read after the first renewal answer; a forward run
+before the `EIO` whose row ships after it (a holder outage longer than the
+requester's remaining budget with the reply lost).
+
+**Follow-up (D2, not now)**: a wire echo. Every holder reply carries the
+holder's honour stamp and boot; a forward carries the latest stamp heard, the
+requester's elapsed wait since and its remaining budget; the holder runs it
+only if `(honour_now - stamp) - elapsed < budget - margin`, else `Fenced` with
+a fresh stamp. It closes the three holes and gives the availability back. The
+freshness test is one function (`ns_fresh`), which the echo replaces.

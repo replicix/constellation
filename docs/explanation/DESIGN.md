@@ -1580,6 +1580,24 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   a cross-subtree op involving one with `EXDEV`. The designee keeps writing
   indefinitely, with or without S3 (its claim cannot be stolen), and its
   stream reaches the root when it reconnects.
+- **Designee cut from the root → peers' writes wait for a renewal.** A
+  non-stealable holder is honoured whatever the root says, so one that stalled
+  (a suspend, a backlog) would run the forwards queued meanwhile after their
+  requesters told the unsettled `EIO` and moved on, and the rows would land
+  after the requesters' later ops (I4,
+  [ADR-45](DECISIONS.md#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)).
+  It runs a peer's forward only while the root answered a renewal that the
+  holder itself sent within `ns_forward_fresh` (`w - m`, 29 s at the defaults;
+  its own clock only), and after its install; otherwise it answers `Fenced`,
+  parks and journals nothing, and the op ends in doubt at its requester. A park
+  is judged again when it is released (its age on the honour clock, which counts
+  a suspend, and the same renewal test). Settles, the designee's own ops and
+  rids it has already decided are not fenced. The cost is availability while a
+  designee is cut from the root but reachable by peers, which includes a root
+  failover longer than `w - m` (peers' writes into the subtree end in doubt
+  meanwhile); a per-forward freshness proof on the wire is the follow-up that
+  gives it back
+  ([ADR-74](DECISIONS.md#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)).
 - **Designee gone for good → the operator ends the stream.** `constellation
   repair abandon <fs> --node N` (on the root) ends a designated or sticky
   stream at the root's cursor, after it has recalled, else waited out, the

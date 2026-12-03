@@ -648,6 +648,12 @@ pub struct Config {
     pub per_row_class: bool,
     /// The delegate's stream/renew retry tick.
     pub delegation_stream_tick_ms: u64,
+    /// Simulation only (s4fence): the longest period a non-stealable
+    /// generation renews at (0: none, the ttl-derived period). The fence on
+    /// a non-stealable holder's peer forwards (`Deadlines::ns_forward_fresh`,
+    /// `w - m`: 2.5 s in the sim) needs a renewal answered inside it, which the
+    /// ttl-derived half period (2.5 s) does not give.
+    pub ns_renew_period_ms: u64,
     /// Simulation only: the root drops every Nth of its unsolicited
     /// acknowledgements of a delegate's commit (`root_stream_push`; 0: none),
     /// the loss a lost push stands for (ADR-41).
@@ -928,6 +934,7 @@ impl Config {
             deleg_append_replay: false,
             per_row_class: false,
             delegation_stream_tick_ms: 50,
+            ns_renew_period_ms: 0,
             delegation_push_drop_every: 0,
             delegation_recall_drop_every: 0,
             delegation_recalled_drop_every: 0,
@@ -1240,6 +1247,19 @@ pub struct Stats {
     /// ADR-47: forwards a delegate answered `Fenced` (not routed by the
     /// generation it holds the keys under; nothing parked or journaled).
     pub deleg_fenced_forwards: u64,
+    /// s4fence: peers' forwards a non-stealable holder answered `Fenced`
+    /// because no renewal of the generation, sent within `ns_forward_fresh` of
+    /// now and after its install, was answered: input that may have waited
+    /// out its requester (nothing parked or journaled).
+    pub ns_stale_forwards_fenced: u64,
+    /// s4fence: a peer's forward parked under a non-stealable generation was
+    /// dropped (answered `Held`) at release because it arrived more than
+    /// `inbox_read_fresh` ago on the honour clock, which counts a suspend the
+    /// wait clock does not.
+    pub ns_stale_parks_aged: u64,
+    /// s4fence: such a park was dropped at release because the generation
+    /// had no renewal answered within `ns_forward_fresh` by then.
+    pub ns_stale_parks_unrenewed: u64,
     pub deleg_forwarded: u64,
     pub deleg_deps_waits: u64,
     pub deleg_parked_expired: u64,

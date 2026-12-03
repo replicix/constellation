@@ -42269,6 +42269,12 @@ fn a_delegate_reply_base_covers_what_it_applied_before_the_grant_and_streamed_st
     let mut out = Vec::new();
     h.core.delegation_sync(h.clk(), &h.meta, &mut out);
     assert_eq!(h.core.deleg_view().mine.len(), 1);
+    // The root answered the designee's first renewal: a peer's forward runs
+    // only under a renewal answered inside `ns_forward_fresh` (s4fence).
+    let req = renew_req(&out, 1).expect("no renewal on install");
+    let ttl = h.core.cfg.delegation_ttl_ms;
+    let answer = renewed(&h, req, 1, ttl);
+    h.step(answer);
     // The root's stream carries a create of `d1/g` ahead of the log.
     let g = (1u64 << 40) | 78;
     h.meta
@@ -90853,6 +90859,7 @@ mod step5_sticky_release {
             uid: 0,
             gid: 0,
         };
+        let honour = h.clk().honour;
         h.core
             .dl
             .mine
@@ -90871,6 +90878,7 @@ mod step5_sticky_release {
                 fence: Default::default(),
                 held: false,
                 arrived: WaitMs(0),
+                arrived_honour: honour,
             });
     }
 
@@ -91664,6 +91672,20 @@ mod step5_sticky_release {
         let until = r.core.dl.mine[&7].restart_q.as_ref().unwrap().until;
         r.advance(until.since(r.clk().wait) as u64);
         r.step(Event::Timer { id });
+        // s4fence: the fence on a peer's forward follows the quarantine's
+        // `Held`; a restarted holder has no renewal answered yet, so it
+        // fences until the root answers one.
+        let out = forward_create(&mut r, dirs[0], 1);
+        assert_eq!(
+            reply_outcome(&out, 501),
+            Some(MutateOutcome::Fenced { gen: 7 }),
+            "{out:?}"
+        );
+        assert_eq!(r.core.stats.deleg_restart_q_held, 1);
+        let (req, _) = r.core.dl.mine[&7].renew.expect("no renewal in flight");
+        let ttl = r.core.cfg.delegation_ttl_ms;
+        let answer = renewed(&r, req, 7, ttl);
+        r.step(answer);
         let out = forward_create(&mut r, dirs[0], 1);
         assert!(
             !matches!(reply_outcome(&out, 501), Some(MutateOutcome::Held { .. })),
@@ -93873,7 +93895,24 @@ mod route_fence_executor {
     /// Node 3, the designee of sticky generation 7 over `/d1`, installed and
     /// honoured; the lease holder is node 1.
     pub(super) fn designee() -> (Harness, constellation_fs_core::Ino) {
+        designee_of(SubtreeKind::Sticky)
+    }
+
+    /// [`designee`] with a grant of `kind`: node 3, holding generation 7
+    /// over `/d1`, which is non-stealable unless `kind` is `Placed`. Its
+    /// first renewal is in flight, unanswered ([`root_renews`]).
+    pub(super) fn designee_of(kind: SubtreeKind) -> (Harness, constellation_fs_core::Ino) {
+        designee_booted_at(kind, 0)
+    }
+
+    /// [`designee_of`] on a node whose honour clock reads `honour_off` ms
+    /// later than the harness' (negative: a node early in its boot).
+    pub(super) fn designee_booted_at(
+        kind: SubtreeKind,
+        honour_off: i64,
+    ) -> (Harness, constellation_fs_core::Ino) {
         let mut h = Harness::new(3);
+        h.honour_off = honour_off;
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
         h.core.lease.cached_holder = Some(1);
@@ -93891,17 +93930,55 @@ mod route_fence_executor {
             LogRecord::DelegateNode {
                 node: 3,
                 gen: 7,
-                dirs: vec![constellation_meta::SubtreeGrant {
-                    dir: ino,
-                    kind: SubtreeKind::Sticky,
-                }],
+                dirs: vec![constellation_meta::SubtreeGrant { dir: ino, kind }],
             },
         ];
         Replica::install_streamed(&h.meta, 1, 1, 1, 2, &records, true, (0, 0)).unwrap();
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
-        assert!(h.core.dl.mine[&7].non_stealable);
+        assert_eq!(
+            h.core.dl.mine[&7].non_stealable,
+            kind != SubtreeKind::Placed
+        );
+        assert!(h.core.dl.mine[&7].renew.is_some(), "no renewal on install");
         (h, ino)
+    }
+
+    /// The root's (node 1) granting answer, `ttl_ms` long, to the renewal of
+    /// generation 7 this node has in flight: what moves `answered_sent`.
+    pub(super) fn root_renews_for(h: &mut Harness, ttl_ms: u64) {
+        let (req, _) = h.core.dl.mine[&7].renew.expect("no renewal in flight");
+        let answer = renewed(h, req, 7, ttl_ms);
+        h.step(answer);
+        assert!(
+            h.core.dl.mine[&7].renew.is_none(),
+            "the answer did not count"
+        );
+    }
+
+    /// [`root_renews_for`] the delegation ttl.
+    pub(super) fn root_renews(h: &mut Harness) {
+        let ttl = h.core.cfg.delegation_ttl_ms;
+        root_renews_for(h, ttl);
+    }
+
+    /// The renewal timer of generation 7 fires now (the caller has advanced
+    /// to its due time) and the root answers the renewal it sends.
+    pub(super) fn root_renews_again(h: &mut Harness) {
+        let id = h.core.dl.mine[&7].renew_timer.expect("no renewal timer");
+        let mut out = h.step(Event::Timer { id });
+        out.extend(poke(h));
+        let req = renew_req(&out, 7).expect("no renewal sent");
+        let ttl = h.core.cfg.delegation_ttl_ms;
+        let answer = renewed(h, req, 7, ttl);
+        h.step(answer);
+    }
+
+    /// Move the harness to `at` on the honour clock (both clocks move).
+    pub(super) fn advance_to(h: &mut Harness, at: HonourMs) {
+        let by = at.0 - h.honour().0;
+        assert!(by >= 0, "{at:?} is past");
+        h.advance(by as u64);
     }
 
     /// A create in `dir` from `from`, forwarded as request `req`.
@@ -93990,6 +94067,9 @@ mod route_fence_executor {
     #[test]
     fn a_designee_fences_a_forward_routed_by_the_lease_holder() {
         let (mut h, d1) = designee();
+        // The root answered the holder's first renewal (a peer's forward runs
+        // only under a renewal answered inside `ns_forward_fresh`).
+        root_renews(&mut h);
         let out = forward(&mut h, d1, 2, 1, (1, false), (0, 0), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
@@ -94016,39 +94096,67 @@ mod route_fence_executor {
     /// meanwhile (the root answered its settle `HolderUnreachable`, ADR-45's
     /// exception), and its later ops have landed: running the forward now
     /// lands the rid after them (I4 late landing). The holder does not run
-    /// or park a peer's forward while it holds no renewal answered within
-    /// `ttl - margin` of its send; nothing is journaled. Once a renewal is
-    /// answered, a forward (the waiting requester's resend) runs. Fails on
-    /// the parent: the stale forward runs.
+    /// or park a peer's forward once `ns_forward_fresh` (`w - m`) has passed
+    /// since the send of the latest renewal the root answered; nothing is
+    /// journaled. Once a renewal is answered, a forward (the waiting
+    /// requester's resend) runs. Boundary: the last instant inside the
+    /// window runs, the first outside does not. Fails on the parent: the
+    /// stale forward runs.
     #[test]
     fn a_non_stealable_holder_back_past_its_renewal_window_runs_no_queued_forward() {
         let (mut h, d1) = designee();
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews(&mut h);
+        let sent = h.core.dl.mine[&7].answered_sent;
+        assert!(
+            sent >= h.core.dl.mine[&7].installed,
+            "the answer did not count"
+        );
+        advance_to(&mut h, sent.plus(fresh - 1));
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert!(
             matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
             "a renewed holder did not run the forward: {out:?}"
         );
         assert!(ran(&h, 2, 1));
-        // Away (suspended) for longer than a delegation ttl, no renewal.
-        let ttl = h.core.cfg.delegation_ttl_ms;
-        h.advance(ttl);
+        // Away (suspended) past the window, no renewal.
+        advance_to(&mut h, sent.plus(fresh));
         let out = forward(&mut h, d1, 2, 2, (2, false), (7, 7), Position::ZERO);
-        assert!(
-            !matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Fenced { gen: 7 }),
             "the holder ran a forward read past its renewal window: {out:?}"
         );
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
         assert!(!ran(&h, 2, 2), "the stale forward was journaled");
         assert_eq!(h.core.dl.mine[&7].executed, 1);
-        assert!(h.core.dl.mine[&7].parked.is_empty(), "the stale forward was parked");
-        // The root answered a renewal sent now: the resend runs.
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        assert!(
+            h.core.dl.mine[&7].parked.is_empty(),
+            "the stale forward was parked"
+        );
+        // The root answers a renewal sent now: the resend runs.
+        root_renews_again(&mut h);
         let out = forward(&mut h, d1, 2, 3, (2, false), (7, 7), Position::ZERO);
         assert!(
             matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
             "the renewed holder did not run the resend: {out:?}"
         );
         assert!(ran(&h, 2, 2));
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
+        // The window runs from the send of the latest answered renewal, not
+        // from the install or an earlier one.
+        let latest = h.core.dl.mine[&7].answered_sent;
+        assert!(latest > sent, "the second renewal did not count");
+        advance_to(&mut h, latest.plus(fresh - 1));
+        let out = forward(&mut h, d1, 2, 4, (3, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "a forward inside the latest renewal's window was fenced: {out:?}"
+        );
+        advance_to(&mut h, latest.plus(fresh));
+        let out = forward(&mut h, d1, 2, 5, (4, false), (7, 7), Position::ZERO);
+        assert_eq!(outcome_to(&out, 2), Some(MutateOutcome::Fenced { gen: 7 }));
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 2);
     }
 
     /// s4fence, the shape of seed 38 itself: the grant was made while the
@@ -94060,20 +94168,375 @@ mod route_fence_executor {
         let (mut h, d1) = designee();
         assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            !matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Fenced { gen: 7 }),
             "the holder ran a forward before its first renewal answer: {out:?}"
         );
         assert!(!ran(&h, 2, 1));
         assert!(h.core.dl.mine[&7].parked.is_empty());
         // A renewal answered: the requester's resend runs.
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        root_renews(&mut h);
         let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
         assert!(
             matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
             "{out:?}"
         );
         assert!(ran(&h, 2, 1));
+    }
+
+    /// s4fence: a holder early in its boot (its honour clock reads less than
+    /// the window) that installs the generation reads a forward before any
+    /// renewal of it was answered: `answered_sent` is `0`, which is no send
+    /// time inside the window. It is fenced, not run.
+    #[test]
+    fn a_non_stealable_holder_early_in_its_boot_runs_no_forward_before_a_renewal_answer() {
+        let (mut h, d1) = designee_booted_at(SubtreeKind::Sticky, -999_900);
+        let fresh = h.core.dl_t().ns_forward_fresh as i64;
+        assert!(h.honour().0 < fresh, "the clock is not early in its boot");
+        assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Fenced { gen: 7 }),
+            "{out:?}"
+        );
+        assert!(!ran(&h, 2, 1));
+        root_renews(&mut h);
+        let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+    }
+
+    /// s4fence (Fable M2): a rid this holder already decided is answered its
+    /// outcome when its resend is read outside the window, not `Fenced`: the
+    /// first answer was lost, the holder lost the root only, and a `Fenced`
+    /// would turn the requester's final answer into an in-doubt one whose row
+    /// ships after its later ops. A new rid in the same state is fenced.
+    #[test]
+    fn a_stale_non_stealable_holder_answers_a_decided_rid_its_outcome() {
+        let (mut h, d1) = designee();
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews(&mut h);
+        let sent = h.core.dl.mine[&7].answered_sent;
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+        assert!(ran(&h, 2, 1));
+        advance_to(&mut h, sent.plus(fresh));
+        // The resend of the executed rid.
+        let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "the decided rid was not answered its outcome: {out:?}"
+        );
+        assert_eq!(h.core.stats.forward_dedup_hits, 1);
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
+        // Another rid is fenced.
+        let out = forward(&mut h, d1, 2, 3, (2, false), (7, 7), Position::ZERO);
+        assert_eq!(outcome_to(&out, 2), Some(MutateOutcome::Fenced { gen: 7 }));
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
+    }
+
+    /// s4fence: a settle executes nothing and decides the rid in this
+    /// holder's stream, so a stale holder still answers it (a `Fenced` would
+    /// leave the in-doubt rid undecided here).
+    #[test]
+    fn a_stale_non_stealable_holder_decides_a_peers_settle_in_its_stream() {
+        let (mut h, d1) = designee();
+        assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
+        let out = forward(&mut h, d1, 2, 1, (1, true), (7, 7), Position::ZERO);
+        let outcome = outcome_to(&out, 2);
+        assert!(
+            outcome.is_some() && outcome != Some(MutateOutcome::Fenced { gen: 7 }),
+            "the settle was fenced: {out:?}"
+        );
+        assert_eq!(h.core.stats.settles_refused, 1);
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
+        assert!(
+            h.meta.lookup(d1, "f1").unwrap().is_none(),
+            "the settle executed the op"
+        );
+    }
+
+    /// s4fence: a stealable holder is not fenced by the window: the root
+    /// takes its grant back (the lapse), so only a non-stealable generation,
+    /// honoured whatever the root says, needs it. A placed grant renewed for
+    /// 20 s runs a forward well past `ns_forward_fresh` of its renewal.
+    #[test]
+    fn a_stealable_holders_forward_is_not_fenced_by_the_renewal_window() {
+        let (mut h, d1) = designee_of(SubtreeKind::Placed);
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews_for(&mut h, 20_000);
+        let sent = h.core.dl.mine[&7].answered_sent;
+        advance_to(&mut h, sent.plus(fresh + 1_000));
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        // (Its answer waits for the root to commit the row: no reply yet.)
+        assert_ne!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Fenced { gen: 7 }),
+            "a stealable holder inside its grant was fenced: {out:?}"
+        );
+        assert_eq!(h.core.dl.mine[&7].executed, 1, "the forward did not run");
+        assert!(ran(&h, 2, 1));
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
+    }
+
+    /// s4fence: only the simulation's cap shortens a non-stealable
+    /// generation's renewal period, and only a non-stealable one's.
+    #[test]
+    fn the_simulations_renewal_cap_applies_to_non_stealable_generations_only() {
+        let period = |kind: SubtreeKind, cap: u64| {
+            let (mut h, _) = designee_of(kind);
+            h.core.cfg.ns_renew_period_ms = cap;
+            root_renews(&mut h);
+            h.core.dl.mine[&7].renew_period_ms
+        };
+        let half = Config::defaults(3, 1).delegation_ttl_ms / 2;
+        assert!(half > 1_000);
+        assert_eq!(period(SubtreeKind::Sticky, 0), half);
+        assert_eq!(period(SubtreeKind::Sticky, 1_000), 1_000);
+        assert_eq!(period(SubtreeKind::Placed, 1_000), half);
+    }
+
+    /// s4fence (Fable M5): a renewal answer that arrives after the request
+    /// timeout still moves `answered_sent` of a non-stealable generation (its
+    /// `until` is `MAX`, so the extension has nothing to extend). A root
+    /// slower than the timeout would otherwise leave the holder stale for
+    /// good and every peer forward fenced.
+    #[test]
+    fn a_late_renewal_answer_refreshes_a_non_stealable_holders_window() {
+        let (mut h, d1) = designee();
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews(&mut h);
+        let first = h.core.dl.mine[&7].answered_sent;
+        // The next renewal goes out at its time; the root does not answer it
+        // within the request timeout, so the stream step gives it up and
+        // sends another.
+        let period = h.core.dl.mine[&7].renew_period_ms;
+        advance_to(&mut h, first.plus(period));
+        let id = h.core.dl.mine[&7].renew_timer.expect("no renewal timer");
+        let mut out = h.step(Event::Timer { id });
+        out.extend(poke(&mut h));
+        let (req, second) = h.core.dl.mine[&7].renew.expect("no second renewal");
+        assert!(renew_req(&out, 7) == Some(req));
+        h.advance(h.core.deleg_request_timeout_ms() + 1);
+        let out = poke(&mut h);
+        let (req3, _) = h.core.dl.mine[&7]
+            .renew
+            .expect("no resend after the timeout");
+        assert_ne!(req3, req);
+        assert!(renew_req(&out, 7) == Some(req3));
+        // The first answer arrives now, late.
+        let ttl = h.core.cfg.delegation_ttl_ms;
+        let answer = renewed(&h, req, 7, ttl);
+        h.step(answer);
+        assert_eq!(
+            h.core.dl.mine[&7].answered_sent, second,
+            "the late answer did not count"
+        );
+        // Outside the first renewal's window, inside the late one's.
+        advance_to(&mut h, first.plus(fresh));
+        assert!(h.honour() < second.plus(fresh));
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "the late answer left the holder stale: {out:?}"
+        );
+    }
+
+    /// An attempt whose dependencies this node has not reached, routed by
+    /// generation 7, parks; the dependency is then reached (`deps` lowered:
+    /// the log applying what it waited for).
+    fn park_a_forward(h: &mut Harness, d1: constellation_fs_core::Ino) {
+        let ahead = Position {
+            seq: 99,
+            ..Position::ZERO
+        };
+        let out = forward(h, d1, 2, 1, (1, false), (7, 7), ahead);
+        assert!(outcome_to(&out, 2).is_none(), "{out:?}");
+        assert_eq!(
+            h.core.dl.mine[&7].parked.len(),
+            1,
+            "the forward did not park"
+        );
+    }
+
+    fn reach_deps(h: &mut Harness) {
+        for p in &mut h.core.dl.mine.get_mut(&7).unwrap().parked {
+            p.deps = Position::ZERO;
+        }
+    }
+
+    /// s4fence (Fable M1a): a forward read fresh and parked (here for its
+    /// dependencies), then held through a suspend, is not run when the park
+    /// is released: its wait age (the wait clock does not count a suspend)
+    /// says it is fresh, its honour age does not. The holder renewed after
+    /// waking, so only the park's age can stop it. Fails without the
+    /// honour-clock bound on the park.
+    #[test]
+    fn a_peer_park_that_waited_out_a_suspend_is_not_run_when_released() {
+        let (mut h, d1) = designee();
+        root_renews(&mut h);
+        park_a_forward(&mut h, d1);
+        let bound = h.core.dl_t().inbox_read_fresh as i64;
+        let wait_before = h.clk().wait;
+        // A suspend: the honour (and wall) clock moves, the wait clock not.
+        h.step_wall(bound + 1);
+        assert_eq!(h.clk().wait, wait_before);
+        // The holder woke and the root answered a renewal.
+        root_renews_again(&mut h);
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        assert!(h.honour() < h.core.dl.mine[&7].answered_sent.plus(fresh));
+        reach_deps(&mut h);
+        let out = poke(&mut h);
+        assert!(!ran(&h, 2, 1), "the parked forward ran after the suspend");
+        assert_eq!(h.core.stats.ns_stale_parks_aged, 1);
+        assert_eq!(h.core.stats.stale_parks_dropped, 0);
+        assert!(h.core.dl.mine[&7].parked.is_empty());
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Held { .. })),
+            "the requester was not told to resend: {out:?}"
+        );
+        // Its resend (the requester still waiting) runs.
+        let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+    }
+
+    /// s4fence (Opus MUST-1): a resend of a rid this holder already decided
+    /// that parks (here for dependencies it has not reached) and is released
+    /// while the holder has no fresh renewal is answered its outcome, not
+    /// `Held`: the stale-park drop must not turn the final answer of a
+    /// decided rid into a wait that ends in doubt over a row that ships later.
+    #[test]
+    fn a_decided_rids_parked_resend_is_answered_its_outcome_when_released_stale() {
+        let (mut h, d1) = designee();
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews(&mut h);
+        let sent = h.core.dl.mine[&7].answered_sent;
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+        // The reply was lost: the resend parks behind dependencies.
+        let ahead = Position {
+            seq: 99,
+            ..Position::ZERO
+        };
+        let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), ahead);
+        assert!(outcome_to(&out, 2).is_none(), "{out:?}");
+        assert_eq!(
+            h.core.dl.mine[&7].parked.len(),
+            1,
+            "the resend did not park"
+        );
+        // The holder loses the root: the window passes; the dependencies arrive.
+        advance_to(&mut h, sent.plus(fresh + 1));
+        reach_deps(&mut h);
+        let out = poke(&mut h);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "the decided rid's parked resend was not answered its outcome: {out:?}"
+        );
+        assert_eq!(h.core.stats.ns_stale_parks_unrenewed, 0);
+        assert_eq!(h.core.stats.forward_dedup_hits, 1);
+    }
+
+    /// The same after a suspend (the honour-age bound): a decided rid's park
+    /// is answered by the dedup, not dropped.
+    #[test]
+    fn a_decided_rids_parked_resend_is_answered_its_outcome_after_a_suspend() {
+        let (mut h, d1) = designee();
+        root_renews(&mut h);
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+        let ahead = Position {
+            seq: 99,
+            ..Position::ZERO
+        };
+        let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), ahead);
+        assert!(outcome_to(&out, 2).is_none(), "{out:?}");
+        let bound = h.core.dl_t().inbox_read_fresh as i64;
+        h.step_wall(bound + 1);
+        root_renews_again(&mut h);
+        reach_deps(&mut h);
+        let out = poke(&mut h);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+        assert_eq!(h.core.stats.ns_stale_parks_aged, 0);
+    }
+
+    /// s4fence: a node that holds the lease (and is also the designee of the
+    /// generation) is never "stale": it decides its own settles and the root
+    /// does not renew to itself. A forward of a peer routed by the generation
+    /// is run by the lease holder's own path (the holder path calls only the
+    /// route fence, `fenced_at_delegate`), so the predicate that guards the
+    /// delegate path and the park release is asserted directly: stale without
+    /// a renewal, not stale while the lease is held; the forward runs.
+    #[test]
+    fn the_unexpired_lease_holder_is_never_stale_for_a_peers_forward() {
+        let (mut h, d1) = designee();
+        let now = h.clk();
+        assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
+        assert!(
+            h.core.ns_peer_stale(now, 2, 7),
+            "an unrenewed designee is stale"
+        );
+        h.hold(5, None);
+        let now = h.clk();
+        assert!(
+            !h.core.ns_peer_stale(now, 2, 7),
+            "the lease holder is stale"
+        );
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert_ne!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Fenced { gen: 7 }),
+            "{out:?}"
+        );
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
+        assert!(ran(&h, 2, 1), "the lease holder did not run the forward");
+    }
+
+    /// s4fence (Fable M1b): a park released while the holder has no renewal
+    /// answered inside the window is not run, though it is young on both
+    /// clocks. Fails without the freshness test at the release.
+    #[test]
+    fn a_peer_park_released_without_a_fresh_renewal_is_not_run() {
+        let (mut h, d1) = designee();
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews(&mut h);
+        let sent = h.core.dl.mine[&7].answered_sent;
+        // Parked just inside the window, released just outside it.
+        advance_to(&mut h, sent.plus(fresh - 100));
+        park_a_forward(&mut h, d1);
+        advance_to(&mut h, sent.plus(fresh + 1));
+        assert!((h.core.dl_t().inbox_read_fresh as i64) > 101);
+        reach_deps(&mut h);
+        let out = poke(&mut h);
+        assert!(
+            !ran(&h, 2, 1),
+            "the parked forward ran without a fresh renewal"
+        );
+        assert_eq!(h.core.stats.ns_stale_parks_unrenewed, 1);
+        assert_eq!(h.core.stats.ns_stale_parks_aged, 0);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Held { .. })),
+            "{out:?}"
+        );
     }
 
     /// Plan 46 M1.3 step 7 (D-c, ADR-47 rule 1): the placement converts a
@@ -94086,6 +94549,9 @@ mod route_fence_executor {
     #[test]
     fn a_forward_routed_by_the_converted_placed_grant_is_fenced_then_reaches_the_sticky_holder() {
         let (mut h, d1) = designee();
+        // The root answered the holder's first renewal (a peer's forward runs
+        // only under a renewal answered inside `ns_forward_fresh`).
+        root_renews(&mut h);
         let placed = 6;
         for (seq, routed) in [(1, placed), (2, 0)] {
             let out = forward(
@@ -94399,6 +94865,9 @@ mod route_fence_executor {
     #[test]
     fn a_parked_inbox_ever_run_dedups_to_the_drains_outcome() {
         let (mut h, d1) = designee();
+        // The root answered the holder's first renewal (a peer's forward runs
+        // only under a renewal answered inside `ns_forward_fresh`).
+        root_renews(&mut h);
         // (A holder that ran an inbox-ever rid is the landed line, and the
         // control knob restores it; the park and the dedup are the same
         // code.)
@@ -94468,6 +94937,9 @@ mod route_fence_executor {
     #[test]
     fn an_unfenced_designee_runs_the_forward_the_lease_holder_routed() {
         let (mut h, d1) = designee();
+        // The root answered the holder's first renewal (a peer's forward runs
+        // only under a renewal answered inside `ns_forward_fresh`).
+        root_renews(&mut h);
         h.core.cfg.fence_accepts_unrouted = true;
         let out = forward(&mut h, d1, 2, 1, (1, false), (0, 0), Position::ZERO);
         assert!(
@@ -94509,6 +94981,9 @@ mod route_fence_executor {
     #[test]
     fn a_fenced_settle_keeps_the_matching_attempts_park() {
         let (mut h, d1) = designee();
+        // The root answered the holder's first renewal (a peer's forward runs
+        // only under a renewal answered inside `ns_forward_fresh`).
+        root_renews(&mut h);
         // An attempt routed by 7 whose dependencies this node has not reached
         // parks.
         let ahead = Position {
@@ -102041,6 +102516,7 @@ mod root_own_sticky {
     fn drive_ops_during_the_wait(h: &mut Harness, dir: Ino, gen: u64) {
         let rid = h.rid(70);
         let op = create_in(h, dir, "parked");
+        let honour = h.clk().honour;
         h.core
             .dl
             .mine
@@ -102059,6 +102535,7 @@ mod root_own_sticky {
                 fence: Default::default(),
                 held: false,
                 arrived: WaitMs(0),
+                arrived_honour: honour,
             });
         let _ = submit_in(h, 71, dir, "own-after-claim");
         for _ in 0..4 {
