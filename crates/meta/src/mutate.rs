@@ -305,6 +305,28 @@ pub enum MutateOutcome {
         gen: u64,
         retry_ms: u64,
     },
+    /// ADR-76: the non-stealable holder of generation `gen` does not run
+    /// this forward now; nothing was parked or journaled, and it is no
+    /// attempt. `why` says what the requester does next. Never reaches a
+    /// client.
+    Stale {
+        gen: u64,
+        why: StaleWhy,
+    },
+}
+
+/// Why a holder answered [`MutateOutcome::Stale`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StaleWhy {
+    /// The forward carried no usable echo (none, or from another clock of
+    /// the holder): the reply brings a fresh stamp and the requester sends
+    /// the forward again at once, which is no attempt.
+    Challenge,
+    /// The forward is older than its requester's patience (or the holder
+    /// has no renewal answered, under `ack=s3`): sending it again at once
+    /// would be refused again; the requester spends an attempt and backs
+    /// off.
+    Expired,
 }
 
 /// What a forwarded op's transaction waits for from the node that

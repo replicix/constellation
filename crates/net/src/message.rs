@@ -83,6 +83,24 @@ pub const MAX_GOSSIP_DELTA_ADDS: usize = 900;
 /// A `ReadIndexReply`'s read-ahead delegations: `(ttl_ms, epoch, [(ino, grant id)])`.
 pub type ReadAheadGrants = (u64, u64, Vec<(u64, u64)>);
 
+/// ADR-76: `constellation_authority::Stamp` on the wire (this crate keeps
+/// clear of the authority crate): the sender's node id, its clock's id and
+/// its HONOUR reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStamp {
+    pub node: u64,
+    pub clock: u64,
+    pub honour: i64,
+}
+
+/// ADR-76: `constellation_authority::Echo` on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireEcho {
+    pub stamp: WireStamp,
+    pub elapsed_ms: u64,
+    pub budget_ms: u64,
+}
+
 /// What a peer can say. Extensible on purpose: phase 5 adds cooperative
 /// chunk serving over the same ALPN.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +373,8 @@ pub enum Payload {
         touched_gen: u64,
         /// ADR-47: `PeerMsg::MutateRequest::inbox_ever`.
         inbox_ever: bool,
+        /// ADR-76: `PeerMsg::MutateRequest::echo`.
+        echo: Option<WireEcho>,
     },
     /// Holder's answer: postcard-encoded `MutateOutcome`.
     MutateReply {
@@ -392,6 +412,8 @@ pub enum Payload {
         committed: bool,
         /// ADR-55: `PeerMsg::MutateReply::non_stealable`.
         non_stealable: bool,
+        /// ADR-76: `PeerMsg::MutateReply::stamp`.
+        stamp: Option<WireStamp>,
     },
     /// Plan 30 §M8: a `cto=strict` reader asks the sequencer where the
     /// state of `ino` is (its record; with `dir`, its entries; with
@@ -1976,6 +1998,39 @@ mod tests {
         );
     }
 
+    /// ADR-76: a reply's stamp crosses the wire, and a reply without one
+    /// (the driver's own) stays without.
+    #[test]
+    fn a_replys_stamp_round_trips() {
+        for stamp in [
+            Some(WireStamp {
+                node: 3,
+                clock: 7,
+                honour: 1_700_000_000_123,
+            }),
+            None,
+        ] {
+            let payload = Payload::MutateReply {
+                req_id: 4,
+                outcome: vec![1],
+                base: None,
+                position_seq: 0,
+                position_pending: None,
+                position_streams: Vec::new(),
+                gen: 7,
+                own_chunks: 0,
+                own_inos: Vec::new(),
+                own_rows: Vec::new(),
+                committed: false,
+                non_stealable: true,
+                stamp,
+            };
+            let frame = encode_payload(&payload).unwrap();
+            let got = decode_payload(&frame[4..]).unwrap();
+            assert!(matches!(got, Payload::MutateReply { stamp: s, .. } if s == stamp));
+        }
+    }
+
     /// Plan 43 C2: a forward's `settle` flag crosses the wire.
     #[test]
     fn a_settle_request_round_trips() {
@@ -1996,12 +2051,21 @@ mod tests {
                 routed_gen: 7,
                 touched_gen: u64::MAX,
                 inbox_ever: true,
+                echo: Some(WireEcho {
+                    stamp: WireStamp {
+                        node: 3,
+                        clock: 5,
+                        honour: 9,
+                    },
+                    elapsed_ms: 1,
+                    budget_ms: 2,
+                }),
             };
             let frame = encode_payload(&payload).unwrap();
             let got = decode_payload(&frame[4..]).unwrap();
             assert!(matches!(
                 got,
-                Payload::MutateRequest { settle: s, routed_gen: 7, touched_gen: u64::MAX, inbox_ever: true, .. }
+                Payload::MutateRequest { settle: s, routed_gen: 7, touched_gen: u64::MAX, inbox_ever: true, echo: Some(WireEcho { stamp: WireStamp { node: 3, clock: 5, honour: 9 }, elapsed_ms: 1, budget_ms: 2 }), .. }
                     if s == settle
             ));
         }

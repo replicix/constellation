@@ -1064,6 +1064,14 @@ impl NodeHandle {
         cfg.roster_installs_partial = env.plant_roster_shrink;
         let mut cfg = driver_config(cfg);
         cfg.clock_id = clock.id();
+        // ADR-76: a stamp counts only on the clock that minted it, so a
+        // restarted node must not reuse its predecessor's clock id, and no
+        // two nodes may share one (`Env::clock_of` builds it from both).
+        assert_eq!(
+            cfg.clock_id,
+            (id << 32) | u64::from(incarnation),
+            "node {id} incarnation {incarnation}: its clock id is not its own"
+        );
         cfg.clock_rate_budget_ppm = env.rate_budget_ppm;
         // (A node with backups off has no peer in budget for the oracles:
         // nobody could back it, `Core::backups_possible`.)

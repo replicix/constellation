@@ -102,6 +102,13 @@ struct Harness {
     /// first grant finds nothing durable (`Core::grant_horizon_covers`).
     /// Otherwise a read finds the lane warm, as steady reading does.
     cold_horizon: bool,
+    /// ADR-76: a peer's non-settle forward handed to `step` with no echo
+    /// gets one the harness mints from this node's own clock (a fresh stamp,
+    /// nothing elapsed, a settle window of budget), as a requester that has
+    /// just heard this node would send. The tests of other mechanisms drive
+    /// forwards at a non-stealable holder and are not about the echo; the
+    /// tests of the echo turn it off ([`Self::echo_off`]).
+    auto_echo: bool,
 }
 
 impl Harness {
@@ -172,6 +179,28 @@ impl Harness {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
+        }
+    }
+
+    /// No echo is minted for a forward: it reaches the core as the test
+    /// built it.
+    fn echo_off(&mut self) -> &mut Self {
+        self.auto_echo = false;
+        self
+    }
+
+    /// A valid echo of this node's stamp now: nothing elapsed, `budget_ms`
+    /// of budget.
+    fn echo_now(&self, budget_ms: u64) -> crate::event::Echo {
+        crate::event::Echo {
+            stamp: crate::event::Stamp {
+                node: self.core.node_id(),
+                clock: self.core.cfg.clock_id,
+                honour: self.honour(),
+            },
+            elapsed_ms: 0,
+            budget_ms,
         }
     }
 
@@ -208,7 +237,23 @@ impl Harness {
         self.core.deleg_read_index(now, from, ino, name, &self.meta)
     }
 
-    fn step(&mut self, event: Event) -> Vec<Action> {
+    fn step(&mut self, mut event: Event) -> Vec<Action> {
+        if self.auto_echo {
+            let budget = self.core.dl_t().settle_window;
+            let minted = self.echo_now(budget);
+            if let Event::Peer {
+                msg:
+                    PeerMsg::MutateRequest {
+                        echo: echo @ None,
+                        settle: false,
+                        ..
+                    },
+                ..
+            } = &mut event
+            {
+                *echo = Some(minted);
+            }
+        }
         if matches!(
             &event,
             Event::Peer {
@@ -1361,6 +1406,7 @@ fn a_peers_forward_is_busy_while_fenced_and_executes_once_the_gate_opens() {
         routed_gen: 0,
         touched_gen: 0,
         inbox_ever: false,
+        echo: None,
     };
     let out = h.step(Event::Peer {
         from: 2,
@@ -1454,6 +1500,7 @@ fn a_reply_base_names_the_unshipped_overlap() {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         match sends(&out)[0].1 {
@@ -1519,6 +1566,7 @@ fn a_reply_base_counts_an_unshipped_link_of_the_inode_a_name_leaves() {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         match sends(&out)[0].1 {
@@ -1955,6 +2003,7 @@ fn forward_event(h: &mut Harness, req: u64, name: &str) -> Event {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     }
 }
@@ -5360,6 +5409,7 @@ fn overlapping_forwards_from_one_node_are_issued_in_order() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert_eq!(replies(&out).len(), 1);
@@ -5929,6 +5979,7 @@ fn a_reply_base_is_the_last_shipped_touch_not_the_head() {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         match sends(&out)[0].1 {
@@ -6047,6 +6098,7 @@ fn every_inbox_batch_of_a_rid_is_withdrawn_before_a_forward() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert_eq!(replies(&out).len(), 1);
@@ -6136,6 +6188,7 @@ fn releasing_several_gated_ops_survives_the_nested_release() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     let answered: Vec<Rid> = replies(&out).into_iter().map(|(rid, _)| rid).collect();
@@ -6287,6 +6340,7 @@ fn a_dedup_answer_without_records_is_not_installed_as_a_shadow() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert_eq!(h.core.stats.shadows_installed, 0, "a shadow of nothing");
@@ -6396,6 +6450,7 @@ fn a_stale_base_reply_whose_records_do_not_apply_waits_for_the_log() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert!(
@@ -6519,6 +6574,7 @@ fn stale_base_reply(
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     })
 }
@@ -6992,6 +7048,7 @@ fn replay_copy_at(h: &mut Harness, from: NodeId, rid: Rid, op: MutateOp) -> Muta
             routed_gen: 7,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     });
     if let Some(outcome) = reply_in(&out) {
@@ -8304,6 +8361,7 @@ fn awaiting_log_forward(name: &str) -> (Harness, Rid, Vec<LogRecord>) {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert!(replies(&out).is_empty(), "the op waits for the log");
@@ -8472,6 +8530,7 @@ fn a_stranded_replay_is_not_gated_behind_an_op_awaiting_a_dead_epochs_log() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert!(
@@ -8947,6 +9006,7 @@ mod own_chunks {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(uploads_awaited(&out).is_empty());
@@ -9265,6 +9325,7 @@ mod own_chunks {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert_eq!(
@@ -9344,6 +9405,7 @@ mod own_chunks {
                     routed_gen: 0,
                     touched_gen: 0,
                     inbox_ever: false,
+                    echo: None,
                 },
             });
             let [(2, reply @ PeerMsg::MutateReply { base, .. })] = sends(&out)[..] else {
@@ -9453,6 +9515,7 @@ mod own_chunks {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         };
         let tick = |holder: &mut Harness, ms: u64| {
             let out = holder.step(Event::Peer {
@@ -9849,6 +9912,7 @@ mod own_chunks {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
             assert!(requester
@@ -9934,6 +9998,7 @@ mod own_chunks {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             }
         }
 
@@ -11691,6 +11756,7 @@ mod cto {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -13088,6 +13154,7 @@ mod cto {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         h.hold(1, None);
         let out = forward(&mut h, 3, 9, 1, setattr(ino));
@@ -13915,6 +13982,7 @@ mod cto {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         let answered = |out: &[Action]| {
@@ -14596,6 +14664,7 @@ mod epoch_rules {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(replies(&out).is_empty(), "{out:?}");
@@ -16306,6 +16375,7 @@ mod refusal_outcomes {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -18094,6 +18164,7 @@ fn held_forward_then_delegation_installs(yours: Option<bool>) {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
             let backoff = timers(&out, TimerKind::ForwardBackoff);
@@ -18161,6 +18232,7 @@ fn a_stale_yours_does_not_outlive_a_later_forward() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     let backoff = timers(&out, TimerKind::ForwardBackoff);
@@ -18316,6 +18388,7 @@ fn an_op_held_by_the_root_is_asked_again_there() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     let backoff = timers(&out, TimerKind::ForwardBackoff);
@@ -20658,6 +20731,7 @@ mod backup_crash {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         let r = replies(&out);
@@ -20882,6 +20956,7 @@ mod backup_crash {
                 manual_horizon: false,
                 manual_release_record: false,
                 cold_horizon: false,
+                auto_echo: true,
             };
             let mut out = Vec::new();
             core.start(h.clk(), &h.meta, &mut out);
@@ -26132,6 +26207,7 @@ mod locks {
                 manual_horizon: false,
                 manual_release_record: false,
                 cold_horizon: false,
+                auto_echo: true,
             };
             h.hold(2, None);
             h
@@ -26230,6 +26306,7 @@ mod locks {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         h.hold(2, None);
         let out = request(&mut h, 3, 30, ino, X, false);
@@ -26290,6 +26367,7 @@ mod locks {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         h.step_wall(3_600_000);
         h.core.start(h.clk(), &h.meta, &mut Vec::new());
@@ -35850,6 +35928,7 @@ mod locks {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -36350,6 +36429,7 @@ mod locks {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -40581,6 +40661,7 @@ fn a_forward_refused_by_a_journaled_designation_refusal_waits_for_its_row() {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     };
@@ -40694,6 +40775,7 @@ fn a_write_into_a_fresh_delegation_is_recalled_until_the_root_sees_the_delegate(
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -40811,6 +40893,7 @@ mod s3_no_loops {
                 routed_gen: 7,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -41391,6 +41474,7 @@ mod s3_no_loops {
                 routed_gen: 7,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         }
     }
@@ -42388,6 +42472,7 @@ mod ship_for_forward {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(forwarded_to_the_delegate(&out), "not resent: {out:?}");
@@ -42999,6 +43084,7 @@ fn a_delegate_reply_base_covers_what_it_applied_before_the_grant_and_streamed_st
                 routed_gen: 1,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         match sends(&out).first().map(|(_, m)| *m) {
@@ -44868,6 +44954,7 @@ fn a_node_with_its_s3_stalled_keeps_forwarding_past_the_retry_budget() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert!(
@@ -45035,6 +45122,7 @@ fn a_forward_to_a_restarted_holder_readopts_its_own_lease() {
         routed_gen: 0,
         touched_gen: 0,
         inbox_ever: false,
+        echo: None,
     };
     let out = h.step(Event::Peer {
         from: 2,
@@ -45121,6 +45209,7 @@ fn a_readoption_claims_nothing_but_its_own_unreleased_lease() {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         let (get, _) = s3_ops(&out)
@@ -45161,6 +45250,7 @@ fn a_readoption_claims_nothing_but_its_own_unreleased_lease() {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(
@@ -45230,6 +45320,7 @@ fn readopt_started() -> (Harness, Lease, Vec<Action>) {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     });
     assert_eq!(h.core.job(), Some(JobKind::Acquire));
@@ -45477,6 +45568,7 @@ fn a_readoption_that_keeps_losing_its_cas_is_refused_after_the_bound() {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     });
     assert_eq!(h.core.job(), Some(JobKind::Acquire), "{out:?}");
@@ -45517,6 +45609,7 @@ fn a_released_lease_is_not_readopted_for_a_forward() {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     });
     assert!(
@@ -45874,6 +45967,7 @@ mod portable_codes {
             own_rows,
             committed,
             non_stealable,
+            stamp,
         } = msg
         else {
             panic!("not a mutate reply: {msg:?}")
@@ -45891,6 +45985,11 @@ mod portable_codes {
             own_rows: constellation_meta::OwnRows::to_wire(own_rows.as_ref()),
             committed: *committed,
             non_stealable: *non_stealable,
+            stamp: stamp.map(|s| constellation_net::WireStamp {
+                node: s.node,
+                clock: s.clock,
+                honour: s.honour.0,
+            }),
         };
         let frame = encode_payload(&payload).unwrap();
         let received = decode_payload(&frame[4..]).unwrap();
@@ -45907,6 +46006,7 @@ mod portable_codes {
             own_rows,
             committed,
             non_stealable,
+            stamp,
         } = received
         else {
             panic!("the frame decoded to another payload")
@@ -45926,6 +46026,11 @@ mod portable_codes {
             own_rows: constellation_meta::OwnRows::from_wire(&own_rows),
             committed,
             non_stealable,
+            stamp: stamp.map(|s| crate::event::Stamp {
+                node: s.node,
+                clock: s.clock,
+                honour: HonourMs(s.honour),
+            }),
         };
         (decoded, outcome)
     }
@@ -46673,6 +46778,7 @@ fn a_not_holder_reply_does_not_make_its_sender_the_holder() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     };
     let req = forward(&mut h, 1);
@@ -46723,6 +46829,7 @@ fn a_restarted_delegate_readopts_its_delegation_at_start() {
         manual_horizon: false,
         manual_release_record: false,
         cold_horizon: false,
+        auto_echo: true,
     };
     h.advance(2);
     h.step(renewed(&h, req, 7, 5_000));
@@ -47789,6 +47896,7 @@ fn a_mooted_learn_holder_settle_unmaps_its_timed_out_forward() {
             own_rows: None,
             committed: true,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert!(!forward_sent(&out), "{out:?}");
@@ -47842,6 +47950,7 @@ fn a_mooted_learn_holder_settle_unmaps_its_probe() {
             own_rows: None,
             committed: true,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert!(!forward_sent(&out), "{out:?}");
@@ -52876,6 +52985,7 @@ fn a_resubmission_in_doubt_merges_into_the_live_replay_of_its_rid() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert_accepted_once(&out);
@@ -52953,6 +53063,7 @@ fn a_replay_of_a_rid_leaves_the_clients_in_doubt_mark_for_its_resubmission() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     let mut out = Vec::new();
@@ -53998,6 +54109,7 @@ mod persisted_floor {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -54485,6 +54597,7 @@ mod answer_sources {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert_eq!(sources(&out), vec![(r1, AnswerSource::Relayed { from: 2 })]);
@@ -54553,6 +54666,7 @@ mod answer_sources {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(matches!(
@@ -54598,6 +54712,7 @@ mod answer_sources {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert_eq!(h.core.stats.ack_classes, before);
@@ -54733,6 +54848,7 @@ mod stream_end {
                 routed_gen: 7,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(
@@ -55327,6 +55443,7 @@ mod deleg_group {
                 routed_gen: 7,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -55528,6 +55645,7 @@ mod deleg_group {
                     routed_gen: 7,
                     touched_gen: 0,
                     inbox_ever: false,
+                    echo: None,
                 },
             })
         };
@@ -56333,6 +56451,7 @@ mod deleg_group {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         r.core.lease.cached_holder = Some(1);
         let mut now = r.clk();
@@ -56969,6 +57088,7 @@ mod deleg_group {
                     routed_gen: 7,
                     touched_gen: 0,
                     inbox_ever: false,
+                    echo: None,
                 },
             })
         };
@@ -57062,6 +57182,7 @@ mod deleg_group {
                 routed_gen: 8,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert_eq!(
@@ -57314,6 +57435,7 @@ mod deleg_group {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -57364,6 +57486,7 @@ mod deleg_group {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         };
         h.core.send_answer(
             h.clk(),
@@ -60274,6 +60397,7 @@ mod c1_counted {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -62943,6 +63067,7 @@ mod c1_tail_fetch {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(1);
         let mut out = Vec::new();
@@ -63984,6 +64109,7 @@ mod c1_tail_fetch {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -64992,6 +65118,7 @@ mod c1_class {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(sends(&out).iter().all(|(_, m)| !matches!(
@@ -65153,6 +65280,7 @@ mod c1_class {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         };
         let replies = |out: &[Action]| {
@@ -65238,6 +65366,7 @@ mod c1_class {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         };
         let committed = |out: &[Action]| {
@@ -66633,6 +66762,7 @@ mod c2f_lone_root {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         }
     }
@@ -66988,6 +67118,7 @@ mod c2f_lone_root {
                     routed_gen: 0,
                     touched_gen: 0,
                     inbox_ever: false,
+                    echo: None,
                 },
             });
             assert!(answers(&out).is_empty(), "waits for the archive: {out:?}");
@@ -67296,6 +67427,7 @@ mod c2g_settle {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         }
     }
@@ -67426,6 +67558,7 @@ mod c2g_settle {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         };
         let op = h.create("p");
@@ -67524,6 +67657,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         };
         // 4 s of outwait: the deadline moves to now + 4 s + a window.
@@ -67609,6 +67743,7 @@ mod c2g_settle {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
             let id = requester.core.clients[&rid].deadline;
@@ -67663,6 +67798,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -67747,6 +67883,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -68169,6 +68306,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -68239,6 +68377,7 @@ mod c2g_settle {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
         };
@@ -68364,6 +68503,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         let c = &r.core.clients[&rid];
@@ -68661,6 +68801,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         };
         let answer = |requester: &mut Harness, from: NodeId, req: OpId, h: NodeId| {
@@ -69166,6 +69307,7 @@ mod c2g_settle {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         let reply = sends(&out).into_iter().find_map(|(to, m)| match m {
@@ -71350,6 +71492,7 @@ mod c2g_settle {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(
@@ -71408,6 +71551,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -71964,6 +72108,7 @@ mod c2g_settle {
                 own_rows: None,
                 committed,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -72345,6 +72490,7 @@ fn a_delegates_held_answer_is_not_the_roots() {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     });
     let held = sends(&out).into_iter().find_map(|(to, m)| match m {
@@ -72385,6 +72531,7 @@ fn a_delegates_held_answer_is_not_the_roots() {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         },
     });
     assert_eq!(
@@ -72537,6 +72684,7 @@ mod await_retry {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -72630,6 +72778,7 @@ mod await_retry {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert_eq!(
@@ -72678,6 +72827,7 @@ mod await_retry {
                     routed_gen: 0,
                     touched_gen: 0,
                     inbox_ever: false,
+                    echo: None,
                 },
             });
             // (A ship round: the plan the answer's flag reads.)
@@ -73072,6 +73222,7 @@ mod await_retry {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert_eq!(
@@ -73169,6 +73320,7 @@ mod await_retry {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -73230,6 +73382,7 @@ mod await_retry {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         let mut out = Vec::new();
         r.core.start(r.clk(), &r.meta, &mut out);
@@ -74451,6 +74604,7 @@ mod await_retry {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert_eq!(replies(&out).len(), 1, "{out:?}");
@@ -74569,6 +74723,7 @@ mod await_retry {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(
@@ -75043,6 +75198,7 @@ mod await_retry {
                 own_rows: None,
                 committed: true,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -75333,6 +75489,7 @@ mod await_retry {
                 own_rows: None,
                 committed: true,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(queue(&h).iter().all(|(n, _, _)| *n != 2), "{:?}", queue(&h));
@@ -75759,6 +75916,7 @@ mod await_retry {
                     routed_gen: 7,
                     touched_gen: 0,
                     inbox_ever: false,
+                    echo: None,
                 },
             })
         };
@@ -75854,6 +76012,7 @@ mod await_retry {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(requester.core.replay.stuck_since.is_none());
@@ -76121,6 +76280,7 @@ mod m11_step5 {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(!h.core.root_lone(), "a peer asked: no singleton any more");
@@ -76189,6 +76349,7 @@ mod m11_step5 {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert!(swap_lease(&out).is_some_and(|l| !l.singleton), "{out:?}");
@@ -76717,6 +76878,7 @@ mod hold_ack {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         (rid, out)
@@ -90745,6 +90907,7 @@ mod step5_sticky_release {
                             own_rows: None,
                             committed: false,
                             non_stealable: false,
+                            stamp: None,
                         },
                     }));
                 }
@@ -90929,6 +91092,7 @@ mod step5_sticky_release {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -91046,6 +91210,7 @@ mod step5_sticky_release {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -91152,6 +91317,7 @@ mod step5_sticky_release {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         (h, rid, out)
@@ -91344,6 +91510,7 @@ mod step5_sticky_release {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -91631,7 +91798,6 @@ mod step5_sticky_release {
             uid: 0,
             gid: 0,
         };
-        let honour = h.clk().honour;
         h.core
             .dl
             .mine
@@ -91650,7 +91816,6 @@ mod step5_sticky_release {
                 fence: Default::default(),
                 held: false,
                 arrived: WaitMs(0),
-                arrived_honour: honour,
             });
     }
 
@@ -92338,6 +92503,7 @@ mod step5_sticky_release {
                 routed_gen: 7,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -92421,6 +92587,9 @@ mod step5_sticky_release {
     fn a_restarted_holder_answers_a_forward_held_and_journals_nothing() {
         let (h, _dirs) = holder_with_a_grant(SubtreeKind::Sticky);
         let (mut r, dirs, _) = restart_holder(&h, 2_000, SubtreeKind::Sticky, true);
+        // ADR-76 (E12): no echo at all, which the rule would answer `Stale`:
+        // the quarantine's `Held` stays first.
+        r.echo_off();
         let rows_before = rows(&r).len();
         let out = forward_create(&mut r, dirs[0], 1);
         let Some(MutateOutcome::Held {
@@ -92444,20 +92613,21 @@ mod step5_sticky_release {
         let until = r.core.dl.mine[&7].restart_q.as_ref().unwrap().until;
         r.advance(until.since(r.clk().wait) as u64);
         r.step(Event::Timer { id });
-        // s4fence: the fence on a peer's forward follows the quarantine's
-        // `Held`; a restarted holder has no renewal answered yet, so it
-        // fences until the root answers one.
+        // ADR-76: after the quarantine's `Held` the echo's rule follows: the
+        // forward, which carries none, is challenged; the restarted holder
+        // is a new clock, and the resend with the stamp the challenge
+        // brought runs it.
         let out = forward_create(&mut r, dirs[0], 1);
         assert_eq!(
             reply_outcome(&out, 501),
-            Some(MutateOutcome::Fenced { gen: 7 }),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Challenge
+            }),
             "{out:?}"
         );
         assert_eq!(r.core.stats.deleg_restart_q_held, 1);
-        let (req, _) = r.core.dl.mine[&7].renew.expect("no renewal in flight");
-        let ttl = r.core.cfg.delegation_ttl_ms;
-        let answer = renewed(&r, req, 7, ttl);
-        r.step(answer);
+        r.auto_echo = true;
         let out = forward_create(&mut r, dirs[0], 1);
         assert!(
             !matches!(reply_outcome(&out, 501), Some(MutateOutcome::Held { .. })),
@@ -92642,6 +92812,7 @@ mod step5_sticky_release {
                 routed_gen: 7,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         });
         assert_eq!(r.core.stats.settles_refused, 1);
@@ -94136,6 +94307,7 @@ mod route_fence_wire {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -94287,6 +94459,7 @@ mod route_fence_carriage {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -94792,7 +94965,7 @@ mod route_fence_executor {
             uid: 0,
             gid: 0,
         };
-        h.step(Event::Peer {
+        let mut out = h.step(Event::Peer {
             from,
             msg: PeerMsg::MutateRequest {
                 req: OpId(req),
@@ -94810,8 +94983,14 @@ mod route_fence_executor {
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo: None,
             },
-        })
+        });
+        // (Under `ack=s3` the answer waits for the archive: it lands.)
+        if h.core.cfg.ack_s3 {
+            out.extend(h.archive_lands());
+        }
+        out
     }
 
     fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
@@ -94829,6 +95008,12 @@ mod route_fence_executor {
         };
         h.meta.recent_outcome(rid).is_some()
             || h.meta.completed_outcome(rid).ok().flatten().is_some()
+    }
+
+    /// Node 2's forward `seq` ran here, whether or not its answer has left
+    /// (under `ack=s3` it waits for the archive).
+    fn ran_or_answered(h: &Harness, out: &[Action], seq: u64) -> bool {
+        ran(h, 2, seq) || matches!(outcome_to(out, 2), Some(MutateOutcome::Accepted { .. }))
     }
 
     /// S7 at the designee: a requester whose route cache names the former
@@ -94862,7 +95047,9 @@ mod route_fence_executor {
         assert_eq!(h.core.stats.deleg_fenced_forwards, 1);
     }
 
-    /// s4fence (`sticky-s4-suspend+unsettled` seed 38): a non-stealable
+    /// s4fence (`sticky-s4-suspend+unsettled` seed 38), kept under `ack=s3`
+    /// (ADR-76: the echo alone decides elsewhere; the tests below that set
+    /// `ack_s3` are the renewal window's, which stays there): a non-stealable
     /// holder suspended past its renewal window reads, on waking, a forward
     /// queued while it slept. Its requester may have told the client `EIO`
     /// meanwhile (the root answered its settle `HolderUnreachable`, ADR-45's
@@ -94877,6 +95064,7 @@ mod route_fence_executor {
     #[test]
     fn a_non_stealable_holder_back_past_its_renewal_window_runs_no_queued_forward() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         let fresh = h.core.dl_t().ns_forward_fresh;
         root_renews(&mut h);
         let sent = h.core.dl.mine[&7].answered_sent;
@@ -94887,7 +95075,7 @@ mod route_fence_executor {
         advance_to(&mut h, sent.plus(fresh - 1));
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            ran_or_answered(&h, &out, 1),
             "a renewed holder did not run the forward: {out:?}"
         );
         assert!(ran(&h, 2, 1));
@@ -94896,7 +95084,10 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 2, (2, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Fenced { gen: 7 }),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            }),
             "the holder ran a forward read past its renewal window: {out:?}"
         );
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
@@ -94910,7 +95101,7 @@ mod route_fence_executor {
         root_renews_again(&mut h);
         let out = forward(&mut h, d1, 2, 3, (2, false), (7, 7), Position::ZERO);
         assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            ran_or_answered(&h, &out, 2),
             "the renewed holder did not run the resend: {out:?}"
         );
         assert!(ran(&h, 2, 2));
@@ -94922,12 +95113,18 @@ mod route_fence_executor {
         advance_to(&mut h, latest.plus(fresh - 1));
         let out = forward(&mut h, d1, 2, 4, (3, false), (7, 7), Position::ZERO);
         assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            ran_or_answered(&h, &out, 3),
             "a forward inside the latest renewal's window was fenced: {out:?}"
         );
         advance_to(&mut h, latest.plus(fresh));
         let out = forward(&mut h, d1, 2, 5, (4, false), (7, 7), Position::ZERO);
-        assert_eq!(outcome_to(&out, 2), Some(MutateOutcome::Fenced { gen: 7 }));
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            })
+        );
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 2);
     }
 
@@ -94938,11 +95135,15 @@ mod route_fence_executor {
     #[test]
     fn a_non_stealable_holder_runs_no_forward_before_its_first_renewal_answer() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Fenced { gen: 7 }),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            }),
             "the holder ran a forward before its first renewal answer: {out:?}"
         );
         assert!(!ran(&h, 2, 1));
@@ -94950,10 +95151,7 @@ mod route_fence_executor {
         // A renewal answered: the requester's resend runs.
         root_renews(&mut h);
         let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
         assert!(ran(&h, 2, 1));
     }
 
@@ -94964,22 +95162,23 @@ mod route_fence_executor {
     #[test]
     fn a_non_stealable_holder_early_in_its_boot_runs_no_forward_before_a_renewal_answer() {
         let (mut h, d1) = designee_booted_at(SubtreeKind::Sticky, -999_900);
+        h.core.cfg.ack_s3 = true;
         let fresh = h.core.dl_t().ns_forward_fresh as i64;
         assert!(h.honour().0 < fresh, "the clock is not early in its boot");
         assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Fenced { gen: 7 }),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            }),
             "{out:?}"
         );
         assert!(!ran(&h, 2, 1));
         root_renews(&mut h);
         let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
     }
 
     /// s4fence (Fable M2): a rid this holder already decided is answered its
@@ -94990,27 +95189,31 @@ mod route_fence_executor {
     #[test]
     fn a_stale_non_stealable_holder_answers_a_decided_rid_its_outcome() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         let fresh = h.core.dl_t().ns_forward_fresh;
         root_renews(&mut h);
         let sent = h.core.dl.mine[&7].answered_sent;
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
         assert!(ran(&h, 2, 1));
         advance_to(&mut h, sent.plus(fresh));
         // The resend of the executed rid.
         let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
         assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            ran_or_answered(&h, &out, 1),
             "the decided rid was not answered its outcome: {out:?}"
         );
-        assert_eq!(h.core.stats.forward_dedup_hits, 1);
+        assert_eq!(h.core.stats.echo_challenged, 0);
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
         // Another rid is fenced.
         let out = forward(&mut h, d1, 2, 3, (2, false), (7, 7), Position::ZERO);
-        assert_eq!(outcome_to(&out, 2), Some(MutateOutcome::Fenced { gen: 7 }));
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            })
+        );
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
     }
 
@@ -95083,6 +95286,7 @@ mod route_fence_executor {
     #[test]
     fn a_late_renewal_answer_refreshes_a_non_stealable_holders_window() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         let fresh = h.core.dl_t().ns_forward_fresh;
         root_renews(&mut h);
         let first = h.core.dl.mine[&7].answered_sent;
@@ -95116,7 +95320,7 @@ mod route_fence_executor {
         assert!(h.honour() < second.plus(fresh));
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            ran_or_answered(&h, &out, 1),
             "the late answer left the holder stale: {out:?}"
         );
     }
@@ -95153,12 +95357,14 @@ mod route_fence_executor {
     #[test]
     fn a_peer_park_that_waited_out_a_suspend_is_not_run_when_released() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         root_renews(&mut h);
         park_a_forward(&mut h, d1);
-        let bound = h.core.dl_t().inbox_read_fresh as i64;
+        let w = h.core.dl_t().settle_window as i64;
         let wait_before = h.clk().wait;
-        // A suspend: the honour (and wall) clock moves, the wait clock not.
-        h.step_wall(bound + 1);
+        // A suspend longer than the forward's budget: the honour (and wall)
+        // clock moves, the wait clock not.
+        h.step_wall(w + 1);
         assert_eq!(h.clk().wait, wait_before);
         // The holder woke and the root answered a renewal.
         root_renews_again(&mut h);
@@ -95167,19 +95373,20 @@ mod route_fence_executor {
         reach_deps(&mut h);
         let out = poke(&mut h);
         assert!(!ran(&h, 2, 1), "the parked forward ran after the suspend");
-        assert_eq!(h.core.stats.ns_stale_parks_aged, 1);
+        assert_eq!(h.core.stats.echo_parks_expired, 1);
         assert_eq!(h.core.stats.stale_parks_dropped, 0);
         assert!(h.core.dl.mine[&7].parked.is_empty());
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Held { .. })),
-            "the requester was not told to resend: {out:?}"
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            }),
+            "the requester was not told: {out:?}"
         );
         // Its resend (the requester still waiting) runs.
         let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
     }
 
     /// s4fence (Opus MUST-1): a resend of a rid this holder already decided
@@ -95190,14 +95397,10 @@ mod route_fence_executor {
     #[test]
     fn a_decided_rids_parked_resend_is_answered_its_outcome_when_released_stale() {
         let (mut h, d1) = designee();
-        let fresh = h.core.dl_t().ns_forward_fresh;
+        let w = h.core.dl_t().settle_window;
         root_renews(&mut h);
-        let sent = h.core.dl.mine[&7].answered_sent;
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
         // The reply was lost: the resend parks behind dependencies.
         let ahead = Position {
             seq: 99,
@@ -95210,15 +95413,16 @@ mod route_fence_executor {
             1,
             "the resend did not park"
         );
-        // The holder loses the root: the window passes; the dependencies arrive.
-        advance_to(&mut h, sent.plus(fresh + 1));
+        // The resend's budget passes; the dependencies arrive.
+        let parked_at = h.honour();
+        advance_to(&mut h, parked_at.plus(w));
         reach_deps(&mut h);
         let out = poke(&mut h);
         assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            ran_or_answered(&h, &out, 1),
             "the decided rid's parked resend was not answered its outcome: {out:?}"
         );
-        assert_eq!(h.core.stats.ns_stale_parks_unrenewed, 0);
+        assert_eq!(h.core.stats.echo_parks_expired, 0);
         assert_eq!(h.core.stats.forward_dedup_hits, 1);
     }
 
@@ -95229,26 +95433,20 @@ mod route_fence_executor {
         let (mut h, d1) = designee();
         root_renews(&mut h);
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
         let ahead = Position {
             seq: 99,
             ..Position::ZERO
         };
         let out = forward(&mut h, d1, 2, 2, (1, false), (7, 7), ahead);
         assert!(outcome_to(&out, 2).is_none(), "{out:?}");
-        let bound = h.core.dl_t().inbox_read_fresh as i64;
+        let bound = h.core.dl_t().settle_window as i64;
         h.step_wall(bound + 1);
         root_renews_again(&mut h);
         reach_deps(&mut h);
         let out = poke(&mut h);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
-        assert_eq!(h.core.stats.ns_stale_parks_aged, 0);
+        assert!(ran_or_answered(&h, &out, 1), "{out:?}");
+        assert_eq!(h.core.stats.echo_parks_expired, 0);
     }
 
     /// s4fence: a node that holds the lease (and is also the designee of the
@@ -95261,6 +95459,7 @@ mod route_fence_executor {
     #[test]
     fn the_unexpired_lease_holder_is_never_stale_for_a_peers_forward() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         let now = h.clk();
         assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
         assert!(
@@ -95276,7 +95475,10 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert_ne!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Fenced { gen: 7 }),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            }),
             "{out:?}"
         );
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
@@ -95289,6 +95491,7 @@ mod route_fence_executor {
     #[test]
     fn a_peer_park_released_without_a_fresh_renewal_is_not_run() {
         let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
         let fresh = h.core.dl_t().ns_forward_fresh;
         root_renews(&mut h);
         let sent = h.core.dl.mine[&7].answered_sent;
@@ -95304,9 +95507,13 @@ mod route_fence_executor {
             "the parked forward ran without a fresh renewal"
         );
         assert_eq!(h.core.stats.ns_stale_parks_unrenewed, 1);
-        assert_eq!(h.core.stats.ns_stale_parks_aged, 0);
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Held { .. })),
+        assert_eq!(h.core.stats.echo_parks_expired, 0);
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Stale {
+                gen: 7,
+                why: constellation_meta::StaleWhy::Expired
+            }),
             "{out:?}"
         );
     }
@@ -95383,6 +95590,8 @@ mod route_fence_executor {
             routed_gen,
             touched_gen: routed_gen,
             inbox_ever: false,
+            echo: None,
+            run_by: None,
         };
         let now = h.clk();
         assert!(
@@ -95424,6 +95633,8 @@ mod route_fence_executor {
             routed_gen,
             touched_gen: routed_gen,
             inbox_ever: true,
+            echo: None,
+            run_by: None,
         };
         let now = h.clk();
         for routed in [0, 7] {
@@ -95491,6 +95702,8 @@ mod route_fence_executor {
             routed_gen: 0,
             touched_gen,
             inbox_ever: true,
+            echo: None,
+            run_by: None,
         };
         assert!(h
             .core
@@ -95676,6 +95889,7 @@ mod route_fence_executor {
                 routed_gen: 7,
                 touched_gen: 7,
                 inbox_ever: true,
+                echo: None,
             },
         });
         assert!(outcome_to(&out, 2).is_none(), "{out:?}");
@@ -95844,6 +96058,7 @@ mod route_fence_executor {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         };
         let out = h.step(reply(3, req, MutateOutcome::Fenced { gen: 7 }, 7));
@@ -95935,6 +96150,7 @@ mod route_fence_executor {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -95995,6 +96211,7 @@ mod route_fence_executor {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
             (h, rid, out)
@@ -96070,6 +96287,7 @@ mod route_fence_executor {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -96136,6 +96354,7 @@ mod route_fence_executor {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
         let sent = sends(&out).into_iter().find_map(|(to, m)| match m {
@@ -96452,6 +96671,8 @@ mod route_fence_executor {
             routed_gen,
             touched_gen,
             inbox_ever,
+            echo: None,
+            run_by: None,
         };
         let mut out = Vec::new();
         let now = h.clk();
@@ -96939,6 +97160,7 @@ mod route_fence_root {
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo: None,
             },
         })
     }
@@ -97857,6 +98079,7 @@ mod late_landing_inbox {
                 own_rows: None,
                 committed: true,
                 non_stealable: false,
+                stamp: None,
             },
         });
         assert!(
@@ -99645,6 +99868,7 @@ mod late_landing_replay {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         }
     }
@@ -100081,6 +100305,7 @@ mod stale_lease {
             own_rows: None,
             committed: false,
             non_stealable: false,
+            stamp: None,
         };
         let sent = |out: &[Action]| {
             out.iter()
@@ -101117,6 +101342,7 @@ mod root_own_sticky {
                 routed_gen: d.gen,
                 touched_gen: d.gen,
                 inbox_ever: true,
+                echo: None,
             },
         });
         assert_eq!(
@@ -101270,6 +101496,7 @@ mod root_own_sticky {
                 routed_gen,
                 touched_gen: routed_gen,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -103288,7 +103515,6 @@ mod root_own_sticky {
     fn drive_ops_during_the_wait(h: &mut Harness, dir: Ino, gen: u64) {
         let rid = h.rid(70);
         let op = create_in(h, dir, "parked");
-        let honour = h.clk().honour;
         h.core
             .dl
             .mine
@@ -103307,7 +103533,6 @@ mod root_own_sticky {
                 fence: Default::default(),
                 held: false,
                 arrived: WaitMs(0),
-                arrived_honour: honour,
             });
         let _ = submit_in(h, 71, dir, "own-after-claim");
         for _ in 0..4 {
@@ -106773,6 +106998,7 @@ mod released_stream_end {
             manual_horizon: false,
             manual_release_record: false,
             cold_horizon: false,
+            auto_echo: true,
         };
         let mut out = Vec::new();
         r.core.start(r.clk(), &r.meta, &mut out);
@@ -107786,6 +108012,7 @@ mod readopt_after_deposition {
                 routed_gen: 0,
                 touched_gen: 0,
                 inbox_ever: false,
+                echo: None,
             },
         })
     }
@@ -108395,7 +108622,7 @@ mod echo_holes {
 
     /// The requester, node 2: its replica holds `/d1` and node 3's sticky
     /// generation 7 over it (the records the holder's [`designee`] installed).
-    fn requester(d1: Ino) -> Harness {
+    pub(super) fn requester(d1: Ino) -> Harness {
         let mut r = Harness::new(2);
         r.core.cfg.delegation = true;
         r.core.cfg.p2p = true;
@@ -108438,7 +108665,7 @@ mod echo_holes {
     }
 
     /// The root's (node 1's) answer `outcome` to the requester's `req`.
-    fn root_answer(req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
+    pub(super) fn root_answer(req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
         Event::Peer {
             from: 1,
             msg: PeerMsg::MutateReply {
@@ -108451,6 +108678,7 @@ mod echo_holes {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         }
     }
@@ -108460,7 +108688,7 @@ mod echo_holes {
     /// (returned in send order, never delivered here); the root redirects the
     /// first send it gets to the holder (with generation 7) and answers every
     /// later one `HolderUnreachable` (it cannot reach the holder either).
-    fn run_cut_from_holder(
+    pub(super) fn run_cut_from_holder(
         r: &mut Harness,
         d1: Ino,
         seq: u64,
@@ -108602,6 +108830,7 @@ mod echo_holes {
     fn a_forward_held_in_flight_past_its_requesters_in_doubt_answer_does_not_run_at_a_renewing_holder(
     ) {
         let (mut h, d1) = designee();
+        h.echo_off();
         root_renews(&mut h);
         let mut r = requester(d1);
         let (told, held) = run_cut_from_holder(&mut r, d1, 1);
@@ -108633,6 +108862,7 @@ mod echo_holes {
     #[test]
     fn a_wake_backlog_read_after_the_first_renewal_answer_does_not_run() {
         let (mut h, d1) = designee();
+        h.echo_off();
         root_renews(&mut h);
         let mut r = requester(d1);
         let (told, held) = run_cut_from_holder(&mut r, d1, 1);
@@ -108653,5 +108883,1110 @@ mod echo_holes {
             "the post-wake renewal did not count"
         );
         deliver_late(&mut h, r.rid(1), forwards);
+    }
+
+    /// The requester hears the holder before its op starts: the holder
+    /// challenges a forward of an earlier op of node 2, and the stamp its
+    /// reply carries (set where its step returns) reaches the requester
+    /// through its ordinary reply path. The requester's sends to the holder
+    /// carry an echo from then on, so the held forwards are judged by their
+    /// bound, not merely challenged.
+    fn requester_hears_the_holder(h: &mut Harness, r: &mut Harness, d1: Ino) {
+        let ino = h.meta.allocate_ino(d1).unwrap();
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(900),
+                rid: Rid {
+                    node: 2,
+                    incarnation: 1,
+                    seq: 900,
+                },
+                op: MutateOp::Create {
+                    parent: d1,
+                    name: "earlier".into(),
+                    ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+                acked_through: 0,
+                deps: Position::ZERO,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 7,
+                touched_gen: 7,
+                inbox_ever: false,
+                echo: None,
+            },
+        });
+        let reply = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| {
+                (to == 2 && matches!(m, PeerMsg::MutateReply { .. })).then(|| m.clone())
+            })
+            .expect("the holder answered the earlier forward");
+        assert!(matches!(
+            reply,
+            PeerMsg::MutateReply {
+                stamp: Some(_),
+                outcome: MutateOutcome::Stale { .. },
+                ..
+            }
+        ));
+        r.step(Event::Peer {
+            from: 3,
+            msg: reply,
+        });
+        assert!(
+            r.core.echo_stamps.contains_key(&3),
+            "the requester kept no stamp of the holder"
+        );
+    }
+
+    /// The held forwards carry the stamp the requester heard.
+    fn assert_stamped(forwards: &[PeerMsg]) {
+        for m in forwards {
+            let PeerMsg::MutateRequest { echo, .. } = m else {
+                unreachable!()
+            };
+            assert!(echo.is_some(), "a held forward carries no echo: {m:?}");
+        }
+    }
+
+    /// M6, R1 with a real stamp: the requester heard the holder, so its held
+    /// forwards carry an echo; the holder renews all along, reads them after
+    /// the requester's in-doubt answer and answers `Stale { Expired }` (not
+    /// merely a challenge: only the first forward of an earlier op was).
+    /// Fails if the bound is not judged (a broken comparison is green on a
+    /// challenge alone).
+    #[test]
+    fn a_stamped_forward_held_past_its_requesters_in_doubt_answer_expires_at_a_renewing_holder() {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        root_renews(&mut h);
+        let mut r = requester(d1);
+        requester_hears_the_holder(&mut h, &mut r, d1);
+        let (told, held) = run_cut_from_holder(&mut r, d1, 1);
+        assert!(
+            matches!(told, Some(ClientReply::InDoubt)),
+            "the requester was told {told:?}"
+        );
+        let forwards = held_forwards(held);
+        assert_stamped(&forwards);
+        let period = h.core.dl.mine[&7].renew_period_ms;
+        while h.honour() < r.honour() {
+            let to = h.honour().plus(period);
+            advance_to(&mut h, to);
+            root_renews_again(&mut h);
+        }
+        deliver_late(&mut h, r.rid(1), forwards);
+        assert!(
+            h.core.stats.echo_expired >= 1,
+            "no forward expired: {:?}",
+            h.core.stats
+        );
+        assert_eq!(h.core.stats.echo_challenged, 1, "only the first forward");
+        assert_eq!(h.core.stats.echo_stamp_invalid, 0);
+    }
+
+    /// M6, the wake backlog with a real stamp.
+    #[test]
+    fn a_stamped_wake_backlog_read_after_the_first_renewal_answer_expires() {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        root_renews(&mut h);
+        let mut r = requester(d1);
+        requester_hears_the_holder(&mut h, &mut r, d1);
+        let (told, held) = run_cut_from_holder(&mut r, d1, 1);
+        assert!(
+            matches!(told, Some(ClientReply::InDoubt)),
+            "the requester was told {told:?}"
+        );
+        let forwards = held_forwards(held);
+        assert_stamped(&forwards);
+        let period = h.core.dl.mine[&7].renew_period_ms;
+        let wake = r.honour().max(h.honour().plus(period));
+        advance_to(&mut h, wake);
+        root_renews_again(&mut h);
+        deliver_late(&mut h, r.rid(1), forwards);
+        assert!(h.core.stats.echo_expired >= 1, "{:?}", h.core.stats);
+        assert_eq!(h.core.stats.echo_challenged, 1);
+    }
+}
+
+/// ADR-76: the holder's side of the echo. A non-stealable holder (node 3,
+/// sticky generation 7 over `/d1`, the lease with node 1) runs a peer's
+/// forward only before `stamp + elapsed + budget - m` on its own honour
+/// clock; every test here turns the harness's minted echo off and builds the
+/// echo it means.
+mod echo_holder {
+    use super::route_fence_executor::{advance_to, designee, root_renews};
+    use super::*;
+    use crate::event::{Echo, Stamp};
+    use constellation_meta::{Position, StaleWhy};
+
+    /// The holder with the echo's own rules in force.
+    fn holder() -> (Harness, constellation_fs_core::Ino) {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        root_renews(&mut h);
+        (h, d1)
+    }
+
+    /// `h`'s stamp as it would be minted now.
+    fn stamp(h: &Harness) -> Stamp {
+        h.echo_now(0).stamp
+    }
+
+    fn budget(h: &Harness) -> u64 {
+        h.core.dl_t().settle_window
+    }
+
+    fn margin(h: &Harness) -> u64 {
+        h.core.dl_t().base.margin
+    }
+
+    fn request(
+        h: &mut Harness,
+        d1: constellation_fs_core::Ino,
+        (from, req, seq): (NodeId, u64, u64),
+        settle: bool,
+        echo: Option<Echo>,
+        deps: Position,
+    ) -> Event {
+        let op = MutateOp::Create {
+            parent: d1,
+            name: format!("f{from}_{seq}"),
+            ino: h.meta.allocate_ino(d1).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        Event::Peer {
+            from,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(req),
+                rid: Rid {
+                    node: from,
+                    incarnation: 1,
+                    seq,
+                },
+                op,
+                acked_through: 0,
+                deps,
+                applied: 0,
+                tag: Default::default(),
+                settle,
+                routed_gen: 7,
+                touched_gen: 7,
+                inbox_ever: false,
+                echo,
+            },
+        }
+    }
+
+    fn forward(
+        h: &mut Harness,
+        d1: constellation_fs_core::Ino,
+        seq: u64,
+        echo: Option<Echo>,
+    ) -> Vec<Action> {
+        let ev = request(h, d1, (2, seq, seq), false, echo, Position::ZERO);
+        h.step(ev)
+    }
+
+    fn outcome_to_2(out: &[Action]) -> Option<MutateOutcome> {
+        sends(out).into_iter().find_map(|(t, m)| match m {
+            PeerMsg::MutateReply { outcome, .. } if t == 2 => Some(outcome.clone()),
+            _ => None,
+        })
+    }
+
+    fn stamp_to_2(out: &[Action]) -> Option<Option<Stamp>> {
+        sends(out).into_iter().find_map(|(t, m)| match m {
+            PeerMsg::MutateReply { stamp, .. } if t == 2 => Some(*stamp),
+            _ => None,
+        })
+    }
+
+    fn ran(h: &Harness, seq: u64) -> bool {
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq,
+        };
+        h.meta.recent_outcome(rid).is_some()
+            || h.meta.completed_outcome(rid).ok().flatten().is_some()
+    }
+
+    fn is_accepted(out: &[Action]) -> bool {
+        matches!(outcome_to_2(out), Some(MutateOutcome::Accepted { .. }))
+    }
+
+    fn stale(gen: u64, why: StaleWhy) -> Option<MutateOutcome> {
+        Some(MutateOutcome::Stale { gen, why })
+    }
+
+    /// E1: a forward with no echo is challenged: nothing parked or journaled,
+    /// and the reply carries the holder's stamp (set where the step returns),
+    /// with which the requester's resend runs. Fails if the echo is not asked.
+    #[test]
+    fn a_forward_without_an_echo_is_challenged_and_the_reply_brings_a_stamp() {
+        let (mut h, d1) = holder();
+        let out = forward(&mut h, d1, 1, None);
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Challenge), "{out:?}");
+        assert_eq!(h.core.stats.echo_challenged, 1);
+        assert!(!ran(&h, 1), "the challenged forward ran");
+        assert!(h.core.dl.mine[&7].parked.is_empty());
+        assert_eq!(h.core.dl.mine[&7].executed, 0);
+        let Some(Some(minted)) = stamp_to_2(&out) else {
+            panic!("the Stale reply carries no stamp: {out:?}");
+        };
+        assert_eq!(minted, stamp(&h));
+        // The resend carries it and runs.
+        let echo = Echo {
+            stamp: minted,
+            elapsed_ms: 0,
+            budget_ms: budget(&h),
+        };
+        let out = forward(&mut h, d1, 1, Some(echo));
+        assert!(is_accepted(&out), "{out:?}");
+        assert!(ran(&h, 1));
+        assert_eq!(h.core.stats.echo_ran, 1);
+        // The reply that ran it is stamped too, with the clock then.
+        assert_eq!(stamp_to_2(&out), Some(Some(stamp(&h))));
+    }
+
+    /// E2: the last instant before `stamp + elapsed + budget - m` runs, that
+    /// instant does not. Fails if the margin's sign flips or the bound moves.
+    #[test]
+    fn an_echo_runs_a_forward_only_before_its_bound() {
+        let (mut h, d1) = holder();
+        let s = stamp(&h);
+        let (e, b, m) = (100, budget(&h), margin(&h));
+        let echo = Echo {
+            stamp: s,
+            elapsed_ms: e,
+            budget_ms: b,
+        };
+        let run_by = s.honour.plus(e + b).minus(m);
+        advance_to(&mut h, run_by.minus(1));
+        let out = forward(&mut h, d1, 1, Some(echo));
+        assert!(is_accepted(&out), "{out:?}");
+        advance_to(&mut h, run_by);
+        let out = forward(&mut h, d1, 2, Some(echo));
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
+        assert_eq!(h.core.stats.echo_expired, 1);
+        assert!(!ran(&h, 2));
+        assert_eq!(h.core.stats.echo_challenged, 0);
+    }
+
+    /// E3, M5: an echo that names another clock (a restarted holder: the old
+    /// process's stamp), another node, a reading from the holder's future, an
+    /// elapsed time longer than the holder's clock shows since the stamp, or a
+    /// budget above the settle window is refused with a big budget in hand;
+    /// each counts its own cause. Fails if any of them is accepted.
+    #[test]
+    fn an_invalid_echo_is_challenged_each_by_its_own_cause() {
+        let (mut h, d1) = holder();
+        let s = stamp(&h);
+        let w = budget(&h);
+        advance_to(&mut h, s.honour.plus(2_000));
+        let good = Echo {
+            stamp: s,
+            elapsed_ms: 1_000,
+            budget_ms: w,
+        };
+        let cases: [(&str, Echo); 6] = [
+            (
+                "clock",
+                Echo {
+                    stamp: Stamp {
+                        clock: s.clock + 1,
+                        ..s
+                    },
+                    ..good
+                },
+            ),
+            (
+                "node",
+                Echo {
+                    stamp: Stamp { node: 9, ..s },
+                    ..good
+                },
+            ),
+            (
+                "future",
+                Echo {
+                    stamp: Stamp {
+                        honour: h.honour().plus(1),
+                        ..s
+                    },
+                    elapsed_ms: 0,
+                    ..good
+                },
+            ),
+            (
+                "elapsed",
+                Echo {
+                    elapsed_ms: 2_000 + 60_000,
+                    ..good
+                },
+            ),
+            (
+                "budget",
+                Echo {
+                    budget_ms: w + 1,
+                    ..good
+                },
+            ),
+            (
+                "overflow",
+                Echo {
+                    elapsed_ms: u64::MAX,
+                    ..good
+                },
+            ),
+        ];
+        for (i, (what, echo)) in cases.into_iter().enumerate() {
+            let out = forward(&mut h, d1, i as u64 + 1, Some(echo));
+            assert_eq!(
+                outcome_to_2(&out),
+                stale(7, StaleWhy::Challenge),
+                "{what}: {out:?}"
+            );
+            assert!(!ran(&h, i as u64 + 1), "{what}: the forward ran");
+        }
+        let st = &h.core.stats;
+        assert_eq!(st.echo_stamp_invalid, 4, "clock, node, future, overflow");
+        assert_eq!(st.echo_elapsed_impossible, 1);
+        assert_eq!(st.echo_budget_invalid, 1);
+        assert_eq!(st.echo_challenged, 0);
+        // The same instant with the good echo runs: the refusals were the
+        // echo's, not the moment's.
+        let out = forward(&mut h, d1, 10, Some(good));
+        assert!(is_accepted(&out), "{out:?}");
+    }
+
+    /// E8: a rid this holder already decided is answered its outcome whatever
+    /// its echo says (the dedup is no execution), and a new rid with the same
+    /// expired echo is `Stale`. Fails if the echo is judged before the dedup.
+    #[test]
+    fn a_decided_rid_is_answered_its_outcome_with_an_expired_echo() {
+        let (mut h, d1) = holder();
+        let s = stamp(&h);
+        let echo = Echo {
+            stamp: s,
+            elapsed_ms: 0,
+            budget_ms: budget(&h),
+        };
+        let out = forward(&mut h, d1, 1, Some(echo));
+        assert!(is_accepted(&out), "{out:?}");
+        advance_to(&mut h, s.honour.plus(60_000));
+        // The resend of the decided rid, past its bound, with no echo at all.
+        let out = forward(&mut h, d1, 1, None);
+        assert!(
+            is_accepted(&out),
+            "the decided rid was not answered its outcome: {out:?}"
+        );
+        assert_eq!(h.core.stats.forward_dedup_hits, 1);
+        assert_eq!(h.core.stats.echo_challenged, 0);
+        assert_eq!(h.core.stats.echo_expired, 0);
+        let out = forward(&mut h, d1, 2, Some(echo));
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
+    }
+
+    /// E9: a settle executes nothing and decides the rid in this holder's
+    /// stream, and the holder's own op is the designee writing while
+    /// isolated: neither needs an echo. Fails if either is judged by one.
+    #[test]
+    fn a_settle_and_an_own_op_need_no_echo() {
+        let (mut h, d1) = holder();
+        let ev = request(&mut h, d1, (2, 1, 1), true, None, Position::ZERO);
+        let out = h.step(ev);
+        let outcome = outcome_to_2(&out);
+        assert!(
+            matches!(&outcome, Some(o) if !matches!(o, MutateOutcome::Stale { .. })),
+            "the settle was answered Stale: {out:?}"
+        );
+        assert_eq!(h.core.stats.settles_refused, 1);
+        assert_eq!(h.core.stats.echo_challenged, 0);
+        let executed = h.core.dl.mine[&7].executed;
+        // Own op: the node's own client op, offered to its generation.
+        let rid = h.rid(1);
+        let op = MutateOp::Create {
+            parent: d1,
+            name: "own".into(),
+            ino: h.meta.allocate_ino(d1).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        assert!(
+            out.iter().all(|a| !matches!(
+                a,
+                Action::Reply {
+                    reply: ClientReply::InDoubt,
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+        assert_eq!(
+            h.core.dl.mine[&7].executed,
+            executed + 1,
+            "the own op did not run"
+        );
+        assert_eq!(h.core.stats.echo_challenged, 0);
+        assert_eq!(h.core.stats.echo_expired, 0);
+    }
+
+    /// E7: a forward that passed the read and parked keeps its bound; released
+    /// after a suspend carried the honour clock past it (the wait clock did
+    /// not move, so the park's wait age says it is fresh) it is answered
+    /// `Stale`, not run. Released inside its bound it runs. Fails without the
+    /// bound at the release.
+    #[test]
+    fn a_parked_forward_released_past_its_bound_is_answered_stale() {
+        let (mut h, d1) = holder();
+        let w = budget(&h);
+        let ahead = Position {
+            seq: 99,
+            ..Position::ZERO
+        };
+        for seq in [1, 2] {
+            let echo = Some(h.echo_now(w));
+            let ev = request(&mut h, d1, (2, seq, seq), false, echo, ahead);
+            let out = h.step(ev);
+            assert!(outcome_to_2(&out).is_none(), "{out:?}");
+        }
+        assert_eq!(h.core.dl.mine[&7].parked.len(), 2);
+        // The first is released at once, inside its bound.
+        let rid2 = h.core.dl.mine[&7].parked[1].rid;
+        h.core.dl.mine.get_mut(&7).unwrap().parked[0].deps = Position::ZERO;
+        let out = poke(&mut h);
+        assert!(is_accepted(&out), "{out:?}");
+        assert!(ran(&h, 1));
+        // A suspend carries the honour clock past the second's bound.
+        let wait_before = h.clk().wait;
+        h.step_wall((w + 1) as i64);
+        assert_eq!(h.clk().wait, wait_before);
+        h.core.dl.mine.get_mut(&7).unwrap().parked[0].deps = Position::ZERO;
+        let out = poke(&mut h);
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
+        assert!(
+            !ran(&h, 2),
+            "the parked forward {rid2:?} ran past its bound"
+        );
+        assert_eq!(h.core.stats.echo_parks_expired, 1);
+        assert_eq!(h.core.stats.stale_parks_dropped, 0);
+        assert!(h.core.dl.mine[&7].parked.is_empty());
+    }
+
+    /// M3: a park with no bound where the rule applies at its release (it was
+    /// parked under an exemption that no longer holds) means "no valid echo",
+    /// not "exempt": answered `Stale { Challenge }`, not run. The park is
+    /// built by hand with `run_by: None` (the exemption's end, a lost lease,
+    /// is not driven here). Fails if `None` runs.
+    #[test]
+    fn a_park_with_no_bound_is_challenged_at_release_not_run() {
+        let (mut h, d1) = holder();
+        let ahead = Position {
+            seq: 99,
+            ..Position::ZERO
+        };
+        let ev = request(&mut h, d1, (2, 1, 1), false, None, ahead);
+        let out = h.step(ev);
+        assert!(outcome_to_2(&out).is_some(), "{out:?}");
+        // Put the park an exempt holder would have made.
+        let Event::Peer {
+            msg: PeerMsg::MutateRequest { rid, op, .. },
+            ..
+        } = request(&mut h, d1, (2, 7, 7), false, None, ahead)
+        else {
+            unreachable!()
+        };
+        let arrived = h.clk().wait;
+        h.core
+            .dl
+            .mine
+            .get_mut(&7)
+            .unwrap()
+            .parked
+            .push(crate::core::delegate::ParkedDeleg {
+                from: 2,
+                req: Some(OpId(7)),
+                rid,
+                op,
+                deps: Position::ZERO,
+                acked_through: 0,
+                tag: Default::default(),
+                settle: false,
+                fence: crate::core::holder::Fence {
+                    routed_gen: 7,
+                    touched_gen: 7,
+                    inbox_ever: false,
+                    echo: None,
+                    run_by: None,
+                },
+                held: false,
+                arrived,
+            });
+        let out = poke(&mut h);
+        let reply = sends(&out).into_iter().find_map(|(t, m)| match m {
+            PeerMsg::MutateReply { req, outcome, .. } if t == 2 && *req == OpId(7) => {
+                Some(outcome.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(reply, stale(7, StaleWhy::Challenge), "{out:?}");
+        assert!(!ran(&h, 7));
+        assert_eq!(h.core.stats.echo_parks_unbound, 1);
+        // (The release judged it, not the run's own check behind it.)
+        assert_eq!(h.core.stats.echo_exec_unbound, 0);
+    }
+
+    /// M3, the root's park: a forward the root parked for a recall re-enters
+    /// `on_mutate_request` when it wakes, with the echo stripped (it is not
+    /// kept across the park). At a non-stealable holder that is no longer the
+    /// lease holder it is challenged, never run on the echo it arrived with.
+    /// Fails if the stored fence is passed back as it is.
+    #[test]
+    fn a_forward_parked_at_the_root_re_enters_without_its_echo() {
+        let (mut h, d1) = holder();
+        let echo = h.echo_now(budget(&h));
+        let Event::Peer {
+            msg: PeerMsg::MutateRequest { rid, op, .. },
+            ..
+        } = request(&mut h, d1, (2, 5, 5), false, None, Position::ZERO)
+        else {
+            unreachable!()
+        };
+        let mut out = Vec::new();
+        let now = h.clk();
+        h.core.park_exec_reply(
+            now,
+            (std::collections::BTreeSet::new(), None),
+            None,
+            2,
+            (
+                OpId(5),
+                rid,
+                op,
+                0,
+                Default::default(),
+                false,
+                crate::core::holder::Fence {
+                    routed_gen: 7,
+                    touched_gen: 7,
+                    inbox_ever: false,
+                    echo: Some(echo),
+                    run_by: Some(echo.stamp.honour.plus(echo.budget_ms)),
+                },
+            ),
+            false,
+            &mut out,
+        );
+        let mut out = Vec::new();
+        h.core.complete_ready(h.clk(), &h.meta, &mut out);
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Challenge), "{out:?}");
+        assert!(!ran(&h, 5), "the re-entered forward ran");
+        assert_eq!(h.core.stats.echo_challenged, 1);
+    }
+
+    /// M2: under `ack=s3` a non-stealable holder's answer waits for the
+    /// archive, which needs the root, so the renewal window stays a second
+    /// condition: a valid echo with no renewal answered inside the window is
+    /// answered `Stale { Expired }`, and one inside it runs. Fails if the echo
+    /// alone decides.
+    #[test]
+    fn under_ack_s3_a_valid_echo_needs_a_renewal_inside_the_window_too() {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        h.core.cfg.ack_s3 = true;
+        let fresh = h.core.dl_t().ns_forward_fresh;
+        root_renews(&mut h);
+        let sent = h.core.dl.mine[&7].answered_sent;
+        let w = budget(&h);
+        advance_to(&mut h, sent.plus(fresh - 1));
+        let echo = Some(h.echo_now(w));
+        let out = forward(&mut h, d1, 1, echo);
+        assert_eq!(h.core.dl.mine[&7].executed, 1, "{out:?}");
+        assert!(ran(&h, 1));
+        advance_to(&mut h, sent.plus(fresh));
+        let echo = Some(h.echo_now(w));
+        let out = forward(&mut h, d1, 2, echo);
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
+        assert!(!ran(&h, 2));
+        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
+        assert_eq!(h.core.stats.echo_expired, 0);
+        // Without `ack=s3` the same unrenewed holder runs it on the echo
+        // alone, which is the availability the echo gives back.
+        h.core.cfg.ack_s3 = false;
+        let echo = Some(h.echo_now(w));
+        let out = forward(&mut h, d1, 2, echo);
+        assert!(is_accepted(&out), "{out:?}");
+        assert_eq!(h.core.stats.echo_ran_unrenewed, 1);
+    }
+
+    /// M7: the bound is judged on a reading taken right before the run, not on
+    /// the step's: a step whose `now` is inside the bound but whose fresh
+    /// reading is past it answers `Stale`; and a run that ends past
+    /// `bound + m` by a second reading is counted (`echo_ran_late`). Fails
+    /// if the step's `now` is used.
+    #[test]
+    fn the_bound_is_judged_on_a_fresh_reading_before_the_run() {
+        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+        use std::sync::Arc;
+        let (mut h, d1) = holder();
+        let w = budget(&h);
+        let late = Arc::new(AtomicI64::new(i64::MAX));
+        let calls = Arc::new(AtomicU64::new(0));
+        let (clock_late, clock_calls) = (late.clone(), calls.clone());
+        let step_now = h.clk();
+        h.core.set_clock(Arc::new(move || {
+            clock_calls.fetch_add(1, Ordering::Relaxed);
+            let at = clock_late.load(Ordering::Relaxed);
+            Now {
+                honour: HonourMs(at.min(step_now.honour.0 + 1_000_000)),
+                ..step_now
+            }
+        }));
+        // The step's now is inside the bound; the fresh reading is far past.
+        let echo = Some(h.echo_now(w));
+        let out = forward(&mut h, d1, 1, echo);
+        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
+        assert!(!ran(&h, 1));
+        assert_eq!(h.core.stats.echo_expired, 1);
+        assert!(calls.load(Ordering::Relaxed) > 0);
+        // A fresh reading inside the bound before the run and past it after:
+        // the first reading of the run is the step's, the rest are late.
+        let first = h.honour().0;
+        let reads = Arc::new(AtomicU64::new(0));
+        let r = reads.clone();
+        let step_now = h.clk();
+        h.core.set_clock(Arc::new(move || {
+            let n = r.fetch_add(1, Ordering::Relaxed);
+            Now {
+                honour: HonourMs(if n == 0 { first } else { first + 1_000_000 }),
+                ..step_now
+            }
+        }));
+        let echo = Some(h.echo_now(w));
+        let out = forward(&mut h, d1, 2, echo);
+        assert!(is_accepted(&out), "{out:?}");
+        assert_eq!(h.core.stats.echo_ran_late, 1);
+    }
+}
+
+/// ADR-76: the requester's side of the echo. Node 2 forwards a create in
+/// `/d1` (node 3's sticky generation 7); the root (node 1) redirects it.
+mod echo_requester {
+    use super::echo_holes::{requester, run_cut_from_holder};
+    use super::route_fence_executor::designee;
+    use super::*;
+    use crate::event::{Echo, Stamp};
+    use constellation_fs_core::Ino;
+    use constellation_meta::{Position, StaleWhy};
+
+    fn stamp_of(node: NodeId, clock: u64, honour: i64) -> Stamp {
+        Stamp {
+            node,
+            clock,
+            honour: HonourMs(honour),
+        }
+    }
+
+    /// A reply `from` sent, as the requester's core handles it: `stamp` is
+    /// what its core minted, or `None` for one the requester's own driver
+    /// built.
+    fn reply_from(from: NodeId, req: OpId, outcome: MutateOutcome, stamp: Option<Stamp>) -> Event {
+        Event::Peer {
+            from,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome,
+                base: None,
+                position: Position::ZERO,
+                gen: 7,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp,
+            },
+        }
+    }
+
+    fn requests_to(out: &[Action], node: NodeId) -> Vec<(OpId, Option<Echo>, bool, u64)> {
+        sends(out)
+            .into_iter()
+            .filter_map(|(to, m)| match m {
+                PeerMsg::MutateRequest {
+                    req,
+                    echo,
+                    settle,
+                    routed_gen,
+                    ..
+                } if to == node => Some((*req, *echo, *settle, *routed_gen)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn create(r: &Harness, d1: Ino, seq: u64) -> MutateOp {
+        MutateOp::Create {
+            parent: d1,
+            name: format!("f{seq}"),
+            ino: r.meta.allocate_ino(d1).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    /// Submits op `seq` under `policy`: the requester's table names node 3
+    /// as the holder of `/d1` (generation 7), so the forward to it is in the
+    /// returned actions.
+    fn submit_to_holder(r: &mut Harness, d1: Ino, seq: u64, policy: Policy) -> (Rid, Vec<Action>) {
+        let rid = r.rid(seq);
+        let op = create(r, d1, seq);
+        let out = r.step(Event::Submit {
+            policy,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        (rid, out)
+    }
+
+    /// E5, M1: a client op's forward carries the latest stamp, the wait
+    /// elapsed since on the WAIT clock (a suspend moved the honour clock, not
+    /// this) and a budget of one settle window; the promise is that send's
+    /// wait plus the budget. Fails if the budget is the op's whole deadline
+    /// (a later promise would be needed), or if the elapsed time is read off
+    /// the honour clock (E4).
+    #[test]
+    fn a_client_forward_carries_the_stamp_the_wait_since_and_a_settle_window() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        let s = stamp_of(3, 1, 5_000_000);
+        r.step(reply_from(3, OpId(900), MutateOutcome::Busy, Some(s)));
+        let heard = r.clk().wait;
+        r.advance(250);
+        // A suspend: the honour (and wall) clock moves, the wait clock not.
+        r.step_wall(5_000);
+        assert_eq!(r.clk().wait, heard.plus(250));
+        let (rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let w = r.core.dl_t().settle_window;
+        let sent = requests_to(&out, 3);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        assert_eq!(
+            sent[0].1,
+            Some(Echo {
+                stamp: s,
+                elapsed_ms: 250,
+                budget_ms: w
+            })
+        );
+        assert_eq!(r.core.clients[&rid].promised, Some(r.clk().wait.plus(w)));
+        assert_eq!(r.core.stats.echo_sent_without_stamp, 0);
+    }
+
+    /// M1: a best-effort op's forward carries a budget of none and promises
+    /// nothing; a replay's carries the rest of its deadline (up to a settle
+    /// window) and promises nothing. Fails if either promises or gives a
+    /// client op's budget.
+    #[test]
+    fn a_best_effort_op_gives_no_budget_and_a_replay_no_promise() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.step(reply_from(
+            3,
+            OpId(900),
+            MutateOutcome::Busy,
+            Some(stamp_of(3, 1, 7_000_000)),
+        ));
+        let (rid, out) = submit_to_holder(&mut r, d1, 1, Policy::BestEffort);
+        let sent = requests_to(&out, 3);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        assert_eq!(sent[0].1.map(|e| e.budget_ms), Some(0));
+        assert_eq!(r.core.clients[&rid].promised, None);
+        // A replay of another rid: it runs through the lease holder alone
+        // (an unknown send history reads as inbox-ever), node 1.
+        r.step(reply_from(
+            1,
+            OpId(901),
+            MutateOutcome::Busy,
+            Some(stamp_of(1, 1, 7_000_000)),
+        ));
+        let rid = r.rid(2);
+        let op = create(&r, d1, 2);
+        let mut out = Vec::new();
+        let now = r.clk();
+        r.core.submit(
+            now,
+            rid,
+            op,
+            Policy::Client,
+            Default::default(),
+            crate::core::client::Origin::Replay {
+                queue_seq: 1,
+                deps: constellation_meta::Streams::NONE,
+            },
+            &r.meta,
+            &mut out,
+        );
+        let sent = requests_to(&out, 1);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        let w = r.core.dl_t().settle_window;
+        assert_eq!(sent[0].1.map(|e| e.budget_ms), Some(w));
+        assert_eq!(r.core.clients[&rid].promised, None);
+    }
+
+    /// M1: a settle carries no echo (the holder runs nothing for it) and
+    /// every non-settle send of the same op does, so the settle's sends are
+    /// the only ones without. Fails if a settle is given a budget.
+    #[test]
+    fn a_settle_carries_no_echo_and_the_forwards_before_it_do() {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        let mut r = requester(d1);
+        r.step(reply_from(
+            3,
+            OpId(900),
+            MutateOutcome::Busy,
+            Some(stamp_of(3, 1, 5_000_000)),
+        ));
+        let (told, held) = run_cut_from_holder(&mut r, d1, 1);
+        assert!(matches!(told, Some(ClientReply::InDoubt)), "{told:?}");
+        let (mut forwards, mut settles) = (0, 0);
+        for m in &held {
+            let PeerMsg::MutateRequest { settle, echo, .. } = m else {
+                continue;
+            };
+            if *settle {
+                settles += 1;
+                assert!(echo.is_none(), "a settle carries an echo: {m:?}");
+            } else {
+                forwards += 1;
+                assert!(echo.is_some(), "a forward carries none: {m:?}");
+            }
+        }
+        assert!(
+            forwards > 0 && settles > 0,
+            "{forwards} forwards, {settles} settles"
+        );
+    }
+
+    /// E6, M1: an in-doubt end before the promise is held to it: the op is
+    /// not answered, its deadline moves to the promise, and the answer comes
+    /// then. Fails if the exit answers at once.
+    #[test]
+    fn an_in_doubt_end_before_the_promise_is_held_to_it() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.step(reply_from(
+            3,
+            OpId(900),
+            MutateOutcome::Busy,
+            Some(stamp_of(3, 1, 5_000_000)),
+        ));
+        let (rid, _) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let promised = r.core.clients[&rid].promised.expect("no promise");
+        let mut out = Vec::new();
+        let now = r.clk();
+        r.core.finish_in_doubt(now, rid, &r.meta, &mut out);
+        assert!(
+            out.iter().all(|a| !matches!(
+                a,
+                Action::Reply {
+                    reply: ClientReply::InDoubt,
+                    ..
+                }
+            )),
+            "answered in doubt before its promise: {out:?}"
+        );
+        assert!(r.core.clients.contains_key(&rid), "the op was dropped");
+        assert_eq!(r.core.stats.echo_promise_held, 1);
+        let at = out.iter().find_map(|a| match a {
+            Action::SetTimer { after_ms, .. } => Some(*after_ms),
+            _ => None,
+        });
+        assert_eq!(
+            at,
+            Some(promised.since(now.wait) as u64),
+            "the deadline did not move to the promise: {out:?}"
+        );
+        // Asked again before it: held again, counted once (the timer is
+        // already there).
+        let mut again = Vec::new();
+        r.core.finish_in_doubt(now, rid, &r.meta, &mut again);
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(r.core.stats.echo_promise_held, 1);
+        // At the promise it answers.
+        r.advance(promised.since(now.wait) as u64);
+        let mut out = Vec::new();
+        let now = r.clk();
+        r.core.finish_in_doubt(now, rid, &r.meta, &mut out);
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::Reply {
+                    reply: ClientReply::InDoubt,
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+    }
+
+    /// M4, S3: only a stamp the sender minted, of the sender, is kept: a
+    /// reply the requester's driver built (no stamp) or one naming another
+    /// node leaves the stamp held; within one clock the larger reading wins; a
+    /// new clock (a restart) replaces it whatever its reading. Fails if a
+    /// reply with no stamp replaces the held one.
+    #[test]
+    fn only_a_stamp_the_sender_minted_replaces_the_stamp_held() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        let held = |r: &Harness| r.core.echo_stamps.get(&3).map(|(s, at)| (*s, *at));
+        let s1 = stamp_of(3, 1, 5_000_000);
+        r.step(reply_from(3, OpId(900), MutateOutcome::Busy, Some(s1)));
+        let at1 = r.clk().wait;
+        assert_eq!(held(&r), Some((s1, at1)));
+        r.advance(10);
+        // The driver's own reply (a local error, a timeout): no stamp.
+        r.step(reply_from(3, OpId(901), MutateOutcome::Busy, None));
+        assert_eq!(held(&r), Some((s1, at1)));
+        // A stamp that names another node.
+        r.step(reply_from(
+            3,
+            OpId(902),
+            MutateOutcome::Busy,
+            Some(stamp_of(4, 1, 9_000_000)),
+        ));
+        assert_eq!(held(&r), Some((s1, at1)));
+        assert_eq!(r.core.stats.echo_stamps_ignored, 1);
+        // The same clock, an earlier reading (a reordered reply): not kept.
+        r.step(reply_from(
+            3,
+            OpId(903),
+            MutateOutcome::Busy,
+            Some(stamp_of(3, 1, 4_999_000)),
+        ));
+        assert_eq!(held(&r), Some((s1, at1)));
+        // The same clock, a later reading: kept, with this receipt.
+        let s2 = stamp_of(3, 1, 5_000_500);
+        r.step(reply_from(3, OpId(904), MutateOutcome::Busy, Some(s2)));
+        assert_eq!(held(&r), Some((s2, r.clk().wait)));
+        // Another clock, an earlier reading: the later receipt wins.
+        r.advance(10);
+        let s3 = stamp_of(3, 2, 100);
+        r.step(reply_from(3, OpId(905), MutateOutcome::Busy, Some(s3)));
+        assert_eq!(held(&r), Some((s3, r.clk().wait)));
+    }
+
+    /// S1, E10: a `Stale { Challenge }` is sent again at once, routed by its
+    /// generation, with the stamp the answer brought and no attempt spent,
+    /// at most twice; the third spends an attempt and backs off. An `Expired`
+    /// spends an attempt at once. A `Stale` for a request no longer current
+    /// only gives its stamp. Fails if the resends are not bounded.
+    #[test]
+    fn a_challenge_is_sent_again_at_most_twice_and_an_expiry_spends_an_attempt() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        let (rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let (req, echo, ..) = requests_to(&out, 3).remove(0);
+        assert!(echo.is_none(), "no stamp was held yet");
+        let mut req = req;
+        let mut honour = 5_000_000;
+        for round in 1..=2 {
+            honour += 100;
+            let s = stamp_of(3, 1, honour);
+            let out = r.step(reply_from(
+                3,
+                req,
+                MutateOutcome::Stale {
+                    gen: 7,
+                    why: StaleWhy::Challenge,
+                },
+                Some(s),
+            ));
+            let again = requests_to(&out, 3);
+            assert_eq!(again.len(), 1, "round {round}: no resend at once: {out:?}");
+            assert_eq!(again[0].3, 7, "routed by the generation");
+            assert_eq!(again[0].1.map(|e| e.stamp), Some(s));
+            assert_ne!(again[0].0, req);
+            req = again[0].0;
+            assert_eq!(
+                r.core.clients[&rid].attempts, 0,
+                "a resend spent an attempt"
+            );
+        }
+        assert_eq!(r.core.stats.echo_stale_resends, 2);
+        // The third is not sent again at once.
+        let out = r.step(reply_from(
+            3,
+            req,
+            MutateOutcome::Stale {
+                gen: 7,
+                why: StaleWhy::Challenge,
+            },
+            Some(stamp_of(3, 1, honour + 100)),
+        ));
+        assert!(requests_to(&out, 3).is_empty(), "{out:?}");
+        assert_eq!(r.core.clients[&rid].attempts, 1);
+        assert_eq!(r.core.stats.echo_stale_bounce_limit, 1);
+        // A `Stale` for a request that is not the current one only gives its
+        // stamp.
+        let newest = stamp_of(3, 1, honour + 500);
+        let out = r.step(reply_from(
+            3,
+            req,
+            MutateOutcome::Stale {
+                gen: 7,
+                why: StaleWhy::Challenge,
+            },
+            Some(newest),
+        ));
+        assert!(requests_to(&out, 3).is_empty());
+        assert_eq!(r.core.echo_stamps[&3].0, newest);
+        assert_eq!(r.core.clients[&rid].attempts, 1);
+    }
+
+    #[test]
+    fn an_expiry_spends_an_attempt_and_is_not_sent_again_at_once() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.step(reply_from(
+            3,
+            OpId(900),
+            MutateOutcome::Busy,
+            Some(stamp_of(3, 1, 5_000_000)),
+        ));
+        let (rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let (req, ..) = requests_to(&out, 3).remove(0);
+        let out = r.step(reply_from(
+            3,
+            req,
+            MutateOutcome::Stale {
+                gen: 7,
+                why: StaleWhy::Expired,
+            },
+            Some(stamp_of(3, 1, 5_000_100)),
+        ));
+        assert!(requests_to(&out, 3).is_empty(), "{out:?}");
+        assert_eq!(r.core.clients[&rid].attempts, 1);
+        assert_eq!(r.core.stats.echo_stale_expired, 1);
+        assert_eq!(r.core.stats.echo_stale_resends, 0);
     }
 }

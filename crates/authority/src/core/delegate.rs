@@ -107,7 +107,7 @@
 use super::backup::{FreshHold, FreshVerdict};
 use super::{Asker, CommitRule, Core, GroupOn, Stats, Timer};
 use crate::action::{Action, AnswerSource, ControlOk};
-use crate::event::{PeerMsg, ReleaseWhy, StickyReleaseWhy};
+use crate::event::{Echo, PeerMsg, ReleaseWhy, StickyReleaseWhy};
 use crate::ids::{HonourMs, NodeId, Now, OpId, TimerId, WaitMs};
 use crate::replica::Replica;
 use constellation_fs_core::types::ROOT_INO;
@@ -115,7 +115,7 @@ use constellation_fs_core::Ino;
 use constellation_meta::delegation::Ownership;
 use constellation_meta::locks::LockTag;
 use constellation_meta::{
-    LogRecord, MetaError, MutateOp, MutateOutcome, OwnChunks, Position, RecallNeed, Rid,
+    LogRecord, MetaError, MutateOp, MutateOutcome, OwnChunks, Position, RecallNeed, Rid, StaleWhy,
     SubtreeKind, TouchSet,
 };
 use constellation_types::Code;
@@ -700,11 +700,6 @@ pub(crate) struct ParkedDeleg {
     /// forwarded attempt (`from != 0`, not a settle) older than
     /// `Deadlines::inbox_read_fresh` is not executed when its wait ends.
     pub arrived: WaitMs,
-    /// s4fence: the same instant on the honour clock, which counts a suspend
-    /// the wait clock does not (`types/src/clock.rs`): a forward parked under
-    /// a non-stealable generation that waited out a stall is not executed
-    /// when its wait ends, whatever its wait age says.
-    pub arrived_honour: HonourMs,
 }
 
 /// Why a released park is too old to run ([`Core::stale_park`]).
@@ -712,10 +707,35 @@ pub(crate) struct ParkedDeleg {
 enum StalePark {
     /// It waited `inbox_read_fresh` on the wait clock (S2b).
     WaitAge,
-    /// It waited that long on the honour clock, which counts a suspend.
-    HonourAge,
-    /// Its non-stealable generation has no renewal answered inside the window.
+    /// The instant its echo allowed (`Fence::run_by`) has passed.
+    Expired,
+    /// It holds no usable echo (`Fence::run_by` is `None`) and the rule
+    /// applies to it now: it was parked under an exemption that is gone.
+    Unbound,
+    /// `ack=s3` only: its non-stealable generation has no renewal answered
+    /// inside the window.
     Unrenewed,
+}
+
+/// What the echo gate decided of a peer's forward ([`Core::echo_gate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EchoGate {
+    /// The rule does not apply (an exemption, or no non-stealable
+    /// generation): the forward goes on as before.
+    Free,
+    /// It may run until this instant of this node's HONOUR clock.
+    Bound(HonourMs),
+    /// Answered `Stale`; nothing parked or journaled.
+    Refused,
+}
+
+/// Why an echo gives no `run_by` ([`Core::echo_run_by`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EchoFault {
+    Absent,
+    Invalid,
+    Impossible,
+    Budget,
 }
 
 /// A generation installed while the read grants a previous process of this
@@ -4587,6 +4607,7 @@ impl Core {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
         }
@@ -4836,16 +4857,22 @@ impl Core {
                         own_rows: None,
                         committed: false,
                         non_stealable: false,
+                        stamp: None,
                     },
                 });
                 return true;
             }
         }
-        // s4fence: a non-stealable holder with no renewal answered within
-        // `ns_forward_fresh` runs no peer's forward (after the restart
+        // ADR-76: a non-stealable holder runs a peer's forward only before
+        // the instant its requester's echo allows (after the restart
         // quarantine's `Held`, which costs the requester no attempt).
-        if !settle_like && self.fence_stale_forward(now, from, req, rid, gen, replica, out) {
-            return true;
+        let mut fence = fence;
+        if !settle_like {
+            match self.echo_gate(now, from, req, rid, gen, &fence, replica, out) {
+                EchoGate::Refused => return true,
+                EchoGate::Bound(run_by) => fence.run_by = Some(run_by),
+                EchoGate::Free => {}
+            }
         }
         // The model's rule 1: the delegate waits for `deps` too.
         let reaches = settle_like
@@ -4906,7 +4933,6 @@ impl Core {
                 fence,
                 held: holding,
                 arrived: now.wait,
-                arrived_honour: now.honour,
             });
             if from == 0 {
                 if let Some(c) = self.clients.get_mut(&rid) {
@@ -4987,19 +5013,21 @@ impl Core {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
         }
         true
     }
 
-    /// Why a peer's park of generation `gen` is too old to execute when it is
-    /// released (S2b, and s4fence), `None` if it is not: it waited
-    /// `inbox_read_fresh` on the wait clock; or, under a non-stealable
-    /// generation, on the honour clock (which counts a suspend the wait clock
-    /// does not: a park read fresh and held up by a dependency or a recall is
-    /// stale when a stall releases it), or the generation has no renewal
-    /// answered inside `ns_forward_fresh`. This node's own ops, settles (and
+    /// Why a peer's park of generation `gen` may not execute when it is
+    /// released (S2b, and ADR-76), `None` if it may: it waited
+    /// `inbox_read_fresh` on the wait clock; or the rule of a non-stealable
+    /// generation applies to it now and the instant its echo allowed has
+    /// passed or it holds none (`None` means "no valid echo", never
+    /// "exempt": the exemptions are judged here, at release, not when it was
+    /// parked); or, under `ack=s3`, the generation has no renewal answered
+    /// inside `ns_forward_fresh`. This node's own ops, settles (and
     /// inbox-ever forwards, which run as settles) and rids already decided
     /// here are never stale: the release answers those from the stream or the
     /// dedup. The only loop that executes parks calls it.
@@ -5019,15 +5047,18 @@ impl Core {
         }
         let fresh = i64::try_from(self.dl_t().inbox_read_fresh).unwrap_or(i64::MAX);
         if now.wait.since(p.arrived) >= fresh {
-            Some(StalePark::WaitAge)
-        } else if self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable)
-            && now.honour.since(p.arrived_honour) >= fresh
-        {
-            Some(StalePark::HonourAge)
-        } else if self.ns_peer_stale(now, p.from, gen) {
-            Some(StalePark::Unrenewed)
-        } else {
-            None
+            return Some(StalePark::WaitAge);
+        }
+        if !self.echo_governs(now, p.from, gen) {
+            return None;
+        }
+        if self.ns_peer_stale(now, p.from, gen) {
+            return Some(StalePark::Unrenewed);
+        }
+        match p.fence.run_by {
+            None => Some(StalePark::Unbound),
+            Some(run_by) if self.fresh_now().honour >= run_by => Some(StalePark::Expired),
+            Some(_) => None,
         }
     }
 
@@ -5044,74 +5075,106 @@ impl Core {
     /// s4fence: whether the root answered a renewal of the non-stealable
     /// generation `d` that this node sent after the install and within
     /// `ns_forward_fresh` of `now` (honour clock: this node's own send time,
-    /// no cross-node clock). A non-stealable generation is honoured whatever
-    /// the root says, so this is the only local fact that the input a peer
-    /// forwarded was not read after a stall long enough for its requester to
-    /// have given up (a suspend, a backlog behind a partition).
+    /// no cross-node clock). Since ADR-76 it matters only where the holder's
+    /// answer waits for the root ([`Self::ns_answer_waits`]).
     fn ns_fresh(&self, d: &DelegateState, now: Now) -> bool {
         d.answered_sent >= d.installed
             && now.honour < d.answered_sent.plus(self.dl_t().ns_forward_fresh)
     }
 
-    /// s4fence: whether a peer's (non-settle) forward under `gen` may not run
-    /// here now: `gen` is this node's, non-stealable, this node is not the
-    /// lease holder (which decides its own settles), and no renewal was
-    /// answered inside the window ([`Self::ns_fresh`]). This node's own ops
-    /// are exempt: the designee writes while isolated (DESIGN.md 5.2).
-    pub(crate) fn ns_peer_stale(&self, now: Now, from: NodeId, gen: u64) -> bool {
-        if from == 0 || from == self.cfg.node_id {
-            return false;
-        }
-        self.dl.mine.get(&gen).is_some_and(|d| {
-            d.non_stealable && !self.lease.holds_unexpired(now, &self.cfg) && !self.ns_fresh(d, now)
-        })
+    /// ADR-76: whether a peer's (non-settle) forward under `gen` is bound by
+    /// the echo here and now: `gen` is this node's and non-stealable, and
+    /// this node is not the lease holder (which decides its own settles).
+    /// This node's own ops are exempt: the designee writes while isolated
+    /// (DESIGN.md 5.2). The caller exempts settles and decided rids.
+    fn echo_governs(&self, now: Now, from: NodeId, gen: u64) -> bool {
+        // (The negative control `fence_accepts_unrouted` models a designee
+        // that runs a forward routed by the lease holder. With the echo in
+        // force that forward is challenged first and its resend is routed by
+        // the generation, so the control would never run it: it stands for
+        // the designee with neither protection.)
+        !self.cfg.fence_accepts_unrouted
+            && from != 0
+            && from != self.cfg.node_id
+            && self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable)
+            && !self.lease.holds_unexpired(now, &self.cfg)
     }
 
-    /// s4fence: answers `Fenced` to a peer's forward that [`Self::ns_peer_stale`]
-    /// refuses, parking and journaling nothing. Such input may have waited
-    /// past its requester's in-doubt `EIO`, which the root's
-    /// `HolderUnreachable` allows (ADR-45): run now, its row lands after the
-    /// requester's later ops (I4). A requester still waiting resends routed
-    /// by `gen` (ADR-47 rule 1) and is served once a renewal was answered;
-    /// one that told `EIO` has forgotten the rid, which never runs. A rid
-    /// this node already decided is answered its outcome first (the dedup is
-    /// no execution, and `Fenced` for it would turn a final answer into an
-    /// in-doubt one); a failed read of it is no reason to fence either (the
-    /// execution path reads it again and refuses). The caller exempts
-    /// settles, which execute nothing and decide the rid in this stream.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the context of one forward: node, clocks, ids and the output"
-    )]
-    fn fence_stale_forward(
+    /// ADR-76 (review M2): whether a non-stealable holder's answer to a peer
+    /// waits for something the root decides (`ack=s3`: the archive). The
+    /// echo bounds the time to the run, not the time to the answer; a
+    /// requester that settled meanwhile is answered by the same row, and the
+    /// row lands after its later ops. So the holder's reach to the root is
+    /// asked as well, as in the interim fence.
+    fn ns_answer_waits(&self, gen: u64) -> bool {
+        !matches!(self.deleg_rule(gen, Asker::Remote), CommitRule::Final)
+    }
+
+    /// s4fence, `ack=s3` only (ADR-76, review M2): whether a bound peer
+    /// forward under `gen` has no renewal answered inside the window.
+    pub(crate) fn ns_peer_stale(&self, now: Now, from: NodeId, gen: u64) -> bool {
+        self.echo_governs(now, from, gen)
+            && self.ns_answer_waits(gen)
+            && self
+                .dl
+                .mine
+                .get(&gen)
+                .is_some_and(|d| !self.ns_fresh(d, now))
+    }
+
+    /// ADR-76: the last instant of this node's HONOUR clock at which the
+    /// forward carrying `echo` may run, or why it has none. With the
+    /// stamp's reading `h0`, the requester's wait since it heard it `e`, its
+    /// remaining budget `b` and the margin `m`: `h0 + e + b - m`. A stamp
+    /// counts only on the clock that minted it (a restart is a new clock
+    /// id). Every duration is a rate-bounded reading of one clock; nothing
+    /// is compared across nodes.
+    fn echo_run_by(&self, now: Now, echo: Option<Echo>) -> Result<HonourMs, EchoFault> {
+        let echo = echo.ok_or(EchoFault::Absent)?;
+        let stamp = echo.stamp;
+        if stamp.node != self.cfg.node_id
+            || stamp.clock != self.cfg.clock_id
+            || stamp.honour > now.honour
+            || i64::try_from(echo.elapsed_ms).is_err()
+            || i64::try_from(echo.budget_ms).is_err()
+        {
+            return Err(EchoFault::Invalid);
+        }
+        // WAIT never over-counts and HONOUR never under-counts (P2, P3): the
+        // requester cannot have waited longer than this clock shows since the
+        // stamp, but for the readings' rounding.
+        let since = now.honour.since(stamp.honour);
+        let rounding = constellation_types::clock::SUSPEND_DETECT_MS;
+        if i64::try_from(echo.elapsed_ms).is_ok_and(|e| e > since.saturating_add(rounding)) {
+            return Err(EchoFault::Impossible);
+        }
+        // No requester promises more than a settle window (`ClientOp::promised`).
+        if echo.budget_ms > self.dl_t().settle_window {
+            return Err(EchoFault::Budget);
+        }
+        Ok(stamp
+            .honour
+            .plus(echo.elapsed_ms)
+            .plus(echo.budget_ms)
+            .minus(self.dl_t().base.margin))
+    }
+
+    /// ADR-76: answers `Stale` to a peer's forward this node does not run;
+    /// parks and journals nothing.
+    fn send_stale(
         &mut self,
-        now: Now,
-        from: NodeId,
+        to: NodeId,
         req: Option<OpId>,
-        rid: Rid,
         gen: u64,
-        replica: &dyn Replica,
+        why: StaleWhy,
         out: &mut Vec<Action>,
-    ) -> bool {
-        if !self.ns_peer_stale(now, from, gen) {
-            return false;
-        }
-        if Self::decided_here(rid, replica) {
-            return false;
-        }
-        tracing::debug!(
-            node = self.me(),
-            gen = %constellation_meta::delegation::GenLabel::of(gen),
-            from,
-            ?rid,
-            "a peer's forward read outside the renewal window: fenced"
-        );
+    ) {
         if let Some(req) = req.filter(|r| *r != OpId(0)) {
             out.push(Action::Send {
-                to: from,
+                to,
                 msg: PeerMsg::MutateReply {
                     req,
-                    outcome: MutateOutcome::Fenced { gen },
+                    outcome: MutateOutcome::Stale { gen, why },
                     base: None,
                     position: Position::ZERO,
                     gen,
@@ -5119,11 +5182,71 @@ impl Core {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
         }
-        self.stats.ns_stale_forwards_fenced += 1;
-        true
+    }
+
+    /// ADR-76: the one place a peer's forward under a non-stealable
+    /// generation is judged at the read. It runs (or parks, with its
+    /// `run_by`) only before the instant its echo allows, so that its row is
+    /// journaled before its requester may answer the rid in doubt (ADR-45)
+    /// and its later ops land. A forward without a valid echo, or past it,
+    /// is answered `Stale`: a challenge (the reply brings a fresh stamp and
+    /// the requester sends it again at once) or an expiry (the requester
+    /// spends an attempt). A rid this node already decided is answered its
+    /// outcome (the dedup is no execution, and `Stale` for it would turn a
+    /// final answer into an in-doubt one), so it is `Free` here.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the context of one forward: node, clocks, ids and the output"
+    )]
+    fn echo_gate(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        req: Option<OpId>,
+        rid: Rid,
+        gen: u64,
+        fence: &super::holder::Fence,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> EchoGate {
+        if !self.echo_governs(now, from, gen) || Self::decided_here(rid, replica) {
+            return EchoGate::Free;
+        }
+        if self.ns_peer_stale(now, from, gen) {
+            self.stats.ns_stale_forwards_fenced += 1;
+            self.send_stale(from, req, gen, StaleWhy::Expired, out);
+            return EchoGate::Refused;
+        }
+        let why = match self.echo_run_by(now, fence.echo) {
+            Ok(run_by) if now.honour < run_by => return EchoGate::Bound(run_by),
+            Ok(_) => {
+                self.stats.echo_expired += 1;
+                StaleWhy::Expired
+            }
+            Err(fault) => {
+                match fault {
+                    EchoFault::Absent => self.stats.echo_challenged += 1,
+                    EchoFault::Invalid => self.stats.echo_stamp_invalid += 1,
+                    EchoFault::Impossible => self.stats.echo_elapsed_impossible += 1,
+                    EchoFault::Budget => self.stats.echo_budget_invalid += 1,
+                }
+                StaleWhy::Challenge
+            }
+        };
+        tracing::debug!(
+            node = self.me(),
+            gen = %constellation_meta::delegation::GenLabel::of(gen),
+            from,
+            ?rid,
+            ?why,
+            "a peer's forward outside its echo: stale"
+        );
+        self.send_stale(from, req, gen, why, out);
+        EchoGate::Refused
     }
 
     /// Whether `delegate_try_execute` would fence this forward: its keys are
@@ -5219,8 +5342,85 @@ impl Core {
             .is_some()
     }
 
+    /// ADR-76 (review M7): runs the forward, after judging it once more on a
+    /// reading taken now. The decision at the read (or at a park's release)
+    /// used the step's `now`, which a long step leaves seconds behind; the
+    /// row is journaled in this step, so the instant that counts is the one
+    /// right before the run. A second reading after it counts a run that
+    /// outlasted `run_by + m` (`echo_ran_late`): it cannot be undone, only
+    /// seen.
     #[allow(clippy::too_many_arguments)]
     fn delegate_execute_now(
+        &mut self,
+        now: Now,
+        gen: u64,
+        from: NodeId,
+        req: Option<OpId>,
+        rid: Rid,
+        op: &MutateOp,
+        deps: Position,
+        (tag, settle, fence): (&LockTag, bool, super::holder::Fence),
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let settle_like = settle || self.refuses_in_stream(from, gen, fence, settle);
+        let bound =
+            !settle_like && self.echo_governs(now, from, gen) && !Self::decided_here(rid, replica);
+        if !bound {
+            self.delegate_execute_inner(
+                now,
+                gen,
+                from,
+                req,
+                rid,
+                op,
+                deps,
+                (tag, settle, fence),
+                replica,
+                out,
+            );
+            return;
+        }
+        let Some(run_by) = fence.run_by else {
+            // The read or the release sets it; a missing bound here is a
+            // path that skipped them: fail closed.
+            self.stats.echo_exec_unbound += 1;
+            self.send_stale(from, req, gen, StaleWhy::Challenge, out);
+            return;
+        };
+        if self.fresh_now().honour >= run_by {
+            self.stats.echo_expired += 1;
+            self.send_stale(from, req, gen, StaleWhy::Expired, out);
+            return;
+        }
+        self.stats.echo_ran += 1;
+        if self
+            .dl
+            .mine
+            .get(&gen)
+            .is_some_and(|d| !self.ns_fresh(d, now))
+        {
+            self.stats.echo_ran_unrenewed += 1;
+        }
+        self.delegate_execute_inner(
+            now,
+            gen,
+            from,
+            req,
+            rid,
+            op,
+            deps,
+            (tag, settle, fence),
+            replica,
+            out,
+        );
+        if self.fresh_now().honour >= run_by.plus(self.dl_t().base.margin) {
+            self.stats.echo_ran_late += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delegate_execute_inner(
         &mut self,
         now: Now,
         gen: u64,
@@ -5289,6 +5489,7 @@ impl Core {
                         own_rows: None,
                         committed: false,
                         non_stealable: false,
+                        stamp: None,
                     },
                 });
             }
@@ -5598,6 +5799,7 @@ impl Core {
                     // ADR-55: a non-stealable grant's answer is final by
                     // design; the requester may not list the grant yet.
                     non_stealable: self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable),
+                    stamp: None,
                 },
                 class,
                 replica,
@@ -7378,26 +7580,43 @@ impl Core {
                 // too long is not executed (its requester sends it again if
                 // it is still waiting; that arrival executes).
                 if let Some(cause) = self.stale_park(now, gen, &p, replica) {
-                    if let Some(req) = p.req {
-                        out.push(Action::Send {
-                            to: p.from,
-                            msg: PeerMsg::MutateReply {
-                                req,
-                                outcome: MutateOutcome::held(self.cfg.recall_hold_ms.max(50)),
-                                base: None,
-                                position: Position::ZERO,
-                                gen,
-                                own_chunks: OwnChunks::None,
-                                own_rows: None,
-                                committed: false,
-                                non_stealable: false,
-                            },
-                        });
-                    }
+                    // (Past the wait bound a `Held` sends the requester
+                    // again; the echo's causes are `Stale`.)
                     match cause {
-                        StalePark::WaitAge => self.stats.stale_parks_dropped += 1,
-                        StalePark::HonourAge => self.stats.ns_stale_parks_aged += 1,
-                        StalePark::Unrenewed => self.stats.ns_stale_parks_unrenewed += 1,
+                        StalePark::WaitAge => {
+                            if let Some(req) = p.req {
+                                out.push(Action::Send {
+                                    to: p.from,
+                                    msg: PeerMsg::MutateReply {
+                                        req,
+                                        outcome: MutateOutcome::held(
+                                            self.cfg.recall_hold_ms.max(50),
+                                        ),
+                                        base: None,
+                                        position: Position::ZERO,
+                                        gen,
+                                        own_chunks: OwnChunks::None,
+                                        own_rows: None,
+                                        committed: false,
+                                        non_stealable: false,
+                                        stamp: None,
+                                    },
+                                });
+                            }
+                            self.stats.stale_parks_dropped += 1;
+                        }
+                        StalePark::Expired => {
+                            self.stats.echo_parks_expired += 1;
+                            self.send_stale(p.from, p.req, gen, StaleWhy::Expired, out);
+                        }
+                        StalePark::Unbound => {
+                            self.stats.echo_parks_unbound += 1;
+                            self.send_stale(p.from, p.req, gen, StaleWhy::Challenge, out);
+                        }
+                        StalePark::Unrenewed => {
+                            self.stats.ns_stale_parks_unrenewed += 1;
+                            self.send_stale(p.from, p.req, gen, StaleWhy::Expired, out);
+                        }
                     }
                     tracing::debug!(
                         node = self.me(),

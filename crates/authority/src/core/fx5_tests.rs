@@ -2217,6 +2217,7 @@ fn forward(req: u64, rid: Rid, op: MutateOp, settle: bool) -> Event {
             routed_gen: 0,
             touched_gen: 0,
             inbox_ever: false,
+            echo: None,
         },
     }
 }

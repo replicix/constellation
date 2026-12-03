@@ -596,6 +596,7 @@ impl constellation_net::PeerService for P2pBridge {
         routed_gen: u64,
         touched_gen: u64,
         inbox_ever: bool,
+        echo: Option<constellation_net::WireEcho>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>>
     {
         Box::pin(async move {
@@ -617,44 +618,54 @@ impl constellation_net::PeerService for P2pBridge {
             let (reply, receive) = tokio::sync::oneshot::channel();
             let started = std::time::Instant::now();
             tracing::trace!(target: "constellation::fwd", rid = rid.seq, rnode = rid.node, "mutate request queued");
-            let (outcome, base, position, gen, (own_chunks, own_rows), (committed, non_stealable)) =
-                if self
-                    .nudge
-                    .send(sync::SyncRequest::Mutate {
-                        requester,
-                        op,
-                        rid,
-                        acked_through,
-                        deps,
-                        pending,
-                        applied,
-                        tag: constellation_meta::locks::LockTag::from_wire(&lock_tag, Some(recv)),
-                        settle,
-                        routed_gen,
-                        touched_gen,
-                        inbox_ever,
-                        reply,
-                    })
-                    .is_ok()
-                {
-                    receive.await.unwrap_or((
-                        constellation_meta::MutateOutcome::Busy,
-                        None,
-                        constellation_meta::Position::ZERO,
-                        0,
-                        (constellation_meta::OwnChunks::None, None),
-                        (false, false),
-                    ))
-                } else {
-                    (
-                        constellation_meta::MutateOutcome::Busy,
-                        None,
-                        constellation_meta::Position::ZERO,
-                        0,
-                        (constellation_meta::OwnChunks::None, None),
-                        (false, false),
-                    )
-                };
+            let (
+                outcome,
+                base,
+                position,
+                gen,
+                (own_chunks, own_rows),
+                (committed, non_stealable),
+                stamp,
+            ) = if self
+                .nudge
+                .send(sync::SyncRequest::Mutate {
+                    requester,
+                    op,
+                    rid,
+                    acked_through,
+                    deps,
+                    pending,
+                    applied,
+                    tag: constellation_meta::locks::LockTag::from_wire(&lock_tag, Some(recv)),
+                    settle,
+                    routed_gen,
+                    touched_gen,
+                    inbox_ever,
+                    echo: echo.map(crate::echo_wire::echo_from_wire),
+                    reply,
+                })
+                .is_ok()
+            {
+                receive.await.unwrap_or((
+                    constellation_meta::MutateOutcome::Busy,
+                    None,
+                    constellation_meta::Position::ZERO,
+                    0,
+                    (constellation_meta::OwnChunks::None, None),
+                    (false, false),
+                    None,
+                ))
+            } else {
+                (
+                    constellation_meta::MutateOutcome::Busy,
+                    None,
+                    constellation_meta::Position::ZERO,
+                    0,
+                    (constellation_meta::OwnChunks::None, None),
+                    (false, false),
+                    None,
+                )
+            };
             tracing::trace!(target: "constellation::fwd", rid = rid.seq, rnode = rid.node, "mutate reply taken");
             tracing::trace!(
                 requester,
@@ -675,6 +686,7 @@ impl constellation_net::PeerService for P2pBridge {
                 own_rows: constellation_meta::OwnRows::to_wire(own_rows.as_ref()),
                 committed,
                 non_stealable,
+                stamp: stamp.map(crate::echo_wire::stamp_to_wire),
             }
         })
     }

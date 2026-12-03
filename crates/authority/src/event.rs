@@ -638,6 +638,29 @@ pub enum VoidScope {
     Restart,
 }
 
+/// ADR-76: a node's reading of its own HONOUR clock when it built a reply,
+/// with the clock's id and its own node id. Meaningful only to the node
+/// that minted it and only on the clock that did (a restart is a new
+/// clock id), which is why the requester hands it back unread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub node: NodeId,
+    pub clock: u64,
+    pub honour: HonourMs,
+}
+
+/// ADR-76: what a forward tells its holder about its requester's patience,
+/// in the holder's own terms: the latest [`Stamp`] the requester holds from
+/// that holder, how long the requester has waited (its WAIT clock) since it
+/// heard it, and how much longer it will wait before it may answer the rid
+/// in doubt (the budget; see `ClientOp::promised`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Echo {
+    pub stamp: Stamp,
+    pub elapsed_ms: u64,
+    pub budget_ms: u64,
+}
+
 /// Messages between cores. The driver maps these to and from
 /// `constellation_net::Payload`; the core never sees the wire format.
 /// Variants for later milestones are declared now so their arrival needs
@@ -691,6 +714,11 @@ pub enum PeerMsg {
         /// rid executes only through the lease holder (its drain or its own
         /// path): a designee answers `Fenced` and the root never redirects it.
         inbox_ever: bool,
+        /// ADR-76: the requester's echo of the destination's latest stamp
+        /// (`None`: it holds none, or the send is a settle, which the
+        /// holder does not bound). A non-stealable holder runs a peer's
+        /// forward only before the instant the echo allows.
+        echo: Option<Echo>,
     },
     /// The holder's answer. `base` is the first form of plan 30 §M6's
     /// position on replies: the log position the requester must have
@@ -747,6 +775,11 @@ pub enum PeerMsg {
         /// final by design, whatever the requester's table lists of the
         /// generation yet. Only an answer of a stream row says it.
         non_stealable: bool,
+        /// ADR-76: the sender's stamp. `Some` only from `Core::handle`'s
+        /// exit (one place, so no reply site can forget it); `None` on
+        /// every reply a driver builds for itself (a local error, a
+        /// timeout), which a requester never takes a stamp from.
+        stamp: Option<Stamp>,
     },
     /// "I want the lease" (`Payload::LeaseRequest`), sent to the holder.
     /// `epoch_applied`: `Some(applied)` asks for a continuation epoch's

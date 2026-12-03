@@ -261,6 +261,18 @@ pub(crate) struct ClientOp {
     /// answering generation, since the last reset of `attempts`; past two
     /// the op is routed afresh.
     pub fence_bounces: u32,
+    /// ADR-76: `Stale { Challenge }` answers followed with an immediate
+    /// resend since the last reset of `attempts`; past two the op spends an
+    /// attempt.
+    pub stale_bounces: u32,
+    /// ADR-76: the latest WAIT instant before which this node will not
+    /// answer the rid in doubt, because a forward it sent made that promise
+    /// to a non-stealable holder (the largest send-time WAIT plus budget it
+    /// put on the wire). [`Core::finish_in_doubt`], the one exit that emits
+    /// `InDoubt`, keeps it whatever path ends the op early. `None`: none
+    /// made (BestEffort sends promise nothing; a replay's client has been
+    /// told already).
+    pub promised: Option<WaitMs>,
     /// What the op's sends to a possible sequencer say about running it
     /// here: see [`Sent`]. Set only through [`ClientOp::mark_sent`] and
     /// [`ClientOp::sequencer_says_mine`].
@@ -991,6 +1003,8 @@ impl Core {
                 inbox_ever,
                 touched_local: false,
                 fence_bounces: 0,
+                stale_bounces: 0,
+                promised: None,
                 sent: if in_doubt {
                     Sent::MayHaveRun
                 } else {
@@ -1982,6 +1996,85 @@ impl Core {
         }
     }
 
+    /// ADR-76: the echo a forward of `c` to `to` carries, and the promise it
+    /// makes. The holder runs the forward only before `stamp + elapsed +
+    /// budget - m` on its own clock, which is before this node's earliest
+    /// in-doubt answer because that answer is not given before `now +
+    /// budget` ([`Self::finish_in_doubt`] keeps `ClientOp::promised`).
+    ///
+    /// The budget is what the code guarantees from this send on, per send
+    /// (review M1):
+    /// - a client op (policy `Client` or `System`) that is not settling: a
+    ///   settle window `w`. Its attempts end `w` before its deadline and the
+    ///   settle runs at least `w` from whenever it starts, whatever path
+    ///   starts it (`SettleUntil`); a budget above `w` buys nothing, since a
+    ///   forward delayed more than `w - m` is sent again by the forward
+    ///   timer anyway;
+    /// - `BestEffort`: none. It ends in doubt at once, so a holder never
+    ///   runs one;
+    /// - a replay: the rest of its own deadline, up to `w`, and no promise:
+    ///   the client heard its answer (`InDoubt`) before the replay existed,
+    ///   so no first in-doubt answer can follow.
+    ///
+    /// A settle carries none: the holder runs nothing for it.
+    fn forward_echo(
+        c: &mut ClientOp,
+        stamps: &std::collections::BTreeMap<NodeId, (crate::event::Stamp, WaitMs)>,
+        stats: &mut super::Stats,
+        wait: WaitMs,
+        to: NodeId,
+        (window, client_deadline): (u64, u64),
+    ) -> Option<crate::event::Echo> {
+        if c.settle {
+            return None;
+        }
+        let Some(&(stamp, heard)) = stamps.get(&to) else {
+            stats.echo_sent_without_stamp += 1;
+            return None;
+        };
+        let budget_ms = match (c.origin, c.policy) {
+            (Origin::Client, Policy::BestEffort) => 0,
+            (Origin::Client, _) => window,
+            (Origin::Replay { .. }, _) => {
+                let left = c.submitted.plus(client_deadline).since(wait);
+                u64::try_from(left).unwrap_or(0).min(window)
+            }
+        };
+        if matches!(c.origin, Origin::Client) && budget_ms > 0 {
+            let until = wait.plus(budget_ms);
+            c.promised = Some(c.promised.map_or(until, |p| p.max(until)));
+        }
+        Some(crate::event::Echo {
+            stamp,
+            elapsed_ms: u64::try_from(wait.since(heard)).unwrap_or(0),
+            budget_ms,
+        })
+    }
+
+    /// ADR-76: keeps the stamp of a reply from `from`, with this node's WAIT
+    /// reading when the reply was handled (never earlier than its arrival:
+    /// the safe side of `elapsed`). Only a stamp the sender minted itself
+    /// counts (a reply this node's driver built for itself carries none),
+    /// and within one clock of the sender the larger reading wins; across
+    /// clocks (a restart) the later receipt does.
+    fn note_stamp(&mut self, now: Now, from: NodeId, stamp: Option<crate::event::Stamp>) {
+        let Some(stamp) = stamp else {
+            return;
+        };
+        if stamp.node != from {
+            self.stats.echo_stamps_ignored += 1;
+            return;
+        }
+        if self
+            .echo_stamps
+            .get(&from)
+            .is_some_and(|(old, _)| old.clock == stamp.clock && old.honour >= stamp.honour)
+        {
+            return;
+        }
+        self.echo_stamps.insert(from, (stamp, now.wait));
+    }
+
     pub(crate) fn send_forward(
         &mut self,
         now: Now,
@@ -2002,6 +2095,7 @@ impl Core {
             out,
         );
         let acked_through = self.acked.floor();
+        let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -2052,6 +2146,14 @@ impl Core {
         c.timer = Some(timer);
         c.mark_sent();
         let deps = c.deps;
+        let echo = Self::forward_echo(
+            c,
+            &self.echo_stamps,
+            &mut self.stats,
+            now.wait,
+            holder,
+            (window, client_deadline),
+        );
         self.by_req.insert(req, rid);
         out.push(Action::Send {
             to: holder,
@@ -2067,6 +2169,7 @@ impl Core {
                 routed_gen,
                 touched_gen: c.touched_gen,
                 inbox_ever: c.inbox_ever,
+                echo,
             },
         });
         // The delegate parks this op until this root's log brings the
@@ -2234,9 +2337,13 @@ impl Core {
             Option<constellation_meta::OwnRows>,
             (bool, bool),
         ),
+        stamp: Option<crate::event::Stamp>,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // ADR-76: any stamp this node really received is safe to keep, a
+        // reply to a forward no longer current included.
+        self.note_stamp(now, from, stamp);
         let Some(rid) = self.by_req.remove(&req) else {
             return;
         };
@@ -2587,6 +2694,36 @@ impl Core {
                     self.stats.fence_bounce_limit += 1;
                     if let Some(c) = self.clients.get_mut(&rid) {
                         c.held_by = Some((from, fenced));
+                    }
+                    self.retry_or_lease(now, rid, replica, out);
+                }
+            }
+            // ADR-76: the non-stealable holder of `gen` did not run the
+            // forward (it carried no usable echo, or outlived its budget);
+            // nothing was parked or journaled, and the answer's stamp is
+            // kept already. A challenge is sent again at once, routed by
+            // `gen`, at most twice (it is no attempt); past that, and for
+            // an expiry, which a resend would only repeat, an attempt is
+            // spent and the op backs off, as `Fenced` does past its limit.
+            // `BestEffort` has no budget to resend with.
+            MutateOutcome::Stale { gen: stale, why } => {
+                let bounced = self.clients.get_mut(&rid).map(|c| {
+                    c.stale_bounces += 1;
+                    (c.stale_bounces, c.policy)
+                });
+                let resend = why == constellation_meta::StaleWhy::Challenge
+                    && bounced.is_some_and(|(n, policy)| n <= 2 && policy != Policy::BestEffort);
+                if resend {
+                    self.stats.echo_stale_resends += 1;
+                    self.send_forward(now, rid, from, stale, replica, out);
+                } else {
+                    if why == constellation_meta::StaleWhy::Challenge {
+                        self.stats.echo_stale_bounce_limit += 1;
+                    } else {
+                        self.stats.echo_stale_expired += 1;
+                    }
+                    if let Some(c) = self.clients.get_mut(&rid) {
+                        c.held_by = Some((from, stale));
                     }
                     self.retry_or_lease(now, rid, replica, out);
                 }
@@ -3790,6 +3927,7 @@ impl Core {
                     let c = self.clients.get_mut(&rid).expect("present");
                     c.attempts = 0;
                     c.fence_bounces = 0;
+                    c.stale_bounces = 0;
                     c.redirected = 0;
                     self.send_forward(now, rid, holder, 0, replica, out);
                     return;
@@ -4020,6 +4158,9 @@ impl Core {
                     routed_gen: 0,
                     touched_gen: c.touched_gen,
                     inbox_ever: c.inbox_ever,
+                    // This node's own op: the holder's rule never reads it.
+                    echo: None,
+                    run_by: None,
                 },
             )
         }) else {
@@ -5570,6 +5711,7 @@ impl Core {
         c.wide = None;
         c.attempts = 0;
         c.fence_bounces = 0;
+        c.stale_bounces = 0;
         c.redirected = 0;
         self.stats.settles_sent += 1;
         tracing::debug!(
@@ -6325,6 +6467,7 @@ impl Core {
                 c.redirected = 0;
                 c.attempts = 0;
                 c.fence_bounces = 0;
+                c.stale_bounces = 0;
             }
             c.frozen_since.get_or_insert(now.wait);
             if let Some(t) = c.timer.take() {
@@ -6358,6 +6501,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         let timeout = self.cfg.forward_timeout_ms as i64;
+        let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -6395,6 +6539,14 @@ impl Core {
         c.mark_sent();
         let (deps, op, tag) = (c.deps, c.op.clone(), c.tag.clone());
         let (settle, touched_gen, inbox_ever) = (c.settle, c.touched_gen, c.inbox_ever);
+        let echo = Self::forward_echo(
+            c,
+            &self.echo_stamps,
+            &mut self.stats,
+            now.wait,
+            node,
+            (window, client_deadline),
+        );
         self.by_req.insert(req, rid);
         self.stats.settle_frozen_asks += 1;
         out.push(Action::Send {
@@ -6411,6 +6563,7 @@ impl Core {
                 routed_gen: 0,
                 touched_gen,
                 inbox_ever,
+                echo,
             },
         });
     }
@@ -6753,6 +6906,40 @@ impl Core {
         }
     }
 
+    /// ADR-76: an in-doubt end before the op's promise is moved to it: the
+    /// op's deadline timer is set at `promised` (earlier or later than where
+    /// it was: the caller wanted the end now, and the promise is the
+    /// soonest it may come). Counted by policy when it moves the timer
+    /// (`Client` must stay 0: a floor the paths do not honour is a bug).
+    fn hold_in_doubt(&mut self, rid: Rid, promised: WaitMs, out: &mut Vec<Action>) {
+        let Some(c) = self.clients.get(&rid) else {
+            return;
+        };
+        if self.timer_at(c.deadline) == Some(super::TimerAt::Wait(promised)) {
+            return;
+        }
+        match c.policy {
+            Policy::Client => self.stats.echo_promise_held += 1,
+            Policy::System => self.stats.echo_promise_held_system += 1,
+            Policy::BestEffort => {}
+        }
+        tracing::warn!(
+            node = self.cfg.node_id,
+            ?rid,
+            policy = ?c.policy,
+            "an in-doubt end before its forward's promise: held to it"
+        );
+        let old = c.deadline;
+        self.cancel_timer(old, out);
+        let deadline = self.set_timer_wait(promised, Timer::ClientDeadline(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.deadline = deadline;
+            if c.settle {
+                c.settle_until = promised;
+            }
+        }
+    }
+
     /// The op is neither executed here nor answered by anyone: the client
     /// hears `InDoubt` (`EIO`; retryable by the same rid), the replay
     /// drain leaves it queued.
@@ -6763,6 +6950,23 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // ADR-76 (review M1): no in-doubt answer before the instant a
+        // forward promised its holder (`ClientOp::promised`), whatever path
+        // ended the op early. The holder runs a forward only before that
+        // instant less a margin, so the rid's row is journaled before this
+        // answer and lands before the client's later ops. The op waits for
+        // it: the deadline moves there (and answers then); a definitive
+        // answer arriving meanwhile still finishes the op as ever, and its
+        // other timers go on (a further forward only raises the promise).
+        if let Some(promised) = self
+            .clients
+            .get(&rid)
+            .and_then(|c| c.promised)
+            .filter(|p| now.wait < *p)
+        {
+            self.hold_in_doubt(rid, promised, out);
+            return;
+        }
         // Late-landing F1: no unsettled `EIO` before the settle's tombstones
         // have stood a window (`settle_withdraw_first`); the deadline moves
         // there, and answers then.

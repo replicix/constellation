@@ -1247,19 +1247,73 @@ pub struct Stats {
     /// ADR-47: forwards a delegate answered `Fenced` (not routed by the
     /// generation it holds the keys under; nothing parked or journaled).
     pub deleg_fenced_forwards: u64,
-    /// s4fence: peers' forwards a non-stealable holder answered `Fenced`
-    /// because no renewal of the generation, sent within `ns_forward_fresh` of
-    /// now and after its install, was answered: input that may have waited
-    /// out its requester (nothing parked or journaled).
+    /// s4fence, kept for `ack=s3` only (ADR-76): peers' forwards a
+    /// non-stealable holder answered `Stale` because no renewal of the
+    /// generation, sent within `ns_forward_fresh` of now and after its
+    /// install, was answered. Under `ack=s3` the holder's answer waits for
+    /// the archive, which needs the root, so the echo alone does not bound
+    /// the time between the run and the answer.
     pub ns_stale_forwards_fenced: u64,
-    /// s4fence: a peer's forward parked under a non-stealable generation was
-    /// dropped (answered `Held`) at release because it arrived more than
-    /// `inbox_read_fresh` ago on the honour clock, which counts a suspend the
-    /// wait clock does not.
-    pub ns_stale_parks_aged: u64,
-    /// s4fence: such a park was dropped at release because the generation
-    /// had no renewal answered within `ns_forward_fresh` by then.
+    /// ADR-76: a parked peer's forward of a non-stealable generation was
+    /// answered `Stale` at release because the instant its echo allowed
+    /// (`run_by`) had passed.
+    pub echo_parks_expired: u64,
+    /// ADR-76: a forward reached the run with no bound where the rule
+    /// applies (a path that skipped the read and the release): answered
+    /// `Stale`. Must stay 0.
+    pub echo_exec_unbound: u64,
+    /// ADR-76: such a park held no usable echo at release (it was parked
+    /// under an exemption that no longer holds, or its echo was never
+    /// valid): answered `Stale`, which makes the requester send it again.
+    pub echo_parks_unbound: u64,
+    /// s4fence, kept for `ack=s3` only: such a park was dropped at release
+    /// because the generation had no renewal answered within
+    /// `ns_forward_fresh` by then.
     pub ns_stale_parks_unrenewed: u64,
+    /// ADR-76, holder: peers' forwards a non-stealable holder ran inside
+    /// their echo's budget.
+    pub echo_ran: u64,
+    /// ADR-76: of those, the ones the interim fence (`ns_fresh`) would have
+    /// refused: the availability the echo wins.
+    pub echo_ran_unrenewed: u64,
+    /// ADR-76: forwards answered `Stale` because the instant their echo
+    /// allowed had passed (at the read, or just before the run).
+    pub echo_expired: u64,
+    /// ADR-76: forwards answered `Stale` for want of an echo (the
+    /// requester holds no stamp of this node yet): the first contact.
+    pub echo_challenged: u64,
+    /// ADR-76: forwards whose echo named another node or another clock of
+    /// this node (a restart), or a reading from this node's future.
+    pub echo_stamp_invalid: u64,
+    /// ADR-76: forwards whose echo said the requester waited longer than
+    /// this node's own clock shows since the stamp (impossible: WAIT never
+    /// over-counts, HONOUR never under-counts): a requester bug.
+    pub echo_elapsed_impossible: u64,
+    /// ADR-76: forwards whose budget exceeded this node's settle window
+    /// (the largest budget a requester gives): a requester bug.
+    pub echo_budget_invalid: u64,
+    /// ADR-76: a forward ran and a second reading after the run was past
+    /// `run_by + m`: the step stalled between the decision and the row
+    /// (it cannot be undone; it is counted).
+    pub echo_ran_late: u64,
+    /// ADR-76, requester: forwards sent to a node of which this node holds
+    /// no stamp (the holder will challenge them).
+    pub echo_sent_without_stamp: u64,
+    /// ADR-76: `Stale { Challenge }` answers followed by an immediate
+    /// resend (no attempt spent).
+    pub echo_stale_resends: u64,
+    /// ADR-76: `Stale` answers past the resend limit: an attempt spent.
+    pub echo_stale_bounce_limit: u64,
+    /// ADR-76: `Stale { Expired }` answers: the forward outlived its
+    /// budget (or the holder has no renewal under `ack=s3`).
+    pub echo_stale_expired: u64,
+    /// ADR-76: replies whose stamp named another node than the sender, or
+    /// that were older than the one held: not taken.
+    pub echo_stamps_ignored: u64,
+    /// ADR-76: an in-doubt answer held back to the promise a forward made
+    /// (`ClientOp::promised`), by policy: `Client` must stay 0.
+    pub echo_promise_held: u64,
+    pub echo_promise_held_system: u64,
     pub deleg_forwarded: u64,
     pub deleg_deps_waits: u64,
     pub deleg_parked_expired: u64,
@@ -3404,6 +3458,10 @@ pub struct Core {
     /// ADR-47: the `touched_gen` of the rids in `in_doubt_rids` (non-zero
     /// values only); a resubmission starts from it.
     in_doubt_touched: std::collections::BTreeMap<Rid, u64>,
+    /// ADR-76: the latest stamp this node holds from each node (by receipt),
+    /// and this node's WAIT reading when it was handled. In memory only: a
+    /// restart holds none and every first forward is challenged.
+    echo_stamps: std::collections::BTreeMap<NodeId, (crate::event::Stamp, WaitMs)>,
     /// ADR-47: the highest own rid evicted from `in_doubt_rids`; an own rid
     /// at or below it is submitted with an unknown send history.
     in_doubt_evicted_max: Option<Rid>,
@@ -3631,6 +3689,7 @@ impl Core {
             final_nonholder_refusals: Vec::new(),
             nonstealable_executions: Vec::new(),
             in_doubt_touched: std::collections::BTreeMap::new(),
+            echo_stamps: std::collections::BTreeMap::new(),
             in_doubt_evicted_max: None,
             in_doubt_batches: std::collections::BTreeMap::new(),
             shipped_touches: std::collections::VecDeque::new(),
@@ -3959,7 +4018,8 @@ impl Core {
         // session publishes is a call site that forgot it. Counted, and a
         // debug assertion for the tests and the simulation.
         let from_session = replica.class_from_session();
-        let out = self.handle_event(now, event, replica);
+        let mut out = self.handle_event(now, event, replica);
+        self.stamp_replies(now, &mut out);
         self.stats.deps_capped += self
             .deps_capped
             .swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -3973,6 +4033,28 @@ impl Core {
             );
         }
         out
+    }
+
+    /// ADR-76: every `MutateReply` this step sends carries this node's
+    /// stamp, set here and nowhere else so that no reply site can forget
+    /// it. The step's reading is earlier than the real send: the safe
+    /// direction (the holder's decision is judged against a stamp that is
+    /// not later than the instant the requester heard it).
+    fn stamp_replies(&self, now: Now, out: &mut [Action]) {
+        let stamp = crate::event::Stamp {
+            node: self.cfg.node_id,
+            clock: self.cfg.clock_id,
+            honour: now.honour,
+        };
+        for action in out {
+            if let Action::Send {
+                msg: PeerMsg::MutateReply { stamp: slot, .. },
+                ..
+            } = action
+            {
+                *slot = Some(stamp);
+            }
+        }
     }
 
     fn handle_event(&mut self, now: Now, event: Event, replica: &dyn Replica) -> Vec<Action> {
@@ -4353,6 +4435,7 @@ impl Core {
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo,
             } => self.on_mutate_request(
                 now,
                 from,
@@ -4367,6 +4450,8 @@ impl Core {
                     routed_gen,
                     touched_gen,
                     inbox_ever,
+                    echo,
+                    run_by: None,
                 },
                 replica,
                 out,
@@ -4384,6 +4469,8 @@ impl Core {
                 committed,
                 // ADR-55: the sender says its grant is non-stealable.
                 non_stealable,
+                // ADR-76: the sender's stamp, kept for the next forward.
+                stamp,
             } => self.on_mutate_reply(
                 now,
                 from,
@@ -4397,6 +4484,7 @@ impl Core {
                     own_rows,
                     (committed, non_stealable),
                 ),
+                stamp,
                 replica,
                 out,
             ),

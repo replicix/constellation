@@ -1139,6 +1139,7 @@ impl Core {
                             own_rows: None,
                             committed: false,
                             non_stealable: false,
+                            stamp: None,
                         },
                     });
                 }
@@ -1193,6 +1194,7 @@ impl Core {
                             own_rows: None,
                             committed: false,
                             non_stealable: false,
+                            stamp: None,
                         },
                     });
                 }
@@ -1995,6 +1997,7 @@ impl Core {
                                 own_rows: None,
                                 committed: false,
                                 non_stealable: false,
+                                stamp: None,
                             },
                         });
                     }
@@ -2113,6 +2116,7 @@ impl Core {
                                 own_rows: None,
                                 committed: false,
                                 non_stealable: false,
+                                stamp: None,
                             },
                         });
                     }
@@ -2327,6 +2331,7 @@ impl Core {
                 own_rows: None,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
         });
     }
@@ -2501,6 +2506,7 @@ impl Core {
                     own_rows: None,
                     committed: false,
                     non_stealable: false,
+                    stamp: None,
                 },
             });
         }
@@ -3174,6 +3180,7 @@ impl Core {
                                 own_rows,
                                 committed: false,
                                 non_stealable: false,
+                                stamp: None,
                             },
                             class,
                             class.gated(),
@@ -3253,6 +3260,7 @@ impl Core {
                                     own_rows: None,
                                     committed: false,
                                     non_stealable: false,
+                                    stamp: None,
                                 },
                             });
                         }
@@ -3274,7 +3282,17 @@ impl Core {
                         (deps, 0),
                         tag,
                         settle,
-                        fence,
+                        // ADR-76 (review M3): the echo is not kept across the
+                        // park, so a forward re-entering here under a
+                        // non-stealable generation (this node lost the lease
+                        // meanwhile) is challenged, never run unbound. Its
+                        // requester's timer sends it again with a fresh one
+                        // (when `req` is `None`, nothing is answered).
+                        super::holder::Fence {
+                            echo: None,
+                            run_by: None,
+                            ..fence
+                        },
                         replica,
                         out,
                     );

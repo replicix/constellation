@@ -7585,8 +7585,10 @@ See: `crates/net/src/endpoint/lanes.rs`, `crates/net/src/endpoint.rs`
 
 ## ADR-74: A non-stealable holder runs a peer's forward only inside a renewal window
 
-**Status**: decided on 2026-12-03, as an interim fence; the wire echo below is
-the planned follow-up.
+**Status**: decided on 2026-12-03, as an interim fence; the wire echo
+([ADR-76](#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget))
+replaced it, except under `ack=s3`, where the renewal window stays as a second
+condition.
 
 **Context**: a non-stealable generation (a sticky grant, a designation) is
 honoured whatever the root says or the clock does
@@ -7729,3 +7731,97 @@ until they land and needs provisional rows and their rollback.
 
 **See**: `crates/authority/tests/sim/check.rs` (`r2_dark_holder`),
 `oracle.rs` (`end_of_run`) and `reach.rs` (`dark_throughout`).
+
+## ADR-76: A non-stealable holder runs a peer's forward only inside its requester's echoed budget
+
+**Status**: decided on 2026-12-03 (D2 of [ADR-74](#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)).
+
+**Context**: ADR-74 asked the root's word ("a renewal was answered within
+`w - m`") as a proxy for "the input this holder reads is not older than its
+requester's patience". The proxy is wrong both ways: a fresh renewal says
+nothing about how long one forward waited (a message held in the network, a
+backlog read after a wake: unsafe), and a holder cut from the root refuses
+forwards whose requesters are waiting right now (availability).
+
+**Decision**: the echo measures the forward itself, with one clock per side
+and no cross-node comparison.
+
+- Every `MutateReply` carries the sender's stamp: its node, its clock's id and
+  its honour reading. It is set in one place, where the core's step returns, so
+  that no reply site can forget it; a reply a driver builds for itself (a local
+  error, a timeout) carries none, and a requester never takes a stamp from it.
+- A requester keeps the latest stamp it holds from each node, with its wait
+  reading when the reply was handled (never earlier than the arrival). Every
+  forward carries that stamp, the wait elapsed since, and a budget. The budget
+  is what the requester's code guarantees from that send on: for a client op
+  (`Client`, `System`) that is not settling, the settle window `w` (its
+  attempts end `w` before its deadline and the settle runs at least `w`, on
+  every path that starts one); for a best-effort op, none (it ends in doubt at
+  once); for a replay, the rest of its deadline up to `w` and no promise (its
+  client heard `InDoubt` before the replay existed). A settle carries none.
+- The requester keeps the promise at the one place that answers `InDoubt`
+  (`finish_in_doubt`): no in-doubt answer before the latest send-time wait plus
+  budget it put on the wire; an op that ends early is held to it (counted by
+  policy; `Client` must stay 0).
+- The holder, for a peer's non-settle forward under a non-stealable generation
+  while it is not the unexpired lease holder, runs it only before `stamp +
+  elapsed + budget - m` on its own honour clock, and judges that instant on a
+  reading taken right before the run (a step can take seconds), not on the
+  step's. Otherwise it answers `Stale` and parks and journals nothing:
+  `Challenge` (no usable echo: the reply brings a stamp, the requester sends
+  again at once, at most twice, no attempt spent) or `Expired` (the forward
+  outlived its budget: an attempt is spent). A parked forward keeps its bound
+  and is judged again at release; a park with none, where the rule now applies,
+  is answered `Stale`. An echo is invalid if it names another node or another
+  clock (a restart), a reading from this node's future, an elapsed time longer
+  than this clock shows since the stamp, or a budget above this node's settle
+  window.
+- Settles, the holder's own ops, the unexpired lease holder, stealable
+  generations and rids the holder already decided (answered their outcome) are
+  exempt, and the restart quarantine's `Held` stays first.
+- Under `ack=s3` the holder's answer waits for the archive, which needs the
+  root, so the echo (a bound on the time to the run) is not enough: ADR-74's
+  renewal window stays there as a second condition.
+
+**Why it holds**: the requester heard the stamp at wait `r0` and sent at `s`
+(`e = s - r0`, budget `b`). `e` is at most the real time between the stamp and
+the send (wait never over-counts), the holder's honour reading advances at
+least as much as real time, and the requester answers in doubt no earlier than
+`s + b`. The holder runs only if its reading is below `stamp + e + b - m`, so
+the run is at least `m` before the requester's earliest in-doubt answer.
+A delay anywhere between (a held message, a stall, a suspend) is inside the
+holder's reading. No clock offset is compared and no skew bound is needed.
+
+**Limits** (stated, not closed):
+
+- R2 ([ADR-75](#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline)):
+  a forward the holder runs in time whose row lands after the in-doubt
+  answer (a holder outage longer than the remaining budget after the run, the
+  reply lost, a restart slower than that, a loaded ship path). The echo cannot
+  close it (the decision at the run cannot see the holder's future); it needs a
+  separate decision.
+- "m before" is `m` less a sub-second suspend the host does not count and less
+  the step lag between the last reading and the journal write
+  (`echo_ran_late` counts a run that outlasted `run_by + m`).
+- A requester that restarts inside its budget (at most `w`) forgets its
+  promise; a forward sent just before may run after its later ops. Not new
+  (the interim had it), and the simulation does not judge it.
+- A holder cut from the root now accepts peers' final rows without the bound
+  ADR-74 gave (`w - m` since a renewal): more unlanded rows of peers on one
+  disk, and more of R2's exposure.
+- The root (the lease holder) is exempt as before: a root stalled longer than a
+  requester's budget still runs queued forwards. It needs its own bound
+  where its parks are judged.
+
+**Cost**: one challenge round trip per requester and holder process, and per
+stamp older than about `(b - m) / (2 rho)` (rate bounds only); none in steady
+state, since every reply refreshes the stamp.
+
+**Consequences**: a holder cut from the root, and every sticky holder during a
+root failover, keep serving peers' writes. The simulation's renewal cap
+(`ns_renew_period_ms`) stays for now so that sweeps compare the echo with the
+interim on identical schedules.
+
+See: `crates/authority/src/core/delegate.rs` (`echo_gate`, `stale_park`,
+`delegate_execute_now`), `crates/authority/src/core/client.rs` (`forward_echo`,
+`finish_in_doubt`), `crates/engine/src/echo_wire.rs`.

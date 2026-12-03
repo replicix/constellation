@@ -30,6 +30,7 @@ pub mod cto;
 pub mod designation;
 pub mod doctor;
 pub mod e2e_pin;
+mod echo_wire;
 pub mod epoch;
 pub mod existence;
 pub mod fault;

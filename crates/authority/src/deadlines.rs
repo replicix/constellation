@@ -679,8 +679,9 @@ impl Deadlines {
             Class::Refuse,
             self.ns_forward_fresh > 0,
             format!(
-                "the settle window ({w} ms) is not above the expiry margin ({m}): a non-stealable \
-                 holder would refuse every peer's forward"
+                "the settle window ({w} ms) is not above the expiry margin ({m}): a requester's \
+                 budget (the settle window) less the margin is nothing, so a non-stealable \
+                 holder would answer every peer's forward `Stale`"
             ),
         );
         v

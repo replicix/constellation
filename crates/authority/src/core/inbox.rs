@@ -1194,6 +1194,7 @@ impl Core {
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.attempts = 0;
                 c.fence_bounces = 0;
+                c.stale_bounces = 0;
                 c.redirected = 0;
             }
             self.send_forward(now, rid, holder, 0, replica, out);
@@ -1369,6 +1370,7 @@ impl Core {
                     if let Some(c) = self.clients.get_mut(&rid) {
                         c.attempts = 0;
                         c.fence_bounces = 0;
+                        c.stale_bounces = 0;
                         c.redirected = 0;
                     }
                     self.send_forward(now, rid, l.holder, 0, replica, out);

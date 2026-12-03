@@ -9,7 +9,7 @@ use super::hold::Reoffer;
 use super::{Core, HoldRecord, S3For};
 use crate::action::{Action, S3Op};
 use crate::event::{HandoffAnswer, HoldOffer, OfferKind, PeerMsg};
-use crate::ids::{Epoch, NodeId, Now, OpId, Seq, WaitMs};
+use crate::ids::{Epoch, HonourMs, NodeId, Now, OpId, Seq, WaitMs};
 use crate::replica::Replica;
 use constellation_meta::delegation::Ownership;
 use constellation_meta::locks::LockTag;
@@ -32,6 +32,14 @@ pub(crate) struct Fence {
     /// The rid was ever put in the lease holder's inbox: it executes only
     /// through the lease holder (its drain), never at a designee.
     pub inbox_ever: bool,
+    /// ADR-76: the requester's echo of this node's latest stamp, as it
+    /// arrived. Only the gate of a non-stealable holder reads it.
+    pub echo: Option<crate::event::Echo>,
+    /// ADR-76: set by that gate once it ran the echo: the last instant on
+    /// this node's HONOUR clock at which the forward may still be run. A
+    /// park keeps it; `None` on a forward under the rule means "no valid
+    /// echo" and is answered `Stale` wherever it is next judged.
+    pub run_by: Option<HonourMs>,
 }
 
 /// `Fence::touched_gen` of a rid whose send history is not known here (a
@@ -542,6 +550,7 @@ impl Core {
                         own_rows: None,
                         committed: false,
                         non_stealable: false,
+                        stamp: None,
                     },
                 });
             }
@@ -592,6 +601,7 @@ impl Core {
                             own_rows: None,
                             committed: false,
                             non_stealable: false,
+                            stamp: None,
                         },
                     });
                     return;
@@ -630,6 +640,7 @@ impl Core {
                             own_rows: None,
                             committed: false,
                             non_stealable: false,
+                            stamp: None,
                         },
                     });
                     return;
@@ -874,6 +885,7 @@ impl Core {
                                 own_rows: None,
                                 committed: false,
                                 non_stealable: false,
+                                stamp: None,
                             },
                         });
                         return;
@@ -919,6 +931,7 @@ impl Core {
                                         own_rows: None,
                                         committed: false,
                                         non_stealable: false,
+                                        stamp: None,
                                     },
                                 });
                             }
@@ -952,6 +965,7 @@ impl Core {
                                     own_rows: None,
                                     committed: false,
                                     non_stealable: false,
+                                    stamp: None,
                                 },
                             });
                         }
@@ -972,6 +986,7 @@ impl Core {
                                     own_rows: None,
                                     committed: false,
                                     non_stealable: false,
+                                    stamp: None,
                                 },
                             });
                         }
@@ -1003,6 +1018,7 @@ impl Core {
                                     own_rows: None,
                                     committed: false,
                                     non_stealable: false,
+                                    stamp: None,
                                 },
                             });
                         }
@@ -1033,6 +1049,7 @@ impl Core {
                                     own_rows: None,
                                     committed: false,
                                     non_stealable: false,
+                                    stamp: None,
                                 },
                                 class,
                                 replica,
@@ -1348,6 +1365,7 @@ impl Core {
                 own_rows,
                 committed: false,
                 non_stealable: false,
+                stamp: None,
             },
             class,
             replica,

@@ -1232,6 +1232,7 @@ impl Core {
                 | Some(MutateOutcome::NotHolder { .. })
                 | Some(MutateOutcome::Held { .. })
                 | Some(MutateOutcome::Fenced { .. })
+                | Some(MutateOutcome::Stale { .. })
                 | Some(MutateOutcome::HolderUnreachable { .. }) => {}
                 Some(outcome) => {
                     if outcome == MutateOutcome::Abandoned {
@@ -1256,6 +1257,7 @@ impl Core {
                 | Some(MutateOutcome::NotHolder { .. })
                 | Some(MutateOutcome::Held { .. })
                 | Some(MutateOutcome::Fenced { .. })
+                | Some(MutateOutcome::Stale { .. })
                 | Some(MutateOutcome::HolderUnreachable { .. }) => {}
                 Some(MutateOutcome::Accepted { .. }) => {
                     self.stats.refused_entries_survived += 1;
@@ -1312,6 +1314,7 @@ impl Core {
             | Some(MutateOutcome::NotHolder { .. })
             | Some(MutateOutcome::Held { .. })
             | Some(MutateOutcome::Fenced { .. })
+            | Some(MutateOutcome::Stale { .. })
             | Some(MutateOutcome::HolderUnreachable { .. }) => return,
             Some(MutateOutcome::Errno(code)) if refusal_is_satisfied(&queued.op, code) => {
                 self.stats.stranded_replayed += 1;

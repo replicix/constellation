@@ -71,6 +71,9 @@ pub type MutateReplyParts = (
     // Plan 43 C1-2: the answer waited for a group or the archive; ADR-55:
     // and whether it is a non-stealable holder's.
     (bool, bool),
+    // ADR-76: the stamp of the core that built the answer (`None` for one
+    // this driver builds itself: a requester never takes a stamp from it).
+    Option<constellation_authority::Stamp>,
 );
 
 /// How often [`StepProfile`] is logged.
@@ -3974,6 +3977,7 @@ impl Driver {
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo,
                 reply,
             } => {
                 let deps = Position::from_postcard(&deps);
@@ -3987,6 +3991,7 @@ impl Driver {
                             0,
                             (OwnChunks::None, None),
                             (false, false),
+                            None,
                         ));
                         return None;
                     }
@@ -4015,6 +4020,7 @@ impl Driver {
                                 0,
                                 (OwnChunks::None, None),
                                 (false, false),
+                                None,
                             ));
                             return None;
                         }
@@ -4043,6 +4049,7 @@ impl Driver {
                         routed_gen,
                         touched_gen,
                         inbox_ever,
+                        echo,
                     },
                 }))
             }
@@ -5343,6 +5350,7 @@ impl Driver {
                 own_rows,
                 committed,
                 non_stealable,
+                stamp,
             } => {
                 tracing::trace!(target: "constellation::fwd", req = req.0, "mutate reply sent");
                 if let Some(tx) = self.mutate_replies.remove(&req) {
@@ -5363,6 +5371,7 @@ impl Driver {
                                 gen,
                                 (own_chunks, own_rows),
                                 (committed, non_stealable),
+                                stamp,
                             ));
                         });
                     } else {
@@ -5373,6 +5382,7 @@ impl Driver {
                             gen,
                             (own_chunks, own_rows),
                             (committed, non_stealable),
+                            stamp,
                         ));
                     }
                 }
@@ -6113,6 +6123,7 @@ impl Driver {
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo,
             } => {
                 // A manifest naming chunks still uploading here (a `back`
                 // close) says so; the recipient awaits them, and this
@@ -6152,11 +6163,13 @@ impl Driver {
                                 own_rows: None,
                                 committed: false,
                                 non_stealable: false,
+                                stamp: None,
                             },
                         }));
                         return;
                     }
                 };
+                let echo = echo.map(crate::echo_wire::echo_to_wire);
                 tokio::spawn(async move {
                     let payload = Payload::MutateRequest {
                         part: PARTITION.to_string(),
@@ -6174,6 +6187,7 @@ impl Driver {
                         routed_gen,
                         touched_gen,
                         inbox_ever,
+                        echo,
                     };
                     let started = std::time::Instant::now();
                     if denied {
@@ -6230,6 +6244,7 @@ impl Driver {
                             own_rows,
                             committed,
                             non_stealable,
+                            stamp,
                         })) if req_id == req.0 => {
                             let position = Position {
                                 seq: position_seq,
@@ -6267,6 +6282,10 @@ impl Driver {
                                     own_rows: constellation_meta::OwnRows::from_wire(&own_rows),
                                     committed,
                                     non_stealable,
+                                    // The stamp the holder's core minted;
+                                    // the driver's own replies (below)
+                                    // carry none.
+                                    stamp: stamp.map(crate::echo_wire::stamp_from_wire),
                                 },
                             }));
                         }
@@ -6287,6 +6306,7 @@ impl Driver {
                                     own_rows: None,
                                     committed: false,
                                     non_stealable: false,
+                                    stamp: None,
                                 },
                             }));
                         }

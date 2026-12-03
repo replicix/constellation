@@ -22,7 +22,7 @@ pub use constellation_mtree::keys::snapshot_id;
 pub use error::MetaError;
 pub use mutate::{
     execute as execute_mutate, execute_admitted, execute_tagged, MutateOp, MutateOutcome,
-    OwnChunks, OwnRows, OwnTx, OWN_ROWS_CAP,
+    OwnChunks, OwnRows, OwnTx, StaleWhy, OWN_ROWS_CAP,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use mutate::{set_after_write_hook_for_tests, set_before_write_hook_for_tests};

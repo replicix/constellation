@@ -1605,6 +1605,7 @@ pub async fn run_gossip<S: PeerService>(
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo,
             } => {
                 // The request carries `rid`/`acked_through`, which mutate
                 // per-requester exactly-once dedup state: an enrolled peer
@@ -1628,8 +1629,8 @@ pub async fn run_gossip<S: PeerService>(
                         *applied,
                         *settle,
                     );
-                    let (routed_gen, touched_gen, inbox_ever) =
-                        (*routed_gen, *touched_gen, *inbox_ever);
+                    let (routed_gen, touched_gen, inbox_ever, echo) =
+                        (*routed_gen, *touched_gen, *inbox_ever, *echo);
                     let (part, op, deps, pending, lock_tag) = (
                         part.clone(),
                         op.clone(),
@@ -1655,6 +1656,7 @@ pub async fn run_gossip<S: PeerService>(
                                 routed_gen,
                                 touched_gen,
                                 inbox_ever,
+                                echo,
                             )
                             .await;
                     });
@@ -2116,6 +2118,7 @@ async fn handle_stream<S: PeerService>(
                 routed_gen,
                 touched_gen,
                 inbox_ever,
+                echo,
             } => {
                 // The request carries `rid`/`acked_through`, which mutate
                 // per-requester exactly-once dedup state: only the node that
@@ -2140,6 +2143,7 @@ async fn handle_stream<S: PeerService>(
                                 routed_gen,
                                 touched_gen,
                                 inbox_ever,
+                                echo,
                             )
                             .await,
                     )
@@ -4480,6 +4484,7 @@ mod tests {
                 routed_gen: 7,
                 touched_gen: u64::MAX,
                 inbox_ever: true,
+                echo: None,
             },
             Payload::ChunksDurable {
                 from: 2,

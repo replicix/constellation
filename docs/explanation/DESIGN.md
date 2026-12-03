@@ -1585,24 +1585,24 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   a cross-subtree op involving one with `EXDEV`. The designee keeps writing
   indefinitely, with or without S3 (its claim cannot be stolen), and its
   stream reaches the root when it reconnects.
-- **Designee cut from the root → peers' writes wait for a renewal.** A
-  non-stealable holder is honoured whatever the root says, so one that stalled
-  (a suspend, a backlog) would run the forwards queued meanwhile after their
-  requesters told the unsettled `EIO` and moved on, and the rows would land
-  after the requesters' later ops (I4,
+- **Designee cut from the root → peers' writes run inside their requesters'
+  budgets.** A non-stealable holder is honoured whatever the root says, so one
+  that stalled (a suspend, a backlog) or read a forward held in the network
+  would run it after its requester told the unsettled `EIO` and moved on, and
+  the row would land after the requester's later ops (I4,
   [ADR-45](DECISIONS.md#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)).
-  It runs a peer's forward only while the root answered a renewal that the
-  holder itself sent within `ns_forward_fresh` (`w - m`, 29 s at the defaults;
-  its own clock only), and after its install; otherwise it answers `Fenced`,
-  parks and journals nothing, and the op ends in doubt at its requester. A park
-  is judged again when it is released (its age on the honour clock, which counts
-  a suspend, and the same renewal test). Settles, the designee's own ops and
-  rids it has already decided are not fenced. The cost is availability while a
-  designee is cut from the root but reachable by peers, which includes a root
-  failover longer than `w - m` (peers' writes into the subtree end in doubt
-  meanwhile); a per-forward freshness proof on the wire is the follow-up that
-  gives it back
-  ([ADR-74](DECISIONS.md#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)).
+  Every forward therefore carries the latest stamp its requester heard from the
+  holder (the holder's own honour reading), the requester's wait since, and
+  the budget the requester will still wait; the holder runs it only before
+  `stamp + elapsed + budget - m` on its own clock, and otherwise answers
+  `Stale` (nothing parked or journaled), which costs one round trip when the
+  requester has no stamp yet. Settles, the designee's own ops and rids it has
+  already decided are exempt. No cross-node clock is read, and a designee cut
+  from the root serves its peers as before. Not closed: a row executed in time
+  whose reply is lost and which lands after the in-doubt answer (a holder
+  outage longer than the remaining budget); under `ack=s3` the renewal window
+  of the interim fence stays as a second condition
+  ([ADR-76](DECISIONS.md#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)).
 - **Designee goes dark right after running a peer's write → that write may
   land after its `EIO`.** A designee that fsyncs a peer's forward, loses the
   answer and goes dark to every peer within milliseconds, staying away until

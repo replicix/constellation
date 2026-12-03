@@ -131,6 +131,7 @@ fn tells_outcome(o: &constellation_meta::MutateOutcome) -> Option<bool> {
         | M::NotHolder { .. }
         | M::Busy
         | M::Fenced { .. }
+        | M::Stale { .. }
         | M::HolderUnreachable { .. } => None,
     }
 }

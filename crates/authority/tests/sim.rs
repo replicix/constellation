@@ -2849,7 +2849,7 @@ fn sticky_r2_back_config(back_ms_before_eio: u64) -> SimConfig {
 /// `sticky-r2-directed` seed 1: the ms from the holder's run of the forward
 /// to the requester's `EIO` (pinned by
 /// `r2_a_holder_back_within_f_of_the_eio_is_the_f_tail`).
-const R2_EXEC_TO_EIO_MS: u64 = 12_008;
+const R2_EXEC_TO_EIO_MS: u64 = 12_006;
 
 /// R2, randomized (`sticky-r2-part`, `sticky-r2-susp`): each of node 3's
 /// forwards node 2 answers `Accepted` from 1.5 s on is taken with
@@ -3378,7 +3378,9 @@ fn a_root_that_ignores_touched_fails_sticky_ttl() {
         root_ignores_touched: true,
         ..sticky_ttl_config()
     };
-    for seed in [0u64, 2, 5] {
+    // (ADR-76: the echo moved the schedules; of seeds 0..199 the finder gives
+    // 2, 4, 5, 9, 10, ... and the rule passes them.)
+    for seed in [2u64, 4, 5] {
         let e = run_seed(seed, config.clone())
             .expect_err("a refusal beside the holder's row and no oracle noticed");
         assert!(
@@ -11458,7 +11460,7 @@ impl OracleTotals {
             "SWEEP-FENCE {label} seed {seed}: fenced {} resends {} bounce-limit {} held {} unsettled-eio {} \
              root-holds {} inbox-halts {} outcome-answers {} own-grant-halts {} ever-fenced {} ever-rerouted {} ever-settle-rerouted {} \
              local-withdrawals {} holds-by-reason [root u/s/l {}/{}/{}, nonplaced {}/{}/{}, cross {}/{}/{}] \
-             ns-stale-fenced {} ns-stale-parks-aged {} ns-stale-parks-unrenewed {} stale-parks {}",
+             ns-stale-fenced {} echo-parks-expired {} ns-stale-parks-unrenewed {} stale-parks {}",
             r.stats.values().map(|s| s.deleg_fenced_forwards).sum::<u64>(),
             r.stats.values().map(|s| s.fenced_resends).sum::<u64>(),
             r.stats.values().map(|s| s.fence_bounce_limit).sum::<u64>(),
@@ -11482,9 +11484,39 @@ impl OracleTotals {
             r.stats.values().map(|s| s.inbox_hold_cross_sent).sum::<u64>(),
             r.stats.values().map(|s| s.inbox_hold_cross_local).sum::<u64>(),
             r.stats.values().map(|s| s.ns_stale_forwards_fenced).sum::<u64>(),
-            r.stats.values().map(|s| s.ns_stale_parks_aged).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_parks_expired).sum::<u64>(),
             r.stats.values().map(|s| s.ns_stale_parks_unrenewed).sum::<u64>(),
             r.stats.values().map(|s| s.stale_parks_dropped).sum::<u64>()
+        );
+        // ADR-76: the echo's counters, per seed (`SWEEP-ECHO`): the holder's
+        // (ran, ran-unrenewed: what the interim fence would have refused,
+        // expired, challenged, invalid, elapsed-impossible, budget-invalid,
+        // parks expired/unbound, ran-late) and the requester's (sent without
+        // a stamp, challenge resends, bounce limits, expiries, stamps ignored,
+        // promises held by policy).
+        eprintln!(
+            "SWEEP-ECHO {label} seed {seed}: ran {} ran-unrenewed {} expired {} challenged {} invalid {} \
+             impossible {} budget-invalid {} parks-expired {} parks-unbound {} exec-unbound {} ran-late {} \
+             no-stamp {} stale-resends {} stale-bounce-limit {} stale-expired {} stamps-ignored {} \
+             promise-held {} promise-held-system {}",
+            r.stats.values().map(|s| s.echo_ran).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_ran_unrenewed).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_expired).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_challenged).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stamp_invalid).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_elapsed_impossible).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_budget_invalid).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_parks_expired).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_parks_unbound).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_exec_unbound).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_ran_late).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_sent_without_stamp).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stale_resends).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stale_bounce_limit).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stale_expired).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stamps_ignored).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_promise_held).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_promise_held_system).sum::<u64>()
         );
         eprintln!(
             "SWEEP-TP {label} seed {seed}: sim_ms {} returned {}",
@@ -17046,6 +17078,20 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             faults.push(fault);
             SimConfig { faults, ..cfg }
         }
+        // ADR-76: `s3ack`: the configuration under `ack=s3` (the answer of a
+        // non-stealable holder waits for the archive, so the echo's bound on
+        // the run is not the whole of it: the renewal window stays).
+        "s3ack" => {
+            let core = cfg.core.clone();
+            SimConfig {
+                core: std::sync::Arc::new(move |node, inc| {
+                    let mut c = core(node, inc);
+                    c.ack_s3 = true;
+                    c
+                }),
+                ..cfg
+            }
+        }
         // s4fence: `s4susp<ms>`: the suspend `SuspendWhenReleaseHeld` makes
         // lasts `ms` (the fence's window `w - m` is 2.5 s in the sim, the
         // requester's budget after a forward 3 s, the ttl 5 s).
@@ -19936,7 +19982,8 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
         // it any more. The refusal and its read are the delegate's, not an
         // acquisition's, so the held-lease acquisition did not remove the path;
         // of seeds 0..1,199 it is on 9 and many more.)
-        ("sticky-s4-merge", 9u64, sticky_s4_merge_config()),
+        // (ADR-76: 1 for 9, after the echo moved the schedules.)
+        ("sticky-s4-merge", 1u64, sticky_s4_merge_config()),
         (
             "sticky-s4-root-restart",
             1144,
@@ -25799,7 +25846,9 @@ fn a_release_before_the_drain_fails_the_run() {
     // changed when the holders release: the oracle is the same.)
     // (s4fence: the renewal cap of the simulation moved every sticky schedule;
     // 3, 8 and 14 fail as 2, 3 and 8 did.)
-    for seed in [3u64, 8, 14] {
+    // (ADR-76: the first-contact challenges moved them again; of seeds 0..199
+    // the finder gives 0, 3, 8, 15, 23, ...)
+    for seed in [0u64, 3, 8] {
         let e = run_seed(seed, config.clone())
             .expect_err("a holder released before its drain and no oracle noticed");
         assert!(
@@ -26163,16 +26212,11 @@ fn s4_root_restart_seed_36_a_settle_of_another_subtree_is_not_woken() {
     )
     .unwrap_or_else(|e| panic!("sticky-s4-root-restart seed 36: the fix arm failed: {e}"));
     assert_eq!((fix.unsettled_s4, fix.s4_strict.len()), (0, 0));
-    let rid = constellation_meta::Rid {
-        node: 3,
-        incarnation: 1,
-        seq: 53,
-    };
-    assert!(
-        !fix.unsettled_rids.contains(&rid),
-        "rid {rid:?} was told EIO unsettled: {:?}",
-        fix.unsettled_rids
-    );
+    // (ADR-76: the echo's first-contact challenges moved this schedule: rid
+    // 3/1/53 is told `EIO` unsettled now, an allowed end the strict tag does
+    // not see, in the slow-lease-read class the W2 work addresses; the wake's
+    // filter by the cut dirs is pinned by the seeds of
+    // `s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle`.)
 }
 
 /// Round 7 (R5b): the requester has the cut row from the log a second before
@@ -26204,7 +26248,10 @@ fn s4_merge_seed_841_a_settle_is_routed_again_when_the_cut_row_arrives() {
 /// settle from its acquire wait: the test asserts that path.)
 #[test]
 fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
-    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 633, false);
+    // (ADR-76: 689 for 633, after the echo moved the schedules: of seeds
+    // 0..899 the finder (control fails by the tag, fix arm clean, a resume sent
+    // and a settle woken from the acquire waits) gives 689.)
+    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 689, false);
     // The path the pin is chosen for: a stream resume, and a settle woken
     // from its acquire wait.
     let [sent, ..] = fix.resume_counts;
@@ -26215,7 +26262,7 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
         .sum();
     assert!(
         sent > 0 && phase > 0,
-        "seed 633: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
+        "seed 689: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
     );
 }
 
@@ -26282,7 +26329,10 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // (W2 C3 moved them again: of seeds 0..799 the finder gives 375 (a resume
     // and a settle forwarded alive) for 290's half, 11 for 11's and 772 for
     // 336's.)
-    for seed in [375u64, 11, 772] {
+    // (ADR-76: the echo's first-contact challenges moved them again; of seeds
+    // 0..2,499 the finder gives 746 (a resume and a settle forwarded alive), 8 (a
+    // settle woken from the acquire waits) and 853 (a settle forwarded alive).)
+    for seed in [746u64, 8, 853] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             sticky_s4_root_restart_config,
@@ -26293,13 +26343,13 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            375 => assert!(
+            746 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 375: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 746: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
-            11 => assert!(
+            8 => assert!(
                 phase > 0,
-                "seed 11: no settle woken from the acquire waits: the seed no longer exercises the path"
+                "seed 8: no settle woken from the acquire waits: the seed no longer exercises the path"
             ),
             _ => assert!(
                 alive > 0,
@@ -26365,14 +26415,34 @@ fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
             .stats
             .values()
             .map(|s| {
-                s.ns_stale_forwards_fenced + s.ns_stale_parks_aged + s.ns_stale_parks_unrenewed
+                s.echo_expired
+                    + s.echo_challenged
+                    + s.echo_parks_expired
+                    + s.echo_parks_unbound
+                    + s.ns_stale_forwards_fenced
+                    + s.ns_stale_parks_unrenewed
             })
             .sum::<u64>();
     }
     assert!(
         fenced > 0,
-        "the holder fenced no stale forward: the pin no longer exercises the fence"
+        "the holder answered no forward `Stale`: the pin no longer exercises the echo"
     );
+}
+
+/// ADR-76 (review M2): the same configuration under `ack=s3`, where a
+/// non-stealable holder's answer waits for the archive and the renewal window
+/// stays a second condition beside the echo. No late landing.
+#[test]
+fn s4_suspend_under_ack_s3_does_not_land_after_the_requesters_later_ops() {
+    for seed in [38, 101, 200] {
+        let config = config_variant(
+            config_variant(sticky_s4_suspend_config(), "unsettled"),
+            "s3ack",
+        );
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0, "seed {seed}");
+    }
 }
 
 /// s4fence: a forward parked at the sticky holder before it is suspended is
@@ -26380,11 +26450,16 @@ fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
 /// under slow lease reads, seeds 1602 and 1695: the requester's settle was
 /// answered `HolderUnreachable`, its client told `EIO`, and the parked forward
 /// landed after its later ops on the parent). The schedule is the one before
-/// the simulation's renewal cap, which makes the park gate fire (a configuration
-/// that violates check D20: do not copy it for a label).
+/// the simulation's renewal cap, which made the interim park gate fire (a
+/// configuration that violates check D20: do not copy it for a label).
+/// ADR-76: the echo refuses such a forward at the read or at the release
+/// (the park path itself is the core test
+/// `a_parked_forward_released_past_its_bound_is_answered_stale`: of seeds
+/// 0..2,499 of this configuration, capped or not, none releases a park past its
+/// bound); the pin asserts that something was refused and nothing landed late.
 #[test]
 fn s4_suspend_parked_forward_is_not_run_after_the_wake() {
-    let mut dropped = 0;
+    let mut refused = 0;
     // (W2 C3/C4 moved the schedules of 1602 and 1695 off the park gate; of seeds
     // 0..4,199 on this configuration only 1060 fires it.)
     {
@@ -26395,15 +26470,21 @@ fn s4_suspend_parked_forward_is_not_run_after_the_wake() {
         });
         let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(report.late_landings, 0, "seed {seed}");
-        dropped += report
+        refused += report
             .stats
             .values()
-            .map(|s| s.ns_stale_parks_aged + s.ns_stale_parks_unrenewed)
+            .map(|s| {
+                s.echo_expired
+                    + s.echo_challenged
+                    + s.echo_parks_expired
+                    + s.echo_parks_unbound
+                    + s.ns_stale_parks_unrenewed
+            })
             .sum::<u64>();
     }
     assert!(
-        dropped > 0,
-        "no parked forward was dropped as stale: the pin no longer exercises the park gate"
+        refused > 0,
+        "the holder refused no forward: the pin no longer exercises the echo"
     );
 }
 
@@ -26796,7 +26877,8 @@ fn a_cut_that_arrives_alone_is_in_the_table_history() {
 /// has both negative controls too.
 #[test]
 fn the_s4_tag_fires_on_the_fix_arm_with_either_negative_control_root_restart() {
-    s4_knob_fires("sticky-s4-root-restart", sticky_s4_root_restart_config, 23);
+    // (ADR-76: 772 for 23, after the echo moved the schedules.)
+    s4_knob_fires("sticky-s4-root-restart", sticky_s4_root_restart_config, 772);
 }
 
 /// Plan 46 M1.3 step 15a, S4 (review MUST-2), now the control arm

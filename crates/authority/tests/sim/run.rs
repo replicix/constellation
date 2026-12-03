@@ -8375,6 +8375,25 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             ));
         }
     }
+    // ADR-76 tripwires: a promise a forward made that a path then did not
+    // honour (`finish_in_doubt` held the op to it), and an echo no honest
+    // requester sends (an elapsed time longer than the holder's clock shows,
+    // a budget above the settle window), are requester bugs. Any fails.
+    for (id, stats) in &report.stats {
+        if stats.echo_promise_held > 0
+            || stats.echo_elapsed_impossible > 0
+            || stats.echo_budget_invalid > 0
+            || stats.echo_exec_unbound > 0
+        {
+            return Err(format!(
+                "node {id}: the echo's promise broke (held {}, elapsed impossible {}, budget invalid {})\n  stats: {:#?}",
+                stats.echo_promise_held,
+                stats.echo_elapsed_impossible,
+                stats.echo_budget_invalid,
+                report.stats
+            ));
+        }
+    }
     // B128 tripwire: the root's move of grants into a generation never takes
     // a record from an inode the node's own stream already serves (the
     // shared table's records of the stream stay where they are). Any fails.

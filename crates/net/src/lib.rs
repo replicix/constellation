@@ -60,8 +60,8 @@ pub use iroh_gossip::proto::TopicId;
 pub use message::{
     Beat, ChunkDecline, ChunkStatus, EpochCarrier, EpochClaim, LeaseKeyWire, LeaseReadWire,
     LockOutcomeWire, LockRenewResultWire, LockRenewWire, LockTestOutcomeWire, Payload, Signed,
-    SnapshotBatchOutcome, SnapshotItem, SnapshotItemResult, SnapshotRowWire, ALPN, BULK_ALPN,
-    MAX_SNAPSHOT_DELETES_PER_BATCH, MAX_SNAPSHOT_REASON_BYTES,
+    SnapshotBatchOutcome, SnapshotItem, SnapshotItemResult, SnapshotRowWire, WireEcho, WireStamp,
+    ALPN, BULK_ALPN, MAX_SNAPSHOT_DELETES_PER_BATCH, MAX_SNAPSHOT_REASON_BYTES,
 };
 pub use paths::PathSummary;
 pub use peers::{run_gossip, Peer, PeerEnrollment, Peers, Refresher};
