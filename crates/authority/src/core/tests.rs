@@ -47609,6 +47609,37 @@ fn a_stale_lock_renewal_read_does_not_move_the_root_back() {
     assert_eq!(h.core.stats.lease_guard_drops_sent, 1);
 }
 
+/// A read of an older renewal that lands after a newer one is published in
+/// the stats (`lease_guard_keeps_renewal`) and leaves the newer body seen.
+#[test]
+fn a_late_read_of_an_older_renewal_is_counted_in_the_stats() {
+    let mut h = Harness::new(1);
+    let first = lock_renew_read(&mut h);
+    let second = lock_renew_read(&mut h);
+    let newer = Lease {
+        holder_wait_ms: 2_000,
+        ..lease_of(1, 1, 8_000)
+    };
+    let older = Lease {
+        holder_wait_ms: 1_000,
+        ..lease_of(1, 1, 9_000)
+    };
+    h.step(Event::S3 {
+        op: first,
+        result: S3Result::LeaseGet(Ok(Some((newer.clone(), tag())))),
+    });
+    assert_eq!(h.core.stats.lease_guard_keeps_renewal, 0);
+    h.step(Event::S3 {
+        op: second,
+        result: S3Result::LeaseGet(Ok(Some((older, tag())))),
+    });
+    assert_eq!(h.core.stats.lease_guard_keeps_renewal, 1);
+    assert_eq!(
+        h.core.lease.last_seen.as_ref().map(|l| l.renewal_key()),
+        Some(newer.renewal_key())
+    );
+}
+
 /// M1 (review): a stale lock read that lands does not date the old holder
 /// with its handling time: a read sent before that landing and served after
 /// the takeover still wins.
@@ -80734,6 +80765,7 @@ mod kept_member {
                 Some(carried.renewal_key()),
                 "read {i}: the body last seen is kept"
             );
+            assert_eq!(h.core.lease.guard_keeps_renewal, i as u64 + 1);
             assert!(
                 h.core.hold_ended_is(carrier_of(&carried), Reclaim::Owed),
                 "read {i}: an older renewal is no move: {:?}",
@@ -80775,6 +80807,7 @@ mod kept_member {
             h.core.lease.last_seen.as_ref().map(|l| l.renewal_key()),
             Some(restarted.renewal_key())
         );
+        assert_eq!(h.core.lease.guard_keeps_renewal, 2);
         // The re-claim landed (a later renewal, its expiry moved): settled.
         let reclaimed = Lease {
             holder_wait_ms: 20_000,
@@ -80786,6 +80819,96 @@ mod kept_member {
         assert!(!h.core.epoch_reclaim_due());
         h.core.promise_after_event(h.clk(), &h.meta, &mut out);
         assert!(h.core.hold_ended_is(carrier_of(&carried), Reclaim::Settled));
+    }
+
+    /// An older renewal read after a newer one of the same tenure keeps the
+    /// newer body and is counted; the newer one, delivered after, replaces it.
+    #[test]
+    fn an_older_renewal_read_after_a_newer_one_keeps_the_newer_body() {
+        let mut h = Harness::new(1);
+        let older = Lease {
+            holder_wait_ms: 1_000,
+            ..lease_of(1, 1, 9_000)
+        };
+        let newer = Lease {
+            holder_wait_ms: 2_000,
+            ..lease_of(1, 1, 8_000)
+        };
+        assert!(h.core.lease.note_object(&newer));
+        assert!(
+            h.core.lease.note_object(&older),
+            "the holder it names stands"
+        );
+        assert_eq!(h.core.lease.guard_keeps_renewal, 1);
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.renewal_key()),
+            Some(newer.renewal_key())
+        );
+        let newest = Lease {
+            holder_wait_ms: 3_000,
+            ..newer.clone()
+        };
+        assert!(h.core.lease.note_object(&newest));
+        assert_eq!(h.core.lease.guard_keeps_renewal, 1);
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.renewal_key()),
+            Some(newest.renewal_key())
+        );
+    }
+
+    /// A read of another holder or of a later epoch replaces the body last
+    /// seen whatever its holder's wait clock says: the clocks of two holders
+    /// or two tenures are not comparable.
+    #[test]
+    fn a_read_of_another_holder_or_epoch_replaces_the_body_last_seen() {
+        let mut h = Harness::new(1);
+        let seen = Lease {
+            holder_wait_ms: 50_000,
+            ..lease_of(1, 1, 60_000)
+        };
+        assert!(h.core.lease.note_object(&seen));
+        let other_holder = Lease {
+            holder_wait_ms: 10,
+            ..lease_of(2, 1, 61_000)
+        };
+        assert!(h.core.lease.note_object(&other_holder));
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.holder),
+            Some(2),
+            "another holder replaces"
+        );
+        assert!(h.core.lease.note_object(&seen));
+        let later_epoch = Lease {
+            holder_wait_ms: 10,
+            ..lease_of(1, 2, 62_000)
+        };
+        assert!(h.core.lease.note_object(&later_epoch));
+        assert_eq!(
+            h.core.lease.last_seen.as_ref().map(|l| l.epoch),
+            Some(2),
+            "a later epoch replaces"
+        );
+        assert_eq!(h.core.lease.guard_keeps_renewal, 0);
+    }
+
+    /// A release read late (its wait clock reads zero) still replaces the
+    /// renewal it ends.
+    #[test]
+    fn a_released_body_read_late_replaces_the_body_last_seen() {
+        let mut h = Harness::new(1);
+        let renewal = Lease {
+            holder_wait_ms: 5_000,
+            ..lease_of(1, 1, 9_000)
+        };
+        assert!(h.core.lease.note_object(&renewal));
+        let released = Lease {
+            released: true,
+            holder_wait_ms: 0,
+            ..renewal.clone()
+        };
+        assert!(h.core.lease.note_object(&released));
+        assert!(h.core.lease.last_seen.as_ref().is_some_and(|l| l.released));
+        assert_eq!(h.core.lease.guard_keeps_renewal, 0);
     }
 
     /// M1 (stale key): a member that saw a renewal of the tenure's lease newer

@@ -2346,6 +2346,9 @@ pub struct Stats {
     /// evidence behind the cached holder.
     pub lease_guard_drops_epoch: u64,
     pub lease_guard_drops_sent: u64,
+    /// ... and lease reads of an older renewal of the body last seen, which
+    /// kept that body (rule c).
+    pub lease_guard_keeps_renewal: u64,
     /// ADR-64 round 9 (review 3, MUST-2): this node's own settles found
     /// backing off (`Backoff`) when its acquisition opened the view, resolved
     /// then and not at the back-off timer.
@@ -4864,6 +4867,7 @@ impl Core {
         self.lease.reading_claimable = false;
         self.stats.lease_guard_drops_epoch = self.lease.guard_drops_epoch;
         self.stats.lease_guard_drops_sent = self.lease.guard_drops_sent;
+        self.stats.lease_guard_keeps_renewal = self.lease.guard_keeps_renewal;
     }
 
     fn on_timer(&mut self, now: Now, id: TimerId, replica: &dyn Replica, out: &mut Vec<Action>) {

@@ -215,6 +215,9 @@ pub struct LeaseState {
     /// holder's evidence that named another holder (rule b).
     pub guard_drops_epoch: u64,
     pub guard_drops_sent: u64,
+    /// Lease reads of an older renewal of the tenure last seen (rule c): the
+    /// last seen body was kept.
+    pub guard_keeps_renewal: u64,
     /// The last lease object read from S3, for `AcquireProgress`-style
     /// progress detection and the cached holder (what `obs.body` holds,
     /// plus whatever `note_object` cached without an observation).
@@ -1131,7 +1134,8 @@ impl LeaseState {
     /// read sent before the evidence behind the cached holder
     /// ([`Self::cached_at`], a holder signal carries no epoch) does not
     /// replace that holder. A read sent after it always wins, so a stale
-    /// redirect is corrected by the next read.
+    /// redirect is corrected by the next read; (c) an older renewal of the
+    /// body last seen does not replace it.
     ///
     /// Returns whether the body passed the epoch guard: `false` for one
     /// older than the last seen (it is dropped, and no caller may route by
@@ -1160,7 +1164,28 @@ impl LeaseState {
                 }
             }
         }
-        self.last_seen = Some(lease.clone());
+        // (c) An older renewal of the tenure last seen (its holder's wait
+        // clock is behind) is a read served before that renewal landed: the
+        // holder it names stands, but it does not replace the body. Its
+        // expiry says nothing of its age (a holder's wall clock may step
+        // back between renewals). Taken as the last seen, it set the
+        // knowledge back, and a carrier that had just closed its epoch read
+        // its own unmoved lease as moved and settled the re-claim it owed
+        // (`delegated-epoch` seeds 340, 610 and 1532 under slow lease reads).
+        // A release is never older than the unreleased body it ends.
+        let older_renewal = !lease.released
+            && self.last_seen.as_ref().is_some_and(|seen| {
+                seen.holder == lease.holder
+                    && seen.epoch == lease.epoch
+                    && seen.holder_clock == lease.holder_clock
+                    && seen.config_version == lease.config_version
+                    && lease.holder_wait_ms < seen.holder_wait_ms
+            });
+        if older_renewal {
+            self.guard_keeps_renewal += 1;
+        } else {
+            self.last_seen = Some(lease.clone());
+        }
         true
     }
 
