@@ -108373,3 +108373,285 @@ mod c3_lane;
 
 #[path = "held_acquire_tests.rs"]
 mod held_acquire;
+
+/// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
+/// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
+/// forward while a renewal the root answered is fresh, but a fresh renewal
+/// says nothing about how long the forward itself waited: one held in
+/// flight past its requester's in-doubt `EIO` (ADR-45's exception) and read
+/// by a holder that has renewed meanwhile runs, and its row lands after the
+/// requester's later ops (I4 `unacked_fails_never_lands_late`). Each test
+/// drives a real requester (node 2) to its in-doubt answer with every send
+/// to the holder (node 3, sticky generation 7 over `/d1`) held in flight,
+/// then hands the held forwards to the holder. Both fail on the parent: the
+/// renewed holder runs the forward.
+mod echo_holes {
+    use super::route_fence_executor::{advance_to, designee, root_renews, root_renews_again};
+    use super::*;
+    use crate::replica::Replica;
+    use constellation_fs_core::Ino;
+    use constellation_meta::{Position, SubtreeKind};
+    use std::collections::{BTreeMap, VecDeque};
+
+    /// The requester, node 2: its replica holds `/d1` and node 3's sticky
+    /// generation 7 over it (the records the holder's [`designee`] installed).
+    fn requester(d1: Ino) -> Harness {
+        let mut r = Harness::new(2);
+        r.core.cfg.delegation = true;
+        r.core.cfg.p2p = true;
+        r.core.lease.cached_holder = Some(1);
+        r.step(Event::Peers {
+            registry_complete: true,
+            links: [1, 3]
+                .into_iter()
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: false,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
+        let records = vec![
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d1".into(),
+                ino: d1,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::DelegateNode {
+                node: 3,
+                gen: 7,
+                dirs: vec![constellation_meta::SubtreeGrant {
+                    dir: d1,
+                    kind: SubtreeKind::Sticky,
+                }],
+            },
+        ];
+        Replica::install_streamed(&r.meta, 1, 1, 1, 2, &records, true, (0, 0)).unwrap();
+        r
+    }
+
+    /// The root's (node 1's) answer `outcome` to the requester's `req`.
+    fn root_answer(req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
+        Event::Peer {
+            from: 1,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome,
+                base: None,
+                position: Position::ZERO,
+                gen,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+            },
+        }
+    }
+
+    /// Runs the requester's op `seq` (a create in `/d1`) to the answer its
+    /// application is told. Every send to the holder is held in flight
+    /// (returned in send order, never delivered here); the root redirects the
+    /// first send it gets to the holder (with generation 7) and answers every
+    /// later one `HolderUnreachable` (it cannot reach the holder either).
+    fn run_cut_from_holder(
+        r: &mut Harness,
+        d1: Ino,
+        seq: u64,
+    ) -> (Option<ClientReply>, Vec<PeerMsg>) {
+        let rid = r.rid(seq);
+        let op = MutateOp::Create {
+            parent: d1,
+            name: format!("f{seq}"),
+            ino: r.meta.allocate_ino(d1).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let mut queue = VecDeque::new();
+        queue.push_back(r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        }));
+        let mut pending: BTreeMap<TimerId, u64> = BTreeMap::new();
+        let mut held = Vec::new();
+        let mut redirected = false;
+        let mut told = None;
+        for _ in 0..5000 {
+            while let Some(out) = queue.pop_front() {
+                for a in &out {
+                    match a {
+                        Action::SetTimer { id, after_ms, .. } => {
+                            pending.insert(*id, r.now.0 as u64 + after_ms);
+                        }
+                        Action::CancelTimer { id } => {
+                            pending.remove(id);
+                        }
+                        Action::Reply { rid: x, reply, .. } if *x == rid => {
+                            told = Some(reply.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                for (to, m) in sends(&out) {
+                    let PeerMsg::MutateRequest { req, .. } = m else {
+                        continue;
+                    };
+                    if to == 3 {
+                        held.push(m.clone());
+                        continue;
+                    }
+                    if to != 1 {
+                        continue;
+                    }
+                    let answer = if redirected {
+                        root_answer(
+                            *req,
+                            MutateOutcome::HolderUnreachable {
+                                gen: 7,
+                                retry_ms: 100,
+                            },
+                            0,
+                        )
+                    } else {
+                        redirected = true;
+                        root_answer(*req, MutateOutcome::NotHolder { holder: 3 }, 7)
+                    };
+                    queue.push_back(r.step(answer));
+                }
+            }
+            if told.is_some() {
+                break;
+            }
+            let Some((&id, &due)) = pending.iter().min_by_key(|(_, due)| **due) else {
+                break;
+            };
+            pending.remove(&id);
+            let now = r.now.0 as u64;
+            r.advance(due.saturating_sub(now));
+            queue.push_back(r.step(Event::Timer { id }));
+        }
+        (told, held)
+    }
+
+    /// The held sends that are forwards to run (not settles), routed by
+    /// generation 7; at least one.
+    fn held_forwards(held: Vec<PeerMsg>) -> Vec<PeerMsg> {
+        let forwards: Vec<PeerMsg> = held
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    PeerMsg::MutateRequest {
+                        settle: false,
+                        routed_gen: 7,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(
+            !forwards.is_empty(),
+            "no forward to the holder was held in flight"
+        );
+        forwards
+    }
+
+    /// Hands the held forwards to the holder, oldest first; asserts that none
+    /// ran (nothing journaled or answered `Accepted` for the rid).
+    fn deliver_late(h: &mut Harness, rid: Rid, forwards: Vec<PeerMsg>) {
+        for m in forwards {
+            let out = h.step(Event::Peer { from: 2, msg: m });
+            let accepted = sends(&out).into_iter().any(|(to, m)| {
+                to == 2
+                    && matches!(
+                        m,
+                        PeerMsg::MutateReply {
+                            outcome: MutateOutcome::Accepted { .. },
+                            ..
+                        }
+                    )
+            });
+            let ran = h.meta.recent_outcome(rid).is_some()
+                || h.meta.completed_outcome(rid).ok().flatten().is_some();
+            assert!(
+                !accepted && !ran,
+                "the holder ran a forward its requester had already answered in doubt: {out:?}"
+            );
+        }
+        assert!(
+            h.core.dl.mine[&7].parked.is_empty(),
+            "the late forward was parked"
+        );
+        assert_eq!(h.core.dl.mine[&7].executed, 0);
+    }
+
+    /// R1: the forwards wait in the network (a backlog behind a requester to
+    /// holder cut) while the holder keeps renewing with the root; they are
+    /// read after the requester told its application `EIO` in doubt. The
+    /// holder's renewal is fresh, so the interim fence lets them run.
+    #[test]
+    fn a_forward_held_in_flight_past_its_requesters_in_doubt_answer_does_not_run_at_a_renewing_holder(
+    ) {
+        let (mut h, d1) = designee();
+        root_renews(&mut h);
+        let mut r = requester(d1);
+        let (told, held) = run_cut_from_holder(&mut r, d1, 1);
+        assert!(
+            matches!(told, Some(ClientReply::InDoubt)),
+            "the requester was told {told:?}"
+        );
+        let forwards = held_forwards(held);
+        // The holder renews every period all along, through the requester's
+        // now.
+        let period = h.core.dl.mine[&7].renew_period_ms;
+        assert!(period > 0, "no renewal period after the first answer");
+        while h.honour() < r.honour() {
+            let to = h.honour().plus(period);
+            advance_to(&mut h, to);
+            root_renews_again(&mut h);
+        }
+        assert!(
+            h.core.dl.mine[&7].answered_sent.0 + period as i64 >= h.honour().0,
+            "the holder did not keep renewing"
+        );
+        deliver_late(&mut h, r.rid(1), forwards);
+    }
+
+    /// The wake backlog: the holder was stopped (no renewal) while the
+    /// forwards queued for it; on waking, the root's answer to its first
+    /// renewal is read before the backlog (per-connection read order is no
+    /// single queue), so the holder is fresh again when it reads them.
+    #[test]
+    fn a_wake_backlog_read_after_the_first_renewal_answer_does_not_run() {
+        let (mut h, d1) = designee();
+        root_renews(&mut h);
+        let mut r = requester(d1);
+        let (told, held) = run_cut_from_holder(&mut r, d1, 1);
+        assert!(
+            matches!(told, Some(ClientReply::InDoubt)),
+            "the requester was told {told:?}"
+        );
+        let forwards = held_forwards(held);
+        // Stopped until the requester's now (past the renewal timer's due
+        // time), then the first renewal answer.
+        let before = h.core.dl.mine[&7].answered_sent;
+        let period = h.core.dl.mine[&7].renew_period_ms;
+        let wake = r.honour().max(h.honour().plus(period));
+        advance_to(&mut h, wake);
+        root_renews_again(&mut h);
+        assert!(
+            h.core.dl.mine[&7].answered_sent > before,
+            "the post-wake renewal did not count"
+        );
+        deliver_late(&mut h, r.rid(1), forwards);
+    }
+}
