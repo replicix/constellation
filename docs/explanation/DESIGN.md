@@ -1134,7 +1134,12 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   node's leave is a record too, `NodeLeaving { node, req, leaving }` (a row
   of its own beside the table, not part of it; the latest row in log order
   wins, and every root reads it before it grants). A
-  stream whose set is empty stays live until the root ends it. A stream never
+  stream whose set is empty stays live until the root ends it. A root does not
+  release its lease (idle release, or a handoff to a wanter) while a
+  delegation is live, and then, for one settle window, not while a settle it
+  sent into a generation that has since ended is still to come back
+  ([ADR-64](DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there),
+  W2 C4). A stream never
   mixes grant kinds: it holds stealable grants (`Placed`, or a manual
   delegation) only, or sticky grants only, or designations only.
   Delegations never overlap and never nest, and the root directory is not

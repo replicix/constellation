@@ -339,6 +339,11 @@ pub(crate) struct ClientOp {
     /// lease-path execution of it from now on asks for the rid's outcome,
     /// or for its refusal for good, instead of executing it.
     pub settle: bool,
+    /// W2 C4 (D): the lease read this op waits for in `Phase::LearnHolder`;
+    /// an answer of any other read is dropped (a settle woken at the cut and
+    /// routed again may enter the phase a second time while the first read
+    /// is still out: its late answer must not route the op).
+    pub learn_read: Option<OpId>,
     /// Plan 46 M1.2 step 13: while `settle`, when the settle's second
     /// deadline fires (the wait clock), and the latest it may be moved to
     /// (`settle_cap`: `Deadlines::settle_cap_span` past the settle's start, or
@@ -971,6 +976,7 @@ impl Core {
                 attempts: 0,
                 redirected: 0,
                 frozen_asked: Vec::new(),
+                learn_read: None,
                 forward_grace: false,
                 probe: None,
                 probed: Vec::new(),
@@ -1766,10 +1772,11 @@ impl Core {
                     self.refuse_on_lease_path(now, rid, Code::ReadOnly, replica, out);
                     return;
                 }
+                let read = self.issue_s3(S3Op::LeaseGet, S3For::LearnHolder(rid), out);
                 if let Some(c) = self.clients.get_mut(&rid) {
                     c.phase = Phase::LearnHolder;
+                    c.learn_read = Some(read);
                 }
-                self.issue_s3(S3Op::LeaseGet, S3For::LearnHolder(rid), out);
             }
         }
     }
@@ -1849,6 +1856,7 @@ impl Core {
         &mut self,
         now: Now,
         rid: Rid,
+        read: OpId,
         result: S3Result,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
@@ -1862,10 +1870,12 @@ impl Core {
         // asked), and the client heard the first outcome while the log
         // carried the second (`locks-core-stall-backup-long-slow-lease`
         // seed 671: refused `EEXIST`, then created once the name was gone).
+        // (W2 C4: this very read, not any read of the rid: an op woken at a
+        // cut and routed again may be waiting for a second one.)
         if !self
             .clients
             .get(&rid)
-            .is_some_and(|c| c.phase == Phase::LearnHolder)
+            .is_some_and(|c| c.phase == Phase::LearnHolder && c.learn_read == Some(read))
         {
             return;
         }
@@ -1884,7 +1894,10 @@ impl Core {
                         epoch = lease.epoch,
                         "holder read older than what this node has seen: reading again"
                     );
-                    self.issue_s3(S3Op::LeaseGet, S3For::LearnHolder(rid), out);
+                    let again = self.issue_s3(S3Op::LeaseGet, S3For::LearnHolder(rid), out);
+                    if let Some(c) = self.clients.get_mut(&rid) {
+                        c.learn_read = Some(again);
+                    }
                     return;
                 }
                 Some(lease)
@@ -5996,6 +6009,7 @@ impl Core {
                 continue;
             };
             let from_acquire = matches!(c.phase, Phase::AcquireRetry | Phase::WaitingLease);
+            let from_learn = c.phase == Phase::LearnHolder;
             if let Phase::Forwarded { req, .. } = c.phase {
                 self.by_req.remove(&req);
             }
@@ -6006,6 +6020,9 @@ impl Core {
             self.stats.settles_woken_at_cut += 1;
             if from_acquire {
                 self.stats.settles_woken_at_cut_phase += 1;
+            }
+            if from_learn {
+                self.stats.learn_holder_woken_at_cut += 1;
             }
             if waiting.contains(&rid) {
                 let at_cut = self.clients.get(&rid).is_some_and(|c| {
@@ -6023,8 +6040,9 @@ impl Core {
     /// the cut row's arrival wakes: a backoff (not a gate's recall wait), a
     /// forward to one of the stopped holders `nodes`, or either wait of the
     /// lease path (round 8: `sticky-s4-root-restart` seed 403's settle slept
-    /// the acquire back-off past its deadline). A lease read in flight
-    /// routes on its own answer, and an inbox settle's route is the
+    /// the acquire back-off past its deadline). A lease read in flight is
+    /// woken too (W2 C4): its answer names the holder after the cut, by
+    /// when the root may have handed off. An inbox settle's route is the
     /// withdraw's.
     fn settle_waits_for_cut(&self, c: &ClientOp, nodes: &BTreeSet<NodeId>) -> bool {
         c.settle
@@ -6032,6 +6050,11 @@ impl Core {
                 Phase::Backoff => !c.gate_recall_wait,
                 Phase::Forwarded { holder, .. } => nodes.contains(&holder),
                 Phase::AcquireRetry | Phase::WaitingLease => true,
+                // W2 C4 (D): a settle that waits for a lease read learns the
+                // holder only after the cut, when the root has handed off:
+                // the cut's segment, applied, routes it to the root that sent
+                // it. The read's late answer is dropped by its op id.
+                Phase::LearnHolder => true,
                 _ => false,
             }
     }

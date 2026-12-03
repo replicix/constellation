@@ -6693,6 +6693,105 @@ executed, so the cut is a row.
   answer rule moved. Two shapes remain (a restarted root's takeover gate that
   cannot ship, and a root that hands off or idle-releases the instant its last
   generation ends); W2 stays open.
+- **The renewal's re-read beside the job slot (W2 C3).** A root in a shippable
+  takeover gate journals the refusal that answers a settle at a cut
+  (`GateSettle::Answer`, RC-2), and the answer leaves only when the refusal's
+  segment lands. The renewal of the lease is a chain of the one job slot: a
+  swap that loses to a waiter's `wanted_by` edit is followed by a re-read of
+  the lease object, a retry swap and, if that loses too, a final re-read. With
+  lease reads of 0.8 to 1.0 s (`AUTHORITY_SIM_LEASE_READS`; the conflict
+  verify of a lost swap reads too) the chain held the slot for seconds, and
+  nothing shipped meanwhile (`sticky-s4-root-restart` and `-merge`, the
+  restarted root: seeds 427, 660). The re-read now goes beside the slot, like
+  the takeover drain (`S3For::GateDrain`), and the round ships under
+  `journal_ship_epoch` while it is out. What authorises a ship is unchanged
+  (held, not lost, usable on the honour clock), and a ship of a holder
+  that was deposed meanwhile is harmless as before: the segment is
+  create-if-absent at the sequence, so it lands below the successor's marker
+  (the successor tails it) or conflicts and nothing is acknowledged. The
+  rule that makes it safe is a reservation: while the lane is out
+  everything that waited behind the old phase keeps waiting, in order
+  (`Core::renew_lane_out`: no acquisition, handoff, flush or tail-to-head
+  starts, no marker, drain or gate opening, no release, no reconfiguration,
+  mark or second renewal, and the drain's own renewal clock is not armed).
+  The only thing newly allowed is a round that tails its own stream and ships.
+  The answer keeps the old outcomes (an older read is read again by
+  `held_gen`; our tenure at the held epoch is adopted, and unless it is the
+  final probe the retry swap is the slot's next op, on the adopted tag and
+  flagged as the retry; another holder deposes, and a round is nudged at once
+  to recover; a failed read leaves the next round to swap again). An answer of
+  a tenure that ended meanwhile is dropped (op id, held epoch). ADR-52's parks
+  are released only where they were: by a landed swap, or by the final probe's
+  adoption; the issue of the lane releases nothing. No new segment starts
+  beside the re-read once a quarter of the TTL or less is left (the bound
+  `renew_waits_for_own_cas` already uses), so that the retry swap does not
+  wait behind a slow PUT. It cannot cure a refusal journaled after the lease
+  fell into its expiry margin (the lease is not usable and nothing may ship),
+  which only a shorter chain does. Counted `renew_rereads_beside_slot`,
+  `ships_during_renew_reread`, `renew_lane_stale_reads`, `renew_lane_deposed`,
+  `renew_lane_read_errors`, `renew_ships_held_by_quarter`,
+  `renew_lane_late_answers` (`SWEEP-C3`). No timer, window, ceiling, oracle or
+  answer rule moved.
+- **A holder acquires its own usable lease without reading it (W2 C4).**
+  An acquisition of a node that holds its lease, not released, not lost, not
+  releasing, not an epoch's, usable on the honour clock, sealed at no epoch
+  of that tenure and with no release in doubt, read the lease object only to
+  classify it `Plan::Held`, and held the job slot for the read: a second
+  under slow lease reads, in which the rows journaled meanwhile did not ship
+  (`sticky-s4-merge` seed 956: a delegate's cut row sat unshipped, and the
+  requester's settle, woken by that segment, came back after the root had
+  begun a handoff). The read decides nothing the fast path does not decide at
+  the same instant: `new_mutation_epoch` and `journal_ship_epoch` authorise
+  local execution and shipping on held, usable and unfenced with no read, and
+  a deposition is found by the next swap or the segment's create-if-absent as
+  for any write. The acquisition now ends at once (a pending takeover gate
+  goes on to `acquire_gate`, as `Plan::Held` did), placed immediately before
+  the read, after every early-out (retired, leave, mode, lost, renew-instead,
+  handoff pause, epoch, claim offer). Each other state still reads: a gate
+  that only fences (its re-claim needs the read), an unread seal or a seal at
+  the tenure's epoch (a deposition's seal is written with it), a release in
+  doubt, a released or releasing lease. It releases no ADR-52 park and copies
+  no claim-path state (the claim's leftover group wait and abandon are
+  cleared, as the classification clears them). Counted
+  `acquire_held_without_read` and `acquire_held_without_read_gate`.
+- **A root keeps its lease for the settles it sent into a generation that
+  has ended (W2 C4, R6).** The round that ships a generation's cut and release
+  rows goes on, in the same job, to its release decision, and with the last
+  generation ended the plan 30 M11 rule that kept an idle root's lease is
+  gone: the root idle-releases (or serves a handoff) in that instant, and the
+  requester, which can only react to that very segment (R5b), asks again to a
+  releasing root (`Busy`) or to nobody. The root now records every answer to a
+  peer's settle on keys under a live generation of another node that is not an
+  outcome (the redirect, the park behind the generation's recall,
+  `HolderUnreachable`, the gate's redirect, and `NotHolder{0}` while its
+  lease is between renewals), and, once that generation has ended, keeps the
+  lease while such a settle is still to come: its window (the settle window
+  from the last such answer; an over-estimate, the requester's own deadline is
+  not known here) is open, its rid has no outcome here (a delegate's answer or
+  the root's journaled refusal ends it: any successor answers by dedup), its
+  requester's link is up, and the root would answer it now (held, not lost,
+  not releasing, no gate, not sealed, usable). The hold is consulted in three
+  places only: the idle release and handoff to a wanter in `round_release`,
+  S3 handoff requests (an epoch hold's transfer is not held back: there is no
+  S3 to fall back on in an epoch) and `begin_handoff`. The poll, at most a
+  quarter TTL while the node holds, sees it end. Not by the epoch flush,
+  leave, flush or unmount, seal-tail answers, a deposition, a renewal or a
+  ship. A wanter's hand-over waits at most one settle window after a
+  generation's end, and one stream delivery and a round trip in the common
+  case. The requester's settle in `LearnHolder` is woken at the cut as the
+  other waits are, and its lease read carries its op id: a late answer of a
+  read the settle has since replaced routes nothing. Counted
+  `releases_held_for_cut_settles`, `handoffs_declined_for_cut_settles`,
+  `cut_settles_back_under_hold`, `cut_settle_holds_expired`,
+  `cut_settles_busy_releasing` (0 in the pinned seeds) and
+  `learn_holder_woken_at_cut`. A settle that never reached the root in its
+  window (the requester's own table sent it to the delegate only) is not known
+  to the root and is not covered. Nor are the root's own settles (its own
+  client op whose settle waits on a delegate's generation): the root may
+  idle-release at the cut with one outstanding, and that settle then goes the
+  lease path (a known gap, tracked in TRIAGE). One requester's entries are
+  bounded (`OWED_SETTLES_PER_REQUESTER`); past it the root hands over as before
+  and counts `cut_settles_owed_capped`.
 - **F2c kept, with its cost (round 9).** "The root whose segment carried the
   cut is alive" is taken from a segment delivered by the stream or polled from
   S3 alike. A polled segment proves that the root shipped it, not that this

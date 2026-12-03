@@ -28,6 +28,27 @@ use constellation_meta::{JournalPos, LogRecord};
 use replicix_objcas::{AckPolicy, Lease, LeaseTag};
 use std::collections::BTreeSet;
 
+/// W2 C3: the renewal's work that runs beside the job slot. The slot's
+/// other jobs keep waiting while it is out (`Core::renew_lane_out`); only a
+/// round that ships its journal runs. One variant per step, so that a swap
+/// can join them (design (d) of the C3 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenewLane {
+    /// The re-read after a lost renewal swap is out: its op, `held_gen` at
+    /// the issue (the `older_read` fence), whether it is the final probe
+    /// (the retry swap lost too), and the held epoch at the issue.
+    Reread {
+        op: OpId,
+        gen: u64,
+        final_probe: bool,
+        epoch: Epoch,
+    },
+    /// The re-read showed this node's own tenure and the lost swap is to
+    /// be retried: the slot's next op is the swap (`retry: true`), for the
+    /// tenure of this epoch.
+    Retry { epoch: Epoch },
+}
+
 /// EC2 campaign 8 A-1: the reason of an acquisition started because a
 /// peer forwarded an op while the lease still names this node (see
 /// `Core::readopt_own_lease_for_forward`). It claims only that lease — its
@@ -186,14 +207,11 @@ enum Phase {
         /// epoch's flush re-claim).
         sent: Box<Lease>,
     },
-    /// `LeaseGet` after a lost renewal CAS (`final_probe`: the second
-    /// swap lost too, so this read is the deposition probe).
-    /// `gen`: `LeaseState::held_gen` when the read was sent.
-    RenewReread {
-        final_probe: bool,
-        mid_ship: bool,
-        gen: u64,
-    },
+    /// W2 C3: a round that may not start a segment beside the renewal's
+    /// re-read (a quarter of the TTL or less left) waits for the lane's
+    /// answer (`Core::on_renew_lane`); it holds no op. The re-read after a
+    /// lost swap is not a phase: it runs beside the slot (`RenewLane`).
+    RenewLaneWait,
     /// The gate's epoch-marker `SegmentPut` outstanding.
     Marker { attempts: u32 },
     /// M13: the job waits for the gate's `InboxDrain`, which is in flight
@@ -504,7 +522,19 @@ impl Core {
             self.stream_drain(now, replica, out);
         }
         while self.job.is_none() {
-            let Some(req) = self.queued_jobs.pop_front() else {
+            // W2 C3: while the renewal's lane is out only a round starts;
+            // every other job stays queued, in order (an acquisition, a
+            // handoff or a flush would swap the lease on the tag the
+            // renewal is about to learn is stale).
+            let next = if self.renew_lane_out() {
+                self.queued_jobs
+                    .iter()
+                    .position(|j| matches!(j, JobReq::Round { .. }))
+                    .and_then(|i| self.queued_jobs.remove(i))
+            } else {
+                self.queued_jobs.pop_front()
+            };
+            let Some(req) = next else {
                 if self.nudged {
                     self.nudged = false;
                     self.arm_poll(now, 0, out);
@@ -586,7 +616,7 @@ impl Core {
             Phase::GapCheck { .. }
             | Phase::RetentionRebuild { .. }
             | Phase::Renew { .. }
-            | Phase::RenewReread { .. }
+            | Phase::RenewLaneWait
             | Phase::Marker { .. }
             | Phase::InboxDrain
             | Phase::Ship { .. }
@@ -1764,7 +1794,9 @@ impl Core {
     /// renewal falls due on its own clock (`on_gate_drain_renew`) and goes
     /// out while the drain is read. What the gate guards is unchanged: the
     /// view stays closed until the drain has run and a pass of
-    /// `complete_gate` opens it.
+    /// `complete_gate` opens it. (The renewal's re-read after a lost swap
+    /// goes beside the slot for the same reason, `RenewLane`: there the
+    /// round ships meanwhile, and the gate waits, `renew_lane_out`.)
     fn issue_drain(&mut self, now: Now, out: &mut Vec<Action>) {
         let Some(gate) = self.lease.gate else {
             return;
@@ -1793,8 +1825,12 @@ impl Core {
     /// handed over with a renewal asked for ended unopened, and its op's
     /// lease path ran again: `delegated-core-stall-root-lease6+commit`
     /// seeds 781 and 1953).
-    fn gate_drain_renew_in_ms(&self, now: Now) -> Option<u64> {
-        if self.lease.lost || self.lease.epoch_held() || self.lease.held.is_none() {
+    pub(crate) fn gate_drain_renew_in_ms(&self, now: Now) -> Option<u64> {
+        if self.renew_lane_out()
+            || self.lease.lost
+            || self.lease.epoch_held()
+            || self.lease.held.is_none()
+        {
             return None;
         }
         Some(self.lease.honour_left_ms(now, &self.cfg).map_or(0, |left| {
@@ -2462,13 +2498,227 @@ impl Core {
             })
     }
 
+    /// W2 C3: the tenure of the lane, if it is the one held now. Level-
+    /// triggered: a lane of a tenure that ended by any other path (a
+    /// release, a deposition, a hold, a later epoch) is no lane, and its
+    /// late answer is dropped (`on_renew_lane`).
+    fn renew_lane_epoch(&self) -> Option<Epoch> {
+        let epoch = match self.renew_lane? {
+            RenewLane::Reread { epoch, .. } | RenewLane::Retry { epoch } => epoch,
+        };
+        (!self.lease.lost
+            && !self.lease.epoch_held()
+            && self
+                .lease
+                .held
+                .as_ref()
+                .is_some_and(|(l, _)| l.epoch == epoch))
+        .then_some(epoch)
+    }
+
+    /// W2 C3: the renewal's lane reserves the slot for a round that ships.
+    /// The re-read of a lost swap is out beside the slot, or its answer
+    /// asked for the retry swap, which a round issues first. While it
+    /// holds, everything that waited behind the old `Phase::RenewReread`
+    /// keeps waiting (an acquisition, a handoff, a flush, a gate's marker
+    /// or drain, a release, a reconfiguration, a mark: they swap the lease
+    /// or read the gate on the tag the renewal is about to learn is
+    /// stale), and a second renewal is not started (`renew_due`). The one
+    /// thing newly allowed is a round that tails its own stream and ships
+    /// its journal under `journal_ship_epoch`.
+    pub(crate) fn renew_lane_out(&self) -> bool {
+        self.renew_lane_epoch().is_some()
+    }
+
+    /// W2 C3: the re-read itself is out (not yet the retry swap).
+    fn renew_reread_out(&self) -> bool {
+        matches!(self.renew_lane, Some(RenewLane::Reread { .. })) && self.renew_lane_out()
+    }
+
+    /// W2 C3: the re-read showed this node's tenure and the swap is to be
+    /// retried; it is the slot's next op.
+    fn renew_retry_pending(&self) -> bool {
+        matches!(self.renew_lane, Some(RenewLane::Retry { .. })) && self.renew_lane_out()
+    }
+
+    /// W2 C3: a renewal goes out now: the retry of a lost one, or one that
+    /// is due and does not wait for the holder's own other lease CAS.
+    fn renew_go(&mut self, now: Now) -> bool {
+        self.renew_retry_pending() || (self.renew_due(now) && !self.renew_waits_for_own_cas(now))
+    }
+
+    /// W2 C3: the lane ends with the round that was to issue its retry: the
+    /// next round renews as `renew_due` says, and the jobs the lane held
+    /// back may start.
+    fn drop_unissued_retry(&mut self) {
+        if matches!(self.renew_lane, Some(RenewLane::Retry { .. })) {
+            self.renew_lane = None;
+        }
+    }
+
+    /// W2 C3: the renewal's re-read beside the slot answered. The outcomes
+    /// of the old `Phase::RenewReread`, unchanged, fenced by the op id,
+    /// the epoch held at the issue and `held_gen` at the issue: an answer
+    /// of a tenure that ended meanwhile is dropped. Stale-lease parks
+    /// (ADR-52) are released only where a landed swap or the final probe
+    /// adopts the object, never at the issue and never because a ship
+    /// landed.
+    pub(crate) fn on_renew_lane(
+        &mut self,
+        now: Now,
+        op: OpId,
+        result: S3Result,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(RenewLane::Reread {
+            op: lane_op,
+            gen,
+            final_probe,
+            epoch,
+        }) = self.renew_lane
+        else {
+            self.stats.renew_lane_late_answers += 1;
+            return;
+        };
+        if lane_op != op {
+            self.stats.renew_lane_late_answers += 1;
+            return;
+        }
+        let live = self.renew_lane_out() && !self.lease.releasing;
+        self.renew_lane = None;
+        let mine = self.lease.held.as_ref().map(|(l, _)| l.clone());
+        let (true, Some(mine)) = (live, mine) else {
+            self.stats.renew_lane_late_answers += 1;
+            self.lane_resume(now, replica, out);
+            return;
+        };
+        debug_assert_eq!(mine.epoch, epoch, "renew_lane_out checked the epoch");
+        match result {
+            S3Result::LeaseGet(Ok(current)) => {
+                let older = matches!(
+                    &current,
+                    Some((cur, tag)) if self.lease.older_read(now, cur, tag, gen)
+                );
+                match current {
+                    // Served before a CAS of ours that landed (a
+                    // reconfiguration out beside the renewal): it says
+                    // nothing of the object now. Read again
+                    // (`LeaseState::older_read`).
+                    Some(_) if older => {
+                        self.stats.renew_lane_stale_reads += 1;
+                        let op = self.issue_s3(S3Op::LeaseGet, S3For::RenewReread, out);
+                        self.renew_lane = Some(RenewLane::Reread {
+                            op,
+                            gen: self.lease.held_gen(),
+                            final_probe,
+                            epoch,
+                        });
+                        return;
+                    }
+                    Some((cur, tag))
+                        if cur.holder == self.cfg.node_id && cur.epoch == mine.epoch =>
+                    {
+                        // C7-H1: expired on this node's honour clock; a body
+                        // that carries no honour end of this process is
+                        // treated as expired (only the tag was stale).
+                        let honour_over = super::lease::honour_end_of(&cur, &self.cfg)
+                            .is_none_or(|end| now.honour >= end);
+                        if final_probe || cur.released || honour_over {
+                            // Only the tag was stale (a retried PUT landing
+                            // twice): adopt it and carry on.
+                            self.lease.renewed(now, cur, tag);
+                            if self.has_stale_lease_parks() {
+                                self.complete_ready(now, replica, out);
+                            }
+                        } else {
+                            // Lost the CAS to a `wanted_by` edit: renew
+                            // against the fresh object, as the slot's next
+                            // op.
+                            self.lease.renewed(now, cur, tag);
+                            self.renew_lane = Some(RenewLane::Retry { epoch });
+                        }
+                    }
+                    // A body of an epoch below the held one proves nothing
+                    // of this tenure (as `on_renew_probe` holds it).
+                    Some((cur, _)) if cur.epoch < mine.epoch => {
+                        self.stats.renew_lane_late_answers += 1;
+                    }
+                    Some((cur, _)) => {
+                        self.stats.renew_lane_deposed += 1;
+                        self.deposed(now, cur.holder, cur.epoch, mine.epoch, replica, out);
+                    }
+                    None => {
+                        self.stats.renew_lane_deposed += 1;
+                        self.deposed(now, 0, 0, mine.epoch, replica, out);
+                    }
+                }
+            }
+            S3Result::LeaseGet(Err(e)) => {
+                self.stats.renew_lane_read_errors += 1;
+                // As when the slot's own read failed: the round that ends next
+                // reports the failure (`RoundDone { failed }`, the driver's S3
+                // away signal) and a round follows at once, which swaps again.
+                let error = format!("lease re-read failed: {}", e.0);
+                tracing::warn!(node = self.cfg.node_id, %error, "renewal re-read beside the slot failed; a round follows");
+                self.renew_lane_failure = Some(error);
+            }
+            other => {
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    ?other,
+                    "unexpected answer to the renewal re-read"
+                );
+            }
+        }
+        self.lane_resume(now, replica, out);
+    }
+
+    /// W2 C3: after the lane's answer the slot goes on. A round that
+    /// waited for it resumes its ship loop (the retry swap first, in
+    /// `round_ship`); a round in another phase carries on and sees the
+    /// lane's state at its next step; with no job the jobs the lane held
+    /// back start. A round follows at once when something waits for one:
+    /// the retry swap, the recovery of a deposition (`round_after_upload`
+    /// runs the `Recover` tail: as prompt as when the slot's own read found
+    /// it), a job held back, a failed read (its failure is reported by the
+    /// round that ends next). Otherwise the renewal that was not retried is
+    /// asked for at the next poll, as after the old chain's final probe.
+    fn lane_resume(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+        let round_wanted = self.renew_retry_pending()
+            || self.lease.lost
+            || self.renew_lane_failure.is_some()
+            || !self.queued_jobs.is_empty();
+        let waits = self
+            .job
+            .as_ref()
+            .map(|j| matches!(j.phase, Phase::RenewLaneWait));
+        match waits {
+            Some(true) => {
+                self.nudged |= round_wanted;
+                self.round_ship(now, 0, replica, out);
+            }
+            Some(false) => self.nudged |= round_wanted,
+            None => {
+                self.start_next_job(now, replica, out);
+                if round_wanted {
+                    self.nudge(now, out);
+                }
+            }
+        }
+    }
+
     pub(crate) fn lease_cas_in_flight(&self) -> bool {
+        // W2 C3: the renewal's re-read beside the slot, or its retry swap
+        // to come.
+        if self.renew_lane_out() {
+            return true;
+        }
         match &self.job {
             None => false,
             Some(job) => matches!(
                 job.phase,
                 Phase::Renew { .. }
-                    | Phase::RenewReread { .. }
                     | Phase::PersistRelease { .. }
                     | Phase::Release
                     | Phase::ReleaseReread { .. }
@@ -2850,7 +3100,10 @@ impl Core {
     /// expiry beside the hold it re-adopted at its restart). The hold
     /// needs no S3 lease; the flush's re-claim after the close renews it.
     fn renew_due(&self, now: Now) -> bool {
-        !self.lease.lost
+        // W2 C3: single flight; the lane's answer decides (`renew_go`
+        // issues the retry of a lost swap).
+        !self.renew_lane_out()
+            && !self.lease.lost
             && !self.lease.epoch_held()
             && match &self.lease.held {
                 Some((lease, _)) => {
@@ -2874,7 +3127,11 @@ impl Core {
     /// due again when that wait ends by the clock, at a quarter of the TTL
     /// left: nothing else wakes the core for it while the CAS stays out.
     pub(crate) fn renew_due_in_ms(&self, now: Now) -> Option<u64> {
-        if self.lease.lost || self.lease.epoch_held() || self.ship.renew_now {
+        if self.renew_lane_out()
+            || self.lease.lost
+            || self.lease.epoch_held()
+            || self.ship.renew_now
+        {
             return None;
         }
         let (lease, _) = self.lease.held.as_ref()?;
@@ -2933,6 +3190,14 @@ impl Core {
     fn issue_renew(&mut self, now: Now, mid_ship: bool, out: &mut Vec<Action>) {
         self.ship.renew_after_cas = false;
         let (mine, tag) = self.lease.held.clone().expect("held");
+        // W2 C3: the swap after the lane's own-tenure answer is the retry
+        // on the tag that answer adopted: a second loss ends in the final
+        // probe, not in a third swap. Never a tag kept in the lane.
+        let retry =
+            matches!(self.renew_lane, Some(RenewLane::Retry { epoch }) if epoch == mine.epoch);
+        if retry {
+            self.renew_lane = None;
+        }
         let mut renewed = self.lease.renewed_lease(now, &self.cfg, &mine);
         self.clear_covered_tail(&mut renewed);
         let op = self.issue_s3(
@@ -2945,7 +3210,7 @@ impl Core {
         );
         self.set_phase(
             Phase::Renew {
-                retry: false,
+                retry,
                 mid_ship,
                 sent: Box::new(renewed),
             },
@@ -2954,7 +3219,7 @@ impl Core {
     }
 
     fn round_renew(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
-        if self.renew_due(now) && !self.renew_waits_for_own_cas(now) {
+        if self.renew_go(now) {
             self.issue_renew(now, false, out);
             return;
         }
@@ -3030,7 +3295,9 @@ impl Core {
     }
 
     fn round_gate(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
-        if self.lease.gate.is_some() && !self.lease.lost {
+        // W2 C3: no marker, drain or gate opening while the renewal's lane
+        // is out.
+        if self.lease.gate.is_some() && !self.lease.lost && !self.renew_lane_out() {
             match self.complete_gate(now, replica, out) {
                 GateStep::Done => {
                     // The gate opened in a round, not in the acquisition
@@ -3109,7 +3376,34 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        let is_round = self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.kind() == JobKind::Round);
+        // W2 C3: the retry of a lost swap is the slot's next op, before
+        // the next segment.
+        if is_round && self.renew_retry_pending() {
+            self.issue_renew(now, true, out);
+            return;
+        }
+        if is_round && self.renew_reread_out() {
+            // No new segment beside the re-read once a quarter of the TTL
+            // or less is left (the `renew_waits_for_own_cas` bound, no new
+            // constant): the retry swap must not wait behind a slow PUT
+            // and let the lease lapse. The round waits for the answer.
+            let quarter = self
+                .lease
+                .honour_left_ms(now, &self.cfg)
+                .is_none_or(|left| left <= (self.cfg.ttl_ms / 4) as i64);
+            if quarter {
+                self.stats.renew_ships_held_by_quarter += 1;
+                self.set_phase(Phase::RenewLaneWait, None);
+                return;
+            }
+        }
+        let lane = self.renew_reread_out();
         match self.issue_ship(now, attempts, replica, out) {
+            Ok(true) if lane => self.stats.ships_during_renew_reread += 1,
             Ok(true) => {}
             Ok(false) => {
                 // Journal but no authority: acquire for it (the
@@ -3316,6 +3610,12 @@ impl Core {
     }
 
     pub(crate) fn round_release(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+        // W2 C3: no release or handoff while the renewal's lane is out; the
+        // round ends.
+        if self.renew_lane_out() {
+            self.finish_round(now, None, replica, out);
+            return;
+        }
         let drained = match self.journal_drained(replica, "a release decision") {
             Ok(drained) => drained,
             // No release, no `EpochFlushed`, no handoff pause and no nudge:
@@ -3428,6 +3728,15 @@ impl Core {
         // clock for them), and the delegates keep their local speed
         // exactly by the root not moving. Other writers forward.
         if self.deleg_live_generations() > 0 {
+            self.finish_round(now, None, replica, out);
+            return;
+        }
+        // W2 C4 (ADR-64 R6): nor while a settle this root sent into a
+        // generation that has ended is still to come back: the round that
+        // shipped the cut and release rows is the one that decides here, and
+        // the requester can only react to that very segment.
+        if self.cut_settles_owed(now, replica) {
+            self.stats.releases_held_for_cut_settles += 1;
             self.finish_round(now, None, replica, out);
             return;
         }
@@ -3888,7 +4197,13 @@ impl Core {
             self.job = Some(job);
             return;
         };
+        // A failed renewal re-read beside the slot ends a round as failed.
+        let failed = failed.or_else(|| self.renew_lane_failure.take());
         self.stats.rounds_completed += 1;
+        // A retry swap this round did not issue (it ended first) is not
+        // kept: the jobs it held back start, and the next round renews as
+        // `renew_due` says.
+        self.drop_unissued_retry();
         if let Some(error) = &failed {
             tracing::warn!(node = self.cfg.node_id, %error, "sync round failed; will retry");
             self.ship.last_error = Some(error.clone());
@@ -4269,8 +4584,63 @@ impl Core {
             });
             return;
         }
+        // W2 C4: a node that holds its own lease, usable and in good standing,
+        // does not read it to learn that it holds it. The read could only
+        // say `Plan::Held` (or show a deposition the fast path finds at its
+        // next swap or ship, as for any write), and it held the job slot for
+        // a second under slow lease reads while the rows journaled meanwhile
+        // did not ship (`sticky-s4-merge` seed 956: a delegate's cut row sat
+        // unshipped, and the requester's settle, woken by that segment, came
+        // back after the root had begun a handoff). A pending takeover gate
+        // goes on as `Plan::Held` took it, to `acquire_gate`.
+        if self.held_tenure_needs_no_read(now) {
+            let gate = self.lease.gate.is_some();
+            // As `acquire_classified` does for every plan but a tail fetch.
+            self.bk.group_wait = None;
+            self.bk.abandon = None;
+            self.acquire_gate(now, replica, out);
+            if gate {
+                self.stats.acquire_held_without_read_gate += 1;
+            } else {
+                // The waiters execute through `new_mutation_epoch`, which is
+                // what the fast path would have done at this instant.
+                debug_assert!(
+                    self.lease.new_mutation_epoch(now, &self.cfg).is_some(),
+                    "an acquisition of a held, usable lease ended with no open view"
+                );
+                self.stats.acquire_held_without_read += 1;
+            }
+            return;
+        }
         let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
         self.set_phase(Phase::Get, Some(op));
+    }
+
+    /// W2 C4: whether an acquisition of this node's own lease may skip the
+    /// read of it: held, not released, not lost, not releasing, not an
+    /// epoch's, usable on the honour clock, and nothing makes the read the
+    /// way to learn more. Each of these fails closed (the read is taken):
+    /// a fence-only gate is ended only by a re-claim, which needs the read;
+    /// a seal this node cannot read (`sealed_unread`), or one at or above
+    /// the tenure's epoch (a deposition's seal is written with it), is a
+    /// tenure that is never revived; a release in doubt is resolved by a
+    /// read. No stale-lease park is released here, and nothing of the
+    /// classification's claim-path state is touched.
+    fn held_tenure_needs_no_read(&self, now: Now) -> bool {
+        let Some((lease, _)) = self.lease.held.as_ref() else {
+            return false;
+        };
+        !lease.released
+            && !self.lease.lost
+            && !self.lease.releasing
+            && !self.lease.epoch_held()
+            && !self.epoch.active
+            && !self.epoch.open
+            && self.lease.usable(now, &self.cfg)
+            && !self.lease.gate.as_ref().is_some_and(|g| g.fence_only)
+            && !self.bk.sealed_unread
+            && self.bk.sealed < lease.epoch
+            && self.release_unresolved.is_none()
     }
 
     fn acquire_classified(
@@ -5521,6 +5891,16 @@ impl Core {
             .lease
             .ship_epoch(now, &self.cfg)
             .filter(|_| !stale && !self.in_takeover_floor(now));
+        // (And while a settle this root sent into an ended generation is
+        // still to come back: queued behind the round that ended it, the
+        // request meets the hold the round's own decision applied.)
+        let epoch = match epoch {
+            Some(_) if self.cut_settles_owed(now, replica) => {
+                self.stats.handoffs_declined_for_cut_settles += 1;
+                None
+            }
+            other => other,
+        };
         let Some(epoch) = epoch else {
             self.stats.handoffs_declined += 1;
             out.push(Action::Send {
@@ -5959,15 +6339,31 @@ impl Core {
                 },
                 S3Result::LeasePut(Err(CasFailure::Conflict)),
             ) => {
-                let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
-                self.set_phase(
-                    Phase::RenewReread {
-                        final_probe: retry,
-                        mid_ship,
-                        gen: self.lease.held_gen(),
-                    },
-                    Some(op),
-                );
+                let Some(epoch) = self.lease.held.as_ref().map(|(l, _)| l.epoch) else {
+                    self.lease_gone_mid_job(now, kind, replica, out);
+                    return;
+                };
+                // W2 C3: the re-read goes beside the slot and the round
+                // ships meanwhile (see `renew_lane_out` for what stays
+                // reserved). No stale-lease park is released here: only a
+                // landed swap or the lane's final probe proves nobody took
+                // over (ADR-52). The answer is judged with the `held_gen`
+                // of now (`older_read`), as the slot's read was.
+                let op = self.issue_s3(S3Op::LeaseGet, S3For::RenewReread, out);
+                self.renew_lane = Some(RenewLane::Reread {
+                    op,
+                    gen: self.lease.held_gen(),
+                    final_probe: retry,
+                    epoch,
+                });
+                self.stats.renew_rereads_beside_slot += 1;
+                // The slot holds no op of its own now.
+                self.set_phase(Phase::Upload, None);
+                if mid_ship {
+                    self.round_ship(now, 0, replica, out);
+                } else {
+                    self.round_gate(now, replica, out);
+                }
             }
             (Phase::Renew { .. }, S3Result::LeasePut(Err(CasFailure::Failed(e)))) => {
                 // A round that cannot reach S3 fails (as `run_sync_round`
@@ -5976,105 +6372,6 @@ impl Core {
                 self.finish_round(
                     now,
                     Some(format!("lease renewal failed: {e}")),
-                    replica,
-                    out,
-                );
-            }
-            (
-                Phase::RenewReread {
-                    final_probe,
-                    mid_ship,
-                    gen,
-                },
-                S3Result::LeaseGet(Ok(current)),
-            ) => {
-                let older = matches!(
-                    &current,
-                    Some((cur, tag)) if self.lease.older_read(now, cur, tag, gen)
-                );
-                let Some((mine, _)) = self.lease.held.clone() else {
-                    self.lease_gone_mid_job(now, kind, replica, out);
-                    return;
-                };
-                match current {
-                    // Served before a CAS of ours that landed (a
-                    // reconfiguration out beside the renewal): it says
-                    // nothing of the object now. Read again
-                    // (`LeaseState::older_read`).
-                    Some(_) if older => {
-                        let op = self.issue_s3(S3Op::LeaseGet, S3For::Job, out);
-                        self.set_phase(
-                            Phase::RenewReread {
-                                final_probe,
-                                mid_ship,
-                                gen: self.lease.held_gen(),
-                            },
-                            Some(op),
-                        );
-                    }
-                    Some((cur, tag))
-                        if cur.holder == self.cfg.node_id && cur.epoch == mine.epoch =>
-                    {
-                        // C7-H1: expired on this node's honour clock; a body
-                        // that carries no honour end of this process is
-                        // treated as expired (only the tag was stale).
-                        let honour_over = super::lease::honour_end_of(&cur, &self.cfg)
-                            .is_none_or(|end| now.honour >= end);
-                        if final_probe || cur.released || honour_over {
-                            // Only the tag was stale (a retried PUT landing
-                            // twice): adopt it and carry on.
-                            self.lease.renewed(now, cur, tag);
-                            self.round_after_renew(now, mid_ship, replica, out);
-                        } else {
-                            // Lost the CAS to a `wanted_by` edit: renew
-                            // against the fresh object.
-                            let mut renewed = self.lease.renewed_lease(now, &self.cfg, &cur);
-                            self.lease.renewed(now, cur, tag.clone());
-                            self.clear_covered_tail(&mut renewed);
-                            let op = self.issue_s3(
-                                S3Op::LeaseSwap {
-                                    lease: renewed.clone(),
-                                    tag,
-                                },
-                                S3For::Job,
-                                out,
-                            );
-                            self.set_phase(
-                                Phase::Renew {
-                                    retry: true,
-                                    mid_ship,
-                                    sent: Box::new(renewed),
-                                },
-                                Some(op),
-                            );
-                        }
-                    }
-                    Some((cur, _)) => {
-                        self.deposed(now, cur.holder, cur.epoch, mine.epoch, replica, out);
-                        self.set_phase(
-                            Phase::Tail {
-                                then: TailThen::Recover,
-                            },
-                            None,
-                        );
-                        self.issue_tail(out);
-                    }
-                    None => {
-                        self.deposed(now, 0, 0, mine.epoch, replica, out);
-                        self.set_phase(
-                            Phase::Tail {
-                                then: TailThen::Recover,
-                            },
-                            None,
-                        );
-                        self.issue_tail(out);
-                    }
-                }
-            }
-            (Phase::RenewReread { .. }, S3Result::LeaseGet(Err(e))) => {
-                self.finish_round(
-                    now,
-                    Some(format!("lease re-read failed: {}", e.0)),
                     replica,
                     out,
                 );
@@ -6153,11 +6450,7 @@ impl Core {
                     // a live, writing holder — its backups stopped
                     // hearing from it at expiry and sealed it. Renew
                     // between two segments once half the TTL is gone.
-                    ShipPurpose::Journal
-                        if kind == JobKind::Round
-                            && self.renew_due(now)
-                            && !self.renew_waits_for_own_cas(now) =>
-                    {
+                    ShipPurpose::Journal if kind == JobKind::Round && self.renew_go(now) => {
                         self.issue_renew(now, true, out);
                     }
                     // A job waits for the slot (a lease request above

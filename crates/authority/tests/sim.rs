@@ -11155,6 +11155,16 @@ struct OracleTotals {
     /// Round 9: resumes received (every incarnation), settles resolved out of
     /// `Backoff` by the node's own acquisition.
     r9: [u64; 7],
+    /// W2 C3: renewal re-reads beside the slot, segments started while one
+    /// was out, stale reads read again, depositions, read errors, segments
+    /// held by the quarter-TTL bound, lane answers dropped, acquisitions of a held usable lease that skipped the read (no gate, a gate).
+    c3: [u64; 9],
+    /// W2 C4: rounds that kept the lease for a settle sent into an ended
+    /// generation, S3 handoff requests declined for one, settles that came
+    /// back under the hold, holds that ran out, settles that met a releasing
+    /// root with an entry of the hold (must be 0), learn-holder settles woken
+    /// at a cut.
+    c4: [u64; 7],
     s4_rowless_held: u64,
     s4_exec_in_cut: u64,
     /// Due cuts that went rowless, were left to a claim, were asked for
@@ -11446,6 +11456,30 @@ impl OracleTotals {
             self.r9[4] += s.learn_holder_stale_reads;
             self.r9[5] += s.stream_ahead_in_acquire_read;
             self.r9[6] += s.stream_nudges_in_acquire_read;
+            for (n, v) in self.c4.iter_mut().zip([
+                s.releases_held_for_cut_settles,
+                s.handoffs_declined_for_cut_settles,
+                s.cut_settles_back_under_hold,
+                s.cut_settle_holds_expired,
+                s.cut_settles_busy_releasing,
+                s.learn_holder_woken_at_cut,
+                s.cut_settles_owed_capped,
+            ]) {
+                *n += v;
+            }
+            for (n, v) in self.c3.iter_mut().zip([
+                s.renew_rereads_beside_slot,
+                s.ships_during_renew_reread,
+                s.renew_lane_stale_reads,
+                s.renew_lane_deposed,
+                s.renew_lane_read_errors,
+                s.renew_ships_held_by_quarter,
+                s.renew_lane_late_answers,
+                s.acquire_held_without_read,
+                s.acquire_held_without_read_gate,
+            ]) {
+                *n += v;
+            }
             for (n, v) in self.r8[4..].iter_mut().zip([
                 s.settles_woken_at_cut,
                 s.settles_woken_at_cut_phase,
@@ -11807,6 +11841,14 @@ impl OracleTotals {
         eprintln!(
             "SWEEP-R8 {label}: resumes sent {} (generations taken on {}), resumes taken {}, resumes ignored {}; settles woken at a cut {} (from the acquire waits {}, by the pre-apply snapshot only {}), forwarded to a root alive {}; resumes received {}; settles resolved out of the back-off by the node's own acquisition {}; W2: segments applied during an acquisition's lease read {}, learn-holder waits resolved by the node's own acquisition {}, stale holder reads dropped {}, stream-ahead installs {} and drain nudges {} during it (the W2 counters sum passing seeds only: a failing seed returns Err)",
             self.r8[0], self.r8[3], self.r8[1], self.r8[2], self.r8[4], self.r8[5], self.r8[6], self.r8[7], self.r9[0], self.r9[1], self.r9[2], self.r9[3], self.r9[4], self.r9[5], self.r9[6]
+        );
+        eprintln!(
+            "SWEEP-C4 {label}: [rounds that kept the lease for a cut settle, S3 handoffs declined for one, cut settles back under the hold, holds that ran out, cut settles that met a releasing root, learn-holder settles woken at a cut, settles the hold kept no entry for] {:?} (passing seeds only)",
+            self.c4
+        );
+        eprintln!(
+            "SWEEP-C3 {label}: [re-reads beside the slot, segments started during one, stale reads read again, depositions, read errors, segments held by the quarter bound, answers dropped, acquisitions of a held lease without a read (no gate, gate)] {:?} (passing seeds only)",
+            self.c3
         );
         eprintln!(
             "SWEEP-I4-CAUSES {label} seeds {}/{seeds}: violations by cause {:?}",
@@ -18012,7 +18054,10 @@ fn double_seal_after_the_grace_takes_its_lock_on_the_seeds_a_reboot_voided() {
 #[test]
 fn a_credited_arrival_cap_splits() {
     use pinned::run_seed;
-    for seed in [193_262, 195_192, 195_424] {
+    // (W2 C4 moved the schedules: of 193000..193799 the control fails inside
+    // the first failover's floor, the real cap passing, on 193262 and 193263;
+    // 195192 and 195424 were pins before and were not searched again.)
+    for seed in [193_262, 193_263] {
         let e = run_seed(
             seed,
             fixed_lane(fast_takeover_skewed_successor_credited_config()),
@@ -18028,16 +18073,19 @@ fn a_credited_arrival_cap_splits() {
         run_seed(seed, fixed_lane(fast_takeover_skewed_successor_config()))
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
-    // Seed 1507 shows it as the sweep runs it: the default clock-fault mix
-    // and the sleeping lock lane, not the pinned schedule above.
-    let seed = 1_507;
-    let e = run_clocked_seed(seed, fast_takeover_skewed_successor_credited_config())
-        .expect_err("a cap counted from the credit never failed: no control");
-    assert!(e.contains("mutual exclusion violated"), "seed {seed}: {e}");
-    let at = violation_ms(&e).unwrap_or_else(|| panic!("seed {seed}: no time in {e}"));
-    assert!(at < FIRST_FAILOVER_FLOOR_END_MS, "seed {seed}: t={at}: {e}");
-    run_clocked_seed(seed, fast_takeover_skewed_successor_config())
-        .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    // Seeds 2723 and 3313 show it as the sweep runs it: the default
+    // clock-fault mix and the sleeping lock lane, not the pinned schedule
+    // above. (1507 was the pin before the held-lease acquisition moved the
+    // schedules: of 1000..3999 these two fail inside the floor now.)
+    for seed in [2_723, 3_313] {
+        let e = run_clocked_seed(seed, fast_takeover_skewed_successor_credited_config())
+            .expect_err("a cap counted from the credit never failed: no control");
+        assert!(e.contains("mutual exclusion violated"), "seed {seed}: {e}");
+        let at = violation_ms(&e).unwrap_or_else(|| panic!("seed {seed}: no time in {e}"));
+        assert!(at < FIRST_FAILOVER_FLOOR_END_MS, "seed {seed}: t={at}: {e}");
+        run_clocked_seed(seed, fast_takeover_skewed_successor_config())
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
 }
 
 /// The end of the first failover's floor window in
@@ -19663,7 +19711,10 @@ fn a_backed_lock_root_stuck_in_a_step_keeps_its_own_grants() {
 /// pinned).
 #[test]
 fn a_probe_that_ignores_what_it_reads_is_caught() {
-    for seed in [21u64, 4, 250] {
+    // (W2 C4: the held-lease acquisition no longer reads the lease, which moved
+    // every schedule: of seeds 0..799 the mutant fails, the design passes, on
+    // 21 (kept), 245 and 254 now; 4 and 250 were the pins before.)
+    for seed in [21u64, 245, 254] {
         run_seed(seed, fixed_lane(locks_core_stall_backup_long_config()))
             .unwrap_or_else(|e| panic!("locks-core-stall-backup-long seed {seed}: {e}"));
         let e = run_seed(
@@ -19700,7 +19751,10 @@ fn a_probe_that_ignores_what_it_reads_is_caught() {
 /// margin` beyond the window.)
 #[test]
 fn a_proof_dated_at_the_return_of_the_read_is_caught() {
-    for seed in [109u64, 230] {
+    // (W2 C4: of seeds 0..799 the mutant fails and the design passes on 284
+    // and 682 now; 109 and 230 were the pins before the held-lease
+    // acquisition stopped reading the lease.)
+    for seed in [284u64, 682] {
         run_seed(
             seed,
             fixed_lane(locks_core_stall_backup_long_slow_reads_config()),
@@ -19757,7 +19811,11 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
     };
     let mut reads = [0u64; 3];
     for (label, seed, cfg) in [
-        ("sticky-s4-merge", 6u64, sticky_s4_merge_config()),
+        // (W2 C3/C4 moved the schedule of 6: no stream refusal read the lease in
+        // it any more. The refusal and its read are the delegate's, not an
+        // acquisition's, so the held-lease acquisition did not remove the path;
+        // of seeds 0..1,199 it is on 9 and many more.)
+        ("sticky-s4-merge", 9u64, sticky_s4_merge_config()),
         (
             "sticky-s4-root-restart",
             1144,
@@ -19843,6 +19901,63 @@ fn s4_settles_reach_the_cut_under_slow_lease_reads() {
 /// The seeds of [`s4_settles_reach_the_cut_under_slow_lease_reads`]: red on
 /// the parent (c04a4def), green on the fix.
 const W2_SEEDS: [u64; 5] = [77, 1564, 21, 90, 30];
+
+/// W2 C4 (ADR-64 R6): a root that sent a settle into a delegation generation
+/// that has since ended keeps its lease until the settle has come back, and
+/// answers it. `sticky-s4-merge` with slow lease reads: the seeds of
+/// [`W2_C4_SEEDS`] ended with the requester's settle `EIO` in doubt, the
+/// root having idle-released in the instant its last generation ended (the
+/// parent of the hold), and 956's settle (`(3, 1, 12)`) went unanswered the
+/// same way once the acquisition no longer held the slot on its own lease
+/// read. A pass here is the settle answered: no unsettled `EIO` for that
+/// rid, no settle that met a releasing root, and the hold was taken
+/// (non-vacuity).
+#[test]
+fn a_root_keeps_its_lease_for_the_settles_it_sent_into_an_ended_generation_in_the_sim() {
+    let rid = constellation_meta::Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 12,
+    };
+    let mut held = 0u64;
+    let mut back = 0u64;
+    for seed in W2_C4_SEEDS {
+        let mut cfg = sticky_s4_merge_config();
+        cfg.lease_reads = sim::store::SlowReads {
+            before: (0, 0),
+            reply: (800, 1_000),
+        };
+        let report =
+            run_seed(seed, cfg).unwrap_or_else(|e| panic!("sticky-s4-merge lr seed {seed}: {e}"));
+        if seed == 956 {
+            assert!(
+                !report.unsettled_rids.contains(&rid),
+                "956: the settle {rid:?} was told EIO unsettled: {:?}",
+                report.unsettled_rids
+            );
+        }
+        let sum = |f: fn(&constellation_authority::core::Stats) -> u64| -> u64 {
+            report.stats.values().map(f).sum()
+        };
+        assert_eq!(
+            sum(|s| s.cut_settles_busy_releasing),
+            0,
+            "seed {seed}: a settle met a releasing root"
+        );
+        held += sum(|s| s.releases_held_for_cut_settles);
+        back += sum(|s| s.cut_settles_back_under_hold);
+    }
+    assert!(held > 0, "the hold was never taken: the pins are vacuous");
+    assert!(back > 0, "no settle came back under the hold");
+}
+
+/// The seeds of [`a_root_keeps_its_lease_for_the_settles_it_sent_into_an_ended_generation_in_the_sim`].
+/// 956 is the seed whose settle the held-lease acquisition alone left unanswered;
+/// the others are the seeds of `sticky-s4-merge` with slow lease reads that
+/// ended in the C4 shape on the tree without the hold (the base-only seeds of
+/// the merge sweep of L3 against L2, before the renewal cap of s4fence moved
+/// the schedules: re-derived by the sweeps of the rebased head).
+const W2_C4_SEEDS: [u64; 7] = [956, 1111, 2002, 2348, 3229, 3935, 3950];
 
 /// FX-LK: the oracle's 10 s bound on `Control::LockIdle` is the node's running
 /// time. A clock-mix pause (2.3 to 2.9 s) and the label's 8 s stalled step
@@ -23098,53 +23213,10 @@ fn m03_a_reachable_sequencers_requester_is_not_isolated() {
     );
 }
 
-/// The seal gap's deterministic witness (`SimConfig::seal_after_read_ms`,
-/// env `AUTHORITY_SIM_SEAL_AFTER_READ_MS`): each claimant's `SealTail` is held
-/// back, so a renewal of the holder that landed after the claimant's lease
-/// read lands before the seal. The sealed holder re-claims at once
-/// (`sealed_own_early_claims`) and no requester ends unsettled (`+unsettled`,
-/// I4). Without the early re-claim (D7's TTL wait) the stat stays 0 and the
-/// strict form fails on these seeds.
-#[test]
-fn a_late_seal_after_the_holders_renewal_lets_it_reclaim_at_once() {
-    let mut early = 0;
-    let mut early_of_pinned = 0;
-    for seed in SEAL_GAP_SEEDS.chain(std::iter::once(SEAL_GAP_PINNED_SEED)) {
-        let cfg = SimConfig {
-            seal_after_read_ms: SEAL_GAP_DELAY_MS,
-            ..strict(backup_strict_config(), "unsettled")
-        };
-        let r = run_seed(seed, cfg).unwrap_or_else(|e| {
-            panic!(
-                "backup-strict+unsettled seed {seed}: {e}\n  replay with \
-                 AUTHORITY_SIM_SEAL_AFTER_READ_MS={SEAL_GAP_DELAY_MS} AUTHORITY_SIM_CONFIG=backup-strict+unsettled"
-            )
-        });
-        let n = r
-            .stats
-            .values()
-            .map(|s| s.sealed_own_early_claims)
-            .sum::<u64>();
-        assert_eq!(
-            r.stats
-                .values()
-                .map(|s| s.sealed_own_epoch_rewrites)
-                .sum::<u64>(),
-            0,
-            "seed {seed}: a node wrote its own sealed epoch again"
-        );
-        early += n;
-        if seed == SEAL_GAP_PINNED_SEED {
-            early_of_pinned = n;
-        }
-    }
-    assert!(early > 0, "no sealed holder re-claimed early");
-    assert!(
-        early_of_pinned > 0,
-        "seed {SEAL_GAP_PINNED_SEED} (holder 2 sealed by peer claimant 3, re-claims epoch 3 early) no longer shows the early re-claim"
-    );
-}
-
+// (W2 C4: the seed-pinned control `a_late_seal_after_the_holders_renewal_lets_it_reclaim_at_once`
+// no longer finds its shape in any seed once the held-lease acquisition stopped reading the
+// lease (0..19,499 at 165 ms, 0..3,999 at 160 to 185 ms); the property is pinned by the directed
+// core test `a_self_sealed_holder_whose_lease_moved_off_the_sealers_key_reclaims_at_once`.)
 /// The same seeds with the seal held back only 60 ms: the seal lands before
 /// the holder's renewal, so no sealed holder re-claims early (every early
 /// re-claim at this delay was the holder's own claim sealing its own epoch
@@ -23166,14 +23238,18 @@ fn a_seal_before_the_holders_renewal_never_revives_a_sealed_epoch() {
         let sum = |f: fn(&constellation_authority::core::Stats) -> u64| {
             r.stats.values().map(f).sum::<u64>()
         };
-        // The one early re-claim allowed is D7's own: a restarted holder
-        // whose re-adoption CAS landed over the epoch a peer claimant sealed
-        // meanwhile is not adopted, and claims the next epoch at once, over
-        // that very epoch (`sealed_own_early_claims_after_drop`; seed 181's
-        // node 1 since plan 46 M1.4 step 6 moved its schedule), at most once
-        // per dropped re-adoption. Any other early re-claim fails, as does a
-        // sealed epoch written again.
-        assert_eq!(sum(|s| s.sealed_own_early_claims), 0, "seed {seed}");
+        // The property is that a sealed epoch is never written again: no claim
+        // lands at or below the epoch a node sealed (`sealed_own_epoch_rewrites`,
+        // counted where a claim's lease takes the sealed epoch, and a
+        // `debug_assert` there), and a re-adoption's CAS that landed over a
+        // sealed epoch is dropped, not adopted (below). An early re-claim at a
+        // higher epoch is allowed, through D7's `sealer_doomed` (the lease moved
+        // off the key a claimant's seal read, so no sealer's CAS can land and
+        // the fenced holder claims the next epoch at once from its member copy,
+        // with the early-own floor: seed 79 since the held-lease acquisition
+        // moved its schedule) or through a dropped re-adoption (D7's own);
+        // those are `sealed_own_early_claims` and `_after_drop`, and the
+        // expiry-path claim is the only one that is never early.
         for (node, s) in &r.stats {
             assert!(
                 s.sealed_own_early_claims_after_drop <= s.sealed_own_readoptions_dropped,
@@ -23201,7 +23277,6 @@ fn a_seal_before_the_holders_renewal_never_revives_a_sealed_epoch() {
 // 1134 included; of seeds 6,000 to 19,999 at 165, 170, 175, 180 and 185 ms
 // the one that does is seed 17786 at 165 ms: 165 ms.)
 const SEAL_GAP_DELAY_MS: u64 = 165;
-const SEAL_GAP_PINNED_SEED: u64 = 17786;
 const SEAL_GAP_SEEDS: std::ops::Range<u64> = 0..300;
 
 /// Plan 46 M0.3: the isolated requesters of `flex-crash` (nodes cut from every
@@ -24699,12 +24774,9 @@ fn a_resumed_own_stream_row_keeps_its_tenures_order() {
 /// and 5172, `metered-shared` 0 to 1,999 on 359 and 1892.)
 #[test]
 fn a_hole_and_a_logged_copy_at_one_seq_only_delay_the_claim() {
-    let cases: [(&str, SimConfig, u64); 3] = [
-        (
-            "metered-shared+links",
-            config_variant(metered_shared_config(), "links"),
-            259,
-        ),
+    // (W2 C4: `metered-shared+links` 259 no longer shows the shape, and no
+    // seed of 0..1,199 does; the other two cases keep it.)
+    let cases: [(&str, SimConfig, u64); 2] = [
         (
             "drop-held-chain-backed",
             drop_held_chain_backed_config(),
@@ -25933,9 +26005,11 @@ fn s4_merge_seed_73_a_woken_settle_is_answered_by_the_nodes_own_acquisition() {
     // (of seeds 0..249 the finder also gives 69, 81, 93, 154, 171, 184 and
     // 237); it was chosen by reaching the path, as 73 was not by the tree it
     // fails on.)
-    // (s4fence: 310 for 37, after the renewal cap moved the schedules.)
+    // (s4fence: 310 for 37, after the renewal cap moved the schedules; W2 C3's
+    // lane moved them again: of seeds 0..799 the finder gives 178, 303, 333,
+    // 396, 422 and 553.)
     let fix = run_seed(
-        310,
+        178,
         SimConfig {
             no_release_cut: false,
             ..sticky_s4_merge_config()
@@ -26084,7 +26158,10 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // of seeds 0..1,499 the finder gives 290 (a resume and a settle forwarded
     // alive) for 375's half, 11 (a settle woken from the acquire waits) for 1's
     // and 336 for 980's.)
-    for seed in [290u64, 11, 336] {
+    // (W2 C3 moved them again: of seeds 0..799 the finder gives 375 (a resume
+    // and a settle forwarded alive) for 290's half, 11 for 11's and 772 for
+    // 336's.)
+    for seed in [375u64, 11, 772] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             sticky_s4_root_restart_config,
@@ -26095,9 +26172,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            290 => assert!(
+            375 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 290: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 375: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
             11 => assert!(
                 phase > 0,
@@ -26187,7 +26264,10 @@ fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
 #[test]
 fn s4_suspend_parked_forward_is_not_run_after_the_wake() {
     let mut dropped = 0;
-    for seed in [1602u64, 1695] {
+    // (W2 C3/C4 moved the schedules of 1602 and 1695 off the park gate; of seeds
+    // 0..4,199 on this configuration only 1060 fires it.)
+    {
+        let seed = 1060u64;
         let config = uncapped_renewals(SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..config_variant(sticky_s4_suspend_config(), "unsettled")

@@ -2386,6 +2386,45 @@ pub struct Stats {
     /// W2 (M5): holder-learning lease reads dropped unrouted because the
     /// body is older than what this node has seen or than its held epoch.
     pub learn_holder_stale_reads: u64,
+    /// W2 C4 (ADR-64 R6): rounds that kept the lease (no idle release, no
+    /// handoff to a wanter) for a settle sent into an ended generation, and
+    /// S3 handoff requests declined for one.
+    pub releases_held_for_cut_settles: u64,
+    pub handoffs_declined_for_cut_settles: u64,
+    /// W2 C4: settles that came back to a root keeping its lease for them
+    /// (the entry of the hold, its generation ended, still open).
+    pub cut_settles_back_under_hold: u64,
+    /// W2 C4: settles the hold did not keep an entry for, their requester
+    /// holding `OWED_SETTLES_PER_REQUESTER` already.
+    pub cut_settles_owed_capped: u64,
+    /// W2 C4: holds that ended at their bound with nothing to answer.
+    pub cut_settle_holds_expired: u64,
+    /// W2 C4: settles that met a releasing root with an entry of the hold
+    /// (the residue the hold did not cover; 0 in the pinned seeds).
+    pub cut_settles_busy_releasing: u64,
+    /// W2 C4 (D): settles woken at a cut out of `LearnHolder`.
+    pub learn_holder_woken_at_cut: u64,
+    /// W2 C4: acquisitions of this node's own usable lease that ended
+    /// without reading it, with no takeover gate pending, and with one.
+    pub acquire_held_without_read: u64,
+    pub acquire_held_without_read_gate: u64,
+    /// W2 C3: renewal re-reads that went out beside the job slot after a
+    /// lost swap (`Core::on_renew_lane`).
+    pub renew_rereads_beside_slot: u64,
+    /// W2 C3: segments a round started while such a re-read was out.
+    pub ships_during_renew_reread: u64,
+    /// W2 C3: lane reads served before a CAS of ours that landed, read again.
+    pub renew_lane_stale_reads: u64,
+    /// W2 C3: lane reads that found another holder (the node was deposed).
+    pub renew_lane_deposed: u64,
+    /// W2 C3: lane reads that failed (the next round swaps again).
+    pub renew_lane_read_errors: u64,
+    /// W2 C3: rounds that held a segment back beside the re-read, a quarter
+    /// of the TTL or less being left.
+    pub renew_ships_held_by_quarter: u64,
+    /// W2 C3: lane answers dropped (the tenure ended, or the lane was
+    /// replaced, or the body proved nothing of this tenure).
+    pub renew_lane_late_answers: u64,
     /// Plan 46 M0.3 (S1): settles a takeover gate answered on the keys it
     /// owns (a refusal journaled, or a dedup'd outcome), settles it left
     /// `Held` because its journal work was not done yet, and settles of a
@@ -3113,6 +3152,9 @@ pub(crate) enum S3For {
     /// Plan 41 L0: a fast tenure's lease read that renewal answers held
     /// for stale liveness wait for (`Core::renew_kick`).
     RenewProbe,
+    /// W2 C3: the renewal's re-read after a lost swap, beside the job slot
+    /// (`Core::on_renew_lane`).
+    RenewReread,
     /// The fresh read `from`'s `LeaseProbe` `req` asked for
     /// (`Core::on_lease_probe`); answered to `from`, no other effect.
     LeaseProbe {
@@ -3392,6 +3434,16 @@ pub struct Core {
     gate_drain: Option<(Epoch, OpId, WaitMs)>,
     /// `Timer::GateDrainRenew`, armed while a job waits for the drain.
     gate_drain_timer: Option<TimerId>,
+    /// W2 C4 (ADR-64 R6): the settles this root answered short of an outcome,
+    /// that will come back after their generation's cut
+    /// (`holder::OwedSettle`; `Core::cut_settles_owed`).
+    owed_settles: BTreeMap<Rid, holder::OwedSettle>,
+    /// W2 C3: the failure of a lane re-read, carried into the `RoundDone` of
+    /// the round that ends next (the driver reads it as S3 away).
+    renew_lane_failure: Option<String>,
+    /// W2 C3: the renewal's re-read out beside the job slot
+    /// (`S3For::RenewReread`), or the retry swap its answer asked for.
+    renew_lane: Option<jobs::RenewLane>,
     idle_rounds: u32,
     /// Polls while a continuation epoch is open, since it opened or S3
     /// was last seen back (`next_poll_ms`'s probe backoff), and whether
@@ -3591,6 +3643,9 @@ impl Core {
             drain_timer: None,
             gate_drain: None,
             gate_drain_timer: None,
+            renew_lane: None,
+            owed_settles: BTreeMap::new(),
+            renew_lane_failure: None,
             idle_rounds: 0,
             epoch_probes: 0,
             epoch_s3_down: false,
@@ -4832,7 +4887,7 @@ impl Core {
         match purpose {
             S3For::Job => self.on_job_s3(now, op, result, replica, out),
             S3For::GateDrain(epoch) => self.on_gate_drain(now, epoch, op, result, replica, out),
-            S3For::LearnHolder(rid) => self.on_holder_learned(now, rid, result, replica, out),
+            S3For::LearnHolder(rid) => self.on_holder_learned(now, rid, op, result, replica, out),
             S3For::RefreshHolder => {
                 self.deleg_root_read_done(op);
                 if let S3Result::LeaseGet(Ok(Some((lease, _)))) = result {
@@ -4881,6 +4936,7 @@ impl Core {
             }
             S3For::DeadRoot => self.on_dead_root_get(now, result, replica, out),
             S3For::RenewProbe => self.on_renew_probe(now, result, replica, out),
+            S3For::RenewReread => self.on_renew_lane(now, op, result, replica, out),
             S3For::LeaseProbe { from, req } => self.on_lease_probe_read(from, req, result, out),
         }
         self.lease.reading_sent = None;

@@ -5059,6 +5059,11 @@ fn lose_renewal_with_a_create_of_class(
     });
     let (reread, req) = s3_ops(&out)[0];
     assert!(matches!(req, S3Op::LeaseGet));
+    // W2 C3: the re-read is beside the slot and the round ships meanwhile.
+    let beside: Vec<(OpId, S3Op)> = s3_ops(&out)[1..]
+        .iter()
+        .map(|(op, r)| (*op, (*r).clone()))
+        .collect();
     let theirs = Lease {
         v: 1,
         partition: "p0".into(),
@@ -5079,10 +5084,60 @@ fn lose_renewal_with_a_create_of_class(
         inherited_tail: None,
         singleton: false,
     };
-    h.step(Event::S3 {
+    let out = h.step(Event::S3 {
         op: reread,
         result: S3Result::LeaseGet(Ok(Some((theirs, tag())))),
-    })
+    });
+    recovery_after_a_lane_deposition(h, beside, out)
+}
+
+/// W2 C3: a deposition the renewal's re-read found beside the slot. The
+/// round that was shipping meanwhile loses its segment to the successor's
+/// marker (`beside`'s PUT is answered `Conflict`), its other reads are
+/// answered empty, the round ends and the round that follows (at once, a
+/// poll armed for now) recovers: returned, its tail to head outstanding.
+fn recovery_after_a_lane_deposition(
+    h: &mut Harness,
+    beside: Vec<(OpId, S3Op)>,
+    mut out: Vec<Action>,
+) -> Vec<Action> {
+    let mut queue: std::collections::VecDeque<(OpId, S3Op)> = beside.into();
+    for _ in 0..24 {
+        let Some((op, req)) = queue.pop_front() else {
+            break;
+        };
+        let result = match req {
+            S3Op::SegmentPut { .. } => S3Result::SegmentPut(Err(CasFailure::Conflict)),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+            other => panic!("unexpected {other:?} beside the re-read"),
+        };
+        out = h.step(Event::S3 { op, result });
+        queue.extend(s3_ops(&out).into_iter().map(|(o, r)| (o, r.clone())));
+    }
+    assert_eq!(h.core.job(), None, "the deposed round did not end: {out:?}");
+    poll_round(h, &out)
+}
+
+/// A round starts from the poll `out` armed (or from the core's own poll),
+/// its upload pass answered.
+fn poll_round(h: &mut Harness, out: &[Action]) -> Vec<Action> {
+    let poll = match timers(out, TimerKind::Poll).first() {
+        Some(id) => *id,
+        None => h.core.poll_timer.expect("a poll is armed"),
+    };
+    let out = h.step(Event::Timer { id: poll });
+    match out.iter().find_map(|a| match a {
+        Action::UploadDirtyChunks { op, .. } => Some(*op),
+        _ => None,
+    }) {
+        Some(op) => h.step(Event::UploadsDone {
+            op,
+            result: UploadResult::Done { held: 0 },
+        }),
+        None => out,
+    }
 }
 
 #[test]
@@ -41375,6 +41430,476 @@ mod s3_no_loops {
         assert!(h.meta.lookup(dir, "n9").unwrap().is_some());
     }
 
+    /// W2 C4 (`sticky-s4-merge` with slow lease reads; seeds 576, 1367,
+    /// 1710, 2111 on main, 1111, 2002, 3229, 3950 on the C3 prototype): the
+    /// root redirected node 2's settle to the delegate of its subtree (a
+    /// live generation); the delegate's cut and release rows then end the
+    /// generation. Another node wants the lease and the root is idle: the
+    /// live generation was all that kept it (plan 30 M11). The round that
+    /// ships the cut segment goes on to its release decision and
+    /// idle-releases in the same instant, before the requester, woken by
+    /// that very segment (R5b), can ask again; the settle meets a releasing
+    /// root (`Busy`) and its window runs out on the lease path. The root
+    /// keeps the lease until a settle it redirected into the ended
+    /// generation has come back (or could not any more), and answers it
+    /// then. Control: with no settle redirected the round idle-releases as
+    /// before. Fails on the parent: the round releases and the settle is
+    /// answered `Busy`.
+    #[test]
+    fn a_root_keeps_its_lease_for_a_settle_it_redirected_into_an_ended_generation() {
+        // One poll round, every upload and S3 request answered; whether the
+        // lease went into a release.
+        fn round_releases(h: &mut Harness) -> bool {
+            let mut out = Vec::new();
+            h.core.start(h.clk(), &h.meta, &mut out);
+            let poll = timers(&out, TimerKind::Poll)[0];
+            let mut acts = h.step(Event::Timer { id: poll });
+            let mut released = h.core.lease.releasing;
+            for _ in 0..30 {
+                if let Some(upload) = acts.iter().find_map(|a| match a {
+                    Action::UploadDirtyChunks { op, .. } => Some(*op),
+                    _ => None,
+                }) {
+                    acts = h.step(Event::UploadsDone {
+                        op: upload,
+                        result: UploadResult::Done { held: 0 },
+                    });
+                    released |= h.core.lease.releasing;
+                    continue;
+                }
+                let Some((op, req)) = s3_ops(&acts).first().map(|(o, r)| (*o, (*r).clone())) else {
+                    break;
+                };
+                let result = match req {
+                    S3Op::SegmentPut { .. } => S3Result::SegmentPut(Ok(())),
+                    S3Op::LeaseSwap { lease, .. } => {
+                        released |= lease.released;
+                        S3Result::LeasePut(Ok(tag()))
+                    }
+                    S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                    S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                    S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                    other => panic!("unexpected S3 op in the round: {other:?}"),
+                };
+                acts = h.step(Event::S3 { op, result });
+                released |= h.core.lease.releasing;
+            }
+            released
+        }
+        // Root 1, `dir` delegated to node 3 (heard), node 2 wanting the
+        // lease long since; `redirect`: node 2's settle of its rid 7 is
+        // asked while the generation is live. Then node 3 cuts and releases
+        // the subtree (one batch each, the release ending the generation).
+        let run = |redirect: bool| -> (Harness, constellation_fs_core::Ino) {
+            let (mut h, dir, gen) = delegated_root();
+            h.core.dl.gens.get_mut(&gen).unwrap().delegate_heard = Some(w(h.now));
+            let long_ago = WaitMs(h.now.0 - 1_000_000);
+            h.core.lease.wanted = vec![2];
+            if let Some((held, _)) = h.core.lease.held.as_mut() {
+                held.wanted_by = vec![2];
+            }
+            h.core.lease.wanted_since = Some(long_ago);
+            h.core.lease.held_since = Some(long_ago);
+            h.core.lease.last_write = long_ago;
+            assert!(h.core.lease.wants_handoff(h.clk(), h.core.config()));
+            if redirect {
+                let out = forward(&mut h, 2, 7, dir, true);
+                assert_eq!(
+                    reply_to(&out, 2, 7),
+                    Some(MutateOutcome::NotHolder { holder: 3 }),
+                    "the settle was not redirected to the live delegate: {out:?}"
+                );
+            }
+            // While the generation is live the root keeps the lease.
+            assert!(!round_releases(&mut h), "released under a live generation");
+            let cursor = h.core.dl.gens[&gen].cursor;
+            deliver_stream(&mut h, 3, gen, vec![cut_row(gen, dir, cursor)], None);
+            release_answer(&mut h, 3, gen, Default::default());
+            h.archive_lands();
+            assert!(
+                h.core.dl.gens.get(&gen).is_none_or(|g| g.ended),
+                "the generation did not end"
+            );
+            assert!(
+                h.meta.delegation_table().get(dir).is_none(),
+                "the subtree is still delegated"
+            );
+            (h, dir)
+        };
+        // Control: nothing redirected, the idle root hands the lease over
+        // once the generation ended.
+        let (mut h, _) = run(false);
+        assert!(round_releases(&mut h), "the control never released");
+        // The settle redirected into the generation: the round that ships
+        // the cut keeps the lease, and the settle, back, is answered.
+        let (mut h, dir) = run(true);
+        let released = round_releases(&mut h);
+        h.advance(20);
+        let mut out = forward(&mut h, 2, 7, dir, true);
+        out.extend(h.archive_lands());
+        assert_eq!(
+            reply_to(&out, 2, 7),
+            Some(MutateOutcome::Abandoned),
+            "the settle found no sequencer (released in the round: {released}): {out:?}"
+        );
+        assert!(
+            !released,
+            "the root idle-released before the settle came back"
+        );
+    }
+
+    /// One poll round, every upload and S3 request answered; whether the
+    /// lease went into a release.
+    fn round_that_releases(h: &mut Harness) -> bool {
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        let poll = timers(&out, TimerKind::Poll)[0];
+        let mut acts = h.step(Event::Timer { id: poll });
+        let mut released = h.core.lease.releasing;
+        for _ in 0..30 {
+            if let Some(upload) = acts.iter().find_map(|a| match a {
+                Action::UploadDirtyChunks { op, .. } => Some(*op),
+                _ => None,
+            }) {
+                acts = h.step(Event::UploadsDone {
+                    op: upload,
+                    result: UploadResult::Done { held: 0 },
+                });
+                released |= h.core.lease.releasing;
+                continue;
+            }
+            let Some((op, req)) = s3_ops(&acts).first().map(|(o, r)| (*o, (*r).clone())) else {
+                break;
+            };
+            let result = match req {
+                S3Op::SegmentPut { .. } => S3Result::SegmentPut(Ok(())),
+                S3Op::LeaseSwap { lease, .. } => {
+                    released |= lease.released;
+                    S3Result::LeasePut(Ok(tag()))
+                }
+                S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                other => panic!("unexpected S3 op in the round: {other:?}"),
+            };
+            acts = h.step(Event::S3 { op, result });
+            released |= h.core.lease.releasing;
+        }
+        released
+    }
+    /// W2 C4 (L3): root 1 with `dir` delegated to node 3 (heard) and node 2
+    /// wanting the lease long since. `redirect`: node 2's settle of its rid 7
+    /// was asked while the generation was live (and redirected to node 3);
+    /// `end`: node 3's cut and release rows then ended the generation.
+    fn cut_root(redirect: bool, end: bool) -> (Harness, constellation_fs_core::Ino, u64) {
+        let (mut h, dir, gen) = delegated_root();
+        h.core.dl.gens.get_mut(&gen).unwrap().delegate_heard = Some(w(h.now));
+        let long_ago = WaitMs(h.now.0 - 1_000_000);
+        h.core.lease.wanted = vec![2];
+        if let Some((held, _)) = h.core.lease.held.as_mut() {
+            held.wanted_by = vec![2];
+        }
+        h.core.lease.wanted_since = Some(long_ago);
+        h.core.lease.held_since = Some(long_ago);
+        h.core.lease.last_write = long_ago;
+        assert!(h.core.lease.wants_handoff(h.clk(), h.core.config()));
+        if redirect {
+            let out = forward(&mut h, 2, 7, dir, true);
+            assert_eq!(
+                reply_to(&out, 2, 7),
+                Some(MutateOutcome::NotHolder { holder: 3 }),
+                "{out:?}"
+            );
+            assert_eq!(
+                h.core.owed_settles.len(),
+                1,
+                "the redirect was not recorded"
+            );
+        }
+        if end {
+            let cursor = h.core.dl.gens[&gen].cursor;
+            deliver_stream(&mut h, 3, gen, vec![cut_row(gen, dir, cursor)], None);
+            release_answer(&mut h, 3, gen, Default::default());
+            h.archive_lands();
+            assert!(h.core.dl.gens.get(&gen).is_none_or(|g| g.ended));
+        }
+        (h, dir, gen)
+    }
+
+    fn owed(h: &mut Harness) -> bool {
+        let now = h.clk();
+        h.core.cut_settles_owed(now, &h.meta)
+    }
+
+    fn handoff_request(
+        h: &mut Harness,
+        from: NodeId,
+        req: u64,
+        epoch_applied: Option<u64>,
+    ) -> Vec<Action> {
+        h.step(Event::Peer {
+            from,
+            msg: PeerMsg::LeaseRequest {
+                req: OpId(req),
+                epoch_applied,
+            },
+        })
+    }
+
+    fn declined_to(out: &[Action], to: NodeId) -> bool {
+        sends(out).into_iter().any(|(n, m)| {
+            n == to
+                && matches!(
+                    m,
+                    PeerMsg::LeaseHandoff {
+                        answer: HandoffAnswer::Declined { .. },
+                        ..
+                    }
+                )
+        })
+    }
+
+    /// ADR-64 R6, handoff side (TC4b): a wanter's request for the lease
+    /// (S3) is declined while the settle is owed, and served once the root
+    /// has answered it. An epoch hold's transfer is not held back, and the
+    /// begin of a queued handoff meets the hold too.
+    #[test]
+    fn a_handoff_request_waits_for_the_cut_settle_it_is_owed() {
+        let (mut h, dir, _) = cut_root(true, true);
+        assert!(owed(&mut h));
+        let out = handoff_request(&mut h, 4, 77, None);
+        assert!(declined_to(&out, 4), "{out:?}");
+        assert_eq!(h.core.stats.handoffs_declined_for_cut_settles, 1);
+        assert_eq!(h.core.job(), None);
+        // A request queued behind a job meets the hold when it starts.
+        let mut out = Vec::new();
+        let at = h.clk().wait;
+        h.core.enqueue_job(
+            h.clk(),
+            super::jobs::JobReq::Handoff {
+                req: OpId(78),
+                from: 4,
+                at,
+            },
+            &h.meta,
+            &mut out,
+        );
+        assert!(declined_to(&out, 4), "{out:?}");
+        assert_eq!(h.core.stats.handoffs_declined_for_cut_settles, 2);
+        // An epoch hold's transfer is not this hold's to decline.
+        let before = h.core.stats.handoffs_declined_for_cut_settles;
+        handoff_request(&mut h, 4, 79, Some(0));
+        assert_eq!(h.core.stats.handoffs_declined_for_cut_settles, before);
+        // The settle comes back and is answered: the next request is served.
+        let mut out = forward(&mut h, 2, 7, dir, true);
+        out.extend(h.archive_lands());
+        assert_eq!(
+            reply_to(&out, 2, 7),
+            Some(MutateOutcome::Abandoned),
+            "{out:?}"
+        );
+        assert!(!owed(&mut h), "the answered settle still holds the lease");
+        let out = handoff_request(&mut h, 4, 80, None);
+        assert!(!declined_to(&out, 4), "{out:?}");
+        assert_eq!(h.core.job(), Some(JobKind::Handoff));
+    }
+
+    /// One requester pins at most `OWED_SETTLES_PER_REQUESTER` entries: past
+    /// it the root keeps no more (it hands over as before) and counts it; a
+    /// settle already listed only refreshes its window, and another requester
+    /// is not affected.
+    #[test]
+    fn one_requesters_owed_settles_are_capped_and_counted() {
+        use crate::core::holder::OWED_SETTLES_PER_REQUESTER as CAP;
+        let (mut h, _dir, gen) = cut_root(false, false);
+        let now = h.clk();
+        for seq in 0..CAP as u64 + 3 {
+            h.core
+                .note_owed_settle(now, h.rid(seq + 1), 2, gen, &h.meta);
+        }
+        assert_eq!(h.core.owed_settles.len(), CAP);
+        assert_eq!(h.core.stats.cut_settles_owed_capped, 3);
+        // A listed one refreshes; another requester has its own room.
+        h.core.note_owed_settle(now, h.rid(1), 2, gen, &h.meta);
+        assert_eq!(h.core.stats.cut_settles_owed_capped, 3);
+        h.core.note_owed_settle(now, h.rid(9_999), 4, gen, &h.meta);
+        assert_eq!(h.core.owed_settles.len(), CAP + 1);
+    }
+
+    /// The request is declined at once with a round in the slot, not queued
+    /// behind it: the hold is the request handler's too, not only the
+    /// handoff job's.
+    #[test]
+    fn a_handoff_request_met_by_the_hold_is_not_queued_behind_a_round() {
+        let (mut h, _, _) = cut_root(true, true);
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        let poll = timers(&out, TimerKind::Poll)[0];
+        h.step(Event::Timer { id: poll });
+        assert_eq!(h.core.job(), Some(JobKind::Round));
+        let out = handoff_request(&mut h, 4, 76, None);
+        assert!(declined_to(&out, 4), "queued behind the round: {out:?}");
+        assert_eq!(h.core.stats.handoffs_declined_for_cut_settles, 1);
+        assert!(h.core.queued_jobs.is_empty());
+    }
+
+    /// The hold ends by itself (TC4c: its bound, the settle window from the
+    /// last answer, the idle release in that very round) and when its
+    /// requester cannot come back (TC4d: its link is down).
+    #[test]
+    fn the_hold_for_a_cut_settle_ends_at_its_bound_and_with_its_requesters_link() {
+        let (mut h, _, _) = cut_root(true, true);
+        assert!(owed(&mut h));
+        let window = h.core.dl_t().settle_window;
+        h.advance(window - 100);
+        assert!(owed(&mut h), "ended before its bound");
+        h.advance(200);
+        assert!(h.core.lease.usable(h.clk(), h.core.config()));
+        assert!(
+            round_that_releases(&mut h),
+            "the bound ended and the round did not release"
+        );
+        assert_eq!(h.core.stats.cut_settle_holds_expired, 1);
+        // The requester's link down: nothing to wait for.
+        let (mut h, _, _) = cut_root(true, true);
+        assert!(owed(&mut h));
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: vec![crate::event::PeerLink {
+                node: 2,
+                connected: false,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            }],
+            lapses: 0,
+        });
+        assert!(!owed(&mut h), "held for a requester that cannot come back");
+        assert!(round_that_releases(&mut h));
+    }
+
+    /// Every state in which this root would not answer the settle, or in
+    /// which the generation is not over, holds nothing (M7, M8; and a live
+    /// generation holds by plan 30 M11, not by this).
+    #[test]
+    fn the_hold_for_a_cut_settle_is_off_where_the_root_would_not_answer() {
+        type Setup = fn(&mut Harness);
+        let rows: [(&str, Setup); 6] = [
+            ("lost", |h| h.core.lease.lost = true),
+            ("releasing", |h| h.core.lease.releasing = true),
+            ("sealed", |h| {
+                h.core.bk.sealed = h.core.lease.epoch().unwrap_or(1)
+            }),
+            ("inside the expiry margin", |h| {
+                let end = h.now.plus(h.core.cfg.expiry_margin_ms / 2);
+                h.set_lease_end(end)
+            }),
+            ("takeover gate pending", |h| {
+                h.core.lease.gate = Some(PendingGate {
+                    epoch: 1,
+                    takeover: true,
+                    marker_shipped: false,
+                    drained: false,
+                    fast_prev: false,
+                    backup_tail_epoch: None,
+                    shippable: false,
+                    fence_only: false,
+                })
+            }),
+            ("no tenure", |h| h.core.lease.held = None),
+        ];
+        for (what, set) in rows {
+            let (mut h, _, _) = cut_root(true, true);
+            assert!(owed(&mut h), "{what}: not held to begin with");
+            set(&mut h);
+            assert!(!owed(&mut h), "{what}: the hold applies");
+        }
+        // A generation still live: M11 holds, this hold is not consulted.
+        let (mut h, _, _) = cut_root(true, false);
+        assert!(!owed(&mut h), "held while the generation is live");
+        assert!(
+            !round_that_releases(&mut h),
+            "released under a live generation"
+        );
+        assert_eq!(h.core.stats.releases_held_for_cut_settles, 0);
+    }
+
+    /// ADR-64 R6 and M5, the returned settle: it is answered (a refusal is
+    /// journaled), and the answer ends the hold: the next round hands the
+    /// lease over at once, nothing waits for the bound.
+    #[test]
+    fn a_cut_settle_the_root_answered_no_longer_holds_its_lease() {
+        let (mut h, dir, _) = cut_root(true, true);
+        assert!(
+            !round_that_releases(&mut h),
+            "released before the settle came back"
+        );
+        assert_eq!(h.core.stats.releases_held_for_cut_settles, 1);
+        h.advance(20);
+        let mut out = forward(&mut h, 2, 7, dir, true);
+        out.extend(h.archive_lands());
+        assert_eq!(
+            reply_to(&out, 2, 7),
+            Some(MutateOutcome::Abandoned),
+            "{out:?}"
+        );
+        assert_eq!(h.core.stats.cut_settles_back_under_hold, 1);
+        assert!(
+            round_that_releases(&mut h),
+            "the answered settle holds the lease"
+        );
+        assert_eq!(h.core.stats.releases_held_for_cut_settles, 1);
+    }
+
+    /// M4, the shape of seed 956: the settle met the root between two
+    /// renewals (its lease inside the expiry margin; `NotHolder{0}`), the
+    /// generation ended, the renewal landed. The settle is owed all the
+    /// same: the round does not release, and the settle is answered.
+    #[test]
+    fn a_settle_met_by_a_root_between_renewals_is_owed_after_the_cut() {
+        let (mut h, dir, gen) = delegated_root();
+        h.core.dl.gens.get_mut(&gen).unwrap().delegate_heard = Some(w(h.now));
+        let long_ago = WaitMs(h.now.0 - 1_000_000);
+        h.core.lease.wanted = vec![2];
+        if let Some((held, _)) = h.core.lease.held.as_mut() {
+            held.wanted_by = vec![2];
+        }
+        h.core.lease.wanted_since = Some(long_ago);
+        h.core.lease.held_since = Some(long_ago);
+        h.core.lease.last_write = long_ago;
+        let renewed_end = h.now.plus(10_000);
+        let margin = h.core.cfg.expiry_margin_ms;
+        h.set_lease_end(h.now.plus(margin / 2));
+        let out = forward(&mut h, 2, 7, dir, true);
+        assert_eq!(
+            reply_to(&out, 2, 7),
+            Some(MutateOutcome::NotHolder { holder: 0 }),
+            "{out:?}"
+        );
+        assert_eq!(
+            h.core.owed_settles.len(),
+            1,
+            "the not-usable answer was not recorded"
+        );
+        h.set_lease_end(renewed_end);
+        let cursor = h.core.dl.gens[&gen].cursor;
+        deliver_stream(&mut h, 3, gen, vec![cut_row(gen, dir, cursor)], None);
+        release_answer(&mut h, 3, gen, Default::default());
+        h.archive_lands();
+        assert!(
+            !round_that_releases(&mut h),
+            "released before the settle came back"
+        );
+        h.advance(20);
+        let mut out = forward(&mut h, 2, 7, dir, true);
+        out.extend(h.archive_lands());
+        assert_eq!(
+            reply_to(&out, 2, 7),
+            Some(MutateOutcome::Abandoned),
+            "{out:?}"
+        );
+    }
+
     /// A designation under recall (`online` released it) is never skipped:
     /// `deleg_recall_plan` would refuse every op on it (`EROFS`), the
     /// designee's own included. The designee's op is held, a third node's op
@@ -45717,6 +46242,10 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     });
     let (reread, req) = s3_ops(&out)[0];
     assert!(matches!(req, S3Op::LeaseGet));
+    let beside: Vec<(OpId, S3Op)> = s3_ops(&out)[1..]
+        .iter()
+        .map(|(op, r)| (*op, (*r).clone()))
+        .collect();
     let theirs = Lease {
         v: 1,
         partition: "p0".into(),
@@ -45737,12 +46266,12 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
         inherited_tail: None,
         singleton: false,
     };
-    let deposed = h.step(Event::S3 {
+    let at_deposition = h.step(Event::S3 {
         op: reread,
         result: S3Result::LeaseGet(Ok(Some((theirs, tag())))),
     });
     assert!(h.core.lease().lost);
-    let Some(Err(error)) = answer(&deposed, waiting) else {
+    let Some(Err(error)) = answer(&at_deposition, waiting) else {
         panic!("the waiting barrier was not failed at the deposition");
     };
     assert!(error.contains("deposed"), "{error}");
@@ -45760,6 +46289,7 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     assert!(h.core.barriers.is_empty());
     // The recovery round strands the create: out of the journal, queued
     // for replay to node 2, not in the log.
+    let deposed = recovery_after_a_lane_deposition(&mut h, beside, at_deposition);
     let (tail, req) = s3_ops(&deposed)[0];
     assert!(matches!(req, S3Op::SegmentRun { .. }));
     let out = h.step(Event::S3 {
@@ -46726,6 +47256,68 @@ fn a_settle_in_the_acquire_backoff_is_routed_again_when_its_cut_row_is_applied()
     assert!(settle_sent_to(&out, rid, 1), "no settle sent to 1: {out:?}");
     assert!(!settle_sent_to(&out, rid, 3), "sent to node 3: {out:?}");
     assert_eq!(h.core.stats.settles_woken_at_cut_phase, 1);
+}
+
+/// W2 C4 (D, ADR-64 R5b): a settle waiting for a lease read to learn the
+/// holder is woken by the cut row's arrival as the other waits are, and
+/// routed to the root that sent the segment. Its read's late answer routes
+/// nothing, even when the settle has entered the phase a second time by
+/// then (the second read is the one it waits for). Fails on the parent: the
+/// cut wakes nothing, and the first read's answer routes the second wait.
+#[test]
+fn a_settle_waiting_to_learn_the_holder_is_woken_at_the_cut_and_its_late_read_routes_nothing() {
+    let (mut h, dir, rid) = waiting_settle_at_a_delegate();
+    let mut out = Vec::new();
+    let read1 = h
+        .core
+        .issue_s3(S3Op::LeaseGet, S3For::LearnHolder(rid), &mut out);
+    {
+        let c = h.core.clients.get_mut(&rid).unwrap();
+        c.phase = crate::core::client::Phase::LearnHolder;
+        c.learn_read = Some(read1);
+    }
+    let cut = LogRecord::ReleaseCut {
+        node: 3,
+        gen: 7,
+        dirs: vec![dir],
+        at: 0,
+    };
+    let out = apply_cut_segment(&mut h, 1, &[cut]);
+    assert!(settle_sent_to(&out, rid, 1), "no settle sent to 1: {out:?}");
+    assert_eq!(h.core.stats.learn_holder_woken_at_cut, 1);
+    // The forward fails, the settle enters the phase again with no holder
+    // cached: a second read is out beside the first.
+    h.core.lease.cached_holder = None;
+    let mut out = Vec::new();
+    h.core.on_forward_failed(h.clk(), rid, &h.meta, &mut out);
+    let timer = h.core.clients[&rid].timer.expect("the settle backs off");
+    let out = h.step(Event::Timer { id: timer });
+    let read2 = get_in(&out).unwrap_or_else(|| panic!("no second read: {out:?}"));
+    assert_ne!(read1, read2);
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::LearnHolder
+    );
+    // The first read's late answer: routes nothing.
+    let body = Lease::granted("p0", 1, 2, 60_000);
+    let out = h.step(Event::S3 {
+        op: read1,
+        result: S3Result::LeaseGet(Ok(Some((body.clone(), tag())))),
+    });
+    assert!(
+        sends(&out).is_empty(),
+        "the first read's answer routed the settle: {out:?}"
+    );
+    assert_eq!(
+        h.core.clients[&rid].phase,
+        crate::core::client::Phase::LearnHolder
+    );
+    // The second one is the settle's own.
+    let out = h.step(Event::S3 {
+        op: read2,
+        result: S3Result::LeaseGet(Ok(Some((body, tag())))),
+    });
+    assert!(settle_sent_to(&out, rid, 1), "{out:?}");
 }
 
 /// [`apply_cut_segment`] as segment `seq`.
@@ -65453,6 +66045,9 @@ fn an_older_renewal_re_read_is_read_again_and_never_ends_in_a_loop() {
         result: S3Result::LeaseGet(Ok(Some((older, tag())))),
     });
     assert_eq!(h.core.lease.held.as_ref().unwrap().0.config_version, 5);
+    // The swap goes on as the slot's next op (W2 C3): the round that follows
+    // issues it first.
+    let out = poll_round(&mut h, &out);
     assert!(swap_in(&out).is_some(), "{out:?}");
 }
 
@@ -65487,6 +66082,7 @@ fn a_late_holder_read_routes_no_op_that_left_learn_holder() {
     h.core.on_holder_learned(
         h.clk(),
         rid,
+        get,
         S3Result::LeaseGet(Ok(Some((lease_of(3, 2, expires), tag())))),
         &h.meta,
         &mut out,
@@ -69224,6 +69820,24 @@ mod c2g_settle {
         h.step_archived(request(12, 1, create_in(&h, dir, "o"), true));
         assert_eq!(h.core.stats.gate_settles_redirected, 1);
         assert_eq!(h.core.stats.gate_settles_answered, 0);
+    }
+
+    /// W2 C4 (ADR-64 R6, M4): the gate's redirect of a settle to the live
+    /// generation it keeps renewed is a non-terminal answer too: the settle
+    /// is owed after that generation's cut.
+    #[test]
+    fn a_gate_redirect_of_a_settle_is_owed_after_the_cut() {
+        let (mut h, dir) = gated_root_with_gen_at_4(true);
+        h.step(batch_from_4(&h, dir, 10, 1));
+        h.step(renew_4(11, false));
+        assert!(h.core.owed_settles.is_empty());
+        h.step_archived(request(12, 1, create_in(&h, dir, "o"), true));
+        assert_eq!(h.core.stats.gate_settles_redirected, 1);
+        assert_eq!(
+            h.core.owed_settles.len(),
+            1,
+            "the gate's redirect was not recorded"
+        );
     }
 
     /// S5, negative 1: a gate whose journal work is not done takes nothing
@@ -103345,33 +103959,18 @@ mod root_own_sticky {
         assert!(st.parked.is_empty(), "the op stayed parked on the stream");
         // Exactly once: the op left the stream's parks by one redirect
         // (`answer_not_owner`: an own client op goes back to the ordinary
-        // route, here the lease path, which asks the store once), and
-        // further steps neither redirect nor answer it again.
+        // route, here the lease path: this node holds its usable lease, so
+        // the acquisition ends at once and the op executes here without a
+        // read, W2 C4), and further steps neither redirect nor answer it
+        // again.
         assert_eq!(h.core.stats.deleg_not_owner, 1, "redirected not once");
-        let lease_gets = |out: &[Action]| {
-            out.iter()
-                .filter(|a| {
-                    matches!(
-                        a,
-                        Action::S3 {
-                            req: S3Op::LeaseGet,
-                            ..
-                        }
-                    )
-                })
-                .count()
-        };
-        assert_eq!(
-            lease_gets(&out),
-            1,
-            "the op's route did not start once: {out:?}"
-        );
+        assert_eq!(h.core.stats.acquire_held_without_read, 1, "{out:?}");
         assert!(
             h.core
                 .clients
                 .get(&a_rid)
-                .is_some_and(|c| matches!(c.phase, crate::core::client::Phase::WaitingLease)),
-            "the op is not on the ordinary route"
+                .is_none_or(|c| !matches!(c.phase, crate::core::client::Phase::WaitingLease)),
+            "the op still waits for the lease path"
         );
         let mut later = Vec::new();
         for _ in 0..3 {
@@ -103380,11 +103979,18 @@ mod root_own_sticky {
             later.extend(activity(&mut h));
         }
         assert_eq!(h.core.stats.deleg_not_owner, 1, "redirected again");
+        // (The op runs here under the lease this node holds usable, W2 C4:
+        // what it is answered is its own acceptance, not a refusal by the
+        // stream's release.)
         assert!(
             replies(&out)
                 .iter()
                 .chain(replies(&later).iter())
-                .all(|(r, _)| *r != a_rid),
+                .filter(|(r, _)| *r == a_rid)
+                .all(|(_, reply)| matches!(
+                    reply,
+                    ClientReply::Outcome(MutateOutcome::Accepted { .. })
+                )),
             "the parked op was answered by the stream's release"
         );
     }
@@ -107603,3 +108209,9 @@ mod readopt_after_deposition {
 
 #[path = "fx5_tests.rs"]
 mod fx5;
+
+#[path = "c3_lane_tests.rs"]
+mod c3_lane;
+
+#[path = "held_acquire_tests.rs"]
+mod held_acquire;

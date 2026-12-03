@@ -9,7 +9,7 @@ use super::hold::Reoffer;
 use super::{Core, HoldRecord, S3For};
 use crate::action::{Action, S3Op};
 use crate::event::{HandoffAnswer, HoldOffer, OfferKind, PeerMsg};
-use crate::ids::{Epoch, NodeId, Now, OpId, Seq};
+use crate::ids::{Epoch, NodeId, Now, OpId, Seq, WaitMs};
 use crate::replica::Replica;
 use constellation_meta::delegation::Ownership;
 use constellation_meta::locks::LockTag;
@@ -18,6 +18,7 @@ use constellation_meta::{
     TouchSet,
 };
 use constellation_types::Code;
+use std::collections::BTreeMap;
 
 /// ADR-47: what a forward carries about the route it was sent by, both
 /// numbers computed by its requester from its own send history only.
@@ -63,7 +64,204 @@ pub(crate) fn keys_of_op_in(op: &MutateOp, replica: &dyn Replica) -> TouchSet {
     })
 }
 
+/// The most settles of one requester the hold keeps an entry for (memory
+/// bound, not a timing knob).
+pub(crate) const OWED_SETTLES_PER_REQUESTER: usize = 256;
+
+/// W2 C4 (ADR-64 R6): a settle a root answered without an outcome (it
+/// redirected it to a live delegate's generation, or held it for the
+/// generation's recall, or answered it `NotHolder` while its own lease was
+/// between renewals), whose requester will ask again after the generation's
+/// cut: the root keeps its lease for it (`Core::cut_settles_owed`).
+///
+/// Every insert and clear site, because an entry that is never cleared would
+/// hold the lease:
+/// - inserts: `note_owed_settle`, called where a peer's settle gets such an
+///   answer (the root path's redirect/park block, the gate's redirect, the
+///   not-usable arm); each call refreshes `until`;
+/// - cleared by outcome: `rid_has_outcome` (the delegate answered the settle
+///   in its stream, or the root journaled its refusal), at every evaluation
+///   and prune;
+/// - cleared by time: `until`, the settle window from the last such answer
+///   (an over-estimate: the requester's own deadline is not known here, and
+///   its windows may be extended);
+/// - cleared by tenure: an entry of another epoch than the one held is
+///   inert and pruned (a release, a deposition, a hold, a later claim;
+///   nothing is kept across a restart, only liveness would be).
+///
+/// The map is bounded by the settles that arrived in one settle window (each
+/// requester's client ops are finite); every evaluation prunes it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OwedSettle {
+    /// The requester, whose link must be up for the hold to be of use.
+    from: NodeId,
+    /// The live generation the settle was sent to.
+    gen: u64,
+    /// The tenure that answered it.
+    epoch: Epoch,
+    /// The wait-clock instant the hold ends at the latest.
+    until: WaitMs,
+}
+
 impl Core {
+    /// W2 C4: remember that the settle `rid` of `from` got an answer that
+    /// sends it back after the cut of the live generation `gen` (see
+    /// [`OwedSettle`]). Only a tenure that holds the lease records it.
+    pub(crate) fn note_owed_settle(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        from: NodeId,
+        gen: u64,
+        replica: &dyn Replica,
+    ) {
+        let Some(epoch) = self
+            .lease
+            .held
+            .as_ref()
+            .filter(|_| !self.lease.lost)
+            .map(|(l, _)| l.epoch)
+        else {
+            return;
+        };
+        if from == self.cfg.node_id || !self.dl.gens.get(&gen).is_some_and(|g| !g.ended) {
+            return;
+        }
+        // No store read here: only the entries that are over by time or
+        // tenure go (the outcome is checked at each evaluation).
+        self.drop_over_owed_settles(now);
+        // A bound on what one requester can pin: past it the root holds for
+        // no more of its settles (fail safe: it hands over as it did), and
+        // counts it. A settle already listed only refreshes its window.
+        if !self.owed_settles.contains_key(&rid)
+            && self
+                .owed_settles
+                .values()
+                .filter(|e| e.from == from)
+                .count()
+                >= OWED_SETTLES_PER_REQUESTER
+        {
+            self.stats.cut_settles_owed_capped += 1;
+            return;
+        }
+        let until = now.wait.plus(self.dl_t().settle_window);
+        let _ = replica;
+        self.owed_settles.insert(
+            rid,
+            OwedSettle {
+                from,
+                gen,
+                epoch,
+                until,
+            },
+        );
+    }
+
+    /// W2 C4: drop the entries whose window or tenure is over (no store
+    /// read).
+    fn drop_over_owed_settles(&mut self, now: Now) {
+        let tenure = self
+            .lease
+            .held
+            .as_ref()
+            .filter(|_| !self.lease.lost)
+            .map(|(l, _)| l.epoch);
+        self.owed_settles
+            .retain(|_, e| tenure == Some(e.epoch) && e.until > now.wait);
+    }
+
+    /// W2 C4: drop the entries that are over, as [`OwedSettle`] lists, and
+    /// count the ones whose hold ran out for nothing (the generation ended,
+    /// nobody came back with an answer to get).
+    fn prune_owed_settles(&mut self, now: Now, replica: &dyn Replica) {
+        if self.owed_settles.is_empty() {
+            return;
+        }
+        let tenure = self
+            .lease
+            .held
+            .as_ref()
+            .filter(|_| !self.lease.lost)
+            .map(|(l, _)| l.epoch);
+        let mut expired = 0;
+        let mut kept = BTreeMap::new();
+        for (rid, e) in std::mem::take(&mut self.owed_settles) {
+            if tenure != Some(e.epoch) || self.rid_has_outcome(rid, replica) {
+                continue;
+            }
+            if e.until <= now.wait {
+                if self.dl.gens.get(&e.gen).is_none_or(|g| g.ended) {
+                    expired += 1;
+                }
+                continue;
+            }
+            kept.insert(rid, e);
+        }
+        self.owed_settles = kept;
+        self.stats.cut_settle_holds_expired += expired;
+    }
+
+    /// W2 C4: `rid`'s settle is one this root sent into a generation that
+    /// has ended, inside its window, under the tenure held now.
+    fn owed_settle_is_back(&self, now: Now, rid: Rid) -> bool {
+        let epoch = self.lease.held.as_ref().map(|(l, _)| l.epoch);
+        self.owed_settles.get(&rid).is_some_and(|e| {
+            Some(e.epoch) == epoch
+                && e.until > now.wait
+                && self.dl.gens.get(&e.gen).is_none_or(|g| g.ended)
+        })
+    }
+
+    /// W2 C4 (ADR-64 R6): whether this root keeps its lease for settles it
+    /// sent into a generation that has ended since. The round that ships a
+    /// generation's cut and release rows goes on, in the same job, to its
+    /// release decision, and the requester can only react to that very
+    /// segment (R5b): its settle comes back after the root has idle-released
+    /// or served a handoff, and meets a releasing root (`Busy`). The root
+    /// keeps the lease for a settle that is still to come: one an entry of
+    /// [`OwedSettle`] names, its generation ended, its window open, its rid
+    /// with no outcome here (a delegate's answer or the root's own journaled
+    /// refusal ends it: any successor answers it by dedup), its requester's
+    /// link up, and the root would answer it now (held, not lost, not
+    /// releasing, no gate, not sealed, a ship epoch). Level-triggered.
+    ///
+    /// Consulted at exactly three places: the idle release and the handoff
+    /// to a wanter in `round_release`, the S3 handoff request in
+    /// `handle_lease_request`, and `begin_handoff` (a request queued behind
+    /// the round). Not by the epoch flush's release, leave, flush or
+    /// unmount, a seal-tail answer, a deposition, a renewal or a ship: none
+    /// of them is a handoff to a wanter, and every one of them ends the
+    /// tenure or leaves it as it is. The hold ends by itself at `until`; the
+    /// poll (at most a quarter TTL while this node holds) sees it end.
+    pub(crate) fn cut_settles_owed(&mut self, now: Now, replica: &dyn Replica) -> bool {
+        self.prune_owed_settles(now, replica);
+        let Some((lease, _)) = self.lease.held.as_ref() else {
+            return false;
+        };
+        if self.owed_settles.is_empty()
+            || self.lease.lost
+            || self.lease.releasing
+            || self.lease.fenced()
+            || self.lease.epoch_held()
+            || self.bk.sealed >= lease.epoch
+            || self.lease.ship_epoch(now, &self.cfg).is_none()
+        {
+            return false;
+        }
+        let epoch = lease.epoch;
+        // (Expired entries and the ones whose rid has an outcome were pruned
+        // above: each rule is checked in exactly one place.)
+        self.owed_settles.values().any(|e| {
+            e.epoch == epoch
+                && self.dl.gens.get(&e.gen).is_none_or(|g| g.ended)
+                && self
+                    .roster
+                    .links()
+                    .get(&e.from)
+                    .is_some_and(|l| l.connected)
+        })
+    }
+
     /// Whether `rid` has an outcome here: executed or refused already, by
     /// any path (this tenure's `recent`, the journal or the log).
     pub(crate) fn rid_has_outcome(&self, rid: Rid, replica: &dyn Replica) -> bool {
@@ -283,6 +481,11 @@ impl Core {
         if req != OpId(0) && self.reattach_parked(now, from, req, rid, out) {
             return;
         }
+        // W2 C4: a settle the root sent into a generation that has ended
+        // since is back (and the root, holding its lease for it, answers it).
+        if settle && req != OpId(0) && self.owed_settle_is_back(now, rid) {
+            self.stats.cut_settles_back_under_hold += 1;
+        }
         // Plan 30 §M11: a delegate executes what is its own; the root
         // recalls what a live delegation owns before it executes, and
         // redirects what is wholly a delegate's.
@@ -414,6 +617,7 @@ impl Core {
                     // here sent the requester to the lease path, and the op
                     // outlasted its settle window).
                     self.stats.gate_settles_redirected += 1;
+                    self.note_owed_settle(now, rid, from, redirect_gen, replica);
                     out.push(Action::Send {
                         to: from,
                         msg: PeerMsg::MutateReply {
@@ -491,6 +695,10 @@ impl Core {
                 self.stats.release_unresolved_held += 1;
                 MutateOutcome::held(self.cfg.recall_hold_ms.max(50))
             } else {
+                if settle && self.lease.releasing && self.owed_settles.contains_key(&rid) {
+                    // The hold did not keep the root open for this settle.
+                    self.stats.cut_settles_busy_releasing += 1;
+                }
                 MutateOutcome::Busy
             }
         } else if let Some(epoch) = self.lease.ship_epoch(now, &self.cfg) {
@@ -523,6 +731,14 @@ impl Core {
                     replica.resolve_ownership(&keys)
                 };
                 if let Ownership::Delegated(d) = ownership {
+                    // W2 C4 (ADR-64 R6): whatever this root answers a peer's
+                    // settle of keys under a live generation of another node,
+                    // short of an outcome (a redirect, a park behind the
+                    // generation's recall, `HolderUnreachable`), the settle is
+                    // asked again after the generation's cut.
+                    if settle && req != OpId(0) && from != d.node && d.node != self.cfg.node_id {
+                        self.note_owed_settle(now, rid, from, d.gen, replica);
+                    }
                     // Plan 46 M0.3 (S3): not a generation this root is
                     // recalling (its delegate is stopped and would send the
                     // op straight back: the recall is what ends it, and the
@@ -967,6 +1183,19 @@ impl Core {
             self.stats.readopt_for_forward += 1;
             MutateOutcome::held(self.cfg.recall_hold_ms.max(50))
         } else {
+            // W2 C4 (ADR-64 R6): a root between two renewals (its lease past
+            // the usable margin) answers a settle `NotHolder{0}`; the settle
+            // asks again when the root is usable, and the generation it was
+            // meant for may have ended by then.
+            if settle && req != OpId(0) && self.lease.held.is_some() && !self.lease.lost {
+                if let Ownership::Delegated(d) =
+                    replica.resolve_ownership(&keys_of_op_in(&op, replica))
+                {
+                    if d.node != self.cfg.node_id {
+                        self.note_owed_settle(now, rid, from, d.gen, replica);
+                    }
+                }
+            }
             let holder = self.lease.cached_holder.unwrap_or(0);
             if holder == 0 || holder == self.cfg.node_id {
                 self.issue_s3(S3Op::LeaseGet, S3For::RefreshHolder, out);
@@ -1685,7 +1914,16 @@ impl Core {
             && self.deleg_live_generations() == 0
             && replica.locks().grants_len() == 0
             && !self.in_takeover_floor(now);
-        if !can_serve {
+        // W2 C4 (ADR-64 R6): nor to a requester of S3 while a settle this
+        // root sent into an ended generation is still to come back. An epoch
+        // hold transfer is not held back: in an epoch there is no S3 to fall
+        // back on.
+        let held_for_cut_settles =
+            can_serve && epoch_applied.is_none() && self.cut_settles_owed(now, replica);
+        if held_for_cut_settles {
+            self.stats.handoffs_declined_for_cut_settles += 1;
+        }
+        if !can_serve || held_for_cut_settles {
             self.stats.handoffs_declined += 1;
             out.push(Action::Send {
                 to: from,
