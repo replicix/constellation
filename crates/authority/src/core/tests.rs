@@ -13398,6 +13398,69 @@ mod cto {
         assert_eq!(answer(&out, 60), ReadAnswer::Degraded);
     }
 
+    /// Job c2o35: a strict read on the root of a name in a delegated
+    /// directory asks the delegate (the root's replica trails its stream);
+    /// when that request times out, the retry asks the delegate again and
+    /// the read ends degraded at its deadline. It is never answered from the
+    /// root's own replica, which may lack the delegate's acknowledged,
+    /// unshipped create (`sticky-r2-part+unsettled` lr seed 35 on the echo
+    /// branch: the root read `d2/f2` as absent while its holder was dark).
+    #[test]
+    fn a_roots_retried_read_under_a_delegate_still_asks_the_delegate() {
+        let mut h = super::root_with_delegate_backed_by(4);
+        let d = h.meta.child_ino(ROOT_INO, "d").unwrap().unwrap();
+        let clk = h.clk();
+        assert_eq!(
+            h.core.deleg_read_owner(clk, d, Some("f"), &h.meta),
+            Some(3),
+            "the entry is the delegate's to answer for"
+        );
+        assert!(
+            h.core.lease.usable(clk, &h.core.cfg),
+            "the root holds the lease"
+        );
+        let out = h.step(Event::Control {
+            op: OpId(70),
+            req: Control::ReadIndex {
+                ino: d,
+                dir: true,
+                name: Some("f".into()),
+                ahead: ReadAhead::None,
+            },
+        });
+        assert!(
+            matches!(sends(&out).as_slice(), [(3, PeerMsg::ReadIndex { .. })]),
+            "the first attempt goes to the delegate: {out:?}"
+        );
+        let deadline = timer_of(&out, TimerKind::ReadIndexDeadline);
+        let timeout = timer_of(&out, TimerKind::ReadIndexTimeout);
+        // The delegate is dark: its answer never comes.
+        h.advance(h.core.cfg.forward_timeout_ms);
+        let out = h.step(Event::Timer { id: timeout });
+        let retry = timer_of(&out, TimerKind::ReadIndexRetry);
+        h.advance(h.core.dl_t().lock_poll);
+        assert!(
+            h.core.lease.usable(h.clk(), &h.core.cfg),
+            "the root still holds the lease at the retry"
+        );
+        let out = h.step(Event::Timer { id: retry });
+        let answered: Vec<_> = out
+            .iter()
+            .filter(|a| matches!(a, Action::ControlDone { op: OpId(70), .. }))
+            .collect();
+        assert!(
+            answered.is_empty(),
+            "the retry answered the read without the delegate: {answered:?}"
+        );
+        assert!(
+            matches!(sends(&out).as_slice(), [(3, PeerMsg::ReadIndex { .. })]),
+            "the retry asks the delegate again: {out:?}"
+        );
+        h.advance(h.core.cfg.read_index_deadline_ms);
+        let out = h.step(Event::Timer { id: deadline });
+        assert_eq!(answer(&out, 70), ReadAnswer::Degraded);
+    }
+
     /// Plan 43 C7-H1 (2/4): a read delegation the holder grants is capped by
     /// its lease's end on its honour clock, not by the wall expiry: a
     /// backward wall step of 3 s must not let a reader count on 3 s more of
