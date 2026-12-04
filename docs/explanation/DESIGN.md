@@ -1603,6 +1603,16 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   meanwhile); a per-forward freshness proof on the wire is the follow-up that
   gives it back
   ([ADR-74](DECISIONS.md#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)).
+- **Designee goes dark right after running a peer's write → that write may
+  land after its `EIO`.** A designee that fsyncs a peer's forward, loses the
+  answer and goes dark to every peer within milliseconds, staying away until
+  within one ask cycle of the requester's deadline (up to `A` = 2 x lease TTL
+  after the submit), ships the row when it returns: the requester's `EIO`
+  means "may still land", as on an NFS soft mount. Retry a non-idempotent op
+  only after reading the state again (a retry of the same keys is ordered
+  after the first op at the designee; the application's other work is not)
+  ([ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline));
+  the follow-up (doubt tombstones) closes it.
 - **Designee gone for good → the operator ends the stream.** `constellation
   repair abandon <fs> --node N` (on the root) ends a designated or sticky
   stream at the root's cursor, after it has recalled, else waited out, the

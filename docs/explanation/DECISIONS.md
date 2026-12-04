@@ -3659,7 +3659,9 @@ decision).
 [ADR-47](#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by):
 the requester-side mechanism of the Decision and both known limits are
 replaced; the I4 exception, the renewal back-off and `accepted_by_delegate`
-stay. Amends invariant I4 ("an `EIO` told means the op did
+stay. Amended by
+[ADR-75](#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline)
+(such an `EIO` may still land). Amends invariant I4 ("an `EIO` told means the op did
 not and will not happen") for one case, and the refusal rules of
 [ADR-40](#adr-40-every-acknowledgement-is-committed-or-final-one-stream-per-delegate-node-no-server-side-replay)
 for a non-stealable grant.
@@ -7633,3 +7635,97 @@ requester's elapsed wait since and its remaining budget; the holder runs it
 only if `(honour_now - stamp) - elapsed < budget - margin`, else `Fenced` with
 a fresh stamp. It closes the three holes and gives the availability back. The
 freshness test is one function (`ns_fresh`), which the echo replaces.
+
+## ADR-75: An EIO from a forwarded write may still land: a holder dark from its commit past the requester's deadline
+
+**Status**: decided on 2026-12-03. Amends invariant I4 for one case, as
+[ADR-45](#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)
+did. No product change; the simulation counts the case apart.
+
+**Context** (R2): under
+[ADR-40](#adr-40-every-acknowledgement-is-committed-or-final-one-stream-per-delegate-node-no-server-side-replay)
+a non-stealable holder's row is final from its fsync. A holder that runs a
+peer's forward, loses the answer and goes dark before the row leaves it can be
+neither outwaited nor overruled: the root may not decide a rid such a holder
+may have run
+([ADR-47](#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by),
+rule 2). The requester answers `EIO` at its deadline (ADR-45's unsettled
+non-stealable-holder class), the application goes on, and the row lands when
+the holder returns, after the application's later ops (I4
+`unacked_fails_never_lands_late`). The fence of
+[ADR-74](#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)
+bounds when a forward may run, not when its row lands, and nothing on main
+bounds how close to the requester's deadline the run may be. No rule at
+execution time closes it: the holder cannot know that its answer was lost.
+
+**Decision**:
+
+- An `EIO` from a forwarded write under a designated or sticky subtree means
+  "outcome unknown; it may still take effect later", as on an NFS soft mount.
+  It does not mean "failed". An application cannot tell it from an `EIO` whose
+  op was settled, so the guidance below covers every `EIO` on a write.
+- The simulation classifies exactly this case as `r2-dark-holder`
+  (`check::r2_dark_holder`), counts it apart from I4, and keeps every other
+  late landing a violation. All of these must hold, from the run's history
+  alone (no fault flag):
+  - the requester's first in-doubt answer of the rid is its unsettled `EIO`
+    of the non-stealable-holder class, checked against the delegation history;
+  - exactly one node H, not the requester and never a root over the run to the
+    `EIO`, ran the requester's own forward of the rid, before the `EIO`, with
+    the op's keys under H's non-stealable generation that routed it from the
+    run until the row was seen elsewhere, and the row that completed the rid
+    in the log is of that generation;
+  - H was dark to every other node (the link cut, H down or suspended, or the
+    peer down) from one stream-ship step after the run until within one ask
+    cycle `F` of the `EIO` (the classifier's root floor, 2026-11-13), and that
+    window is not empty;
+  - no answer carrying the rid's outcome reached the requester between the run
+    and the `EIO`;
+  - no store but H's and not the log held the outcome before H was back.
+
+  A suspended peer does not make H dark (the network still queues for it), one
+  instant with a link up breaks the darkness, and a link to any node, involved
+  or not, keeps the landing a violation. The cases where H came back within
+  `F` before the `EIO` are counted again as the F tail: the requester's next
+  ask would have reached H, so that tail is ask-cycle granularity, not the
+  outage, and it should go to zero if a requester re-asks when a holder's link
+  comes up. A run that arms no such fault must classify none (a ceiling of 0).
+- The window, in production terms: `A` = 2 x lease TTL (120 s), `w` = `A`/4
+  (30 s, the op's attempts end at 90 s). The holder must go dark
+  within one stream-ship step (milliseconds) of fsyncing the peer's forward,
+  with that answer lost, and stay unreachable from every peer until within one
+  ask cycle of the requester's deadline: up to `A` after the submit. A power
+  loss or panic right after the fsync, followed by a reboot longer than the
+  requester's remaining deadline, fits. A holder that is partitioned but
+  running keeps serving its own clients: they see the op applied while the
+  requester was told `EIO`. The unforced simulation census hit the case 0 times
+  in about 38,000 seeds. Forced (the holder dark for 0.5 to 20 s after a lost
+  answer), 23 % of the fired runs landed late (701 of 2,987); of the fired
+  runs with 12 s of darkness or more, 669 of 744 (about 90 %) landed late.
+  That census drew the lengths from a weak mix of seed and rid, which the
+  simulation has since fixed.
+- Guidance for applications:
+  - Treat `EIO` on a write as unknown, not failed.
+  - Before a non-idempotent retry (`create`/`O_EXCL`, `mkdir`, `rename`,
+    `link`, `unlink`, append), read the state again and make the retry
+    conditional, or make the op idempotent (unique temporary names, then a
+    rename over). A retry is a new request and is not deduplicated against the
+    first.
+  - A retry of the same keys goes to the same holder, which already holds the
+    first op, so it is ordered after it and sees its effect (`EEXIST`,
+    `ENOENT`). What can be reordered is the application's other work, under
+    other owners, done after the `EIO`: the first op may land after it. That
+    is the hazard, and it is also why an idempotent overwrite at a fixed
+    offset is safe (its retry runs after the first at the holder).
+  - Operators: the holder's journal ships the row when it returns. If it never
+    does, `repair abandon` ends the stream, and an op whose row was past the
+    root's cursor then never applies.
+
+**Consequences**: no product, availability or latency change. The simulation
+gains one counted class, with the F tail counted within it. The follow-up that
+removes the exception is first-to-land-wins doubt tombstones (the plan item
+after this one): costly, because it drops ADR-40's finality for peer rows
+until they land and needs provisional rows and their rollback.
+
+**See**: `crates/authority/tests/sim/check.rs` (`r2_dark_holder`),
+`oracle.rs` (`end_of_run`) and `reach.rs` (`dark_throughout`).

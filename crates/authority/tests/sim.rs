@@ -347,6 +347,7 @@ fn replay_seed() {
         Ok("sticky-r2-directed-susp") => sticky_r2_directed_config(true),
         Ok("sticky-r2-part") => sticky_r2_config(false),
         Ok("sticky-r2-susp") => sticky_r2_config(true),
+        Ok("sticky-r2-four") => sticky_r2_four_config(),
         Ok("sticky-holder-restarts-placed") => sticky_holder_restarts_placed_config(),
         Ok("sticky-holder-fresh") => sticky_holder_fresh_config(),
         Ok("sticky-holder-restarts-cut") => sticky_holder_restarts_cut_config(),
@@ -2766,7 +2767,7 @@ fn sticky_s4_root_restart_config() -> SimConfig {
     config
 }
 
-/// R2 (the late landing the echo cannot close, ADR-75's proof 2.5): node 2
+/// R2 (the late landing the echo cannot close, the echo spec's proof 2.5): node 2
 /// holds sticky `d2`, every node writes, node 3's writes in `d2` are
 /// forwards to node 2. `dark`: node 2 runs one of node 3's forwards, its
 /// answer is lost, and node 2 goes dark (cut from both peers, and suspended
@@ -2792,17 +2793,63 @@ fn sticky_r2_with(dark: FaultKind) -> SimConfig {
 /// window), so the requester answers before the holder is back. No clock
 /// mix.
 fn sticky_r2_directed_config(suspend: bool) -> SimConfig {
+    sticky_r2_directed_shaped(15_000, suspend, Vec::new(), None, None)
+}
+
+/// R2, directed, with the darkness shaped for the classified exception's
+/// controls (ADR-75): its length `ms`, the nodes it spares, a blip of one
+/// link and a leaked answer (`FaultKind::DarkOnAnswer`).
+fn sticky_r2_directed_shaped(
+    ms: u64,
+    suspend: bool,
+    spare: Vec<u64>,
+    blip: Option<(u64, u64, u64)>,
+    leak_ms: Option<u64>,
+) -> SimConfig {
     SimConfig {
         clock_faults: false,
         ..sticky_r2_with(FaultKind::DarkOnAnswer {
             node: 2,
             peer: 3,
-            ms: (15_000, 15_000),
+            ms: (ms, ms),
             permille: 1_000,
             suspend,
+            spare,
+            blip,
+            leak_ms,
         })
     }
 }
+
+/// R2X (review M4): `sticky-r2-directed` with a fourth node the holder is
+/// not cut from. Node 4 holds nothing of `d2` and is no root, so the row
+/// still stays on the holder and lands late, but the history cannot show
+/// that node 4 did not relay it: a violation, not `r2-dark-holder`.
+fn sticky_r2_four_config() -> SimConfig {
+    SimConfig {
+        nodes: 4,
+        ..sticky_r2_directed_shaped(15_000, false, vec![4], None, None)
+    }
+}
+
+/// R2X (review M4, S2): the requester's deadline `A` (12 s from its
+/// submit) is about 12 008 ms after the holder runs the forward in
+/// `sticky-r2-directed` seed 1. `back_ms_before_eio`: the holder comes
+/// back that long before the `EIO`.
+fn sticky_r2_back_config(back_ms_before_eio: u64) -> SimConfig {
+    sticky_r2_directed_shaped(
+        R2_EXEC_TO_EIO_MS - back_ms_before_eio,
+        false,
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
+/// `sticky-r2-directed` seed 1: the ms from the holder's run of the forward
+/// to the requester's `EIO` (pinned by
+/// `r2_a_holder_back_within_f_of_the_eio_is_the_f_tail`).
+const R2_EXEC_TO_EIO_MS: u64 = 12_008;
 
 /// R2, randomized (`sticky-r2-part`, `sticky-r2-susp`): each of node 3's
 /// forwards node 2 answers `Accepted` from 1.5 s on is taken with
@@ -2816,6 +2863,9 @@ fn sticky_r2_config(suspend: bool) -> SimConfig {
         ms: (500, 20_000),
         permille: 50,
         suspend,
+        spare: Vec::new(),
+        blip: None,
+        leak_ms: None,
     })
 }
 
@@ -8479,6 +8529,7 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-r2-directed-susp" => sticky_r2_directed_config(true),
         "sticky-r2-part" => sticky_r2_config(false),
         "sticky-r2-susp" => sticky_r2_config(true),
+        "sticky-r2-four" => sticky_r2_four_config(),
         "sticky-holder-restarts-placed" => sticky_holder_restarts_placed_config(),
         "sticky-holder-fresh" => sticky_holder_fresh_config(),
         "sticky-holder-restarts-cut" => sticky_holder_restarts_cut_config(),
@@ -11105,6 +11156,9 @@ struct OracleTotals {
     i4_settled: usize,
     /// Late-landing U1(a): landings and unsettled EIOs labelled `isolated-from-s3`.
     isolated_s3: [usize; 2],
+    /// R2X (ADR-75): landings classified `r2-dark-holder`, of them the F
+    /// tail, and the seeds with one.
+    r2_dark: [usize; 3],
     i5: usize,
     /// Plan 46 M1.3 step 0: acknowledged rids rolled back (`acked_rolled_back`), of them
     /// the `Lone` ones, and the seeds with a `Lone` one.
@@ -11705,6 +11759,9 @@ impl OracleTotals {
         self.i4_settled += r.settled_landings;
         self.isolated_s3[0] += r.landings_isolated_from_s3;
         self.isolated_s3[1] += r.unsettled_isolated_from_s3;
+        self.r2_dark[0] += r.landings_r2_dark_holder;
+        self.r2_dark[1] += r.landings_r2_f_tail;
+        self.r2_dark[2] += usize::from(r.landings_r2_dark_holder > 0);
         self.i5 += r.non_lone_rollbacks;
         self.i5_operator.0 += r.i5_operator;
         self.i5_operator.1 += u64::from(r.i5_operator > 0);
@@ -11842,7 +11899,7 @@ impl OracleTotals {
              i1-mismatched={mismatched} {:?} (in {} seeds) unverified-relays={} (in {} seeds) \
              version-mismatch={} unsourced={} unjournaled-landed={}; settles \
              (sent/abandoned/late-success/local/unsettled-eio) {:?} i4-settled={}; unsettled EIO \
-             isolated={} violations={} (in {} seeds) no-sequencer-in-time={} generation-tail-unreachable={}; isolated-from-s3 (landings, unsettled EIOs) {:?}; cores' sequenced answers by class {:?}",
+             isolated={} violations={} (in {} seeds) no-sequencer-in-time={} generation-tail-unreachable={}; isolated-from-s3 (landings, unsettled EIOs) {:?}; r2-dark-holder (landings) {} (in {} seeds) f-tail {}; cores' sequenced answers by class {:?}",
             self.seeds,
             self.uncommitted,
             self.seeds_with[0],
@@ -11880,6 +11937,9 @@ impl OracleTotals {
             self.unsettled_class[2],
             self.unsettled_class[3],
             self.isolated_s3,
+            self.r2_dark[0],
+            self.r2_dark[2],
+            self.r2_dark[1],
             constellation_authority::core::ACK_COUNTERS.iter().zip(self.claimed).collect::<Vec<_>>()
         );
         eprintln!(
@@ -26381,7 +26441,7 @@ fn the_s4fence_variants_edit_the_configurations_faults() {
         )));
 }
 
-/// R2 (ADR-75 proof 2.5), directed: node 2 (sticky `d2`) runs one of node
+/// R2 (the echo spec's proof 2.5), directed: node 2 (sticky `d2`) runs one of node
 /// 3's forwards, its `Accepted` answer is lost and node 2 goes dark at that
 /// step (`sticky-r2-directed`: cut from both peers for 15 s;
 /// `-susp`: and suspended), so the row stays in its journal. Node 3 settles
@@ -26391,12 +26451,11 @@ fn the_s4fence_variants_edit_the_configurations_faults() {
 /// outcome when the answer was lost, node 3 answered that rid in doubt after
 /// it, and the later op was answered.
 ///
-/// Pins the status quo until the R2 decision (D-R2): I4 names the rid (a
-/// late landing; strict under `+unsettled`), no other oracle speaks, and the
-/// row is visible nowhere but the holder until the holder is back. A closure
-/// of R2 turns this red on purpose.
+/// ADR-75: the late landing is the classified `r2-dark-holder`, counted
+/// apart from I4 (strict under `+unsettled` too), no other oracle speaks,
+/// and the row is visible nowhere but the holder until the holder is back.
 #[test]
-fn r2_a_lost_answer_and_a_dark_holder_land_the_row_after_the_requesters_eio() {
+fn r2_a_lost_answer_and_a_dark_holder_is_classified_r2_dark_holder() {
     for (label, suspend) in [
         ("sticky-r2-directed", false),
         ("sticky-r2-directed-susp", true),
@@ -26405,39 +26464,28 @@ fn r2_a_lost_answer_and_a_dark_holder_land_the_row_after_the_requesters_eio() {
         let report = run_seed(seed, sticky_r2_directed_config(suspend))
             .unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
         let p = &report.r2;
-        let fire = p.fire.unwrap_or_else(|| {
-            panic!("{label} seed {seed}: node 2 lost no answer: the pin no longer reaches R2")
-        });
-        assert!(
-            fire.executed,
-            "{label} seed {seed}: node 2's store did not hold rid {:?} when its answer was lost",
-            fire.rid
-        );
-        assert_eq!((p.holder, fire.peer), (2, 3), "{label} seed {seed}: {p:?}");
-        let eio = p.eio_at_ms.unwrap_or_else(|| {
-            panic!(
-                "{label} seed {seed}: node 3 never answered rid {:?} in doubt: {p:?}",
-                fire.rid
-            )
-        });
-        assert!(eio > p.fired_at_ms, "{label} seed {seed}: {p:?}");
-        let (later, _, answered) = p
-            .later_op
-            .unwrap_or_else(|| panic!("{label} seed {seed}: no later op answered: {p:?}"));
+        let (fire, _, later) = r2_fired(label, &report);
         let back = p.fired_at_ms + fire.ms;
-        assert!(answered < back, "{label} seed {seed}: {p:?}");
-        // The status quo.
+        // The row is visible nowhere but the holder until it is back.
         let root_sees = p.visible_ms.get(&1).map(|v| v.0);
         assert!(
             root_sees.is_some_and(|ms| ms >= back),
             "{label} seed {seed}: the root held the rid before the holder was back: {p:?}"
         );
         assert!(
-            p.late && report.late_landings == 1 && p.landed.is_some(),
-            "{label} seed {seed}: I4 no longer names the R2 rid: {p:?}, late landings {}",
-            report.late_landings
+            p.landed.is_some() && p.classified && !p.late && !p.f_tail,
+            "{label} seed {seed}: the R2 rid is not classified r2-dark-holder: {p:?}"
         );
-        assert!(report.oracle_examples.iter().all(|e| e.starts_with("I4 ")));
+        assert_eq!(report.late_landings, 0, "{label} seed {seed}: {p:?}");
+        assert_eq!(
+            report.landings_r2_dark_holder, 1,
+            "{label} seed {seed}: {p:?}"
+        );
+        assert!(
+            report.oracle_examples.is_empty(),
+            "{:?}",
+            report.oracle_examples
+        );
         assert_eq!(report.unsettled_violations, 0, "{label} seed {seed}");
         assert_eq!(report.non_lone_rollbacks, 0, "{label} seed {seed}");
         assert!(
@@ -26447,20 +26495,201 @@ fn r2_a_lost_answer_and_a_dark_holder_land_the_row_after_the_requesters_eio() {
         let strict = run_seed(
             seed,
             config_variant(sticky_r2_directed_config(suspend), "unsettled"),
-        );
-        let e = strict.err().unwrap_or_default();
-        assert!(
-            e.starts_with("I4 unacked_fails_never_lands_late: ")
-                && e.contains(&format!("rid {:?} answered in doubt on node 3", fire.rid))
-                && e.contains(&format!("after rid {later:?}")),
-            "{label} seed {seed} +unsettled: {e}"
+        )
+        .unwrap_or_else(|e| panic!("{label} seed {seed} +unsettled: {e}"));
+        assert_eq!(
+            (strict.late_landings, strict.landings_r2_dark_holder),
+            (0, 1),
+            "{label} seed {seed} +unsettled: {:?}",
+            strict.r2
         );
         eprintln!(
-            "R2-DIRECTED {label} seed {seed}: {p:?}\n  late landings {}, unsettled non-stealable \
-             holder {}\n  examples {:?}",
-            report.late_landings, report.unsettled_nonstealable_holder, report.oracle_examples,
+            "R2-DIRECTED {label} seed {seed}: {p:?}\n  later op {later:?}, unsettled non-stealable \
+             holder {}",
+            report.unsettled_nonstealable_holder,
         );
     }
+}
+
+/// R2X controls: the fault fired on an op the holder ran, the requester
+/// answered that rid in doubt after the fire, its later op was answered, and
+/// the rid landed (hard failures: a control that no longer reaches R2 is
+/// broken, not green). The fire, the `EIO`'s instant and the later op.
+fn r2_fired(label: &str, report: &Report) -> (sim::node::DarkFire, u64, constellation_meta::Rid) {
+    let p = &report.r2;
+    let fire = p.fire.unwrap_or_else(|| {
+        panic!("{label}: node 2 lost no answer: the control no longer reaches R2")
+    });
+    assert!(
+        fire.executed,
+        "{label}: node 2 did not run rid {:?}: {p:?}",
+        fire.rid
+    );
+    assert_eq!((p.holder, fire.peer), (2, 3), "{label}: {p:?}");
+    let eio = p.eio_at_ms.unwrap_or_else(|| {
+        panic!(
+            "{label}: node 3 never answered rid {:?} in doubt: {p:?}",
+            fire.rid
+        )
+    });
+    assert!(eio > p.fired_at_ms, "{label}: {p:?}");
+    let (later, _, _) = p
+        .later_op
+        .unwrap_or_else(|| panic!("{label}: no later op answered: {p:?}"));
+    assert!(p.landed.is_some(), "{label}: the rid never landed: {p:?}");
+    (fire, eio, later)
+}
+
+/// R2X controls that must stay I4 violations: the rid lands late (I4 names
+/// it, nothing classifies it), the strict `+unsettled` run fails on it with
+/// the miss of clause `clause`, and the class counts nothing.
+fn r2_stays_a_violation(label: &str, cfg: SimConfig, clause: &str) -> Report {
+    let seed = 1;
+    let report = run_seed(seed, cfg.clone()).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let (fire, _, later) = r2_fired(label, &report);
+    let p = &report.r2;
+    assert!(
+        p.late && !p.classified && report.late_landings == 1,
+        "{label}: the rid did not land late as an I4 violation: {p:?}, late landings {}",
+        report.late_landings
+    );
+    assert_eq!(report.landings_r2_dark_holder, 0, "{label}: {p:?}");
+    let miss = report
+        .r2_misses
+        .get(&fire.rid)
+        .unwrap_or_else(|| panic!("{label}: no R2X miss for rid {:?}: {p:?}", fire.rid));
+    assert!(
+        miss.starts_with(clause),
+        "{label}: miss {miss:?}, not clause {clause}"
+    );
+    let e = run_seed(seed, config_variant(cfg, "unsettled"))
+        .err()
+        .unwrap_or_default();
+    assert!(
+        e.starts_with("I4 unacked_fails_never_lands_late: ")
+            && e.contains(&format!("rid {:?} answered in doubt on node 3", fire.rid))
+            && e.contains(&format!("after rid {later:?}"))
+            && e.contains(&format!("(not r2-dark-holder: {clause}")),
+        "{label} +unsettled: {e}"
+    );
+    report
+}
+
+/// R2X (iii), no floor (review M4): the holder's link to the root heals for
+/// 2 ms in the middle of the darkness. The row does not ship in the blip
+/// (the root sees it only once the holder is back: a guard), but one
+/// instant with the link up disqualifies: a violation.
+#[test]
+fn r2_holder_linked_to_the_root_in_a_blip_stays_a_violation() {
+    let label = "sticky-r2-directed blip 2-1 at +6 s for 2 ms";
+    let cfg = sticky_r2_directed_shaped(15_000, false, Vec::new(), Some((1, 6_000, 2)), None);
+    let report = r2_stays_a_violation(label, cfg, "iii: H=2 linked to node 1");
+    let p = &report.r2;
+    let back = p.fired_at_ms + 15_000;
+    assert!(
+        p.visible_ms.get(&1).is_some_and(|v| v.0 >= back),
+        "{label}: the row shipped in the blip: {p:?}"
+    );
+}
+
+/// R2X sanity (spec 4.3): the holder cut from the requester only, the root
+/// reachable: the row ships to the root, the requester's settle learns the
+/// outcome, and R2 does not arise: no late landing, nothing classified.
+#[test]
+fn r2_holder_cut_only_from_the_requester_is_never_classified() {
+    let label = "sticky-r2-directed spare [1]";
+    let report = run_seed(
+        1,
+        sticky_r2_directed_shaped(15_000, false, vec![1], None, None),
+    )
+    .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let p = &report.r2;
+    let fire = p.fire.unwrap_or_else(|| panic!("{label}: no fire: {p:?}"));
+    assert!(fire.executed, "{label}: {p:?}");
+    assert!(!p.late && !p.classified, "{label}: {p:?}");
+    assert_eq!(
+        (report.late_landings, report.landings_r2_dark_holder),
+        (0, 0),
+        "{label}: {p:?}"
+    );
+}
+
+/// R2X (iii), dark to every node (review M4): a fourth node the holder is
+/// never cut from. The row still lands late (node 4 is no root and holds
+/// nothing of `d2`), but the history cannot rule out a relay: a violation.
+#[test]
+fn r2_holder_linked_to_a_fourth_node_stays_a_violation() {
+    r2_stays_a_violation(
+        "sticky-r2-four",
+        sticky_r2_four_config(),
+        "iii: H=2 linked to node 4",
+    );
+}
+
+/// R2X (v, review M1): the holder's answer reaches the requester anyway,
+/// 1 s late, after the requester gave the request up (its forward timeout
+/// is 400 ms; a late answer of a delegate is discarded). The requester
+/// answers `EIO` at its deadline and the row lands late, but the outcome
+/// reached it: a violation.
+#[test]
+fn r2_an_answer_that_reached_the_requester_stays_a_violation() {
+    r2_stays_a_violation(
+        "sticky-r2-directed leak 1 s",
+        sticky_r2_directed_shaped(15_000, false, Vec::new(), None, Some(1_000)),
+        "v: node 2's answer with the outcome reached node 3",
+    );
+}
+
+/// R2X, the window's end (option F, review M4 and S2): `sticky-r2-directed`
+/// seed 1 runs the forward `R2_EXEC_TO_EIO_MS` before the `EIO`. A holder
+/// back 20 ms before the `EIO` (inside `F` = 230 ms) lands the row late as
+/// the F tail: counted apart, as `r2-dark-holder` and as its F tail. One back
+/// 300 ms before it (before the window ends) answers the requester's settle
+/// in time: no `EIO`, no late landing, nothing classified. (On this label a
+/// holder back 40 ms or more before the `EIO` gets its row to the root before
+/// the requester's later op lands, or answers in time, so the window's end
+/// itself is pinned by the unit tests, `r2x_holder_back_at_the_window_end`.)
+#[test]
+fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
+    let report = run_seed(1, sticky_r2_directed_config(false)).expect("sticky-r2-directed");
+    let p = &report.r2;
+    let eio = p.eio_at_ms.expect("an EIO");
+    assert_eq!(
+        eio - p.fired_at_ms,
+        R2_EXEC_TO_EIO_MS,
+        "the directed run's run-to-EIO span moved: {p:?}"
+    );
+    let label = "sticky-r2-directed back 20 ms before the EIO";
+    let report = run_seed(1, sticky_r2_back_config(20)).unwrap_or_else(|e| panic!("{label}: {e}"));
+    r2_fired(label, &report);
+    let p = &report.r2;
+    assert!(
+        p.classified && p.f_tail && !p.late,
+        "{label}: not the classified F tail: {p:?}"
+    );
+    assert_eq!(
+        (
+            report.late_landings,
+            report.landings_r2_dark_holder,
+            report.landings_r2_f_tail
+        ),
+        (0, 1, 1),
+        "{label}: {p:?}"
+    );
+    let label = "sticky-r2-directed back 300 ms before the EIO";
+    let report = run_seed(1, sticky_r2_back_config(300)).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let p = &report.r2;
+    let fire = p.fire.unwrap_or_else(|| panic!("{label}: no fire: {p:?}"));
+    assert!(fire.executed && p.landed.is_some(), "{label}: {p:?}");
+    assert!(
+        p.eio_at_ms.is_none() && !p.late && !p.classified,
+        "{label}: {p:?}"
+    );
+    assert_eq!(
+        (report.late_landings, report.landings_r2_dark_holder),
+        (0, 0),
+        "{label}: {p:?}"
+    );
 }
 
 /// ADR-64: the first release of a merged series (`d2`) is answered at its own

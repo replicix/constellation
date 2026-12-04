@@ -140,6 +140,13 @@ pub struct EpochGroupAnswer {
     pub by_member_copy: usize,
 }
 
+/// One kept delegation table: `(at_ms, lease holder, table)`.
+type TableAt = (
+    u64,
+    NodeId,
+    Arc<constellation_meta::delegation::DelegationTable>,
+);
+
 /// Everything the oracles share in one run (`NodeEnv::oracles`).
 /// `Oracles::own_stream_rows`'s value: `(epoch, node, journal seq)`.
 pub type OwnStreamRow = (u64, NodeId, u64);
@@ -329,6 +336,43 @@ pub struct Oracles {
     pub rolled_back_nodes: Mutex<BTreeMap<Rid, BTreeSet<NodeId>>>,
     /// R2 (`FaultKind::DarkOnAnswer`): what the probe saw.
     pub r2: Mutex<R2Probe>,
+    /// R2X (ADR-75, `check::r2_dark_holder`): every run of a peer's forward
+    /// by its executor, by rid (`Driver::note_peer_runs`).
+    pub peer_execs: Mutex<BTreeMap<Rid, Vec<PeerExec>>>,
+    /// R2X (iv): when each node other than the executor first held a
+    /// watched rid's outcome (reach ms).
+    pub outcome_seen: Mutex<BTreeMap<Rid, BTreeMap<NodeId, u64>>>,
+    /// R2X (iv): the rids whose stores are watched, with the executor, the
+    /// reach ms the watch began, and whether it still runs (it ends once
+    /// every other store has an entry; the record stays for (iv)).
+    pub r2_watch: Mutex<BTreeMap<Rid, (NodeId, u64, bool)>>,
+}
+
+/// R2X: whether `meta` holds `rid`'s outcome, executed or refused
+/// (journaled or applied, `completed_outcome`), or a same-tenure execution.
+/// A store that cannot say counts as holding it. Fail-closed in every
+/// caller: a forward that arrives at a store holding it is no run, and for
+/// (iv) an earlier sight (a refusal a root journaled while the holder was
+/// dark included) is the stricter one.
+pub fn holds_outcome(meta: &Meta, rid: Rid) -> bool {
+    match meta.completed_outcome(rid) {
+        Ok(Some(_)) | Err(_) => true,
+        Ok(None) => meta.recent_outcome(rid).is_some(),
+    }
+}
+
+/// R2X: a node ran a peer's forward: `holder` executed rid `rid` for
+/// `from`'s non-settle forward routed by `routed_gen`, in the step at
+/// `at_ms` (reach ms). Recorded only for a run in this node's own tenure
+/// (`recent_outcome`, not from the log) of a forward its store had no
+/// outcome of when it arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerExec {
+    pub holder: NodeId,
+    pub from: NodeId,
+    pub rid: Rid,
+    pub routed_gen: u64,
+    pub at_ms: u64,
 }
 
 /// R2 (`FaultKind::DarkOnAnswer`): a holder ran a peer's forward, its answer
@@ -353,6 +397,11 @@ pub struct R2Probe {
     pub landed: Option<(u64, usize)>,
     /// I4 named the rid (a late landing).
     pub late: bool,
+    /// R2X classified the rid `r2-dark-holder` (and whether only by the F
+    /// tail), or why not (when its `EIO` was the non-stealable-holder class).
+    pub classified: bool,
+    pub f_tail: bool,
+    pub miss: Option<String>,
 }
 
 /// The note a violation's description carries when `release_read_recall`.
@@ -592,6 +641,9 @@ impl S4Span {
 pub struct Unsettled {
     pub node: NodeId,
     pub rid: Rid,
+    /// The tick of the in-doubt answer this `EIO` is (`Driver`'s
+    /// `in_doubt` entry): R2X matches I4's first in-doubt answer by it.
+    pub tick: u64,
     pub at_ms: u64,
     pub window_ms: u64,
     pub verdict: super::reach::Verdict,
@@ -904,7 +956,102 @@ impl Oracles {
             own_stream_rows: Mutex::new(HashMap::new()),
             acks_unsourced: AtomicU64::new(0),
             r2: Mutex::new(R2Probe::default()),
+            peer_execs: Mutex::new(BTreeMap::new()),
+            outcome_seen: Mutex::new(BTreeMap::new()),
+            r2_watch: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// R2X (2.2): `holder` ran `from`'s forward of `rid` (routed by
+    /// `routed_gen`) in the step that ends now. Starts the watch of every
+    /// other store (2.3): one that already holds the rid's outcome, a down
+    /// node's included, is stamped now.
+    pub fn note_peer_exec(&self, holder: NodeId, from: NodeId, rid: Rid, routed_gen: u64) {
+        let at_ms = self.reach.now_ms();
+        self.peer_execs
+            .lock()
+            .unwrap()
+            .entry(rid)
+            .or_default()
+            .push(PeerExec {
+                holder,
+                from,
+                rid,
+                routed_gen,
+                at_ms,
+            });
+        // (A second run keeps the first watch: R2X fails on two records.)
+        self.r2_watch
+            .lock()
+            .unwrap()
+            .entry(rid)
+            .or_insert((holder, at_ms, true));
+        let stores = self.stores.lock().unwrap().clone();
+        for (id, meta) in stores {
+            if id != holder {
+                self.r2_note_one(id, &meta, rid, at_ms);
+            }
+        }
+    }
+
+    /// R2X (2.3): `node`'s store after a change (a core step, a rebuild's
+    /// replace, a restart's open): stamp each watched rid it now holds the
+    /// outcome of, for a node other than the rid's executor. A rid leaves
+    /// the watch once every node with a store other than the executor has
+    /// an entry. Every change of a store is one of those three, each
+    /// followed by this call (`Driver::core_handle`, `rebuild_from_log`,
+    /// `Oracles::register`), so the stamp is the change's instant.
+    pub fn r2_note_store(&self, node: NodeId, meta: &Meta) {
+        let watched: Vec<(Rid, NodeId)> = {
+            let w = self.r2_watch.lock().unwrap();
+            if w.is_empty() {
+                return;
+            }
+            w.iter()
+                .filter(|(_, (_, _, on))| *on)
+                .map(|(r, (h, _, _))| (*r, *h))
+                .collect()
+        };
+        let now = self.reach.now_ms();
+        let others: Vec<NodeId> = self.stores.lock().unwrap().keys().copied().collect();
+        for (rid, holder) in watched {
+            if node == holder {
+                continue;
+            }
+            self.r2_note_one(node, meta, rid, now);
+            let seen = self.outcome_seen.lock().unwrap();
+            let all = seen
+                .get(&rid)
+                .is_some_and(|m| others.iter().all(|n| *n == holder || m.contains_key(n)));
+            drop(seen);
+            if all {
+                if let Some(w) = self.r2_watch.lock().unwrap().get_mut(&rid) {
+                    w.2 = false;
+                }
+            }
+        }
+    }
+
+    /// R2X (iv): rid `r`'s watch, `(executor, from)`.
+    pub fn r2_watch_from(&self, r: Rid) -> Option<(NodeId, u64)> {
+        self.r2_watch
+            .lock()
+            .unwrap()
+            .get(&r)
+            .map(|(h, from, _)| (*h, *from))
+    }
+
+    fn r2_note_one(&self, node: NodeId, meta: &Meta, rid: Rid, at: u64) {
+        if !holds_outcome(meta, rid) {
+            return;
+        }
+        self.outcome_seen
+            .lock()
+            .unwrap()
+            .entry(rid)
+            .or_default()
+            .entry(node)
+            .or_insert(at);
     }
 
     pub fn next_tick(&self) -> u64 {
@@ -1058,13 +1205,7 @@ impl Oracles {
         instants.extend(tables.iter().map(|t| t.0).filter(|t| *t > from && *t <= to));
         let mut out: Vec<(u64, Owner)> = Vec::new();
         for t in instants {
-            let holder = self.reach.holder_at(t);
-            let table = tables
-                .iter()
-                .rev()
-                .filter(|(at, _, _)| *at <= t)
-                .find(|(_, h, _)| Some(*h) == holder)
-                .or_else(|| tables.iter().rev().find(|(at, _, _)| *at <= t));
+            let table = self.table_in_force(&tables, t);
             let owner = match table {
                 None => Owner::Root,
                 Some((_, _, tb)) => match tb.resolve(&*meta, &keys) {
@@ -1101,6 +1242,116 @@ impl Oracles {
             }
         }
         (out, born)
+    }
+
+    /// The table in force at `t`: the latest one the lease holder at `t`
+    /// kept by then, else the latest one kept by then.
+    fn table_in_force<'a>(&self, tables: &'a [TableAt], t: u64) -> Option<&'a TableAt> {
+        let holder = self.reach.holder_at(t);
+        tables
+            .iter()
+            .rev()
+            .filter(|(at, _, _)| *at <= t)
+            .find(|(_, h, _)| Some(*h) == holder)
+            .or_else(|| tables.iter().rev().find(|(at, _, _)| *at <= t))
+    }
+
+    /// R2X (i.c, review M3): who owned `rid`'s keys, as `node` names them,
+    /// at `from` and at every table change and lease landing in `(from,
+    /// to]` (the table in force follows the lease holder, as in
+    /// [`Self::owner_timeline`], which samples table changes only), with
+    /// each delegation's non-stealability in that table. `Err`: no op,
+    /// store or table to say. The keys are resolved in `node`'s namespace at
+    /// the end of the run, as `owner_timeline` does: a parent moved under
+    /// the subtree after the run would make the root's keys look delegated
+    /// (the R2 labels move no directory).
+    pub fn r2_owners(
+        &self,
+        node: NodeId,
+        rid: Rid,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<(u64, super::check::R2Owner)>, String> {
+        use super::check::R2Owner;
+        use constellation_meta::delegation::Ownership;
+        let op = self
+            .ops
+            .lock()
+            .unwrap()
+            .get(&rid)
+            .cloned()
+            .ok_or("no op recorded for the rid")?;
+        let meta = self.store(node).ok_or("no store of the requester")?;
+        let keys = constellation_meta::TouchSet::from_op_in_names(
+            &op,
+            &|p, n| Replica::lookup_ino(&*meta, p, n),
+            &|i, limit| Replica::names_of_ino(&*meta, i, limit),
+        );
+        let tables = self.tables.lock().unwrap().clone();
+        let mut instants = vec![from];
+        instants.extend(tables.iter().map(|t| t.0).filter(|t| *t > from && *t <= to));
+        instants.extend(self.reach.lease_marks(from, to));
+        instants.sort_unstable();
+        instants.dedup();
+        Ok(instants
+            .into_iter()
+            .map(|t| {
+                let owner = match self.table_in_force(&tables, t) {
+                    None => R2Owner::NoTable,
+                    Some((_, _, tb)) => match tb.resolve(&*meta, &keys) {
+                        Ownership::Root => R2Owner::Root,
+                        Ownership::Delegated(d) if tb.cut_of(d.dir).is_some() => R2Owner::Root,
+                        Ownership::Delegated(d) => R2Owner::Delegate {
+                            node: d.node,
+                            gen: d.gen,
+                            non_stealable: d.non_stealable(),
+                        },
+                        Ownership::CrossSubtree { .. } => R2Owner::Blocked,
+                    },
+                };
+                (t, owner)
+            })
+            .collect())
+    }
+
+    /// R2X: judge rid `r`, whose first in-doubt answer is `first`, by
+    /// [`super::check::r2_dark_holder`] on what the run recorded
+    /// (`unsettled`: the run's unsettled `EIO`s, read once by the caller).
+    pub fn r2_classify(
+        &self,
+        r: Rid,
+        first: (NodeId, u64),
+        unsettled: &[Unsettled],
+        log: &super::check::Oracle,
+    ) -> Result<super::check::R2Class, super::check::R2Miss> {
+        let execs = self
+            .peer_execs
+            .lock()
+            .unwrap()
+            .get(&r)
+            .cloned()
+            .unwrap_or_default();
+        let seen = self.outcome_seen.lock().unwrap().get(&r).cloned();
+        let watch = self.r2_watch_from(r);
+        let owners = |from: u64, to: u64| self.r2_owners(first.0, r, from, to);
+        super::check::r2_dark_holder(
+            r,
+            first,
+            &super::check::R2Inputs {
+                reach: &self.reach,
+                unsettled,
+                execs: &execs,
+                seen: seen.as_ref(),
+                watch,
+                archived_ms: self
+                    .bucket
+                    .archive
+                    .first_outcome_arrived(r)
+                    .map(|at| self.reach.ms_of(at)),
+                landed_origin: super::check::completion_origin(log, r),
+                owners: &owners,
+            },
+        )
     }
 
     /// Round 9: when a lease holder's table first shows the span's row over
@@ -1172,6 +1423,7 @@ impl Oracles {
         &self,
         node: NodeId,
         rid: Rid,
+        tick: u64,
         window_ms: u64,
         started: Option<u64>,
         designation_held: bool,
@@ -1307,6 +1559,7 @@ impl Oracles {
             isolated_from_s3,
             node,
             rid,
+            tick,
             at_ms: at,
             window_ms: window_ms.max(at.saturating_sub(started.unwrap_or(at))),
             verdict,
@@ -1399,7 +1652,9 @@ impl Oracles {
     }
 
     pub fn register(&self, id: NodeId, meta: Arc<Meta>) {
-        self.stores.lock().unwrap().insert(id, meta);
+        self.stores.lock().unwrap().insert(id, meta.clone());
+        // (A restart's store, with what its journal replayed.)
+        self.r2_note_store(id, &meta);
     }
 
     /// `node`'s store after an event: note the tip of each continuation
@@ -3482,6 +3737,19 @@ pub struct Findings {
     /// Late-landing U1(a): I4 landings of rids labelled `isolated-from-s3`
     /// (allowed, counted apart).
     pub i4_isolated_from_s3: usize,
+    /// R2X (ADR-75): I4 landings of rids classified `r2-dark-holder`
+    /// (counted apart), and of those the ones classified only because the
+    /// window ends one ask cycle before the `EIO` (the F tail).
+    pub i4_r2_dark_holder: usize,
+    pub i4_r2_f_tail: usize,
+    /// R2X: each classified rid's class, landed late or not.
+    pub r2_classes: BTreeMap<Rid, super::check::R2Class>,
+    /// R2X: the classified rids that landed late (those
+    /// `i4_r2_dark_holder` counts).
+    pub r2_late: BTreeSet<Rid>,
+    /// R2X: the miss of each in-doubt rid whose unsettled `EIO` was labelled
+    /// the non-stealable-holder class and that R2X did not classify.
+    pub r2_misses: BTreeMap<Rid, String>,
     pub acks_by_class: BTreeMap<String, usize>,
     pub uncommitted_acks: BTreeMap<String, usize>,
     /// I2 (c) answers the operator's `abandon-group` gave up on purpose (the
@@ -4124,8 +4392,67 @@ pub fn end_of_run(
     for (rid, head) in o.redone_heads.lock().unwrap().iter() {
         replayed_after.entry(*rid).or_insert(*head);
     }
+    // R2X (ADR-75, `r2-dark-holder`): of the rest, the rids the predicate
+    // classifies are judged apart, by rid (every in-doubt answer of a
+    // classified rid moves); every other rid stays strict.
+    {
+        let unsettled = o.unsettled.lock().unwrap().clone();
+        let held: BTreeSet<Rid> = unsettled
+            .iter()
+            .filter(|u| u.designation_held)
+            .map(|u| u.rid)
+            .collect();
+        for (r, first) in super::check::first_in_doubt(&in_doubt) {
+            match o.r2_classify(r, first, &unsettled, log) {
+                Ok(class) => {
+                    f.r2_classes.insert(r, class);
+                }
+                Err(miss) if held.contains(&r) => {
+                    f.r2_misses.insert(r, miss.0);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let (r2x_in_doubt, in_doubt): (Vec<_>, Vec<_>) = in_doubt
+        .into_iter()
+        .partition(|(_, rid, _, _)| f.r2_classes.contains_key(rid));
     f.i4 =
         super::check::no_late_landing(&in_doubt, &invokes, &audit.submits, &replayed_after, log).1;
+    for m in &mut f.i4 {
+        let named = f
+            .r2_misses
+            .iter()
+            .find(|(r, _)| m.contains(&format!("rid {r:?} answered in doubt")));
+        if let Some((_, miss)) = named {
+            m.push_str(&format!(" (not r2-dark-holder: {miss})"));
+        }
+    }
+    let (n_r2, r2_late) = super::check::no_late_landing(
+        &r2x_in_doubt,
+        &invokes,
+        &audit.submits,
+        &replayed_after,
+        log,
+    );
+    f.i4_r2_dark_holder = n_r2;
+    f.r2_late = f
+        .r2_classes
+        .keys()
+        .filter(|r| {
+            r2_late
+                .iter()
+                .any(|m| m.contains(&format!("rid {r:?} answered in doubt")))
+        })
+        .copied()
+        .collect();
+    let f_tail: Vec<_> = r2x_in_doubt
+        .iter()
+        .filter(|(_, rid, _, _)| f.r2_classes.get(rid).is_some_and(|c| c.f_tail))
+        .cloned()
+        .collect();
+    f.i4_r2_f_tail =
+        super::check::no_late_landing(&f_tail, &invokes, &audit.submits, &replayed_after, log).0;
     f.i4_isolated_from_s3 = super::check::no_late_landing(
         &labelled_in_doubt,
         &invokes,
@@ -5352,7 +5679,18 @@ mod tests {
     #[test]
     fn an_unbacked_designation_label_is_dropped() {
         let o = Oracles::new(Bucket::new(1, (0, 0)));
-        o.note_unsettled(3, rid(3, 1), 1_000, None, true, false, false, false, false);
+        o.note_unsettled(
+            3,
+            rid(3, 1),
+            0,
+            1_000,
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
         let u = o.unsettled.lock().unwrap();
         assert_eq!(u.len(), 1);
         assert!(!u[0].designation_held, "{:?}", u[0]);
@@ -5393,13 +5731,13 @@ mod tests {
         // Still uploading: deferred.
         meta.take_journal_grouped(usize::MAX).unwrap();
         // (Requester says so, and a chunk is lost elsewhere in the run.)
-        o.note_unsettled(3, r, 1_000, None, false, false, false, true, true);
+        o.note_unsettled(3, r, 0, 1_000, None, false, false, false, true, true);
         assert!(!o.unsettled.lock().unwrap()[0].plan_held);
         // Lost: held.
         meta.note_unrecoverable_chunks(&[(hash, f0)], false)
             .unwrap();
         meta.take_journal_grouped(usize::MAX).unwrap();
-        o.note_unsettled(3, r, 1_000, None, false, false, false, true, true);
+        o.note_unsettled(3, r, 0, 1_000, None, false, false, false, true, true);
         assert!(o.unsettled.lock().unwrap()[1].plan_held);
     }
 
@@ -5420,7 +5758,7 @@ mod tests {
         let mk = |label: bool, chunk_lost: bool, plan_held: bool| {
             let o = Oracles::new(Bucket::new(1, (0, 0)));
             let mut u = {
-                o.note_unsettled(3, r, 1_000, None, false, false, false, label, chunk_lost);
+                o.note_unsettled(3, r, 0, 1_000, None, false, false, false, label, chunk_lost);
                 o.unsettled.lock().unwrap()[0].clone()
             };
             u.verdict = reachable.clone();
@@ -5487,7 +5825,7 @@ mod tests {
             if cut {
                 o.reach.s3_cut_at(0, 3, true);
             }
-            o.note_unsettled(3, r1, 1_000, None, false, false, true, false, false);
+            o.note_unsettled(3, r1, 0, 1_000, None, false, false, true, false, false);
             *o.invokes.lock().unwrap() = vec![(r1, 5), (r2, 11)];
             let in_doubt = [(3u64, r1, 0u64, 10u64)];
             end_of_run(
@@ -7576,4 +7914,862 @@ fn fence_findings(
         }
     }
     out
+}
+
+/// R2X (ADR-75): `check::r2_dark_holder` judged through `end_of_run` on a
+/// synthetic history (spec 4.2). The base world classifies; each test
+/// changes one thing and names the clause that must then miss.
+#[cfg(test)]
+mod r2x_tests {
+    use super::super::check::{self, R2Class};
+    use super::super::reach::Held;
+    use super::*;
+    use constellation_fs_core::types::ROOT_INO;
+    use constellation_meta::delegation::{DelegationRecord, DelegationTable};
+    use constellation_meta::{MetaStore, MutateOp, SubtreeGrant, SubtreeKind};
+
+    const G: u64 = 7;
+
+    /// A grant of `d2` in a table: `(node, gen, kind)`.
+    type Grant = (NodeId, u64, SubtreeKind);
+    const EIO: u64 = 13_860;
+    const EXEC: u64 = 1_000;
+    /// The window's end, `EIO - F` (F = 230 ms in the sim's configuration).
+    const END: u64 = EIO - 230;
+
+    fn rid(n: u64, seq: u64) -> Rid {
+        Rid {
+            node: n,
+            incarnation: 1,
+            seq,
+        }
+    }
+
+    /// The base world (spec 4.2): node 1 the root and lease holder, node 2
+    /// the holder H of sticky `d2` (generation `G`, in the table from 0),
+    /// node 3 the requester R. H ran R's forward of `r` at 1 000, was cut
+    /// from both peers from 1 000 to 16 850; R's unsettled `EIO` (tick 10)
+    /// at 13 860; the root and R held the outcome at 16 900 and 16 980; R's
+    /// later op `r2` (tick 11) completed at segment 125, `r` at 132 under
+    /// `G`.
+    struct W {
+        r: Rid,
+        r2: Rid,
+        /// `(node, from, routed_gen, at)` of each run.
+        execs: Vec<(NodeId, NodeId, u64, u64)>,
+        watch_from: Option<u64>,
+        seen: Vec<(NodeId, u64)>,
+        /// `(at, from, to, outcome)` answers delivered about `r`: with the
+        /// outcome, or only "it ran" (a `Held`).
+        replies_said: Vec<(u64, NodeId, NodeId, bool)>,
+        /// `(a, b, at, cut)` link changes beyond the base world's.
+        links: Vec<(NodeId, NodeId, u64, bool)>,
+        /// The cut of H's links at `EXEC`, and their heal.
+        cut_from: u64,
+        heal: Option<u64>,
+        /// Node 4: attached at this instant, never cut from H.
+        fourth: Option<u64>,
+        /// `(node, from, to)` stop spans.
+        stopped: Vec<(NodeId, u64, u64)>,
+        /// The table at 0: `(node, gen, kind)` of `d2`'s grant (`None`:
+        /// none kept at all); and later tables `(at, grant or none)`.
+        grant: Option<Grant>,
+        later_tables: Vec<(u64, Option<Grant>)>,
+        /// `(at, holder)`: an empty table kept by `holder` at `at`, and a
+        /// lease of `holder` landing at `at + 7 000` (no table then).
+        moves: Vec<(u64, NodeId)>,
+        /// The op's parent is `d2` (else the root directory).
+        under_d2: bool,
+        /// Force the unsettled `EIO`'s label (else the real check).
+        designation: Option<bool>,
+        isolated_s3_label: bool,
+        unsettled_ticks: Vec<u64>,
+        in_doubt_ticks: Vec<u64>,
+        /// A lease of H over `[from, to)`.
+        h_root: Option<(u64, u64)>,
+        replies: Vec<(u64, NodeId, NodeId)>,
+        archived_at: Option<u64>,
+        landed_origin: (u64, u64),
+        r_lands: bool,
+        abandoned_ack: bool,
+        isolated_from_s3_rid: bool,
+    }
+
+    fn base() -> W {
+        W {
+            r: rid(3, 22),
+            r2: rid(3, 58),
+            execs: vec![(2, 3, G, EXEC)],
+            watch_from: Some(EXEC),
+            seen: vec![(1, 16_900), (3, 16_980)],
+            links: Vec::new(),
+            cut_from: EXEC,
+            heal: Some(16_850),
+            fourth: None,
+            stopped: Vec::new(),
+            grant: Some((2, G, SubtreeKind::Sticky)),
+            later_tables: Vec::new(),
+            moves: Vec::new(),
+            under_d2: true,
+            designation: None,
+            isolated_s3_label: false,
+            unsettled_ticks: vec![10],
+            in_doubt_ticks: vec![10],
+            h_root: None,
+            replies: Vec::new(),
+            replies_said: Vec::new(),
+            archived_at: None,
+            landed_origin: (G, 1),
+            r_lands: true,
+            abandoned_ack: false,
+            isolated_from_s3_rid: false,
+        }
+    }
+
+    fn table(grant: Option<Grant>, d2: u64) -> DelegationTable {
+        let mut t = DelegationTable::default();
+        if let Some((node, gen, kind)) = grant {
+            t.apply(DelegationRecord::DelegateNode {
+                node,
+                gen,
+                dirs: vec![SubtreeGrant { dir: d2, kind }],
+            });
+        }
+        t
+    }
+
+    fn seg_of(r: Rid, origin: (u64, u64)) -> Arc<Segment> {
+        Arc::new(Segment {
+            node: 1,
+            epoch: 1,
+            records: vec![LogRecord::Completed { rid: r }],
+            through: 0,
+            rows: vec![1],
+            origins: vec![origin],
+        })
+    }
+
+    impl W {
+        /// `end_of_run` over the world, in a paused runtime (reach ms are
+        /// its virtual ms from 0).
+        fn judge(&self) -> Findings {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("runtime");
+            rt.block_on(self.judge_in())
+        }
+
+        async fn judge_in(&self) -> Findings {
+            let o = Oracles::new(Bucket::new(1, (0, 0)));
+            let reach = &o.reach;
+            assert_eq!(reach.now_ms(), 0, "the reach clock's anchor");
+            let core = super::super::run::sim_core_config(1, 1);
+            reach.configure(super::super::reach::ReachConfig {
+                dl: constellation_authority::deadlines::Deadlines::new(&core),
+                p2p_delay_hi_ms: 15,
+                s3_latency_hi_ms: 40,
+                lease_read_extra_ms: 0,
+                s3_latency_lo_ms: 0,
+                lease_read_extra_lo_ms: 0,
+                settle_retry_ms: core.acquire_retry_min_ms,
+                promise_slack: 0,
+            });
+            assert_eq!((reach.p2p_hi_ms(), reach.root_floor_ms()), (15, 230));
+            for n in 1..=3 {
+                reach.attached_at(0, n, true);
+            }
+            reach.lease_landed_at(0, 1, 1_000_000, false);
+            reach.note_view_at(0, 1, Held::Lease, vec![], vec![], 0);
+            if let Some((from, to)) = self.h_root {
+                reach.lease_landed_at(from, 2, 1_000_000, false);
+                reach.note_view_at(from, 2, Held::Lease, vec![], vec![], 0);
+                reach.lease_landed_at(to, 1, 1_000_000, false);
+                reach.note_view_at(to, 2, Held::No, vec![], vec![], 0);
+            }
+            for n in [1, 3] {
+                reach.partition_at(self.cut_from, 2, n, true);
+                if let Some(at) = self.heal {
+                    reach.partition_at(at, 2, n, false);
+                }
+            }
+            if let Some(at) = self.fourth {
+                reach.attached_at(at, 4, true);
+            }
+            for &(a, b, at, cut) in &self.links {
+                reach.partition_at(at, a, b, cut);
+            }
+            for &(n, from, to) in &self.stopped {
+                reach.stopped_at(n, from, to);
+            }
+            for &(at, from, to) in &self.replies {
+                reach.outcome_reply_at(at, from, to, self.r, true);
+            }
+            for &(at, from, to, outcome) in &self.replies_said {
+                reach.outcome_reply_at(at, from, to, self.r, outcome);
+            }
+            // The requester's store names `d2`; the op creates `f` in it.
+            let meta = Arc::new(Meta::open_in_memory().expect("meta"));
+            meta.set_node_prefix(3).expect("prefix");
+            let d2 = meta.mkdir(ROOT_INO, "d2", 0o755, 0, 0).expect("d2").ino;
+            o.stores.lock().unwrap().insert(3, meta.clone());
+            let parent = if self.under_d2 { d2 } else { ROOT_INO };
+            o.ops.lock().unwrap().insert(
+                self.r,
+                MutateOp::Create {
+                    parent,
+                    name: "f".into(),
+                    ino: 0x77,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+            );
+            if self.grant.is_some() {
+                o.note_table_at(0, 1, table(self.grant, d2));
+            }
+            for &(at, grant) in &self.later_tables {
+                o.note_table_at(at, 1, table(grant, d2));
+            }
+            for &(at, holder) in &self.moves {
+                o.note_table_at(at, holder, table(None, d2));
+                reach.lease_landed_at(at + 7_000, holder, 1_000_000, false);
+            }
+            for &tick in &self.unsettled_ticks {
+                o.note_unsettled(
+                    3, self.r, tick, 3_000, None, true, false, false, false, false,
+                );
+            }
+            for u in o.unsettled.lock().unwrap().iter_mut() {
+                u.at_ms = EIO;
+                if let Some(d) = self.designation {
+                    u.designation_held = d;
+                }
+                u.isolated_from_s3 = self.isolated_s3_label;
+            }
+            for &(holder, from, routed_gen, at_ms) in &self.execs {
+                o.peer_execs
+                    .lock()
+                    .unwrap()
+                    .entry(self.r)
+                    .or_default()
+                    .push(PeerExec {
+                        holder,
+                        from,
+                        rid: self.r,
+                        routed_gen,
+                        at_ms,
+                    });
+            }
+            if let Some(from) = self.watch_from {
+                o.r2_watch.lock().unwrap().insert(self.r, (2, from, false));
+            }
+            for &(n, at) in &self.seen {
+                o.outcome_seen
+                    .lock()
+                    .unwrap()
+                    .entry(self.r)
+                    .or_default()
+                    .insert(n, at);
+            }
+            if let Some(at) = self.archived_at {
+                // (Reach ms are the paused runtime's: the arrival is now.)
+                tokio::time::advance(std::time::Duration::from_millis(at)).await;
+                o.bucket
+                    .archive
+                    .note_segment(1, (*seg_of(self.r, (G, 1))).clone());
+                assert_eq!(
+                    o.bucket
+                        .archive
+                        .first_outcome_arrived(self.r)
+                        .map(|i| reach.ms_of(i)),
+                    Some(at)
+                );
+            }
+            if self.isolated_from_s3_rid {
+                o.isolated_from_s3_rids.lock().unwrap().insert(self.r);
+            }
+            if self.abandoned_ack {
+                o.acks.lock().unwrap().push(AckEntry {
+                    node: 3,
+                    rid: self.r,
+                    tick: 9,
+                    at_ms: 13_000,
+                    kind: OutcomeKind::Abandoned,
+                    reply: false,
+                    relay_from: None,
+                    claimed: None,
+                    judged: None,
+                });
+            }
+            *o.invokes.lock().unwrap() = vec![(self.r, 5), (self.r2, 11)];
+            let mut unfenced = BTreeMap::new();
+            unfenced.insert(125, seg_of(self.r2, (0, 0)));
+            let mut completed_at = HashMap::from([(self.r2, (125, 0))]);
+            if self.r_lands {
+                unfenced.insert(132, seg_of(self.r, self.landed_origin));
+                completed_at.insert(self.r, (132, 0));
+            }
+            let log = check::Oracle {
+                head: 132,
+                final_dump: Vec::new(),
+                at: BTreeMap::new(),
+                completed: completed_at.keys().map(|r| (*r, 1)).collect(),
+                completed_at,
+                refused_at: HashMap::new(),
+                segments: 2,
+                fenced: 0,
+                unfenced,
+                describe: Vec::new(),
+            };
+            let in_doubt: Vec<_> = self
+                .in_doubt_ticks
+                .iter()
+                .map(|t| (3u64, self.r, 0u64, *t))
+                .collect();
+            end_of_run(
+                &o,
+                &log,
+                &in_doubt,
+                &HashMap::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                true,
+            )
+        }
+    }
+
+    /// The world classifies: the class, and no I4 violation.
+    fn classified(w: W) -> R2Class {
+        let f = w.judge();
+        assert!(f.i4.is_empty(), "{:?} misses {:?}", f.i4, f.r2_misses);
+        assert_eq!(f.i4_r2_dark_holder, 1, "{:?}", f.r2_classes);
+        assert!(f.r2_misses.is_empty(), "{:?}", f.r2_misses);
+        let c = *f.r2_classes.get(&w.r).expect("classified");
+        assert_eq!(f.i4_r2_f_tail, usize::from(c.f_tail));
+        c
+    }
+
+    /// The world does not classify: one I4 violation that names the miss,
+    /// which starts with `clause`; nothing counted apart.
+    fn misses(w: W, clause: &str) {
+        let f = w.judge();
+        assert_eq!(f.i4.len(), 1, "{:?}", f.i4);
+        assert_eq!((f.i4_r2_dark_holder, f.i4_r2_f_tail), (0, 0));
+        assert!(f.r2_classes.is_empty(), "{:?}", f.r2_classes);
+        let miss = f.r2_misses.get(&w.r).expect("a miss");
+        assert!(
+            miss.starts_with(clause),
+            "miss {miss:?}, not clause {clause:?}"
+        );
+        assert!(
+            f.i4[0].starts_with("I4 unacked_fails_never_lands_late: ")
+                && f.i4[0].ends_with(&format!(" (not r2-dark-holder: {miss})")),
+            "{}",
+            f.i4[0]
+        );
+    }
+
+    #[test]
+    fn r2x_base_world_classifies() {
+        let c = classified(base());
+        assert_eq!(
+            c,
+            R2Class {
+                holder: 2,
+                t_exec: EXEC,
+                t_eio: EIO,
+                dark_end: 16_850,
+                t_back: 16_850,
+                f_tail: false
+            }
+        );
+    }
+
+    #[test]
+    fn r2x_root_linked_to_holder_in_window() {
+        let mut w = base();
+        w.links = vec![(2, 1, 5_000, false), (2, 1, 5_001, true)];
+        misses(w, "iii: H=2 linked to node 1 at 5000");
+    }
+
+    #[test]
+    fn r2x_requester_only_cut() {
+        let mut w = base();
+        w.links = vec![(2, 1, EXEC, false)];
+        misses(w, "iii: H=2 linked to node 1 at 1015");
+    }
+
+    #[test]
+    fn r2x_third_node_linked() {
+        let mut w = base();
+        w.fourth = Some(0);
+        misses(w, "iii: H=2 linked to node 4 at 1015");
+    }
+
+    #[test]
+    fn r2x_node_attaching_mid_window() {
+        let mut w = base();
+        w.fourth = Some(5_000);
+        misses(w, "iii: H=2 linked to node 4 at 5000");
+    }
+
+    /// Review S3 (narrow): the holder up and linked to the root while the
+    /// root is stopped past the deadline is not dark to it.
+    #[test]
+    fn r2x_peer_stopped_holder_up() {
+        let mut w = base();
+        w.links = vec![(2, 1, EXEC, false)];
+        w.stopped = vec![(1, EXEC, 16_850)];
+        misses(w, "iii: H=2 linked to node 1 at 1015");
+    }
+
+    /// The window's end is `EIO - F` (option F, review M4): back at the end
+    /// is not dark through it; one ms later is, the F tail; back at the
+    /// `EIO` is still the F tail, one ms after it is not.
+    #[test]
+    fn r2x_holder_back_at_the_window_end() {
+        let mut w = base();
+        w.heal = Some(END);
+        misses(w, &format!("iii: H=2 linked to node 1 at {END}"));
+        let mut w = base();
+        w.heal = Some(END + 1);
+        assert!(classified(w).f_tail);
+        let mut w = base();
+        w.heal = Some(EIO);
+        assert!(classified(w).f_tail);
+        let mut w = base();
+        w.heal = Some(EIO + 1);
+        assert!(!classified(w).f_tail);
+    }
+
+    /// Review M6: `t_back` is the end of the darkness, not a mark after the
+    /// `EIO`: an F-tail holder back at 13 700 whose row the root holds at
+    /// 13 750 is classified.
+    #[test]
+    fn r2x_f_tail_back_is_the_heal() {
+        let mut w = base();
+        w.heal = Some(13_700);
+        w.seen = vec![(1, 13_750), (3, 13_800)];
+        let c = classified(w);
+        assert_eq!((c.t_back, c.dark_end, c.f_tail), (13_700, 13_700, true));
+    }
+
+    #[test]
+    fn r2x_holder_back_before_eio() {
+        let mut w = base();
+        w.heal = Some(13_400);
+        misses(w, "iii: H=2 linked to node 1 at 13400");
+    }
+
+    #[test]
+    fn r2x_dark_starts_late() {
+        let mut w = base();
+        w.cut_from = EXEC + 15 + 1;
+        misses(w, "iii: H=2 linked to node 1 at 1015");
+        // One ship step of slack: a cut at `EXEC + eps` is in time.
+        let mut w = base();
+        w.cut_from = EXEC + 15;
+        classified(w);
+    }
+
+    #[test]
+    fn r2x_no_exec_before_eio() {
+        let mut w = base();
+        w.execs = vec![(2, 3, G, 13_900)];
+        misses(w, "i.b: run at 13900, not before");
+        let mut w = base();
+        w.execs = vec![(2, 3, G, EIO)];
+        misses(w, "i.b: run at 13860, not before");
+    }
+
+    /// Review M2: a run whose ship step reaches past `EIO - F` leaves no
+    /// window; one that just fits does.
+    #[test]
+    fn r2x_exec_within_eps_of_eio() {
+        let mut w = base();
+        w.execs = vec![(2, 3, G, END - 15 + 1)];
+        misses(w, "i.b: run at 13616 leaves no window");
+        let mut w = base();
+        w.execs = vec![(2, 3, G, END - 15)];
+        classified(w);
+    }
+
+    #[test]
+    fn r2x_no_exec_record() {
+        let mut w = base();
+        w.execs.clear();
+        misses(w, "i: 0 runs");
+    }
+
+    #[test]
+    fn r2x_two_exec_records() {
+        let mut w = base();
+        w.execs.push((1, 3, 0, 1_200));
+        misses(w, "i: 2 runs");
+    }
+
+    #[test]
+    fn r2x_exec_of_another_requester() {
+        let mut w = base();
+        w.execs = vec![(2, 1, G, EXEC)];
+        misses(w, "i.a: node 2 ran node 1's forward");
+    }
+
+    /// (i.a) `r.node == R`: a rid of node 1 answered in doubt on node 3.
+    #[test]
+    fn r2x_rid_of_another_node() {
+        let mut w = base();
+        w.r = rid(1, 22);
+        misses_rid_of_another_node(w);
+    }
+
+    fn misses_rid_of_another_node(w: W) {
+        let f = w.judge();
+        // (I4 compares with node 3's later op: still late.)
+        assert_eq!(f.i4.len(), 1, "{:?}", f.i4);
+        assert_eq!(f.i4_r2_dark_holder, 0);
+        let miss = f.r2_misses.get(&w.r).expect("a miss");
+        assert!(miss.starts_with("i.a: a rid of node 1"), "{miss}");
+    }
+
+    #[test]
+    fn r2x_stealable_holder() {
+        let mut w = base();
+        w.grant = Some((2, G, SubtreeKind::Placed));
+        // (The label held by another non-stealable generation of the run.)
+        w.designation = Some(true);
+        misses(
+            w,
+            "i.c: at 1000 the keys were Delegate { node: 2, gen: 7, non_stealable: false }",
+        );
+    }
+
+    #[test]
+    fn r2x_routed_gen_zero() {
+        let mut w = base();
+        w.execs = vec![(2, 3, 0, EXEC)];
+        misses(w, "i.c: the forward was routed by generation 0");
+    }
+
+    /// Review M3: the keys must be H's generation `g` over `[t_exec,
+    /// t_vis]`.
+    #[test]
+    fn r2x_keys_not_under_gen() {
+        let mut w = base();
+        w.under_d2 = false;
+        w.designation = Some(true);
+        misses(w, "i.c: at 1000 the keys were Root");
+    }
+
+    #[test]
+    fn r2x_gen_ended_in_window() {
+        let mut w = base();
+        w.later_tables = vec![(8_000, None)];
+        misses(w, "i.c: at 8000 the keys were Root");
+    }
+
+    /// Code review SHOULD-4: the lease moves to node 5 at 8 000 with no
+    /// new table then; node 5's table (kept at 1 000) has no grant of `d2`.
+    #[test]
+    fn r2x_owner_change_at_a_lease_move() {
+        let mut w = base();
+        w.moves = vec![(1_000, 5)];
+        misses(w, "i.c: at 8000 the keys were Root");
+    }
+
+    #[test]
+    fn r2x_gen_of_another_node() {
+        let mut w = base();
+        w.grant = Some((1, G, SubtreeKind::Sticky));
+        misses(w, "i.c: at 1000 the keys were Delegate { node: 1");
+    }
+
+    #[test]
+    fn r2x_gen_granted_after_exec() {
+        let mut w = base();
+        w.grant = Some((2, 5, SubtreeKind::Sticky));
+        w.later_tables = vec![(1_200, Some((2, G, SubtreeKind::Sticky)))];
+        misses(w, "i.c: at 1000 the keys were Delegate { node: 2, gen: 5");
+    }
+
+    #[test]
+    fn r2x_no_table() {
+        let mut w = base();
+        w.grant = None;
+        w.designation = Some(true);
+        misses(w, "i.c: at 1000 the keys were NoTable");
+    }
+
+    /// (i.d), a root only mid-window.
+    #[test]
+    fn r2x_holder_was_root() {
+        let mut w = base();
+        w.h_root = Some((5_000, 6_000));
+        misses(w, "i.d: H=2 a root at 5000");
+    }
+
+    #[test]
+    fn r2x_eio_outside_class() {
+        let mut w = base();
+        w.designation = Some(false);
+        let f = w.judge();
+        assert_eq!(f.i4.len(), 1, "{:?}", f.i4);
+        assert_eq!(f.i4_r2_dark_holder, 0);
+        // (Not the class: no miss is kept for it.)
+        assert!(f.r2_misses.is_empty() && f.r2_classes.is_empty());
+        assert!(!f.i4[0].contains("r2-dark-holder"), "{}", f.i4[0]);
+    }
+
+    /// Review N1: the label is checked, even though `end_of_run` judges an
+    /// `isolated-from-s3` rid first.
+    #[test]
+    fn r2x_eio_isolated_from_s3_label() {
+        let mut w = base();
+        w.isolated_s3_label = true;
+        misses(w, "ii: the EIO is isolated-from-s3");
+    }
+
+    #[test]
+    fn r2x_first_in_doubt_not_the_unsettled_one() {
+        let mut w = base();
+        w.in_doubt_ticks = vec![8, 10];
+        misses(w, "ii: 0 unsettled EIO(s) of the rid on node 3 at tick 8");
+    }
+
+    /// Review N3: two unsettled `EIO`s at the one tick.
+    #[test]
+    fn r2x_two_matching_unsettled() {
+        let mut w = base();
+        w.unsettled_ticks = vec![10, 10];
+        misses(w, "ii: 2 unsettled EIO(s)");
+    }
+
+    #[test]
+    fn r2x_visible_elsewhere_before_back() {
+        let mut w = base();
+        w.seen = vec![(1, 9_000), (3, 16_980)];
+        misses(
+            w,
+            "iv: node 1 had the outcome at 9000, before H=2 was back at 16850",
+        );
+        // Seen at the instant H is back: classified (review N3).
+        let mut w = base();
+        w.seen = vec![(1, 16_850)];
+        classified(w);
+    }
+
+    #[test]
+    fn r2x_in_log_before_back() {
+        let mut w = base();
+        w.seen.clear();
+        w.archived_at = Some(9_000);
+        misses(w, "iv: the log had the outcome at 9000");
+    }
+
+    #[test]
+    fn r2x_never_back() {
+        let mut w = base();
+        w.heal = None;
+        misses(w, "iv: H=2 never back");
+    }
+
+    #[test]
+    fn r2x_unwatched() {
+        let mut w = base();
+        w.watch_from = Some(EXEC + 1);
+        misses(w, "iv: the rid's watch");
+        let mut w = base();
+        w.watch_from = None;
+        misses(w, "iv: the rid's watch None");
+    }
+
+    /// Review S6: the landed row is H's generation's.
+    #[test]
+    fn r2x_landed_under_another_gen() {
+        let mut w = base();
+        w.landed_origin = (0, 0);
+        misses(w, "iv: the landed row's origin Some((0, 0))");
+    }
+
+    /// Review M1, clause (v): an answer with the outcome reached R inside
+    /// `[t_exec, t_eio]` (both ends); one after the `EIO` does not count.
+    #[test]
+    fn r2x_answer_delivered() {
+        let mut w = base();
+        w.replies = vec![(5_000, 2, 3)];
+        misses(
+            w,
+            "v: node 2's answer with the outcome reached node 3 at 5000",
+        );
+        let mut w = base();
+        w.replies = vec![(EIO, 2, 3)];
+        misses(
+            w,
+            "v: node 2's answer with the outcome reached node 3 at 13860",
+        );
+        let mut w = base();
+        w.replies = vec![(EIO + 1, 2, 3), (6_000, 2, 1)];
+        classified(w);
+        // H's `Held` (it ran the op) counts; the root's `Held` of the
+        // settle does not.
+        let mut w = base();
+        w.replies_said = vec![(7_000, 2, 3, false)];
+        misses(
+            w,
+            "v: node 2's answer with the outcome reached node 3 at 7000",
+        );
+        let mut w = base();
+        w.replies_said = vec![(7_000, 1, 3, false)];
+        classified(w);
+        // Code review SHOULD-1: in the F tail the root holds the row before
+        // the `EIO`; its `Held` ("it ran") then counts, before it does not.
+        let mut w = base();
+        w.heal = Some(13_700);
+        w.seen = vec![(1, 13_750), (3, 13_800)];
+        w.replies_said = vec![(13_800, 1, 3, false)];
+        misses(
+            w,
+            "v: node 1's answer with the outcome reached node 3 at 13800",
+        );
+        let mut w = base();
+        w.heal = Some(13_700);
+        w.seen = vec![(1, 13_750), (3, 13_800)];
+        w.replies_said = vec![(13_740, 1, 3, false)];
+        classified(w);
+        // Code review SHOULD-3: the window starts at 0, not at the run.
+        let mut w = base();
+        w.replies = vec![(EXEC - 1, 2, 3)];
+        misses(
+            w,
+            "v: node 2's answer with the outcome reached node 3 at 999",
+        );
+    }
+
+    /// The split moves I4's late landing only: a settled (`Abandoned`)
+    /// answer of the rid that lands stays a violation.
+    #[test]
+    fn r2x_settled_landing_stays_a_violation() {
+        let mut w = base();
+        w.abandoned_ack = true;
+        let f = w.judge();
+        assert_eq!(f.i4.len(), 1, "{:?}", f.i4);
+        assert!(f.i4[0].starts_with("I4: rid "), "{}", f.i4[0]);
+        assert_eq!(f.i4_r2_dark_holder, 1);
+    }
+
+    /// Review N3: a classified rid that never lands counts nothing (and is
+    /// not classified: no landed row of `g`); one that is also
+    /// `isolated-from-s3` is counted there, once.
+    #[test]
+    fn r2x_unlanded_and_isolated_from_s3_count_once() {
+        let mut w = base();
+        w.r_lands = false;
+        let f = w.judge();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!(f.i4_r2_dark_holder, 0);
+        let mut w = base();
+        w.isolated_from_s3_rid = true;
+        let f = w.judge();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!((f.i4_isolated_from_s3, f.i4_r2_dark_holder), (1, 0));
+    }
+
+    /// R2X (2.2, 2.3, review M5): a run starts the watch and stamps every
+    /// other store that already holds the outcome, a down node's included;
+    /// a later store change is stamped when it is seen; the executor's own
+    /// store never is; the watch stops (its record stays) once every other
+    /// store has an entry.
+    #[test]
+    fn r2x_watch_stamps_the_stores_that_hold_the_row() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let o = Oracles::new(Bucket::new(1, (0, 0)));
+            assert_eq!(o.reach.now_ms(), 0);
+            let metas: Vec<Arc<Meta>> = (1..=3u64)
+                .map(|id| {
+                    let m = Meta::open_in_memory().expect("meta");
+                    m.set_node_prefix(id).expect("prefix");
+                    let m = Arc::new(m);
+                    o.register(id, m.clone());
+                    m
+                })
+                .collect();
+            let r = rid(3, 22);
+            let run = |m: &Meta, name: &str| {
+                let op = MutateOp::Create {
+                    parent: ROOT_INO,
+                    name: name.into(),
+                    ino: m.allocate_ino(ROOT_INO).expect("ino"),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                };
+                constellation_meta::execute_mutate(m, &op, Some(r)).expect("execute");
+            };
+            // Node 1 (down or not: its store is scanned) holds it already.
+            run(&metas[0], "a");
+            tokio::time::advance(std::time::Duration::from_millis(1_000)).await;
+            run(&metas[1], "b");
+            o.note_peer_exec(2, 3, r, G);
+            let exec = PeerExec {
+                holder: 2,
+                from: 3,
+                rid: r,
+                routed_gen: G,
+                at_ms: 1_000,
+            };
+            assert_eq!(o.peer_execs.lock().unwrap().get(&r), Some(&vec![exec]));
+            let seen = |o: &Oracles| o.outcome_seen.lock().unwrap().get(&r).cloned();
+            assert_eq!(seen(&o), Some(BTreeMap::from([(1, 1_000)])));
+            assert_eq!(o.r2_watch.lock().unwrap().get(&r), Some(&(2, 1_000, true)));
+            tokio::time::advance(std::time::Duration::from_millis(500)).await;
+            o.r2_note_store(2, &metas[1]);
+            o.r2_note_store(3, &metas[2]);
+            assert_eq!(seen(&o), Some(BTreeMap::from([(1, 1_000)])), "not yet");
+            run(&metas[2], "c");
+            o.r2_note_store(3, &metas[2]);
+            assert_eq!(
+                seen(&o),
+                Some(BTreeMap::from([(1, 1_000), (3, 1_500)])),
+                "the holder's store is never stamped"
+            );
+            assert_eq!(o.r2_watch.lock().unwrap().get(&r), Some(&(2, 1_000, false)));
+            assert_eq!(o.r2_watch_from(r), Some((2, 1_000)));
+            // Code review MUST-1: a store holding a refusal of the rid (a
+            // root that decided it while H was dark, unshipped) holds its
+            // outcome: stamped at the run, and no run is noted for a
+            // forward that reaches such a store.
+            let refused = rid(3, 23);
+            metas[0]
+                .journal_refusal(refused, Code::Exists, None)
+                .expect("refusal");
+            assert!(holds_outcome(&metas[0], refused));
+            assert!(!holds_outcome(&metas[2], refused));
+            o.note_peer_exec(2, 3, refused, G);
+            assert_eq!(
+                o.outcome_seen.lock().unwrap().get(&refused).cloned(),
+                Some(BTreeMap::from([(1, 1_500)]))
+            );
+        });
+    }
+
+    /// The predicate reads no fault flag or probe (spec 4.4, last row).
+    #[test]
+    fn r2x_reads_no_fault_flag() {
+        let check = include_str!("check.rs");
+        let start = check.find("pub fn r2_dark_holder").expect("the predicate");
+        let body = &check[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        for word in ["dark_fired", "DarkArm", "R2Probe", "FaultKind", "DarkFire"] {
+            assert!(!body.contains(word), "r2_dark_holder reads {word}");
+        }
+    }
 }

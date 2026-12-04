@@ -166,12 +166,20 @@ type CutOnAnswer = (NodeId, u64, HashSet<Rid>, bool);
 /// the `Accepted` answer of one of its non-settle forwards (`reqs`, by the
 /// request's id), with probability `permille` per such answer (drawn from
 /// the run's seed and the rid), for a length drawn from `ms`.
+///
+/// The controls of the classified exception (ADR-75) shape the darkness:
+/// `blip` heals the link to one node for `len` ms, `after` ms into the
+/// darkness; `leak_ms` delivers the lost answer anyway, that much later
+/// than a normal delay, through the cut (an answer sent in the instant
+/// before a cut).
 #[derive(Debug)]
 pub struct DarkArm {
     pub peer: NodeId,
     pub others: Vec<NodeId>,
     pub ms: (u64, u64),
     pub permille: u64,
+    pub blip: Option<(NodeId, u64, u64)>,
+    pub leak_ms: Option<u64>,
     reqs: HashMap<OpId, Rid>,
 }
 
@@ -182,6 +190,8 @@ impl DarkArm {
             others,
             ms,
             permille,
+            blip: None,
+            leak_ms: None,
             reqs: HashMap::new(),
         }
     }
@@ -197,17 +207,22 @@ pub struct DarkFire {
     pub executed: bool,
 }
 
-/// R2: a deterministic draw in `0..n` from the run's seed and a rid.
-fn r2_draw(seed: u64, rid: Rid, salt: u64, n: u64) -> u64 {
-    let mut x = seed
-        ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (rid.node << 48)
-        ^ (u64::from(rid.incarnation) << 32)
-        ^ rid.seq;
-    // (splitmix64's finaliser.)
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
+/// R2: a deterministic draw in `0..n` from the run's seed and a rid. Each
+/// input goes through its own round of splitmix64, so neighbouring seeds
+/// and rids draw apart (one XOR of seed and seq made `(972, 54)`, `(979,
+/// 41)` and `(986, 32)` one draw: review S2).
+pub(crate) fn r2_draw(seed: u64, rid: Rid, salt: u64, n: u64) -> u64 {
+    const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
+    fn mix(mut x: u64) -> u64 {
+        // (splitmix64: the increment, then its finaliser.)
+        x = x.wrapping_add(GOLDEN);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    let x = [salt, rid.node, u64::from(rid.incarnation), rid.seq]
+        .into_iter()
+        .fold(mix(seed), |x, v| mix(x ^ v));
     x % n.max(1)
 }
 
@@ -1144,6 +1159,7 @@ impl NodeHandle {
             judged_lost: 0,
             oracles: env.oracles.clone(),
             forwards: HashMap::new(),
+            pending_peer_fwd: HashMap::new(),
             versions_seen_tip: 0,
             versions_seen_retags: 0,
             rebuild_stub: env.rebuild_stub,
@@ -1566,6 +1582,12 @@ struct Driver {
     /// `MutateReply`'s emission.
     oracles: Arc<super::oracle::Oracles>,
     forwards: HashMap<(NodeId, OpId), Rid>,
+    /// R2X (2.2): the peers' non-settle forwards in flight here whose rid
+    /// this store had no outcome of when they arrived: rid -> `(requester,
+    /// routed_gen)`. An entry leaves at its run (`Oracles::note_peer_exec`),
+    /// when the store holds the outcome by another way, or when this node
+    /// answers the forward with anything but `Accepted`.
+    pending_peer_fwd: HashMap<Rid, (NodeId, u64)>,
     /// The journal tip the row-version oracle last judged (plan 46 M1.1
     /// step 3).
     versions_seen_tip: u64,
@@ -2704,6 +2726,7 @@ impl Driver {
             {
                 self.forwards.insert((*from, *req), *rid);
             }
+            self.note_peer_forward(&event);
             if let Some(actions) = self.fast_path(now, &event) {
                 self.dispatch(actions);
                 continue;
@@ -4020,6 +4043,18 @@ impl Driver {
         let ms = lo + r2_draw(seed, rid, 2, hi.saturating_sub(lo) + 1);
         let others = arm.others.clone();
         let peer = arm.peer;
+        let (blip, leak_ms) = (arm.blip, arm.leak_ms);
+        // (The answer itself still goes out, and is lost at the cut, so the
+        // oracles see its emission; the leak is a copy.)
+        let leaked: Option<PeerMsg> = leak_ms.and_then(|_| {
+            actions.iter().find_map(|a| match a {
+                Action::Send {
+                    to,
+                    msg: msg @ PeerMsg::MutateReply { req, .. },
+                } if *to == peer && arm.reqs.get(req) == Some(&rid) => Some(msg.clone()),
+                _ => None,
+            })
+        });
         *armed = None;
         drop(armed);
         let executed = self.meta.completed_position(rid).ok().flatten().is_some()
@@ -4034,9 +4069,24 @@ impl Driver {
         for &o in &others {
             self.bus.set_partition(me, o, true);
         }
+        if let (Some(msg), Some(extra)) = (leaked, leak_ms) {
+            self.bus.send_through_cut(me, peer, msg, extra);
+        }
         let bus = self.bus.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            let mut slept = 0;
+            debug_assert!(
+                blip.is_none_or(|b| b.1 + b.2 < ms),
+                "a blip {blip:?} that does not fit in {ms} ms of darkness"
+            );
+            if let Some((n, after, len)) = blip.filter(|b| b.1 + b.2 < ms) {
+                tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+                bus.set_partition(me, n, false);
+                tokio::time::sleep(std::time::Duration::from_millis(len)).await;
+                bus.set_partition(me, n, true);
+                slept = after + len;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(ms - slept)).await;
             for o in others {
                 bus.set_partition(me, o, false);
             }
@@ -4047,7 +4097,58 @@ impl Driver {
         let meta = self.meta.clone();
         let out = self.core.handle(now, event, &*meta);
         self.sample_gate();
+        self.note_peer_runs();
+        self.oracles.r2_note_store(self.id, &self.meta);
         out
+    }
+
+    /// R2X (2.2): a peer's non-settle forward arrives; it is a run to watch
+    /// for unless this store already holds the rid's outcome (a dedup
+    /// answer runs nothing).
+    fn note_peer_forward(&mut self, event: &Event) {
+        if let Event::Peer {
+            from,
+            msg:
+                PeerMsg::MutateRequest {
+                    rid,
+                    settle: false,
+                    routed_gen,
+                    ..
+                },
+        } = event
+        {
+            if *from != self.id && !super::oracle::holds_outcome(&self.meta, *rid) {
+                self.pending_peer_fwd.insert(*rid, (*from, *routed_gen));
+            }
+        }
+    }
+
+    /// R2X (2.2), after every step whatever its event (a parked forward
+    /// runs on a later timer or release step): a pending forward whose rid
+    /// this store now holds from a same-tenure execution, not from the log,
+    /// ran here (`PeerExec`); one whose outcome came another way did not.
+    fn note_peer_runs(&mut self) {
+        if self.pending_peer_fwd.is_empty() {
+            return;
+        }
+        let meta = self.meta.clone();
+        let mut ran = Vec::new();
+        self.pending_peer_fwd.retain(|rid, (from, gen)| {
+            if !super::oracle::holds_outcome(&meta, *rid) {
+                return true;
+            }
+            // (A store that cannot say where the row came from records no
+            // run: R2X then fails closed.)
+            let local = meta.recent_outcome(*rid).is_some()
+                && matches!(meta.outcome_from_log(*rid), Ok(false));
+            if local {
+                ran.push((*rid, *from, *gen));
+            }
+            false
+        });
+        for (rid, from, gen) in ran {
+            self.oracles.note_peer_exec(self.id, from, rid, gen);
+        }
     }
 
     /// Mirror the gate counters, the released seq and the judged rows into
@@ -4793,6 +4894,7 @@ impl Driver {
                                 self.oracles.note_unsettled(
                                     self.id,
                                     rid,
+                                    tick,
                                     self.core.dl_t().settle_window,
                                     started,
                                     held,
@@ -4843,6 +4945,13 @@ impl Driver {
                     {
                         if *req != OpId(0) {
                             self.note_forward_answer(to, *req, outcome, *committed);
+                            // R2X (2.2): a forward answered with no run ends
+                            // its wait (a resend arrives as a new one).
+                            if !matches!(outcome, MutateOutcome::Accepted { .. }) {
+                                if let Some(rid) = self.forwards.get(&(to, *req)) {
+                                    self.pending_peer_fwd.remove(rid);
+                                }
+                            }
                         }
                     }
                     // The negative control (`SimConfig::backup_acks_unpersisted`):
@@ -5131,8 +5240,11 @@ impl Driver {
             return;
         }
         let (store, node) = (self.store.clone(), self.id);
+        let oracles = self.oracles.clone();
         tokio::spawn(async move {
             let result = rebuild_from_log(store, node, &meta, &shared, incarnation).await;
+            // R2X (2.3): the replace is a store change outside a step.
+            oracles.r2_note_store(node, &meta);
             // A process that died (or restarted) meanwhile has no rebuild
             // to count and nobody to tell.
             if !shared.alive.load(Ordering::SeqCst)

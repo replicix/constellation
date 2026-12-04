@@ -416,14 +416,7 @@ pub fn no_late_landing(
     dropped: &BTreeMap<Rid, Seq>,
     oracle: &Oracle,
 ) -> (usize, Vec<String>) {
-    // The first in-doubt answer of each rid.
-    let mut first: BTreeMap<Rid, (u64, u64)> = BTreeMap::new();
-    for (node, rid, _, tick) in in_doubt {
-        let e = first.entry(*rid).or_insert((*node, *tick));
-        if *tick < e.1 {
-            *e = (*node, *tick);
-        }
-    }
+    let first = first_in_doubt(in_doubt);
     let mut late = Vec::new();
     for (r, (n, t)) in &first {
         let Some(p) = oracle.completed_at.get(r) else {
@@ -449,6 +442,273 @@ pub fn no_late_landing(
         }
     }
     (late.len(), late)
+}
+
+/// I4's first in-doubt answer of each rid: `(node, tick)` of the answer
+/// with the least tick.
+pub fn first_in_doubt(in_doubt: &[(u64, Rid, Seq, u64)]) -> BTreeMap<Rid, (u64, u64)> {
+    let mut first: BTreeMap<Rid, (u64, u64)> = BTreeMap::new();
+    for (node, rid, _, tick) in in_doubt {
+        let e = first.entry(*rid).or_insert((*node, *tick));
+        if *tick < e.1 {
+            *e = (*node, *tick);
+        }
+    }
+    first
+}
+
+/// The delegation origin `(gen, idx)` of the row that completed `rid` in the
+/// log (`(0, 0)`: the shipper's own); `None` when the log does not complete
+/// it or the segment carries no origin for the row.
+pub fn completion_origin(oracle: &Oracle, rid: Rid) -> Option<(u64, u64)> {
+    let (seq, idx) = oracle.completed_at.get(&rid)?;
+    let seg = oracle.unfenced.get(seq)?;
+    let j = seg
+        .records
+        .get(..*idx)?
+        .iter()
+        .filter(|rec| !matches!(rec, LogRecord::Atime { .. }))
+        .count();
+    seg.origins.get(j).copied()
+}
+
+/// R2X: who owned the op's keys at an instant (`Oracles::r2_owners`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum R2Owner {
+    Delegate {
+        node: u64,
+        gen: u64,
+        non_stealable: bool,
+    },
+    /// The root's keys, or a subtree the root answers for (cut).
+    Root,
+    /// Keys across live generations.
+    Blocked,
+    /// No delegation table was kept by then.
+    NoTable,
+}
+
+/// R2X: what `r2_dark_holder` reads, all of it recorded by every run (no
+/// fault flag, no probe).
+pub struct R2Inputs<'a> {
+    pub reach: &'a super::reach::Reach,
+    /// Every unsettled `EIO` of the run.
+    pub unsettled: &'a [super::oracle::Unsettled],
+    /// The rid's runs by a peer's executor (`Oracles::peer_execs`).
+    pub execs: &'a [super::oracle::PeerExec],
+    /// When each node first held the rid's outcome (`Oracles::outcome_seen`).
+    pub seen: Option<&'a BTreeMap<u64, u64>>,
+    /// The rid's watch: its executor and the reach ms it began.
+    pub watch: Option<(u64, u64)>,
+    /// When the segment carrying the rid's first outcome reached the
+    /// bucket (reach ms).
+    pub archived_ms: Option<u64>,
+    /// `completion_origin` of the rid.
+    pub landed_origin: Option<(u64, u64)>,
+    /// The owners of the op's keys at the requester over `[from, to]`
+    /// (`Oracles::r2_owners`).
+    pub owners: &'a dyn Fn(u64, u64) -> Result<Vec<(u64, R2Owner)>, String>,
+}
+
+/// R2X: a classified `r2-dark-holder` (ADR-75). `f_tail`: the holder's
+/// darkness ended inside the last ask cycle before the `EIO` (`dark_end <=
+/// t_eio`), classified only because the window ends at `t_eio - F`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct R2Class {
+    pub holder: u64,
+    pub t_exec: u64,
+    pub t_eio: u64,
+    pub dark_end: u64,
+    pub t_back: u64,
+    pub f_tail: bool,
+}
+
+/// R2X: the first clause that failed, named (`"iii: H=2 linked to node 1 at
+/// 14969"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct R2Miss(pub String);
+
+/// R2X (ADR-75, `r2-dark-holder`): whether rid `r`, whose first in-doubt
+/// answer (I4's) was `first = (R, tick0)`, is the one late landing the
+/// simulation classifies apart from I4: a non-stealable holder H ran R's
+/// forward, the answer never reached R, and H went dark to every node from
+/// one ship step after the run until within one ask cycle (`F`, the
+/// classifier's root floor) of R's `EIO`, so the row left H only when it
+/// came back. Every lookup that finds nothing is a miss (fail closed). All
+/// instants are reach ms.
+///
+/// - (ii) exactly one unsettled `EIO` of `r` on R at `tick0`, labelled the
+///   non-stealable-holder class (`designation_held`, global truth) and not
+///   `isolated_from_s3`; `t_eio` is its instant.
+/// - (i) exactly one run `E` of `r` by a peer's executor: (a) for R's
+///   forward of its own rid, by `H != R`; (b) before the `EIO`, with a
+///   window: `t_exec + eps <= t_eio - F` (eps: the slowest one-way P2P
+///   delay; this implies `t_eio - t_exec >= F`); (d) H no root at any
+///   instant of `[t_exec, t_eio]`; (c) routed by `g != 0`, and every owner
+///   of the op's keys over `[t_exec, t_vis]` is H's non-stealable `g`.
+/// - (iii) H dark to every node ever attached over `[t_exec + eps, t_eio -
+///   F]` (`Reach::dark_throughout`: a cut, H detached or stopped, or the
+///   peer detached; a stopped peer does not count).
+/// - (v) no answer carrying `r`'s outcome (from anyone) or saying the op ran
+///   (a `Held` from H, or from a node whose store held the row by then)
+///   reached R by `t_eio`. A root's `Held` of the settle before it held the
+///   row says nothing of the rid.
+/// - (iv) H back (`t_back`: the first instant after the window's start at
+///   which it reaches a node) before the outcome is seen anywhere else
+///   (`t_vis`: the first other store that holds it, or its arrival in the
+///   bucket); the watch covered the rid from the run; and the row that
+///   completed `r` in the log is of generation `g`.
+pub fn r2_dark_holder(r: Rid, first: (u64, u64), inp: &R2Inputs<'_>) -> Result<R2Class, R2Miss> {
+    let miss = |s: String| Err(R2Miss(s));
+    let (req, tick0) = first;
+    // (ii)
+    let us: Vec<&super::oracle::Unsettled> = inp
+        .unsettled
+        .iter()
+        .filter(|u| u.node == req && u.rid == r && u.tick == tick0)
+        .collect();
+    let [u] = us.as_slice() else {
+        return miss(format!(
+            "ii: {} unsettled EIO(s) of the rid on node {req} at tick {tick0}",
+            us.len()
+        ));
+    };
+    if !u.designation_held {
+        return miss(format!(
+            "ii: the EIO on node {req} at {} is not the non-stealable-holder class",
+            u.at_ms
+        ));
+    }
+    if u.isolated_from_s3 {
+        return miss("ii: the EIO is isolated-from-s3".into());
+    }
+    let t_eio = u.at_ms;
+    // (i)
+    let [e] = inp.execs else {
+        return miss(format!("i: {} runs by a peer's executor", inp.execs.len()));
+    };
+    let (h, t_exec, g) = (e.holder, e.at_ms, e.routed_gen);
+    if r.node != req {
+        return miss(format!(
+            "i.a: a rid of node {} answered on node {req}",
+            r.node
+        ));
+    }
+    if e.from != req || h == req {
+        return miss(format!(
+            "i.a: node {h} ran node {}'s forward, not requester {req}'s",
+            e.from
+        ));
+    }
+    if t_exec >= t_eio {
+        return miss(format!(
+            "i.b: run at {t_exec}, not before the EIO at {t_eio}"
+        ));
+    }
+    let eps = inp.reach.p2p_hi_ms();
+    let floor = inp.reach.root_floor_ms();
+    let start = t_exec.saturating_add(eps);
+    let end = t_eio.saturating_sub(floor);
+    if start > end {
+        return miss(format!(
+            "i.b: run at {t_exec} leaves no window before the EIO at {t_eio} (eps {eps}, F {floor})"
+        ));
+    }
+    if let Some(at) = inp.reach.root_over(t_exec, t_eio, h) {
+        return miss(format!("i.d: H={h} a root at {at}"));
+    }
+    // (iii)
+    if let Err((at, n)) = inp.reach.dark_throughout(h, start, end) {
+        return miss(format!("iii: H={h} linked to node {n} at {at}"));
+    }
+    // (v)
+    // (From 0: no answer that tells anything can precede the run, and the
+    // window then does not rest on the run's stamp. A `Held` says only that
+    // its sender ran the op: it counts from H, and from another node whose
+    // store held the row by then; a root's `Held` of the settle before it
+    // held the row says nothing.)
+    let told = inp
+        .reach
+        .outcome_replies_in(req, r, 0, t_eio)
+        .into_iter()
+        .find(|&(at, from, outcome)| {
+            outcome
+                || from == h
+                || inp
+                    .seen
+                    .and_then(|s| s.get(&from))
+                    .is_some_and(|seen| *seen <= at)
+        });
+    if let Some((at, from, _)) = told {
+        return miss(format!(
+            "v: node {from}'s answer with the outcome reached node {req} at {at}"
+        ));
+    }
+    // (iv) (A darkness that never ends never lets the row out either.)
+    let (Some(t_back), Some(dark_end)) = (
+        inp.reach.back_after(h, start),
+        inp.reach.dark_until(h, start),
+    ) else {
+        return miss(format!("iv: H={h} never back"));
+    };
+    match inp.watch {
+        Some((wh, from)) if wh == h && from <= t_exec => {}
+        w => {
+            return miss(format!(
+                "iv: the rid's watch {w:?} does not cover the run at {t_exec}"
+            ))
+        }
+    }
+    let seen = inp
+        .seen
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| **n != h)
+        .map(|(n, at)| (*at, format!("node {n}")))
+        .chain(inp.archived_ms.map(|at| (at, "the log".to_string())))
+        .min();
+    let Some((t_vis, where_)) = seen else {
+        return miss("iv: the outcome was never seen off the holder".into());
+    };
+    if t_vis < t_back {
+        return miss(format!(
+            "iv: {where_} had the outcome at {t_vis}, before H={h} was back at {t_back}"
+        ));
+    }
+    // (i.c)
+    if g == 0 {
+        return miss("i.c: the forward was routed by generation 0".into());
+    }
+    let owners = (inp.owners)(t_exec, t_vis).map_err(|why| R2Miss(format!("i.c: {why}")))?;
+    if owners.is_empty() {
+        return miss("i.c: no owner of the op's keys".into());
+    }
+    for (at, o) in &owners {
+        let ok = matches!(o, R2Owner::Delegate { node, gen, non_stealable: true }
+            if *node == h && *gen == g);
+        if !ok {
+            return miss(format!(
+                "i.c: at {at} the keys were {o:?}, not H={h}'s non-stealable generation {g}"
+            ));
+        }
+    }
+    // (iv, review S6) The row that landed is H's.
+    match inp.landed_origin {
+        Some((og, _)) if og == g => {}
+        o => {
+            return miss(format!(
+                "iv: the landed row's origin {o:?} is not generation {g}"
+            ))
+        }
+    }
+    Ok(R2Class {
+        holder: h,
+        t_exec,
+        t_eio,
+        dark_end,
+        t_back,
+        f_tail: dark_end <= t_eio,
+    })
 }
 
 /// ADR-59 part B (B0), `inode_numbers_unique`: no two creating records of the

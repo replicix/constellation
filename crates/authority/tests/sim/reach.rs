@@ -419,6 +419,10 @@ struct Inner {
     kept: Vec<(u64, NodeId)>,
     /// The slowest P2P one-way delay.
     p2p_hi_ms: u64,
+    /// R2X (v): `(at, from, to, rid, outcome)`: a forward's answer that
+    /// carries the rid's outcome (`outcome`) or says only that its sender
+    /// ran it reached `to`'s queue at `at` (the bus's delivery, `Bus::send`).
+    outcome_replies: Vec<(u64, NodeId, NodeId, constellation_meta::Rid, bool)>,
     /// One recall round trip: the root asks the generation's group for its
     /// tail (P2P there and back) and records the generation's end (an S3 put:
     /// the slowest request there and back).
@@ -803,6 +807,177 @@ impl Reach {
         let g = self.inner.lock().unwrap();
         classify(&g, q)
     }
+}
+
+/// R2X (`check::r2_dark_holder`): the darkness of a holder, from the same
+/// history the classifier reads. Every instant is the run's reach time
+/// (`Reach::now_ms`).
+impl Reach {
+    /// The slowest P2P one-way delay: one stream-ship step of slack.
+    pub fn p2p_hi_ms(&self) -> u64 {
+        self.inner.lock().unwrap().p2p_hi_ms
+    }
+
+    /// The classifier's floor of a root reached over P2P (one ask cycle:
+    /// two slowest one-way delays, the settle retry and one forward
+    /// back-off; 2026-11-13).
+    pub fn root_floor_ms(&self) -> u64 {
+        self.inner.lock().unwrap().root_floor_ms
+    }
+
+    /// A tokio instant on the run's reach clock (ms since its anchor).
+    pub fn ms_of(&self, at: tokio::time::Instant) -> u64 {
+        let a = *self.anchor.get_or_init(tokio::time::Instant::now);
+        // (An overflow cannot happen in a run; 0, an early sight, is the
+        // fail-closed side for (iv).)
+        u64::try_from(at.saturating_duration_since(a).as_millis()).unwrap_or(0)
+    }
+
+    /// Every node the history ever saw attached.
+    pub fn nodes_seen(&self) -> std::collections::BTreeSet<NodeId> {
+        seen(&self.inner.lock().unwrap())
+    }
+
+    /// Whether `n` is a root (`root_in_force`) at `at`.
+    pub fn root_at(&self, at: u64, n: NodeId) -> bool {
+        let g = self.inner.lock().unwrap();
+        root_in_force(&g, at, n)
+    }
+
+    /// The first instant of `[from, to]` at which `n` is a root: `from`
+    /// itself or a change mark inside.
+    pub fn root_over(&self, from: u64, to: u64, n: NodeId) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        std::iter::once(from)
+            .chain(change_marks(&g, from, to))
+            .find(|&at| root_in_force(&g, at, n))
+    }
+
+    /// Whether `h` was dark to every other node the history ever saw
+    /// attached, at `from` and at every change mark in `(from, to]`. `Err`:
+    /// the first instant and node it was not. Dark to `n` means the link is
+    /// cut, `h` is not running (detached or stopped), or `n` is detached; a
+    /// stopped (suspended) `n` does not make `h` dark, since the bus still
+    /// queues for it (review S3, narrow). An empty interval (`from > to`)
+    /// is `Err` at `from`.
+    pub fn dark_throughout(&self, h: NodeId, from: u64, to: u64) -> Result<(), (u64, NodeId)> {
+        if from > to {
+            return Err((from, h));
+        }
+        let g = self.inner.lock().unwrap();
+        match first_lit(&g, h, from, to) {
+            Some(lit) => Err(lit),
+            None => Ok(()),
+        }
+    }
+
+    /// When `h`'s darkness (as [`Self::dark_throughout`]) that holds at
+    /// `from` ends: the first change mark after `from` at which it is not
+    /// dark to some node. `None`: dark to the end of the history.
+    pub fn dark_until(&self, h: NodeId, from: u64) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        first_lit(&g, h, from, u64::MAX).map(|(at, _)| at)
+    }
+
+    /// The first change mark after `from` at which `h` and some other node
+    /// reach each other (`peer_up`): the earliest a row could leave `h`
+    /// after a darkness that holds at `from`. `None`: never.
+    pub fn back_after(&self, h: NodeId, from: u64) -> Option<u64> {
+        let g = self.inner.lock().unwrap();
+        let nodes = seen(&g);
+        change_marks(&g, from, u64::MAX)
+            .into_iter()
+            .find(|&at| nodes.iter().any(|&n| n != h && peer_up(&g, at, h, n)))
+    }
+
+    /// R2X (v): `to` received a forward's answer from `from` now that
+    /// carries `rid`'s outcome (`outcome`), or says only that `from` ran it.
+    pub fn outcome_reply(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        rid: constellation_meta::Rid,
+        outcome: bool,
+    ) {
+        let at = self.now_ms();
+        self.outcome_reply_at(at, from, to, rid, outcome);
+    }
+
+    pub fn outcome_reply_at(
+        &self,
+        at: u64,
+        from: NodeId,
+        to: NodeId,
+        rid: constellation_meta::Rid,
+        outcome: bool,
+    ) {
+        self.inner
+            .lock()
+            .unwrap()
+            .outcome_replies
+            .push((at, from, to, rid, outcome));
+    }
+
+    /// The answers about `rid` that reached `to` in `[from, until]`, in
+    /// delivery order: `(at, sender, outcome)` (`outcome`: it carried the
+    /// rid's outcome; else it said only that the sender ran it).
+    pub fn outcome_replies_in(
+        &self,
+        to: NodeId,
+        rid: constellation_meta::Rid,
+        from: u64,
+        until: u64,
+    ) -> Vec<(u64, NodeId, bool)> {
+        let g = self.inner.lock().unwrap();
+        g.outcome_replies
+            .iter()
+            .filter(|(at, _, t, r, _)| *t == to && *r == rid && *at >= from && *at <= until)
+            .map(|(at, s, _, _, outcome)| (*at, *s, *outcome))
+            .collect()
+    }
+
+    /// The instants in `(from, to]` at which a lease body landed (the table
+    /// in force can change there without a new table).
+    pub fn lease_marks(&self, from: u64, to: u64) -> Vec<u64> {
+        let g = self.inner.lock().unwrap();
+        g.leases
+            .iter()
+            .map(|l| l.at_ms)
+            .filter(|t| *t > from && *t <= to)
+            .collect()
+    }
+}
+
+/// Every node the history ever saw attached.
+fn seen(g: &Inner) -> std::collections::BTreeSet<NodeId> {
+    g.alive
+        .iter()
+        .filter(|(_, _, up)| *up)
+        .map(|(_, n, _)| *n)
+        .collect()
+}
+
+/// R2X (iii): `h` is dark to `n` at `at` (see [`Reach::dark_throughout`]).
+fn dark_to(g: &Inner, at: u64, h: NodeId, n: NodeId) -> bool {
+    !running(g, at, h) || cut(g, at, h, n) || !attached(g, at, n)
+}
+
+/// The first instant of `{from}` and the change marks in `(from, to]` at
+/// which `h` is not dark to some node ever attached, with that node. A
+/// history without `h` or without a second node never shows `h` dark.
+fn first_lit(g: &Inner, h: NodeId, from: u64, to: u64) -> Option<(u64, NodeId)> {
+    let nodes = seen(g);
+    if !nodes.contains(&h) || nodes.len() < 2 {
+        return Some((from, h));
+    }
+    std::iter::once(from)
+        .chain(change_marks(g, from, to))
+        .find_map(|at| {
+            nodes
+                .iter()
+                .find(|&&n| n != h && !dark_to(g, at, h, n))
+                .map(|&n| (at, n))
+        })
 }
 
 fn lease_at(g: &Inner, at: u64) -> Option<LeaseSpan> {
@@ -4562,5 +4737,131 @@ mod tests {
         r.s3_cut_at(3_100, 2, true);
         let v = r.classify(Question::new(3, 4_000, 5_400));
         assert!(v.no_sequencer_in_time(), "node 2 unreachable: {v:?}");
+    }
+
+    /// R2X (iii): node 2 cut from both peers over `[1 000, 5 000)`.
+    fn dark_world() -> Reach {
+        let r = world();
+        for n in [1, 3] {
+            r.partition_at(1_000, 2, n, true);
+            r.partition_at(5_000, 2, n, false);
+        }
+        r
+    }
+
+    /// The darkness holds at its start and at every mark up to its end,
+    /// and not one instant past it; back is the heal.
+    #[test]
+    fn a_holder_cut_from_every_node_is_dark_until_the_heal() {
+        let r = dark_world();
+        assert_eq!(r.dark_throughout(2, 1_000, 4_999), Ok(()));
+        assert!(r.dark_throughout(2, 999, 4_999).is_err(), "before the cut");
+        assert_eq!(r.dark_throughout(2, 1_000, 5_000), Err((5_000, 1)));
+        assert_eq!(r.dark_until(2, 1_000), Some(5_000));
+        assert_eq!(r.back_after(2, 1_000), Some(5_000));
+        // (An empty interval is not dark.)
+        assert!(r.dark_throughout(2, 3_000, 2_999).is_err());
+        // Node 1 is not dark: it reaches node 3.
+        assert_eq!(r.dark_throughout(1, 1_000, 2_000), Err((1_000, 3)));
+    }
+
+    /// One mark with the link up breaks the darkness, however short.
+    #[test]
+    fn a_blip_of_one_link_breaks_the_darkness() {
+        let r = dark_world();
+        r.partition_at(3_000, 2, 1, false);
+        r.partition_at(3_001, 2, 1, true);
+        assert_eq!(r.dark_throughout(2, 1_000, 4_000), Err((3_000, 1)));
+        assert_eq!(r.dark_until(2, 1_000), Some(3_000));
+        assert_eq!(r.back_after(2, 1_000), Some(3_000));
+    }
+
+    /// A stop span of the holder counts as dark; one that ends inside the
+    /// window with the links up ends it there. A stopped peer does not make
+    /// the holder dark (review S3), a detached one does, and a node that
+    /// attaches inside the window with its link up ends the darkness.
+    #[test]
+    fn the_holders_stop_counts_a_peers_stop_does_not_and_an_attach_ends_it() {
+        let r = world();
+        r.stopped_at(2, 1_000, 3_000);
+        assert_eq!(r.dark_throughout(2, 1_000, 2_999), Ok(()));
+        assert_eq!(r.dark_throughout(2, 1_000, 3_000), Err((3_000, 1)));
+        assert_eq!(r.back_after(2, 1_000), Some(3_000));
+        // Peers 1 and 3 stopped, the holder up and linked: not dark, and
+        // not back while they are stopped.
+        let r = world();
+        r.stopped_at(1, 1_000, 3_000);
+        r.stopped_at(3, 1_000, 3_000);
+        assert_eq!(r.dark_throughout(2, 1_000, 2_000), Err((1_000, 1)));
+        assert_eq!(r.back_after(2, 1_000), Some(3_000));
+        // Peer 3 detached, peer 1 cut: dark until 3 attaches again.
+        let r = world();
+        r.partition_at(1_000, 2, 1, true);
+        r.attached_at(1_000, 3, false);
+        assert_eq!(r.dark_throughout(2, 1_000, 3_999), Ok(()));
+        r.attached_at(4_000, 3, true);
+        assert_eq!(r.dark_throughout(2, 1_000, 4_000), Err((4_000, 3)));
+        // A fourth node that first attaches mid-window, linked to 2.
+        let r = dark_world();
+        r.attached_at(2_000, 4, true);
+        assert_eq!(r.dark_throughout(2, 1_000, 4_000), Err((2_000, 4)));
+        assert_eq!(r.nodes_seen().len(), 4);
+    }
+
+    /// A node the history never saw attached, or a history of one node, is
+    /// never dark (fail closed).
+    #[test]
+    fn an_unknown_holder_or_a_lone_node_is_never_dark() {
+        let r = dark_world();
+        assert_eq!(r.dark_throughout(9, 1_000, 2_000), Err((1_000, 9)));
+        let lone = Reach::default();
+        lone.attached_at(0, 2, true);
+        assert_eq!(lone.dark_throughout(2, 1_000, 2_000), Err((1_000, 2)));
+        assert_eq!(lone.back_after(2, 1_000), None);
+    }
+
+    /// `root_at` / `root_over`: node 1 holds the lease from 0; node 2 only
+    /// once a view and a lease name it, mid-interval.
+    #[test]
+    fn root_over_finds_a_root_only_mid_interval() {
+        let r = world();
+        assert!(r.root_at(500, 1));
+        assert!(!r.root_at(500, 2));
+        assert_eq!(r.root_over(0, 5_000, 2), None);
+        r.lease_landed_at(3_000, 2, 4_000, false);
+        r.note_view_at(3_000, 2, Held::Lease, vec![], vec![], 0);
+        assert_eq!(r.root_over(1_000, 5_000, 2), Some(3_000));
+        assert_eq!(r.root_over(1_000, 2_999, 2), None);
+        assert!(r.root_at(3_000, 2));
+    }
+
+    /// `ms_of` puts a tokio instant on the reach clock; the delivered
+    /// answers are found by receiver, rid and interval (bounds included).
+    #[test]
+    fn ms_of_and_the_delivered_answers() {
+        let r = world();
+        let start = r.now_ms();
+        let now = tokio::time::Instant::now();
+        assert!(r.ms_of(now) >= start);
+        let rid = constellation_meta::Rid {
+            node: 3,
+            incarnation: 1,
+            seq: 7,
+        };
+        r.outcome_reply_at(2_000, 2, 3, rid, true);
+        r.outcome_reply_at(3_000, 1, 3, rid, false);
+        assert_eq!(
+            r.outcome_replies_in(3, rid, 2_000, 2_000),
+            vec![(2_000, 2, true)]
+        );
+        assert_eq!(
+            r.outcome_replies_in(3, rid, 2_001, 9_000),
+            vec![(3_000, 1, false)]
+        );
+        assert!(r.outcome_replies_in(1, rid, 0, 9_000).is_empty());
+        // The lease marks: the one at 0 is not in `(0, 5 000]`.
+        r.lease_landed_at(3_000, 2, 4_000, false);
+        assert_eq!(r.lease_marks(0, 5_000), vec![3_000]);
+        assert!(r.lease_marks(3_000, 5_000).is_empty());
     }
 }

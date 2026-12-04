@@ -165,12 +165,21 @@ pub enum FaultKind {
     /// suspended for that length. Once. The fault's task records the rid's
     /// in-doubt answer at `peer` and when each node's store holds the rid
     /// (`Oracles::r2`).
+    ///
+    /// The R2X controls (ADR-75): `spare` are nodes it is not cut from;
+    /// `blip: (n, after, len)` heals its link to `n` for `len` ms, `after`
+    /// ms into the darkness; `leak_ms` delivers the lost answer anyway, that
+    /// much later than a normal delay (it ran, and its answer reached the
+    /// requester after the requester gave the request up).
     DarkOnAnswer {
         node: NodeId,
         peer: NodeId,
         ms: (u64, u64),
         permille: u64,
         suspend: bool,
+        spare: Vec<NodeId>,
+        blip: Option<(NodeId, u64, u64)>,
+        leak_ms: Option<u64>,
     },
     /// Fence C9: `node` is cut from S3 for `for_ms` at the moment the lease
     /// object first names it as holder (its claim lands; what it does next,
@@ -1972,6 +1981,13 @@ pub struct Report {
     pub acked_past_cut_refusals: usize,
     /// I4: in-doubt rids that landed after an op invoked later.
     pub late_landings: usize,
+    /// R2X (ADR-75): landings classified `r2-dark-holder`, counted apart
+    /// from `late_landings`; of them the F tail (the holder back within one
+    /// ask cycle before the `EIO`); and the miss of each unclassified rid
+    /// whose `EIO` was the non-stealable-holder class.
+    pub landings_r2_dark_holder: usize,
+    pub landings_r2_f_tail: usize,
+    pub r2_misses: BTreeMap<Rid, String>,
     /// R2 (`FaultKind::DarkOnAnswer`): the probe's record.
     pub r2: super::oracle::R2Probe,
     /// Plan 43 C2: of those, a settled `EIO`'s rid the log completes
@@ -4976,19 +4992,27 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             ms,
             permille,
             suspend,
+            spare,
+            blip,
+            leak_ms,
         } => {
             if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
                 return;
             }
-            let others: Vec<NodeId> = cluster.ids().into_iter().filter(|&o| o != node).collect();
+            let others: Vec<NodeId> = cluster
+                .ids()
+                .into_iter()
+                .filter(|&o| o != node && !spare.contains(&o))
+                .collect();
             note(format!(
                 "t={} r2: node {node} goes dark ({ms:?} ms, suspend {suspend}) at an executed \
                  answer to {peer} (p {permille}/1000)",
                 fault.at_ms
             ));
-            cluster
-                .get(node)
-                .dark_on_answer(super::node::DarkArm::new(peer, others, ms, permille));
+            let mut arm = super::node::DarkArm::new(peer, others, ms, permille);
+            arm.blip = blip;
+            arm.leak_ms = leak_ms;
+            cluster.get(node).dark_on_answer(arm);
             let poll = Duration::from_millis(2);
             // (Up to 30 s of the run's clock for an answer the draw takes.)
             let fire = loop {
@@ -9289,11 +9313,15 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             probe.landed = oracle.completed_at.get(&fire.rid).copied();
             let named = format!("rid {:?} ", fire.rid);
             probe.late = found.i4.iter().any(|m| m.contains(&named));
+            let class = found.r2_classes.get(&fire.rid);
+            probe.classified = class.is_some();
+            probe.f_tail = class.is_some_and(|c| c.f_tail);
+            probe.miss = found.r2_misses.get(&fire.rid).cloned();
             // (One line per seed whose probe fired, printed before the
             // verdict: a failing seed shows it too.)
             eprintln!(
                 "SWEEP-R2 seed {seed}: rid {:?} dark {} ms executed {} fired {} eio {:?} later {:?} \
-                 visible {:?} landed {:?} late {}",
+                 visible {:?} landed {:?} late {} classified {} f-tail {} miss {:?}",
                 fire.rid,
                 fire.ms,
                 fire.executed,
@@ -9302,13 +9330,40 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 probe.later_op.map(|(_, at, done)| (at, done)),
                 probe.visible_ms,
                 probe.landed,
-                probe.late
+                probe.late,
+                probe.classified,
+                probe.f_tail,
+                probe.miss.as_deref()
             );
         }
         report.r2 = probe;
     }
     report.settled_landings = found.i4.iter().filter(|m| m.starts_with("I4: rid")).count();
     report.landings_isolated_from_s3 = found.i4_isolated_from_s3;
+    report.landings_r2_dark_holder = found.i4_r2_dark_holder;
+    report.landings_r2_f_tail = found.i4_r2_f_tail;
+    report.r2_misses = found.r2_misses.clone();
+    // R2X (review S4, code review SHOULD-2): the class is the fault's
+    // alone. Every classified late landing must be the rid a fired
+    // `DarkOnAnswer` took; one in a run where it did not fire, or of
+    // another rid (an unforced R2, a misclassification), fails the run: a
+    // ceiling of 0 (the unforced census: 0 in about 38k seeds).
+    let fired = oracles.r2.lock().unwrap().fire.map(|f| f.rid);
+    let stray: Vec<Rid> = found
+        .r2_late
+        .iter()
+        .filter(|r| Some(**r) != fired)
+        .copied()
+        .collect();
+    let r2_unarmed: Vec<String> = if stray.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "r2_dark_holder_unarmed: landing(s) of {stray:?} classified r2-dark-holder that no \
+             DarkOnAnswer fired on (fired: {fired:?}): {:?}",
+            found.r2_classes
+        )]
+    };
     let unsettled_violations = count_unsettled(
         &oracles,
         &mut report,
@@ -9432,6 +9487,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         (true, "nonholder_refused_a_designee_ran", &found.fence),
         (cfg.strict_settle, "I4", &found.i4),
         (cfg.strict_settle, "I4", &found.unjournaled_landed),
+        (true, "r2_dark_holder_unarmed", &r2_unarmed),
         // ADR-64 (RC-3): an unsettled EIO that rests on a stream whose release
         // waited on read recalls is a violation in every configuration: row
         // releases hold nothing back with the cut, and the rowless ones
@@ -10377,7 +10433,18 @@ mod s4_count_tests {
     fn the_s4_tag_is_counted_over_the_excused_ones_apart() {
         let oracles = Oracles::new(Bucket::new(1, (0, 0)));
         for seq in 1..=4 {
-            oracles.note_unsettled(3, rid(seq), 1_000, None, false, false, false, false, false);
+            oracles.note_unsettled(
+                3,
+                rid(seq),
+                0,
+                1_000,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            );
         }
         {
             let mut all = oracles.unsettled.lock().unwrap();

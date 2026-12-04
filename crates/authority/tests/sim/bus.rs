@@ -105,6 +105,34 @@ pub struct Bus {
     hold_loss: Mutex<HoldLoss>,
     /// Answers lost by that fault (0 or 1 a run).
     pub hold_answers_lost: Mutex<u64>,
+    /// R2X (v): the rid of each forward in flight, by `(requester, req)`,
+    /// so a delivered answer is put on its rid (`Reach::outcome_reply`).
+    /// Kept only with a reach history, for the run (a requester restarted
+    /// with a reused request id overwrites its entry: out of scope, spec 6).
+    forward_rids: Mutex<HashMap<(NodeId, OpId), constellation_meta::Rid>>,
+}
+
+/// R2X (v): what a forward's answer tells its requester of the rid: its
+/// outcome (`Some(true)`), only that the sender ran it (`Some(false)`: a
+/// `Held` that is not the requester's own delegation, from the executor;
+/// the same word from a root that holds a settle says nothing, so the
+/// predicate counts it only from the executor), or nothing (`None`).
+fn tells_outcome(o: &constellation_meta::MutateOutcome) -> Option<bool> {
+    use constellation_meta::MutateOutcome as M;
+    match o {
+        M::Accepted { .. }
+        | M::Errno(_)
+        | M::Conflict { .. }
+        | M::Exists { .. }
+        | M::LockLapsed
+        | M::Abandoned => Some(true),
+        M::Held { yours: false, .. } => Some(false),
+        M::Held { yours: true, .. }
+        | M::NotHolder { .. }
+        | M::Busy
+        | M::Fenced { .. }
+        | M::HolderUnreachable { .. } => None,
+    }
 }
 
 /// The scripted loss of one epoch-hold answer: armed by the knob, it
@@ -177,6 +205,7 @@ impl Bus {
             hold_loss: Mutex::new(HoldLoss::default()),
             hold_answers_lost: Mutex::new(0),
             reach: Mutex::new(None),
+            forward_rids: Mutex::new(HashMap::new()),
         })
     }
 
@@ -424,6 +453,60 @@ impl Bus {
             }
         }
         let deliverable = self.deliverable(from, to) && !self.mirror_lost(&msg);
+        self.deliver_after(from, to, msg, delay, deliverable);
+    }
+
+    /// R2 (`DarkOnAnswer`'s `leak_ms`): `msg` from `from` reaches `to` after
+    /// the usual delay plus `extra_ms` whatever the link between them (a
+    /// detached `to` still loses it): an answer sent in the instant before a
+    /// cut, delivered after it.
+    pub fn send_through_cut(
+        self: &Arc<Self>,
+        from: NodeId,
+        to: NodeId,
+        msg: PeerMsg,
+        extra_ms: u64,
+    ) {
+        *self.sent.lock().unwrap() += 1;
+        let delay = self.delay() + Duration::from_millis(extra_ms);
+        let deliverable = !self.dead.lock().unwrap().contains(&to);
+        self.deliver_after(from, to, msg, delay, deliverable);
+    }
+
+    /// R2X (v): note `msg` as it is put on its way: a forward's rid by its
+    /// request, and an answer that tells its requester the rid's outcome.
+    fn note_forward(&self, from: NodeId, to: NodeId, msg: &PeerMsg) {
+        let Some(reach) = self.reach() else {
+            return;
+        };
+        match msg {
+            PeerMsg::MutateRequest { req, rid, .. } => {
+                self.forward_rids.lock().unwrap().insert((from, *req), *rid);
+            }
+            PeerMsg::MutateReply { req, outcome, .. } => {
+                let Some(outcome) = tells_outcome(outcome) else {
+                    return;
+                };
+                let rid = self.forward_rids.lock().unwrap().get(&(to, *req)).copied();
+                if let Some(rid) = rid {
+                    reach.outcome_reply(from, to, rid, outcome);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn deliver_after(
+        self: &Arc<Self>,
+        from: NodeId,
+        to: NodeId,
+        msg: PeerMsg,
+        delay: Duration,
+        deliverable: bool,
+    ) {
+        if matches!(msg, PeerMsg::MutateRequest { .. }) {
+            self.note_forward(from, to, &msg);
+        }
         let req: Option<OpId> = msg.requests();
         let bus = self.clone();
         tokio::spawn(async move {
@@ -434,6 +517,9 @@ impl Bus {
                     let tap = bus.taps.lock().unwrap().get(&to).cloned();
                     if let Some(tap) = tap {
                         tap(from, &msg);
+                    }
+                    if matches!(msg, PeerMsg::MutateReply { .. }) {
+                        bus.note_forward(from, to, &msg);
                     }
                     bus.last_delivered
                         .lock()
