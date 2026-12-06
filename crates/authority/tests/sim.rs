@@ -26457,11 +26457,14 @@ fn s4_suspend_under_ack_s3_does_not_land_after_the_requesters_later_ops() {
 /// fail on the parent with that late landing.
 #[test]
 fn s3ack_holder_cut_from_the_root_does_not_land_after_the_eio() {
+    let mut held = 0;
     for seed in [1283, 1781, 3116, 1563] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
         };
+        // (A run that leaves an op unanswered does not reach quiescence and
+        // fails here.)
         let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(
             report.late_landings, 0,
@@ -26471,7 +26474,77 @@ fn s3ack_holder_cut_from_the_root_does_not_land_after_the_eio() {
             report.unsettled_nonstealable_holder, 0,
             "seed {seed}: a requester was told EIO for an op the holder ran, not an outcome"
         );
+        held += report
+            .stats
+            .values()
+            .map(|s| s.unsettled_held_for_holder_commit)
+            .sum::<u64>();
     }
+    assert!(
+        held > 0,
+        "no unsettled end was held: the pin no longer exercises the hold"
+    );
+}
+
+/// s3hold (the root's own op), a regression pin (it is not a fail-before: the
+/// parent has no hold): on `delegated-designated+unsettled+s3ack` the root's
+/// own op, parked under the designated holder's generation, was held for ever
+/// by an earlier version (no op answered by the end of the run, seeds 1077,
+/// 1014, 1030, 1053 at lr) while the holder renewed. The root now asks its
+/// live holder: the redirect must have been taken, every op is answered (a run
+/// that leaves one does not reach quiescence and fails) and nothing lands late.
+/// Seeds 323 and 362 take the redirect to the live holder, 1899 and 2633 hold
+/// the root's own op (found by a search of seeds 0..4000 at lr; the other arms
+/// and `sticky-s4-suspend+unsettled+s3ack` hold on other seeds).
+#[test]
+fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
+    let (mut redirects, mut holds, mut longest) = (0, 0, 0);
+    for seed in [323, 362, 1899, 2633, 1077, 1014, 1030, 1053] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000")
+        };
+        // (A seed of the old "EIO told although a sequencer was reachable"
+        // class, which both trees have, is skipped; only an unanswered op or
+        // a late landing fails this pin.)
+        let report = match run_seed(seed, config) {
+            Ok(report) => report,
+            Err(e) => {
+                assert!(
+                    !e.contains("never answered") && !e.contains("lands_late"),
+                    "seed {seed}: {e}"
+                );
+                continue;
+            }
+        };
+        assert_eq!(report.late_landings, 0, "seed {seed}");
+        redirects += report
+            .stats
+            .values()
+            .map(|s| s.local_redirects_to_live_holder)
+            .sum::<u64>();
+        holds += report
+            .stats
+            .values()
+            .map(|s| s.unsettled_held_for_holder_commit)
+            .sum::<u64>();
+        longest = longest.max(
+            report
+                .stats
+                .values()
+                .map(|s| s.unsettled_hold_ms_max)
+                .max()
+                .unwrap_or(0),
+        );
+    }
+    eprintln!(
+        "s3hold designated pin: redirects {redirects}, holds {holds}, longest hold seen {longest} ms"
+    );
+    assert!(
+        redirects > 0 && holds > 0,
+        "the root asked no live holder ({redirects}) or held no op ({holds}): the pin no longer \
+         exercises the local twin"
+    );
 }
 
 /// s3hold control: the same cell and seeds without `s3ack` pass (under
@@ -26485,6 +26558,15 @@ fn s3hold_control_the_same_cell_without_s3ack_does_not_land_late() {
         };
         let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(report.late_landings, 0, "seed {seed}");
+        assert_eq!(
+            report
+                .stats
+                .values()
+                .map(|s| s.unsettled_held_for_holder_commit)
+                .sum::<u64>(),
+            0,
+            "seed {seed}: the control held an op"
+        );
     }
 }
 

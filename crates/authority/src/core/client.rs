@@ -131,6 +131,14 @@ pub enum ClientPhase {
     Settling,
 }
 
+/// ADR-77: where the root's own parked op stands against its holder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalTwin {
+    No,
+    Unlinked,
+    Linked,
+}
+
 /// What bounds a settle's second deadline (`Core::client_deadline_until`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettleUntil {
@@ -228,6 +236,35 @@ pub(crate) struct ClientOp {
     /// sent on, so it may have run): its in-doubt end is I4's exception for
     /// an unreachable non-stealable holder (`unsettled_nonstealable_holder`).
     pub designation_held: bool,
+    /// ADR-77: forwards of this op routed by a generation (a holder's, a
+    /// stealable delegate's too: any of them may have run it), or offered to
+    /// one of this node's own, not yet answered `Stale` or `Fenced` (a refusal
+    /// that ran nothing). Timeouts and late replies never lower it.
+    pub ns_open_sends: u8,
+    /// ADR-77: the request of the forward in flight if it was counted in
+    /// `ns_open_sends`: only its `Stale` or `Fenced` reply lowers the count.
+    pub ns_counted_req: Option<OpId>,
+    /// ADR-77: the last silence-ended hold was given its final ask (a root
+    /// still reached is asked once more and the end waits one forward
+    /// timeout); an answer clears it.
+    pub hold_final_asked: bool,
+    /// ADR-77: the node that gave the last non-final answer that counted (a
+    /// root, not the holder): whom a final ask goes to when no holder is
+    /// cached.
+    pub undecided_from: Option<NodeId>,
+    /// ADR-77: the instant the final ask's answer is waited for.
+    pub hold_final_until: Option<WaitMs>,
+    /// ADR-77: when the hold of this op first moved its deadline (for the
+    /// longest hold seen, `unsettled_hold_ms_max`).
+    pub hold_since: Option<WaitMs>,
+    /// ADR-77: the last wait-clock instant a node other than the touched
+    /// generation's holder gave this settle a non-final answer (`Busy`,
+    /// `Held`, `NotHolder`, `Fenced`, `HolderUnreachable`): a sequencer is
+    /// alive and has not decided the rid.
+    pub undecided_at: Option<WaitMs>,
+    /// ADR-77: the hold of the unsettled end for the holder's row was counted
+    /// and warned of (once per op).
+    pub hold_counted: bool,
     /// ADR-58 C3: this op's settle heard a `Held` that said its row is held
     /// behind a lost chunk: its unsettled `EIO` is labelled
     /// `held-behind-lost-chunk` (`take_unsettled_lost_chunk`).
@@ -412,6 +449,16 @@ impl ClientOp {
     /// Sent to a holder or an inbox at least once.
     pub(crate) fn forwarded(&self) -> bool {
         self.sent != Sent::Never
+    }
+
+    /// ADR-77: the reply to the forward in flight says the holder ran
+    /// nothing (`Stale`, `Fenced`): that send is no longer open. (A settle's
+    /// forwards are never counted.)
+    pub(crate) fn close_open_send(&mut self, req: OpId) {
+        if self.ns_counted_req == Some(req) {
+            self.ns_counted_req = None;
+            self.ns_open_sends = self.ns_open_sends.saturating_sub(1);
+        }
     }
 
     /// A send to a possible sequencer starts: whatever it said before no
@@ -1038,6 +1085,14 @@ impl Core {
                 own_lost_chunk: false,
                 gate_recall_wait: false,
                 designation_held: false,
+                ns_open_sends: 0,
+                ns_counted_req: None,
+                hold_final_asked: false,
+                undecided_from: None,
+                hold_final_until: None,
+                hold_since: None,
+                undecided_at: None,
+                hold_counted: false,
                 lost_chunk_held: false,
                 accepted_by_delegate: false,
                 settle_withdraw_failed: false,
@@ -2145,6 +2200,12 @@ impl Core {
         c.fwd_settle = c.settle.then_some(req);
         c.timer = Some(timer);
         c.mark_sent();
+        // ADR-77: a non-settle forward routed by a generation may run at its
+        // holder; it stays open until the holder says it ran nothing.
+        c.ns_counted_req = (!c.settle && routed_gen != 0).then_some(req);
+        if c.ns_counted_req.is_some() {
+            c.ns_open_sends = c.ns_open_sends.saturating_add(1);
+        }
         let deps = c.deps;
         let echo = Self::forward_echo(
             c,
@@ -2347,6 +2408,7 @@ impl Core {
         let Some(rid) = self.by_req.remove(&req) else {
             return;
         };
+        self.note_undecided(now, rid, from, &outcome, replica);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -2643,6 +2705,7 @@ impl Core {
             // twice; past that the op is routed afresh (table, cache, lease).
             MutateOutcome::Fenced { gen: fenced } => {
                 let bounced = self.clients.get_mut(&rid).map(|c| {
+                    c.close_open_send(req);
                     c.fence_bounces += 1;
                     c.fence_bounces
                 });
@@ -2708,6 +2771,7 @@ impl Core {
             // `BestEffort` has no budget to resend with.
             MutateOutcome::Stale { gen: stale, why } => {
                 let bounced = self.clients.get_mut(&rid).map(|c| {
+                    c.close_open_send(req);
                     c.stale_bounces += 1;
                     (c.stale_bounces, c.policy)
                 });
@@ -2731,7 +2795,9 @@ impl Core {
             // ADR-47: the root holds an op that touched a non-stealable
             // generation whose holder it does not reach (nothing journaled).
             // Held like a `Held`: asked again, no attempt spent; the op ends
-            // by the root's later answer or in doubt at its deadlines.
+            // by the root's later answer or in doubt at its deadlines (under
+            // `ack=s3`, ADR-77: when the root has gone a settle window
+            // without an answer that says it is alive and undecided).
             MutateOutcome::HolderUnreachable { retry_ms, .. } => {
                 self.stats.designation_refusals_held += 1;
                 if self
@@ -3112,12 +3178,26 @@ impl Core {
                 .cached_holder
                 .filter(|h| *h != self.cfg.node_id)
                 .is_some_and(|h| self.reaches(now, h));
+        // ADR-77: a settle that a non-stealable holder's row may still answer
+        // (`hold_applies`) keeps asking its sequencer at the backoff cadence
+        // until its deadline and spends no attempt: a silent forward, a lost
+        // reply or a `Busy` must not send it down the slow lease path, where
+        // nothing asks the holder or the root again before the hold ends with
+        // the root alive.
+        let held = self.hold_applies(rid, replica);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
         match c.policy {
             Policy::BestEffort => {
                 self.finish_in_doubt(now, rid, replica, out);
+            }
+            Policy::Client if held => {
+                let delay = self.cfg.forward_backoff_ms.max(10);
+                c.phase = Phase::Backoff;
+                let timer =
+                    self.set_timer_wait(now.wait.plus(delay), Timer::ForwardBackoff(rid), out);
+                self.clients.get_mut(&rid).expect("present").timer = Some(timer);
             }
             Policy::Client if c.attempts < self.cfg.forward_retries || keep_forwarding => {
                 c.attempts += 1;
@@ -4237,6 +4317,11 @@ impl Core {
                         // Fence C9.3 here: a touched inbox-ever rid under a
                         // live non-stealable holder goes to it, one attempt
                         // per round (its deadlines end the bounce).
+                        // (ADR-77: such a settle under `ack=s3` is asked of the
+                        // holder at every route and spends no attempt: its
+                        // silent forwards spend none either, `retry_or_lease`
+                        // keeps such a settle forwarding until its deadline.)
+                        let held_settle = settle && self.ns_rows_wait_for_root();
                         if let Some((holder, gen)) = self
                             .local_redirect_to_live_holder(now, code, fence, settle, &keys, replica)
                             .filter(|_| {
@@ -4245,11 +4330,13 @@ impl Core {
                                     .is_some_and(|c| c.attempts < self.cfg.forward_retries)
                             })
                         {
-                            self.stats.inbox_ever_redirects += 1;
-                            self.stats.local_redirects_to_live_holder += 1;
-                            if let Some(c) = self.clients.get_mut(&rid) {
-                                c.attempts += 1;
+                            if !held_settle {
+                                self.stats.inbox_ever_redirects += 1;
+                                if let Some(c) = self.clients.get_mut(&rid) {
+                                    c.attempts += 1;
+                                }
                             }
+                            self.stats.local_redirects_to_live_holder += 1;
                             self.send_forward(now, rid, holder, gen, replica, out);
                             return MutateOutcome::held(0);
                         }
@@ -5428,6 +5515,12 @@ impl Core {
                 }
             }
         }
+        // ADR-77 (`ack=s3`): a settle the root says it has not decided, for an
+        // op a non-stealable holder may have run, is not ended in doubt
+        // here, nor is the local park of such an op aborted below.
+        if second && self.hold_for_holder_commit(now, rid, Some(now.wait), replica, out) {
+            return;
+        }
         // Phase 2b round 2: parked *before* executing (the root waits
         // for a delegation's recall, or this node, the op's delegate,
         // for its grant's renewal or the op's deps): nothing ran, the
@@ -6100,6 +6193,303 @@ impl Core {
         c.deadline = deadline;
         c.settle_until = at;
         true
+    }
+
+    /// ADR-77, `ack=s3`: a node that is not the touched generation's holder
+    /// answered the settle of `rid` with a non-final answer: a sequencer is
+    /// alive and has not decided it. `Stale` says only that a holder ran
+    /// nothing, and a final answer ends the op.
+    fn note_undecided(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        from: NodeId,
+        outcome: &MutateOutcome,
+        replica: &dyn Replica,
+    ) {
+        let undecided = match outcome {
+            // A row held behind a lost chunk can only be dropped by the
+            // operator: ADR-58 C5's labelled end stands (a `Held` that says
+            // its hold ends, `releasing`, is alive and undecided).
+            MutateOutcome::Held {
+                lost_chunk: true,
+                releasing: false,
+                ..
+            } => false,
+            MutateOutcome::Busy
+            | MutateOutcome::Held { .. }
+            | MutateOutcome::NotHolder { .. }
+            | MutateOutcome::Fenced { .. }
+            | MutateOutcome::HolderUnreachable { .. } => true,
+            MutateOutcome::Stale { .. }
+            | MutateOutcome::Accepted { .. }
+            | MutateOutcome::Errno(_)
+            | MutateOutcome::Conflict { .. }
+            | MutateOutcome::Exists { .. }
+            | MutateOutcome::LockLapsed
+            | MutateOutcome::Abandoned => false,
+        };
+        if !undecided || !self.ns_rows_wait_for_root() {
+            return;
+        }
+        let Some(c) = self.clients.get(&rid) else {
+            return;
+        };
+        if !c.settle || !matches!(c.origin, Origin::Client) {
+            return;
+        }
+        let touched = c.touched_gen;
+        let holder = replica
+            .delegation_table()
+            .iter()
+            .find(|e| e.gen == touched)
+            .map(|e| e.node);
+        // (A holder's `Held` is its parked answer, waiting for the archive:
+        // alive and undecided as well; its other answers say nothing of the
+        // root.)
+        if holder == Some(from) && !matches!(outcome, MutateOutcome::Held { .. }) {
+            return;
+        }
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.undecided_at = Some(now.wait);
+            c.hold_final_asked = false;
+            if holder != Some(from) {
+                c.undecided_from = Some(from);
+            }
+        }
+    }
+
+    /// ADR-77, `ack=s3`: whether the unsettled end of `rid` may be held at
+    /// all: a settle of a client's op (not a replay's) that a holder may have
+    /// run (`ns_open_sends`, or a history it cannot tell) and that the log
+    /// does not answer.
+    fn hold_applies(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        if !self.ns_rows_wait_for_root() {
+            return false;
+        }
+        let Some(c) = self.clients.get(&rid) else {
+            return false;
+        };
+        c.settle
+            && matches!(c.origin, Origin::Client)
+            && (c.ns_open_sends > 0 || c.touched_gen == TOUCHED_UNKNOWN)
+            && self.settled_outcome(rid, replica).is_none()
+    }
+
+    /// ADR-77: the root's own op, parked under `root_holds_touched` for the
+    /// non-stealable generation of a holder, with this node's lease usable
+    /// and the generation not ended: `Unlinked` while the holder's link is
+    /// down (the cut itself: nothing can answer, as a remote requester is
+    /// answered `HolderUnreachable`), `Linked` once the holder can be asked.
+    fn local_twin(&self, now: Now, rid: Rid, replica: &dyn Replica) -> LocalTwin {
+        let Some(c) = self.clients.get(&rid) else {
+            return LocalTwin::No;
+        };
+        if !(c.designation_held
+            && c.phase == Phase::Recalling
+            && (self.lease.held.is_some() || self.lease.epoch_held()))
+        {
+            return LocalTwin::No;
+        }
+        let keys = super::holder::keys_of_op_in(&c.op, replica);
+        let Ownership::Delegated(d) = replica.resolve_ownership(&keys) else {
+            return LocalTwin::No;
+        };
+        let live = self
+            .dl
+            .gens
+            .get(&d.gen)
+            .is_some_and(|g| !g.ended && g.non_stealable());
+        if !live || d.node == self.cfg.node_id {
+            return LocalTwin::No;
+        }
+        if self.deleg_gen_reachable(now, d.gen, d.node) {
+            LocalTwin::Linked
+        } else if !self
+            .roster
+            .links()
+            .get(&d.node)
+            .is_some_and(|l| l.connected)
+        {
+            LocalTwin::Unlinked
+        } else {
+            LocalTwin::No
+        }
+    }
+
+    /// ADR-77, `ack=s3`: where the unsettled end of `rid` waits, if it must.
+    /// Under `ack=s3` nobody, a non-stealable holder included, tells an
+    /// outcome before the root has archived the row, so a root that is alive
+    /// and has not decided (`undecided_at`, refreshed by every non-final
+    /// answer of a node that is not the holder, and by the holder's `Held`)
+    /// may still be sent the row: until one settle window after its last
+    /// such answer (and the final ask's forward timeout). The window is not
+    /// capped by `settle_cap`: a hold ended by the cap would bring the late
+    /// landing back. The root's own op parked for a holder that is not
+    /// linked is the cut itself and holds as a remote requester's does on
+    /// `HolderUnreachable`; once the holder is linked it is asked (a settle
+    /// at every route, `local_redirect_to_live_holder`) and only answers
+    /// refresh: a live park with a linked holder never holds. `None`: no
+    /// hold.
+    pub(crate) fn holder_commit_hold(
+        &self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> Option<WaitMs> {
+        if !self.hold_applies(rid, replica) {
+            return None;
+        }
+        let window = self.dl_t().settle_window;
+        if self.local_twin(now, rid, replica) == LocalTwin::Unlinked {
+            return Some(now.wait.plus(window));
+        }
+        let c = self.clients.get(&rid)?;
+        let last = c.undecided_at?.plus(window);
+        let at = c.hold_final_until.map_or(last, |f| last.max(f));
+        (now.wait < at).then_some(at)
+    }
+
+    /// ADR-77: holds the unsettled end of `rid` if [`Self::holder_commit_hold`]
+    /// says so: moves the deadline, counts and warns once, and asks the root
+    /// again if the op sits idle (no attempt spent). Before a silence-ended
+    /// end, a root still reached is asked once more and the end waits one
+    /// forward timeout (as ADR-58 C5 does); a root's own parked op whose
+    /// holder is linked now is sent to it. Whether it held.
+    fn hold_for_holder_commit(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        fired: Option<WaitMs>,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        if !self.hold_applies(rid, replica) {
+            return false;
+        }
+        if self.local_twin(now, rid, replica) == LocalTwin::Linked
+            && self.abort_exec_local_park(rid)
+        {
+            // The holder can be asked now: its answers hold the op from here.
+            let at = now.wait.plus(self.cfg.forward_timeout_ms);
+            self.extend_settle_deadline(rid, at, fired, out);
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.phase = Phase::Backoff;
+                if let Some(t) = c.timer.take() {
+                    self.cancel_timer(t, out);
+                }
+            }
+            self.settle_route(now, rid, replica, out);
+            return true;
+        }
+        let Some(at) = self.holder_commit_hold(now, rid, replica) else {
+            return self.hold_final_ask(now, rid, fired, replica, out);
+        };
+        // (Whether or not the deadline moved: an earlier hold may have put
+        // it there already.)
+        self.extend_settle_deadline(rid, at, fired, out);
+        let node = self.cfg.node_id;
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return true;
+        };
+        let since = *c.hold_since.get_or_insert(now.wait);
+        let ms = u64::try_from(now.wait.since(since)).unwrap_or(0);
+        self.stats.unsettled_hold_ms_max = self.stats.unsettled_hold_ms_max.max(ms);
+        let c = self.clients.get_mut(&rid).expect("present");
+        if !c.hold_counted {
+            c.hold_counted = true;
+            let (touched_gen, held_by) = (c.touched_gen, c.held_by);
+            self.stats.unsettled_held_for_holder_commit += 1;
+            tracing::warn!(
+                node,
+                ?rid,
+                touched_gen,
+                ?held_by,
+                "an unsettled end is held for a non-stealable holder's row (ack=s3): it ends \
+                 when the root answers, after a settle window without a root's answer, or when \
+                 the operator abandons the holder's generation (`repair abandon`)"
+            );
+        }
+        self.rearm_hold_ask(now, rid, replica, out);
+        true
+    }
+
+    /// ADR-77: the hold ran out of answers, with the root's last word within
+    /// reach of one more: a root still reached is asked once more, and the
+    /// end waits one forward timeout for its answer (any answer refreshes
+    /// the hold). Once per silence.
+    fn hold_final_ask(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        fired: Option<WaitMs>,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let me = self.cfg.node_id;
+        let Some(c) = self.clients.get(&rid) else {
+            return false;
+        };
+        if c.undecided_at.is_none() || c.hold_final_asked {
+            return false;
+        }
+        let Some(root) = c
+            .held_by
+            .filter(|(_, gen)| *gen == 0)
+            .map(|(node, _)| node)
+            .or(c.undecided_from)
+            .or(self.lease.cached_holder)
+            .filter(|node| *node != 0 && *node != me)
+        else {
+            return false;
+        };
+        if !self.reaches(now, root) {
+            return false;
+        }
+        let at = now.wait.plus(self.cfg.forward_timeout_ms);
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return false;
+        };
+        c.hold_final_asked = true;
+        c.hold_final_until = Some(at);
+        if let Some(t) = c.timer.take() {
+            self.cancel_timer(t, out);
+        }
+        self.extend_settle_deadline(rid, at, fired, out);
+        self.stats.unsettled_hold_final_asks += 1;
+        self.send_forward(now, rid, root, 0, replica, out);
+        true
+    }
+
+    /// ADR-77: a held op that waits with no timer armed (or on the lease
+    /// path, which spends attempts the hold does not have) asks the root
+    /// routed 0 again, spending no attempt.
+    fn rearm_hold_ask(&mut self, now: Now, rid: Rid, replica: &dyn Replica, out: &mut Vec<Action>) {
+        let Some(c) = self.clients.get(&rid) else {
+            return;
+        };
+        let idle = match c.phase {
+            Phase::Backoff => c.timer.is_none(),
+            Phase::LearnHolder | Phase::WaitingLease | Phase::AcquireRetry => true,
+            _ => false,
+        };
+        if !idle {
+            return;
+        }
+        let me = self.cfg.node_id;
+        let Some(root) = c
+            .held_by
+            .filter(|(_, gen)| *gen == 0)
+            .map(|(node, _)| node)
+            .or(self.lease.cached_holder)
+            .filter(|node| *node != 0 && *node != me)
+        else {
+            return;
+        };
+        if let Some(t) = self.clients.get_mut(&rid).and_then(|c| c.timer.take()) {
+            self.cancel_timer(t, out);
+        }
+        self.send_forward(now, rid, root, 0, replica, out);
     }
 
     /// When the root ends the lapsed generations of this node's that may
@@ -6986,6 +7376,12 @@ impl Core {
                     return;
                 }
             }
+        }
+        // ADR-77 (`ack=s3`, review S6): after the two holds above; the label
+        // `designation_held` stays set, so a silence-ended `EIO` is counted
+        // as it is today.
+        if self.hold_for_holder_commit(now, rid, None, replica, out) {
+            return;
         }
         let Some(c) = self.clients.remove(&rid) else {
             return;

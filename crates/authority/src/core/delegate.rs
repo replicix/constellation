@@ -4813,6 +4813,10 @@ impl Core {
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.touched_gen = c.touched_gen.max(gen);
                 c.touched_local = true;
+                // ADR-77: an offer to this node's own generation may run too.
+                if gen != 0 {
+                    c.ns_open_sends = c.ns_open_sends.saturating_add(1);
+                }
             }
         }
         if settle_like {
@@ -5107,7 +5111,18 @@ impl Core {
     /// row lands after its later ops. So the holder's reach to the root is
     /// asked as well, as in the interim fence.
     fn ns_answer_waits(&self, gen: u64) -> bool {
-        !matches!(self.deleg_rule(gen, Asker::Remote), CommitRule::Final)
+        self.ns_rows_wait_for_root()
+            || !matches!(self.deleg_rule(gen, Asker::Remote), CommitRule::Final)
+    }
+
+    /// ADR-77: whether a non-stealable holder's rows (a sticky or designated
+    /// grant's) wait for the root's archive before anyone is told their
+    /// outcome (`ack=s3`). One predicate for the commit rule of such a grant
+    /// (`deleg_rule`), the renewal window of its answers (`ns_answer_waits`)
+    /// and the requester's hold of an unsettled end (`holder_commit_hold`),
+    /// so they cannot drift.
+    pub(crate) fn ns_rows_wait_for_root(&self) -> bool {
+        self.cfg.ack_s3
     }
 
     /// s4fence, `ack=s3` only (ADR-76, review M2): whether a bound peer
@@ -5846,7 +5861,7 @@ impl Core {
             members: 0,
             on: GroupOn::Archive,
         };
-        if self.cfg.ack_s3 {
+        if self.ns_rows_wait_for_root() {
             return archive;
         }
         match self.dl.mine.get(&gen) {

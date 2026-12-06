@@ -110,7 +110,9 @@ pub struct Deadlines {
     /// the reclaim horizon, the takeover window (an inherited generation's
     /// outwait ends a horizon and the window past the tenure's start), the
     /// longer of two forward timeouts and the release seal window, and the
-    /// request timeout the outwait hold adds.
+    /// request timeout the outwait hold adds. The hold of an unsettled end for
+    /// a non-stealable holder's row under `ack=s3` (ADR-77) is deliberately
+    /// not capped by it: a cap would bring the late landing back.
     pub settle_cap_span: u64,
     /// The bound a placeholder waits for its requester's retry:
     /// `drop_held_await_ms`, else the cap, and never more than the cap,
@@ -682,6 +684,16 @@ impl Deadlines {
                 "the settle window ({w} ms) is not above the expiry margin ({m}): a requester's \
                  budget (the settle window) less the margin is nothing, so a non-stealable \
                  holder would answer every peer's forward `Stale`"
+            ),
+        );
+        fail(
+            "D22",
+            Class::Warn,
+            w >= 2 * f + m,
+            format!(
+                "the settle window ({w} ms) is below two forward timeouts ({f}) and the margin \
+                 ({m}): the hold of an unsettled op for a non-stealable holder's row (`ack=s3`) \
+                 could end on one lost reply of the root"
             ),
         );
         v

@@ -2363,6 +2363,14 @@ pub struct Stats {
     /// as the root for a generation's recall, held until the root's outwait
     /// of that generation ends (`client_deadline`).
     pub settles_held_for_outwait: u64,
+    /// ADR-77: unsettled ends held (`ack=s3`) because the root said it has
+    /// not decided an op a non-stealable holder may have run: once per op,
+    /// when the hold first moves its deadline.
+    pub unsettled_held_for_holder_commit: u64,
+    /// ADR-77: final asks of a root still reached before a silence-ended
+    /// hold, and the longest hold seen at a deadline (ms; a lower bound).
+    pub unsettled_hold_final_asks: u64,
+    pub unsettled_hold_ms_max: u64,
     /// Plan 46 M1.2 step 13: second deadlines moved later because the
     /// sequencer said it holds the settle for a generation's outwait
     /// (`Held::outwait_ms`).

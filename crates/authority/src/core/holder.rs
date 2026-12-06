@@ -345,7 +345,15 @@ impl Core {
         keys: &TouchSet,
         replica: &dyn Replica,
     ) -> Option<(NodeId, u64)> {
-        if settle || !fence.inbox_ever || !self.root_holds_touched(code, fence.touched_gen) {
+        // ADR-77 (`ack=s3`): the root's own settle of an op a non-stealable
+        // holder may have run goes to that holder too, inbox or not: its
+        // stream decides the rid (the outcome, or a refusal journaled in it
+        // that every later run dedups to), and nothing else would ever ask it.
+        let held_settle = settle && self.ns_rows_wait_for_root();
+        if (settle && !held_settle)
+            || (!held_settle && !fence.inbox_ever)
+            || !self.root_holds_touched(code, fence.touched_gen)
+        {
             return None;
         }
         let Ownership::Delegated(d) = replica.resolve_ownership(keys) else {

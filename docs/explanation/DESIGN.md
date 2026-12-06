@@ -907,7 +907,10 @@ client hears the unsettled `EIO` at the deadlines, counted apart
 [ADR-47](DECISIONS.md#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by),
 which replaced the requester's marks of
 [ADR-45](DECISIONS.md#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)). The
-settle window is the least: a root that holds the settle for the end of a
+settle window is the least (under `ack=s3` an op that a non-stealable holder
+may have run is held while the root answers it as alive and undecided, until
+a settle window after its last such answer:
+[ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)): a root that holds the settle for the end of a
 generation it outwaits says so (`Held`'s `outwait_ms`) and the client waits for
 it, at most two settle windows, a reclaim horizon, a takeover window, a seal
 window and a delegation request timeout past the settle's start (69.5 s after
@@ -920,7 +923,8 @@ streams exactly-once without further machinery
 
 The unsettled `EIO` is held to one rule, kept by the executors from their own
 clocks: an op whose client heard it never executes later ([ADR-49](DECISIONS.md#adr-49-a-late-landing-is-bounded-by-what-the-executor-itself-can-see)). Every
-unsettled `EIO` ends a settle window (an op in flight in an epoch that refuses
+unsettled `EIO` ends a settle window (under `ack=s3`, one after the root's
+last non-final answer for an op a non-stealable holder may have run, [ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)) (an op in flight in an epoch that refuses
 writes settles first), a settle's `Abandoned` refusal observes no keys so a row
 held behind a lost chunk cannot hold it, and an `EIO` for a row that waits
 behind a chunk that exists nowhere is a labelled, allowed class; a settle
@@ -1404,7 +1408,10 @@ simulated configuration and checked by the daemon as it starts, which cuts the
 read-delegation TTL to fit D11/D11b and refuses a `Refuse`-class violation
 other than D2, [ADR-48](DECISIONS.md)). A new bound is added there,
 with an invariant if it relates to another; a formula that is written again at
-a call site is a defect. The table of the bounds at the defaults is generated
+a call site is a defect. One hold is deliberately not bounded by the settle
+cap: under `ack=s3` an unsettled end for a non-stealable holder's row waits
+while the root answers as alive and undecided ([ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)), and the settle window
+holds at least two forward timeouts (`D22`) so one lost reply does not end it. The table of the bounds at the defaults is generated
 into the [configuration reference](../reference/configuration.md#derived-timings)
 ([ADR-48](DECISIONS.md#adr-48-every-protocol-bound-is-derived-in-one-module)).
 
@@ -1585,6 +1592,13 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   a cross-subtree op involving one with `EXDEV`. The designee keeps writing
   indefinitely, with or without S3 (its claim cannot be stolen), and its
   stream reaches the root when it reconnects.
+- **Designee cut from the root under `ack=s3` → a peer's write waits.** The
+  holder's answer waits for the root's archive, so the requester does not tell
+  `EIO` while the root answers its settle as alive and undecided
+  (`HolderUnreachable`, `Held`, `Busy`, `NotHolder`): the write blocks until
+  the cut heals, the operator abandons the generation, or the root has been
+  silent for a settle window ([ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)). A write is not freed by a FUSE
+  interrupt meanwhile.
 - **Designee cut from the root → peers' writes run inside their requesters'
   budgets.** A non-stealable holder is honoured whatever the root says, so one
   that stalled (a suspend, a backlog) or read a forward held in the network
@@ -1610,7 +1624,8 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   after the submit), ships the row when it returns: the requester's `EIO`
   means "may still land", as on an NFS soft mount. Retry a non-idempotent op
   only after reading the state again (a retry of the same keys is ordered
-  after the first op at the designee; the application's other work is not)
+  after the first op at the designee; the application's other work is not;
+  `ack=local` only, see ADR-77 for `ack=s3`)
   ([ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline));
   the follow-up (doubt tombstones) closes it.
 - **Designee gone for good → the operator ends the stream.** `constellation
@@ -2342,7 +2357,7 @@ successor, bounded (§6, Failover), and a blocking one keeps retrying.
 | Failure | Behavior |
 |---|---|
 | node crash | journal, speculation, backup tail, seals, promises and epoch state reload from the local store; stranded ops replay by rid; dirty chunks re-upload; the lease is re-acquired or expires |
-| forward times out (holder slow or gone) | same-rid retries, then the inbox (no P2P path) or the lease path; resolved exactly once; `EIO` at the client deadline (2 × TTL), never a re-execution |
+| forward times out (holder slow or gone) | same-rid retries, then the inbox (no P2P path) or the lease path; resolved exactly once; `EIO` at the client deadline (2 × TTL), never a re-execution (under `ack=s3`, for an op a non-stealable holder may have run, later: while the root answers its settle as alive and undecided, [ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)) |
 | holder deposed (it lost the lease while alive) | it rolls its unshipped journal back. Rows its clients were told are committed (the group or the archive held them) are kept as a member copy of the epoch and are *not* replayed: the successor re-ships them from the group, and their clients' retries by rid find them done (plan 43 C1-4); the rows of a lone node replay by rid through the new holder, and only true overlaps become conflict copies. (A holder asked for its tail by a claimant of its expired lease deposes itself first and keeps the rows as a member copy, plan 43 C1-3.) |
 | holder and its backup both down past the lease's end | the claim of the lease waits (`status.lease.waiting_for_group`) until one of them answers a `SealTail`; the operator may abandon the group (`repair abandon`), and what a member that did not answer kept above the recorded cut replays by rid when it returns ([ADR-51](DECISIONS.md#adr-51-a-takeover-collects-the-tenures-kept-rows-before-it-serves)) |
 | a node takes the lease another held (TTL takeover, member claimant, fence, handed-over hold) | after its promise check it seals the tenure `(H, E)` on the previous holder and every roster, linked or heard peer, collects the committed rows they kept of the tenure (the epoch's own stream and the one above it, picked by the epoch rows' recorded carrier), merges them after the log was read to head, claims above every epoch a member sealed with rows and re-ships them in epoch order before its first write; the rows a hold owner answered survive its death or retirement ([ADR-51](DECISIONS.md#adr-51-a-takeover-collects-the-tenures-kept-rows-before-it-serves)) |
@@ -2456,7 +2471,9 @@ Degrades on a timer — writes under a held lease:
   with working S3 can legally take the expired lease (with `f > 0` only
   with `f` promises; a `Backup` lease only after the 3 s non-backup
   grace). A FUSE op still in doubt at its deadline (2 × TTL) fails with
-  `EIO`, never re-executed.
+  `EIO`, never re-executed (under `ack=s3`, an op a non-stealable holder may
+  have run is held past it while the root answers as alive and undecided,
+  [ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)).
 
 Escape hatches (both are pre-arranged, non-stealable authority):
 

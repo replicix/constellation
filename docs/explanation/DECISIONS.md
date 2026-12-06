@@ -7642,7 +7642,9 @@ freshness test is one function (`ns_fresh`), which the echo replaces.
 
 **Status**: decided on 2026-12-03. Amends invariant I4 for one case, as
 [ADR-45](#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)
-did. No product change; the simulation counts the case apart.
+did. No product change; the simulation counts the case apart. `ack=local`
+only; under `ack=s3` see
+[ADR-77](#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided).
 
 **Context** (R2): under
 [ADR-40](#adr-40-every-acknowledgement-is-committed-or-final-one-stream-per-delegate-node-no-server-side-replay)
@@ -7825,3 +7827,110 @@ interim on identical schedules.
 See: `crates/authority/src/core/delegate.rs` (`echo_gate`, `stale_park`,
 `delegate_execute_now`), `crates/authority/src/core/client.rs` (`forward_echo`,
 `finish_in_doubt`), `crates/engine/src/echo_wire.rs`.
+
+## ADR-77: Under ack=s3 an unsettled end for a non-stealable holder's row is held while the root is alive and undecided
+
+**Status**: decided by the maintainer on 2026-12-06 (option B of the
+`Q-S3-INBOX-LATE` diagnosis). A product change under `ack=s3`. Amends the
+"every unsettled `EIO` ends a settle window" of
+[ADR-58](#adr-58-every-unsettled-eio-ends-a-settle-window-and-a-settles-refusal-waits-for-nothing)
+and the "or in doubt at its deadlines" of
+[ADR-47](#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by),
+and bounds the scope of
+[ADR-75](#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline)
+(`ack=local` only).
+
+**Context**: under `ack=s3` a non-stealable holder H (a sticky or designated
+grant) does not answer a peer's forward before the root has appended and
+archived its row, so the answer parks at H. Run a peer's forward, then cut H
+from the root for longer than the requester's deadline and settle window: the
+requester's retries and settle go only to the root, which answers `Held`,
+`Busy` and `HolderUnreachable` (it holds the op under ADR-47 and cannot reach
+H), the settle window ends and the application is told `EIO`. The row lands
+0.5 to 4 s later, once the cut heals, after the application's later ops (I4
+`unacked_fails_never_lands_late`). H need not be dark and no crash is needed,
+so ADR-75's power-loss argument does not cover it, and asking H again cannot
+help (its dedup answer waits for the same archive). The mechanism is the same
+as ADR-75's; only the exposure is wider.
+
+**Decision**: under `ack=s3` the unsettled end of a settle is not told while
+a sequencer is alive and has not decided the rid.
+
+- A client op (not a replay) keeps `ns_open_sends`: forwards it routed by a
+  generation (a stealable delegate's too: any holder may have run it), or
+  offered to one of its own node's, that the answering node has not refused
+  `Stale` or `Fenced` (a refusal that ran nothing: only the reply to the
+  counted forward lowers it). Timeouts never lower it. It also holds for an
+  op whose history is unknown.
+- Its settle keeps `undecided_at`: the last time a node other than the touched
+  generation's holder gave a non-final answer (`Busy`, `Held`, `NotHolder`,
+  `Fenced`, `HolderUnreachable`), and the holder's own `Held` (its parked
+  answer, for any op, not only the root's own). `Stale` is a holder's word and
+  counts for nothing, and neither does a `Held` that says the row waits behind
+  a lost chunk (and not that the wait ends): that stays ADR-58 C5's labelled
+  end. A final answer ends the op as ever.
+- At the second deadline and in `finish_in_doubt` (after the ADR-76 promise
+  and the F1 tombstone holds) the end is held while the log does not answer
+  the rid and `now < undecided_at + window` (one settle window): the
+  deadline moves there, whether or not it moved, and an op that sits idle (no
+  timer, or on the lease path) asks the root again, routed 0, spending no
+  attempt. The label of the held class stays set.
+- The retry rule: a settle the hold applies to keeps forwarding at the backoff
+  cadence until its deadline and spends no attempt (`retry_or_lease`), so a
+  silent forward, a lost reply or a `Busy` never sends it to the lease path,
+  where nothing asks again before the hold ends with the root alive.
+- The final ask: before a silence-ended `EIO`, a root still reached is asked
+  once more and the end waits one forward timeout (as ADR-58 C5 does); any
+  answer refreshes the hold.
+- The root's own op, parked under `root_holds_touched` (its keys under a
+  holder's non-stealable generation, this node holding the lease): while the
+  holder is not linked the op holds as a remote requester does on
+  `HolderUnreachable` (the cut itself); once it is linked the park is replaced
+  by a settle to it, at every route and spending no attempt (the holder's
+  stream decides the rid: its outcome, or a refusal that every later run
+  dedups to), and only its answers hold from then on, `Held` included. A live
+  park with a linked holder never holds. The settle redirect applies to the
+  root's replays too (they are journaled as a refusal at the holder; the hold
+  itself is for client ops only).
+- The root answers `Held` while a settle's answer waits for the archive
+  (`park_reply`'s timer), so a requester asking it is told it is alive. After
+  `repair abandon` the generation ends in the log, the keys are the root's
+  and the settle is answered with its outcome or a refusal: final.
+- Not capped by `settle_cap` and with no time bound or count cap: either
+  brings the late landing back. The bounds are the final answer, the abandon,
+  a root silent for a settle window, and (reads only) the FUSE interrupt.
+- One predicate (`ns_rows_wait_for_root`) serves the commit rule of the
+  grant, the renewal window of its answers and this hold.
+- Counted once per op: `unsettled_held_for_holder_commit`; one `warn!` per op
+  names `repair abandon`. A new invariant `D22` warns when the settle window is
+  below two forward timeouts and the margin, so one lost reply does not end
+  the hold.
+
+**Consequences**: an application write under a designated or sticky subtree
+may now block for the length of the holder-to-root cut instead of ending in
+`EIO` at its deadline (about twice the lease TTL), until the cut heals, the
+operator abandons the generation, or the root falls silent. Writes also block
+for the length of an S3 outage under `ack=s3`: the root answers `Held` while
+its answer waits for the archive. The dispatch thread and the admission slot
+are held meanwhile: the engine waits for the core's reply without a timeout
+outside an `fsync` scope, and a FUSE interrupt does not free a write there.
+`ack=local` is unchanged.
+
+**Not closed**:
+
+- *Silence*: a root outage, or a requester-to-root cut, longer than one
+  settle window during the hold still ends in `EIO`, and the row can land
+  after it (the cell has root reboots and a 2<->3 cut).
+- *A linked holder that stays silent* (the root's own op, or any requester's):
+  the silence window ends the hold, as for a silent root.
+- *The lease-path settle that asks nobody* (a settle whose attempts were spent
+  before it started, seed 1543 of `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000`
+  at lr) is a separate class both trees have (Q-SETTLE-LEASE-ASK); the hold
+  does not apply to it.
+- *The inbox hold* (`client.rs`, inbox-ever ops) is not changed.
+- ADR-75's `ack=local` case.
+
+See: `crates/authority/src/core/client.rs` (`note_undecided`,
+`holder_commit_hold`, `hold_for_holder_commit`, `finish_in_doubt`,
+`client_deadline_until`), `crates/authority/src/core/delegate.rs`
+(`ns_rows_wait_for_root`), `crates/authority/src/deadlines.rs` (`D22`).

@@ -97301,6 +97301,275 @@ mod route_fence_root {
         assert_eq!(h.core.stats.inbox_refused_ops, 0);
     }
 
+    /// s3hold (review M2), `ack=s3`: the requester is the root, its own op
+    /// parked under the sticky generation of a holder (`root_holds_touched`,
+    /// resubmitted in doubt: its history unknown). Once its settle runs the
+    /// root asks the live holder (a settle, routed by the generation, no
+    /// attempt spent, at every route); the holder's `Held` (its answer waits
+    /// for the archive) holds the op past its deadlines, and its outcome ends
+    /// it. Fails on the parent: the op is told `InDoubt` at the deadline.
+    #[test]
+    fn under_ack_s3_the_root_asks_its_live_holder_and_holds_on_its_held() {
+        let (mut h, d1, gen) = sticky_root();
+        h.core.cfg.ack_s3 = true;
+        peers(&mut h, Some(true));
+        // (The unit harness does not renew the grant: it is kept alive by hand.)
+        h.core.dw.set_until_for_tests(gen, WaitMs(i64::MAX / 4));
+        let mut rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+        {
+            // Its history: sent under the generation (so the holder's own
+            // answers count apart from the root's).
+            let c = h.core.clients.get_mut(&rig.rid).expect("the op is parked");
+            c.touched_gen = gen;
+            c.ns_open_sends = 1;
+        }
+        let mut asks = 0;
+        let mut holder = |at: u64| {
+            asks += 1;
+            Some(if at < 60_000 {
+                (MutateOutcome::held(1_000), gen)
+            } else {
+                (MutateOutcome::Errno(Code::Exists), gen)
+            })
+        };
+        // (The unit harness renews no lease: the root's is renewed by hand.)
+        for step in 1..=150u64 {
+            h.hold(2, None);
+            rig.run(&mut h, step * 4_000, &mut |_| None, &mut holder);
+            if rig.told.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
+            ),
+            "the application was told {:?}",
+            rig.told
+        );
+        assert!(asks > 5, "the holder was asked {asks} times");
+        assert_eq!(h.core.stats.unsettled_held_for_holder_commit, 1);
+    }
+
+    /// s3hold liveness, `ack=s3`: the same root, its holder live but answering
+    /// every ask `Stale` (it says nothing of the root): no hold, no hang; the
+    /// op ends in doubt as before.
+    #[test]
+    fn under_ack_s3_a_live_holder_that_answers_stale_does_not_hold_the_roots_op() {
+        let (mut h, d1, gen) = sticky_root();
+        h.core.cfg.ack_s3 = true;
+        peers(&mut h, Some(true));
+        // (The unit harness does not renew the grant: it is kept alive by hand.)
+        h.core.dw.set_until_for_tests(gen, WaitMs(i64::MAX / 4));
+        let mut rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+        let stale = (
+            MutateOutcome::Stale {
+                gen,
+                why: constellation_meta::StaleWhy::Expired,
+            },
+            gen,
+        );
+        for step in 1..=150u64 {
+            h.hold(2, None);
+            rig.run(&mut h, step * 4_000, &mut |_| None, &mut |_| {
+                Some(stale.clone())
+            });
+            if rig.told.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(rig.told, Some((ClientReply::InDoubt, _))),
+            "the application was told {:?}",
+            rig.told
+        );
+        assert_eq!(h.core.stats.unsettled_held_for_holder_commit, 0);
+    }
+
+    /// s3hold (review S4, user decision), `ack=s3`: the root's own op parked
+    /// for a holder that is not linked is the cut itself: it holds as a
+    /// remote requester does on `HolderUnreachable`, however long. Once the
+    /// holder links, it is asked (the park is replaced by a settle to it) and
+    /// only its answers hold from then on: `Held` until its outcome.
+    #[test]
+    fn under_ack_s3_a_roots_parked_op_for_an_unlinked_holder_is_held_until_it_links() {
+        let (mut h, d1, gen) = sticky_root();
+        h.core.cfg.ack_s3 = true;
+        h.core.dw.set_until_for_tests(gen, WaitMs(i64::MAX / 4));
+        let mut rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+        let mut holder = |at: u64| {
+            Some(if at < 90_000 {
+                (MutateOutcome::held(1_000), gen)
+            } else {
+                (MutateOutcome::Errno(Code::Exists), gen)
+            })
+        };
+        // Unlinked: nothing can answer, and the op is held for a minute.
+        for step in 1..=15u64 {
+            h.hold(2, None);
+            rig.run(&mut h, step * 4_000, &mut |_| None, &mut holder);
+        }
+        assert!(rig.told.is_none(), "told early: {:?}", rig.told);
+        assert_eq!(h.core.stats.unsettled_held_for_holder_commit, 1);
+        // The link comes up: the holder is asked and answers.
+        peers(&mut h, Some(true));
+        for step in 16..=150u64 {
+            h.hold(2, None);
+            rig.run(&mut h, step * 4_000, &mut |_| None, &mut holder);
+            if rig.told.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 90_000
+            ),
+            "the application was told {:?}",
+            rig.told
+        );
+    }
+
+    /// s3hold (review S4), `ack=s3`: a live park with a linked holder never
+    /// holds: the holder is linked but silent, and the op ends in doubt at
+    /// its deadline as before (the silence window).
+    #[test]
+    fn under_ack_s3_a_roots_parked_op_for_a_silent_linked_holder_ends_by_silence() {
+        let (mut h, d1, gen) = sticky_root();
+        h.core.cfg.ack_s3 = true;
+        peers(&mut h, Some(true));
+        h.core.dw.set_until_for_tests(gen, WaitMs(i64::MAX / 4));
+        let a = h.core.dl_t().client_deadline;
+        let mut rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+        for step in 1..=150u64 {
+            h.hold(2, None);
+            rig.run(&mut h, step * 4_000, &mut |_| None, &mut |_| None);
+            if rig.told.is_some() {
+                break;
+            }
+        }
+        assert!(
+            matches!(rig.told, Some((ClientReply::InDoubt, at)) if at <= a + 2_000),
+            "the application was told {:?}",
+            rig.told
+        );
+        assert_eq!(h.core.stats.unsettled_held_for_holder_commit, 0);
+    }
+
+    /// s3hold (review M1), `ack=s3`: the root's own settle is asked of its
+    /// live holder at every route, also once the silent forwards spent every
+    /// attempt (they spend them, `retry_or_lease`): the holder is silent
+    /// until its attempts are spent, then answers `Held` to every other ask
+    /// and its outcome at the end. Fails without the redirect's bypass of the
+    /// attempts: nothing asks the holder again and the op ends in doubt.
+    #[test]
+    fn under_ack_s3_the_roots_asks_of_its_holder_go_on_after_its_attempts_are_spent() {
+        let (mut h, d1, gen) = sticky_root();
+        h.core.cfg.ack_s3 = true;
+        peers(&mut h, Some(true));
+        h.core.dw.set_until_for_tests(gen, WaitMs(i64::MAX / 4));
+        let mut rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+        {
+            let c = h.core.clients.get_mut(&rig.rid).expect("the op is parked");
+            c.touched_gen = gen;
+            c.ns_open_sends = 1;
+        }
+        let a = h.core.dl_t().client_deadline;
+        let mut asks = 0u64;
+        let mut holder = |at: u64| {
+            asks += 1;
+            if at < 18_000 {
+                None
+            } else if at >= 60_000 {
+                Some((MutateOutcome::Errno(Code::Exists), gen))
+            } else if asks.is_multiple_of(2) {
+                Some((MutateOutcome::held(1_000), gen))
+            } else {
+                None
+            }
+        };
+        for step in 1..=150u64 {
+            h.hold(2, None);
+            rig.run(&mut h, step * 4_000, &mut |_| None, &mut holder);
+            if rig.told.is_some() {
+                break;
+            }
+        }
+        assert!(a < 60_000);
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
+            ),
+            "the application was told {:?}",
+            rig.told
+        );
+    }
+
+    /// s3hold (review S2), `ack=s3`: only the reply to a counted send lowers
+    /// `ns_open_sends`: a `Fenced` or `Stale` to a send that was not counted
+    /// (a routed-0 one) leaves the count of an earlier send that may have run.
+    #[test]
+    fn a_refusal_to_an_uncounted_send_leaves_the_open_sends() {
+        let (mut h, d1, _gen) = sticky_root();
+        let rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+        let c = h.core.clients.get_mut(&rig.rid).expect("the op is parked");
+        c.ns_open_sends = 1;
+        c.ns_counted_req = Some(OpId(7));
+        c.close_open_send(OpId(8));
+        assert_eq!(c.ns_open_sends, 1);
+        c.close_open_send(OpId(7));
+        assert_eq!(c.ns_open_sends, 0);
+        c.close_open_send(OpId(7));
+        assert_eq!(c.ns_open_sends, 0);
+    }
+
+    /// s3hold (review M5), `ack=s3`: the hold applies to a client's settle
+    /// that the log does not answer: a replay's op (no client to tell) and a
+    /// rid whose outcome an applied segment carries are not held.
+    #[test]
+    fn the_hold_skips_replays_and_rids_the_log_answers() {
+        let (mut h, d1, _gen) = sticky_root();
+        h.core.cfg.ack_s3 = true;
+        let mut held = Vec::new();
+        for seq in 1..=3 {
+            let rig = super::echo_holes::Rig::start(&mut h, d1, seq, true);
+            let wait = h.clk().wait;
+            let c = h.core.clients.get_mut(&rig.rid).expect("the op is parked");
+            c.settle = true;
+            c.ns_open_sends = 1;
+            c.undecided_at = Some(wait);
+            held.push(rig.rid);
+        }
+        let now = h.clk();
+        // 1: the control.
+        assert!(h.core.holder_commit_hold(now, held[0], &h.meta).is_some());
+        // 2: a replay's op.
+        h.core.clients.get_mut(&held[1]).unwrap().origin = crate::core::client::Origin::Replay {
+            queue_seq: 1,
+            deps: Default::default(),
+        };
+        assert!(h.core.holder_commit_hold(now, held[1], &h.meta).is_none());
+        // 3: the log carries the rid's outcome.
+        h.meta
+            .apply_segment_rows(
+                2,
+                2,
+                0,
+                &[],
+                &[],
+                &[LogRecord::Refused {
+                    rid: held[2],
+                    code: Code::ReadOnly,
+                }],
+                &constellation_meta::TouchSet::default(),
+            )
+            .unwrap();
+        assert!(h.core.holder_commit_hold(now, held[2], &h.meta).is_none());
+        assert!(h.core.holder_commit_hold(now, held[0], &h.meta).is_some());
+    }
+
     /// The knob `root_ignores_touched` is main's rule: refused for good
     /// whatever the rid touched.
     #[test]
@@ -108775,17 +109044,17 @@ mod echo_holes {
     /// the first send to the holder (generation 7); every later send to the
     /// root, and every send to the holder, is answered by the script at the
     /// elapsed time (`None`: dropped, as a cut or a parked answer).
-    struct Rig {
-        rid: Rid,
+    pub(super) struct Rig {
+        pub(super) rid: Rid,
         start: u64,
         pending: BTreeMap<TimerId, u64>,
         queue: VecDeque<Vec<Action>>,
         redirected: bool,
         /// What the application was told, and when (ms since the start).
-        told: Option<(ClientReply, u64)>,
+        pub(super) told: Option<(ClientReply, u64)>,
     }
 
-    type Script<'a> = &'a mut dyn FnMut(u64) -> Option<(MutateOutcome, u64)>;
+    pub(super) type Script<'a> = &'a mut dyn FnMut(u64) -> Option<(MutateOutcome, u64)>;
 
     fn peer_answer(from: NodeId, req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
         Event::Peer {
@@ -108807,7 +109076,7 @@ mod echo_holes {
 
     impl Rig {
         /// Submits the requester's op `seq` (a create in `/d1`).
-        fn start(r: &mut Harness, d1: Ino, seq: u64) -> Rig {
+        pub(super) fn start(r: &mut Harness, d1: Ino, seq: u64, in_doubt: bool) -> Rig {
             let rid = r.rid(seq);
             let op = MutateOp::Create {
                 parent: d1,
@@ -108819,11 +109088,21 @@ mod echo_holes {
             };
             let start = r.now.0 as u64;
             let mut queue = VecDeque::new();
-            queue.push_back(r.step(Event::Submit {
-                policy: Policy::Client,
-                rid,
-                op,
-                tag: Default::default(),
+            let (policy, tag) = (Policy::Client, Default::default());
+            queue.push_back(r.step(if in_doubt {
+                Event::SubmitInDoubt {
+                    rid,
+                    op,
+                    policy,
+                    tag,
+                }
+            } else {
+                Event::Submit {
+                    rid,
+                    op,
+                    policy,
+                    tag,
+                }
             }));
             Rig {
                 rid,
@@ -108841,7 +109120,13 @@ mod echo_holes {
 
         /// Runs until the application is told, or `until` ms have passed
         /// since the start (the clock is then at `until`).
-        fn run(&mut self, r: &mut Harness, until: u64, root: Script<'_>, holder: Script<'_>) {
+        pub(super) fn run(
+            &mut self,
+            r: &mut Harness,
+            until: u64,
+            root: Script<'_>,
+            holder: Script<'_>,
+        ) {
             for _ in 0..50_000 {
                 while let Some(out) = self.queue.pop_front() {
                     for a in &out {
@@ -108874,7 +109159,8 @@ mod echo_holes {
                             _ => None,
                         };
                         if let Some((outcome, gen)) = answer {
-                            self.queue.push_back(r.step(peer_answer(to, *req, outcome, gen)));
+                            self.queue
+                                .push_back(r.step(peer_answer(to, *req, outcome, gen)));
                         }
                     }
                 }
@@ -108918,11 +109204,11 @@ mod echo_holes {
         )
     }
 
-    fn accepted_outcome() -> MutateOutcome {
-        MutateOutcome::Accepted {
-            epoch: 2,
-            records: Vec::new(),
-        }
+    /// The root's outcome of the rid once the holder's row has reached it (a
+    /// refusal: an `Accepted` without records waits for the log, which this
+    /// rig does not model).
+    fn final_outcome() -> MutateOutcome {
+        MutateOutcome::Errno(Code::Exists)
     }
 
     const NEVER: u64 = 10 * 60 * 1_000;
@@ -108934,9 +109220,9 @@ mod echo_holes {
         ack_s3: bool,
         then: (MutateOutcome, u64),
         accept_at: u64,
-    ) -> Option<(ClientReply, u64)> {
+    ) -> (Option<(ClientReply, u64)>, u64) {
         let (mut r, d1, a, w) = s3hold_requester(ack_s3);
-        let mut rig = Rig::start(&mut r, d1, 1);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
         let settling = a - w + 500;
         let mut root = move |at: u64| {
             Some(if at < settling {
@@ -108944,11 +109230,11 @@ mod echo_holes {
             } else if at < accept_at {
                 then.clone()
             } else {
-                (accepted_outcome(), 0)
+                (final_outcome(), 0)
             })
         };
         rig.run(&mut r, NEVER, &mut root, &mut |_| None);
-        rig.told
+        (rig.told, r.core.stats.unsettled_held_for_holder_commit)
     }
 
     /// s3hold (Q-S3-INBOX-LATE), `ack=s3`: the holder's answer waits for the
@@ -108959,25 +109245,27 @@ mod echo_holes {
     /// Fails on the parent: `InDoubt` at the window.
     #[test]
     fn under_ack_s3_a_holder_unreachable_root_does_not_end_the_op_in_doubt() {
-        let told = run_hold(true, unreachable_outcome(), 300_000);
+        let (told, held) = run_hold(true, unreachable_outcome(), 300_000);
         assert!(
             matches!(
                 told,
-                Some((ClientReply::Outcome(MutateOutcome::Accepted { .. }), at)) if at >= 300_000
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 300_000
             ),
             "the requester was told {told:?}"
         );
+        assert_eq!(held, 1, "the hold was not counted once");
     }
 
     /// s3hold control: without `ack=s3` the same root answers end the op in
     /// doubt at the window (the holder may answer without the archive).
     #[test]
     fn without_ack_s3_a_holder_unreachable_root_ends_the_op_in_doubt_at_the_window() {
-        let told = run_hold(false, unreachable_outcome(), 300_000);
+        let (told, held) = run_hold(false, unreachable_outcome(), 300_000);
         assert!(
             matches!(told, Some((ClientReply::InDoubt, at)) if at < 300_000),
             "the requester was told {told:?}"
         );
+        assert_eq!(held, 0, "the control held an op");
     }
 
     /// s3hold (review M1), `ack=s3`: after `HolderUnreachable` the root says
@@ -108992,11 +109280,11 @@ mod echo_holes {
             ("busy", (MutateOutcome::Busy, 0)),
             ("not-holder", (MutateOutcome::NotHolder { holder: 3 }, 7)),
         ] {
-            let told = run_hold(true, then, 60_000);
+            let (told, _) = run_hold(true, then, 60_000);
             assert!(
                 matches!(
                     told,
-                    Some((ClientReply::Outcome(MutateOutcome::Accepted { .. }), at)) if at >= 60_000
+                    Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
                 ),
                 "{name}: the requester was told {told:?}"
             );
@@ -109010,7 +109298,7 @@ mod echo_holes {
     #[test]
     fn under_ack_s3_a_hold_whose_attempts_are_spent_still_asks_the_root() {
         let (mut r, d1, a, w) = s3hold_requester(true);
-        let mut rig = Rig::start(&mut r, d1, 1);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
         let rid = rig.rid;
         let settling = a - w + 500;
         let mut root = move |at: u64| {
@@ -109019,7 +109307,7 @@ mod echo_holes {
             } else if at < 60_000 {
                 (MutateOutcome::NotHolder { holder: 3 }, 7)
             } else {
-                (accepted_outcome(), 0)
+                (final_outcome(), 0)
             })
         };
         rig.run(&mut r, settling + 200, &mut root, &mut |_| None);
@@ -109033,7 +109321,7 @@ mod echo_holes {
         assert!(
             matches!(
                 rig.told,
-                Some((ClientReply::Outcome(MutateOutcome::Accepted { .. }), at)) if at >= 60_000
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
             ),
             "the requester was told {:?}",
             rig.told
@@ -109046,7 +109334,7 @@ mod echo_holes {
     #[test]
     fn under_ack_s3_finish_in_doubt_called_twice_inside_the_hold_tells_nothing() {
         let (mut r, d1, a, w) = s3hold_requester(true);
-        let mut rig = Rig::start(&mut r, d1, 1);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
         let rid = rig.rid;
         let settling = a - w + 500;
         let mut root = |_: u64| Some(unreachable_outcome());
@@ -109066,7 +109354,10 @@ mod echo_holes {
                 )),
                 "call {call} told the application in doubt: {out:?}"
             );
-            assert!(r.core.clients.contains_key(&rid), "call {call} ended the op");
+            assert!(
+                r.core.clients.contains_key(&rid),
+                "call {call} ended the op"
+            );
         }
     }
 
@@ -109077,14 +109368,25 @@ mod echo_holes {
     #[test]
     fn under_ack_s3_the_hold_ends_one_window_after_the_roots_last_answer() {
         let (mut r, d1, a, w) = s3hold_requester(true);
-        let mut rig = Rig::start(&mut r, d1, 1);
-        let last = a - w + 2_500;
-        let mut root = move |at: u64| (at <= last).then(unreachable_outcome);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let last_ask = a - w + 2_500;
+        let last = std::cell::Cell::new(0);
+        let mut root = |at: u64| {
+            (at <= last_ask).then(|| {
+                last.set(at);
+                unreachable_outcome()
+            })
+        };
         rig.run(&mut r, NEVER, &mut root, &mut |_| None);
+        let last = last.get();
+        assert!(last > a - w, "the root answered no settle ask");
         let Some((ClientReply::InDoubt, at)) = rig.told.clone() else {
             panic!("the requester was told {:?}", rig.told);
         };
-        assert!(at >= last + w, "told at {at}, the last answer at {last}, window {w}");
+        assert!(
+            at >= last + w,
+            "told at {at}, the last answer at {last}, window {w}"
+        );
         assert_eq!(r.core.stats.unsettled_nonstealable_holder, 1);
     }
 
@@ -109095,7 +109397,7 @@ mod echo_holes {
     #[test]
     fn under_ack_s3_the_roots_final_refusal_after_the_unreachable_ends_the_hold() {
         let (mut r, d1, a, _) = s3hold_requester(true);
-        let mut rig = Rig::start(&mut r, d1, 1);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
         let refuse_at = a + 5_000;
         let mut root = move |at: u64| {
             Some(if at < refuse_at {
@@ -109113,6 +109415,176 @@ mod echo_holes {
             "the requester was told {:?}",
             rig.told
         );
+    }
+
+    /// s3hold (review M2), `ack=s3`: the settle's attempts are spent and the
+    /// root answers `Busy` to every ask: the held op keeps asking at the
+    /// backoff cadence and spends none, until the root's outcome. Fails on
+    /// the previous version: the lease path asks once a window, and one lost
+    /// reply ends the hold with the root alive.
+    #[test]
+    fn under_ack_s3_a_held_op_keeps_asking_a_busy_root_without_spending_attempts() {
+        let (mut r, d1, a, w) = s3hold_requester(true);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let rid = rig.rid;
+        let settling = a - w + 500;
+        let mut root = move |at: u64| {
+            Some(if at < settling {
+                unreachable_outcome()
+            } else if at < 60_000 {
+                (MutateOutcome::Busy, 0)
+            } else {
+                (final_outcome(), 0)
+            })
+        };
+        rig.run(&mut r, settling + 200, &mut root, &mut |_| None);
+        let retries = r.core.cfg.forward_retries;
+        r.core
+            .clients
+            .get_mut(&rid)
+            .expect("the op is still running")
+            .attempts = retries;
+        rig.run(&mut r, NEVER, &mut root, &mut |_| None);
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
+            ),
+            "the requester was told {:?}",
+            rig.told
+        );
+    }
+
+    /// s3hold (review M2), `ack=s3`: one lost ask does not end the hold.
+    #[test]
+    fn under_ack_s3_one_lost_reply_does_not_end_the_hold() {
+        let (mut r, d1, a, w) = s3hold_requester(true);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let settling = a - w + 500;
+        let lost = std::cell::Cell::new(false);
+        let mut root = |at: u64| {
+            if at < settling {
+                Some(unreachable_outcome())
+            } else if !lost.replace(true) {
+                None
+            } else if at < 60_000 {
+                Some((MutateOutcome::Busy, 0))
+            } else {
+                Some((final_outcome(), 0))
+            }
+        };
+        rig.run(&mut r, NEVER, &mut root, &mut |_| None);
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
+            ),
+            "the requester was told {:?}",
+            rig.told
+        );
+    }
+
+    /// s3hold (review M2), `ack=s3`: before a silence-ended `EIO` a root
+    /// still reached is asked once more, and the end waits one forward
+    /// timeout: the root, silent for a whole window, answers that last ask.
+    /// Fails on the previous version: told in doubt at the window's end.
+    #[test]
+    fn under_ack_s3_a_root_still_reached_gets_a_last_ask_before_the_silence_ends_the_hold() {
+        let (mut r, d1, a, w) = s3hold_requester(true);
+        // The root's link is up.
+        let now = WaitMs(r.now.0);
+        r.step(Event::Peers {
+            registry_complete: true,
+            links: vec![crate::event::PeerLink {
+                node: 1,
+                connected: true,
+                last_seen: Some(now),
+                rtt_ms: Some(1),
+                since: Some(now),
+            }],
+            lapses: 0,
+        });
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let last = a - w;
+        let mut root = move |at: u64| {
+            Some(if at <= last {
+                unreachable_outcome()
+            } else if at < last + w {
+                return None;
+            } else {
+                (final_outcome(), 0)
+            })
+        };
+        rig.run(&mut r, NEVER, &mut root, &mut |_| None);
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), _))
+            ),
+            "the requester was told {:?}",
+            rig.told
+        );
+        assert_eq!(r.core.stats.unsettled_hold_final_asks, 1);
+    }
+
+    /// s3hold (review S1), `ack=s3`: a `Held` that says the row is held
+    /// behind a lost chunk (and does not say its hold ends) does not hold the
+    /// op: ADR-58 C5's labelled end stands.
+    #[test]
+    fn under_ack_s3_a_lost_chunk_held_does_not_refresh_the_hold() {
+        let (mut r, d1, a, w) = s3hold_requester(true);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let settling = a - w + 500;
+        let mut root = move |at: u64| {
+            Some(if at < settling {
+                unreachable_outcome()
+            } else {
+                (
+                    MutateOutcome::Held {
+                        retry_ms: 1_000,
+                        outwait_ms: None,
+                        lost_chunk: true,
+                        releasing: false,
+                        yours: false,
+                    },
+                    0,
+                )
+            })
+        };
+        rig.run(&mut r, NEVER, &mut root, &mut |_| None);
+        assert!(
+            matches!(rig.told, Some((ClientReply::InDoubt, at)) if at <= a + w),
+            "the requester was told {:?}",
+            rig.told
+        );
+    }
+
+    /// s3hold liveness control (review M4), `ack=s3`: the holder answers
+    /// every forward `Stale` (it ran none: nothing was journaled), then the
+    /// root answers the settle `HolderUnreachable`. Nothing may have run
+    /// there, so the op ends in doubt at the normal deadline and the hold
+    /// never counts.
+    #[test]
+    fn under_ack_s3_forwards_the_holder_refused_stale_do_not_hold_the_op() {
+        let (mut r, d1, a, _) = s3hold_requester(true);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let mut root = |_: u64| Some(unreachable_outcome());
+        let mut holder = |_: u64| {
+            Some((
+                MutateOutcome::Stale {
+                    gen: 7,
+                    why: constellation_meta::StaleWhy::Expired,
+                },
+                7,
+            ))
+        };
+        rig.run(&mut r, NEVER, &mut root, &mut holder);
+        assert!(
+            matches!(rig.told, Some((ClientReply::InDoubt, at)) if at <= a),
+            "the requester was told {:?}",
+            rig.told
+        );
+        assert_eq!(r.core.stats.unsettled_held_for_holder_commit, 0);
     }
 
     /// The held sends that are forwards to run (not settles), routed by
