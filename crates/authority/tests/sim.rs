@@ -26445,6 +26445,49 @@ fn s4_suspend_under_ack_s3_does_not_land_after_the_requesters_later_ops() {
     }
 }
 
+/// s3hold (Q-S3-INBOX-LATE): under `ack=s3` a non-stealable holder H parks its
+/// answer to a peer's forward until the root has archived the row. When H is cut
+/// from the root past the requester's deadline and settle window, the root
+/// answers the settle `HolderUnreachable` and the requester told `EIO`; the row
+/// lands once the cut heals. I4 `unacked_fails_never_lands_late` must hold: the
+/// requester keeps asking the root while the root says the holder is
+/// unreachable, and gets the row's outcome. Cell
+/// `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` under slow lease reads
+/// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`); seeds 1283, 1781, 3116 and 1563
+/// fail on the parent with that late landing.
+#[test]
+fn s3ack_holder_cut_from_the_root_does_not_land_after_the_eio() {
+    for seed in [1283, 1781, 3116, 1563] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
+        };
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(
+            report.late_landings, 0,
+            "seed {seed}: a row landed after its requester was told EIO"
+        );
+        assert_eq!(
+            report.unsettled_nonstealable_holder, 0,
+            "seed {seed}: a requester was told EIO for an op the holder ran, not an outcome"
+        );
+    }
+}
+
+/// s3hold control: the same cell and seeds without `s3ack` pass (under
+/// `ack=local` the non-stealable holder answers at once).
+#[test]
+fn s3hold_control_the_same_cell_without_s3ack_does_not_land_late() {
+    for seed in [1283, 1781] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
+        };
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0, "seed {seed}");
+    }
+}
+
 /// s4fence: a forward parked at the sticky holder before it is suspended is
 /// not run when the park is released after the wake (`sticky-s4-suspend+unsettled`
 /// under slow lease reads, seeds 1602 and 1695: the requester's settle was

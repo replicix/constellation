@@ -108770,6 +108770,144 @@ mod echo_holes {
         (told, held)
     }
 
+    /// Runs the requester's op `seq` (a create in `/d1`) against a root that
+    /// redirects the first send to the holder (generation 7, sends to it are
+    /// held in flight) and answers every later send `HolderUnreachable` until
+    /// `accept_after_ms` of the harness's time have passed, then `Accepted`.
+    /// Returns what the application was told before the root's first
+    /// `Accepted`, and after it.
+    fn run_root_accepts_late(
+        r: &mut Harness,
+        d1: Ino,
+        seq: u64,
+        accept_after_ms: u64,
+    ) -> (Option<ClientReply>, Option<ClientReply>) {
+        let rid = r.rid(seq);
+        let op = MutateOp::Create {
+            parent: d1,
+            name: format!("f{seq}"),
+            ino: r.meta.allocate_ino(d1).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let start = r.now.0 as u64;
+        let mut queue = VecDeque::new();
+        queue.push_back(r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        }));
+        let mut pending: BTreeMap<TimerId, u64> = BTreeMap::new();
+        let mut redirected = false;
+        let (mut before, mut after) = (None, None);
+        let mut accepted = false;
+        for _ in 0..20_000 {
+            while let Some(out) = queue.pop_front() {
+                for a in &out {
+                    match a {
+                        Action::SetTimer { id, after_ms, .. } => {
+                            pending.insert(*id, r.now.0 as u64 + after_ms);
+                        }
+                        Action::CancelTimer { id } => {
+                            pending.remove(id);
+                        }
+                        Action::Reply { rid: x, reply, .. } if *x == rid => {
+                            let slot = if accepted { &mut after } else { &mut before };
+                            slot.get_or_insert_with(|| reply.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                for (to, m) in sends(&out) {
+                    let PeerMsg::MutateRequest { req, .. } = m else {
+                        continue;
+                    };
+                    if to != 1 {
+                        continue;
+                    }
+                    let answer = if !redirected {
+                        redirected = true;
+                        root_answer(*req, MutateOutcome::NotHolder { holder: 3 }, 7)
+                    } else if (r.now.0 as u64).saturating_sub(start) >= accept_after_ms {
+                        accepted = true;
+                        root_answer(*req, accepted_outcome(), 0)
+                    } else {
+                        root_answer(
+                            *req,
+                            MutateOutcome::HolderUnreachable {
+                                gen: 7,
+                                retry_ms: 1_000,
+                            },
+                            0,
+                        )
+                    };
+                    queue.push_back(r.step(answer));
+                }
+            }
+            if before.is_some() || after.is_some() {
+                break;
+            }
+            let Some((&id, &due)) = pending.iter().min_by_key(|(_, due)| **due) else {
+                break;
+            };
+            pending.remove(&id);
+            let now = r.now.0 as u64;
+            r.advance(due.saturating_sub(now));
+            queue.push_back(r.step(Event::Timer { id }));
+        }
+        (before, after)
+    }
+
+    fn accepted_outcome() -> MutateOutcome {
+        MutateOutcome::Accepted {
+            epoch: 2,
+            records: Vec::new(),
+        }
+    }
+
+    /// s3hold (Q-S3-INBOX-LATE), `ack=s3`: the holder's answer waits for the
+    /// archive, so a root that answers the settle `HolderUnreachable` is alive
+    /// and has not decided: the requester does not end the op in doubt at the
+    /// settle window (the row may land when the holder reaches the root), and
+    /// tells its application the root's outcome once the root answers it.
+    /// Fails on the parent: `InDoubt` at the window.
+    #[test]
+    fn under_ack_s3_a_holder_unreachable_root_does_not_end_the_op_in_doubt() {
+        let (h, d1) = designee();
+        drop(h);
+        let mut r = requester(d1);
+        r.core.cfg.ack_s3 = true;
+        let (before, after) = run_root_accepts_late(&mut r, d1, 1, 300_000);
+        assert!(
+            before.is_none(),
+            "the requester answered {before:?} while the root still held the op"
+        );
+        assert!(
+            matches!(
+                after,
+                Some(ClientReply::Outcome(MutateOutcome::Accepted { .. }))
+            ),
+            "the root's outcome was not told: {after:?}"
+        );
+    }
+
+    /// s3hold control: without `ack=s3` the same root answers end the op in
+    /// doubt at the window (the holder may answer without the archive).
+    #[test]
+    fn without_ack_s3_a_holder_unreachable_root_ends_the_op_in_doubt_at_the_window() {
+        let (h, d1) = designee();
+        drop(h);
+        let mut r = requester(d1);
+        r.core.cfg.ack_s3 = false;
+        let (before, _) = run_root_accepts_late(&mut r, d1, 1, 300_000);
+        assert!(
+            matches!(before, Some(ClientReply::InDoubt)),
+            "the requester was told {before:?}"
+        );
+    }
+
     /// The held sends that are forwards to run (not settles), routed by
     /// generation 7; at least one.
     fn held_forwards(held: Vec<PeerMsg>) -> Vec<PeerMsg> {
