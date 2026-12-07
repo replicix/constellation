@@ -8027,7 +8027,8 @@ and its acquisition run as before (no extra lease reads or acquire jobs).
   could answer for 190 ms, and the settle ended with an unsettled EIO. The base
   has the class on 5 of seeds 0..1,499 of that configuration, this tree on 2.
 - *Class B*: a root in a takeover gate answers a settle `Busy` for the whole
-  window (Q-SETTLE-GATE-BUSY). *Class C*: a delegate's archive-wait `Held`
+  window (Q-SETTLE-GATE-BUSY; closed by
+  [ADR-79](#adr-79-a-takeover-gate-holds-a-settle-it-cannot-answer-yet)). *Class C*: a delegate's archive-wait `Held`
   outlasts the window under `ack=s3`.
 - ADR-77's retry arm still sends without a `reaches` check, and
   `note_undecided` counts a non-sequencer peer's `NotHolder` for the frozen
@@ -8036,3 +8037,166 @@ and its acquisition run as before (no extra lease reads or acquire jobs).
 See: `crates/authority/src/core/client.rs` (`on_settle_ask`, `arm_settle_ask`,
 `settle_ask_next`, `settle_probe_to`, `settle_final_ask_general`,
 `on_mutate_reply`'s probe arm), `crates/authority/src/core/qsla_tests.rs`.
+
+## ADR-79: A takeover gate holds a settle it cannot answer yet
+
+**Status**: decided by the maintainer on 2026-12-07 (option 1 of the
+`Q-SETTLE-GATE-BUSY` diagnosis; option 2, counting such a root as no
+sequencer in the oracle, was rejected as a relaxation). Takes over the
+"Class B" item that
+[ADR-78](#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes)
+left out.
+
+**Context**: a root that took the lease over keeps its view closed in its
+takeover gate until the read-delegation quarantine has passed
+(`complete_gate`: the marker, the tail, then `ack_floor(false, delegations)`
+= T + R + 2m + H: 14.5 s at the defaults, 13 s in the sim, then the inbox
+drain). A settle it could not answer there (`gate_settle` is `None`: keys
+under another node's generation that the gate cannot serve yet, the
+designee's own settle, a cross-subtree op needing a recall) was answered
+`Busy`. The requester spent its attempts, went to the lease path, and its
+window (30 s at the defaults, 3 s in the sim) could end before the gate
+opened: an unsettled `EIO` while a sequencer was reachable (I4). A gated root
+settling its own op ended it at its window the same way. On 5ab198b4 this was
+29 of the 30 failures of the three `unsettled+s3ack` cells at 2,000 seeds
+(all of `delegated-designated+unsettled+s3ack+part2-1_4000_12000`'s 11, 11
+and 7 in plain, idle and lr). Availability only: the gate executes and
+journals nothing for such a settle, and no row landed late.
+
+**Decision**:
+
+- The gate answers such a settle `Held` with its outwait (`MutateOutcome::
+  gate_held`, `Held { gate: true, outwait_ms: Some(left) }`, `left` = what is
+  left of the quarantine, 0 once it has passed or while the marker, tail or
+  drain run: an estimate). The plan's own hold (`GateSettle::Held`, the
+  gate's journal work not done) carries it too. The recall, re-adoption and
+  release-doubt holds keep their own answers and come first.
+- The requester holds its second deadline at `now + left + w`, never earlier
+  and never past its settle cap (`settle_outwait`, shared with the outwait of
+  plan 46 M1.2 step 13). Every answer rolls it again, so an unknown remainder
+  needs no constant. No attempt is spent, so the settle stays off the lease
+  path while it is held.
+- A gate's `Held` says nothing of who holds the lease: the requester does not
+  name the node holder from it (`name_holder`), and ADR-78's tick hears it as
+  it hears `Busy` (no adoption, no `ask_hint`: the rotation moves on), only
+  moving the deadline. A frozen-path probe (ADR-58 C2) hears it the same way. This holds
+  for a gate answering keys it owns too (`GateSettle::Held`), whose node
+  usually is the root: the requester's lock renewals then keep going to the
+  holder it had cached.
+  Other `Held` answers with an outwait (step 13's) heard by a probe are
+  unchanged.
+- A settle waiting on the lease (`WaitingLease`, `AcquireRetry`) whose
+  deadline has not had its one-shot claim extension (plan 43 C7b,
+  `on_client_deadline_timer`: this node's claim of the lease plus one acquire
+  retry) keeps it when a gate's outwait moves the deadline: the later of the
+  two at once if this node can claim later than the hold ends, else owed to
+  the moved deadline (`claim_owed`), which may fire after the wait has ended
+  where the extension would not apply, and cleared at that firing (taken
+  or forfeited). Capped by the settle cap both ways, also when the moved
+  deadline fires while the settle still waits on the lease (the plan 43 C7b
+  extension there is otherwise uncapped), and recorded in `settle_until`, so
+  a later move only lengthens it. Once; a claim the cap leaves no room for
+  moves nothing (`gate_outwait_claims_kept` counts the moves). Without it the move lost the
+  extension the parent took (`flex-tight+unsettled` seed 707,
+  `flex-tight-late-applied-shortcut+unsettled` seed 700, at lr).
+- A root in its own gate holds its own settle the same way at each second
+  deadline (`settles_held_for_own_gate`), after ADR-77's hold and before the
+  park aborts and C5b's local route: an own row behind a lost chunk waits for
+  the gate too before its labelled end.
+- One predicate decides both (`Core::gate_settle_outwait`): a gate that is not
+  fence-only (Brehold: only an epoch's close or a re-claim ends one), a held
+  lease, not lost, not releasing, and inside its term (`holds_unexpired`).
+  Otherwise `Busy` as before. An epoch hold's tenure (`lease.held` `None`)
+  keeps answering `Busy`.
+- Both ack modes: the gate and its fenced answer do not depend on it.
+
+**A deposed gated root that does not know it yet** (a fast takeover by a
+peer while it was silent, its gate still standing) passes the predicate and
+holds settles that reach it. It executes and journals nothing, so this is not
+an integrity question. It is bounded:
+
+- it stops at the first of: learning the loss (its renewal CAS fails, or a
+  lease read or the new root's frames name another holder: `lost`), and its
+  own term (`holds_unexpired`, at most one lease TTL after its last renewal);
+- meanwhile the requester does not cache it as holder and ADR-78's tick does
+  not pin it, so a requester that knows the new root asks it and is answered
+  (`gbusy_a_deposed_gated_root_does_not_capture_the_settle`). On the forward
+  path there is no rotation: the retry after a `Held` goes to the cached
+  holder, else to the node that answered (`held_by`), so a requester with no
+  cached holder, or one whose cache still names the deposed node, asks only
+  it until that node learns the loss or its term ends: up to one lease TTL
+  (60 s at the defaults) of the 69.5 s cap. The settle then ends by its last
+  gate `Held` and a window, plus one forward timeout
+  (`gbusy_a_deposed_gated_roots_term_bounds_the_capture`);
+- in seed 239 of the designated cell node 2 was deposed at 5,107 ms and knew
+  it at 5,981 ms (`the root lease is gone`); its gate at 12,432 ms is its next
+  tenure's (epoch 4, from 6,917 ms).
+
+**Bound**: the settle ends by its settle cap (`2w + H + T + max(2F, seal) +
+drt` from its start: 69.5 s at the defaults, 14.9 s in the sim), plus one
+forward timeout when it is on the lease path then (ADR-78's final ask, ADR-58
+C5's and the frozen grace are once-only and uncapped): 70 s and 15.3 s. A
+settle held in `Backoff` at the cap ends at the cap. Not past it: the gate
+hold is capped, unlike ADR-77's.
+
+**Consequences**:
+
+- A settle that reaches a gated root waits for the gate instead of its window:
+  at the defaults a gate that starts anywhere in a 30 s window ends by about
+  44.5 s plus its marker and drain time, under the cap; in the sim (window
+  3 s, floor 13 s) up to about 12 s more.
+- *A gate that cannot finish* (its marker or drain stuck, S3 away after the
+  claim) now holds every such settle, and the plan's own held settles, to the
+  cap (69.5 s) instead of the window (30 s), under both ack modes. The FUSE
+  request is held as long.
+- Messages: one ask per `recall_hold_ms` (250 ms) per settle while the gate
+  stands, each running `gate_settle`'s ownership lookups and
+  `gate_recall_on_demand` (54 to 78 asks per settle in the sim's replays), in
+  place of `Busy` retries at the backoff cadence.
+- ADR-77: `note_undecided` counts a gate's `Held` from the touched
+  generation's holder (a delegate that took the root over), where it skipped
+  that holder's `Busy`: such a hold is refreshed, and ADR-77's hold is
+  uncapped. The direction is a longer hold, never a shorter one.
+- Counters: `gate_settles_busy`, `gate_settles_held_outwait`,
+  `settles_held_for_own_gate`, `settles_in_doubt_at_cap`,
+  `gate_outwait_claims_kept` (`SWEEP-GBUSY`).
+
+**Not covered**:
+
+- *A gate that outlasts the cap*: `settle_cap_span` does not include
+  `ack_floor`. In the sim a gate that starts more than about 1.9 s into the
+  settle (window 3 s + floor 13 s > 14.9 s) still ends it unsettled at the cap.
+  The cap is a ceiling other bounds are built on (the lock doubt hold, D5,
+  D11, D11b), and an invariant `w + ack_floor <= settle_cap_span` fails on the
+  sim's own configuration. Measured by `settles_in_doubt_at_cap`.
+- *A rid that took effect at the gated root* (`gate_settles_held_executed`):
+  its plain `Held` lasts until the quarantine with no outwait, so the
+  requester's window can end first. Usually the requester's log answers it
+  (`settled_outcome`). A separate follow-up.
+- *An archive-wait `Held`* (seed 691 of
+  `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` at lr): the gate refused
+  the rid at once, but under `ack=s3` its answer waits for the archive and is
+  a plain `Held` past the window.
+- *Flex continuation epochs* (the `flex-tight*` configurations at lr): a
+  gated requester whose own-gate hold outlasts the window ADR-58 C2 excuses
+  for a settle that asked in a frozen epoch, and stops while its gate stands
+  but no longer passes the predicate (`flex-tight-late-applied-all+unsettled`
+  seed 309); a root that answers a plain `Held` from a fence-only gate, which
+  this rule excludes (seed 837 of `flex-tight-late-applied+unsettled`). Not
+  holding a settle that once asked in a frozen epoch (`frozen_since`) would
+  cure 309 but undo the own-gate hold for the designated cell's own settles,
+  which carry the same mark.
+- *A releasing root's `Busy`* (seed 917 of the `ack=local` sticky cell at lr):
+  excluded on purpose.
+
+**Numbers**: the 2,000-seed figures above (29 failures) are main's. The
+prototype (no fence-only or expiry guard, no shared helper, no probe arm, the
+gate's `Held` cached) took them to 0 on 2,000 seeds of the three `s3ack`
+cells; the landed tree did the same against a counter-only base. Its other
+sweep figures are in the landing report.
+
+See: `crates/authority/src/core/holder.rs` (`gate_settle_outwait`,
+`on_forward`'s fenced branch, `GateSettle::Held`),
+`crates/authority/src/core/client.rs` (`settle_outwait`, the probe arm, the
+own-gate rule in `client_deadline_until`), `crates/meta/src/mutate.rs`
+(`MutateOutcome::Held::gate`), `crates/authority/src/core/gbusy_tests.rs`.

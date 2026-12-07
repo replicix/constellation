@@ -625,8 +625,17 @@ impl Core {
                     // The marker, the tail's apply and the strand are still
                     // running: the requester retries without spending an
                     // attempt (a `Busy` would send it to the lease path).
+                    // ADR-79: with the gate's outwait, so its settle waits
+                    // for the gate (capped) and names no holder from it.
                     self.stats.gate_settles_held += 1;
-                    MutateOutcome::held(self.cfg.recall_hold_ms.max(50))
+                    let retry = self.cfg.recall_hold_ms.max(50);
+                    match self.gate_settle_outwait(now, replica) {
+                        Some(left) => {
+                            self.stats.gate_settles_held_outwait += 1;
+                            MutateOutcome::gate_held(retry, left)
+                        }
+                        None => MutateOutcome::held(retry),
+                    }
                 }
                 GateSettle::Redirect(holder, redirect_gen) => {
                     // Plan 46 M0.3 (S5, ADR-42): the key belongs to a live
@@ -713,6 +722,17 @@ impl Core {
                 // path, and its settle found no sequencer).
                 self.stats.release_unresolved_held += 1;
                 MutateOutcome::held(self.cfg.recall_hold_ms.max(50))
+            } else if let Some(left) = (settle && req != OpId(0))
+                .then(|| self.gate_settle_outwait(now, replica))
+                .flatten()
+            {
+                // ADR-79: a settle this gate does not answer (keys under
+                // another node's generation it cannot serve yet): held until
+                // the gate opens, under the requester's settle cap. A `Busy`
+                // spent its attempts and the window ended before the gate
+                // (`delegated-designated+unsettled+s3ack` seeds 1808, 644).
+                self.stats.gate_settles_held_outwait += 1;
+                MutateOutcome::gate_held(self.cfg.recall_hold_ms.max(50), left)
             } else {
                 if settle && self.lease.releasing && self.owed_settles.contains_key(&rid) {
                     // The hold did not keep the root open for this settle.
@@ -2227,6 +2247,38 @@ pub(crate) fn took_effect_here(replica: &dyn Replica, rid: Rid) -> bool {
 }
 
 impl Core {
+    /// ADR-79: whether this node's takeover gate holds a settle it cannot
+    /// answer yet, and for how long its known wait still runs (ms): the
+    /// read-delegation quarantine `complete_gate` waits for, 0 when that has
+    /// passed or the gate waits for its marker, tail or drain (the
+    /// requester's hold then rolls one window per answer, capped). An
+    /// estimate: a gate created drained waits for no quarantine.
+    ///
+    /// `None` (the gate answers `Busy` as before) without a gate, for a
+    /// fence-only gate (only an epoch's close or a re-claim ends it), without
+    /// a held lease (an epoch hold's tenure, a restarted root), for a lost or
+    /// releasing lease, and once the lease's term has run out
+    /// (`holds_unexpired`): a root deposed without knowing it stops holding
+    /// settles by its own term at the latest.
+    ///
+    /// The one predicate for a peer's settle (`on_forward`) and this node's
+    /// own (`client_deadline_until`).
+    pub(crate) fn gate_settle_outwait(&self, now: Now, replica: &dyn Replica) -> Option<u64> {
+        let gate = self.lease.gate.as_ref()?;
+        // (`holds_unexpired` is false without a held lease, for a lost one
+        // and for an epoch hold: `honour_until` reads the held body.)
+        if gate.fence_only || self.lease.releasing || !self.lease.holds_unexpired(now, &self.cfg) {
+            return None;
+        }
+        // (A quarantine already past leaves 0 ms.)
+        let left = replica
+            .read_delegations()
+            .quarantine_until()
+            .since(now.wait)
+            .max(0);
+        Some(u64::try_from(left).expect("clamped at 0"))
+    }
+
     /// Plan 46 M0.3 (S1): what this node's takeover gate does with a settle
     /// of an op on `op`'s keys, or `None` when the settle is not the gate's
     /// to answer (it takes the ordinary route: `Busy` while fenced).

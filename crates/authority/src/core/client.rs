@@ -2516,8 +2516,23 @@ impl Core {
             c.probe = None;
             if matches!(
                 outcome,
-                MutateOutcome::NotHolder { holder: 0 } | MutateOutcome::Busy
+                MutateOutcome::NotHolder { holder: 0 }
+                    | MutateOutcome::Busy
+                    | MutateOutcome::Held { gate: true, .. }
             ) {
+                // ADR-79: a takeover gate's `Held` is heard as a `Busy` is
+                // (no adoption, no hint: the rotation moves on), but its
+                // outwait holds the second deadline, capped.
+                if let MutateOutcome::Held {
+                    gate: true,
+                    outwait_ms: Some(d),
+                    ..
+                } = &outcome
+                {
+                    if self.settle_outwait(now, rid, *d, out) {
+                        self.stats.settles_extended_for_outwait += 1;
+                    }
+                }
                 self.note_p2p_result(now, from, true);
                 return;
             }
@@ -2603,9 +2618,13 @@ impl Core {
             && !late_adopted
             && !matches!(
                 outcome,
-                MutateOutcome::NotHolder { .. } | MutateOutcome::Busy
+                MutateOutcome::NotHolder { .. }
+                    | MutateOutcome::Busy
+                    | MutateOutcome::Held { gate: true, .. }
             )
         {
+            // (ADR-79: nor does a takeover gate's `Held`: the gated node may
+            // have been deposed without knowing it yet.)
             // (A late answer is old evidence of who holds the lease: not
             // cached, as a stale holder would take this node's lock renewals,
             // below.)
@@ -2986,16 +3005,8 @@ impl Core {
                 // deadline moves past it (never earlier), at most to the
                 // settle's cap.
                 if let Some(d) = outwait_ms {
-                    let window = self.dl_t().settle_window;
-                    let want = self
-                        .clients
-                        .get(&rid)
-                        .filter(|c| c.settle && c.settle_cap > WaitMs(0))
-                        .map(|c| now.wait.plus(d).plus(window).min(c.settle_cap));
-                    if let Some(want) = want {
-                        if self.extend_settle_deadline(rid, want, None, out) {
-                            self.stats.settles_extended_for_outwait += 1;
-                        }
+                    if self.settle_outwait(now, rid, d, out) {
+                        self.stats.settles_extended_for_outwait += 1;
                     }
                 }
                 // Plan 46 M0.2 review: a holder answering `Held` is alive
@@ -5401,23 +5412,42 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let waiting = self.clients.get(&rid).is_some_and(|c| {
-            matches!(c.phase, Phase::WaitingLease | Phase::AcquireRetry) && !c.deadline_extended
+        // ADR-79: a claim a gate's outwait owed to this deadline (it moved
+        // the deadline while the op waited on the lease) is taken whatever
+        // the phase now, and, waiting or not, never past the settle's cap.
+        let (take, capped) = self.clients.get(&rid).map_or((false, None), |c| {
+            let waiting = matches!(c.phase, Phase::WaitingLease | Phase::AcquireRetry);
+            let take = (waiting || c.claim_owed) && !c.deadline_extended;
+            (take, c.claim_owed.then_some(c.settle_cap))
         });
-        if waiting {
+        if take {
             if let Some(due) = self
                 .lease
                 .claim_due(&self.cfg)
                 .filter(|due| *due > now.wait)
             {
-                let until = due.plus(self.cfg.acquire_retry_max_ms);
-                let timer = self.set_timer_wait(until, Timer::ClientDeadline(rid), out);
-                let c = self.clients.get_mut(&rid).expect("present");
-                c.deadline = timer;
-                c.deadline_extended = true;
-                self.stats.client_deadlines_extended += 1;
-                return;
+                let claim = due.plus(self.cfg.acquire_retry_max_ms);
+                let until = capped.map_or(claim, |cap| claim.min(cap));
+                // (A claim the cap leaves no room for moves nothing.)
+                if until > now.wait {
+                    let timer = self.set_timer_wait(until, Timer::ClientDeadline(rid), out);
+                    let c = self.clients.get_mut(&rid).expect("present");
+                    c.deadline = timer;
+                    c.deadline_extended = true;
+                    if capped.is_some() {
+                        // (Recorded, so a later move only lengthens it.)
+                        c.settle_until = until;
+                        c.claim_owed = false;
+                        self.stats.gate_outwait_claims_kept += 1;
+                    }
+                    self.stats.client_deadlines_extended += 1;
+                    return;
+                }
             }
+        }
+        // (An owed claim is owed to one firing: taken above, or forfeited.)
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.claim_owed = false;
         }
         self.on_client_deadline(now, rid, replica, out);
     }
@@ -5611,6 +5641,26 @@ impl Core {
         // here, nor is the local park of such an op aborted below.
         if second && self.hold_for_holder_commit(now, rid, Some(now.wait), replica, out) {
             return;
+        }
+        // ADR-79: this node is the root in its takeover gate: its own settle
+        // waits for the gate to open as a peer's does (the gate's outwait
+        // and a window, capped; it rolls at each second deadline while the
+        // gate stands). Before the park aborts and C5b's local route below:
+        // an own row held behind a lost chunk waits for the gate too.
+        if second && settle_cap > WaitMs(0) && now.wait < settle_cap {
+            if let Some(left) = self.gate_settle_outwait(now, replica) {
+                if self.settled_outcome(rid, replica).is_none() {
+                    let at = now
+                        .wait
+                        .plus(left)
+                        .plus(self.dl_t().settle_window)
+                        .min(settle_cap);
+                    if self.extend_settle_deadline(rid, at, Some(now.wait), out) {
+                        self.stats.settles_held_for_own_gate += 1;
+                        return;
+                    }
+                }
+            }
         }
         // Phase 2b round 2: parked *before* executing (the root waits
         // for a delegation's recall, or this node, the op's delegate,
@@ -6261,6 +6311,55 @@ impl Core {
             .is_some_and(|c| c.settle && c.own_lost_chunk && !c.final_ask && !c.forward_grace)
             && !replica.rid_behind_lost_chunk(rid)
             && self.settled_outcome(rid, replica).is_none()
+    }
+
+    /// Plan 46 M1.2 step 13, ADR-79: a sequencer (or a takeover gate) holds
+    /// this settle for `d` ms more: its second deadline moves to `now + d +
+    /// w`, never earlier and never past its settle cap. Whether it moved.
+    ///
+    /// A settle waiting on the lease (`WaitingLease`, `AcquireRetry`) whose
+    /// deadline has not had its one-shot claim extension
+    /// (`on_client_deadline_timer`: to this node's claim of the lease and one
+    /// acquire retry) keeps it: the later of the two now, if this node can
+    /// claim later than the hold ends; else owed to the moved deadline
+    /// (`claim_owed`), which may fire after the wait has ended, where the
+    /// extension would not apply (`flex-tight+unsettled` seed 707 and
+    /// `flex-tight-late-applied-shortcut+unsettled` seed 700 at lr).
+    fn settle_outwait(&mut self, now: Now, rid: Rid, d: u64, out: &mut Vec<Action>) -> bool {
+        let window = self.dl_t().settle_window;
+        let Some(c) = self
+            .clients
+            .get(&rid)
+            .filter(|c| c.settle && c.settle_cap > WaitMs(0))
+        else {
+            return false;
+        };
+        let cap = c.settle_cap;
+        let waiting =
+            matches!(c.phase, Phase::WaitingLease | Phase::AcquireRetry) && !c.deadline_extended;
+        let held = now.wait.plus(d).plus(window).min(cap);
+        // The claim this node can make now, if it ends later than the hold:
+        // taken at once (the one-shot extension is spent).
+        let claim = waiting
+            .then(|| self.lease.claim_due(&self.cfg))
+            .flatten()
+            .filter(|due| *due > now.wait)
+            .map(|due| due.plus(self.cfg.acquire_retry_max_ms).min(cap))
+            .filter(|at| *at > held);
+        if !self.extend_settle_deadline(rid, claim.unwrap_or(held), None, out) {
+            return false;
+        }
+        if let Some(c) = self.clients.get_mut(&rid) {
+            if claim.is_some() {
+                c.deadline_extended = true;
+                c.claim_owed = false;
+                self.stats.client_deadlines_extended += 1;
+                self.stats.gate_outwait_claims_kept += 1;
+            } else if waiting {
+                c.claim_owed = true;
+            }
+        }
+        true
     }
 
     /// Move a settle's second deadline to `at` (the wait clock): cancels the

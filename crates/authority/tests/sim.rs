@@ -26299,10 +26299,13 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
 /// on the fix arm, 27 of 300 seeds).
 #[test]
 fn s4_root_restart_the_cut_row_reaches_the_returned_root_in_time() {
+    // (ADR-79: the gated root now holds seed 8's settle until it opens, so 8's
+    // control arm no longer fails; of seeds 0..1,499 the finder (control fails
+    // by the tag, fix arm clean) gives 164, 328, 364 and more.)
     s4_pin_with(
         "sticky-s4-root-restart",
         sticky_s4_root_restart_config,
-        8,
+        164,
         false,
     );
 }
@@ -26359,7 +26362,10 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // settle woken from the acquire waits) and 853 (a settle forwarded alive).)
     // (ADR-78: the settle's tick answers 746's settle before the cut wakes it;
     // of seeds 0..1,499 the finder gives 772, 816, 853, 980 and 1037 for its half.)
-    for seed in [772u64, 8, 853] {
+    // (ADR-79: a gated root holds a settle until it opens, which answers 8's and
+    // 853's in the control arm too; of seeds 0..1,499 the finder gives 364 (with
+    // 439, 475, 535, 689) for 8's half and 1037 for 853's.)
+    for seed in [772u64, 364, 1037] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             sticky_s4_root_restart_config,
@@ -26374,9 +26380,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
                 resumes > 0 && alive > 0,
                 "seed 772: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
-            8 => assert!(
+            364 => assert!(
                 phase > 0,
-                "seed 8: no settle woken from the acquire waits: the seed no longer exercises the path"
+                "seed 364: no settle woken from the acquire waits: the seed no longer exercises the path"
             ),
             _ => assert!(
                 alive > 0,
