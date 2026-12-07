@@ -4292,7 +4292,9 @@ and not bookkeeping at the requester or the root.
 - **A failed tombstone** (U1, option a): the client hears the unsettled `EIO`
   when the window ends, the answer is labelled `isolated-from-s3`
   (`settle_withdraw_failed`), and the tombstone is retried in the background
-  (six attempts). The op may still land.
+  (six attempts). The op may still land. A settle takes a forward's tombstone
+  over only while its PUT is outstanding
+  ([ADR-80](#adr-80-a-settle-takes-over-only-a-withdrawal-tombstone-that-is-in-flight)).
 - **The settle hold** (S3; *decided, not landed*: ADR-58 found `holder.rs`
   still answering a settle `Busy` when fenced and `NotHolder{0}` with no ship
   epoch, and no `settles_window_reset` stat; rules 1 and 2 and S4 are built
@@ -8200,3 +8202,42 @@ See: `crates/authority/src/core/holder.rs` (`gate_settle_outwait`,
 `crates/authority/src/core/client.rs` (`settle_outwait`, the probe arm, the
 own-gate rule in `client_deadline_until`), `crates/meta/src/mutate.rs`
 (`MutateOutcome::Held::gate`), `crates/authority/src/core/gbusy_tests.rs`.
+
+## ADR-80: A settle takes over only a withdrawal tombstone that is in flight
+
+**Status**: decided 2026-12-07. Corrects the implementation of
+[ADR-49](#adr-49-a-late-landing-is-bounded-by-what-the-executor-itself-can-see)
+("the tombstones run alongside the settle"); the decision itself is unchanged.
+
+**Context**: a settle that begins while a P2P forward is withdrawing the op's
+inbox batch takes the forward's tombstone over instead of writing a second
+one. It decided that a tombstone was in flight from the op's phase
+(`InboxWithdraw`). The failure arm of that tombstone's answer sends the op
+down the lease path in the same step, still in that phase; in an epoch that
+refuses writes (a continuation epoch) the lease path refuses at once and the
+settle begins there. It then took over a PUT whose answer had already been
+handled, wrote no tombstone, gave up at the end of its window
+(`settle_withdraw_failed`) and told the client an unsettled `EIO` while the
+batch was live. A takeover gate drained the batch seconds later and ran the
+op (`flex-tight-late-applied` seed 511 at lr, I4
+`unacked_fails_never_lands_late`). ADR-49's U1(a) accepts a landing after a
+tombstone that *failed* for a whole window with S3 cut; here none was written
+while S3 was reachable.
+
+**Decision**: "in flight" is a level fact. The requester records each
+withdrawal tombstone's PUT by rid and key when it is issued, and ends the
+record with that PUT's answer (whatever becomes of the client) or with the
+client. A settle takes over only a tombstone in that record, of its own rid.
+A settle that begins in the withdrawal's phase with nothing in flight leaves
+the phase and writes its own tombstones as any settle does: a freshness bound
+after its first deadline, the unsettled `EIO` waiting a window past the last
+acknowledgement. No trade-off: the change only writes the tombstone ADR-49
+requires. The in-doubt answer on this path can come up to one freshness bound
+later than before (the settle's first tombstone waits that bound; before, the
+adopted answer was given up a window after the settle began), within the
+existing settle bounds.
+
+See: `crates/authority/src/core/client.rs` (`settle_withdraw_first`,
+`issue_tombstone`), `crates/authority/src/core/inbox.rs`
+(`InboxState::tombstones_in_flight`, `on_inbox_withdrawn`),
+`crates/authority/src/core/tests.rs` (`late_landing_inbox`).

@@ -68,6 +68,11 @@ pub(crate) struct SettleWithdraw {
     /// The first tombstone has been issued (`Deadlines::inbox_read_fresh`
     /// after `T_d`, unless the forward's was in flight already).
     pub started: bool,
+    /// ADR-80: an answer to one of this withdrawal's PUTs came. With a PUT
+    /// still outstanding, the witness that it wrote or adopted one before
+    /// it gave up (`settle_withdraw_gave_up`). A debug witness only: read by
+    /// that `debug_assert!` and by nothing that decides behaviour.
+    pub answered: bool,
 }
 
 impl SettleWithdraw {
@@ -5995,12 +6000,19 @@ impl Core {
             return;
         };
         c.withdraw_keys = c.inbox_keys.clone();
-        // A withdrawal already under way (the forward's) has its tombstone
-        // in flight: the settle takes it over without writing it twice.
-        let under_way = matches!(c.phase, Phase::InboxWithdraw { .. });
-        if under_way {
+        // ADR-80: a withdrawal already under way (the forward's) has its
+        // tombstone in flight: the settle takes it over without writing it
+        // twice. Only a PUT still outstanding is taken over, never one the
+        // phase suggests: a settle begun by that PUT's failed answer (the
+        // lease path refused in the same step) would wait for nothing and
+        // give up a window later with the batch live (seed 511).
+        let adopted = self.inbox.tombstone_in_flight(rid, &c.inbox_keys);
+        let in_withdraw = matches!(c.phase, Phase::InboxWithdraw { .. });
+        if in_withdraw {
             c.phase = Phase::Backoff;
         }
+        let under_way = adopted.is_some();
+        let key = adopted.unwrap_or(key);
         let several = c.inbox_keys.len() > 1;
         // (The forward's tombstone, in flight already, is not held back.)
         let delay = if under_way { 0 } else { f };
@@ -6012,6 +6024,7 @@ impl Core {
             retry: None,
             route_waiting: None,
             started: delay == 0,
+            answered: false,
         });
         self.inbox.pending.remove(&rid);
         // The settle's withdrawal replaces a reroute's (`under_way`).
@@ -6019,6 +6032,8 @@ impl Core {
         self.stats.settles_withdrawn_first += 1;
         if under_way {
             self.stats.settle_withdraw_takeovers += 1;
+        } else if in_withdraw {
+            self.stats.settles_withdraw_nothing_in_flight += 1;
         }
         if several {
             self.stats.settle_multi_batch_withdrawals += 1;
@@ -6094,6 +6109,9 @@ impl Core {
         };
         // An answer for a key no longer in flight is a duplicate of one
         // already handled (a tombstone written twice): it moves nothing.
+        if w.in_flight == key {
+            w.answered = true;
+        }
         if w.in_flight != key || !w.unacked() || !c.inbox_keys.contains(&key) {
             return;
         }
@@ -6197,6 +6215,22 @@ impl Core {
     ) {
         let dl = self.dl_t();
         let window = dl.settle_window;
+        // ADR-80: by the end of its window the withdrawal wrote or took
+        // over a tombstone: one was answered, or the one it waits for is
+        // outstanding.
+        debug_assert!(
+            self.clients
+                .get(&rid)
+                .and_then(|c| c.withdraw)
+                .is_none_or(|w| {
+                    w.answered
+                        || self
+                            .inbox
+                            .tombstone_in_flight(rid, &[w.in_flight])
+                            .is_some()
+                }),
+            "a settle's withdrawal gives up with no tombstone written or in flight"
+        );
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };

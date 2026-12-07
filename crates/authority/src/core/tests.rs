@@ -72284,6 +72284,7 @@ mod c2g_settle {
                     retry: None,
                     route_waiting: None,
                     started: true,
+                    answered: false,
                 });
         });
     }
@@ -96496,6 +96497,7 @@ mod route_fence_executor {
             retry: None,
             route_waiting: None,
             started: true,
+            answered: false,
         });
         let (deps, tag) = (c.deps, c.tag.clone());
         let asked = h.core.stats.deleg_retry_asked_root;
@@ -96588,6 +96590,7 @@ mod route_fence_executor {
             retry: None,
             route_waiting: None,
             started: true,
+            answered: false,
         });
         let keys = c.inbox_keys.clone();
         assert!(h.meta.deps_lost(&c.deps));
