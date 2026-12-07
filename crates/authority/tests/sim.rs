@@ -9423,6 +9423,17 @@ fn sweep_config() {
                         report.stats.values().map(|s| s.acquire_jobs_finished).sum::<u64>(),
                         report.by_req_at_quiesce
                     );
+                    // ADR-79: gated roots' settle answers, own-gate holds
+                    // and settles that ended at their cap.
+                    eprintln!(
+                        "SWEEP-GBUSY {label} seed {seed}: gate_busy {} gate_held {} own_gate {} \
+                         at_cap {} claims_kept {}",
+                        report.stats.values().map(|s| s.gate_settles_busy).sum::<u64>(),
+                        report.stats.values().map(|s| s.gate_settles_held_outwait).sum::<u64>(),
+                        report.stats.values().map(|s| s.settles_held_for_own_gate).sum::<u64>(),
+                        report.stats.values().map(|s| s.settles_in_doubt_at_cap).sum::<u64>(),
+                        report.stats.values().map(|s| s.gate_outwait_claims_kept).sum::<u64>()
+                    );
                     eprintln!(
                         "SWEEP-RG {label} seed {seed}: {} {}",
                         report.stats.values().map(|s| s.read_grants).sum::<u64>(),
@@ -26601,6 +26612,116 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
         asks > 0,
         "no settle probed beside the lease path: the pin is vacuous"
     );
+}
+
+/// gbusy (ADR-79, Q-SETTLE-GATE-BUSY): a root in its takeover gate answered
+/// a settle it could not answer yet `Busy` for the requester's whole window
+/// (the gate waits out a 13 s read-delegation quarantine, the window is 3 s),
+/// so the requester was told an unsettled `EIO` while a sequencer was
+/// reachable (I4). Cell `delegated-designated+unsettled+s3ack+part2-1_4000_12000`;
+/// seeds 448 1584 689 (plain) and 1224 118 1089 (lr) fail on the parent. The
+/// seeds with the largest margins under the settle cap (14.9 s from the
+/// settle's start) are pinned; answered on the fix, margins to the cap: 448
+/// 8.6 s, 1584 12.0 s, 689 6.2 s, 1224 12.1 s, 118 11.6 s, 1089 10.9 s.
+#[test]
+fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
+    let (mut failed, mut held) = (Vec::new(), 0);
+    for (seed, lr) in [
+        (448, false),
+        (1584, false),
+        (689, false),
+        (1224, true),
+        (118, true),
+        (1089, true),
+    ] {
+        let base = label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000");
+        let config = if lr {
+            SimConfig {
+                lease_reads: SLOW_LEASE_READS,
+                ..base
+            }
+        } else {
+            base
+        };
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "seed {seed}");
+                let n = report
+                    .stats
+                    .values()
+                    .map(|s| s.gate_settles_held_outwait)
+                    .sum::<u64>();
+                assert!(n > 0, "seed {seed}: no gate held a settle");
+                held += n;
+            }
+            Err(e) => failed.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(held > 0, "no gate held a settle: the pin is vacuous");
+}
+
+/// gbusy (ADR-79): the requester is itself the gated root, and its own
+/// settle ended at its window while its gate stood. Same cell, plain, seeds
+/// 1755 1029 891 1638; answered on the fix, margins to the cap: 9.7 s, 9.7 s,
+/// 7.5 s and 7.4 s.
+#[test]
+fn gbusy_a_gated_root_holds_its_own_settle() {
+    let (mut failed, mut held) = (Vec::new(), 0);
+    for seed in [1755, 1029, 891, 1638] {
+        let config = label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000");
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "seed {seed}");
+                let n = report
+                    .stats
+                    .values()
+                    .map(|s| s.settles_held_for_own_gate)
+                    .sum::<u64>();
+                assert!(n > 0, "seed {seed}: no own settle held for its gate");
+                held += n;
+            }
+            Err(e) => failed.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(held > 0, "no own settle held: the pin is vacuous");
+}
+
+/// gbusy (ADR-79, class A of its screen): a gate's `Held` moved a settle's
+/// deadline while it waited on the lease, and the moved deadline fired after
+/// the wait: the one-shot claim extension of the lease wait was lost and the
+/// requester was told an unsettled `EIO` (I4) that the parent avoided. Seeds
+/// 707 of `flex-tight+unsettled` (owed to the moved deadline) and 700 of
+/// `flex-tight-late-applied-shortcut+unsettled` (taken at once), at lr. Fail
+/// on the fix without the claim's keep; pass on the parent (no gate hold).
+#[test]
+fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
+    let (mut failed, mut kept) = (Vec::new(), 0);
+    for (label, seed) in [
+        ("flex-tight+unsettled", 707),
+        ("flex-tight-late-applied-shortcut+unsettled", 700),
+    ] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config(label)
+        };
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+                let n = report
+                    .stats
+                    .values()
+                    .map(|s| s.gate_outwait_claims_kept)
+                    .sum::<u64>();
+                assert!(n > 0, "{label} seed {seed}: no claim extension kept");
+                kept += n;
+            }
+            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(kept > 0, "no claim extension kept: the pin is vacuous");
 }
 
 /// qsla: the same class under `ack=local` (the cell without `s3ack`), at lr,

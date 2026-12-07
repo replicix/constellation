@@ -718,6 +718,9 @@ impl Core {
                     // The hold did not keep the root open for this settle.
                     self.stats.cut_settles_busy_releasing += 1;
                 }
+                if settle && req != OpId(0) && self.lease.gate.is_some() {
+                    self.stats.gate_settles_busy += 1;
+                }
                 MutateOutcome::Busy
             }
         } else if let Some(epoch) = self.lease.ship_epoch(now, &self.cfg) {
@@ -877,6 +880,7 @@ impl Core {
                                 lost_chunk: false,
                                 releasing: false,
                                 yours: !self.rid_answer_parked(rid),
+                                gate: false,
                             }
                         } else {
                             MutateOutcome::NotHolder { holder: d.node }

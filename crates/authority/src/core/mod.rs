@@ -2505,6 +2505,22 @@ pub struct Stats {
     /// timeout for it.
     pub settle_lease_asks: u64,
     pub settle_final_asks_general: u64,
+    /// ADR-79: settles a root in its takeover gate answered `Busy` (it
+    /// could not answer them and the gate hold did not apply), answered
+    /// `Held` with the gate's outwait instead, and second deadlines of this
+    /// node's own settles held while its own gate stands.
+    pub gate_settles_busy: u64,
+    pub gate_settles_held_outwait: u64,
+    pub settles_held_for_own_gate: u64,
+    /// ADR-79: gate outwaits that kept a lease-waiting settle's one-shot
+    /// claim extension and moved its deadline by it (at the move, or owed
+    /// to the moved deadline).
+    pub gate_outwait_claims_kept: u64,
+    /// Settles that ended in doubt at or after their settle cap at the
+    /// general second-deadline exit (the limit ADR-79 leaves: a gate that
+    /// outlasts the cap); the lost-chunk and withdraw-gave-up exits are not
+    /// counted.
+    pub settles_in_doubt_at_cap: u64,
     /// ADR-78: lease reads and acquire jobs the core started, to compare the
     /// tick's neutrality for the lease path.
     pub lease_gets_issued: u64,

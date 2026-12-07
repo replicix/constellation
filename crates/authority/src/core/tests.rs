@@ -18156,6 +18156,7 @@ fn held_forward_then_delegation_installs(yours: Option<bool>) {
                         lost_chunk: false,
                         releasing: false,
                         yours,
+                        gate: false,
                     },
                     base: None,
                     position: constellation_meta::Position::ZERO,
@@ -18224,6 +18225,7 @@ fn a_stale_yours_does_not_outlive_a_later_forward() {
                 lost_chunk: false,
                 releasing: false,
                 yours: true,
+                gate: false,
             },
             base: None,
             position: constellation_meta::Position::ZERO,
@@ -67404,7 +67406,7 @@ mod c2g_settle {
     use super::c1_counted::{ack, appends, listed_holder};
     use super::*;
 
-    fn rid3(seq: u64) -> Rid {
+    pub(super) fn rid3(seq: u64) -> Rid {
         Rid {
             node: 3,
             incarnation: 1,
@@ -67412,7 +67414,7 @@ mod c2g_settle {
         }
     }
 
-    fn request(req: u64, seq: u64, op: MutateOp, settle: bool) -> Event {
+    pub(super) fn request(req: u64, seq: u64, op: MutateOp, settle: bool) -> Event {
         Event::Peer {
             from: 3,
             msg: PeerMsg::MutateRequest {
@@ -67433,7 +67435,7 @@ mod c2g_settle {
     }
 
     /// The definitive answer to node 3's request `req` in `out`.
-    fn answer(out: &[Action], req: u64) -> Option<(MutateOutcome, bool)> {
+    pub(super) fn answer(out: &[Action], req: u64) -> Option<(MutateOutcome, bool)> {
         sends(out).into_iter().find_map(|(to, m)| match m {
             PeerMsg::MutateReply {
                 req: r,
@@ -67649,6 +67651,7 @@ mod c2g_settle {
                     lost_chunk: false,
                     releasing: false,
                     yours: false,
+                    gate: false,
                 },
                 base: None,
                 position: constellation_meta::Position::ZERO,
@@ -67735,6 +67738,7 @@ mod c2g_settle {
                         lost_chunk,
                         releasing: false,
                         yours: false,
+                        gate: false,
                     },
                     base: None,
                     position: constellation_meta::Position::ZERO,
@@ -67790,6 +67794,7 @@ mod c2g_settle {
                     lost_chunk,
                     releasing,
                     yours: false,
+                    gate: false,
                 },
                 base: None,
                 position: constellation_meta::Position::ZERO,
@@ -68369,6 +68374,7 @@ mod c2g_settle {
                         lost_chunk,
                         releasing: false,
                         yours: false,
+                        gate: false,
                     },
                     base: None,
                     position: constellation_meta::Position::ZERO,
@@ -68495,6 +68501,7 @@ mod c2g_settle {
                     lost_chunk: false,
                     releasing: false,
                     yours: false,
+                    gate: false,
                 },
                 base: None,
                 position: constellation_meta::Position::ZERO,
@@ -69374,7 +69381,7 @@ mod c2g_settle {
     /// A root (node 1) in a takeover gate at epoch 2: the marker landed and
     /// the tail and the stranded replays are journaled (`shippable`), only the
     /// read quarantine and the drain keep the view closed.
-    fn gated_root(shippable: bool) -> Harness {
+    pub(super) fn gated_root(shippable: bool) -> Harness {
         let mut h = Harness::new(1);
         h.hold(
             2,
@@ -69394,7 +69401,7 @@ mod c2g_settle {
 
     /// Whatever node 3's request `req` was answered, `Busy` and `Held`
     /// included.
-    fn reply_to_3(out: &[Action], req: u64) -> Option<MutateOutcome> {
+    pub(super) fn reply_to_3(out: &[Action], req: u64) -> Option<MutateOutcome> {
         sends(out).into_iter().find_map(|(to, m)| match m {
             PeerMsg::MutateReply {
                 req: r, outcome, ..
@@ -69841,7 +69848,7 @@ mod c2g_settle {
     }
 
     /// A create of `name` in `dir`.
-    fn create_in(h: &Harness, dir: constellation_fs_core::Ino, name: &str) -> MutateOp {
+    pub(super) fn create_in(h: &Harness, dir: constellation_fs_core::Ino, name: &str) -> MutateOp {
         MutateOp::Create {
             parent: dir,
             name: name.into(),
@@ -69873,7 +69880,9 @@ mod c2g_settle {
     /// whose table delegates `/d` to node 4 as generation 7 and which
     /// reaches node 4: the first step after it syncs the table, and a
     /// shippable gate takes the generation on.
-    fn gated_root_with_gen_at_4(shippable: bool) -> (Harness, constellation_fs_core::Ino) {
+    pub(super) fn gated_root_with_gen_at_4(
+        shippable: bool,
+    ) -> (Harness, constellation_fs_core::Ino) {
         let mut h = gated_root(shippable);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
@@ -70153,7 +70162,15 @@ mod c2g_settle {
         let out = h.step(renew_4(11, false));
         assert!(deleg_renewed_ttls(&out).is_empty(), "{out:?}");
         let out = h.step_archived(request(12, 1, create_in(&h, dir, "o"), true));
-        assert_eq!(reply_to_3(&out, 12), Some(MutateOutcome::Busy), "{out:?}");
+        // ADR-79: a settle the gate does not serve is held for the gate
+        // (a gate's `Held`), not answered `Busy`.
+        assert!(
+            matches!(
+                reply_to_3(&out, 12),
+                Some(MutateOutcome::Held { gate: true, .. })
+            ),
+            "{out:?}"
+        );
         let s = &h.core.stats;
         assert_eq!(
             (
@@ -71000,7 +71017,15 @@ mod c2g_settle {
         let out = h.step(renew_4(11, false));
         assert!(deleg_renewed_ttls(&out).is_empty(), "{out:?}");
         let out = h.step_archived(request(12, 1, create_in(&h, dir, "o"), true));
-        assert_eq!(reply_to_3(&out, 12), Some(MutateOutcome::Busy), "{out:?}");
+        // ADR-79: a settle the gate does not serve is held for the gate
+        // (a gate's `Held`), not answered `Busy`.
+        assert!(
+            matches!(
+                reply_to_3(&out, 12),
+                Some(MutateOutcome::Held { gate: true, .. })
+            ),
+            "{out:?}"
+        );
     }
 
     /// S5 (fable review): a gate installed over a tenure that was usable
@@ -71518,11 +71543,27 @@ mod c2g_settle {
         g.gate_recalled = false;
         // A recall in flight (not the gate's), an ended generation.
         h.core.dl.gens.get_mut(&7).unwrap().recall = RecallPhase::Sent;
-        assert_eq!(settle(&mut h, 22, 2), Some(MutateOutcome::Busy));
+        // ADR-79: a settle the gate does not serve is held for the gate
+        // (a gate's `Held`), not answered `Busy`.
+        assert!(
+            matches!(
+                settle(&mut h, 22, 2),
+                Some(MutateOutcome::Held { gate: true, .. })
+            ),
+            "a recall in flight"
+        );
         let g = h.core.dl.gens.get_mut(&7).unwrap();
         g.recall = RecallPhase::None;
         g.ended = true;
-        assert_eq!(settle(&mut h, 23, 3), Some(MutateOutcome::Busy));
+        // ADR-79: a settle the gate does not serve is held for the gate
+        // (a gate's `Held`), not answered `Busy`.
+        assert!(
+            matches!(
+                settle(&mut h, 23, 3),
+                Some(MutateOutcome::Held { gate: true, .. })
+            ),
+            "an ended generation"
+        );
         h.core.dl.gens.get_mut(&7).unwrap().ended = false;
         assert_eq!(settle(&mut h, 24, 4), redirected);
         // Its window ran out.
@@ -108873,6 +108914,9 @@ mod held_acquire;
 #[path = "qsla_tests.rs"]
 mod qsla;
 
+#[path = "gbusy_tests.rs"]
+mod gbusy;
+
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
 /// forward while a renewal the root answered is fresh, but a fresh renewal
@@ -109549,6 +109593,7 @@ mod echo_holes {
                         lost_chunk: true,
                         releasing: false,
                         yours: false,
+                        gate: false,
                     },
                     0,
                 )

@@ -336,6 +336,11 @@ pub(crate) struct ClientOp {
     /// Plan 43 C7b: the deadline was moved once to cover this node's own
     /// claim of the lease ([`Core::on_client_deadline_timer`]).
     pub deadline_extended: bool,
+    /// ADR-79: a takeover gate's outwait moved the deadline while the op
+    /// waited on the lease, its claim extension not taken: the next firing
+    /// of the deadline takes it, whatever the phase then, capped by the
+    /// settle's cap; cleared at that firing (taken or forfeited).
+    pub claim_owed: bool,
     pub timer: Option<crate::ids::TimerId>,
     /// M13: when the op entered the inbox path (its in-doubt deadline
     /// counts from here) and when its batch became durable.
@@ -1093,6 +1098,7 @@ impl Core {
                 acquire_retries: 0,
                 deadline,
                 deadline_extended: false,
+                claim_owed: false,
                 timer: None,
                 inbox_since: None,
                 inbox_durable_at: None,
@@ -2900,6 +2906,7 @@ impl Core {
                 lost_chunk,
                 releasing,
                 yours,
+                gate: _,
             } => {
                 // The last `Held`'s word on whose the op is
                 // (`MutateOutcome::Held::yours`).
@@ -4489,6 +4496,7 @@ impl Core {
                             lost_chunk: false,
                             releasing: false,
                             yours: false,
+                            gate: false,
                         };
                     }
                 }
@@ -5802,6 +5810,9 @@ impl Core {
         let c = self.clients.get(&rid).expect("present");
         if second || !Self::settles(c.origin, c.policy) {
             self.stats.in_doubt += 1;
+            if second && c.settle_cap > WaitMs(0) && now.wait >= c.settle_cap {
+                self.stats.settles_in_doubt_at_cap += 1;
+            }
             tracing::debug!(
                 node = self.cfg.node_id,
                 ?rid,

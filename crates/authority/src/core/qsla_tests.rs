@@ -6,7 +6,7 @@
 use super::*;
 use crate::core::client::Phase;
 
-fn deadline_timer(h: &Harness, out: &[Action]) -> TimerId {
+pub(super) fn deadline_timer(h: &Harness, out: &[Action]) -> TimerId {
     let ids = timers(out, TimerKind::ClientDeadline);
     assert_eq!(ids.len(), 1, "{out:?}");
     assert!(h.core.timers.contains_key(&ids[0]));
@@ -14,7 +14,7 @@ fn deadline_timer(h: &Harness, out: &[Action]) -> TimerId {
 }
 
 /// The settles in `out`: `(to, req)`.
-fn settle_asks(out: &[Action]) -> Vec<(NodeId, OpId)> {
+pub(super) fn settle_asks(out: &[Action]) -> Vec<(NodeId, OpId)> {
     sends(out)
         .into_iter()
         .filter_map(|(to, m)| match m {
@@ -37,7 +37,7 @@ fn forwards(out: &[Action]) -> Vec<(NodeId, OpId)> {
         .collect()
 }
 
-fn fire_due(h: &mut Harness) -> Vec<Action> {
+pub(super) fn fire_due(h: &mut Harness) -> Vec<Action> {
     let due: Vec<TimerId> = h
         .core
         .timers
@@ -52,7 +52,12 @@ fn fire_due(h: &mut Harness) -> Vec<Action> {
     all
 }
 
-fn answer(h: &mut Harness, from: NodeId, req: OpId, outcome: MutateOutcome) -> Vec<Action> {
+pub(super) fn answer(
+    h: &mut Harness,
+    from: NodeId,
+    req: OpId,
+    outcome: MutateOutcome,
+) -> Vec<Action> {
     h.step(Event::Peer {
         from,
         msg: PeerMsg::MutateReply {
@@ -70,27 +75,27 @@ fn answer(h: &mut Harness, from: NodeId, req: OpId, outcome: MutateOutcome) -> V
     })
 }
 
-fn told_in_doubt(out: &[Action], rid: Rid) -> bool {
+pub(super) fn told_in_doubt(out: &[Action], rid: Rid) -> bool {
     replies(out)
         .iter()
         .any(|(r, rep)| *r == rid && matches!(rep, ClientReply::InDoubt))
 }
 
-fn phase(h: &Harness, rid: Rid) -> Phase {
+pub(super) fn phase(h: &Harness, rid: Rid) -> Phase {
     h.core.clients[&rid].phase.clone()
 }
 
-struct Settling {
-    holder: Harness,
-    r: Harness,
-    rid: Rid,
+pub(super) struct Settling {
+    pub(super) holder: Harness,
+    pub(super) r: Harness,
+    pub(super) rid: Rid,
     /// What the step that started the settle did.
-    start: Vec<Action>,
+    pub(super) start: Vec<Action>,
 }
 
 /// Node 2's op to node 1 (which never sees it), its first deadline reached
 /// with `cached` as the cached holder: the settle has just started.
-fn settling(policy: Policy, cached: Option<NodeId>) -> Settling {
+pub(super) fn settling(policy: Policy, cached: Option<NodeId>) -> Settling {
     let (holder, mut r) = pair();
     let rid = r.rid(1);
     let op = r.create("x");
@@ -118,7 +123,7 @@ fn settling(policy: Policy, cached: Option<NodeId>) -> Settling {
 
 /// The op goes down the lease path (as `retry_or_lease` sends it after its
 /// attempts), its attempts not spent.
-fn onto_the_lease_path(s: &mut Settling) {
+pub(super) fn onto_the_lease_path(s: &mut Settling) {
     let mut out = Vec::new();
     let now = s.r.clk();
     s.r.core.lease_path(now, s.rid, &s.r.meta, &mut out);
@@ -128,7 +133,7 @@ fn onto_the_lease_path(s: &mut Settling) {
 }
 
 /// Step the clock by 10 ms up to `ms`, firing what is due; every action.
-fn run_for(h: &mut Harness, ms: u64) -> Vec<Action> {
+pub(super) fn run_for(h: &mut Harness, ms: u64) -> Vec<Action> {
     let mut all = Vec::new();
     for _ in 0..ms / 10 {
         h.advance(10);
@@ -137,7 +142,7 @@ fn run_for(h: &mut Harness, ms: u64) -> Vec<Action> {
     all
 }
 
-fn deliver_to_holder(s: &mut Settling, req: OpId, out_of: &[Action]) -> Vec<Action> {
+pub(super) fn deliver_to_holder(s: &mut Settling, req: OpId, out_of: &[Action]) -> Vec<Action> {
     let msg = sends(out_of)
         .into_iter()
         .find_map(|(to, m)| {

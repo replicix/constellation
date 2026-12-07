@@ -2498,6 +2498,7 @@ impl Core {
                         lost_chunk,
                         releasing,
                         yours,
+                        gate: false,
                     },
                     base: None,
                     position: Position::ZERO,

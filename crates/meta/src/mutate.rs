@@ -272,6 +272,13 @@ pub enum MutateOutcome {
         /// rid is completed there), leaving the delegate's row unretired for
         /// good and a hole in the delegation's stream in the log.
         yours: bool,
+        /// ADR-79: the answering node is a root in its takeover gate,
+        /// holding a settle it cannot answer before the gate opens
+        /// (`outwait_ms`: what is left of the gate's known wait). It says
+        /// nothing of who holds the lease (the node may be deposed and not
+        /// know it yet): the requester names no holder from it and does not
+        /// ask that node first again.
+        gate: bool,
     },
     /// Plan 30 §M14 phase 2 (the fencing token): refused because a grant
     /// the op was issued under is no longer live at the executor
@@ -493,6 +500,22 @@ impl MutateOutcome {
             lost_chunk: false,
             releasing: false,
             yours: false,
+            gate: false,
+        }
+    }
+
+    /// ADR-79: a takeover gate's `Held` for a settle it cannot answer yet:
+    /// the requester asks again after `retry_ms` and holds its second
+    /// deadline for `outwait_ms` (capped by its settle cap).
+    #[must_use]
+    pub fn gate_held(retry_ms: u64, outwait_ms: u64) -> Self {
+        Self::Held {
+            retry_ms,
+            outwait_ms: Some(outwait_ms),
+            lost_chunk: false,
+            releasing: false,
+            yours: false,
+            gate: true,
         }
     }
 
