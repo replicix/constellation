@@ -1,0 +1,952 @@
+//! Q-SETTLE-LEASE-ASK (class A): a client-origin settle that waits on the
+//! lease path keeps asking a sequencer it can reach. A child of `tests` (it
+//! uses its `Harness` and helpers). The tests observe forwards sent, outcomes
+//! and timings only.
+
+use super::*;
+use crate::core::client::Phase;
+
+fn deadline_timer(h: &Harness, out: &[Action]) -> TimerId {
+    let ids = timers(out, TimerKind::ClientDeadline);
+    assert_eq!(ids.len(), 1, "{out:?}");
+    assert!(h.core.timers.contains_key(&ids[0]));
+    ids[0]
+}
+
+/// The settles in `out`: `(to, req)`.
+fn settle_asks(out: &[Action]) -> Vec<(NodeId, OpId)> {
+    sends(out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateRequest {
+                req, settle: true, ..
+            } => Some((to, *req)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every forward of any kind in `out`.
+fn forwards(out: &[Action]) -> Vec<(NodeId, OpId)> {
+    sends(out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateRequest { req, .. } => Some((to, *req)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn fire_due(h: &mut Harness) -> Vec<Action> {
+    let due: Vec<TimerId> = h
+        .core
+        .timers
+        .iter()
+        .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= h.clk().wait))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut all = Vec::new();
+    for id in due {
+        all.extend(h.step(Event::Timer { id }));
+    }
+    all
+}
+
+fn answer(h: &mut Harness, from: NodeId, req: OpId, outcome: MutateOutcome) -> Vec<Action> {
+    h.step(Event::Peer {
+        from,
+        msg: PeerMsg::MutateReply {
+            req,
+            outcome,
+            base: None,
+            position: constellation_meta::Position::ZERO,
+            gen: 0,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: false,
+            non_stealable: false,
+            stamp: None,
+        },
+    })
+}
+
+fn told_in_doubt(out: &[Action], rid: Rid) -> bool {
+    replies(out)
+        .iter()
+        .any(|(r, rep)| *r == rid && matches!(rep, ClientReply::InDoubt))
+}
+
+fn phase(h: &Harness, rid: Rid) -> Phase {
+    h.core.clients[&rid].phase.clone()
+}
+
+struct Settling {
+    holder: Harness,
+    r: Harness,
+    rid: Rid,
+    /// What the step that started the settle did.
+    start: Vec<Action>,
+}
+
+/// Node 2's op to node 1 (which never sees it), its first deadline reached
+/// with `cached` as the cached holder: the settle has just started.
+fn settling(policy: Policy, cached: Option<NodeId>) -> Settling {
+    let (holder, mut r) = pair();
+    let rid = r.rid(1);
+    let op = r.create("x");
+    let out = r.step(Event::Submit {
+        policy,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    assert!(!forwards(&out).is_empty(), "no forward: {out:?}");
+    let d = deadline_timer(&r, &out);
+    r.core.lease.cached_holder = cached;
+    let dl = Deadlines::new(&r.core.config().clone());
+    r.advance(dl.client_deadline - dl.settle_window);
+    let start = r.step(Event::Timer { id: d });
+    assert_eq!(r.core.stats.settles_sent, 1, "{start:?}");
+    assert!(r.core.clients[&rid].settle);
+    Settling {
+        holder,
+        r,
+        rid,
+        start,
+    }
+}
+
+/// The op goes down the lease path (as `retry_or_lease` sends it after its
+/// attempts), its attempts not spent.
+fn onto_the_lease_path(s: &mut Settling) {
+    let mut out = Vec::new();
+    let now = s.r.clk();
+    s.r.core.lease_path(now, s.rid, &s.r.meta, &mut out);
+    assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease, "{out:?}");
+    assert!(settle_asks(&out).is_empty(), "{out:?}");
+    assert_eq!(s.r.core.clients[&s.rid].attempts, 0);
+}
+
+/// Step the clock by 10 ms up to `ms`, firing what is due; every action.
+fn run_for(h: &mut Harness, ms: u64) -> Vec<Action> {
+    let mut all = Vec::new();
+    for _ in 0..ms / 10 {
+        h.advance(10);
+        all.extend(fire_due(h));
+    }
+    all
+}
+
+fn deliver_to_holder(s: &mut Settling, req: OpId, out_of: &[Action]) -> Vec<Action> {
+    let msg = sends(out_of)
+        .into_iter()
+        .find_map(|(to, m)| {
+            matches!(m, PeerMsg::MutateRequest { req: r, .. } if *r == req && to == 1)
+                .then(|| m.clone())
+        })
+        .expect("the request to node 1");
+    let answered = s.holder.step_archived(Event::Peer { from: 2, msg });
+    let reply = sends(&answered)
+        .into_iter()
+        .find(|(to, m)| *to == 2 && matches!(m, PeerMsg::MutateReply { .. }))
+        .unwrap_or_else(|| panic!("no reply to node 2: {answered:?}"))
+        .1
+        .clone();
+    s.r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    })
+}
+
+/// Run the clock on, firing what is due and answering every settle probe or
+/// forward the way a node would: node 1 (the root) answers `Busy` to the
+/// first `busy` asks and the settle for real after that, any other node
+/// `NotHolder { 0 }`. After a `Busy` the phase and attempts are what they were.
+/// `first_in` bounds the first ask (ms from the start of the call). Returns
+/// the asks seen, in order, and whether the op was settled.
+fn drive(
+    s: &mut Settling,
+    mut out: Vec<Action>,
+    busy: u32,
+    first_in: u64,
+    max_ms: u64,
+) -> (Vec<NodeId>, bool) {
+    let rid = s.rid;
+    let mut asked = Vec::new();
+    let mut busy_left = busy;
+    let mut elapsed = 0;
+    loop {
+        for (to, req) in settle_asks(&out) {
+            if asked.is_empty() {
+                assert!(
+                    elapsed <= first_in,
+                    "the first ask came at {elapsed} ms, after {first_in} ms"
+                );
+            }
+            asked.push(to);
+            let before = (phase(&s.r, rid), s.r.core.clients[&rid].attempts);
+            if to != 1 {
+                answer(&mut s.r, to, req, MutateOutcome::NotHolder { holder: 0 });
+            } else if busy_left > 0 {
+                busy_left -= 1;
+                answer(&mut s.r, to, req, MutateOutcome::Busy);
+            } else {
+                let done = deliver_to_holder(s, req, &out);
+                assert!(!told_in_doubt(&done, rid), "{done:?}");
+                return (asked, !s.r.core.clients.contains_key(&rid));
+            }
+            let after = (phase(&s.r, rid), s.r.core.clients[&rid].attempts);
+            assert_eq!(before, after, "a refusal of a probe moved the op");
+        }
+        if elapsed >= max_ms {
+            return (asked, false);
+        }
+        s.r.advance(10);
+        elapsed += 10;
+        out = fire_due(&mut s.r);
+    }
+}
+
+/// qsla U1 (`sticky-s4-idle+unsettled+part2` seed 1898: Busy x4, then the
+/// lease path, the root reachable and never asked): a settle on the lease
+/// path whose cached holder is reachable asks it within one backoff; the
+/// ask spends no attempt and a `Busy` answer leaves the op where it was; a
+/// later ask is answered. Fails on the parent: nothing is sent.
+#[test]
+fn qsla_u1_a_lease_path_settle_asks_the_reachable_cached_holder() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let (asked, settled) = drive(&mut s, Vec::new(), 1, backoff, 3_000);
+    assert_eq!(asked.first(), Some(&1), "{asked:?}");
+    assert!(settled, "not settled by the asks {asked:?}");
+    assert_eq!(s.r.core.stats.client_unsettled_eio, 0);
+}
+
+/// qsla U2 (`...+s3ack+part2` seeds 1543, 531): the lease read the settle
+/// learns its holder from is stale (it names nobody), the op takes the lease
+/// path, and the tick still asks a reachable sequencer. Fails on the parent:
+/// nothing asks again before the acquisition ends.
+#[test]
+fn qsla_u2_a_stale_learn_holder_read_does_not_leave_the_settle_silent() {
+    let mut s = settling(Policy::Client, None);
+    assert_eq!(phase(&s.r, s.rid), Phase::LearnHolder, "{:?}", s.start);
+    let (get, read) = only_s3(&s.start);
+    assert!(matches!(read, S3Op::LeaseGet), "{read:?}");
+    let stale = Lease {
+        released: true,
+        ..lease_of(0, 1, s.r.now.plus(1_000).0)
+    };
+    let out = s.r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((stale, tag())))),
+    });
+    assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease, "{out:?}");
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let (asked, settled) = drive(&mut s, out, 1, backoff, 3_000);
+    assert_eq!(asked.first(), Some(&1), "{asked:?}");
+    assert!(settled, "not settled by the asks {asked:?}");
+    assert_eq!(s.r.core.stats.client_unsettled_eio, 0);
+}
+
+/// qsla U3 (seeds 57, 822, 1967): the cached holder is stale and answers
+/// `NotHolder { 0 }` to the settle; the lease path is taken as before, and
+/// the tick goes on to the next reachable node (the root), not only to the
+/// stale holder. Fails on the parent: nobody is asked.
+#[test]
+fn qsla_u3_not_holder_zero_from_a_stale_holder_asks_the_next_peer() {
+    let mut s = settling(Policy::Client, Some(3));
+    let asks = settle_asks(&s.start);
+    let [(3, req)] = asks.as_slice() else {
+        panic!("expected one settle ask of node 3: {:?}", s.start);
+    };
+    let out = answer(&mut s.r, 3, *req, MutateOutcome::NotHolder { holder: 0 });
+    assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease, "{out:?}");
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let (asked, settled) = drive(&mut s, out, 0, 3 * backoff, 3_000);
+    assert!(asked.contains(&1), "the root was not asked: {asked:?}");
+    assert!(settled, "not settled by the asks {asked:?}");
+    assert_eq!(s.r.core.stats.client_unsettled_eio, 0);
+}
+
+/// qsla U4: at the settle's second deadline, on the lease path with the root
+/// reachable, one final ask goes out and the deadline moves one forward
+/// timeout; the next deadline ends the op in doubt without a second ask.
+/// Fails on the parent: the op is told in doubt at the first deadline.
+#[test]
+fn qsla_u4_the_second_deadline_asks_once_more_and_waits_a_forward_timeout() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    // (Straight to the deadline: no tick runs in between.)
+    let id = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+        panic!("no deadline timer");
+    };
+    let ahead = u64::try_from(at.0 - s.r.clk().wait.0).expect("the deadline is ahead");
+    s.r.advance(ahead);
+    let out = s.r.step(Event::Timer { id });
+    assert!(!told_in_doubt(&out, s.rid), "no final ask: {out:?}");
+    let asks = settle_asks(&out);
+    assert_eq!(asks.len(), 1, "{out:?}");
+    assert_eq!(asks[0].0, 1, "{out:?}");
+    let id2 = s.r.core.clients[&s.rid].deadline;
+    assert_ne!(id, id2, "the deadline was not moved");
+    let Some(TimerAt::Wait(at2)) = s.r.core.timer_at(id2) else {
+        panic!("no moved deadline timer");
+    };
+    assert_eq!(at2.0, s.r.clk().wait.0 + i64::try_from(fwd).expect("ms"));
+    s.r.advance(fwd);
+    let out = s.r.step(Event::Timer { id: id2 });
+    assert!(told_in_doubt(&out, s.rid), "{out:?}");
+    assert!(forwards(&out).is_empty(), "a second final ask: {out:?}");
+    assert_eq!(s.r.core.stats.client_unsettled_eio, 1);
+}
+
+/// qsla U5 (passes on the parent): a root that answers every ask `Busy` ends
+/// the settle in doubt by its window plus one forward timeout.
+#[test]
+fn qsla_u5_a_root_busy_for_ever_ends_the_settle_within_window_and_forward_timeout() {
+    let mut s = settling(Policy::Client, Some(1));
+    let cfg = s.r.core.config().clone();
+    let window = Deadlines::new(&cfg).settle_window;
+    let t0 = s.r.clk().wait.0;
+    let mut pending = settle_asks(&s.start);
+    let mut told_at = None;
+    let mut steps = 0;
+    while told_at.is_none() && s.r.clk().wait.0 - t0 < i64::try_from(window * 2).expect("ms") {
+        let mut out = Vec::new();
+        for (to, req) in std::mem::take(&mut pending) {
+            out.extend(answer(&mut s.r, to, req, MutateOutcome::Busy));
+        }
+        s.r.advance(10);
+        out.extend(fire_due(&mut s.r));
+        pending = settle_asks(&out);
+        if told_in_doubt(&out, s.rid) {
+            told_at = Some(s.r.clk().wait.0 - t0);
+        }
+        steps += 1;
+        assert!(steps < 10_000, "a loop");
+    }
+    let told = u64::try_from(told_at.expect("never told in doubt")).expect("ms");
+    assert!(
+        told + 10 >= window,
+        "told at {told} before the window {window}"
+    );
+    assert!(
+        told <= window + cfg.forward_timeout_ms + 100,
+        "told at {told}: window {window} + forward timeout {}",
+        cfg.forward_timeout_ms
+    );
+    assert_eq!(s.r.core.stats.client_unsettled_eio, 1);
+}
+
+/// qsla C1 (passes on the parent): an op that is not settling, answered
+/// `Busy` until its retries are spent, takes the lease path and then asks
+/// nobody.
+#[test]
+fn qsla_c1_a_non_settle_op_busy_four_times_takes_the_lease_path_and_stays_there() {
+    let (_holder, mut r) = pair();
+    let rid = r.rid(1);
+    let op = r.create("x");
+    let out = r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let mut pending = forwards(&out);
+    let mut spent = 0;
+    while phase(&r, rid) != Phase::WaitingLease {
+        assert!(!pending.is_empty() || spent < 100, "no forward to answer");
+        let mut out = Vec::new();
+        for (to, req) in std::mem::take(&mut pending) {
+            out.extend(answer(&mut r, to, req, MutateOutcome::Busy));
+        }
+        r.advance(10);
+        out.extend(fire_due(&mut r));
+        pending = forwards(&out);
+        spent += 1;
+        assert!(spent < 1_000, "never left the retries");
+        assert!(!r.core.clients[&rid].settle);
+    }
+    assert!(r.core.clients[&rid].attempts >= r.core.cfg.forward_retries);
+    let step = r.core.cfg.forward_backoff_ms.max(10);
+    let later = run_for(&mut r, 5 * step);
+    assert!(forwards(&later).is_empty(), "{later:?}");
+    assert_eq!(phase(&r, rid), Phase::WaitingLease);
+}
+
+/// Node 2 cut off from nodes 1 and 3 past the grace, its settle started and
+/// on the lease path (the stale lease read answered); everything the steps
+/// did, and the start of the settle on the wait clock.
+fn isolated_settle() -> (Harness, Rid, Vec<Action>, i64) {
+    let (_holder, mut r) = pair();
+    let rid = r.rid(1);
+    let op = r.create("x");
+    let out = r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let d = deadline_timer(&r, &out);
+    r.step(peers_event(false));
+    for node in [1, 3] {
+        r.core.note_p2p_result(r.clk(), node, false);
+    }
+    r.advance(r.core.cfg.inbox_p2p_grace_ms + 1);
+    assert!(!r.core.reaches(r.clk(), 1) && !r.core.reaches(r.clk(), 3));
+    let cfg = r.core.config().clone();
+    let dl = Deadlines::new(&cfg);
+    let ahead = (dl.client_deadline - dl.settle_window).saturating_sub(cfg.inbox_p2p_grace_ms + 1);
+    r.advance(ahead);
+    let mut all = r.step(Event::Timer { id: d });
+    assert_eq!(r.core.stats.settles_sent, 1, "{all:?}");
+    let t0 = r.clk().wait.0;
+    if let Some(get) = s3_ops(&all)
+        .into_iter()
+        .find(|(_, op)| matches!(op, S3Op::LeaseGet))
+        .map(|(id, _)| id)
+    {
+        let stale = Lease {
+            released: true,
+            ..lease_of(0, 1, r.now.plus(1_000).0)
+        };
+        all.extend(r.step(Event::S3 {
+            op: get,
+            result: S3Result::LeaseGet(Ok(Some((stale, tag())))),
+        }));
+    }
+    (r, rid, all, t0)
+}
+
+fn peers_event(up: bool) -> Event {
+    Event::Peers {
+        registry_complete: true,
+        links: [1, 3]
+            .into_iter()
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: up,
+                last_seen: None,
+                rtt_ms: up.then_some(1),
+                since: up.then_some(WaitMs(0)),
+            })
+            .collect(),
+        lapses: 0,
+    }
+}
+
+/// qsla C2 (passes on the parent): a requester cut off from every peer sends
+/// nothing for its settle and ends it in doubt by its window + forward timeout.
+#[test]
+fn qsla_c2_an_isolated_requester_sends_nothing_and_ends_by_the_window() {
+    let (mut r, rid, mut all, t0) = isolated_settle();
+    let cfg = r.core.config().clone();
+    let dl = Deadlines::new(&cfg);
+    let mut told_at = None;
+    while told_at.is_none() && r.clk().wait.0 - t0 < i64::try_from(dl.settle_window * 2).unwrap() {
+        r.advance(10);
+        let out = fire_due(&mut r);
+        if told_in_doubt(&out, rid) {
+            told_at = Some(u64::try_from(r.clk().wait.0 - t0).expect("ms"));
+        }
+        all.extend(out);
+    }
+    assert!(forwards(&all).is_empty(), "an isolated node sent: {all:?}");
+    let told = told_at.expect("never told in doubt");
+    assert!(
+        told <= dl.settle_window + cfg.forward_timeout_ms + 100,
+        "{told}"
+    );
+    assert_eq!(r.core.stats.client_unsettled_eio, 1);
+}
+
+/// qsla K5: a peer that was out of reach and is healed mid-window is probed
+/// within one tick delay of the heal (no peer is written off for the window).
+/// Fails on the parent: nothing is ever sent.
+#[test]
+fn qsla_k5_a_healed_peer_is_probed_within_a_tick() {
+    let (mut r, rid, all, _) = isolated_settle();
+    assert!(forwards(&all).is_empty(), "{all:?}");
+    let out = run_for(&mut r, 300);
+    assert!(forwards(&out).is_empty(), "sent while cut off: {out:?}");
+    r.step(peers_event(true));
+    for node in [1, 3] {
+        r.core.note_p2p_result(r.clk(), node, true);
+    }
+    assert!(r.core.reaches(r.clk(), 1));
+    let delay = r.core.cfg.forward_timeout_ms;
+    let out = run_for(&mut r, delay + 10);
+    assert!(
+        !settle_asks(&out).is_empty(),
+        "no probe within {delay} ms of the heal: {out:?}"
+    );
+    assert_eq!(phase(&r, rid), Phase::WaitingLease);
+}
+
+/// qsla C3 (passes on the parent): a `System` settle on the lease path asks
+/// nobody.
+#[test]
+fn qsla_c3_a_system_settle_on_the_lease_path_asks_nobody() {
+    let mut s = settling(Policy::System, Some(1));
+    onto_the_lease_path(&mut s);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let out = run_for(&mut s.r, 5 * backoff);
+    assert!(forwards(&out).is_empty(), "{out:?}");
+    assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease);
+}
+
+/// Node 2's settle on the lease path (the stale lease read answered), the
+/// requester itself still not the holder; the step's actions.
+fn on_the_lease_path_after_a_stale_read(cached: Option<NodeId>) -> (Settling, Vec<Action>) {
+    let mut s = settling(Policy::Client, cached);
+    let (get, _) = only_s3(&s.start);
+    let stale = Lease {
+        released: true,
+        ..lease_of(0, 1, s.r.now.plus(1_000).0)
+    };
+    let out = s.r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((stale, tag())))),
+    });
+    assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease, "{out:?}");
+    // (The tick armed at the entry is due at once.)
+    let mut out = out;
+    out.extend(fire_due(&mut s.r));
+    (s, out)
+}
+
+/// qsla K1: this node wins the lease while a probe is in flight: the op is
+/// resolved once, the late reply to the probe is dropped, and `by_req` holds
+/// nothing of the op. Fails on the parent: no probe is ever sent.
+#[test]
+fn qsla_k1_a_lease_won_with_a_probe_in_flight_resolves_once_and_unmaps_it() {
+    let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+    let asks = settle_asks(&out);
+    let [(_, probe)] = asks.as_slice() else {
+        panic!("expected the first probe at once: {out:?}");
+    };
+    let probe = *probe;
+    assert!(s.r.core.by_req.contains_key(&probe));
+    s.r.hold(2, None);
+    let now = s.r.clk();
+    let mut out = Vec::new();
+    s.r.core.on_acquire_finished(now, true, &s.r.meta, &mut out);
+    out.extend(s.r.archive_lands());
+    assert!(!told_in_doubt(&out, s.rid), "{out:?}");
+    assert!(!s.r.core.clients.contains_key(&s.rid), "{out:?}");
+    assert!(s.r.core.by_req.is_empty(), "{:?}", s.r.core.by_req);
+    let late = answer(&mut s.r, 1, probe, MutateOutcome::Busy);
+    assert!(replies(&late).is_empty(), "{late:?}");
+    assert!(s.r.core.by_req.is_empty());
+}
+
+/// qsla K2: nodes that name each other as the holder, again and again, do not
+/// make the settle probe faster than the tick: the sends stay within a bound
+/// set by the delay. (The tick's probe only hears a redirect, so the bound
+/// is the tick's own, and the test also covers the final-ask-free chain.
+/// It fails on the parent, which sends nothing.)
+#[test]
+fn qsla_k2_ping_pong_redirects_do_not_outrun_the_tick() {
+    let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let span = 3_000;
+    let mut sent = 0;
+    let mut pending = forwards(&out);
+    for _ in 0..span / 10 {
+        while let Some((to, req)) = pending.pop() {
+            sent += 1;
+            let outcome = if to == 1 {
+                MutateOutcome::NotHolder { holder: 3 }
+            } else {
+                MutateOutcome::NotHolder { holder: 0 }
+            };
+            pending.extend(forwards(&answer(&mut s.r, to, req, outcome)));
+        }
+        s.r.advance(10);
+        pending.extend(forwards(&fire_due(&mut s.r)));
+    }
+    assert!(sent >= 2, "no probe was sent: {sent}");
+    assert!(
+        sent <= 2 * (span / backoff + 2),
+        "{sent} sends in {span} ms with a {backoff} ms tick"
+    );
+}
+
+/// qsla K3: a dead root and peers that answer `NotHolder { 0 }`: the tick
+/// moves the op and its acquisition not at all (no S3 request, no new job,
+/// the phase and attempts stay), and when this node wins the lease the op is
+/// resolved at once. Fails on the parent: nothing is asked.
+#[test]
+fn qsla_k3_probes_leave_the_acquisition_alone_and_a_won_lease_resolves() {
+    let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+    let mut all = out;
+    let mut asks = 0;
+    for _ in 0..200 {
+        for (to, req) in forwards(&all) {
+            asks += 1;
+            let o = answer(&mut s.r, to, req, MutateOutcome::NotHolder { holder: 0 });
+            assert!(s3_ops(&o).is_empty(), "the answer moved S3: {o:?}");
+        }
+        s.r.advance(10);
+        all = fire_due(&mut s.r);
+        assert!(s3_ops(&all).is_empty(), "the tick moved S3: {all:?}");
+        assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease);
+        assert_eq!(s.r.core.clients[&s.rid].attempts, 0);
+    }
+    assert!(asks >= 2, "only {asks} probes in 2 s");
+    s.r.hold(2, None);
+    let now = s.r.clk();
+    let mut out = Vec::new();
+    s.r.core.on_acquire_finished(now, true, &s.r.meta, &mut out);
+    out.extend(s.r.archive_lands());
+    assert!(!s.r.core.clients.contains_key(&s.rid), "{out:?}");
+    assert!(!told_in_doubt(&out, s.rid), "{out:?}");
+}
+
+/// qsla K4 (passes on the parent): an `ack=s3` settle that an ADR-77 hold
+/// applies to is not probed by the tick, whoever answers.
+#[test]
+fn qsla_k4_a_held_ack_s3_settle_is_not_probed() {
+    let mut s = settling(Policy::Client, Some(1));
+    s.r.core.cfg.ack_s3 = true;
+    s.r.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    onto_the_lease_path(&mut s);
+    let out = run_for(&mut s.r, 1_500);
+    assert!(forwards(&out).is_empty(), "{out:?}");
+}
+
+/// qsla K6 (passes on the parent): a settle that already took a final ask,
+/// a forward grace or ADR-77's final ask is not given a second extension at
+/// its deadline.
+#[test]
+fn qsla_k6_the_final_ask_does_not_stack_with_another_grace() {
+    for which in 0..3 {
+        let mut s = settling(Policy::Client, Some(1));
+        onto_the_lease_path(&mut s);
+        {
+            let c = s.r.core.clients.get_mut(&s.rid).expect("op");
+            match which {
+                0 => c.final_ask = true,
+                1 => c.forward_grace = true,
+                _ => c.hold_final_asked = true,
+            }
+        }
+        let id = s.r.core.clients[&s.rid].deadline;
+        let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+            panic!("no deadline timer");
+        };
+        let ahead = u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead");
+        s.r.advance(ahead);
+        let out = s.r.step(Event::Timer { id });
+        assert!(told_in_doubt(&out, s.rid), "case {which}: {out:?}");
+        assert!(forwards(&out).is_empty(), "case {which}: {out:?}");
+    }
+}
+
+/// qsla K7 (passes on the parent): when the epoch stops taking writes the
+/// tick stops probing.
+#[test]
+fn qsla_k7_a_freezing_epoch_stops_the_tick() {
+    let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+    let mut all = out;
+    all.extend(run_for(&mut s.r, 300));
+    assert!(!settle_asks(&all).is_empty(), "the tick never probed");
+    s.r.core.epoch.frozen = true;
+    let later = run_for(&mut s.r, 1_500);
+    assert!(forwards(&later).is_empty(), "{later:?}");
+}
+
+/// qsla U6: a `Held` answer to the final ask moves the deadline once more, by
+/// a settle window (ADR-58 C5, FX-3 (c)), and never past the settle's cap: a
+/// node that still has the op is waited for.
+#[test]
+fn qsla_u6_a_held_answer_to_the_final_ask_extends_by_a_window_under_the_cap() {
+    for capped in [false, true] {
+        let mut s = settling(Policy::Client, Some(1));
+        onto_the_lease_path(&mut s);
+        let window = Deadlines::new(&s.r.core.config().clone()).settle_window;
+        let fwd = s.r.core.cfg.forward_timeout_ms;
+        let id = s.r.core.clients[&s.rid].deadline;
+        let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+            panic!("no deadline timer");
+        };
+        s.r.advance(u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead"));
+        let out = s.r.step(Event::Timer { id });
+        let asks = settle_asks(&out);
+        let [(1, req)] = asks.as_slice() else {
+            panic!("expected the final ask of node 1: {out:?}");
+        };
+        let now = s.r.clk().wait.0;
+        let cap = now + i64::try_from(fwd).expect("ms") + 50;
+        if capped {
+            s.r.core.clients.get_mut(&s.rid).expect("op").settle_cap = WaitMs(cap);
+        }
+        answer(&mut s.r, 1, *req, MutateOutcome::held(50));
+        let id2 = s.r.core.clients[&s.rid].deadline;
+        let Some(TimerAt::Wait(at2)) = s.r.core.timer_at(id2) else {
+            panic!("no moved deadline timer");
+        };
+        let moved = at2.0 - now;
+        if capped {
+            assert_eq!(at2.0, cap, "the cap did not bind");
+        } else {
+            assert_eq!(moved, i64::try_from(window).expect("ms"), "{moved}");
+        }
+        assert!(moved > i64::try_from(fwd).expect("ms"), "{moved}");
+        assert_eq!(s.r.core.stats.client_unsettled_eio, 0);
+    }
+}
+
+/// qsla K8: a probe's answer that arrives after the op moved on to a phase
+/// that waits for nothing of the probe (a park after the lease was won) is
+/// dropped, not adopted over the park. Fails on the parent: no probe is sent.
+#[test]
+fn qsla_k8_a_probe_answer_is_not_adopted_over_a_park() {
+    let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+    let asks = settle_asks(&out);
+    let [(_, probe)] = asks.as_slice() else {
+        panic!("expected the first probe at once: {out:?}");
+    };
+    s.r.core.clients.get_mut(&s.rid).expect("op").phase = Phase::Recalling;
+    answer(&mut s.r, 1, *probe, MutateOutcome::held(50));
+    assert_eq!(phase(&s.r, s.rid), Phase::Recalling);
+}
+
+/// qsla K9 (passes on the parent): a settle with an inbox batch is not probed
+/// (ADR-78, not covered: the F1 tombstone interplay).
+#[test]
+fn qsla_k9_a_settle_with_an_inbox_batch_is_not_probed() {
+    let mut s = settling(Policy::Client, Some(1));
+    s.r.core
+        .clients
+        .get_mut(&s.rid)
+        .expect("op")
+        .inbox_keys
+        .push(constellation_store_s3::inbox::InboxKey {
+            epoch: 1,
+            node: 2,
+            n: 1,
+        });
+    onto_the_lease_path(&mut s);
+    let out = run_for(&mut s.r, 1_500);
+    assert!(forwards(&out).is_empty(), "{out:?}");
+}
+
+/// qsla K10: a probe that no answer reached stands in for the next ones until
+/// a forward timeout has passed. Fails on the parent: no probe is sent.
+#[test]
+fn qsla_k10_an_unanswered_probe_is_not_sent_again_within_a_forward_timeout() {
+    let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+    assert_eq!(settle_asks(&out).len(), 1, "{out:?}");
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let early = run_for(&mut s.r, fwd - 60);
+    assert!(settle_asks(&early).is_empty(), "{early:?}");
+    let later = run_for(&mut s.r, 200);
+    assert_eq!(settle_asks(&later).len(), 1, "{later:?}");
+}
+
+/// qsla K11 (passes on the parent): an op of a replay is not probed, even
+/// marked as settling.
+#[test]
+fn qsla_k11_a_replays_op_on_the_lease_path_is_not_probed() {
+    let (_holder, mut r) = pair();
+    let rid = r.rid(1);
+    let op = r.create("x");
+    let mut out = Vec::new();
+    r.core.submit(
+        r.clk(),
+        rid,
+        op,
+        Policy::Client,
+        Default::default(),
+        crate::core::client::Origin::Replay {
+            queue_seq: 1,
+            deps: Default::default(),
+        },
+        &r.meta,
+        &mut out,
+    );
+    r.core.clients.get_mut(&rid).expect("op").settle = true;
+    let now = r.clk();
+    let mut out = Vec::new();
+    r.core.lease_path(now, rid, &r.meta, &mut out);
+    assert_eq!(phase(&r, rid), Phase::WaitingLease, "{out:?}");
+    let later = run_for(&mut r, 1_500);
+    assert!(forwards(&later).is_empty(), "{later:?}");
+}
+
+/// qsla K12: a tick probe answered with a redirect or `Held` is only heard:
+/// the op stays on the lease path (its phase and its retry timer are what
+/// they were). Fails on the parent: no probe is sent.
+#[test]
+fn qsla_k12_a_probe_answer_that_is_not_an_outcome_leaves_the_phase() {
+    for outcome in [
+        MutateOutcome::NotHolder { holder: 3 },
+        MutateOutcome::held(50),
+    ] {
+        let (mut s, out) = on_the_lease_path_after_a_stale_read(None);
+        let asks = settle_asks(&out);
+        let [(to, probe)] = asks.as_slice() else {
+            panic!("expected the first probe at once: {out:?}");
+        };
+        let timer = s.r.core.clients[&s.rid].timer;
+        let out = answer(&mut s.r, *to, *probe, outcome.clone());
+        assert!(forwards(&out).is_empty(), "{outcome:?}: {out:?}");
+        assert_eq!(phase(&s.r, s.rid), Phase::WaitingLease, "{outcome:?}");
+        assert_eq!(s.r.core.clients[&s.rid].timer, timer, "{outcome:?}");
+    }
+}
+
+/// qsla K13 (passes on the parent): a node that holds the lease is not probed
+/// for a settle on the lease path (its acquisition resolves the op itself).
+#[test]
+fn qsla_k13_a_lease_holder_does_not_probe() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    s.r.hold(2, None);
+    let out = run_for(&mut s.r, 1_500);
+    assert!(forwards(&out).is_empty(), "{out:?}");
+}
+
+/// qsla U7: the final ask finds a tick probe still in flight and adopts it: a
+/// `Held` answer to it counts as the final ask's (the window's extension),
+/// not as the tick's, which is only heard. Fails on the parent: no probe.
+#[test]
+fn qsla_u7_a_tick_probe_in_flight_at_the_deadline_becomes_the_final_ask() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let window = Deadlines::new(&s.r.core.config().clone()).settle_window;
+    let id = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+        panic!("no deadline timer");
+    };
+    let ahead = u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead");
+    // (The tick's first probe leaves 300 ms before the deadline: younger than
+    // a forward timeout when it comes.)
+    s.r.advance(ahead - 300);
+    let out = fire_due(&mut s.r);
+    let asks = settle_asks(&out);
+    let [(1, req)] = asks.as_slice() else {
+        panic!("expected the tick's probe of node 1: {out:?}");
+    };
+    s.r.advance(300);
+    let out = s.r.step(Event::Timer { id });
+    assert!(!told_in_doubt(&out, s.rid), "{out:?}");
+    assert!(settle_asks(&out).is_empty(), "a second probe: {out:?}");
+    let now = s.r.clk().wait.0;
+    answer(&mut s.r, 1, *req, MutateOutcome::held(50));
+    let id2 = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at2)) = s.r.core.timer_at(id2) else {
+        panic!("no moved deadline timer");
+    };
+    assert_eq!(at2.0 - now, i64::try_from(window).expect("ms"));
+}
+
+/// Node 2 on a roster of nodes 1 and 3 to 6, all reachable, its settle on the
+/// lease path after a stale read.
+fn on_the_lease_path_with_a_big_roster() -> (Settling, Vec<Action>) {
+    let (holder, mut r) = pair();
+    r.step(Event::Peers {
+        registry_complete: true,
+        links: [1, 3, 4, 5, 6]
+            .into_iter()
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: true,
+                last_seen: None,
+                rtt_ms: Some(1),
+                since: Some(WaitMs(0)),
+            })
+            .collect(),
+        lapses: 0,
+    });
+    let rid = r.rid(1);
+    let op = r.create("x");
+    let out = r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let d = deadline_timer(&r, &out);
+    r.core.lease.cached_holder = None;
+    let dl = Deadlines::new(&r.core.config().clone());
+    r.advance(dl.client_deadline - dl.settle_window);
+    let start = r.step(Event::Timer { id: d });
+    let mut s = Settling {
+        holder,
+        r,
+        rid,
+        start,
+    };
+    let (get, _) = only_s3(&s.start);
+    let stale = Lease {
+        released: true,
+        ..lease_of(0, 1, s.r.now.plus(1_000).0)
+    };
+    let mut out = s.r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((stale, tag())))),
+    });
+    out.extend(fire_due(&mut s.r));
+    (s, out)
+}
+
+/// qsla K14: a tick probe answered `NotHolder { h }` or `Held` is heard, and
+/// the next ask goes to that node first, not to the next of a long roster.
+/// Fails on the parent: no probe is sent.
+#[test]
+fn qsla_k14_a_named_holder_is_asked_next() {
+    for named in [6, 5] {
+        let (mut s, out) = on_the_lease_path_with_a_big_roster();
+        let asks = settle_asks(&out);
+        let [(first, req)] = asks.as_slice() else {
+            panic!("expected the first probe at once: {out:?}");
+        };
+        assert_eq!(*first, 1, "the rotation starts at the lowest node");
+        // (`Held` names the answering node itself.)
+        let outcome = if named == 6 {
+            MutateOutcome::NotHolder { holder: 6 }
+        } else {
+            MutateOutcome::held(50)
+        };
+        let from = if named == 6 { 1 } else { 5 };
+        answer(&mut s.r, from, *req, outcome);
+        let mut next = None;
+        for _ in 0..20 {
+            s.r.advance(10);
+            if let Some((to, _)) = settle_asks(&fire_due(&mut s.r)).first() {
+                next = Some(*to);
+                break;
+            }
+        }
+        assert_eq!(next, Some(named), "the named node is not asked first");
+    }
+}
+
+/// qsla K15 (passes on the parent): with peer-to-peer or forwarding off a
+/// settle on the lease path sends no probe, and its second deadline takes no
+/// final ask.
+#[test]
+fn qsla_k15_without_p2p_or_forwarding_nothing_is_probed() {
+    for p2p in [false, true] {
+        let mut s = settling(Policy::Client, Some(1));
+        s.r.core.cfg.p2p = p2p;
+        s.r.core.cfg.forwarding = !p2p;
+        onto_the_lease_path(&mut s);
+        let out = run_for(&mut s.r, 1_500);
+        assert!(forwards(&out).is_empty(), "p2p {p2p}: {out:?}");
+        let id = s.r.core.clients[&s.rid].deadline;
+        let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+            panic!("no deadline timer");
+        };
+        let ahead = u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead");
+        s.r.advance(ahead);
+        let out = s.r.step(Event::Timer { id });
+        assert!(forwards(&out).is_empty(), "p2p {p2p}: {out:?}");
+        assert!(told_in_doubt(&out, s.rid), "p2p {p2p}: {out:?}");
+    }
+}

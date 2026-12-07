@@ -26547,6 +26547,49 @@ fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
     );
 }
 
+/// qsla (Q-SETTLE-LEASE-ASK, class A): a client-origin settle that waits on the
+/// lease path (a stale lease read, or `NotHolder{0}` from a stale holder) asks
+/// no reachable sequencer, so its requester is told an unsettled `EIO` while
+/// one could have answered (I4). Cell
+/// `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` under slow lease reads
+/// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`); seeds 1543, 531, 57, 822 and 1967
+/// fail on the parent with that I4 violation (no row lands late and every
+/// forward was answered: an availability bug).
+#[test]
+fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
+    let mut failed = Vec::new();
+    for seed in [1543, 531, 57, 822, 1967] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
+        };
+        match run_seed(seed, config) {
+            Ok(report) => assert_eq!(report.late_landings, 0, "seed {seed}"),
+            Err(e) => failed.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// qsla: the same class under `ack=local` (the cell without `s3ack`), at lr,
+/// seeds 1898 and 1606 (Busy x4, then the lease path, with the root reachable
+/// and never asked). (Seed 1381 settles through the inbox: not covered, ADR-78.)
+#[test]
+fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
+    let mut failed = Vec::new();
+    for seed in [1898, 1606] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
+        };
+        match run_seed(seed, config) {
+            Ok(report) => assert_eq!(report.late_landings, 0, "seed {seed}"),
+            Err(e) => failed.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// s3hold control: the same cell and seeds without `s3ack` pass (under
 /// `ack=local` the non-stealable holder answers at once).
 #[test]

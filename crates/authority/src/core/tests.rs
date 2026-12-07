@@ -108870,6 +108870,9 @@ mod c3_lane;
 #[path = "held_acquire_tests.rs"]
 mod held_acquire;
 
+#[path = "qsla_tests.rs"]
+mod qsla;
+
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
 /// forward while a renewal the root answered is fresh, but a fresh renewal
