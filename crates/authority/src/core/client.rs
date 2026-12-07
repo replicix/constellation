@@ -217,6 +217,23 @@ pub(crate) struct ClientOp {
     pub probe_dead: Vec<NodeId>,
     /// Whether the probe in flight (`probe`) was sent with `settle` set.
     pub probe_settle: bool,
+    /// ADR-78: the probe in flight is the tick's (its answers that are not an
+    /// outcome are only heard, so the op stays in its lease-ish phase).
+    pub probe_tick: bool,
+    /// ADR-78: the node a tick probe's `NotHolder { h }` named, or that
+    /// answered it `Held`: the next ask goes there first (when reachable).
+    pub ask_hint: Option<NodeId>,
+    /// ADR-78: the settle-ask tick of a settle waiting on the lease path.
+    pub ask_timer: Option<crate::ids::TimerId>,
+    /// ADR-78: when the tick last probed a node (a re-entry never probes
+    /// sooner than the tick's delay after it).
+    pub last_settle_ask: Option<WaitMs>,
+    /// ADR-78: the nodes the tick has probed in this rotation (every one once
+    /// before any again).
+    pub settle_asked: Vec<NodeId>,
+    /// ADR-78: the probes sent since the settle last left the lease path;
+    /// the tick's delay grows with it, up to a forward timeout.
+    pub ask_k: u32,
     /// TFIX R2: the request of the forward in flight, if it was sent with
     /// `settle` set (the only requests whose late answer is adopted).
     pub fwd_settle: Option<OpId>,
@@ -761,6 +778,16 @@ fn live_rows(streams: &Streams, replica: &dyn Replica) -> Streams {
     live
 }
 
+/// What [`Core::settle_ask_next`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleAsk {
+    Sent,
+    /// A probe younger than a forward timeout is out.
+    InFlight,
+    /// Nobody reachable to ask.
+    None,
+}
+
 impl Core {
     // ---- entry ----
 
@@ -1041,6 +1068,12 @@ impl Core {
                 probed: Vec::new(),
                 probe_dead: Vec::new(),
                 probe_settle: false,
+                probe_tick: false,
+                ask_hint: None,
+                ask_timer: None,
+                last_settle_ask: None,
+                settle_asked: Vec::new(),
+                ask_k: 0,
                 fwd_settle: None,
                 late_reqs: Vec::new(),
                 moot_backoff_epoch: None,
@@ -1846,6 +1879,7 @@ impl Core {
                     c.phase = Phase::LearnHolder;
                     c.learn_read = Some(read);
                 }
+                self.arm_settle_ask(now, rid, out);
             }
         }
     }
@@ -2481,6 +2515,50 @@ impl Core {
                 self.note_p2p_result(now, from, true);
                 return;
             }
+            // ADR-78: the tick's probe stands for the forward only when it
+            // brings an outcome. Any other answer (a redirect, `Held`, a
+            // refusal to answer) is only heard: adopting it moved the op out
+            // of `WaitingLease` or `AcquireRetry`, where the deadline's claim
+            // extension and the cut's wake wait for it.
+            if c.probe_tick
+                && !matches!(
+                    outcome,
+                    MutateOutcome::Accepted { .. }
+                        | MutateOutcome::Errno(_)
+                        | MutateOutcome::Exists { .. }
+                        | MutateOutcome::Abandoned
+                )
+            {
+                match outcome {
+                    MutateOutcome::NotHolder { holder } if holder != self.cfg.node_id => {
+                        c.ask_hint = Some(holder);
+                    }
+                    MutateOutcome::Held { .. } => c.ask_hint = Some(from),
+                    _ => {}
+                }
+                self.note_p2p_result(now, from, true);
+                return;
+            }
+            // ADR-78: only a phase that waits for an answer adopts it; an op
+            // that won the lease meanwhile (`Recalling`, a park) keeps its
+            // own, and the answer is dropped (the request is unmapped above).
+            if !matches!(
+                c.phase,
+                Phase::Forwarded { .. }
+                    | Phase::Backoff
+                    | Phase::LearnHolder
+                    | Phase::WaitingLease
+                    | Phase::AcquireRetry
+            ) {
+                return;
+            }
+            c.ask_k = 0;
+            if let Some(t) = c.ask_timer.take() {
+                self.cancel_timer(t, out);
+            }
+            let Some(c) = self.clients.get_mut(&rid) else {
+                return;
+            };
             let old = match c.phase {
                 Phase::Forwarded { req: old, .. } => Some(old),
                 _ => None,
@@ -3108,6 +3186,9 @@ impl Core {
         for late in &c.late_reqs {
             self.by_req.remove(&late.req);
         }
+        if let Some((req, ..)) = c.probe {
+            self.by_req.remove(&req);
+        }
     }
 
     /// TFIX R2: the request of a settle's forward that gave up (its timeout,
@@ -3559,6 +3640,7 @@ impl Core {
             replica,
             out,
         );
+        self.arm_settle_ask(now, rid, out);
     }
 
     /// The acquire job ended: every op waiting for the lease either
@@ -3935,6 +4017,7 @@ impl Core {
         c.phase = Phase::AcquireRetry;
         let timer = self.set_timer_wait(now.wait.plus(delay), Timer::AcquireRetry(rid), out);
         self.clients.get_mut(&rid).expect("present").timer = Some(timer);
+        self.arm_settle_ask(now, rid, out);
     }
 
     pub(crate) fn on_acquire_retry(
@@ -5682,6 +5765,10 @@ impl Core {
                 return;
             }
         }
+        // ADR-78: a settle on the lease path asks once more.
+        if second && self.settle_final_ask_general(now, rid, replica, out) {
+            return;
+        }
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -6891,7 +6978,6 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         let timeout = self.cfg.forward_timeout_ms as i64;
-        let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -6900,6 +6986,8 @@ impl Core {
                 return;
             }
             c.probe = None;
+            // (An expired tick probe's node lands here too: the tick's rotation
+            // never reads `probe_dead`, so it stays asked.)
             c.probe_dead.push(node);
             self.by_req.remove(&req);
         }
@@ -6921,11 +7009,32 @@ impl Core {
             return;
         };
         c.probed.push(node);
+        self.stats.settle_frozen_asks += 1;
+        self.settle_probe_to(now, rid, node, false, replica, out);
+    }
+
+    /// Send `rid` to `node` as the settle's probe (`c.probe`): the request
+    /// is mapped to the op, the phase, timers and attempts are untouched.
+    /// ADR-58 follow-up (the frozen path's extra peers) and ADR-78 (the
+    /// lease path's tick) send it.
+    fn settle_probe_to(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        node: NodeId,
+        tick: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let req = self.op_id();
         let acked_through = self.acked.floor();
-        let c = self.clients.get_mut(&rid).expect("present");
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return;
+        };
         c.probe = Some((req, node, now.wait));
         c.probe_settle = c.settle;
+        c.probe_tick = tick;
         c.mark_sent();
         let (deps, op, tag) = (c.deps, c.op.clone(), c.tag.clone());
         let (settle, touched_gen, inbox_ever) = (c.settle, c.touched_gen, c.inbox_ever);
@@ -6938,7 +7047,6 @@ impl Core {
             (window, client_deadline),
         );
         self.by_req.insert(req, rid);
-        self.stats.settle_frozen_asks += 1;
         out.push(Action::Send {
             to: node,
             msg: PeerMsg::MutateRequest {
@@ -6956,6 +7064,213 @@ impl Core {
                 echo,
             },
         });
+    }
+
+    /// ADR-78: a phase a settle waits for the lease in.
+    fn lease_ish(phase: &Phase) -> bool {
+        matches!(
+            phase,
+            Phase::LearnHolder | Phase::WaitingLease | Phase::AcquireRetry
+        )
+    }
+
+    /// ADR-78: the tick's delay after `k` probes: a forward backoff per
+    /// probe, up to a forward timeout.
+    fn settle_ask_delay(&self, k: u32) -> u64 {
+        self.cfg
+            .forward_backoff_ms
+            .max(10)
+            .saturating_mul(u64::from(k.max(1)))
+            .min(self.cfg.forward_timeout_ms)
+            .max(10)
+    }
+
+    /// ADR-78: whether the settle of `rid` is one the tick asks for: a
+    /// client's settle on the lease path that an ADR-77 hold does not have,
+    /// with nothing of it in an inbox, where nodes can be asked and the epoch
+    /// takes writes.
+    fn settle_ask_fits(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        self.clients.get(&rid).is_some_and(|c| {
+            c.settle
+                && matches!(c.origin, Origin::Client)
+                && c.policy == Policy::Client
+                && Self::lease_ish(&c.phase)
+                && c.inbox_keys.is_empty()
+        }) && self.cfg.forwarding
+            && self.cfg.p2p
+            && !self.epoch_refuses_writes()
+            && self.lease.held.is_none()
+            && !self.lease.epoch_held()
+            && !self.hold_applies(rid, replica)
+    }
+
+    /// ADR-78: arm the settle-ask tick when a settle enters the lease path
+    /// (a no-op while armed). It is due at the delay after the last probe,
+    /// at once for the first: a re-entry never probes sooner.
+    fn arm_settle_ask(&mut self, now: Now, rid: Rid, out: &mut Vec<Action>) {
+        let Some(c) = self.clients.get(&rid) else {
+            return;
+        };
+        if c.ask_timer.is_some()
+            || !c.settle
+            || !matches!(c.origin, Origin::Client)
+            || c.policy != Policy::Client
+            || !Self::lease_ish(&c.phase)
+        {
+            return;
+        }
+        let due = c.last_settle_ask.map_or(now.wait, |at| {
+            at.plus(self.settle_ask_delay(c.ask_k)).max(now.wait)
+        });
+        let timer = self.set_timer_wait(due, Timer::SettleAsk(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.ask_timer = Some(timer);
+        }
+    }
+
+    /// ADR-78: the tick. A settle that still waits for the lease probes one
+    /// reachable node beside the lease path (`settle_probe_to`: the phase,
+    /// the retry timer and the attempts stay as they are) and arms the next
+    /// tick. A tick that finds the settle off the lease path, or no longer
+    /// one the tick asks for, ends the chain: the next entry arms it again.
+    pub(crate) fn on_settle_ask(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return;
+        };
+        c.ask_timer = None;
+        if !Self::lease_ish(&c.phase) {
+            c.ask_k = 0;
+            return;
+        }
+        if !self.settle_ask_fits(rid, replica) {
+            return;
+        }
+        if self.settle_ask_next(now, rid, true, replica, out) == SettleAsk::Sent {
+            self.stats.settle_lease_asks += 1;
+        }
+        self.arm_settle_ask(now, rid, out);
+    }
+
+    /// ADR-78: probe the next reachable node of the rotation (the epoch's
+    /// carrier, the cached holder, then the roster's peers; each once before
+    /// any again; none excluded for its earlier `NotHolder { 0 }`, which a
+    /// node answers mid-takeover). A probe younger than a forward timeout
+    /// stands in for the next one.
+    fn settle_ask_next(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        tick: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> SettleAsk {
+        let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
+        let me = self.cfg.node_id;
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return SettleAsk::None;
+        };
+        // (A tick that sends nothing still counts as the last: the next one
+        // is a delay away, not at this instant.)
+        c.last_settle_ask = Some(now.wait);
+        if let Some((req, _, at)) = c.probe {
+            if now.wait.since(at) < timeout {
+                return SettleAsk::InFlight;
+            }
+            c.probe = None;
+            self.by_req.remove(&req);
+        }
+        let mut order: Vec<NodeId> = Vec::new();
+        let peers: Vec<NodeId> = self.roster.links().keys().copied().collect();
+        for n in self
+            .pr
+            .carried
+            .map(|c| c.node)
+            .into_iter()
+            .chain(self.lease.cached_holder)
+            .chain(peers)
+        {
+            if n != me && n != 0 && !order.contains(&n) {
+                order.push(n);
+            }
+        }
+        order.retain(|n| self.reaches(now, *n));
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return SettleAsk::None;
+        };
+        let hinted = c.ask_hint.take().filter(|h| order.contains(h));
+        let rotated = || order.iter().copied().find(|n| !c.settle_asked.contains(n));
+        let node = match hinted.or_else(rotated) {
+            Some(node) => node,
+            None => {
+                let Some(first) = order.first().copied() else {
+                    return SettleAsk::None;
+                };
+                c.settle_asked.clear();
+                first
+            }
+        };
+        tracing::debug!(
+            node = me,
+            ?rid,
+            asks = node,
+            candidates = ?order,
+            k = c.ask_k,
+            "settle: probing a reachable node beside the lease path"
+        );
+        c.settle_asked.push(node);
+        c.ask_k = c.ask_k.saturating_add(1);
+        self.settle_probe_to(now, rid, node, tick, replica, out);
+        SettleAsk::Sent
+    }
+
+    /// ADR-78: a settle that waits on the lease path at its second deadline
+    /// gets one last ask and one forward timeout for the answer, once: it
+    /// shares `final_ask` and `forward_grace` with ADR-58 C5, C5b and the
+    /// frozen grace, so the extensions never stack, and an ADR-77 hold keeps
+    /// its own. Not capped by `settle_cap` (it happens once). `true`: the
+    /// deadline moved, nothing else to do.
+    fn settle_final_ask_general(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let spent = self.clients.get(&rid).is_none_or(|c| {
+            c.final_ask || c.forward_grace || c.hold_final_asked || c.hold_since.is_some()
+        });
+        if spent
+            || !self.settle_ask_fits(rid, replica)
+            || self.settled_outcome(rid, replica).is_some()
+        {
+            return false;
+        }
+        // (The extension fails only for a zero forward timeout: checked
+        // first, so a probe is never sent for a deadline that does not move.)
+        if self.cfg.forward_timeout_ms == 0 {
+            return false;
+        }
+        let at = now.wait.plus(self.cfg.forward_timeout_ms);
+        if self.settle_ask_next(now, rid, false, replica, out) == SettleAsk::None
+            || !self.extend_settle_deadline(rid, at, Some(now.wait), out)
+        {
+            return false;
+        }
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.final_ask = true;
+            c.forward_grace = true;
+            // (A tick probe still in flight is adopted as the final ask's: the
+            // settle is at its end, so its answers, `Held` included, count.)
+            c.probe_tick = false;
+        }
+        self.stats.settle_final_asks_general += 1;
+        true
     }
 
     /// [`Self::settle_ask_peers`] in an epoch that refuses writes: with
@@ -7451,6 +7766,9 @@ impl Core {
             }
         }
         self.log_if_slow(now, rid, &c, "in doubt", replica);
+        if let Some(t) = c.ask_timer {
+            self.cancel_timer(t, out);
+        }
         self.cancel_timer(c.deadline, out);
         if let Some(t) = c.timer {
             self.cancel_timer(t, out);
@@ -7662,6 +7980,9 @@ impl Core {
         self.inbox.forget_reroute(rid);
         self.end_lock_hold(&c, rid, replica);
         self.log_if_slow(now, rid, &c, &format!("{outcome:?}"), replica);
+        if let Some(t) = c.ask_timer {
+            self.cancel_timer(t, out);
+        }
         self.cancel_timer(c.deadline, out);
         if let Some(t) = c.timer {
             self.cancel_timer(t, out);

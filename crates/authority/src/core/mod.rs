@@ -2500,6 +2500,15 @@ pub struct Stats {
     /// ADR-58 C5: second deadlines that asked the root once more because the
     /// settle's last answer was its `Held` behind a lost chunk.
     pub settle_final_asks: u64,
+    /// ADR-78: probes of the settle-ask tick (a settle on the lease path),
+    /// and the second deadlines that asked once more and waited a forward
+    /// timeout for it.
+    pub settle_lease_asks: u64,
+    pub settle_final_asks_general: u64,
+    /// ADR-78: lease reads and acquire jobs the core started, to compare the
+    /// tick's neutrality for the lease path.
+    pub lease_gets_issued: u64,
+    pub acquire_jobs_finished: u64,
     /// ... and of those, the ones the root answered `Held` behind the lost
     /// chunk again (the settle ended in doubt at that answer).
     /// (A settle routed once more by ADR-58 C5b and answered so ends here too.)
@@ -3246,6 +3255,8 @@ enum Timer {
     /// `Core::repeat_observed_upload`'s timer.
     ObservedUpload,
     AcquireRetry(Rid),
+    /// ADR-78: a settle on the lease path probes a reachable node.
+    SettleAsk(Rid),
     ClientDeadline(Rid),
     ReplayDrain,
     /// A job's outstanding peer request (`req`) went unanswered.
@@ -3345,6 +3356,7 @@ impl Timer {
             Timer::OwnRecordWait(_) => TimerKind::OwnRecordWait,
             Timer::ObservedUpload => TimerKind::ObservedUpload,
             Timer::AcquireRetry(_) => TimerKind::AcquireRetry,
+            Timer::SettleAsk(_) => TimerKind::SettleAsk,
             Timer::ClientDeadline(_) => TimerKind::ClientDeadline,
             Timer::ReplayDrain => TimerKind::ReplayDrain,
             Timer::JobRequestTimeout(_) => TimerKind::JobRequestTimeout,
@@ -3870,6 +3882,11 @@ impl Core {
     /// EC2 campaign 8 A-1: this node's own S3 path, for `status`.
     pub fn own_s3(&self) -> OwnS3 {
         self.own_s3
+    }
+
+    /// Requests mapped to a client op (a run that is quiet holds none).
+    pub fn by_req_len(&self) -> usize {
+        self.by_req.len()
     }
 
     pub fn epoch_state(&self) -> EpochState {
@@ -5057,6 +5074,7 @@ impl Core {
             Timer::OwnRecordWait(rid) => self.on_own_record_wait(now, rid, out),
             Timer::ObservedUpload => self.on_observed_upload(now, replica, out),
             Timer::AcquireRetry(rid) => self.on_acquire_retry(now, rid, replica, out),
+            Timer::SettleAsk(rid) => self.on_settle_ask(now, rid, replica, out),
             Timer::ClientDeadline(rid) => self.on_client_deadline_timer(now, rid, replica, out),
             Timer::ReplayDrain => {
                 self.drain_timer = None;
@@ -5835,6 +5853,9 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> OpId {
         let op = self.op_id();
+        if matches!(req, crate::action::S3Op::LeaseGet) {
+            self.stats.lease_gets_issued += 1;
+        }
         self.s3.insert(op, purpose);
         // Plan 30 §M9: the *send* time bounds the S3 liveness a
         // successful result proves (see `backup::note_s3_liveness`).

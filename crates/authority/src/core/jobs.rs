@@ -5766,6 +5766,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         self.pending_plan = None;
+        self.stats.acquire_jobs_finished += 1;
         self.promise_check_abandon(out);
         if let Some(t) = self.bk.kept.take().and_then(|k| k.timer) {
             self.cancel_timer(t, out);

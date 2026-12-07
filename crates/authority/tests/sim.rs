@@ -7696,11 +7696,15 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// 1754, 2248, 2452, 2533 and 4012 (the first forty it prints), and the pin
 /// runs 1452, 2452 and 4012. Plan 46 M1.4 R4 moved all three off it; of seeds
 /// 0..4,499 the finder gives 1558, 1754, 2052, 2248, 3568 and 4411, and the pin
-/// runs 1558, 1754 and 2052 (each with a renewal).
+/// runs 1558, 1754 and 2052 (each with a renewal). ADR-78: the settle's tick
+/// moved 2052 off the path (its run now ends an op unsettled with a sequencer
+/// reachable for 190 ms by the lease path, a class of this configuration the
+/// base has on 5 of seeds 0..1,499 and this tree on 2); of seeds 0..1,499 the
+/// finder gives 545 for it, and the pin runs 1558, 1754 and 545.
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [1558, 1754, 2052] {
+    for seed in [1558, 1754, 545] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -9409,6 +9413,16 @@ fn sweep_config() {
                     if fz.iter().any(|n| *n > 0) {
                         eprintln!("SWEEP-FROZEN-SETTLE {label} seed {seed}: {fz:?}");
                     }
+                    eprintln!(
+                        "SWEEP-QSLA {label} seed {seed}: settles {} lease_asks {} final_asks {} \
+                         lease_gets {} acquire_jobs {} by_req_at_quiesce {}",
+                        report.stats.values().map(|s| s.settles_sent).sum::<u64>(),
+                        report.stats.values().map(|s| s.settle_lease_asks).sum::<u64>(),
+                        report.stats.values().map(|s| s.settle_final_asks_general).sum::<u64>(),
+                        report.stats.values().map(|s| s.lease_gets_issued).sum::<u64>(),
+                        report.stats.values().map(|s| s.acquire_jobs_finished).sum::<u64>(),
+                        report.by_req_at_quiesce
+                    );
                     eprintln!(
                         "SWEEP-RG {label} seed {seed}: {} {}",
                         report.stats.values().map(|s| s.read_grants).sum::<u64>(),
@@ -14642,7 +14656,7 @@ fn assert_rehold_carried_a_gate(label: &str, seed: u64, report: &Report) {
     );
 }
 
-/// Brehold, `flex-tight*` lr seed 136: node 2's own claim at epoch 2 lands
+/// Brehold, `flex-tight*` lr seed 418 (136 before ADR-78: the settle's tick moved its schedule, and the ask hint moved 296; of seeds 0..799 the finder, which needs all four labels to carry a gate, gives 418, 574, 627 and 638): node 2's own claim at epoch 2 lands
 /// with its marker PUT failed (gate pending, the epoch-1 tail not re-shipped);
 /// a continuation epoch closes and lets the lease go with the gate; the next
 /// activation re-holds it (`ClosedCarried`) with no gate. Node 2 then settled
@@ -14651,36 +14665,36 @@ fn assert_rehold_carried_a_gate(label: &str, seed: u64, report: &Report) {
 /// op (rid 1:1:5) was ordered after one invoked after it returned. The
 /// directed test is `a_closed_carried_rehold_keeps_the_pending_takeover_gate`.
 #[test]
-fn flex_tight_lr_seed_136_a_closed_carried_rehold_keeps_its_pending_gate() {
+fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
     for label in [
         "flex-tight",
         "flex-tight-late-applied",
         "flex-tight-late-applied-nocut",
         "flex-tight-late-applied-shortcut",
     ] {
-        let report = run_seed(136, lr_config(label)).unwrap_or_else(|e| {
+        let report = run_seed(418, lr_config(label)).unwrap_or_else(|e| {
             panic!(
-                "{label} lr 136: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+                "{label} lr 418: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
                  AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
             )
         });
-        assert_rehold_carried_a_gate(label, 136, &report);
+        assert_rehold_carried_a_gate(label, 418, &report);
     }
 }
 
-/// Brehold, `flex-tight-late-applied-nocut` lr seed 1350: the same re-hold
+/// Brehold, `flex-tight-late-applied-nocut` lr seed 63 (1350 before ADR-78, which the settle's tick moved off the path; of seeds 0..1,499 the finder gives 63, 296, 330, 331 and more): the same re-hold
 /// with a pending gate dropped (the other main seed of the class in 2000);
 /// here an op answered in doubt lands late (I4). Passes with the gate carried.
 #[test]
-fn flex_tight_late_applied_nocut_lr_seed_1350_a_rehold_does_not_drop_its_gate() {
+fn flex_tight_late_applied_nocut_lr_seed_63_a_rehold_does_not_drop_its_gate() {
     let label = "flex-tight-late-applied-nocut";
-    let report = run_seed(1350, lr_config(label)).unwrap_or_else(|e| {
+    let report = run_seed(63, lr_config(label)).unwrap_or_else(|e| {
         panic!(
-            "{label} lr 1350: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+            "{label} lr 63: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
     });
-    assert_rehold_carried_a_gate(label, 1350, &report);
+    assert_rehold_carried_a_gate(label, 63, &report);
 }
 
 /// Brehold, `flex-tight-late-applied-shortcut` lr seed 1812: rows of the
@@ -19982,8 +19996,8 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
         // it any more. The refusal and its read are the delegate's, not an
         // acquisition's, so the held-lease acquisition did not remove the path;
         // of seeds 0..1,199 it is on 9 and many more.)
-        // (ADR-76: 1 for 9, after the echo moved the schedules.)
-        ("sticky-s4-merge", 1u64, sticky_s4_merge_config()),
+        // (ADR-76: 1 for 9, after the echo moved the schedules. ADR-78: 11 for 1, after the settle's tick moved them; of seeds 0..1,499 the finder gives 11, 14, 15, 17 and 250 more.)
+        ("sticky-s4-merge", 11u64, sticky_s4_merge_config()),
         (
             "sticky-s4-root-restart",
             1144,
@@ -26332,7 +26346,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // (ADR-76: the echo's first-contact challenges moved them again; of seeds
     // 0..2,499 the finder gives 746 (a resume and a settle forwarded alive), 8 (a
     // settle woken from the acquire waits) and 853 (a settle forwarded alive).)
-    for seed in [746u64, 8, 853] {
+    // (ADR-78: the settle's tick answers 746's settle before the cut wakes it;
+    // of seeds 0..1,499 the finder gives 772, 816, 853, 980 and 1037 for its half.)
+    for seed in [772u64, 8, 853] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             sticky_s4_root_restart_config,
@@ -26343,9 +26359,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            746 => assert!(
+            772 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 746: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 772: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
             8 => assert!(
                 phase > 0,
@@ -26557,18 +26573,34 @@ fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
 /// forward was answered: an availability bug).
 #[test]
 fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
-    let mut failed = Vec::new();
+    let (mut failed, mut asks) = (Vec::new(), 0);
     for seed in [1543, 531, 57, 822, 1967] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
         };
         match run_seed(seed, config) {
-            Ok(report) => assert_eq!(report.late_landings, 0, "seed {seed}"),
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "seed {seed}");
+                let seed_asks = report
+                    .stats
+                    .values()
+                    .map(|s| s.settle_lease_asks)
+                    .sum::<u64>();
+                assert!(
+                    seed_asks > 0,
+                    "seed {seed}: no settle probed beside the lease path"
+                );
+                asks += seed_asks;
+            }
             Err(e) => failed.push(format!("seed {seed}: {e}")),
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        asks > 0,
+        "no settle probed beside the lease path: the pin is vacuous"
+    );
 }
 
 /// qsla: the same class under `ack=local` (the cell without `s3ack`), at lr,
@@ -26576,18 +26608,34 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
 /// and never asked). (Seed 1381 settles through the inbox: not covered, ADR-78.)
 #[test]
 fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
-    let mut failed = Vec::new();
+    let (mut failed, mut asks) = (Vec::new(), 0);
     for seed in [1898, 1606] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
         };
         match run_seed(seed, config) {
-            Ok(report) => assert_eq!(report.late_landings, 0, "seed {seed}"),
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "seed {seed}");
+                let seed_asks = report
+                    .stats
+                    .values()
+                    .map(|s| s.settle_lease_asks)
+                    .sum::<u64>();
+                assert!(
+                    seed_asks > 0,
+                    "seed {seed}: no settle probed beside the lease path"
+                );
+                asks += seed_asks;
+            }
             Err(e) => failed.push(format!("seed {seed}: {e}")),
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        asks > 0,
+        "no settle probed beside the lease path: the pin is vacuous"
+    );
 }
 
 /// s3hold control: the same cell and seeds without `s3ack` pass (under

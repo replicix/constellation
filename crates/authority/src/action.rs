@@ -293,6 +293,8 @@ pub enum TimerKind {
     ObservedUpload,
     /// Backoff before a client op re-asks for the lease.
     AcquireRetry,
+    /// ADR-78: a settle on the lease path probes a reachable node.
+    SettleAsk,
     /// A client op's overall deadline (`acquire_deadline`, 2×TTL).
     ClientDeadline,
     /// The stranded-op replay drain tick.

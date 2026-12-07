@@ -94,6 +94,7 @@ pub struct CoreView {
     pub job: Option<constellation_authority::core::JobKind>,
     pub job_phase: Option<String>,
     pub clients_in_flight: usize,
+    pub by_req_len: usize,
     /// Claimed own streams whose end waits (the run is not quiescent until it ends).
     pub claim_waits: usize,
     pub next_seq: Seq,
@@ -3313,6 +3314,7 @@ impl Driver {
         view.job = self.core.job();
         view.job_phase = self.core.job_phase();
         view.clients_in_flight = self.core.clients().count();
+        view.by_req_len = self.core.by_req_len();
         view.claim_waits = self.core.claim_waits();
         view.next_seq = self.core.ship().next_seq;
         view.events_handled += 1;

@@ -5362,7 +5362,8 @@ before the outage.
   epoch leaves an isolated requester's `EIO`, which the classifier allows as
   before.
 - **C2 follow-up, a settle with no holder to ask asks the reachable nodes
-  inside its window** (Q2's bound kept; the rule found by the re-review of the
+  inside its window** ([ADR-78](#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes)
+  extends the probe to a settle on the lease path of an open epoch) (Q2's bound kept; the rule found by the re-review of the
   first round). A settle of this node's own op in an epoch that refuses
   writes used to send itself to the epoch's carrier only, and with none only
   backed off until the window ended; a requester that could not read the lease
@@ -7925,8 +7926,9 @@ outside an `fsync` scope, and a FUSE interrupt does not free a write there.
   the silence window ends the hold, as for a silent root.
 - *The lease-path settle that asks nobody* (a settle whose attempts were spent
   before it started, seed 1543 of `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000`
-  at lr) is a separate class both trees have (Q-SETTLE-LEASE-ASK); the hold
-  does not apply to it.
+  at lr) is a separate class both trees have; the hold does not apply to it.
+  [ADR-78](#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes)
+  closes it, and its tick leaves a settle the hold applies to alone.
 - *The inbox hold* (`client.rs`, inbox-ever ops) is not changed.
 - ADR-75's `ack=local` case.
 
@@ -7934,3 +7936,103 @@ See: `crates/authority/src/core/client.rs` (`note_undecided`,
 `holder_commit_hold`, `hold_for_holder_commit`, `finish_in_doubt`,
 `client_deadline_until`), `crates/authority/src/core/delegate.rs`
 (`ns_rows_wait_for_root`), `crates/authority/src/deadlines.rs` (`D22`).
+
+## ADR-78: A client settle on the lease path keeps probing reachable nodes
+
+**Status**: decided by the maintainer on 2026-12-07 (diagnosis and review of
+`Q-SETTLE-LEASE-ASK`, class A). Generalises the C2 follow-up of
+[ADR-58](#adr-58-every-unsettled-eio-ends-a-settle-window-and-a-settles-refusal-waits-for-nothing)
+beyond frozen epochs, and leaves
+[ADR-77](#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)'s
+hold as it is.
+
+**Context**: a client's settle (the op's own retries after its first
+deadline, reset to attempts 0) that reaches the lease path (`LearnHolder`,
+`WaitingLease`, `AcquireRetry`) asked no node again until the acquire retry
+(0.8 to 2 s), and then only the cached holder: a stale lease read (the cached
+holder is gone and the read is served before a later write), `Busy` answers
+that spent the attempts, or a stale holder's `NotHolder { 0 }` left a root that
+was reachable and would have answered unasked, and the op was told an unsettled
+`EIO` (I4: an unsettled `EIO` is allowed only to a requester cut off from every
+sequencer). Availability only: a settle is never an execution (it is answered
+from the dedup or refused), every forward of the rid was answered, no row
+landed late. Of the failures of the three `unsettled+s3ack+part2` cells on
+17fb53af it is the sticky lr cell's class A (about 5 to 10 of 14); the
+designated cells' failures are a root in its takeover gate answering `Busy`
+(not this) or a delegate's `Held` (not this).
+
+**Decision**: while a client settle (`Origin::Client`, `Policy::Client`) waits
+in a lease-ish phase, a tick (`Timer::SettleAsk`) probes one reachable node per
+delay beside the lease path, and its second deadline asks once more.
+
+- The probe is the ADR-58 probe (`c.probe`, `settle_probe_to`): the phase, the
+  retry timer, the attempts and the acquisition are untouched. The tick's
+  probe stands for the forward only when its answer is an outcome (`Accepted`,
+  an errno, `Exists`, `Abandoned`), and only in a phase that waits for one
+  (`Forwarded`, `Backoff`, `LearnHolder`, `WaitingLease`, `AcquireRetry`): a
+  lease won meanwhile resolves the op once and the late answer is dropped.
+  Every other answer (`Busy`, `NotHolder`, `Held`, a refusal) is only heard,
+  because adopting it moved the op out of `WaitingLease` or `AcquireRetry`,
+  where the deadline's claim extension and the cut's wake expect it. What is
+  heard is not lost: a `NotHolder { h }`'s `h`, or the node that answered
+  `Held`, is asked first at the next tick (`ask_hint`) when it is reachable.
+  The ADR-58 frozen-path probes still adopt every answer. The probe's request
+  is unmapped with the op's late requests (it leaked in `by_req`).
+- The tick is armed where a settle enters a lease-ish phase (`lease_path`, the
+  holder-learn read, the acquire retry). The first probe goes at once; later
+  ones at `forward_backoff_ms * k`, capped at `forward_timeout_ms` (k counts
+  the probes sent since the last answer a probe adopted), and a re-entry never
+  probes sooner than the delay after the last one. A probe younger than a
+  forward timeout stands in for the next.
+- The rotation is the carrier, the cached holder, then the roster's peers, each
+  filtered by `reaches` at the time and asked once before any again. No node is
+  excluded for an earlier `NotHolder { 0 }` (a node mid-takeover answers it and
+  is the root a second later) and none is written off as dead (a healed
+  partition is the case).
+- The tick does not run where the settle is ADR-77's (`hold_applies`: that hold
+  keeps its own retry rule and final ask, and a peer's `Busy` must not refresh
+  its `undecided_at`), in an epoch that refuses writes (ADR-58 C2's own path),
+  for a settle with an inbox batch, on a node that holds the lease or the epoch
+  hold (`lease.held`, `epoch_held()`: its own acquisition resolves the op), with
+  peer-to-peer or forwarding off, or for `System`, replay and best-effort ops.
+- The final ask: at the second deadline, if no C5, C5b, hold or frozen grace
+  was taken (`final_ask`, `forward_grace`, `hold_final_asked` and `hold_since`
+  clear), the log does not answer the rid and a node is reachable, one probe
+  is sent and the deadline moves one forward timeout; a tick probe still in
+  flight is adopted as the final ask's (it stops being the tick's, so its
+  answer counts in full). Once per settle; it shares `final_ask` with C5, so a
+  `Held` answer to it may extend the settle by one window under `settle_cap`
+  (ADR-58 C5, FX-3 (c)): a node that still has the op is waited for.
+
+**Bound**: `settle_until` as before plus one forward timeout (30.5 s at the
+defaults, 3.5 s in the sim), or up to `settle_cap` when the last ask is
+answered `Held`. A root that stays `Busy` ends the settle there. An isolated
+requester sends nothing (every send checks `reaches`). Messages: at most one
+probe per delay, about 60 per settle at the defaults.
+
+**Consequences**: a settle that can reach a sequencer is answered by it, or
+asks it again at the end, before the application hears `EIO`; the lease path
+and its acquisition run as before (no extra lease reads or acquire jobs).
+
+**Not covered**:
+
+- *Settles on the inbox route*: a settle that holds an inbox batch
+  (`inbox_keys` non-empty: `InboxQueued`, `InboxWaiting`, `InboxWithdraw`, and
+  the lease-ish phases after them) gets no tick; the F1 tombstone interplay was
+  not reviewed. Seed 1381 of `sticky-s4-idle+unsettled+part2-1_4000_12000` at
+  lr is one (Q-SETTLE-INBOX-ASK).
+- *A sequencer reachable for less than the tick's delay*: the tick can miss
+  it, and the final ask only asks the rotation's next node. Seed 2052 of
+  `locks-unlinked-delegated-blips+unsettled` (strict) is one: the lease path
+  could answer for 190 ms, and the settle ended with an unsettled EIO. The base
+  has the class on 5 of seeds 0..1,499 of that configuration, this tree on 2.
+- *Class B*: a root in a takeover gate answers a settle `Busy` for the whole
+  window (Q-SETTLE-GATE-BUSY). *Class C*: a delegate's archive-wait `Held`
+  outlasts the window under `ack=s3`.
+- ADR-77's retry arm still sends without a `reaches` check, and
+  `note_undecided` counts a non-sequencer peer's `NotHolder` for the frozen
+  path's probes too.
+
+See: `crates/authority/src/core/client.rs` (`on_settle_ask`, `arm_settle_ask`,
+`settle_ask_next`, `settle_probe_to`, `settle_final_ask_general`,
+`on_mutate_reply`'s probe arm), `crates/authority/src/core/qsla_tests.rs`.

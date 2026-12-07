@@ -538,6 +538,13 @@ fn qsla_k1_a_lease_won_with_a_probe_in_flight_resolves_once_and_unmaps_it() {
     assert!(!told_in_doubt(&out, s.rid), "{out:?}");
     assert!(!s.r.core.clients.contains_key(&s.rid), "{out:?}");
     assert!(s.r.core.by_req.is_empty(), "{:?}", s.r.core.by_req);
+    assert!(
+        !s.r.core
+            .timers
+            .values()
+            .any(|(t, _)| matches!(t, Timer::SettleAsk(_))),
+        "the tick's timer outlived the op"
+    );
     let late = answer(&mut s.r, 1, probe, MutateOutcome::Busy);
     assert!(replies(&late).is_empty(), "{late:?}");
     assert!(s.r.core.by_req.is_empty());
@@ -684,6 +691,10 @@ fn qsla_u6_a_held_answer_to_the_final_ask_extends_by_a_window_under_the_cap() {
         if capped {
             s.r.core.clients.get_mut(&s.rid).expect("op").settle_cap = WaitMs(cap);
         }
+        assert!(
+            !s.r.core.clients[&s.rid].probe_tick,
+            "the final ask's probe is the tick's"
+        );
         answer(&mut s.r, 1, *req, MutateOutcome::held(50));
         let id2 = s.r.core.clients[&s.rid].deadline;
         let Some(TimerAt::Wait(at2)) = s.r.core.timer_at(id2) else {
@@ -832,10 +843,12 @@ fn qsla_u7_a_tick_probe_in_flight_at_the_deadline_becomes_the_final_ask() {
     let [(1, req)] = asks.as_slice() else {
         panic!("expected the tick's probe of node 1: {out:?}");
     };
+    assert!(s.r.core.clients[&s.rid].probe_tick);
     s.r.advance(300);
     let out = s.r.step(Event::Timer { id });
     assert!(!told_in_doubt(&out, s.rid), "{out:?}");
     assert!(settle_asks(&out).is_empty(), "a second probe: {out:?}");
+    assert!(!s.r.core.clients[&s.rid].probe_tick, "still the tick's");
     let now = s.r.clk().wait.0;
     answer(&mut s.r, 1, *req, MutateOutcome::held(50));
     let id2 = s.r.core.clients[&s.rid].deadline;

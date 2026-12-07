@@ -1981,6 +1981,8 @@ pub struct Report {
     pub acked_past_cut_refusals: usize,
     /// I4: in-doubt rids that landed after an op invoked later.
     pub late_landings: usize,
+    /// Requests still mapped to a client op when the run is quiet, over the nodes.
+    pub by_req_at_quiesce: usize,
     /// R2X (ADR-75): landings classified `r2-dark-holder`, counted apart
     /// from `late_landings`; of them the F tail (the holder back within one
     /// ask cycle before the `EIO`); and the miss of each unclassified rid
@@ -7599,6 +7601,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 ));
             }
         }
+        report.by_req_at_quiesce += n.view().by_req_len;
         report.stats.insert(id, n.view().stats);
         report.floor_truncated += n.meta.session().stats().floor_truncated;
         report.floor_join_truncated = constellation_meta::locks::floor_join_truncated_here()
