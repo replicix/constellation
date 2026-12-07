@@ -98914,6 +98914,285 @@ mod late_landing_inbox {
         assert!(!h.core.inbox.pending.contains_key(&rid));
     }
 
+    // ---- ADR-80 (late511): a settle adopts only a tombstone in flight ----
+
+    fn s3_500() -> S3Result {
+        S3Result::InboxTombstone(Err(crate::event::S3Failure("500".into())))
+    }
+
+    /// Makes `h`'s epoch refuse writes (an active epoch with no carrier),
+    /// as a continuation epoch does: `lease_path` refuses there.
+    fn refuse_writes(h: &mut Harness) {
+        h.core.epoch.open = true;
+        h.core.epoch.active = true;
+        h.core.pr.carried = None;
+        assert!(h.core.epoch_refuses_writes());
+    }
+
+    /// The tombstone ops of `out` with the key each one overwrites.
+    fn tombstones(out: &[Action]) -> Vec<(OpId, InboxKey)> {
+        s3_ops(out)
+            .into_iter()
+            .filter_map(|(op, r)| match r {
+                S3Op::InboxTombstone { batch } => Some((op, batch.key())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `flex-tight-late-applied` seed 511 (lr). The waiting inbox op is
+    /// forwarded to `holder` (2, or 0: a delegate's withdrawal,
+    /// `withdraw_lost_deps_inbox_ops`, which takes the same failure arm with
+    /// another phase entry), and its batch's tombstone fails in an epoch
+    /// that refuses writes: the lease path refuses at once and the settle
+    /// begins in that same step, in the withdrawal's phase, with nothing in
+    /// flight. On the parent the settle took that answered tombstone over:
+    /// it issued none, armed its timer at the end of its window only and
+    /// gave up there, so the unsettled `EIO` went out with the batch live
+    /// (a gate drain ran it 11 s later). Now it writes its own tombstone, a
+    /// freshness bound after the first deadline, and the `EIO` waits for its
+    /// acknowledgement as for any settle.
+    fn a_settle_begun_by_a_failed_forward_tombstone_writes_its_own(holder: NodeId) {
+        let (mut h, rid) = waiting_inbox_op();
+        let key = h.core.clients.get(&rid).unwrap().inbox_keys[0];
+        let mut out = Vec::new();
+        h.core
+            .send_forward(h.clk(), rid, holder, 0, &h.meta, &mut out);
+        let ts = tombstones(&out);
+        assert_eq!(
+            ts.iter().map(|t| t.1).collect::<Vec<_>>(),
+            vec![key],
+            "{out:?}"
+        );
+        assert!(matches!(
+            h.core.clients.get(&rid).unwrap().phase,
+            Phase::InboxWithdraw { .. }
+        ));
+        assert!(!h.core.inbox.is_rerouting(rid));
+        refuse_writes(&mut h);
+        let t_fail = h.clk().wait;
+        let out = h.step(Event::S3 {
+            op: ts[0].0,
+            result: s3_500(),
+        });
+        let c = h.core.clients.get(&rid).expect("the op lives on");
+        assert!(
+            c.settle,
+            "the refusal settled the op in the same step: {out:?}"
+        );
+        let w = c.withdraw.expect("the settle withdraws the batch");
+        assert!(
+            !matches!(c.phase, Phase::InboxWithdraw { .. }),
+            "out of the withdrawal's phase: {:?}",
+            c.phase
+        );
+        assert!(
+            tombstones(&out).is_empty(),
+            "not at the deadline itself: {out:?}"
+        );
+        assert!(!w.started, "nothing was in flight to take over");
+        assert_eq!(h.core.stats.settles_withdraw_nothing_in_flight, 1);
+        assert_eq!(h.core.stats.settle_withdraw_takeovers, 0);
+        let id = w.retry.expect("the withdrawal's timer");
+        let f = h.core.dl_t().inbox_read_fresh;
+        assert_eq!(
+            h.core.timer_at(id),
+            Some(TimerAt::Wait(t_fail.plus(f))),
+            "the first tombstone is due a freshness bound on, not at the window's end"
+        );
+        h.advance(f);
+        let out = h.step(Event::Timer { id });
+        let ts = tombstones(&out);
+        assert_eq!(
+            ts.iter().map(|t| t.1).collect::<Vec<_>>(),
+            vec![key],
+            "{out:?}"
+        );
+        h.step(Event::S3 {
+            op: ts[0].0,
+            result: S3Result::InboxTombstone(Ok(())),
+        });
+        let c = h
+            .core
+            .clients
+            .get(&rid)
+            .expect("waits a window after the ack");
+        assert!(c.withdraw.is_some_and(|w| w.acked_at.is_some()));
+        assert!(c.inbox_keys.is_empty());
+        assert!(!c.settle_withdraw_failed);
+        assert_eq!(h.core.stats.settle_withdraw_failed, 0);
+    }
+
+    #[test]
+    fn a_settle_begun_by_a_failed_forward_tombstone_writes_its_own_holder_2() {
+        a_settle_begun_by_a_failed_forward_tombstone_writes_its_own(2);
+    }
+
+    #[test]
+    fn a_settle_begun_by_a_failed_forward_tombstone_writes_its_own_holder_0() {
+        a_settle_begun_by_a_failed_forward_tombstone_writes_its_own(0);
+    }
+
+    /// Control: a settle that begins while the forward's tombstone is
+    /// outstanding takes it over (no second PUT), and that PUT's answer
+    /// acknowledges the settle's withdrawal. Passes on the parent.
+    #[test]
+    fn a_settle_takes_over_a_tombstone_still_in_flight() {
+        let (mut h, rid) = waiting_inbox_op();
+        let mut out = Vec::new();
+        h.core.send_forward(h.clk(), rid, 2, 0, &h.meta, &mut out);
+        let ts = tombstones(&out);
+        assert_eq!(ts.len(), 1, "{out:?}");
+        h.advance(h.core.dl_t().attempts + 1);
+        let mut out = Vec::new();
+        h.core
+            .client_deadline(h.clk(), rid, false, &h.meta, &mut out);
+        assert!(tombstones(&out).is_empty(), "no second PUT: {out:?}");
+        {
+            let c = h.core.clients.get(&rid).unwrap();
+            assert!(
+                !matches!(c.phase, Phase::InboxWithdraw { .. }),
+                "{:?}",
+                c.phase
+            );
+            assert!(c
+                .withdraw
+                .is_some_and(|w| w.started && w.in_flight == ts[0].1));
+        }
+        assert_eq!(h.core.stats.settle_withdraw_takeovers, 1);
+        assert_eq!(h.core.stats.settles_withdraw_nothing_in_flight, 0);
+        h.step(Event::S3 {
+            op: ts[0].0,
+            result: S3Result::InboxTombstone(Ok(())),
+        });
+        let c = h.core.clients.get(&rid).unwrap();
+        assert!(
+            c.withdraw.is_some_and(|w| w.acked_at.is_some()),
+            "{:?}",
+            c.withdraw
+        );
+    }
+
+    /// Control (ADR-80, the rid in the in-flight fact): `a` and `b` share
+    /// one batch. `a`'s forward tombstone is outstanding when `b`'s settle
+    /// begins; `b` must not take `a`'s PUT for its own (`a`'s answer goes
+    /// to `a` only, and `b`'s withdrawal would wait a window and give up):
+    /// it writes its own tombstone, and its own answer acknowledges it.
+    /// Passes on the parent.
+    #[test]
+    fn a_settle_does_not_take_over_a_co_batched_rids_tombstone() {
+        let mut h = Harness::new(1);
+        h.core.lease.cached_holder = Some(2);
+        let (a, b) = (h.rid(1), h.rid(2));
+        let mut out = Vec::new();
+        for (rid, name) in [(a, "a"), (b, "b")] {
+            out.extend(h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: h.create(name),
+                tag: Default::default(),
+            }));
+            h.core.inbox_enqueue(h.clk(), rid, 1, &h.meta, &mut out);
+        }
+        let (_, puts) = land_inbox_puts(&mut h, out);
+        assert_eq!(puts.len(), 1, "a and b share one batch: {puts:?}");
+        let key = puts[0].key();
+        let mut out = Vec::new();
+        h.core.send_forward(h.clk(), a, 2, 0, &h.meta, &mut out);
+        let ta = tombstones(&out);
+        assert_eq!(ta.iter().map(|t| t.1).collect::<Vec<_>>(), vec![key]);
+        assert_eq!(h.core.clients.get(&b).unwrap().inbox_keys, vec![key]);
+        h.advance(h.core.dl_t().attempts + 1);
+        let mut out = Vec::new();
+        h.core.client_deadline(h.clk(), b, false, &h.meta, &mut out);
+        let wb = h
+            .core
+            .clients
+            .get(&b)
+            .unwrap()
+            .withdraw
+            .expect("b's settle withdraws the batch");
+        assert!(!wb.started, "b took a's tombstone over: {out:?}");
+        assert_eq!(h.core.stats.settle_withdraw_takeovers, 0);
+        // (b was never in the withdrawal's phase: not that path either.)
+        assert_eq!(h.core.stats.settles_withdraw_nothing_in_flight, 0);
+        let f = h.core.dl_t().inbox_read_fresh;
+        h.advance(f);
+        let out = h.step(Event::Timer {
+            id: wb.retry.expect("b's withdrawal timer"),
+        });
+        let tb = tombstones(&out);
+        assert_eq!(
+            tb.iter().map(|t| t.1).collect::<Vec<_>>(),
+            vec![key],
+            "{out:?}"
+        );
+        h.step(Event::S3 {
+            op: tb[0].0,
+            result: S3Result::InboxTombstone(Ok(())),
+        });
+        let c = h.core.clients.get(&b).unwrap();
+        assert!(
+            c.withdraw.is_some_and(|w| w.acked_at.is_some()),
+            "{:?}",
+            c.withdraw
+        );
+    }
+
+    /// Control (ADR-80's clear sites): a tombstone's answer ends its
+    /// in-flight entry, and a client that ends with its tombstone still
+    /// outstanding leaves none behind.
+    #[test]
+    fn a_tombstone_in_flight_ends_with_its_answer_or_its_client() {
+        let (mut h, rid) = waiting_inbox_op();
+        let mut out = Vec::new();
+        h.core.send_forward(h.clk(), rid, 2, 0, &h.meta, &mut out);
+        let ts = tombstones(&out);
+        assert_eq!(ts.len(), 1);
+        assert_eq!(h.core.inbox.tombstones_in_flight_rids(), 1);
+        h.step(Event::S3 {
+            op: ts[0].0,
+            result: s3_500(),
+        });
+        assert_eq!(h.core.inbox.tombstones_in_flight_rids(), 0, "answered");
+
+        let (mut h, rid) = waiting_inbox_op();
+        let mut out = Vec::new();
+        h.core.send_forward(h.clk(), rid, 2, 0, &h.meta, &mut out);
+        assert_eq!(tombstones(&out).len(), 1);
+        assert_eq!(h.core.inbox.tombstones_in_flight_rids(), 1);
+        let mut out = Vec::new();
+        h.core.finish_in_doubt(h.clk(), rid, &h.meta, &mut out);
+        assert!(!h.core.clients.contains_key(&rid), "{out:?}");
+        assert_eq!(
+            h.core.inbox.tombstones_in_flight_rids(),
+            0,
+            "the client ended"
+        );
+
+        // The other client end: a definitive answer (`finish`).
+        let (mut h, rid) = waiting_inbox_op();
+        let mut out = Vec::new();
+        h.core.send_forward(h.clk(), rid, 2, 0, &h.meta, &mut out);
+        assert_eq!(tombstones(&out).len(), 1);
+        assert_eq!(h.core.inbox.tombstones_in_flight_rids(), 1);
+        let mut out = Vec::new();
+        h.core.finish_as(
+            h.clk(),
+            rid,
+            MutateOutcome::Errno(Code::NotFound),
+            crate::AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
+            &h.meta,
+            &mut out,
+        );
+        assert!(!h.core.clients.contains_key(&rid), "{out:?}");
+        assert_eq!(
+            h.core.inbox.tombstones_in_flight_rids(),
+            0,
+            "the client was answered"
+        );
+    }
+
     /// (a): a queued op whose PUT failed keeps its key (the batch may have
     /// landed): withdrawing it needs the failed S3 path, so it stays queued
     /// for the PUT's retries; nothing is forwarded.

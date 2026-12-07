@@ -273,6 +273,14 @@ pub(crate) struct InboxState {
     /// give-up only prunes the ops that cannot come back, neither live nor
     /// parked in doubt (`on_inbox_put`).
     ambiguous: Option<AmbiguousPut>,
+    /// ADR-80: the withdrawal tombstones (`issue_tombstone`) whose PUT is
+    /// outstanding, by rid: a level fact a settle reads before it takes a
+    /// forward's tombstone over (`settle_withdraw_first`), never inferred
+    /// from the phase. Added at the PUT; an entry ends with that PUT's
+    /// answer (`on_inbox_withdrawn`, first thing, the client gone or not)
+    /// or with the client (`forget_tombstones`). Bounded by the live
+    /// clients and their keys.
+    tombstones_in_flight: BTreeMap<Rid, BTreeSet<InboxKey>>,
 }
 
 impl InboxState {
@@ -280,6 +288,43 @@ impl InboxState {
     /// settle took the withdrawal over (`ClientOp::withdraw`).
     pub(crate) fn forget_reroute(&mut self, rid: Rid) {
         self.rerouting.remove(&rid);
+    }
+
+    /// ADR-80: a withdrawal tombstone over `key` for `rid` was issued.
+    pub(crate) fn tombstone_issued(&mut self, rid: Rid, key: InboxKey) {
+        self.tombstones_in_flight
+            .entry(rid)
+            .or_default()
+            .insert(key);
+    }
+
+    /// ADR-80: the PUT of `rid`'s tombstone over `key` was answered.
+    fn tombstone_answered(&mut self, rid: Rid, key: InboxKey) {
+        if let Some(keys) = self.tombstones_in_flight.get_mut(&rid) {
+            keys.remove(&key);
+            if keys.is_empty() {
+                self.tombstones_in_flight.remove(&rid);
+            }
+        }
+    }
+
+    /// ADR-80: the tombstone of `rid`'s that is outstanding over one of
+    /// `keys`, if any (the first such key in `keys`' order).
+    pub(crate) fn tombstone_in_flight(&self, rid: Rid, keys: &[InboxKey]) -> Option<InboxKey> {
+        let in_flight = self.tombstones_in_flight.get(&rid)?;
+        keys.iter().copied().find(|k| in_flight.contains(k))
+    }
+
+    /// ADR-80: the client of `rid` ended; its outstanding tombstones are
+    /// no one's to take over.
+    pub(crate) fn forget_tombstones(&mut self, rid: Rid) {
+        self.tombstones_in_flight.remove(&rid);
+    }
+
+    /// The number of rids with a withdrawal tombstone outstanding (tests).
+    #[cfg(test)]
+    pub(crate) fn tombstones_in_flight_rids(&self) -> usize {
+        self.tombstones_in_flight.len()
     }
 
     /// The ambiguous PUT's `(epoch, n)` and its op count (tests).
@@ -2233,6 +2278,8 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // ADR-80: this PUT is answered, whatever becomes of the client.
+        self.inbox.tombstone_answered(rid, key);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };

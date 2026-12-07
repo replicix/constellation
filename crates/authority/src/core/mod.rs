@@ -1184,6 +1184,13 @@ pub struct Stats {
     /// (the forward's counterpart is `inbox_multi_batch_withdrawals`).
     pub settle_multi_batch_withdrawals: u64,
     pub settle_withdraw_failed: u64,
+    /// ADR-80: settles that took over a forward's withdrawal tombstone
+    /// whose PUT was outstanding (`settle_withdraw_first`).
+    pub settle_withdraw_takeovers: u64,
+    /// ADR-80: settles that began in a forward's withdrawal phase with no
+    /// PUT outstanding (its answer already handled, `flex-tight-late-applied`
+    /// seed 511); they write their own tombstone.
+    pub settles_withdraw_nothing_in_flight: u64,
     /// Late-landing S2a: a foreign queue entry's settle held back while its
     /// requester's own attempts may still run.
     pub foreign_settles_deferred: u64,

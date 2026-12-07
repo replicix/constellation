@@ -1933,8 +1933,10 @@ pub struct Report {
     /// settles withdrawn first, ops resubmitted by a tombstone, stale reads
     /// discarded, stale relists, stale parks dropped, unacked replay settles,
     /// foreign settles deferred, settles whose tombstone failed, background
-    /// tombstones dropped, multi-batch withdrawals, ops withdrawn.
-    pub ll_core: [u64; 11],
+    /// tombstones dropped, multi-batch withdrawals, ops withdrawn, ADR-80's
+    /// takeovers of a tombstone in flight and settles begun in a withdrawal
+    /// with nothing in flight.
+    pub ll_core: [u64; 13],
     /// FX-5, the epoch hold's transfer numbers, summed over the nodes
     /// (`SWEEP-HOLD-STATS`): gives, re-offers, transfers taken, re-offers
     /// taken, answers dropped (class S's signature), offers refused (every
@@ -9090,6 +9092,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             s.bg_tombstones_dropped,
             s.inbox_multi_batch_withdrawals,
             s.inbox_withdrawn_ops,
+            s.settle_withdraw_takeovers,
+            s.settles_withdraw_nothing_in_flight,
         ]) {
             *t += v;
         }

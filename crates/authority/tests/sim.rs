@@ -11159,7 +11159,7 @@ struct OracleTotals {
     /// `Report::observed_tentative` and `own_stream_observed_rolled_back`, summed over the seeds that passed (the
     /// second is always 0 there: under strict gating a non-zero count fails the seed).
     observed_own: (usize, usize, usize),
-    ll_core: [u64; 11],
+    ll_core: [u64; 13],
     hold_core: [u64; 12],
     quarantine_core: [u64; 6],
     unapplied_core: [u64; 3],
@@ -12004,7 +12004,7 @@ impl OracleTotals {
             self.seeds, self.unapplied_core
         );
         eprintln!(
-            "SWEEP-LL-STATS {label} seeds {}/{seeds}: [withdrawn-first, resubmitted-ops, stale-reads, stale-relists, stale-parks, unacked-settles, foreign-deferred, withdraw-failed, bg-dropped, multi-batch, withdrawn-ops] {:?}",
+            "SWEEP-LL-STATS {label} seeds {}/{seeds}: [withdrawn-first, resubmitted-ops, stale-reads, stale-relists, stale-parks, unacked-settles, foreign-deferred, withdraw-failed, bg-dropped, multi-batch, withdrawn-ops, takeovers, nothing-in-flight] {:?}",
             self.seeds, self.ll_core
         );
         eprintln!(
@@ -26728,6 +26728,47 @@ fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(kept > 0, "no claim extension kept: the pin is vacuous");
+}
+
+/// ADR-80 (late511): at lr, seed 511 of `flex-tight-late-applied` and its
+/// `nocut` variant. Node 1's forward tombstone fails (its S3 cut) in the
+/// step a continuation epoch refuses the lease path, and the settle begins
+/// there with that tombstone's answer already handled. It took it over,
+/// wrote none, gave up at its window and told an unsettled `EIO` at 13.8 s
+/// while the batch was live; node 2's takeover gate ran it at 24.7 s (I4
+/// `unacked_fails_never_lands_late`). Non-vacuous: the settle that began
+/// with nothing in flight is counted.
+#[test]
+fn late511_a_settle_after_a_failed_forward_tombstone_withdraws_its_batch() {
+    let (mut failed, mut began) = (Vec::new(), 0);
+    for label in [
+        "flex-tight-late-applied+unsettled",
+        "flex-tight-late-applied-nocut+unsettled",
+    ] {
+        let seed = 511;
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config(label)
+        };
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+                let n = report
+                    .stats
+                    .values()
+                    .map(|s| s.settles_withdraw_nothing_in_flight)
+                    .sum::<u64>();
+                assert!(n > 0, "{label} seed {seed}: the path was not reached");
+                began += n;
+            }
+            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(
+        began > 0,
+        "no settle began with nothing in flight: the pin is vacuous"
+    );
 }
 
 /// qsla: the same class under `ack=local` (the cell without `s3ack`), at lr,

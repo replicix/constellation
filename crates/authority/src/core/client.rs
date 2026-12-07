@@ -6017,6 +6017,9 @@ impl Core {
         // The settle's withdrawal replaces a reroute's (`under_way`).
         self.inbox.forget_reroute(rid);
         self.stats.settles_withdrawn_first += 1;
+        if under_way {
+            self.stats.settle_withdraw_takeovers += 1;
+        }
         if several {
             self.stats.settle_multi_batch_withdrawals += 1;
         }
@@ -6060,6 +6063,7 @@ impl Core {
             self.cfg.incarnation,
             now.wall.0,
         );
+        self.inbox.tombstone_issued(rid, key);
         self.issue_s3(
             S3Op::InboxTombstone { batch },
             super::S3For::InboxWithdraw(rid, key),
@@ -7813,6 +7817,7 @@ impl Core {
         };
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
+        self.inbox.forget_tombstones(rid);
         self.end_lock_hold(&c, rid, replica);
         if let Some(t) = c.withdraw.and_then(|w| w.retry) {
             self.cancel_timer(t, out);
@@ -8088,6 +8093,7 @@ impl Core {
         };
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
+        self.inbox.forget_tombstones(rid);
         self.end_lock_hold(&c, rid, replica);
         self.log_if_slow(now, rid, &c, &format!("{outcome:?}"), replica);
         if let Some(t) = c.ask_timer {
