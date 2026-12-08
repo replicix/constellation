@@ -2647,6 +2647,16 @@ impl Core {
             let timer = c.timer.take();
             c.phase = Phase::Forwarded { req, holder: from };
             c.fwd_settle = c.probe_settle.then_some(req);
+            // (Counted for an outcome only: the final ask also adopts a
+            // redirect or a `Held`, which ends nothing.)
+            let beside_batches = !c.inbox_keys.is_empty()
+                && matches!(
+                    outcome,
+                    MutateOutcome::Accepted { .. }
+                        | MutateOutcome::Errno(_)
+                        | MutateOutcome::Exists { .. }
+                        | MutateOutcome::Abandoned
+                );
             if let Some(old) = old {
                 self.by_req.remove(&old);
             }
@@ -2658,6 +2668,9 @@ impl Core {
             };
             c.mark_sent();
             c.redirected = 0;
+            if beside_batches {
+                self.stats.settle_inbox_asks_adopted += 1;
+            }
         }
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
@@ -7436,8 +7449,15 @@ impl Core {
         if !self.settle_ask_fits(rid, replica) {
             return;
         }
+        let beside_batches = self
+            .clients
+            .get(&rid)
+            .is_some_and(|c| !c.inbox_keys.is_empty());
         if self.settle_ask_next(now, rid, true, replica, out) == SettleAsk::Sent {
             self.stats.settle_lease_asks += 1;
+            if beside_batches {
+                self.stats.settle_lease_asks_inbox += 1;
+            }
         }
         self.arm_settle_ask(now, rid, out);
     }
@@ -7542,6 +7562,10 @@ impl Core {
             return false;
         }
         let at = now.wait.plus(self.cfg.forward_timeout_ms);
+        let beside_batches = self
+            .clients
+            .get(&rid)
+            .is_some_and(|c| !c.inbox_keys.is_empty());
         if self.settle_ask_next(now, rid, false, replica, out) == SettleAsk::None
             || !self.extend_settle_deadline(rid, at, Some(now.wait), out)
         {
@@ -7555,6 +7579,9 @@ impl Core {
             c.probe_tick = false;
         }
         self.stats.settle_final_asks_general += 1;
+        if beside_batches {
+            self.stats.settle_final_asks_inbox += 1;
+        }
         true
     }
 

@@ -9459,6 +9459,14 @@ fn sweep_config() {
                         hist.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
                         report.stats.values().map(|s| s.settle_dur_ms_max).max().unwrap_or(0)
                     );
+                    // ADR-84: asks beside a live inbox batch, and outcomes
+                    // adopted from them while the batch was live.
+                    eprintln!(
+                        "SWEEP-INBASK {label} seed {seed}: inbox_asks {} inbox_final {} adopted {}",
+                        report.stats.values().map(|s| s.settle_lease_asks_inbox).sum::<u64>(),
+                        report.stats.values().map(|s| s.settle_final_asks_inbox).sum::<u64>(),
+                        report.stats.values().map(|s| s.settle_inbox_asks_adopted).sum::<u64>()
+                    );
                     eprintln!(
                         "SWEEP-RG {label} seed {seed}: {} {}",
                         report.stats.values().map(|s| s.read_grants).sum::<u64>(),
@@ -26897,7 +26905,7 @@ fn late511_a_settle_after_a_failed_forward_tombstone_withdraws_its_batch() {
 
 /// qsla: the same class under `ack=local` (the cell without `s3ack`), at lr,
 /// seeds 1898 and 1606 (Busy x4, then the lease path, with the root reachable
-/// and never asked). (Seed 1381 settles through the inbox: not covered, ADR-78.)
+/// and never asked). (Seed 1381 settles through the inbox: ADR-84's pin below.)
 #[test]
 fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
@@ -26927,6 +26935,37 @@ fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     assert!(
         asks > 0,
         "no settle probed beside the lease path: the pin is vacuous"
+    );
+}
+
+/// ADR-84 (Q-SETTLE-INBOX-ASK): `sticky-s4-idle+unsettled+part2-1_4000_12000`
+/// at lr, seed 1381. Node 2's settle holds an inbox batch; when the link to
+/// root 1 comes back the inbox reroute sends it there, root 1 (re-acquiring
+/// after a suspend) answers `NotHolder { 0 }`, and the settle waits on the
+/// lease path. Root 1 is in force from 18,675 to 20,259 ms; on main nobody
+/// asks it (ADR-78's tick skipped a settle with an inbox batch) and the op is
+/// told an unsettled EIO at 20,371 (I4). With ADR-84 the tick probes it and
+/// the settle ends `Abandoned`. Non-vacuous: a probe was sent beside the
+/// batch. (Seed 1036 of `flex-tight-late-applied+unsettled`, plain, fails
+/// with the rule and passes on main: Q-RELEASE-UNRESOLVED-HELD's shape; it
+/// must not be pinned green.)
+#[test]
+fn inbask_a_rerouted_inbox_settle_on_the_lease_path_asks_the_root() {
+    let seed = 1381;
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
+    };
+    let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    assert_eq!(report.late_landings, 0, "seed {seed}");
+    let asks = report
+        .stats
+        .values()
+        .map(|s| s.settle_lease_asks_inbox)
+        .sum::<u64>();
+    assert!(
+        asks > 0,
+        "seed {seed}: no settle probed beside its inbox batch: the pin is vacuous"
     );
 }
 

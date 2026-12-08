@@ -2512,6 +2512,13 @@ pub struct Stats {
     /// timeout for it.
     pub settle_lease_asks: u64,
     pub settle_final_asks_general: u64,
+    /// ADR-84: of those, the tick probes and final asks of a settle with an
+    /// inbox batch, and the outcomes (`Accepted`, an errno, `Exists`,
+    /// `Abandoned`) such an ask brought that were adopted while a batch was
+    /// still live.
+    pub settle_lease_asks_inbox: u64,
+    pub settle_final_asks_inbox: u64,
+    pub settle_inbox_asks_adopted: u64,
     /// ADR-79: settles a root in its takeover gate answered `Busy` (it
     /// could not answer them and the gate hold did not apply), answered
     /// `Held` with the gate's outwait instead, and second deadlines of this

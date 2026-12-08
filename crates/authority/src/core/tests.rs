@@ -109221,6 +109221,9 @@ mod gbusy;
 #[path = "avail2_tests.rs"]
 mod avail2;
 
+#[path = "inbask_tests.rs"]
+mod inbask;
+
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
 /// forward while a renewal the root answered is fresh, but a fresh renewal
