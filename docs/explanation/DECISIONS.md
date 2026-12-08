@@ -4331,7 +4331,9 @@ and not bookkeeping at the requester or the root.
   reports its abandoned writes with their rid as the engine does.
 
 The invariant, now stated as one sentence: **an op whose client heard an
-unsettled `EIO` never executes later**, with the residuals listed below.
+unsettled `EIO` never executes later**, with the residuals listed below (the simulation judges it by
+when the rid runs:
+[ADR-81](#adr-81-the-simulation-judges-an-unsettled-eios-rid-by-when-it-runs-not-only-by-its-order)).
 
 **Known limits** (documented, not closed): a P2P message delayed more than
 half the settle window (15 s with the defaults) and not overtaken by the
@@ -8241,3 +8243,75 @@ See: `crates/authority/src/core/client.rs` (`settle_withdraw_first`,
 `issue_tombstone`), `crates/authority/src/core/inbox.rs`
 (`InboxState::tombstones_in_flight`, `on_inbox_withdrawn`),
 `crates/authority/src/core/tests.rs` (`late_landing_inbox`).
+
+## ADR-81: The simulation judges an unsettled EIO's rid by when it runs, not only by its order
+
+**Status**: decided 2026-12-08. A simulation oracle change; no product change.
+Brings the I4 check up to
+[ADR-49](#adr-49-a-late-landing-is-bounded-by-what-the-executor-itself-can-see)'s
+rule.
+
+**Context**: plan 43 stated I4 for an unsettled `EIO` as an order: a later
+execution of the rid lands before every op the requester's clients invoked
+after the answer. The simulation's check (`check::no_late_landing`) judges
+exactly that, so it flags a late run only when a later op of the requester
+landed first. ADR-49 made the rule "an op whose client heard an unsettled `EIO`
+never executes later", with named residuals, but the check was not changed. A
+takeover gate's drain that ran a rid 3.4 s after its `EIO`, with no later op of
+the requester landing before it, went unflagged (`flex-tight-late-applied-all`
+seed 113 at lr, before
+[ADR-80](#adr-80-a-settle-takes-over-only-a-withdrawal-tombstone-that-is-in-flight)).
+
+**Decision**: the simulation also judges when the rid runs.
+
+- From the first unsettled `EIO` of a rid (the one the core counts as
+  `client_unsettled_eio`) every store change is watched (I4
+  `unsettled_eio_never_executes_later`, `check::no_late_execution`). The
+  holders are the stores that hold the rid's run, or a copy of it: its
+  completion in the holder's backup tail, a delegate backup tail or a member
+  copy (a deposed root rolls its unshipped row back, its backup keeps it and
+  the successor re-ships it). A store that starts to hold the run while there
+  is no holder and the archive's applied prefix has no completion of the rid
+  ran it then: a violation. While there is a holder, a store that gains a
+  copy becomes one (a backup's streamed copy outlives the root's rollback); a
+  copy that first appears while there is none does not count. A store
+  applying a row the archive already holds, re-shipping a copy or replaying
+  its journal at a restart is not a run.
+- A refusal is no run and no copy: a refused row in a copy or in the archive
+  neither holds the rid nor ends the watch.
+- Failing closed: when no store held the run or a copy at the `EIO`, the
+  archive had no completion, and the log completes the rid, it ran after the
+  `EIO` even if no store change showed it.
+- A run excused only by a copy (every holder held a copy, none the run) is
+  counted (`SWEEP-I4-COPY`), not judged.
+- A run before the `EIO` whose row lands after it stays the "maybe happened"
+  case: plan 43's ordering check judges it, unchanged (ADR-49's known limit
+  of a delegate row; [ADR-75](#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline);
+  [ADR-77](#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)'s
+  silence). So do in-doubt answers that are not unsettled `EIO`s.
+- Excused as before, nothing more: U1(a)'s `isolated-from-s3` rid is counted
+  apart (`i4_isolated_from_s3` now counts a labelled rid late by either
+  rule); R2X's classified rids are judged apart; a run after the client
+  submitted the rid again, strictly between the `EIO` and the run (the
+  simulation's dedup probe), is the client's own; a rid `repair drop-held`
+  rolled back is the operator's replay when the log completes it past the
+  drop's head or not at all. A run that is rolled back later and never lands
+  is still a violation.
+
+**Residuals** (known, accepted):
+
+- *In-flight copies* (false positive): a run whose only copy before the
+  `EIO` was in a message (a stream or backup batch) whose sender rolled back
+  before the `EIO`, delivered after it, reads as a fresh run. No store shows
+  it; a sweep hit of this shape is triaged as such.
+- *Stale copies* (masking): a store that keeps an old epoch's backup tail
+  (a dark or partitioned one does not trim it) stays a holder, and a fresh
+  run elsewhere is excused by it. Counted in `SWEEP-I4-COPY`.
+
+**Consequences**: I4 is stricter wherever `strict_settle` is on. No product,
+latency or availability change. The simulation is about 5 percent slower on
+the `flex-tight` cells (the watch reads each store after each step).
+
+See: `crates/authority/tests/sim/check.rs` (`no_late_execution`),
+`crates/authority/tests/sim/oracle.rs` (`EioWatch`, `holds_run`,
+`holds_copy`, `eio_watch_start`, `eio_note_store`, `end_of_run`).

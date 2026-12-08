@@ -444,6 +444,71 @@ pub fn no_late_landing(
     (late.len(), late)
 }
 
+/// ADR-81, ADR-49's I4: an op whose client heard an unsettled `EIO` never
+/// executes later. For each watched rid in `judged`, a violation if a store
+/// ran it after the `EIO` (`EioWatch::ran`), or, failing closed, if no store
+/// held its run at the `EIO` and the log completes it anyway. A run before the
+/// `EIO` whose row lands after it is not judged here (plan 43's ordering,
+/// [`no_late_landing`], is). Exempt: a run after a resubmission of the rid
+/// that falls strictly between the `EIO` and the run (tighter than
+/// [`no_late_landing`]'s "any resubmission after the answer"; with no run
+/// seen, any resubmission after the `EIO`), and a rid `repair drop-held`
+/// rolled back that the log completes past its drop's head or does not
+/// complete at all (the operator's replay, which may not have landed by the
+/// end of the run). Description by rid.
+pub fn no_late_execution(
+    watch: &BTreeMap<Rid, super::oracle::EioWatch>,
+    judged: &BTreeSet<Rid>,
+    submits: &[(Rid, u64)],
+    dropped: &BTreeMap<Rid, Seq>,
+    oracle: &Oracle,
+) -> BTreeMap<Rid, String> {
+    let mut late = BTreeMap::new();
+    for (r, w) in watch.iter().filter(|(r, _)| judged.contains(r)) {
+        let landed = oracle.completed_at.get(r);
+        if dropped
+            .get(r)
+            .is_some_and(|head| landed.is_none_or(|p| p.0 > *head))
+        {
+            continue;
+        }
+        let resubmitted_before = |until: u64| {
+            submits
+                .iter()
+                .any(|(s, ts)| s == r && *ts > w.tick && *ts < until)
+        };
+        let how = match w.ran {
+            Some((node, tick, ms)) => {
+                if resubmitted_before(tick) {
+                    continue;
+                }
+                format!("executed by node {node} at tick {tick} (t={ms} ms)")
+            }
+            None if !w.held_at_eio && landed.is_some() => {
+                if resubmitted_before(u64::MAX) {
+                    continue;
+                }
+                "completed in the log with no store holding its run at the EIO (no run seen)"
+                    .to_string()
+            }
+            None => continue,
+        };
+        let log = landed.map_or_else(
+            || "not in the log".to_string(),
+            |p| format!("completed at {p:?}"),
+        );
+        late.insert(
+            *r,
+            format!(
+                "I4 unsettled_eio_never_executes_later: rid {r:?} answered an unsettled EIO on \
+                 node {} at tick {} (t={} ms), {how}; {log}",
+                w.node, w.tick, w.at_ms
+            ),
+        );
+    }
+    late
+}
+
 /// I4's first in-doubt answer of each rid: `(node, tick)` of the answer
 /// with the least tick.
 pub fn first_in_doubt(in_doubt: &[(u64, Rid, Seq, u64)]) -> BTreeMap<Rid, (u64, u64)> {

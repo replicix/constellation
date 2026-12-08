@@ -11183,6 +11183,9 @@ struct OracleTotals {
     i4_settled: usize,
     /// Late-landing U1(a): landings and unsettled EIOs labelled `isolated-from-s3`.
     isolated_s3: [usize; 2],
+    /// ADR-81: runs after an unsettled `EIO` excused only by a copy, and the
+    /// seeds with one.
+    behind_copy: [usize; 2],
     /// R2X (ADR-75): landings classified `r2-dark-holder`, of them the F
     /// tail, and the seeds with one.
     r2_dark: [usize; 3],
@@ -11816,6 +11819,8 @@ impl OracleTotals {
         self.i4_settled += r.settled_landings;
         self.isolated_s3[0] += r.landings_isolated_from_s3;
         self.isolated_s3[1] += r.unsettled_isolated_from_s3;
+        self.behind_copy[0] += r.runs_behind_copy;
+        self.behind_copy[1] += usize::from(r.runs_behind_copy > 0);
         self.r2_dark[0] += r.landings_r2_dark_holder;
         self.r2_dark[1] += r.landings_r2_f_tail;
         self.r2_dark[2] += usize::from(r.landings_r2_dark_holder > 0);
@@ -11998,6 +12003,10 @@ impl OracleTotals {
             self.r2_dark[2],
             self.r2_dark[1],
             constellation_authority::core::ACK_COUNTERS.iter().zip(self.claimed).collect::<Vec<_>>()
+        );
+        eprintln!(
+            "SWEEP-I4-COPY {label} seeds {}/{seeds}: [runs after an unsettled EIO excused only by a copy of an earlier run, seeds with one] {:?}",
+            self.seeds, self.behind_copy
         );
         eprintln!(
             "SWEEP-UNAPPLIED {label} seeds {}/{seeds}: [shadows refused, hints refused, stale-base installs left uncovered]: records that skipped on the requester's replica, or a base it had not applied (never covering; must be 0 without the stale-base knob) {:?}",

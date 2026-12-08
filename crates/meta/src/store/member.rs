@@ -981,6 +981,28 @@ impl Meta {
         Ok(false)
     }
 
+    /// Whether a member copy carries `rid`'s `Completed` record: a copy of
+    /// its run (a refusal is none; the simulation's oracle asks).
+    pub fn member_copy_completes(&self, rid: Rid) -> Result<bool, MetaError> {
+        if !self.has_member_copies() {
+            return Ok(false);
+        }
+        let r = self.db.read_tx();
+        for e in epochs_in(&r, self)? {
+            for row in rows_in(&r, self, e)? {
+                if row
+                    .tx
+                    .records
+                    .iter()
+                    .any(|rec| matches!(rec, LogRecord::Completed { rid: c } if c == &rid))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a pending acknowledged row (a read hold, ADR-57) touches any
     /// of `keys`. A deposed holder's committed rows that a later epoch's
     /// segment strands are rolled back into its member copy, not queued for

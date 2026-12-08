@@ -346,6 +346,78 @@ pub struct Oracles {
     /// reach ms the watch began, and whether it still runs (it ends once
     /// every other store has an entry; the record stays for (iv)).
     pub r2_watch: Mutex<BTreeMap<Rid, (NodeId, u64, bool)>>,
+    /// ADR-81: every rid whose client heard an unsettled `EIO`, watched for
+    /// a run after it (`check::no_late_execution`).
+    pub eio_watch: Mutex<BTreeMap<Rid, EioWatch>>,
+}
+
+/// ADR-81: a rid whose client heard an unsettled `EIO` (its first), and the
+/// first run of it by a store after that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EioWatch {
+    /// The requester and the `EIO`'s tick and instant (reach ms).
+    pub node: NodeId,
+    pub tick: u64,
+    pub at_ms: u64,
+    /// A store held the rid's run or a copy of it, or the archive a
+    /// completion of it, at the `EIO`: a row that ran before it may still
+    /// land (plan 43's ordering judges that).
+    pub held_at_eio: bool,
+    /// The first fresh run after the `EIO`: `(node, tick, reach ms)`.
+    pub ran: Option<(NodeId, u64, u64)>,
+    /// The first run after the `EIO` excused only by a copy (every holder
+    /// held a copy, none the run): `(node, tick, reach ms)`. Counted, not
+    /// judged.
+    pub behind_copy: Option<(NodeId, u64, u64)>,
+    /// The stores that hold the rid's run or a copy of it now, and which.
+    holders: BTreeMap<NodeId, Hold>,
+    /// Still watched: ends at the first fresh run (the verdict is fixed)
+    /// or once the archive holds a completion of the rid (a later run is
+    /// then a second execution, which exactly-once judges). A refusal ends
+    /// nothing.
+    on: bool,
+}
+
+/// ADR-81: what a holder of a watched rid holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Run,
+    Copy,
+}
+
+/// ADR-81: whether `recs` carry the completion of `rid` (a refusal is no
+/// run and no copy of one).
+fn completes(recs: &[LogRecord], rid: Rid) -> bool {
+    recs.iter()
+        .any(|rec| matches!(rec, LogRecord::Completed { rid: c } if *c == rid))
+}
+
+/// ADR-81: whether `meta` holds a copy of a run of `rid` that is not its own
+/// execution: a completion in a member copy, the holder's backup tail of any
+/// epoch, or a delegate backup tail of any generation (a deposed root's row
+/// rolled back from its journal survives there, and its successor re-ships
+/// it). A read error counts as no copy (the stricter side).
+pub fn holds_copy(meta: &Meta, rid: Rid) -> bool {
+    meta.member_copy_completes(rid).unwrap_or(false)
+        || meta
+            .backup_tail_all()
+            .is_ok_and(|tail| tail.iter().any(|t| completes(&t.records, rid)))
+        || meta
+            .deleg_backup_tail_all()
+            .is_ok_and(|tail| tail.iter().any(|(_, t)| completes(&t.records, rid)))
+}
+
+/// ADR-81: whether `meta` holds a run of `rid` (its execution journaled or
+/// applied, or a same-tenure execution; a refusal is none). `None`: the
+/// store could not say.
+pub fn holds_run(meta: &Meta, rid: Rid) -> Option<bool> {
+    match meta.completed_outcome(rid) {
+        Ok(Some(constellation_meta::CompletedOutcome::Executed { .. })) => Some(true),
+        Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }) | None) => {
+            Some(meta.recent_outcome(rid).is_some())
+        }
+        Err(_) => None,
+    }
 }
 
 /// R2X: whether `meta` holds `rid`'s outcome, executed or refused
@@ -959,6 +1031,7 @@ impl Oracles {
             peer_execs: Mutex::new(BTreeMap::new()),
             outcome_seen: Mutex::new(BTreeMap::new()),
             r2_watch: Mutex::new(BTreeMap::new()),
+            eio_watch: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1000,8 +1073,10 @@ impl Oracles {
     /// the watch once every node with a store other than the executor has
     /// an entry. Every change of a store is one of those three, each
     /// followed by this call (`Driver::core_handle`, `rebuild_from_log`,
-    /// `Oracles::register`), so the stamp is the change's instant.
+    /// `Oracles::register`), so the stamp is the change's instant. The same
+    /// calls feed ADR-81's watch (`eio_note_store`).
     pub fn r2_note_store(&self, node: NodeId, meta: &Meta) {
+        self.eio_note_store(node, meta);
         let watched: Vec<(Rid, NodeId)> = {
             let w = self.r2_watch.lock().unwrap();
             if w.is_empty() {
@@ -1028,6 +1103,99 @@ impl Oracles {
                 if let Some(w) = self.r2_watch.lock().unwrap().get_mut(&rid) {
                     w.2 = false;
                 }
+            }
+        }
+    }
+
+    /// ADR-81: rid `rid`'s first unsettled `EIO`, told by `node` at `tick`:
+    /// start its watch with the stores that hold its run or a copy of it
+    /// now. A store that cannot say counts as not holding it (the stricter
+    /// side).
+    fn eio_watch_start(&self, node: NodeId, rid: Rid, tick: u64, at_ms: u64) {
+        if self.eio_watch.lock().unwrap().contains_key(&rid) {
+            return;
+        }
+        let stores = self.stores.lock().unwrap().clone();
+        let holders: BTreeMap<NodeId, Hold> = stores
+            .iter()
+            .filter_map(|(id, m)| {
+                if holds_run(m, rid) == Some(true) {
+                    Some((*id, Hold::Run))
+                } else {
+                    holds_copy(m, rid).then_some((*id, Hold::Copy))
+                }
+            })
+            .collect();
+        let archived = self.archived_completion(rid);
+        self.eio_watch
+            .lock()
+            .unwrap()
+            .entry(rid)
+            .or_insert(EioWatch {
+                node,
+                tick,
+                at_ms,
+                held_at_eio: archived || !holders.is_empty(),
+                ran: None,
+                behind_copy: None,
+                holders,
+                on: !archived,
+            });
+    }
+
+    /// ADR-81: whether the archive's applied prefix completes `rid` (a
+    /// refusal there is no run).
+    fn archived_completion(&self, rid: Rid) -> bool {
+        matches!(self.bucket.archive.outcome_code(rid), Some((_, None)))
+    }
+
+    /// ADR-81: `node`'s store after a change. A store that starts to hold a
+    /// watched rid's run while no store holds the run or a copy of it and
+    /// the archive has no completion of it ran it now; a store that applies
+    /// a row the archive holds, re-ships a copy or replays its journal at a
+    /// restart finds a holder or the archive. While any store holds the run
+    /// or a copy, a store that gains a copy joins the holders (a backup's
+    /// streamed copy outlives the root's rollback); a copy that first
+    /// appears while nobody holds anything joins nothing. A store leaves
+    /// the holders when it holds neither. A read error changes nothing.
+    fn eio_note_store(&self, node: NodeId, meta: &Meta) {
+        // (One guard for the loop: the store reads call nothing back here.)
+        let mut w = self.eio_watch.lock().unwrap();
+        for (rid, e) in w.iter_mut().filter(|(_, e)| e.on) {
+            let held = match holds_run(meta, *rid) {
+                Some(true) => Some(Some(Hold::Run)),
+                Some(false) if !e.holders.is_empty() => {
+                    Some(holds_copy(meta, *rid).then_some(Hold::Copy))
+                }
+                Some(false) => Some(None),
+                None => None,
+            };
+            let archived = self.archived_completion(*rid);
+            match held {
+                Some(Some(Hold::Run)) => {
+                    let was_run = e.holders.get(&node) == Some(&Hold::Run);
+                    if !was_run && !archived {
+                        if e.holders.is_empty() {
+                            e.ran = Some((node, self.next_tick(), self.reach.now_ms()));
+                            e.on = false;
+                        } else if e.behind_copy.is_none()
+                            && e.holders.values().all(|h| *h == Hold::Copy)
+                        {
+                            e.behind_copy = Some((node, self.next_tick(), self.reach.now_ms()));
+                        }
+                    }
+                    e.holders.insert(node, Hold::Run);
+                }
+                Some(Some(Hold::Copy)) => {
+                    e.holders.insert(node, Hold::Copy);
+                }
+                Some(None) => {
+                    e.holders.remove(&node);
+                }
+                None => {}
+            }
+            if archived {
+                e.on = false;
             }
         }
     }
@@ -1433,6 +1601,7 @@ impl Oracles {
         chunk_lost: bool,
     ) {
         let at = self.reach.now_ms();
+        self.eio_watch_start(node, rid, tick, at);
         // ADR-47 (§8.3): the requester's label is its own word. It counts as
         // I4's exception only if global truth agrees: some non-stealable
         // generation owned the op's keys at the root while the op lived.
@@ -4457,17 +4626,61 @@ pub fn end_of_run(
         .collect();
     f.i4_r2_f_tail =
         super::check::no_late_landing(&f_tail, &invokes, &audit.submits, &replayed_after, log).0;
-    f.i4_isolated_from_s3 = super::check::no_late_landing(
+    let (_, labelled_late) = super::check::no_late_landing(
         &labelled_in_doubt,
         &invokes,
         &audit.submits,
         &replayed_after,
         log,
-    )
-    .0;
+    );
     // Plan 43 C2 (§7.1 item 6): a settled answer promises the op never
     // takes effect: no completion of the rid in the log, wherever it lands.
     f.i4.extend(super::check::no_settled_landing(&acks, log));
+    // ADR-81 (ADR-49's rule): a rid whose client heard an unsettled `EIO`
+    // never runs after it, whatever the requester did next. One description
+    // per rid: a rid the ordering check named already is not named again.
+    // The same partitions as above: U1(a)'s labelled rids are counted with
+    // their landings, and R2X's classified ones ran before their `EIO`.
+    {
+        let watch = o.eio_watch.lock().unwrap().clone();
+        let rids = |v: &[(NodeId, Rid, u64, u64)]| -> BTreeSet<Rid> {
+            v.iter().map(|(_, r, _, _)| *r).collect()
+        };
+        let named = |msgs: &[String], r: &Rid| {
+            msgs.iter()
+                .any(|m| m.contains(&format!("rid {r:?} answered in doubt")))
+        };
+        // (Every rid the operator dropped or redid, not only the survivors:
+        // its replay may not have landed by the end of the run.)
+        let mut drop_heads = replayed_after.clone();
+        for (r, head) in dropped {
+            drop_heads.entry(*r).or_insert(*head);
+        }
+        let runs = |judged: &BTreeSet<Rid>| {
+            super::check::no_late_execution(&watch, judged, &audit.submits, &drop_heads, log)
+        };
+        let strict = rids(&in_doubt);
+        for (r, m) in runs(&strict) {
+            if !named(&f.i4, &r) {
+                f.i4.push(m);
+            }
+        }
+        let labelled = rids(&labelled_in_doubt);
+        let labelled_runs = runs(&labelled);
+        f.i4_isolated_from_s3 = labelled_late.len()
+            + labelled_runs
+                .keys()
+                .filter(|r| !named(&labelled_late, r))
+                .count();
+        f.i4_runs_behind_copy = watch
+            .iter()
+            .filter(|(r, w)| {
+                (strict.contains(r) || labelled.contains(r))
+                    && w.ran.is_none()
+                    && w.behind_copy.is_some()
+            })
+            .count();
+    }
     // I5: acknowledged OK, not as a Lone answer, and rolled back after.
     // (A rollback before the answer is not of it: a lone node's row rolled
     // back by its deposition, then its replay answered by the group.)

@@ -2001,6 +2001,9 @@ pub struct Report {
     /// Late-landing U1(a): landings after an `isolated-from-s3` `EIO` (a
     /// failed tombstone with S3 cut at the requester): allowed, counted apart.
     pub landings_isolated_from_s3: usize,
+    /// ADR-81: runs after an unsettled `EIO` excused only by a copy of an
+    /// earlier run (`Findings::i4_runs_behind_copy`).
+    pub runs_behind_copy: usize,
     /// And those unsettled `EIO`s themselves (a verdict that would have been
     /// a violation, labelled instead).
     pub unsettled_isolated_from_s3: usize,
@@ -9366,6 +9369,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     }
     report.settled_landings = found.i4.iter().filter(|m| m.starts_with("I4: rid")).count();
     report.landings_isolated_from_s3 = found.i4_isolated_from_s3;
+    report.runs_behind_copy = found.i4_runs_behind_copy;
     report.landings_r2_dark_holder = found.i4_r2_dark_holder;
     report.landings_r2_f_tail = found.i4_r2_f_tail;
     report.r2_misses = found.r2_misses.clone();

@@ -583,6 +583,25 @@ impl Meta {
         Ok(out)
     }
 
+    /// Every epoch's held tail, in key order (epoch, then first row): one
+    /// scan where a reader would otherwise ask each epoch (the simulation's
+    /// oracle looks for a rid's row in any of them). The holder's tail
+    /// only: the member copies and the delegates' streams past
+    /// [`super::member::MEMBER_COPY_BASE`] are not `BackupTx` rows
+    /// ([`Meta::member_copy`], [`Meta::deleg_backup_tail_all`]).
+    pub fn backup_tail_all(&self) -> Result<Vec<BackupTx>, MetaError> {
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        for guard in r.range(
+            &self.backup_tail,
+            tail_key(0, 0)..tail_key(super::member::MEMBER_COPY_BASE, 0),
+        ) {
+            let (_, v) = guard.into_inner()?;
+            out.push(crate::record::from_bytes_exact(&v)?);
+        }
+        Ok(out)
+    }
+
     /// A segment of `epoch` applied, carrying journal `rows` and shipping
     /// through `through`: delete every transaction of `epoch` it confirms
     /// (its `last` is a row, or at or below `through`), and every
@@ -900,6 +919,32 @@ impl Meta {
     /// A delegate's transactions `txs` of generation `gen`, persisted by
     /// its backup (idempotent: a retransmission rewrites the same keys).
     /// Returns [`Meta::deleg_backup_acked`] from `in_log`.
+    /// Every generation's delegate backup tail in one scan, as
+    /// `(gen, tx)` in key order (the simulation's oracle looks for a rid's
+    /// row in any of them).
+    pub fn deleg_backup_tail_all(&self) -> Result<Vec<(u64, super::DelegateTx)>, MetaError> {
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        for guard in r.range(
+            &self.backup_tail,
+            tail_key(DELEG_BACKUP_BASE, 0)..=tail_key(u64::MAX, u64::MAX),
+        ) {
+            let (k, v) = guard.into_inner()?;
+            let slot = k
+                .get(..8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(u64::from_be_bytes)
+                .ok_or_else(|| MetaError::Invalid("delegate backup key".into()))?;
+            let gen = slot
+                .checked_sub(DELEG_BACKUP_BASE)
+                .ok_or_else(|| MetaError::Invalid("delegate backup slot".into()))?;
+            let tx = crate::record::from_bytes_exact(&v)
+                .map_err(|e| MetaError::Invalid(format!("delegate tx: {e}")))?;
+            out.push((gen, tx));
+        }
+        Ok(out)
+    }
+
     pub fn deleg_backup_append(
         &self,
         gen: u64,
