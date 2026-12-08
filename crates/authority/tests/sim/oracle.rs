@@ -711,6 +711,9 @@ impl S4Span {
 /// unanswered), and whether its requester was isolated (plan 46 M0.3).
 #[derive(Debug, Clone)]
 pub struct Unsettled {
+    /// Main's verdict (before ADR-58's in-doubt amendment) was allowed: the
+    /// excuses isolated-from-S3 and held-behind-lost-chunk read this.
+    pub main_allowed: bool,
     pub node: NodeId,
     pub rid: Rid,
     /// The tick of the in-doubt answer this `EIO` is (`Driver`'s
@@ -784,9 +787,9 @@ impl Unsettled {
         // the requester's word. The sweeps must then show fewer violations
         // than the real oracle's: the checks below are what holds the line.
         if std::env::var_os("AUTHORITY_SIM_LOST_CHUNK_TRUST_LABEL").is_some() {
-            return !self.verdict.allowed() && self.lost_chunk_label;
+            return !self.main_allowed && self.lost_chunk_label;
         }
-        if self.verdict.allowed() || !self.chunk_lost {
+        if self.main_allowed || !self.chunk_lost {
             return false;
         }
         if world.rolled_back_from(self.rid, self.at) {
@@ -817,10 +820,13 @@ impl Unsettled {
             super::reach::Verdict::Isolated { .. } => "isolated".into(),
             super::reach::Verdict::NoSequencerInTime { why } => {
                 use super::reach::{
-                    CAUSE_HOLDER_NOT_USABLE, CAUSE_NO_LEASE_READ_RETRY, CAUSE_UNDER_ASK_CYCLE,
-                    WHY_HOLDER_NOT_USABLE, WHY_NO_LEASE_READ_RETRY, WHY_UNDER_ASK_CYCLE,
+                    CAUSE_HOLDER_IN_DOUBT, CAUSE_HOLDER_NOT_USABLE, CAUSE_NO_LEASE_READ_RETRY,
+                    CAUSE_UNDER_ASK_CYCLE, WHY_HOLDER_IN_DOUBT, WHY_HOLDER_NOT_USABLE,
+                    WHY_NO_LEASE_READ_RETRY, WHY_UNDER_ASK_CYCLE,
                 };
-                if why.contains(WHY_HOLDER_NOT_USABLE) {
+                if why.contains(WHY_HOLDER_IN_DOUBT) {
+                    CAUSE_HOLDER_IN_DOUBT.into()
+                } else if why.contains(WHY_HOLDER_NOT_USABLE) {
                     CAUSE_HOLDER_NOT_USABLE.into()
                 } else if why.contains(WHY_UNDER_ASK_CYCLE) {
                     CAUSE_UNDER_ASK_CYCLE.into()
@@ -1698,7 +1704,7 @@ impl Oracles {
                 }
             });
         let release_read_recall = s4_span.as_ref().is_some_and(S4Span::fires);
-        let verdict = self.reach.classify(question.clone());
+        let (verdict, main_allowed) = self.reach.classify_unsettled(question.clone());
         let silence = self.reach.silence_class(&question, &verdict);
         // Late-landing U1(a): a settle that could not write its tombstones
         // for a whole window (`w` before it went on without the inbox) was
@@ -1709,7 +1715,7 @@ impl Oracles {
             self.reach
                 .s3_cut_throughout(node, end.saturating_sub(window_ms), end)
         };
-        let isolated_from_s3 = s3_cut && !verdict.allowed();
+        let isolated_from_s3 = s3_cut && !main_allowed;
         // ADR-58 C3: what the requester said, what the ledger says now and
         // what the ship plans hold now are all noted; `count_unsettled`
         // decides at the run's end, with the rest of global truth (the drops
@@ -1725,6 +1731,7 @@ impl Oracles {
             self.isolated_from_s3_rids.lock().unwrap().insert(rid);
         }
         self.unsettled.lock().unwrap().push(Unsettled {
+            main_allowed,
             isolated_from_s3,
             node,
             rid,
@@ -5958,6 +5965,66 @@ mod tests {
         assert!(o.unsettled.lock().unwrap()[1].plan_held);
     }
 
+    /// ADR-58's in-doubt amendment (code review M2): an `EIO` whose requester
+    /// was cut from S3 throughout its window, blamed on main on a root that
+    /// was fenced in release doubt, stays excused as isolated from S3 (it was
+    /// no violation on main); the verdict is relabelled all the same.
+    #[test]
+    fn an_eio_isolated_from_s3_stays_excused_when_the_fence_relabels_its_verdict() {
+        use super::super::reach::{Held, ReachConfig, Verdict, WHY_HOLDER_IN_DOUBT};
+        let o = Oracles::new(Bucket::new(1, (0, 0)));
+        let reach = &o.reach;
+        assert_eq!(reach.now_ms(), 0, "the reach clock's anchor");
+        let core = super::super::run::sim_core_config(1, 1);
+        reach.configure(ReachConfig {
+            dl: constellation_authority::deadlines::Deadlines::new(&core),
+            p2p_delay_hi_ms: 15,
+            s3_latency_hi_ms: 40,
+            lease_read_extra_ms: 0,
+            s3_latency_lo_ms: 0,
+            lease_read_extra_lo_ms: 0,
+            settle_retry_ms: core.acquire_retry_min_ms,
+            promise_slack: 0,
+            release_reread_retry_cap_ms: super::super::reach::release_reread_retry_cap_ms(&core),
+        });
+        for n in 1..=3 {
+            reach.attached_at(0, n, true);
+        }
+        reach.lease_landed_at(0, 1, 1_000_000, false);
+        reach.note_view_doubt_at(0, 1, Held::Lease, vec![], vec![], 0, true);
+        reach.s3_cut_at(0, 1, true);
+        reach.s3_cut_at(0, 3, true);
+        // (Real time: the reach clock reads the tokio clock, unpaused here.)
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        let t = reach.now_ms();
+        // Node 1's path heals 300 ms before the EIO: a root on main for more
+        // than the ask-cycle floor (230 ms), fenced for the allowance (560 ms).
+        reach.s3_cut_at(t - 300, 1, false);
+        o.note_unsettled(
+            3,
+            rid(3, 1),
+            0,
+            1_000,
+            None,
+            false,
+            false,
+            true,
+            false,
+            false,
+        );
+        let u = o.unsettled.lock().unwrap()[0].clone();
+        assert!(
+            !u.main_allowed,
+            "main blamed a reachable root: {:?}",
+            u.verdict
+        );
+        assert!(u.isolated_from_s3, "{:?}", u.verdict);
+        match &u.verdict {
+            Verdict::NoSequencerInTime { why } if why.contains(WHY_HOLDER_IN_DOUBT) => {}
+            v => panic!("the fence did not relabel the verdict (vacuous): {v:?}"),
+        }
+    }
+
     /// ADR-58 C3, the end-of-run half (review M1): the class needs a lost
     /// chunk at the `EIO`, a drop that comes at or after it, and a rid that
     /// reaches the log only after that drop (or never).
@@ -5979,6 +6046,7 @@ mod tests {
                 o.unsettled.lock().unwrap()[0].clone()
             };
             u.verdict = reachable.clone();
+            u.main_allowed = false;
             u.plan_held = plan_held;
             u
         };
@@ -5991,6 +6059,13 @@ mod tests {
         // No drop at all: the row never landed: the class (held, labelled).
         let u = mk(true, true, true);
         assert!(u.held_lost_chunk(&world, &archive));
+        // ADR-58's in-doubt amendment (code review M2): the class reads main's
+        // verdict, not one the fence relabelled as allowed.
+        let mut relabelled = mk(true, true, true);
+        relabelled.verdict = super::super::reach::Verdict::NoSequencerInTime {
+            why: super::super::reach::WHY_HOLDER_IN_DOUBT.into(),
+        };
+        assert!(relabelled.held_lost_chunk(&world, &archive));
         // A label without a held plan, or without a lost chunk: no.
         assert!(!mk(true, true, false).held_lost_chunk(&world, &archive));
         assert!(!mk(true, false, true).held_lost_chunk(&world, &archive));
@@ -8666,6 +8741,9 @@ mod r2x_tests {
                 lease_read_extra_lo_ms: 0,
                 settle_retry_ms: core.acquire_retry_min_ms,
                 promise_slack: 0,
+                release_reread_retry_cap_ms: super::super::reach::release_reread_retry_cap_ms(
+                    &core,
+                ),
             });
             assert_eq!((reach.p2p_hi_ms(), reach.root_floor_ms()), (15, 230));
             for n in 1..=3 {

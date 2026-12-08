@@ -3387,9 +3387,14 @@ impl Driver {
                 .collect();
             members.sort_unstable();
             members.dedup();
-            self.oracles
-                .reach
-                .note_view(self.id, held, grants, members, busy);
+            self.oracles.reach.note_view(
+                self.id,
+                held,
+                grants,
+                members,
+                busy,
+                self.core.release_in_doubt(),
+            );
             self.oracles.reach.note_promise_refusal(
                 self.id,
                 self.core.refuses_promises() || self.meta.promise_joining().unwrap_or(false),

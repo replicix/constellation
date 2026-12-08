@@ -9424,6 +9424,16 @@ fn sweep_config() {
                         report.stats.values().map(|s| s.acquire_jobs_finished).sum::<u64>(),
                         report.by_req_at_quiesce
                     );
+                    // ADR-58's in-doubt amendment: the unsettled `EIO`s of a
+                    // holder fenced in release doubt (its ratchet column).
+                    eprintln!(
+                        "SWEEP-DOUBTROOT {label} seed {seed}: in_doubt {}",
+                        report
+                            .unsettled_causes
+                            .get(sim::reach::CAUSE_HOLDER_IN_DOUBT)
+                            .copied()
+                            .unwrap_or(0)
+                    );
                     // ADR-79: gated roots' settle answers, own-gate holds
                     // and settles that ended at their cap.
                     eprintln!(
@@ -23886,6 +23896,15 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // (flex-tight 1; its 8 seeds of `flex-backup` are past 99). Ceilings
     // only go down; absent: 0.
     let lapsed_ceilings: [(&str, usize); 1] = [("flex-tight", 1)];
+    // ADR-58's in-doubt amendment (the user's decision of 2026-12-08,
+    // Q-ORACLE-DOUBT-ROOT, counted): the `no_sequencer_in_time` verdicts of a
+    // lease holder fenced in release doubt that could not have resolved it
+    // (`sim::reach::CAUSE_HOLDER_IN_DOUBT`), violations before. No margin:
+    // each entry is the measurement, seeds 0..99 of the commit that added it
+    // (none: the class lives in the late-applied labels at slow lease reads,
+    // which this list does not run; `oradoubt_*` pins and the sweeps count
+    // it). Ceilings only go down; absent: 0.
+    let doubt_ceilings: [(&str, usize); 0] = [];
     // ADR-62 (the maintainer's decision of 2026-11-15): strict like the
     // configurations above, with the measurement of seeds 0..99 `+unsettled`
     // as the ceilings and no margin (violations, allowed; measured 0 and 0).
@@ -23924,11 +23943,12 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     const SEEDS: u64 = 100;
     // (label, config, the ceilings on violations, on allowed ones, on
     // ADR-58's `held-behind-lost-chunk`, a class of its own, on the
-    // classifier floor's column and on the lapsed holder's)
+    // classifier floor's column, on the lapsed holder's and on the in-doubt
+    // holder's)
     type Job = (
         String,
         SimConfig,
-        Option<(usize, usize, usize, usize, usize)>,
+        Option<(usize, usize, usize, usize, usize, usize)>,
     );
     let mut jobs: Vec<Job> = Vec::new();
     // The margin: two, or a tenth when that is more.
@@ -23944,7 +23964,7 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
         jobs.push((
             format!("{label}+unsettled"),
             strict,
-            Some((0, with_margin(0), 0, 0, 0)),
+            Some((0, with_margin(0), 0, 0, 0, 0)),
         ));
     }
     for (label, cfg, violations, allowed) in exact_strict {
@@ -23955,7 +23975,7 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
         jobs.push((
             format!("{label}+unsettled"),
             strict,
-            Some((violations, allowed, 0, 0, 0)),
+            Some((violations, allowed, 0, 0, 0, 0)),
         ));
     }
     for (label, cfg, violations, allowed) in ceilings {
@@ -23971,6 +23991,10 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
             .iter()
             .find(|(l, _)| *l == label)
             .map_or(0, |(_, n)| *n);
+        let doubt = doubt_ceilings
+            .iter()
+            .find(|(l, _)| *l == label)
+            .map_or(0, |(_, n)| *n);
         let column = |n: usize| if n == 0 { 0 } else { with_margin(n) };
         jobs.push((
             label.to_string(),
@@ -23981,6 +24005,7 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
                 column(held_lost_chunk),
                 floor,
                 lapsed,
+                doubt,
             )),
         ));
     }
@@ -23998,6 +24023,7 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
                 };
                 let (mut violations, mut allowed, mut held_lost_chunk, mut floor, mut lapsed) =
                     (0usize, 0usize, 0usize, 0usize, 0usize);
+                let mut doubt = 0usize;
                 for seed in 0..SEEDS {
                     match run_seed(seed, cfg.clone()) {
                         Ok(r) => {
@@ -24010,15 +24036,21 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
                                 .get(sim::reach::CAUSE_HOLDER_NOT_USABLE)
                                 .copied()
                                 .unwrap_or(0);
+                            let of_doubt = r
+                                .unsettled_causes
+                                .get(sim::reach::CAUSE_HOLDER_IN_DOUBT)
+                                .copied()
+                                .unwrap_or(0);
                             violations += r.unsettled_violations;
                             allowed += (r.unsettled_isolated
                                 + r.unsettled_no_sequencer_in_time
                                 + r.unsettled_generation_tail_unreachable)
-                                .checked_sub(under_floor + of_lapsed)
+                                .checked_sub(under_floor + of_lapsed + of_doubt)
                                 .expect("the amendments' causes are a subset of the allowed classes");
                             held_lost_chunk += r.unsettled_held_lost_chunk;
                             floor += under_floor;
                             lapsed += of_lapsed;
+                            doubt += of_doubt;
                         }
                         Err(e) => {
                             failures.lock().unwrap().push(format!(
@@ -24030,7 +24062,8 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
                 }
                 eprintln!(
                     "CEILING {label}: violations {violations}, allowed {allowed}, \
-                     held-behind-lost-chunk {held_lost_chunk}, floor {floor}, lapsed {lapsed}"
+                     held-behind-lost-chunk {held_lost_chunk}, floor {floor}, lapsed {lapsed}, \
+                     in doubt {doubt}"
                 );
                 if let Some((
                     max_violations,
@@ -24038,6 +24071,7 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
                     max_held_lost_chunk,
                     max_floor,
                     max_lapsed,
+                    max_doubt,
                 )) = ceiling
                 {
                     if floor > *max_floor {
@@ -24045,6 +24079,13 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
                             "{label}: {floor} unsettled EIOs under the classifier floor in seeds \
                              0..{SEEDS}, above the ceiling {max_floor} (ADR-58's amendment of \
                              2026-11-13: its own column)"
+                        ));
+                    }
+                    if doubt > *max_doubt {
+                        failures.lock().unwrap().push(format!(
+                            "{label}: {doubt} unsettled EIOs of a holder fenced in release doubt \
+                             in seeds 0..{SEEDS}, above the ceiling {max_doubt} (ADR-58's \
+                             in-doubt amendment: its own column)"
                         ));
                     }
                     if lapsed > *max_lapsed {
@@ -26932,6 +26973,65 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(held > 0, "the pin is vacuous");
+}
+
+/// ADR-58's in-doubt amendment (Q-ORACLE-DOUBT-ROOT, the user's decision of
+/// 2026-12-08): at lr, each of these seeds told one unsettled `EIO` that the
+/// classifier blamed on a root reachable only over [its S3 heal, its give-up]
+/// while the root was fenced in release doubt, a span shorter than one lease
+/// read (0.8 to 1 s at lr): it could not have resolved its doubt in it. The
+/// `EIO` is `no_sequencer_in_time` now, under its own cause. Non-vacuous: the
+/// cause is counted in each seed; no late landing.
+#[test]
+fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
+    let (mut failed, mut relabelled) = (Vec::new(), 0);
+    for (label, seed) in [
+        ("flex-tight-late-applied-all+unsettled", 169),
+        ("flex-tight-late-applied-all+unsettled", 1144),
+        ("locks-unlinked-delegated-blips-late-applied+unsettled", 106),
+    ] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config(label)
+        };
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+                let n = report
+                    .unsettled_causes
+                    .get(sim::reach::CAUSE_HOLDER_IN_DOUBT)
+                    .copied()
+                    .unwrap_or(0);
+                assert!(n > 0, "{label} seed {seed}: nothing relabelled (vacuous)");
+                relabelled += n;
+            }
+            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(relabelled > 0, "the pin is vacuous");
+}
+
+/// ADR-58's in-doubt amendment, the control (review N6): seed 1204 of
+/// `flex-tight-late-applied` at lr is blamed first on root 3, fenced in doubt
+/// (as above); fencing it, the classifier finds the lease path reachable
+/// earlier in the window, so the `EIO` stays a violation, with nothing
+/// counted under the new cause.
+#[test]
+fn oradoubt_the_fence_hides_no_other_reachable_span() {
+    let label = "flex-tight-late-applied+unsettled";
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..label_config(label)
+    };
+    let e = run_seed(1204, config).expect_err("seed 1204 still tells a violation");
+    assert!(
+        e.contains("although a sequencer was reachable")
+            && e.contains("LeasePath during [34431, 34626]")
+            && e.contains("(1 I4 "),
+        "{e}"
+    );
+    assert!(!e.contains(sim::reach::WHY_HOLDER_IN_DOUBT), "{e}");
 }
 
 /// ADR-80 (late511): at lr, seed 511 of `flex-tight-late-applied` and its

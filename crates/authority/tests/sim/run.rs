@@ -6094,6 +6094,57 @@ fn s4_note(list: &[String], unsettled: &[String]) -> String {
 /// (`Report::unsettled_*`); returns the violations described. Called by
 /// every run that reaches its end checks, the ones that end with a claim
 /// waiting for a group's tail included.
+/// ADR-58's in-doubt amendment, at both ends of a run (review M1), right
+/// after `count_unsettled` and before any strict return:
+/// - the classifier fences only a lease holder in release doubt; an epoch
+///   holder in doubt is a state the product forbids (an epoch hold gives a
+///   release in doubt up at once), so a view saying both fails the run;
+/// - sweeps (`AUTHORITY_SIM_UCAUSES`): the per-seed histogram of the unsettled
+///   verdicts, excuses and causes, printed also for a failing run, so two trees
+///   can be compared seed by seed, and the reason of every `EIO` the fence
+///   relabelled.
+fn unsettled_end_checks(
+    oracles: &super::oracle::Oracles,
+    reach: &super::reach::Reach,
+    report: &Report,
+    violations: usize,
+    seed: u64,
+) -> Result<(), String> {
+    let epoch_in_doubt = reach.epoch_in_doubt();
+    if let Some((at, node)) = epoch_in_doubt.first() {
+        return Err(format!(
+            "node {node} published a continuation epoch while its release was in doubt at {at} \
+             ms ({} such view(s))",
+            epoch_in_doubt.len()
+        ));
+    }
+    if std::env::var_os("AUTHORITY_SIM_UCAUSES").is_some() {
+        // (stderr, as the sweep's other lines: one locked write per line, so
+        // the lines of parallel seeds do not interleave.)
+        eprintln!(
+            "SWEEP-UCAUSES seed {seed}: violations {violations} isolated {} nsit {} tail {} \
+             isolated_from_s3 {} held_lost_chunk {} causes {:?}",
+            report.unsettled_isolated,
+            report.unsettled_no_sequencer_in_time,
+            report.unsettled_generation_tail_unreachable,
+            report.unsettled_isolated_from_s3,
+            report.unsettled_held_lost_chunk,
+            report.unsettled_causes
+        );
+        for u in oracles.unsettled.lock().unwrap().iter() {
+            if let super::reach::Verdict::NoSequencerInTime { why } = &u.verdict {
+                if why.contains(super::reach::WHY_HOLDER_IN_DOUBT) {
+                    eprintln!(
+                        "SWEEP-DOUBTWHY seed {seed}: rid {:?} at {} ms: {why}",
+                        u.rid, u.at_ms
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn count_unsettled(
     oracles: &super::oracle::Oracles,
     report: &mut Report,
@@ -6466,6 +6517,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             } else {
                 0
             },
+            release_reread_retry_cap_ms: super::reach::release_reread_retry_cap_ms(&core),
         });
     }
     bus.set_stream_faults(cfg.stream_faults.clone());
@@ -7891,6 +7943,13 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             &bucket.archive,
             seed,
         );
+        unsettled_end_checks(
+            &oracles,
+            &bucket.reach(),
+            &report,
+            unsettled_violations.len(),
+            seed,
+        )?;
         if let Some(first) = report.s4_strict.first() {
             return Err(format!(
                 "{first}\n  ({} s4_release_read_recall violation(s); the run ended with a claim \
@@ -9402,6 +9461,13 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         &bucket.archive,
         seed,
     );
+    unsettled_end_checks(
+        &oracles,
+        &bucket.reach(),
+        &report,
+        unsettled_violations.len(),
+        seed,
+    )?;
     report.non_lone_rollbacks = found.i5.len();
     report.i5_operator = found.i5_operator.len();
     report.i5_after_end = found.i5_after_end.len();

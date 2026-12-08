@@ -105,6 +105,15 @@ enum Decision {
 }
 
 impl Core {
+    /// Whether a release in doubt is waiting for a read (fenced,
+    /// `release_unresolved`). Read-only: the simulation's reachability
+    /// history notes it (ADR-58's in-doubt amendment); no behaviour hangs on
+    /// it.
+    #[must_use]
+    pub fn release_in_doubt(&self) -> bool {
+        self.release_unresolved.is_some()
+    }
+
     /// The job tail every exit of the release re-read shares: the release is
     /// over (landed, kept, deposed or given up), the job ends.
     pub(super) fn release_job_tail(

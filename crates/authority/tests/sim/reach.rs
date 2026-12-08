@@ -161,6 +161,10 @@ struct View {
     members: Vec<(u64, NodeId)>,
     /// What keeps its core from executing (`BUSY_*`), for the causes.
     busy: u8,
+    /// Its release is in doubt, fenced (`Core::release_in_doubt`): it
+    /// executes nothing until a lease read and a renewal CAS of its own land
+    /// (ADR-58's in-doubt amendment).
+    in_doubt: bool,
 }
 
 /// `View::busy` bits: the takeover gate is pending, a takeover floor is
@@ -200,6 +204,11 @@ pub const CAUSE_UNDER_ASK_CYCLE: &str = "no-sequencer-in-time/root run under one
 pub const CAUSE_NO_LEASE_READ_RETRY: &str =
     "no-sequencer-in-time/claim, no room for a lease-read retry";
 pub const CAUSE_HOLDER_NOT_USABLE: &str = "no-sequencer-in-time/holder's lease not usable";
+
+/// ADR-58's in-doubt amendment (user decision 2026-12-08, Q-ORACLE-DOUBT-ROOT):
+/// the mark of the reason and its cause, counted in a ratchet column of its own.
+pub const WHY_HOLDER_IN_DOUBT: &str = "fenced in release doubt";
+pub const CAUSE_HOLDER_IN_DOUBT: &str = "no-sequencer-in-time/holder fenced in release doubt";
 
 /// How a sequencer was reachable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +409,19 @@ struct Inner {
     /// did before 2026-11-13: set only while [`classify`] asks whether a
     /// verdict was a violation then.
     lapsed_as_root: std::cell::Cell<bool>,
+    /// ADR-58's in-doubt amendment: fence a lease holder in release doubt
+    /// until it could have resolved it. Off (main's judgement) everywhere but
+    /// inside the one fenced judgement of [`Reach::classify_unsettled`].
+    doubt_fence: std::cell::Cell<bool>,
+    /// The longest wait between two looks of a release in doubt (the cap of
+    /// `deadlines::release_reread_retry_ms`, `ReachConfig`).
+    doubt_retry_ms: u64,
+    /// The slowest S3 request (`ReachConfig::s3_latency_hi_ms`).
+    s3_hi_ms: u64,
+    /// `(at, node)`: a view that said both a continuation epoch and a
+    /// release in doubt, a state the product forbids (an epoch hold gives up
+    /// a release in doubt at once): the run fails on it.
+    epoch_in_doubt: Vec<(u64, NodeId)>,
     /// The protocol windows (the lease TTL, the claim grace, the margin, the
     /// reclaim horizon, the inherit slack, the recall back-off cap), as the
     /// product derives them: the configuration's, never copied here.
@@ -467,6 +489,17 @@ pub struct ReachConfig {
     /// live lease by TTL needs `f` other roster nodes that promise (0: no
     /// check, `Config::takeover_promise_check` off or `epoch_slack` 0).
     pub promise_slack: u32,
+    /// The cap of a release in doubt's look back-off,
+    /// `deadlines::release_reread_retry_ms(normalized config, u32::MAX)`.
+    pub release_reread_retry_cap_ms: u64,
+}
+
+/// The cap of a release in doubt's look back-off as the nodes run it: the
+/// product's `release_reread_retry_ms` on the configuration as the driver
+/// normalizes it at spawn (`recall_hold_ms` is derived there).
+pub fn release_reread_retry_cap_ms(core: &constellation_authority::Config) -> u64 {
+    let c = super::node::driver_config(core.clone());
+    constellation_authority::deadlines::release_reread_retry_ms(&c, u32::MAX)
 }
 
 /// The run's reachability history (see the module doc).
@@ -531,6 +564,22 @@ impl Reach {
         g.p2p_hi_ms = c.p2p_delay_hi_ms;
         g.promise_slack = c.promise_slack;
         g.recall_ms = 2 * c.p2p_delay_hi_ms + 2 * c.s3_latency_hi_ms;
+        g.doubt_retry_ms = c.release_reread_retry_cap_ms;
+        g.s3_hi_ms = c.s3_latency_hi_ms;
+    }
+
+    /// ADR-58's in-doubt amendment: how long after its S3 path is up (and its
+    /// doubt began) a holder in release doubt could have resolved it: one
+    /// look back-off at its cap, a lease read (`min_s3_ms`, the claim
+    /// model's) and a CAS (an S3 round trip).
+    pub fn doubt_allowance_ms(&self) -> u64 {
+        doubt_allowance(&self.inner.lock().unwrap())
+    }
+
+    /// The views that said a continuation epoch and a release in doubt at
+    /// once (`(at, node)`): the product forbids it.
+    pub fn epoch_in_doubt(&self) -> Vec<(u64, NodeId)> {
+        self.inner.lock().unwrap().epoch_in_doubt.clone()
     }
 
     /// The bucket served `node` a lease GET at `served_ms`; the answer reached
@@ -737,8 +786,9 @@ impl Reach {
         grants: Vec<(u64, u64)>,
         members: Vec<(u64, NodeId)>,
         busy: u8,
+        in_doubt: bool,
     ) {
-        self.note_view_at(self.now_ms(), node, held, grants, members, busy);
+        self.note_view_doubt_at(self.now_ms(), node, held, grants, members, busy, in_doubt);
     }
 
     pub fn note_view_at(
@@ -750,13 +800,37 @@ impl Reach {
         members: Vec<(u64, NodeId)>,
         busy: u8,
     ) {
+        self.note_view_doubt_at(at, node, held, grants, members, busy, false);
+    }
+
+    /// As [`Reach::note_view_at`], with whether the node's release is in
+    /// doubt (`Core::release_in_doubt`).
+    // (Mirrors `note_view_at` plus the doubt flag.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_view_doubt_at(
+        &self,
+        at: u64,
+        node: NodeId,
+        held: Held,
+        grants: Vec<(u64, u64)>,
+        members: Vec<(u64, NodeId)>,
+        busy: u8,
+        in_doubt: bool,
+    ) {
         let mut g = self.inner.lock().unwrap();
+        if in_doubt {
+            match held {
+                Held::Epoch => g.epoch_in_doubt.push((at, node)),
+                Held::No | Held::Lease | Held::LeaseLapsed => {}
+            }
+        }
         // (A view from before the node's last attach is another process's.)
         let since = attach_since(&g, at, node);
         let v = g.views.entry(node).or_default();
         if let Some(last) = v.last().filter(|l| l.at >= since) {
             let same = last.held == held
                 && last.busy == busy
+                && last.in_doubt == in_doubt
                 && last.members == members
                 && last.grants.len() == grants.len()
                 && last
@@ -774,6 +848,7 @@ impl Reach {
             grants,
             members,
             busy,
+            in_doubt,
         });
     }
 
@@ -806,6 +881,20 @@ impl Reach {
     pub fn classify(&self, q: Question) -> Verdict {
         let g = self.inner.lock().unwrap();
         classify(&g, q)
+    }
+
+    /// Classify the window of an unsettled `EIO` for I4: [`Reach::classify`],
+    /// and, when that finds a sequencer reachable while a holder's release
+    /// was in doubt, ADR-58's in-doubt amendment (`classify_unsettled`).
+    /// Every other question (the S4 sub-window, R2X, the rows' roots) keeps
+    /// main's judgement. Also whether main's verdict was allowed: the
+    /// excuses that rank before the classes (isolated from S3, held behind a
+    /// lost chunk) read that, so the amendment relabels only what was a
+    /// violation (review M2).
+    pub fn classify_unsettled(&self, q: Question) -> (Verdict, bool) {
+        let g = self.inner.lock().unwrap();
+        let main_allowed = classify(&g, q.clone()).allowed();
+        (classify_unsettled(&g, q), main_allowed)
     }
 }
 
@@ -1028,6 +1117,18 @@ fn root_in_force(g: &Inner, at: u64, n: NodeId) -> bool {
         }
         Held::No => false,
     }
+}
+
+/// ADR-58's in-doubt amendment: one look back-off, a lease read, a CAS.
+fn doubt_allowance(g: &Inner) -> u64 {
+    g.doubt_retry_ms
+        .saturating_add(g.min_s3_ms)
+        .saturating_add(g.s3_hi_ms.saturating_mul(2))
+}
+
+/// The I4 judgement of an unsettled `EIO`'s window (plumbing: main's).
+fn classify_unsettled(g: &Inner, q: Question) -> Verdict {
+    classify(g, q)
 }
 
 /// Whether `n` holds the lease the latest body names, but not `usable()`.
@@ -2496,6 +2597,7 @@ mod tests {
             lease_read_extra_lo_ms: 0,
             settle_retry_ms: 100,
             promise_slack: 0,
+            release_reread_retry_cap_ms: release_reread_retry_cap_ms(c),
         }
     }
 
@@ -2896,6 +2998,285 @@ mod tests {
             "180 ms after the claim is room for a retry: {:?}",
             run(4_360)
         );
+    }
+
+    // ---- ADR-58's in-doubt amendment (Q-ORACLE-DOUBT-ROOT) ----
+
+    /// Node 1 holds a lease that runs to 30 s; three nodes attached.
+    fn doubt_world() -> Reach {
+        let r = world();
+        r.lease_landed_at(3_500, 1, 30_000, false);
+        r
+    }
+
+    fn doubt_view(r: &Reach, at: u64, node: NodeId, in_doubt: bool) {
+        r.note_view_doubt_at(at, node, Held::Lease, vec![], vec![], 0, in_doubt);
+    }
+
+    /// The window `[4 000, to]` of `requester`.
+    fn qw(requester: NodeId, to: u64) -> Question {
+        Question::new(requester, 4_000, to)
+    }
+
+    fn reachable_from(v: &Verdict) -> Option<(Via, u64)> {
+        match v {
+            Verdict::Reachable { via, from_ms, .. } => Some((*via, *from_ms)),
+            _ => None,
+        }
+    }
+
+    fn doubt_why(v: &Verdict) -> &str {
+        match v {
+            Verdict::NoSequencerInTime { why } if why.contains(WHY_HOLDER_IN_DOUBT) => why,
+            _ => panic!("not the in-doubt label: {v:?}"),
+        }
+    }
+
+    /// U1: in doubt with S3 cut, healed at 5 000: no root before it could
+    /// have resolved its doubt (`5 000 + allowance`), a root from then on.
+    /// Main's judgement finds the root from the heal.
+    #[test]
+    fn a_holder_fenced_in_release_doubt_is_no_root_until_it_could_resolve() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        let floor = r.root_floor_ms();
+        assert!(
+            a > floor,
+            "the allowance must exceed the floor here ({a} vs {floor})"
+        );
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        r.s3_cut_at(5_000, 1, false);
+        let long = qw(3, 5_000 + a + floor + 2_000);
+        assert_eq!(
+            reachable_from(&r.classify(long.clone())),
+            Some((Via::Root(1), 5_000)),
+            "main's judgement"
+        );
+        assert_eq!(
+            reachable_from(&r.classify_unsettled(long).0),
+            Some((Via::Root(1), 5_000 + a)),
+            "a root once it could have resolved"
+        );
+        // A window that ends before then: a violation on main, in doubt now.
+        let short = qw(3, 5_000 + a - 10);
+        assert!(matches!(
+            r.classify(short.clone()),
+            Verdict::Reachable { .. }
+        ));
+        let v = r.classify_unsettled(short).0;
+        let why = doubt_why(&v);
+        // (review S5: the cause is matched by substring; no other mark.)
+        for other in [
+            WHY_UNDER_ASK_CYCLE,
+            WHY_NO_LEASE_READ_RETRY,
+            WHY_HOLDER_NOT_USABLE,
+            "holds nothing",
+            "no member",
+            "keys across generations",
+            "ends the generation",
+        ] {
+            assert!(!why.contains(other), "{why}");
+        }
+        assert!(
+            why.contains("node 1") && why.contains("1 doubt run"),
+            "{why}"
+        );
+    }
+
+    /// U2 (the stuck-in-doubt pin): a holder in doubt whose S3 path is up is
+    /// a root again one allowance after its doubt began, whether its path was
+    /// never cut or healed before the doubt: still a violation.
+    #[test]
+    fn a_holder_stuck_in_release_doubt_with_its_path_up_is_still_a_root() {
+        for cut_before in [false, true] {
+            let r = doubt_world();
+            let a = r.doubt_allowance_ms();
+            if cut_before {
+                r.s3_cut_at(3_000, 1, true);
+                r.s3_cut_at(3_200, 1, false);
+            }
+            doubt_view(&r, 3_600, 1, true);
+            let v = r.classify_unsettled(qw(3, 3_600 + 2 * a + 2_000)).0;
+            assert_eq!(
+                reachable_from(&v),
+                Some((Via::Root(1), 3_600 + a)),
+                "cut before: {cut_before}"
+            );
+        }
+    }
+
+    /// U3: a requester cut from the in-doubt holder was isolated on main and
+    /// still is (only former violations are relabelled). U3b: the holder
+    /// gives up (holds nothing) before the window ends, the body still naming
+    /// it: the in-doubt label, not "holds nothing" (seeds 1597, 1144, 106).
+    #[test]
+    fn the_in_doubt_label_relabels_only_former_violations() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        r.s3_cut_at(5_000, 1, false);
+        r.partition_at(3_700, 1, 3, true);
+        let w = qw(3, 5_000 + 2 * a + 2_000);
+        assert!(r.classify(w.clone()).isolated());
+        assert!(r.classify_unsettled(w).0.isolated());
+        let r = doubt_world();
+        let floor = r.root_floor_ms();
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        r.s3_cut_at(5_000, 1, false);
+        r.note_view_doubt_at(5_000 + floor + 100, 1, Held::No, vec![], vec![], 0, false);
+        let w = qw(3, 5_000 + 2 * a + 2_000);
+        assert!(matches!(r.classify(w.clone()), Verdict::Reachable { .. }));
+        let v = r.classify_unsettled(w).0;
+        assert!(!doubt_why(&v).contains("holds nothing"), "{v:?}");
+    }
+
+    /// U4: a doubt resolved before the allowance ran out: a root from the
+    /// resolving view on.
+    #[test]
+    fn a_resolved_doubt_is_a_root_from_its_resolution() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        r.s3_cut_at(4_500, 1, false);
+        doubt_view(&r, 4_600, 1, false);
+        assert!(4_600 < 4_500 + a);
+        let v = r.classify_unsettled(qw(3, 4_600 + a + 2_000)).0;
+        assert_eq!(reachable_from(&v), Some((Via::Root(1), 4_600)));
+    }
+
+    /// U5: a second cut during the allowance restarts it from its own heal.
+    /// U5b (review M3): a redundant heal of an overlapping cut does not.
+    #[test]
+    fn the_allowance_counts_from_the_cut_to_up_transition() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        r.s3_cut_at(4_500, 1, false);
+        r.s3_cut_at(4_700, 1, true);
+        r.s3_cut_at(5_000, 1, false);
+        let v = r.classify_unsettled(qw(3, 5_000 + 2 * a + 2_000)).0;
+        assert_eq!(reachable_from(&v), Some((Via::Root(1), 5_000 + a)));
+        let r = doubt_world();
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        r.s3_cut_at(3_700, 1, true);
+        r.s3_cut_at(4_500, 1, false);
+        r.s3_cut_at(5_000, 1, false);
+        let v = r.classify_unsettled(qw(3, 5_000 + 2 * a + 2_000)).0;
+        assert_eq!(reachable_from(&v), Some((Via::Root(1), 4_500 + a)));
+    }
+
+    /// U6 (review S3): the look back-off term is the product's cap, on the
+    /// configuration as the driver normalizes it (saturated at 20 tries).
+    #[test]
+    fn the_allowance_is_the_products_look_cap_a_lease_read_and_a_cas() {
+        let mut c = test_config();
+        constellation_authority::deadlines::normalize(&mut c);
+        let cap = constellation_authority::deadlines::release_reread_retry_ms(&c, 20);
+        assert_eq!(
+            cap,
+            constellation_authority::deadlines::release_reread_retry_ms(&c, 21)
+        );
+        assert_eq!(cap, release_reread_retry_cap_ms(&test_config()));
+        let r = Reach::default();
+        r.configure(cfg(0, 300));
+        // A lease read: 2 x 40 + 300; a CAS: 2 x 40.
+        assert_eq!(r.doubt_allowance_ms(), cap + 380 + 80);
+    }
+
+    /// U7: a restart ends the doubt; a new doubt of the new process counts
+    /// from its own first view.
+    #[test]
+    fn a_restart_starts_the_doubt_anew() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        doubt_view(&r, 3_600, 1, true);
+        r.attached_at(3_800, 1, false);
+        r.attached_at(3_900, 1, true);
+        doubt_view(&r, 3_950, 1, true);
+        let v = r.classify_unsettled(qw(3, 3_950 + 2 * a + 2_000)).0;
+        assert_eq!(reachable_from(&v), Some((Via::Root(1), 3_950 + a)));
+    }
+
+    /// U8 (review S4): a second doubt counts from its own start; the gap
+    /// between the two is a root.
+    #[test]
+    fn a_second_doubt_counts_from_its_own_start() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        doubt_view(&r, 3_600, 1, true);
+        doubt_view(&r, 3_800, 1, false);
+        doubt_view(&r, 4_200, 1, true);
+        let v = r.classify_unsettled(qw(3, 4_200 + 2 * a + 2_000)).0;
+        assert_eq!(reachable_from(&v), Some((Via::Root(1), 4_200 + a)));
+    }
+
+    /// Review S5: the requester itself in doubt: hidden before it could
+    /// resolve, flagged after.
+    #[test]
+    fn a_requester_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
+        let r = doubt_world();
+        let a = r.doubt_allowance_ms();
+        let floor = r.root_floor_ms();
+        doubt_view(&r, 3_600, 1, true);
+        let v = r.classify_unsettled(qw(1, 3_600 + 2 * a + 2_000)).0;
+        assert_eq!(reachable_from(&v), Some((Via::Itself, 3_600 + a)));
+        let short = qw(1, 3_600 + a + floor - 10);
+        assert!(matches!(
+            r.classify(short.clone()),
+            Verdict::Reachable { .. }
+        ));
+        doubt_why(&r.classify_unsettled(short).0);
+    }
+
+    /// Review S5: a holder in doubt with its S3 cut that commits through a
+    /// backup it reaches is a root on main; fenced while its path is cut.
+    #[test]
+    fn a_holder_in_doubt_is_fenced_while_its_path_is_cut_even_with_a_backup() {
+        let r = world();
+        r.lease_landed_with(3_500, 1, 30_000, false, vec![2]);
+        let a = r.doubt_allowance_ms();
+        doubt_view(&r, 3_600, 1, true);
+        r.s3_cut_at(3_600, 1, true);
+        let w = qw(3, 3_600 + 2 * a + 2_000);
+        assert_eq!(
+            reachable_from(&r.classify(w.clone())),
+            Some((Via::Root(1), 4_000))
+        );
+        doubt_why(&r.classify_unsettled(w).0);
+    }
+
+    /// Review M1: every other judgement keeps main's (R2X, the rows' roots,
+    /// the S4 sub-window's `classify`). Review M4: an epoch view in doubt is
+    /// noted (the run fails on it).
+    #[test]
+    fn the_fence_applies_to_the_i4_judgement_only() {
+        let r = doubt_world();
+        doubt_view(&r, 3_600, 1, true);
+        assert!(r.root_at(4_000, 1));
+        assert_eq!(r.root_over(4_000, 5_000, 1), Some(4_000));
+        assert!(r.root_run_for_a_row(1, 4_000, 5_000).is_some());
+        assert_eq!(
+            reachable_from(&r.classify(qw(3, 9_000))),
+            Some((Via::Root(1), 4_000))
+        );
+        assert!(r.epoch_in_doubt().is_empty());
+        r.note_view_doubt_at(4_100, 2, Held::Epoch, vec![], vec![], 0, true);
+        assert_eq!(r.epoch_in_doubt(), vec![(4_100, 2)]);
+        // Review M4 / S3: an epoch holder is never fenced, in doubt or not
+        // (the I4 judgement as main's).
+        let r = world();
+        r.note_view_doubt_at(3_600, 1, Held::Epoch, vec![], vec![], 0, true);
+        let w = qw(3, 9_000);
+        let (v, main_allowed) = r.classify_unsettled(w.clone());
+        assert!(!main_allowed);
+        assert_eq!(reachable_from(&v), reachable_from(&r.classify(w)));
+        assert_eq!(reachable_from(&v), Some((Via::Root(1), 4_000)));
     }
 
     /// A holder whose own lease is held but not `usable()` (a forward wall
