@@ -8472,7 +8472,8 @@ settle, before (`Busy`) and now (`Held`), and does not touch the release.
 
 **Not covered**: the release in doubt (`release_unresolved`) keeps its plain
 `Held` (follow-up `Q-RELEASE-UNRESOLVED-HELD`: in the prototype holding those
-settles halved the `flex-tight*` lr failures, with its own fix-only class);
+settles halved the `flex-tight*` lr failures, with its own fix-only class;
+closed by [ADR-85](#adr-85-a-root-in-doubt-about-its-release-holds-a-settles-deadline-capped));
 the root's own settle while releasing.
 
 See: `crates/authority/src/core/holder.rs` (`releasing_holds_settle`, the
@@ -8564,9 +8565,122 @@ during a non-settle op's reroute withdrawal; batches without the settle's
 withdrawal; a requester whose link view lags a short root run (seed 1705,
 `Q-SETTLE-LINK-LAG`); a release in doubt's plain `Held` reached by a probe
 (seed 1036 of `flex-tight-late-applied+unsettled`, plain: the rule makes it
-fail, `Q-RELEASE-UNRESOLVED-HELD`).
+fail, `Q-RELEASE-UNRESOLVED-HELD`; closed by
+[ADR-85](#adr-85-a-root-in-doubt-about-its-release-holds-a-settles-deadline-capped)).
 
 See: `crates/authority/src/core/client.rs` (`settle_ask_fits`, `lease_path`,
 `ClientOp::settle_withdrawing`, the probe arm of `on_mutate_reply`),
 `crates/authority/src/core/inbox.rs` (`inbox_reroute_if_linked`,
 `inbox_enqueue`), `crates/authority/src/core/inbask_tests.rs`.
+
+## ADR-85: A root in doubt about its release holds a settle's deadline, capped
+
+**Status**: decided 2026-12-08 (`Q-RELEASE-UNRESOLVED-HELD`; seeds 1547 of
+`flex-tight-late-applied+unsettled` and 1508 of
+`flex-tight-late-applied-shortcut+unsettled` at lr, 1036 of
+`flex-tight-late-applied+unsettled`; reviewed). A product change at the
+holder only, both ack modes. Closes the release-in-doubt item of
+[ADR-83](#adr-83-a-releasing-root-holds-a-settles-deadline-and-is-otherwise-its-busy)'s
+"Not covered" and the seed 1036 item of
+[ADR-84](#adr-84-a-settle-the-inbox-reroute-sent-to-the-lease-path-keeps-probing)'s.
+
+**Context**: a root whose release CAS got no answer and whose re-read failed
+waits, fenced, for a read of the lease (`release_unresolved`, the 2026-11-18
+amendment of ADR-22). It answers every forward a plain `Held`: the requester
+keeps asking it from `Backoff` and spends nothing, but its second deadline
+does not move, so a settle ends at its window while the root is still in
+doubt, which lasts up to the honour end of its lease (one term). In seed 1547
+root 3's release CAS timed out at 17,697 ms and its re-read failed under an
+S3 cut; it answered node 1's settle a plain `Held` every ~220 ms and the
+settle was told an unsettled `EIO` at 22,318 (I4); root 3 gave up at its
+honour end at 23,006 and node 2 held the lease from 22,228. On 44368f85 this
+was 488 of the 976 I4 failures of the five `flex-tight*` labels at lr (2,000
+seeds each). Availability only.
+
+**Decision**:
+
+- The fenced branch of a forward answers, in this order: the recall hold, the
+  re-adoption hold, the release in doubt, the gate's outwait (ADR-79), the
+  releasing hold (ADR-83), else `Busy`. In the release-in-doubt arm a peer's
+  settle (`settle`, `req != 0`) is answered `Held` of the plain kind with an
+  outwait of 0 (`MutateOutcome::held_outwait`) while the node's term has not
+  run out (`Core::unresolved_release_holds_settle`: `release_unresolved` and
+  `holds_unexpired`, which is false without a held lease, for a lost one and
+  under an epoch hold). Otherwise, and for every non-settle forward, the plain
+  `Held` with no outwait, as before.
+- Only the outwait is new. The kind stays plain, so the requester does what it
+  did (asks the node again from `Backoff`, spends no attempt, names it holder,
+  pins ADR-78's hint from a probe, FX-3 (c) at a final ask, ADR-77's
+  `note_undecided`) and moves its second deadline to `now + w`, never earlier,
+  never past the settle cap, with ADR-83's claim rule (`settle_outwait`). The
+  requester code is unchanged (ADR-82 gave the plain kind's outwait to the
+  `Held` arm and the probe arm).
+- Not the gate kind and not ADR-83's `Busy` parity: both change how the
+  requester routes every op that meets the node (no holder named, the tick's
+  rotation moved; v1 also sent settles to a lease path the node may still
+  hold), not only settles about to end. In the prototype they left 24 and 41
+  fix-only failures against 10 for this rule, and `Busy` parity raised lease
+  reads 2 % in one label.
+- Counted per reply: `release_unresolved_settles_held`.
+
+**Bound**: every move is capped by the settle cap (`2w + H + T + max(2F,
+seal) + drt`: 69.5 s at the defaults, 14.9 s in the sim; as re-based once by a
+withdrawal give-up), plus one forward
+timeout when the settle is on the lease path then (ADR-79's bound); the
+outwait is 0 and relative, so the hold needs no shared clock. One node's hold
+lasts at most its doubt: the honour end of the held lease less the margin
+(the reread timer gives up there), a shutdown or an epoch hold ends it at
+once; then the node answers `NotHolder` (given up, landed, deposed) or answers
+the settle (kept, its renewal CAS landed). Consecutive roots in doubt (each
+acquires, releases at once and is in doubt again) chain up to the cap.
+
+**Integrity**: none. The node is fenced: it executes and journals nothing for
+the settle, before and after (only the reply's outwait changed). The requester
+only ends its settle later, never earlier; a later end can only give ADR-80's
+tombstones more room and remove late landings.
+
+**Consequences**: a settle that meets a root in doubt waits for the doubt, up
+to the cap, instead of its window; the FUSE request is held that long. The
+sim's proportions flatter the cure: its cap span is 2.5 terms (14.9 s against
+a 6 s TTL), so a settle that waits out one doubt has ~9 s left to find the
+successor; at the defaults the cap span is about 1.16 terms (69.5 s against
+60 s), so one doubt run to its honour end leaves under 10 s, less than a
+takeover gate's quarantine: in production a single root in doubt can hold a
+settle for most of the cap and still end it in `EIO` (main ends the same
+settle in `EIO` at its window). The lock doubt hold (`attempts +
+settle_cap_span` from the engine's in-doubt answer) covers a settle ended by
+its cap. The once-only extensions past the cap (final asks, a withdrawal
+give-up's re-base, C7b) are as before ADR-85: ADR-85 adds none. It ends more
+settles at the cap: in the landing, one lock-tagged settle ended 1 ms past its
+span (timer lag), against 13 per 1,000 seeds already on the base in
+`locks-root-own-unlinked-partition`.
+
+**Not covered**:
+
+- Two other `Held`s a node in doubt sends with no outwait: the re-ask of a rid
+  whose answer is parked at the node (`reattach_parked` returns before the
+  fenced branch, and the parked reply's outwait comes from
+  `commit_wait_holds_settle`, false while releasing), and the M12 early return
+  for keys delegated to the node itself (before the fenced branch).
+- The oracle counts a root in doubt as a reachable sequencer once its path to
+  S3 heals, while by design it stays fenced until a read and a renewal CAS of
+  its own land (`Q-ORACLE-DOUBT-ROOT`): part of the remaining failures (and of
+  main's, seeds 1547, 1508).
+- A release that landed while the node in doubt has not seen it yet keeps the
+  settle asking that node (and ADR-78's tick pins its hint on the node) until
+  it learns or gives up; a successor is found only through this node's own
+  lease reads. The fix would be on the requester (no hint pinned on a plain
+  `Held` with an outwait of 0 from a node the lease object no longer names).
+- The root's own settle while in doubt.
+
+**Numbers**: the prototype (this rule, 0cac5329) against 44368f85, 2,000 seeds:
+`flex-tight*` lr 424 vs 978 failures (10 fix-only, 564 base-only), plain 58 vs
+62 (0 fix-only), the five qsla cells unchanged (the rule never fires there);
+lease GETs +0.13 % over the flex lr labels. The landing's figures are in its
+report.
+
+See: `crates/authority/src/core/holder.rs` (the fenced branch,
+`unresolved_release_holds_settle`), `crates/authority/src/core/release_doubt.rs`,
+`crates/authority/src/core/client.rs` (`settle_outwait`, the `Held` arm, the
+probe arm), `crates/meta/src/mutate.rs` (`MutateOutcome::held_outwait`),
+`crates/authority/src/core/relunr_tests.rs`.

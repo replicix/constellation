@@ -7896,10 +7896,14 @@ impl Core {
         // A new local turn waits for an earlier turn's op in doubt until
         // the core finishes it (`finish`, `finish_in_doubt`), at most the
         // settle's own bound from the doubt: the op's attempts, then its
-        // settle, which no outwait (ADR-79, ADR-82, ADR-83) and no inbox
-        // lease-path re-arm takes past `settle_cap_span` (plus the once-only
-        // final asks); plan 43 C7b's claim for an op that met no outwait is
-        // uncapped, as before.
+        // settle, which no outwait (ADR-79, ADR-82, ADR-83, ADR-85) and no
+        // inbox lease-path re-arm takes past its settle cap (plus the
+        // once-only final asks and graces); plan 43 C7b's claim for an op
+        // that met no outwait is uncapped, as before. A withdrawal's give-up
+        // re-bases the cap once (up to `inbox_read_fresh + w` past the span),
+        // a durable grace raises it by `w`: the hold covers those only by the
+        // engine's own wait before it noted the doubt (counted as
+        // `lock_settles_past_cap_span`; Q-LOCK-DOUBT-HOLD-SPAN).
         let dl = self.dl_t();
         replica
             .locks()

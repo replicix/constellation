@@ -180,7 +180,8 @@ impl MutateOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HoldKind {
     /// A sequencer holding the op itself: a recall, a commit or upload wait,
-    /// step 13's outwait. The requester asks it again, spending no attempt.
+    /// step 13's outwait, a root whose release is in doubt (ADR-85, an outwait
+    /// of 0 for a settle). The requester asks it again, spending no attempt.
     Plain,
     /// ADR-79: a root in its takeover gate, holding a settle it cannot answer
     /// before the gate opens (`outwait_ms`: what is left of the gate's known

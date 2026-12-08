@@ -719,12 +719,20 @@ impl Core {
                 // (`release_doubt.rs`): this node is still the named
                 // holder, fenced, and executes nothing. `Held` keeps the
                 // requester asking here (a `Busy` sent it to the lease
-                // path, and its settle found no sequencer).
+                // path, and its settle found no sequencer). ADR-85: a
+                // settle's `Held` also holds its deadline (outwait 0, the
+                // plain kind) while the term lasts: the doubt runs to the
+                // honour end, past the settle's window
+                // (`flex-tight-late-applied+unsettled` seed 1547 at lr). The
+                // guard is `Core::unresolved_release_holds_settle`.
                 self.stats.release_unresolved_held += 1;
+                let retry = self.cfg.recall_hold_ms.max(50);
                 if settle && self.unresolved_release_holds_settle(now) {
                     self.stats.release_unresolved_settles_held += 1;
+                    MutateOutcome::held_outwait(retry, 0)
+                } else {
+                    MutateOutcome::held(retry)
                 }
-                MutateOutcome::held(self.cfg.recall_hold_ms.max(50))
             } else if let Some(left) = (settle && req != OpId(0))
                 .then(|| self.gate_settle_outwait(now, replica))
                 .flatten()
@@ -2300,7 +2308,8 @@ impl Core {
     /// outwait of 0, of the releasing kind) instead of answering `Busy`: it
     /// holds the lease and its term has not run out (`holds_unexpired`: not
     /// lost, no epoch hold). A release in doubt (`release_unresolved`) keeps
-    /// its own plain `Held`, which comes first (not this rule).
+    /// its own plain `Held` (ADR-85: with an outwait of 0 for a settle),
+    /// which comes first (not this rule).
     pub(crate) fn releasing_holds_settle(&self, now: Now) -> bool {
         self.lease.releasing
             && self.lease.held.is_some()

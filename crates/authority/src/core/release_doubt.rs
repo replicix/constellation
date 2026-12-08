@@ -26,7 +26,8 @@
 //! holder (or adopted an epoch hold on it). The node therefore stays fenced
 //! (`releasing`, no admits, no hold adopted) until a CAS of its own lands or
 //! the wait ends. The peer's answer informs only the waiting: forwards are
-//! answered `Held` and the node keeps looking.
+//! answered `Held` (a peer's settle with an outwait of 0, ADR-85) and the
+//! node keeps looking.
 //!
 //! The node's own re-read never lifts the fence by itself, the first one
 //! included: it may have been served before the failed PUT committed, and
@@ -48,7 +49,8 @@
 //! give-up runs unchanged ([`Core::give_up_release_in_doubt`]), also when a
 //! read arrives late, after that end. A shutdown flush gives up at once, queued
 //! before the wait or after it, as does a release that runs under an epoch
-//! hold. Forwards are answered `Held` meanwhile (`holder.rs`), never executed.
+//! hold. Forwards are answered `Held` meanwhile (`holder.rs`), never executed;
+//! a peer's settle's `Held` holds its deadline while the term lasts (ADR-85).
 
 use super::jobs::JobKind;
 use super::{Core, S3For, Timer};
