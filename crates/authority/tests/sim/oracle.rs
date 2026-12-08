@@ -3737,6 +3737,10 @@ pub struct Findings {
     /// Late-landing U1(a): I4 landings of rids labelled `isolated-from-s3`
     /// (allowed, counted apart).
     pub i4_isolated_from_s3: usize,
+    /// ADR-81: rids of unsettled `EIO`s that ran after it while only a copy
+    /// of an earlier run was held (a backup tail, a member copy): excused
+    /// as a run before the `EIO`, counted.
+    pub i4_runs_behind_copy: usize,
     /// R2X (ADR-75): I4 landings of rids classified `r2-dark-holder`
     /// (counted apart), and of those the ones classified only because the
     /// window ends one ask cycle before the `EIO` (the F tail).
@@ -7747,6 +7751,380 @@ mod tests {
             .0,
             1
         );
+    }
+
+    /// One step of an I4 history below, of node 1's rid `r` (each store
+    /// change is noted, as the driver does after a step, unless said).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        /// Node 1's client hears the unsettled `EIO`.
+        Eio,
+        /// Node `n`'s store runs `r`.
+        Run(u64),
+        /// The same, with no store change noted.
+        RunUnseen(u64),
+        /// Node `n`'s store holds `r` only as a same-tenure execution.
+        RunRecent(u64),
+        /// Node `n`'s store is replaced by an empty one (a restart without
+        /// its journal, or a rollback).
+        Lose(u64),
+        /// The client submits `r` again (the sim's probe).
+        Resubmit,
+        /// Node `n`'s backup tail holds `r`'s completion.
+        BackupCopy(u64),
+        /// Node `n`'s member copy holds `r`'s completion, or (`true`) only a
+        /// refusal of it.
+        MemberCopy(u64, bool),
+        /// Node `n`'s delegate backup tail holds `r`'s row with its
+        /// completion, or (`true`) only a refusal.
+        DelegCopy(u64, bool),
+        /// The archive's applied prefix holds `r`'s completion, or (`true`)
+        /// a refusal of it.
+        Archived(bool),
+    }
+
+    /// An I4 history of node 1's rid `r` over three in-memory stores.
+    #[derive(Debug, Clone, Default)]
+    struct Hist {
+        steps: Vec<Step>,
+        /// The log completes `r` (at (5, 0)).
+        lands: bool,
+        /// The `EIO` followed a failed tombstone with S3 cut (U1(a)).
+        labelled: bool,
+        /// `repair drop-held` rolled `r` back with this log head.
+        dropped: Option<u64>,
+        /// Node 1 invokes `r2` after the `EIO`, and the log completes it
+        /// first (at (3, 0)): plan 43's ordering flags `r` too.
+        later_op_first: bool,
+    }
+
+    fn hist(steps: &[Step]) -> Hist {
+        Hist {
+            steps: steps.to_vec(),
+            lands: true,
+            ..Hist::default()
+        }
+    }
+
+    impl Hist {
+        fn run(&self) -> Findings {
+            use constellation_meta::{DelegateTx, MutateOp, Position};
+            let o = Oracles::new(Bucket::new(1, (0, 0)));
+            if self.labelled {
+                o.reach.s3_cut_at(0, 1, true);
+            }
+            let fresh = |id: u64| {
+                let m = Meta::open_in_memory().expect("meta");
+                m.set_node_prefix(id).expect("prefix");
+                let m = Arc::new(m);
+                o.register(id, m.clone());
+                m
+            };
+            let mut metas: Vec<Arc<Meta>> = (1..=3u64).map(fresh).collect();
+            let idx = |n: u64| usize::try_from(n - 1).expect("node index");
+            let (r, r2) = (rid(1, 1), rid(1, 2));
+            o.note_invoke(r);
+            o.note_submit(r);
+            let rec = |refused: bool| {
+                if refused {
+                    LogRecord::Refused {
+                        rid: r,
+                        code: Code::Exists,
+                    }
+                } else {
+                    LogRecord::Completed { rid: r }
+                }
+            };
+            let tx = |refused: bool| BackupTx {
+                first: 3,
+                last: 3,
+                records: vec![rec(refused)],
+                origin: (0, 0),
+            };
+            let mut eio = None;
+            for step in &self.steps {
+                let noted = match *step {
+                    Step::Eio => {
+                        let tick = o.next_tick();
+                        o.note_unsettled(
+                            1,
+                            r,
+                            tick,
+                            1_000,
+                            None,
+                            false,
+                            false,
+                            self.labelled,
+                            false,
+                            false,
+                        );
+                        eio = Some(tick);
+                        if self.later_op_first {
+                            o.note_invoke(r2);
+                        }
+                        None
+                    }
+                    Step::Run(n) | Step::RunUnseen(n) => {
+                        let m = &metas[idx(n)];
+                        let op = MutateOp::Create {
+                            parent: ROOT_INO,
+                            name: "f3".into(),
+                            ino: m.allocate_ino(ROOT_INO).expect("ino"),
+                            mode: 0o644,
+                            uid: 0,
+                            gid: 0,
+                        };
+                        constellation_meta::execute_mutate(m, &op, Some(r)).expect("execute");
+                        (*step == Step::Run(n)).then_some(n)
+                    }
+                    Step::RunRecent(n) => {
+                        metas[idx(n)].remember_outcome(r, &[]);
+                        Some(n)
+                    }
+                    Step::Lose(n) => {
+                        metas[idx(n)] = fresh(n);
+                        None
+                    }
+                    Step::Resubmit => {
+                        o.note_submit(r);
+                        None
+                    }
+                    Step::BackupCopy(n) => {
+                        metas[idx(n)]
+                            .backup_append(1, &[tx(false)])
+                            .expect("backup");
+                        Some(n)
+                    }
+                    Step::MemberCopy(n, refused) => {
+                        metas[idx(n)]
+                            .member_copy_put(5, 1, &[tx(refused)])
+                            .expect("member copy");
+                        Some(n)
+                    }
+                    Step::DelegCopy(n, refused) => {
+                        let dtx = DelegateTx {
+                            idx: 1,
+                            rid: Some(r),
+                            records: vec![rec(refused)],
+                            deps: Position::ZERO,
+                        };
+                        metas[idx(n)]
+                            .deleg_backup_append(7, 0, &[dtx])
+                            .expect("delegate tail");
+                        Some(n)
+                    }
+                    Step::Archived(refused) => {
+                        o.bucket.archive.note_segment(
+                            1,
+                            Segment {
+                                records: vec![rec(refused)],
+                                ..seg(1, &[])
+                            },
+                        );
+                        None
+                    }
+                };
+                if let Some(n) = noted {
+                    o.r2_note_store(n, &metas[idx(n)]);
+                }
+            }
+            let tick = eio.expect("the history has an EIO");
+            let mut completed = Vec::new();
+            if self.lands {
+                completed.push((r, (5, 0)));
+            }
+            if self.later_op_first {
+                completed.push((r2, (3, 0)));
+            }
+            let dropped: BTreeMap<Rid, Seq> = self.dropped.map(|h| (r, h)).into_iter().collect();
+            end_of_run(
+                &o,
+                &log_with(seg(1, &[]), &completed),
+                &[(1, r, 0, tick)],
+                &HashMap::new(),
+                &dropped,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                true,
+            )
+        }
+    }
+
+    /// The one ADR-81 description of `f`, by node `by`.
+    fn ran_late(f: &Findings, by: &str) -> bool {
+        f.i4.len() == 1
+            && f.i4[0].starts_with("I4 unsettled_eio_never_executes_later: ")
+            && f.i4[0].contains(by)
+    }
+
+    /// ADR-49: an op whose client heard an unsettled `EIO` never executes
+    /// later. A run after the `EIO` is a violation with no later op of the
+    /// requester landing before it (the C0 check needed one: seed 113 of
+    /// `flex-tight-late-applied-all` at lr on a575a7d8 went unflagged),
+    /// whether or not its row reaches the log, and whatever store kind
+    /// shows it.
+    #[test]
+    fn i4_an_unsettled_eio_executed_later_with_no_later_op_is_late() {
+        use Step::*;
+        for lands in [true, false] {
+            let f = Hist {
+                lands,
+                ..hist(&[Eio, Run(3)])
+            }
+            .run();
+            assert!(
+                ran_late(&f, "executed by node 3"),
+                "lands {lands}: {:?}",
+                f.i4
+            );
+        }
+        // A run only in the same-tenure record.
+        let f = hist(&[Eio, RunRecent(3)]).run();
+        assert!(ran_late(&f, "executed by node 3"), "{:?}", f.i4);
+        // A run before the `EIO` that no store keeps does not cover a new
+        // run after it.
+        let f = hist(&[Run(3), Lose(3), Eio, Run(2)]).run();
+        assert!(ran_late(&f, "executed by node 2"), "{:?}", f.i4);
+        let f = hist(&[Run(3), Eio, Lose(3), Run(2)]).run();
+        assert!(ran_late(&f, "executed by node 2"), "{:?}", f.i4);
+        // Run, lost, resubmitted, run again: the first run is judged.
+        let f = hist(&[Eio, Run(3), Lose(3), Resubmit, Run(2)]).run();
+        assert!(ran_late(&f, "executed by node 3"), "{:?}", f.i4);
+    }
+
+    /// The fail-closed clause: no store held the rid's run at the `EIO`, no
+    /// store change showed one after it, and the log completes it.
+    #[test]
+    fn i4_an_unsettled_eio_whose_rid_lands_with_no_run_seen_is_late() {
+        use Step::*;
+        let f = hist(&[Eio, RunUnseen(3)]).run();
+        assert!(ran_late(&f, "no run seen"), "{:?}", f.i4);
+        // Not in the log either: nothing to judge.
+        let f = Hist {
+            lands: false,
+            ..hist(&[Eio, RunUnseen(3)])
+        }
+        .run();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        // The client's resubmission after the `EIO` may be what landed.
+        assert!(hist(&[Eio, Resubmit, RunUnseen(3)]).run().i4.is_empty());
+    }
+
+    /// The sim's resubmission excuses only a run that follows it.
+    #[test]
+    fn i4_a_run_between_the_eio_and_a_resubmission_is_late() {
+        use Step::*;
+        let f = hist(&[Eio, Run(3), Resubmit]).run();
+        assert!(ran_late(&f, "executed by node 3"), "{:?}", f.i4);
+        assert!(hist(&[Eio, Resubmit, Run(3)]).run().i4.is_empty());
+    }
+
+    /// A refusal is no run and no copy of one: in a member copy, a delegate
+    /// backup tail or the archive at the `EIO` it excuses nothing.
+    #[test]
+    fn i4_a_refusal_held_at_the_eio_excuses_no_later_run() {
+        use Step::*;
+        for held in [MemberCopy(2, true), DelegCopy(2, true), Archived(true)] {
+            let f = hist(&[held, Eio, Run(3)]).run();
+            assert!(ran_late(&f, "executed by node 3"), "{held:?}: {:?}", f.i4);
+        }
+    }
+
+    /// A copy of a run from before the `EIO` (a deposed root's row its
+    /// backup keeps and the successor re-ships: `flex-tight+unsettled` seed
+    /// 170 at lr) excuses a later run, counted apart; so does a streamed
+    /// copy that reached a backup after the `EIO` while the root still held
+    /// the run. A copy that first appears while nobody holds anything
+    /// excuses nothing.
+    #[test]
+    fn i4_a_copy_of_a_run_before_the_eio_excuses_a_later_run_counted() {
+        use Step::*;
+        for copy in [BackupCopy(2), MemberCopy(2, false), DelegCopy(2, false)] {
+            let f = hist(&[copy, Eio, Run(3)]).run();
+            assert!(f.i4.is_empty(), "{copy:?}: {:?}", f.i4);
+            assert_eq!(f.i4_runs_behind_copy, 1, "{copy:?}");
+        }
+        let f = hist(&[Run(1), Eio, BackupCopy(2), Lose(1), Run(3)]).run();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!(f.i4_runs_behind_copy, 1);
+        // The backup re-ships its own copy.
+        let f = hist(&[BackupCopy(2), Eio, Run(2)]).run();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!(f.i4_runs_behind_copy, 1);
+        let f = hist(&[Eio, BackupCopy(2), Run(3)]).run();
+        assert!(ran_late(&f, "executed by node 3"), "{:?}", f.i4);
+    }
+
+    /// Controls: a run before the `EIO` whose row lands after it is the
+    /// "maybe happened" plan 43 orders (and ADR-49 lists), not a late run,
+    /// and neither is another store's copy of it or a store applying a row
+    /// the archive holds (here named only by the fail-closed clause: no
+    /// store ran it); U1(a)'s labelled rid is counted apart.
+    #[test]
+    fn i4_a_run_before_the_eio_or_a_labelled_one_is_no_violation() {
+        use Step::*;
+        assert!(hist(&[Run(3), Eio]).run().i4.is_empty());
+        let f = hist(&[Run(3), Eio, Run(2)]).run();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!(f.i4_runs_behind_copy, 0, "a run held, not a copy");
+        assert!(hist(&[Archived(false), Eio, Run(3)]).run().i4.is_empty());
+        let f = hist(&[Eio, Archived(false), Run(3)]).run();
+        assert!(ran_late(&f, "no run seen"), "{:?}", f.i4);
+        let f = Hist {
+            labelled: true,
+            ..hist(&[Eio, Run(3)])
+        }
+        .run();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!(f.i4_isolated_from_s3, 1);
+    }
+
+    /// `repair drop-held`'s replay is the operator's: exempt when the log
+    /// completes the rid past the drop's head, or not at all by the end of
+    /// the run; a completion at or below the head is the protocol's.
+    #[test]
+    fn i4_a_dropped_rids_replay_is_exempt_only_past_the_head() {
+        use Step::*;
+        for (head, lands, late) in [(2, true, false), (2, false, false), (5, true, true)] {
+            let f = Hist {
+                dropped: Some(head),
+                lands,
+                ..hist(&[Eio, Run(3)])
+            }
+            .run();
+            assert_eq!(
+                f.i4.len(),
+                usize::from(late),
+                "head {head} lands {lands}: {:?}",
+                f.i4
+            );
+        }
+    }
+
+    /// A rid late by plan 43's ordering and by its run is named once, and
+    /// counted once when labelled.
+    #[test]
+    fn i4_a_rid_late_by_both_rules_is_named_once() {
+        use Step::*;
+        let both = Hist {
+            later_op_first: true,
+            ..hist(&[Eio, Run(3)])
+        };
+        let f = both.clone().run();
+        assert_eq!(f.i4.len(), 1, "{:?}", f.i4);
+        assert!(
+            f.i4[0].starts_with("I4 unacked_fails_never_lands_late"),
+            "{:?}",
+            f.i4
+        );
+        let f = Hist {
+            labelled: true,
+            ..both
+        }
+        .run();
+        assert!(f.i4.is_empty(), "{:?}", f.i4);
+        assert_eq!(f.i4_isolated_from_s3, 1);
     }
 
     /// Plan 43 C2 (§7.1 item 6): a settled answer (`Abandoned`, to a client)
