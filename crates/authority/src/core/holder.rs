@@ -900,7 +900,7 @@ impl Core {
                                 lost_chunk: false,
                                 releasing: false,
                                 yours: !self.rid_answer_parked(rid),
-                                gate: false,
+                                kind: constellation_meta::HoldKind::Plain,
                             }
                         } else {
                             MutateOutcome::NotHolder { holder: d.node }

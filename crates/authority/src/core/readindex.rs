@@ -2498,7 +2498,7 @@ impl Core {
                         lost_chunk,
                         releasing,
                         yours,
-                        gate: false,
+                        kind: constellation_meta::HoldKind::Plain,
                     },
                     base: None,
                     position: Position::ZERO,

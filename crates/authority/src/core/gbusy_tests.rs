@@ -100,10 +100,12 @@ fn gbusy_g2_the_gate_answers_busy_where_it_cannot_hold_a_settle() {
     let (mut h, dir) = fenced_gate();
     h.core.lease.lost = true;
     busy(&mut h, dir, 7);
-    // Releasing.
+    // Releasing: not the gate's hold (ADR-83's releasing hold instead).
     let (mut h, dir) = fenced_gate();
     h.core.lease.releasing = true;
-    busy(&mut h, dir, 7);
+    let got = settle_on(&mut h, dir, 7);
+    assert_eq!(got, Some(MutateOutcome::releasing_held(retry_of(&h))));
+    assert_eq!(h.core.stats.gate_settles_held_outwait, 0);
     // The lease's term ran out (not marked lost yet).
     let (mut h, dir) = fenced_gate();
     h.advance(11_000);
@@ -577,11 +579,12 @@ fn gbusy_g8_a_gate_held_keeps_the_lease_waits_claim_extension() {
     assert_eq!(s.r.core.stats.client_deadlines_extended, 1);
 }
 
-/// G9 (`flex-tight-late-applied-shortcut+unsettled` seed 700 at lr): the
-/// same, with the lease claimable later than the gate's hold ends at the time
-/// of the gate's `Held`: the deadline moves to the claim and one acquire
-/// retry at once (the later of the two, capped), and the one-shot extension
-/// is spent. Fails without the cure: the deadline is the hold's.
+/// G9 (`flex-tight-late-applied-shortcut+unsettled` seed 700 at lr; ADR-83):
+/// the same, with the lease claimable later than the gate's hold ends at the
+/// time of the gate's `Held`: the deadline moves to the claim and one
+/// acquire retry at once (the later of the two, capped), and the one-shot is
+/// not spent (still owed to the moved deadline). Fails without the cure: the
+/// deadline is the hold's.
 #[test]
 fn gbusy_g9_a_gate_held_takes_a_later_claim_at_once() {
     let mut s = settling(Policy::Client, Some(1));
@@ -620,8 +623,11 @@ fn gbusy_g9_a_gate_held_takes_a_later_claim_at_once() {
     let now = s.r.clk().wait.0;
     assert!(claim > now + w, "the case needs the claim after the hold");
     assert_eq!(deadline_at(&s.r, rid), claim);
-    assert!(s.r.core.clients[&rid].deadline_extended);
-    assert_eq!(s.r.core.stats.gate_outwait_claims_kept, 1);
+    assert!(
+        !s.r.core.clients[&rid].deadline_extended,
+        "spent at the move"
+    );
+    assert!(s.r.core.clients[&rid].claim_owed);
 }
 
 /// G8b/G9b: both ways of keeping the claim stay under the settle's cap (a
@@ -658,7 +664,11 @@ fn gbusy_g8b_the_kept_claim_never_passes_the_cap() {
         let (to, req) = probe.expect("no tick probe");
         answer(&mut s.r, to, req, MutateOutcome::gate_held(retry, 0));
         if !owed {
-            assert_eq!(deadline_at(&s.r, rid), cap, "taken at once");
+            assert_eq!(deadline_at(&s.r, rid), cap, "moved at once");
+            assert!(
+                !s.r.core.clients[&rid].deadline_extended,
+                "spent at the move"
+            );
             continue;
         }
         let moved = deadline_at(&s.r, rid);
@@ -672,11 +682,14 @@ fn gbusy_g8b_the_kept_claim_never_passes_the_cap() {
     }
 }
 
-/// G10 (control): a gate's `Held` to an ordinary forward (the op not waiting
-/// on the lease) owes no claim extension: its moved deadline, fired in
-/// `Backoff` with the lease claimable later, ends the settle.
+/// G10 (inverted by ADR-83's review M1): a gate's `Held` to an ordinary
+/// forward (the op not waiting on the lease) owes the claim extension too:
+/// its moved deadline, fired in `Backoff` with the lease claimable later,
+/// takes the claim (capped) instead of ending the settle (seed 1760 of
+/// `sticky-s4-idle+unsettled+s3ack` at lr: the hold moved the deadline past
+/// where plan 43 C7b would have fired in the lease wait).
 #[test]
-fn gbusy_g10_no_claim_is_owed_outside_the_lease_wait() {
+fn gbusy_g10_a_claim_is_owed_outside_the_lease_wait() {
     let mut s = settling(Policy::Client, Some(1));
     let rid = s.rid;
     let asks = settle_asks(&s.start);
@@ -692,7 +705,7 @@ fn gbusy_g10_no_claim_is_owed_outside_the_lease_wait() {
         deadline_at(&s.r, rid) > before,
         "the hold did not move the deadline"
     );
-    assert!(!s.r.core.clients[&rid].claim_owed);
+    assert!(s.r.core.clients[&rid].claim_owed);
     let w = window(&s.r);
     let ttl = u64::try_from(2 * w).expect("ms");
     let body = Lease {
@@ -706,14 +719,16 @@ fn gbusy_g10_no_claim_is_owed_outside_the_lease_wait() {
     s.r.advance(ahead);
     s.r.core.clients.get_mut(&rid).expect("op").phase = Phase::Backoff;
     let id = s.r.core.clients[&rid].deadline;
-    s.r.step(Event::Timer { id });
-    assert!(!s
-        .r
-        .core
-        .clients
-        .get(&rid)
-        .is_some_and(|c| c.deadline_extended));
-    assert_eq!(s.r.core.stats.gate_outwait_claims_kept, 0);
+    let out = s.r.step(Event::Timer { id });
+    assert!(!told_in_doubt(&out, rid), "the claim was lost: {out:?}");
+    let due = s.r.core.lease.claim_due(&s.r.core.cfg).expect("claim");
+    let claim = due
+        .plus(s.r.core.cfg.acquire_retry_max_ms)
+        .0
+        .min(cap(&s.r, rid));
+    assert_eq!(deadline_at(&s.r, rid), claim);
+    assert!(s.r.core.clients[&rid].deadline_extended);
+    assert_eq!(s.r.core.stats.gate_outwait_claims_kept, 1);
 }
 
 /// The next settle probe of the tick (at most 3 s on).
@@ -902,7 +917,13 @@ fn gbusy_g2c_inside_the_expiry_margin_the_gate_still_holds() {
     assert!(h.core.lease.holds_unexpired(h.clk(), &h.core.cfg));
     let got = settle_on(&mut h, dir, 7);
     assert!(
-        matches!(got, Some(MutateOutcome::Held { gate: true, .. })),
+        matches!(
+            got,
+            Some(MutateOutcome::Held {
+                kind: constellation_meta::HoldKind::Gate,
+                ..
+            })
+        ),
         "{got:?}"
     );
 }

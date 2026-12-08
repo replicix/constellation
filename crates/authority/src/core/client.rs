@@ -21,7 +21,7 @@ use constellation_fs_core::Ino;
 use constellation_meta::delegation::Ownership;
 use constellation_meta::locks::LockTag;
 use constellation_meta::{
-    CompletedOutcome, HintInstall, KeySet, LogRecord, MetaError, MutateOp, MutateOutcome,
+    CompletedOutcome, HintInstall, HoldKind, KeySet, LogRecord, MetaError, MutateOp, MutateOutcome,
     OwnChunks, Position, Rid, ShadowInstall, Streams, TouchSet, WideDeps, WideStep,
 };
 use constellation_types::Code;
@@ -346,6 +346,11 @@ pub(crate) struct ClientOp {
     /// of the deadline takes it, whatever the phase then, capped by the
     /// settle's cap; cleared at that firing (taken or forfeited).
     pub claim_owed: bool,
+    /// ADR-83: an outwait has moved this settle's deadline (sticky): every
+    /// claim extension from then on is capped by the settle's cap, also one
+    /// taken after an owed claim was forfeited (the op still waiting on the
+    /// lease at a later firing).
+    pub outwaited: bool,
     pub timer: Option<crate::ids::TimerId>,
     /// M13: when the op entered the inbox path (its in-doubt deadline
     /// counts from here) and when its batch became durable.
@@ -427,6 +432,9 @@ pub(crate) struct ClientOp {
     /// started as one (a placeholder's): those are never moved.
     pub settle_until: WaitMs,
     pub settle_cap: WaitMs,
+    /// When the settle began (the wait clock): its duration is reported at
+    /// its end (`Stats::settle_dur_hist`).
+    pub settle_began: WaitMs,
     /// The settle's answer was decided by a live sequencer (this node, the
     /// root) and waited only for its row's durability when the second
     /// deadline fired, and the deadline was moved one more window for the
@@ -535,6 +543,14 @@ pub(crate) const OBSERVED_UPLOAD_REPEATS: u32 = 6;
 /// How many state changes a client op remembers for its slow-op log.
 pub(crate) const HISTORY_CAP: usize = 24;
 
+/// avail2 (review S7): the upper bounds (ms) of the settle-duration buckets
+/// (`Stats::settle_dur_hist`; reporting only, no behaviour reads them).
+pub(crate) const SETTLE_DUR_BOUNDS_MS: [u64; 12] = [
+    1_000, 2_000, 3_000, 4_000, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000, 45_000, 70_000,
+];
+/// One bucket per bound, then the overflow.
+pub(crate) const SETTLE_DUR_BUCKETS: usize = SETTLE_DUR_BOUNDS_MS.len() + 1;
+
 /// A client op slower than this is logged, with its states, when it
 /// finishes (`CONSTELLATION_SLOW_OP_MS`, default 2000; 0 turns it off).
 fn slow_op_ms() -> i64 {
@@ -598,6 +614,25 @@ impl super::Core {
                 c.history.push((now.wait.since(c.submitted), state));
             }
         }
+    }
+
+    /// avail2 (review S7): a client settle's duration, from its start to its
+    /// end (an outcome or in doubt), into `Stats::settle_dur_hist` (upper
+    /// bounds `SETTLE_DUR_BOUNDS_MS`, then the overflow bucket) and
+    /// `settle_dur_ms_max`.
+    fn note_settle_done(&mut self, now: Now, c: &ClientOp) {
+        if !c.settle || !matches!(c.origin, Origin::Client) {
+            return;
+        }
+        let took = u64::try_from(now.wait.since(c.settle_began)).unwrap_or(0);
+        let i = SETTLE_DUR_BOUNDS_MS
+            .iter()
+            .position(|b| took <= *b)
+            .unwrap_or(SETTLE_DUR_BOUNDS_MS.len());
+        if let Some(n) = self.stats.settle_dur_hist.get_mut(i) {
+            *n += 1;
+        }
+        self.stats.settle_dur_ms_max = self.stats.settle_dur_ms_max.max(took);
     }
 
     /// A client op that took longer than `CONSTELLATION_SLOW_OP_MS` is
@@ -1104,6 +1139,7 @@ impl Core {
                 deadline,
                 deadline_extended: false,
                 claim_owed: false,
+                outwaited: false,
                 timer: None,
                 inbox_since: None,
                 inbox_durable_at: None,
@@ -1123,6 +1159,7 @@ impl Core {
                 settle: false,
                 settle_until: WaitMs(0),
                 settle_cap: WaitMs(0),
+                settle_began: WaitMs(0),
                 durable_grace: false,
                 final_ask: false,
                 last_held_lost_chunk: None,
@@ -1156,6 +1193,7 @@ impl Core {
                 c.settle = true;
                 c.settle_until = now.wait.plus(window);
                 c.settle_cap = cap;
+                c.settle_began = now.wait;
             }
             self.settle_route(now, rid, replica, out);
             return;
@@ -2523,13 +2561,16 @@ impl Core {
                 outcome,
                 MutateOutcome::NotHolder { holder: 0 }
                     | MutateOutcome::Busy
-                    | MutateOutcome::Held { gate: true, .. }
+                    | MutateOutcome::Held {
+                        kind: HoldKind::Gate,
+                        ..
+                    }
             ) {
                 // ADR-79: a takeover gate's `Held` is heard as a `Busy` is
                 // (no adoption, no hint: the rotation moves on), but its
                 // outwait holds the second deadline, capped.
                 if let MutateOutcome::Held {
-                    gate: true,
+                    kind: HoldKind::Gate,
                     outwait_ms: Some(d),
                     ..
                 } = &outcome
@@ -2625,7 +2666,10 @@ impl Core {
                 outcome,
                 MutateOutcome::NotHolder { .. }
                     | MutateOutcome::Busy
-                    | MutateOutcome::Held { gate: true, .. }
+                    | MutateOutcome::Held {
+                        kind: HoldKind::Gate,
+                        ..
+                    }
             )
         {
             // (ADR-79: nor does a takeover gate's `Held`: the gated node may
@@ -2930,7 +2974,7 @@ impl Core {
                 lost_chunk,
                 releasing,
                 yours,
-                gate: _,
+                kind: _,
             } => {
                 // The last `Held`'s word on whose the op is
                 // (`MutateOutcome::Held::yours`).
@@ -4512,7 +4556,7 @@ impl Core {
                             lost_chunk: false,
                             releasing: false,
                             yours: false,
-                            gate: false,
+                            kind: HoldKind::Plain,
                         };
                     }
                 }
@@ -5954,6 +5998,7 @@ impl Core {
         c.settle_until = until;
         c.settle_cap = cap;
         c.settle = true;
+        c.settle_began = now.wait;
         c.wide = None;
         c.attempts = 0;
         c.fence_bounces = 0;
@@ -6498,7 +6543,7 @@ impl Core {
     /// all: a settle of a client's op (not a replay's) that a holder may have
     /// run (`ns_open_sends`, or a history it cannot tell) and that the log
     /// does not answer.
-    fn hold_applies(&self, rid: Rid, replica: &dyn Replica) -> bool {
+    pub(crate) fn hold_applies(&self, rid: Rid, replica: &dyn Replica) -> bool {
         if !self.ns_rows_wait_for_root() {
             return false;
         }
@@ -7915,6 +7960,7 @@ impl Core {
             }
         }
         self.log_if_slow(now, rid, &c, "in doubt", replica);
+        self.note_settle_done(now, &c);
         if let Some(t) = c.ask_timer {
             self.cancel_timer(t, out);
         }
@@ -8130,6 +8176,7 @@ impl Core {
         self.inbox.forget_tombstones(rid);
         self.end_lock_hold(&c, rid, replica);
         self.log_if_slow(now, rid, &c, &format!("{outcome:?}"), replica);
+        self.note_settle_done(now, &c);
         if let Some(t) = c.ask_timer {
             self.cancel_timer(t, out);
         }

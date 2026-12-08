@@ -18156,7 +18156,7 @@ fn held_forward_then_delegation_installs(yours: Option<bool>) {
                         lost_chunk: false,
                         releasing: false,
                         yours,
-                        gate: false,
+                        kind: constellation_meta::HoldKind::Plain,
                     },
                     base: None,
                     position: constellation_meta::Position::ZERO,
@@ -18225,7 +18225,7 @@ fn a_stale_yours_does_not_outlive_a_later_forward() {
                 lost_chunk: false,
                 releasing: false,
                 yours: true,
-                gate: false,
+                kind: constellation_meta::HoldKind::Plain,
             },
             base: None,
             position: constellation_meta::Position::ZERO,
@@ -67651,7 +67651,7 @@ mod c2g_settle {
                     lost_chunk: false,
                     releasing: false,
                     yours: false,
-                    gate: false,
+                    kind: constellation_meta::HoldKind::Plain,
                 },
                 base: None,
                 position: constellation_meta::Position::ZERO,
@@ -67738,7 +67738,7 @@ mod c2g_settle {
                         lost_chunk,
                         releasing: false,
                         yours: false,
-                        gate: false,
+                        kind: constellation_meta::HoldKind::Plain,
                     },
                     base: None,
                     position: constellation_meta::Position::ZERO,
@@ -67794,7 +67794,7 @@ mod c2g_settle {
                     lost_chunk,
                     releasing,
                     yours: false,
-                    gate: false,
+                    kind: constellation_meta::HoldKind::Plain,
                 },
                 base: None,
                 position: constellation_meta::Position::ZERO,
@@ -68374,7 +68374,7 @@ mod c2g_settle {
                         lost_chunk,
                         releasing: false,
                         yours: false,
-                        gate: false,
+                        kind: constellation_meta::HoldKind::Plain,
                     },
                     base: None,
                     position: constellation_meta::Position::ZERO,
@@ -68501,7 +68501,7 @@ mod c2g_settle {
                     lost_chunk: false,
                     releasing: false,
                     yours: false,
-                    gate: false,
+                    kind: constellation_meta::HoldKind::Plain,
                 },
                 base: None,
                 position: constellation_meta::Position::ZERO,
@@ -70167,7 +70167,10 @@ mod c2g_settle {
         assert!(
             matches!(
                 reply_to_3(&out, 12),
-                Some(MutateOutcome::Held { gate: true, .. })
+                Some(MutateOutcome::Held {
+                    kind: constellation_meta::HoldKind::Gate,
+                    ..
+                })
             ),
             "{out:?}"
         );
@@ -70186,7 +70189,8 @@ mod c2g_settle {
     /// S5, negative 2: a gate that is releasing will never be the root: it
     /// refuses the batch, refuses the renewal (`ttl_ms` 0, as
     /// `a_releasing_gated_root_still_refuses_a_renewal`), and answers the
-    /// settle nothing.
+    /// settle nothing (ADR-83: it holds the settle's deadline, the releasing
+    /// kind, and answers nothing more).
     #[test]
     fn s5_a_releasing_shippable_gate_serves_nothing() {
         let (mut h, dir) = gated_root_with_gen_at_4(true);
@@ -70198,7 +70202,13 @@ mod c2g_settle {
         let out = h.step(renew_4(11, false));
         assert_eq!(deleg_renewed_ttls(&out), vec![0], "{out:?}");
         let out = h.step_archived(request(12, 1, create_in(&h, dir, "o"), true));
-        assert_eq!(reply_to_3(&out, 12), Some(MutateOutcome::Busy), "{out:?}");
+        assert_eq!(
+            reply_to_3(&out, 12),
+            Some(MutateOutcome::releasing_held(
+                h.core.cfg.recall_hold_ms.max(50)
+            )),
+            "{out:?}"
+        );
         assert_eq!(h.core.stats.deleg_renewals_gated, 0);
         assert_eq!(h.core.stats.deleg_appended_gated, 0);
         assert_eq!(h.core.stats.gate_settles_redirected, 0);
@@ -71022,7 +71032,10 @@ mod c2g_settle {
         assert!(
             matches!(
                 reply_to_3(&out, 12),
-                Some(MutateOutcome::Held { gate: true, .. })
+                Some(MutateOutcome::Held {
+                    kind: constellation_meta::HoldKind::Gate,
+                    ..
+                })
             ),
             "{out:?}"
         );
@@ -71548,7 +71561,10 @@ mod c2g_settle {
         assert!(
             matches!(
                 settle(&mut h, 22, 2),
-                Some(MutateOutcome::Held { gate: true, .. })
+                Some(MutateOutcome::Held {
+                    kind: constellation_meta::HoldKind::Gate,
+                    ..
+                })
             ),
             "a recall in flight"
         );
@@ -71560,7 +71576,10 @@ mod c2g_settle {
         assert!(
             matches!(
                 settle(&mut h, 23, 3),
-                Some(MutateOutcome::Held { gate: true, .. })
+                Some(MutateOutcome::Held {
+                    kind: constellation_meta::HoldKind::Gate,
+                    ..
+                })
             ),
             "an ended generation"
         );
@@ -109199,6 +109218,9 @@ mod qsla;
 #[path = "gbusy_tests.rs"]
 mod gbusy;
 
+#[path = "avail2_tests.rs"]
+mod avail2;
+
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
 /// forward while a renewal the root answered is fresh, but a fresh renewal
@@ -109875,7 +109897,7 @@ mod echo_holes {
                         lost_chunk: true,
                         releasing: false,
                         yours: false,
-                        gate: false,
+                        kind: constellation_meta::HoldKind::Plain,
                     },
                     0,
                 )

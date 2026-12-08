@@ -21,7 +21,7 @@ pub mod store;
 pub use constellation_mtree::keys::snapshot_id;
 pub use error::MetaError;
 pub use mutate::{
-    execute as execute_mutate, execute_admitted, execute_tagged, MutateOp, MutateOutcome,
+    execute as execute_mutate, execute_admitted, execute_tagged, HoldKind, MutateOp, MutateOutcome,
     OwnChunks, OwnRows, OwnTx, StaleWhy, OWN_ROWS_CAP,
 };
 #[cfg(any(test, feature = "test-util"))]

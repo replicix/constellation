@@ -2519,10 +2519,23 @@ pub struct Stats {
     pub gate_settles_busy: u64,
     pub gate_settles_held_outwait: u64,
     pub settles_held_for_own_gate: u64,
-    /// ADR-79: gate outwaits that kept a lease-waiting settle's one-shot
-    /// claim extension and moved its deadline by it (at the move, or owed
-    /// to the moved deadline).
+    /// ADR-79, ADR-83: plan 43 C7b claims an outwait kept: moves that went
+    /// to the claim at once, and owed claims a moved deadline's firing took
+    /// (the name predates the releasing and commit holds).
     pub gate_outwait_claims_kept: u64,
+    /// ADR-82: `Held` replies with the commit-wait outwait (one per reply,
+    /// not per settle; to any forward, settle or not: only a settling
+    /// requester applies it) while this root's decided answer waited only for
+    /// its commit.
+    pub settles_held_for_commit: u64,
+    /// ADR-83: settles (one per reply) a releasing root answered with the
+    /// releasing `Held` instead of `Busy`.
+    pub settles_held_releasing: u64,
+    /// avail2 (review S7): client settles by duration, start to end
+    /// (`client::SETTLE_DUR_BOUNDS_MS` upper bounds, the last bucket the
+    /// overflow), and the longest.
+    pub settle_dur_hist: [u64; client::SETTLE_DUR_BUCKETS],
+    pub settle_dur_ms_max: u64,
     /// Settles that ended in doubt at or after their settle cap at the
     /// general second-deadline exit (the limit ADR-79 leaves: a gate that
     /// outlasts the cap); the lost-chunk and withdraw-gave-up exits are not

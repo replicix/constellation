@@ -9434,6 +9434,31 @@ fn sweep_config() {
                         report.stats.values().map(|s| s.settles_in_doubt_at_cap).sum::<u64>(),
                         report.stats.values().map(|s| s.gate_outwait_claims_kept).sum::<u64>()
                     );
+                    // ADR-82/83: commit-wait and releasing holds (replies),
+                    // settles at their cap, owed claims taken, and the client
+                    // settles' durations (bucket counts, then the longest).
+                    let buckets = report
+                        .stats
+                        .values()
+                        .map(|s| s.settle_dur_hist.len())
+                        .max()
+                        .unwrap_or(0);
+                    let mut hist = vec![0u64; buckets];
+                    for st in report.stats.values() {
+                        for (h, n) in hist.iter_mut().zip(st.settle_dur_hist.iter()) {
+                            *h += n;
+                        }
+                    }
+                    eprintln!(
+                        "SWEEP-AVAIL2 {label} seed {seed}: commit_held {} releasing_held {} \
+                         at_cap {} claims_kept {} settle_hist {} settle_max {}",
+                        report.stats.values().map(|s| s.settles_held_for_commit).sum::<u64>(),
+                        report.stats.values().map(|s| s.settles_held_releasing).sum::<u64>(),
+                        report.stats.values().map(|s| s.settles_in_doubt_at_cap).sum::<u64>(),
+                        report.stats.values().map(|s| s.gate_outwait_claims_kept).sum::<u64>(),
+                        hist.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
+                        report.stats.values().map(|s| s.settle_dur_ms_max).max().unwrap_or(0)
+                    );
                     eprintln!(
                         "SWEEP-RG {label} seed {seed}: {} {}",
                         report.stats.values().map(|s| s.read_grants).sum::<u64>(),
@@ -26737,6 +26762,96 @@ fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(kept > 0, "no claim extension kept: the pin is vacuous");
+}
+
+/// ADR-82 (Q-ARCHIVE-HELD-WINDOW): at lr, seed 691 of
+/// `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000`. Root 3, in its
+/// takeover gate, refused node 2's settle of R2.1.4 at once (21,822 ms), but
+/// under `ack=s3` the answer waited for the archive, and a job round stalled
+/// on slow lease reads shipped nothing: its plain `Held` let the window end
+/// (EIO at 24,811, I4 "Root(3) during [21807, 22500]"). With the commit-wait
+/// outwait the deadline rolls to about 25.8 s (the last of three outwait
+/// `Held`s, at 22,850, plus the 3 s window; the root's term ends the hold
+/// then) and node 2's own takeover settles the rid `Abandoned` at about
+/// 25,030 ms: a margin under one second. Non-vacuous: commit-wait `Held`s
+/// were sent and a settle was answered `Abandoned`.
+#[test]
+fn avail2_a_commit_wait_holds_the_settle() {
+    let (label, seed) = ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 691);
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..label_config(label)
+    };
+    let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+    assert_eq!(report.late_landings, 0);
+    let held = report
+        .stats
+        .values()
+        .map(|s| s.settles_held_for_commit)
+        .sum::<u64>();
+    assert!(held > 0, "no commit-wait Held: the pin is vacuous");
+    assert!(report.abandoned_returned > 0, "no settle was answered");
+}
+
+/// ADR-83 (Q-RELEASING-BUSY): at lr, seed 917 of
+/// `sticky-s4-idle+unsettled+part2-1_4000_12000`. Root 2's idle release had
+/// its CAS in flight from 32,180 ms to 34,178 (slow lease reads); it
+/// answered node 3's settle of R3.1.40 `Busy` throughout, and the window
+/// ended (EIO at 35,632, I4 "Root(2) during [32632, 34274]"). Non-vacuous:
+/// releasing `Held`s were sent.
+#[test]
+fn avail2_a_releasing_root_holds_the_settle() {
+    let (label, seed) = ("sticky-s4-idle+unsettled+part2-1_4000_12000", 917);
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..label_config(label)
+    };
+    let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+    assert_eq!(report.late_landings, 0);
+    let held = report
+        .stats
+        .values()
+        .map(|s| s.settles_held_releasing)
+        .sum::<u64>();
+    assert!(held > 0, "no releasing Held: the pin is vacuous");
+}
+
+/// ADR-83: a releasing root's `Held`s never cost a settle its deadline. At lr:
+/// seed 1606 of `sticky-s4-idle+unsettled+part2-1_4000_12000` (the settle,
+/// sent down the lease path from the inbox at 17,766 ms, was armed with the
+/// ordinary deadline at 29,766; the first releasing `Held` at 18,786 moved it
+/// earlier, to 24,818, where it ended in doubt; on main the settle is
+/// answered at 27,814) and seed 1760 of
+/// `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` (the same shape: a
+/// releasing `Held` heard in `Forwarded`, the settle then on the lease
+/// path). Non-vacuous: releasing `Held`s were heard.
+#[test]
+fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
+    let (mut failed, mut held) = (Vec::new(), 0);
+    for (label, seed) in [
+        ("sticky-s4-idle+unsettled+part2-1_4000_12000", 1606),
+        ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 1760),
+    ] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config(label)
+        };
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+                let n = report
+                    .stats
+                    .values()
+                    .map(|s| s.settles_held_releasing)
+                    .sum::<u64>();
+                assert!(n > 0, "{label} seed {seed}: no releasing Held");
+                held += n;
+            }
+            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(held > 0, "the pin is vacuous");
 }
 
 /// ADR-80 (late511): at lr, seed 511 of `flex-tight-late-applied` and its

@@ -176,6 +176,28 @@ impl MutateOp {
     }
 }
 
+/// What kind of node answers [`MutateOutcome::Held`], for the requester.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HoldKind {
+    /// A sequencer holding the op itself: a recall, a commit or upload wait,
+    /// step 13's outwait. The requester asks it again, spending no attempt.
+    Plain,
+    /// ADR-79: a root in its takeover gate, holding a settle it cannot answer
+    /// before the gate opens (`outwait_ms`: what is left of the gate's known
+    /// wait). It says nothing of who holds the lease (the node may be deposed
+    /// and not know it yet): the requester names no holder from it and does
+    /// not ask that node first again.
+    Gate,
+    /// ADR-83: a root whose lease release is in its final section
+    /// (`releasing`), holding a settle it cannot answer while the release
+    /// runs (`outwait_ms`: 0, unknown). Says nothing of who holds the lease
+    /// either (the release may land): the requester moves its deadline by
+    /// the outwait and otherwise treats it as the `Busy` it replaces
+    /// (attempts spent, then the lease path, where a landed release is
+    /// claimed).
+    Releasing,
+}
+
 /// Holder's answer, before it is packed into a wire `Payload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MutateOutcome {
@@ -239,11 +261,15 @@ pub enum MutateOutcome {
     /// wait is over. Never reaches a client.
     Held {
         retry_ms: u64,
-        /// Plan 46 M1.2 step 13: set only on a held *settle*: the sequencer
-        /// holds the op for the end of a generation it outwaits (a silent
-        /// delegate's window), at most this many ms from this answer. A
-        /// settling requester moves its second deadline past it (never
-        /// shorter, capped); `None` for every other hold.
+        /// How long the answering node expects to hold the op, at most, in ms
+        /// from this answer (0: unknown, each answer rolls it). A settling
+        /// requester moves its second deadline to `now + outwait + window`
+        /// (never shorter, capped by its settle cap); other ops ignore it.
+        /// Set by plan 46 M1.2 step 13 (a held settle, for the end of a
+        /// generation the root outwaits), ADR-79 (a takeover gate), ADR-82 (a
+        /// root's decided answer waiting only for its commit, while its lease
+        /// is usable) and ADR-83 (a releasing root); `None` for every other
+        /// hold.
         outwait_ms: Option<u64>,
         /// ADR-58 C3: the op's row (the answer's durability wait) sits in a
         /// *held* transaction of the root's journal, or one deferred behind
@@ -272,13 +298,9 @@ pub enum MutateOutcome {
         /// rid is completed there), leaving the delegate's row unretired for
         /// good and a hole in the delegation's stream in the log.
         yours: bool,
-        /// ADR-79: the answering node is a root in its takeover gate,
-        /// holding a settle it cannot answer before the gate opens
-        /// (`outwait_ms`: what is left of the gate's known wait). It says
-        /// nothing of who holds the lease (the node may be deposed and not
-        /// know it yet): the requester names no holder from it and does not
-        /// ask that node first again.
-        gate: bool,
+        /// Who holds the op, and so what the requester does with the answer
+        /// besides asking again ([`HoldKind`]).
+        kind: HoldKind,
     },
     /// Plan 30 §M14 phase 2 (the fencing token): refused because a grant
     /// the op was issued under is no longer live at the executor
@@ -500,7 +522,7 @@ impl MutateOutcome {
             lost_chunk: false,
             releasing: false,
             yours: false,
-            gate: false,
+            kind: HoldKind::Plain,
         }
     }
 
@@ -515,7 +537,22 @@ impl MutateOutcome {
             lost_chunk: false,
             releasing: false,
             yours: false,
-            gate: true,
+            kind: HoldKind::Gate,
+        }
+    }
+
+    /// ADR-83: a releasing root's `Held` for a settle: the requester asks
+    /// again after `retry_ms`, holds its second deadline one window from this
+    /// answer (capped by its settle cap) and spends an attempt as for `Busy`.
+    #[must_use]
+    pub fn releasing_held(retry_ms: u64) -> Self {
+        Self::Held {
+            retry_ms,
+            outwait_ms: Some(0),
+            lost_chunk: false,
+            releasing: false,
+            yours: false,
+            kind: HoldKind::Releasing,
         }
     }
 
