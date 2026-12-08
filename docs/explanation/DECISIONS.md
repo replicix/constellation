@@ -8022,9 +8022,11 @@ and its acquisition run as before (no extra lease reads or acquire jobs).
 
 - *Settles on the inbox route*: a settle that holds an inbox batch
   (`inbox_keys` non-empty: `InboxQueued`, `InboxWaiting`, `InboxWithdraw`, and
-  the lease-ish phases after them) gets no tick; the F1 tombstone interplay was
-  not reviewed. Seed 1381 of `sticky-s4-idle+unsettled+part2-1_4000_12000` at
-  lr is one (Q-SETTLE-INBOX-ASK).
+  the lease-ish phases after them) gets no tick, except one the inbox reroute
+  sent to the lease path
+  ([ADR-84](#adr-84-a-settle-the-inbox-reroute-sent-to-the-lease-path-keeps-probing),
+  seed 1381 of `sticky-s4-idle+unsettled+part2-1_4000_12000` at lr). Other
+  inbox settles on the lease path are still not probed.
 - *A sequencer reachable for less than the tick's delay*: the tick can miss
   it, and the final ask only asks the rotation's next node. Seed 2052 of
   `locks-unlinked-delegated-blips+unsettled` (strict) is one: the lease path
@@ -8477,3 +8479,94 @@ See: `crates/authority/src/core/holder.rs` (`releasing_holds_settle`, the
 fenced branch), `crates/authority/src/core/client.rs` (`settle_outwait`,
 `on_client_deadline_timer`, the releasing arm), `crates/meta/src/mutate.rs`
 (`HoldKind`), `crates/authority/src/core/avail2_tests.rs`.
+
+## ADR-84: A settle the inbox reroute sent to the lease path keeps probing
+
+**Status**: decided 2026-12-08 (`Q-SETTLE-INBOX-ASK`, seed 1381 of
+`sticky-s4-idle+unsettled+part2-1_4000_12000` at lr; reviewed). A product
+change, both ack modes. Narrows the "settles on the inbox route" item of
+[ADR-78](#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes).
+
+**Context**: ADR-78's tick and final ask skip a settle that holds an inbox
+batch. In seed 1381 node 2's settle waited on an inbox batch while root 1 was
+unreachable; when the link came back the inbox reroute forwarded it to root 1,
+which was re-acquiring after a suspend and answered `NotHolder { 0 }`. The
+settle went to the lease path with its batches live, its own acquisition stalled
+on slow lease reads, and nobody asked root 1, in force from 18,675 to 20,259 ms:
+an unsettled `EIO` at 20,371 (I4). Availability only.
+
+**Decision**:
+
+- A settle with inbox batches that its own withdrawal owns
+  (`ClientOp::settle_withdrawing`: `settle && withdraw.is_some()`, the test
+  `send_forward` already uses to send a settle beside its batches with no
+  tombstone first) is admitted to ADR-78's tick and final ask once the inbox
+  reroute has sent it to the lease path:
+  - the mark `ClientOp::inbox_rerouted` is set where `inbox_reroute_if_linked`
+    forwards a settle that has a withdrawal and batches, and cleared only by
+    `inbox_enqueue` (the op waits on a batch again);
+  - `lease_path` entered by any route but an inbox wait (`from_inbox`) while
+    the mark is set sets `ClientOp::inbox_ask_ok`, which is never cleared;
+  - `settle_ask_fits`: `inbox_keys.is_empty() || (settle_withdrawing() &&
+    inbox_ask_ok)`.
+- What sends it there: `NotHolder` (also after a redirect), `Busy`, a forward
+  timeout or failure and a releasing root's `Held` once the attempts are spent,
+  a retry whose lease read finds nobody to forward to. A plain or a gate's `Held` keeps the settle
+  asking the node that holds it from `Backoff` (not the lease path); the mark
+  outlives that wait.
+- Everything else is ADR-78's: the rotation, delays, adoption of outcomes
+  only, the final ask's one forward timeout. The probe is the reroute
+  forward's own message (settle, `inbox_ever`, `touched_gen`, routed by no
+  generation). No change at `send_forward`.
+- A probe adopted while the settle's route waits for its tombstones drops
+  that wait (`route_waiting`): the op has its answer, and the last
+  acknowledgement must not send it round its route or into an inbox batch
+  again. The withdrawal's tombstones still run.
+- The tick may probe while this node acquires the lease; the reroute does not
+  forward then (WP6.1). Safe for a settle: it runs nothing, a lease won
+  meanwhile resolves the op in a phase that adopts no answer, and the node's
+  own gate drains only after recovering its predecessor's rows.
+- Why this narrow: the reroute is when the requester learns a sequencer is
+  reachable over P2P again while its settle is tied to the inbox, and its first
+  probe follows the reroute's own forward. Probing every settle with a
+  withdrawal (prototype) cured the same seed but moved the schedules of about
+  17 % of the `flex-tight*` seeds: 185 fix-only failures against 224 cured.
+- Counters: `settle_lease_asks_inbox`, `settle_final_asks_inbox`,
+  `settle_inbox_asks_adopted` (an outcome adopted while a batch was live).
+
+**Bound**: unchanged from ADR-78: one probe per delay, the final ask's one
+forward timeout once. The F1 wait (no unsettled `EIO` before a window after the
+last tombstone's acknowledgement, not capped) is checked first at the second
+deadline, so the final ask cannot end a settle earlier. A settle that returns
+from an inbox wait keeps being probed up to its cap (the from-inbox clamp and
+never-shorten rule of
+[ADR-83](#adr-83-a-releasing-root-holds-a-settles-deadline-and-is-otherwise-its-busy)
+are untouched).
+
+**Integrity**: none. A probe executes nothing. An answer that ends the op is an
+outcome from the dedup (a committed row) or a refusal the root journals before
+it answers (`settle_refusal`; an inbox-ever rid's designation refusal,
+`root_journals_inbox_ever`); a batch drained later dedups on that row and a
+successor recovers it before its gate drains. A settle back on the lease path
+after an inbox wait (the flag is sticky) also has its own newer batch live
+beside the probe, a batch its withdrawal does not own: safe too, a settle's
+batch only answers or refuses the rid, and `send_forward` already sends a
+settle beside it with no tombstone. Main already relies on this with
+a batch live: the reroute's own forward, a root's redirect followed beside the
+batches, and ADR-78's tick after a withdrawal gave up (`settle_withdraw_gave_up`
+empties `inbox_keys` with the batch possibly live). A designee owning the keys
+answers the probe `Fenced` (routed by no generation); the tick only hears it,
+the final ask follows it as any settle's answer (ADR-47).
+
+**Not covered**: an inbox settle on the lease path that the reroute did not
+send there (an inbox wait's end, the settle's own route); a settle that began
+during a non-settle op's reroute withdrawal; batches without the settle's
+withdrawal; a requester whose link view lags a short root run (seed 1705,
+`Q-SETTLE-LINK-LAG`); a release in doubt's plain `Held` reached by a probe
+(seed 1036 of `flex-tight-late-applied+unsettled`, plain: the rule makes it
+fail, `Q-RELEASE-UNRESOLVED-HELD`).
+
+See: `crates/authority/src/core/client.rs` (`settle_ask_fits`, `lease_path`,
+`ClientOp::settle_withdrawing`, the probe arm of `on_mutate_reply`),
+`crates/authority/src/core/inbox.rs` (`inbox_reroute_if_linked`,
+`inbox_enqueue`), `crates/authority/src/core/inbask_tests.rs`.

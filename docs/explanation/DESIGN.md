@@ -859,7 +859,9 @@ then the lease path, which tails to head and checks `completed`. A settle that w
 backoff beside it (the carrier, the cached holder, the peers in turn; no
 attempt is spent and the acquisition is untouched; only an outcome ends the wait,
 any other answer is heard and the node it names is asked next), and its second deadline asks
-once more ([ADR-78](DECISIONS.md#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes)). Log GC
+once more ([ADR-78](DECISIONS.md#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes)).
+A settle that still holds inbox batches is probed so only after the inbox reroute sent it to the
+holder and it then reached the lease path (not from an inbox wait) ([ADR-84](DECISIONS.md#adr-84-a-settle-the-inbox-reroute-sent-to-the-lease-path-keeps-probing)). Log GC
 keeps every segment younger than `CONSTELLATION_COMPLETION_RETENTION_S`
 (900 s), so the check always covers the op's whole window. An op still
 unanswered when its own attempts end (1.5 lease TTLs) is *settled* before

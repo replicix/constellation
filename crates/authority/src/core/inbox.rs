@@ -760,6 +760,8 @@ impl Core {
         c.phase = Phase::InboxQueued { epoch };
         c.mark_sent();
         c.inbox_ever = true;
+        // ADR-84: the op waits on a batch again; the reroute's episode is over.
+        c.inbox_rerouted = false;
         // (A settle keeps the deadline it was given: the settle window's
         // end, plan 43 C2.)
         if c.inbox_since.is_none() && !c.settle {
@@ -1241,6 +1243,11 @@ impl Core {
                 c.fence_bounces = 0;
                 c.stale_bounces = 0;
                 c.redirected = 0;
+                // ADR-84: the settle's forward leaves beside the batches its
+                // own withdrawal owns (`send_forward`, `settle_withdrawing`).
+                if c.settle_withdrawing() && !c.inbox_keys.is_empty() {
+                    c.inbox_rerouted = true;
+                }
             }
             self.send_forward(now, rid, holder, 0, replica, out);
         }

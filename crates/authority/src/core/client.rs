@@ -313,6 +313,14 @@ pub(crate) struct ClientOp {
     /// resubmission of a rid that was).
     #[allow(dead_code)]
     pub inbox_ever: bool,
+    /// ADR-84: the inbox reroute (`inbox_reroute_if_linked`) sent this settle
+    /// to the holder beside the batches its own withdrawal owns. Cleared only
+    /// when the op waits on a batch again (`inbox_enqueue`).
+    pub inbox_rerouted: bool,
+    /// ADR-84: this settle reached the lease path, not from an inbox wait,
+    /// while `inbox_rerouted` was set: ADR-78's tick and final ask ask beside
+    /// its batches from then on (never cleared).
+    pub inbox_ask_ok: bool,
     /// ADR-47: the rid was offered to a generation of this node (only for
     /// the inbox hold's reason counters; `touched_gen` carries the safety).
     pub touched_local: bool,
@@ -477,6 +485,13 @@ pub(crate) struct ClientOp {
 }
 
 impl ClientOp {
+    /// A settle whose own withdrawal owns the rid's inbox batches: its
+    /// forwards leave beside them, with no tombstone first (`send_forward`),
+    /// and ADR-84's probes may too.
+    pub(crate) fn settle_withdrawing(&self) -> bool {
+        self.settle && self.withdraw.is_some()
+    }
+
     /// TFIX R2: whether `req` is one of the timed-out forwards kept.
     pub(crate) fn is_late_req(&self, req: OpId) -> bool {
         self.late_reqs.iter().any(|l| l.req == req)
@@ -1127,6 +1142,8 @@ impl Core {
                 held_by: None,
                 touched_gen,
                 inbox_ever,
+                inbox_rerouted: false,
+                inbox_ask_ok: false,
                 touched_local: false,
                 fence_bounces: 0,
                 stale_bounces: 0,
@@ -1833,7 +1850,7 @@ impl Core {
                     // A settle whose withdrawal is under way writes its own
                     // tombstones: `send_forward` withdraws nothing for it and
                     // each round would leave another inbox batch behind.
-                    && !(c.settle && c.withdraw.is_some())
+                    && !c.settle_withdrawing()
             })
             .filter(|(_, c)| replica.deps_lost(&c.deps))
             .map(|(r, _)| *r)
@@ -2244,7 +2261,7 @@ impl Core {
         c.touched_gen = c.touched_gen.max(routed_gen);
         // (A settle's tombstones are written alongside it, by its own
         // withdrawal: it executes nothing, so the batch needs none first.)
-        let settle_withdrawing = c.settle && c.withdraw.is_some();
+        let settle_withdrawing = c.settle_withdrawing();
         if let Some(&key) = c.inbox_keys.first().filter(|_| !settle_withdrawing) {
             // Withdraw the durable batches (one at a time, every one the
             // rid was submitted in) before the holder can see the op
@@ -2647,6 +2664,12 @@ impl Core {
             let timer = c.timer.take();
             c.phase = Phase::Forwarded { req, holder: from };
             c.fwd_settle = c.probe_settle.then_some(req);
+            // ADR-84: an op its probe answered has no route left to go on
+            // with: its withdrawal's tombstones still run, but the route that
+            // waited for them (`route_waiting`) must not send it round again.
+            if let Some(w) = c.withdraw.as_mut() {
+                w.route_waiting = None;
+            }
             // (Counted for an outcome only: the final ask also adopts a
             // redirect or a `Held`, which ends nothing.)
             let beside_batches = !c.inbox_keys.is_empty()
@@ -3734,6 +3757,13 @@ impl Core {
             c.phase,
             Phase::InboxQueued { .. } | Phase::InboxWaiting { .. }
         );
+        // ADR-84: a settle the inbox reroute sent to the holder, back on the
+        // lease path by any route but an inbox wait, may be probed beside its
+        // batches (set before `arm_settle_ask` below, so the first probe goes
+        // at once).
+        if c.settle && c.inbox_rerouted && !from_inbox {
+            c.inbox_ask_ok = true;
+        }
         c.phase = Phase::WaitingLease;
         let timer = c.timer.take();
         let old_deadline = c.deadline;
@@ -7385,15 +7415,16 @@ impl Core {
 
     /// ADR-78: whether the settle of `rid` is one the tick asks for: a
     /// client's settle on the lease path that an ADR-77 hold does not have,
-    /// with nothing of it in an inbox, where nodes can be asked and the epoch
-    /// takes writes.
+    /// with nothing of it in an inbox (or, ADR-84, with batches its own
+    /// withdrawal owns, once the inbox reroute sent it to the lease path:
+    /// `inbox_ask_ok`), where nodes can be asked and the epoch takes writes.
     fn settle_ask_fits(&self, rid: Rid, replica: &dyn Replica) -> bool {
         self.clients.get(&rid).is_some_and(|c| {
             c.settle
                 && matches!(c.origin, Origin::Client)
                 && c.policy == Policy::Client
                 && Self::lease_ish(&c.phase)
-                && c.inbox_keys.is_empty()
+                && (c.inbox_keys.is_empty() || (c.settle_withdrawing() && c.inbox_ask_ok))
         }) && self.cfg.forwarding
             && self.cfg.p2p
             && !self.epoch_refuses_writes()
