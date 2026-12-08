@@ -649,6 +649,12 @@ impl super::Core {
             *n += 1;
         }
         self.stats.settle_dur_ms_max = self.stats.settle_dur_ms_max.max(took);
+        if took > self.dl_t().settle_cap_span {
+            self.stats.settles_past_cap_span += 1;
+            if !c.tag.is_empty() {
+                self.stats.lock_settles_past_cap_span += 1;
+            }
+        }
     }
 
     /// A client op that took longer than `CONSTELLATION_SLOW_OP_MS` is

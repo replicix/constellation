@@ -2570,6 +2570,10 @@ fn a_shutdown_queued_before_the_wait_gives_up_at_once() {
     assert_eq!(h.core.stats.release_unresolved, 0);
     assert!(h.core.pr.given_up.is_some());
     assert!(h.core.lease.held.is_none());
+    // ADR-85 (review N7): never in doubt, so a settle hears no hold.
+    let op = h.create("s");
+    h.step(c2g_settle::request(7, 1, op, true));
+    assert_eq!(h.core.stats.release_unresolved_settles_held, 0);
 }
 
 /// An own re-read handled after the held lease's honour end, before the
@@ -109223,6 +109227,9 @@ mod avail2;
 
 #[path = "inbask_tests.rs"]
 mod inbask;
+
+#[path = "relunr_tests.rs"]
+mod relunr;
 
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's

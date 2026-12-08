@@ -2168,6 +2168,9 @@ pub struct Stats {
     pub release_unresolved_renewals: u64,
     pub release_unresolved_inconclusive: u64,
     pub release_unresolved_held: u64,
+    /// ADR-85: of those, the replies to a peer's settle that hold its
+    /// deadline (`Held` of the plain kind with an outwait of 0), per reply.
+    pub release_unresolved_settles_held: u64,
     /// Peer side: lease probes answered with a fresh read.
     pub lease_probes_answered: u64,
     pub lock_horizon_failed: u64,
@@ -2543,6 +2546,13 @@ pub struct Stats {
     /// overflow), and the longest.
     pub settle_dur_hist: [u64; client::SETTLE_DUR_BUCKETS],
     pub settle_dur_ms_max: u64,
+    /// relunr (review S1): client settles that ended later than their start
+    /// plus `settle_cap_span` (a cap re-based by a withdrawal's give-up, a
+    /// durable grace, a once-only final ask past it, or a few ms of timer
+    /// firing lag at the cap), and of those the ones with a lock tag, whose
+    /// doubt hold is sized by that span. Reporting only.
+    pub settles_past_cap_span: u64,
+    pub lock_settles_past_cap_span: u64,
     /// Settles that ended in doubt at or after their settle cap at the
     /// general second-deadline exit (the limit ADR-79 leaves: a gate that
     /// outlasts the cap); the lost-chunk and withdraw-gave-up exits are not

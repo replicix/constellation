@@ -7728,12 +7728,13 @@ fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
         let sum =
             |f: fn(&constellation_authority::Stats) -> u64| r.stats.values().map(f).sum::<u64>();
         eprintln!(
-            "seed {seed}: unresolved {}, peer reads kept {}, gave up {}, inconclusive {}, held answers {}, probes answered {}, renewals {}",
+            "seed {seed}: unresolved {}, peer reads kept {}, gave up {}, inconclusive {}, held answers {}, held settles {}, probes answered {}, renewals {}",
             sum(|s| s.release_unresolved),
             sum(|s| s.release_unresolved_kept_by_peer),
             sum(|s| s.release_unresolved_gave_up),
             sum(|s| s.release_unresolved_inconclusive),
             sum(|s| s.release_unresolved_held),
+            sum(|s| s.release_unresolved_settles_held),
             sum(|s| s.lease_probes_answered),
             sum(|s| s.release_unresolved_renewals),
         );
@@ -9467,6 +9468,30 @@ fn sweep_config() {
                         report.stats.values().map(|s| s.settle_final_asks_inbox).sum::<u64>(),
                         report.stats.values().map(|s| s.settle_inbox_asks_adopted).sum::<u64>()
                     );
+                    // ADR-85: releases in doubt, their held settles, and
+                    // client settles that ended past their cap span (review S1).
+                    eprintln!(
+                        "SWEEP-RELUNR {label} seed {seed}: unresolved {} unresolved_held {} \
+                         settles_held {} past_span {} lock_past_span {} adr77_held {}",
+                        report.stats.values().map(|s| s.release_unresolved).sum::<u64>(),
+                        report.stats.values().map(|s| s.release_unresolved_held).sum::<u64>(),
+                        report
+                            .stats
+                            .values()
+                            .map(|s| s.release_unresolved_settles_held)
+                            .sum::<u64>(),
+                        report.stats.values().map(|s| s.settles_past_cap_span).sum::<u64>(),
+                        report
+                            .stats
+                            .values()
+                            .map(|s| s.lock_settles_past_cap_span)
+                            .sum::<u64>(),
+                        report
+                            .stats
+                            .values()
+                            .map(|s| s.unsettled_held_for_holder_commit)
+                            .sum::<u64>()
+                    );
                     eprintln!(
                         "SWEEP-RG {label} seed {seed}: {} {}",
                         report.stats.values().map(|s| s.read_grants).sum::<u64>(),
@@ -11196,7 +11221,7 @@ struct OracleTotals {
     hold_core: [u64; 12],
     quarantine_core: [u64; 6],
     unapplied_core: [u64; 3],
-    release_wait: [u64; 8],
+    release_wait: [u64; 9],
     sticky_driver: [u64; 4],
     /// Plan 46 M1.3 step 14 (`Report::leave_driver`).
     leave_driver: sim::run::LeaveDriver,
@@ -12200,7 +12225,8 @@ impl OracleTotals {
         eprintln!(
             "SWEEP-RELEASE-WAIT {label} seeds {}/{seeds}: release_unresolved {}, release_unresolved_kept_by_peer {}, \
              release_unresolved_gave_up {}, release_unresolved_inconclusive {}, release_unresolved_held {}, \
-             release_unresolved_renewals {}, lease_probes_answered {}, release_record_waits {}",
+             release_unresolved_renewals {}, lease_probes_answered {}, release_record_waits {}, \
+             release_unresolved_settles_held {}",
             self.seeds,
             self.release_wait[0],
             self.release_wait[1],
@@ -12209,7 +12235,8 @@ impl OracleTotals {
             self.release_wait[4],
             self.release_wait[5],
             self.release_wait[6],
-            self.release_wait[7]
+            self.release_wait[7],
+            self.release_wait[8]
         );
         eprintln!(
             "SWEEP-UNSETTLED-CAUSES {label} seeds {}/{seeds}: {:?}",
@@ -26853,6 +26880,51 @@ fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
                     .map(|s| s.settles_held_releasing)
                     .sum::<u64>();
                 assert!(n > 0, "{label} seed {seed}: no releasing Held");
+                held += n;
+            }
+            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(held > 0, "the pin is vacuous");
+}
+
+/// ADR-85 (Q-RELEASE-UNRESOLVED-HELD): a root whose release CAS got no answer
+/// and whose re-read failed (`release_unresolved`) answered every settle a
+/// plain `Held` with no outwait; the settle stayed asking it and ended at its
+/// window while the root was still in doubt. Seeds 1547 of
+/// `flex-tight-late-applied+unsettled` at lr (R1.2.6, EIO at 22,318 ms, I4
+/// "Root(3) during [20200, 21100]"), 1508 of
+/// `flex-tight-late-applied-shortcut+unsettled` at lr (R2.2.4, EIO at 22,399)
+/// and 1036 of `flex-tight-late-applied+unsettled` without slow lease reads
+/// (R2.1.1, EIO at 13,552). Red on the parent by the run's own I4 report (the
+/// rid's unsettled `EIO`); non-vacuous: held settles were counted and a
+/// settle was answered `Abandoned`.
+#[test]
+fn relunr_a_release_in_doubt_holds_the_settle() {
+    let (mut failed, mut held) = (Vec::new(), 0);
+    for (label, seed, slow) in [
+        ("flex-tight-late-applied+unsettled", 1547, true),
+        ("flex-tight-late-applied-shortcut+unsettled", 1508, true),
+        ("flex-tight-late-applied+unsettled", 1036, false),
+    ] {
+        let mut config = label_config(label);
+        if slow {
+            config.lease_reads = SLOW_LEASE_READS;
+        }
+        match run_seed(seed, config) {
+            Ok(report) => {
+                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
+                let n = report
+                    .stats
+                    .values()
+                    .map(|s| s.release_unresolved_settles_held)
+                    .sum::<u64>();
+                assert!(n > 0, "{label} seed {seed}: no held settle (vacuous)");
+                assert!(
+                    report.abandoned_returned > 0,
+                    "{label} seed {seed}: no settle was answered"
+                );
                 held += n;
             }
             Err(e) => failed.push(format!("{label} seed {seed}: {e}")),

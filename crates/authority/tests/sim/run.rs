@@ -1958,7 +1958,7 @@ pub struct Report {
     /// entered, peer reads that showed the lease standing, given up, inconclusive
     /// peer reads, forwards answered `Held`, renewal CASes, probes answered,
     /// releases that waited for their record.
-    pub release_wait_core: [u64; 8],
+    pub release_wait_core: [u64; 9],
     /// Plan 46 M1.3 step 5, the idle tracker's releases: requested, answered
     /// (`wait`), unanswered or refused (`wait`), granted again.
     pub sticky_driver: [u64; 4],
@@ -9190,6 +9190,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         report.release_wait_core[5] += s.release_unresolved_renewals;
         report.release_wait_core[6] += s.lease_probes_answered;
         report.release_wait_core[7] += s.release_record_waits;
+        report.release_wait_core[8] += s.release_unresolved_settles_held;
         sticky_recalled_other += s.deleg_sticky_recalled_other;
         leave_acquires += s.leave_acquires;
         report.claim_core[0] += s.claim_released;

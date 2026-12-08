@@ -1980,9 +1980,15 @@ per node in `Stats`: `release_unresolved` (entered),
 standing: the node stayed fenced), `release_unresolved_gave_up` (the honour
 end, or a shutdown, ended the wait), `release_unresolved_inconclusive` (a peer
 read that decided nothing), `release_unresolved_held` (forwards answered `Held`
-meanwhile), `release_unresolved_renewals` (renewal CASes before a fence was
+meanwhile), `release_unresolved_settles_held` (of those, peers' settles whose
+deadline the `Held` holds: ADR-85), `release_unresolved_renewals` (renewal CASes before a fence was
 lifted) and, on the probed side, `lease_probes_answered`; `SWEEP-RELEASE-WAIT`
-prints them summed over a sweep. The sim has the store fault
+prints them summed over a sweep. Per seed, `SWEEP-RELUNR` prints
+`release_unresolved`, `release_unresolved_held`,
+`release_unresolved_settles_held`, `settles_past_cap_span` (client settles that
+ended past their start plus `settle_cap_span`: a re-based cap, a grace, a final
+ask, or timer lag), `lock_settles_past_cap_span` (those with a lock tag) and
+ADR-77's `unsettled_held_for_holder_commit`. The sim has the store fault
 `Fault::TimeoutThenApplied { after_ms }` (the caller sees a timeout now, the
 request is applied later if its precondition holds) and
 `TimeoutThenAppliedCut` (the node's path is cut meanwhile), with

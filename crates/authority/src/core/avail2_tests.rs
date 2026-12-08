@@ -918,13 +918,13 @@ fn avail2_b6_a_tick_probe_hears_a_releasing_held_as_busy() {
     );
 }
 
-/// B3' (Opus review S1): a settle that reaches a root whose release is in
-/// doubt (`release_unresolved`) keeps that wait's plain `Held` (no outwait,
-/// no releasing kind): the releasing hold comes after it
-/// (`Q-RELEASE-UNRESOLVED-HELD` is a separate decision). Fails if the
-/// releasing arm is moved before the release-in-doubt arm.
+/// B3' (Opus review S1, ADR-85): a settle that reaches a root whose release
+/// is in doubt (`release_unresolved`) gets that wait's plain `Held`, now with
+/// an outwait of 0, not the releasing kind: the release-in-doubt arm comes
+/// before the releasing hold. Fails if the releasing arm is moved before
+/// it (the releasing kind), and on the parent (no outwait).
 #[test]
-fn avail2_b3_a_release_in_doubt_keeps_its_plain_held_for_a_settle() {
+fn avail2_b3_a_release_in_doubt_holds_a_settle_before_the_releasing_hold() {
     let mut h = open_root();
     let _ = super::unresolved_release(&mut h);
     assert!(h.core.lease.releasing, "the case needs a release under way");
@@ -935,18 +935,9 @@ fn avail2_b3_a_release_in_doubt_keeps_its_plain_held_for_a_settle() {
     let op = h.create("s");
     let out = h.step(request(7, 1, op, true));
     let got = reply_to_3(&out, 7).unwrap_or_else(|| panic!("no answer: {out:?}"));
-    assert!(
-        matches!(
-            got,
-            MutateOutcome::Held {
-                outwait_ms: None,
-                kind: HoldKind::Plain,
-                ..
-            }
-        ),
-        "{got:?}"
-    );
+    assert_eq!(got, MutateOutcome::held_outwait(retry_of(&h), 0), "{got:?}");
     assert_eq!(h.core.stats.release_unresolved_held, 1);
+    assert_eq!(h.core.stats.release_unresolved_settles_held, 1);
     assert_eq!(h.core.stats.settles_held_releasing, 0);
 }
 

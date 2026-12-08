@@ -526,6 +526,21 @@ impl MutateOutcome {
         }
     }
 
+    /// A plain `Held` that also holds a settle's second deadline for
+    /// `outwait_ms` (the requester's settle cap applies): ADR-85's release in
+    /// doubt (and the shape of ADR-82's commit wait).
+    #[must_use]
+    pub fn held_outwait(retry_ms: u64, outwait_ms: u64) -> Self {
+        Self::Held {
+            retry_ms,
+            outwait_ms: Some(outwait_ms),
+            lost_chunk: false,
+            releasing: false,
+            yours: false,
+            kind: HoldKind::Plain,
+        }
+    }
+
     /// ADR-79: a takeover gate's `Held` for a settle it cannot answer yet:
     /// the requester asks again after `retry_ms` and holds its second
     /// deadline for `outwait_ms` (capped by its settle cap).
