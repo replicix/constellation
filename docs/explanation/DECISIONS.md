@@ -5720,6 +5720,43 @@ The class counts after them, and the classes the user accepted (F 8, F-cl 2,
 G 0, and the tracked settle-ask/inbox class, 4, to be fixed in M1.5), are in
 plan 46 section 12 and PROGRESS, "M1.4 exit, close records".
 
+**Amendment, 2026-12-08: a root fenced in release doubt is no root until it
+could resolve it** (`Q-ORACLE-DOUBT-ROOT`; decided by the user 2026-12-08,
+counted in a column of its own; a relaxation of the oracle, no product change).
+A lease holder whose release CAS got no answer and whose re-read failed stays
+fenced (`release_unresolved`, ADR-85): it executes nothing until a lease read
+and a renewal CAS of its own land, or it gives up at its honour end. I4 counted
+it as a reachable root as soon as its S3 path healed. In the late-applied labels
+at slow lease reads (0.8 to 1 s per GET) the path heals 355 to 952 ms before
+the give-up, less than one lease read, so the node could never sequence in the
+span the oracle credited (diagnosis: seeds 169, 1144, 1204, 899, 1597, 582 and
+the lock label's 106). The rule, for the I4 judgement of an unsettled `EIO`
+only (`Reach::classify_unsettled`): when main's judgement finds a sequencer
+reachable while a holder's release was in doubt in the window, the window is
+judged again with every lease holder in doubt fenced (no root) until its S3
+path has been up for one allowance since the later of its cut-to-up
+transition and its doubt's start: the cap of the look back-off
+(`deadlines::release_reread_retry_ms`, 400 ms in the simulation), a lease read
+(`2 x s3_latency_hi + the slow reads' extra`) and a CAS (`2 x s3_latency_hi`):
+1,560 ms at lr, 560 ms without slow reads. The ask-cycle floor of 2026-11-13
+then applies to the run that starts there, so the effective excuse is the
+allowance plus `root_floor_ms` (about 230 ms): about 1,790 and 790 ms. A
+sequencer found by the fenced judgement is the verdict (still a violation, as
+for 1204, where the lease path was reachable earlier); none found, the `EIO` is
+`no_sequencer_in_time` with the cause "holder fenced in release doubt". A
+holder that stays in doubt past the allowance with its path up is a root again
+(a violation). An epoch holder is never fenced (the product gives a release in
+doubt up at once under an epoch hold; a view saying both fails the run).
+Partial S3 faults (scripted rules) are no cut: the path counts as up, the
+strict side. R2X's dark holder, the S4 sub-window and the rows' roots keep
+main's judgement. Ratchet column: none of the configurations of
+`m03_the_configurations_at_zero_violations_stay_there` measures any (seeds
+0..99); the sweeps count it per seed (`SWEEP-DOUBTROOT`). Measured on the
+prototype (2,000 seeds, flex-tight* at lr): 58 of 424 failing seeds' first
+violations relabelled, 41 seeds passing outright; at plain 2 of 58 (late-applied
+seed 319, nocut seed 1755: the holder's doubt covered most of the root's run, the
+rest was under the ask-cycle floor).
+
 **May revert**: no.
 
 See: `crates/authority/src/core/holder.rs` (`settle_refusal`),
@@ -8665,7 +8702,8 @@ span (timer lag), against 13 per 1,000 seeds already on the base in
 - The oracle counts a root in doubt as a reachable sequencer once its path to
   S3 heals, while by design it stays fenced until a read and a renewal CAS of
   its own land (`Q-ORACLE-DOUBT-ROOT`): part of the remaining failures (and of
-  main's, seeds 1547, 1508).
+  main's, seeds 1547, 1508). Since addressed in the simulation by ADR-58's in-doubt
+  amendment.
 - A release that landed while the node in doubt has not seen it yet keeps the
   settle asking that node (and ADR-78's tick pins its hint on the node) until
   it learns or gives up; a successor is found only through this node's own

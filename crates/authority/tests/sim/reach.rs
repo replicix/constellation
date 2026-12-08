@@ -106,6 +106,24 @@
 //! retry interval and a lease read) before the run ends. A shorter run is
 //! `no_sequencer_in_time`, not a violation: the product could not have
 //! asked, been answered and heard the answer inside it.
+//!
+//! ADR-58's in-doubt amendment (the user's decision of 2026-12-08,
+//! Q-ORACLE-DOUBT-ROOT, counted in a column of its own): a lease holder whose
+//! release is in doubt (`Core::release_in_doubt`: its release CAS got no
+//! answer and its re-read failed) is fenced: it executes nothing until a
+//! lease read and a renewal CAS of its own land. For I4 alone
+//! ([`Reach::classify_unsettled`]) such a holder is no root until it could
+//! have resolved its doubt: its S3 path up, and one look back-off at its cap
+//! (`deadlines::release_reread_retry_ms`), a lease read and a CAS past the
+//! later of the cut-to-up transition and its doubt's start. The ask-cycle
+//! floor then applies to the run that begins there, so the effective excuse
+//! is that allowance plus `root_floor_ms`. A holder still in doubt after that
+//! is a root again (a violation, as before). Partial S3 faults (scripted
+//! rules) are no cut: the path counts as up, the strict side. Only an `EIO`
+//! main's judgement blames on a reachable sequencer is judged again; when the
+//! fenced judgement finds none, it is `no_sequencer_in_time` under the
+//! in-doubt cause. R2X, the S4 sub-window and the rows' roots keep main's
+//! judgement.
 
 use constellation_authority::deadlines::Deadlines;
 use constellation_authority::NodeId;
@@ -1111,7 +1129,7 @@ fn held(g: &Inner, at: u64, n: NodeId) -> Held {
 fn root_in_force(g: &Inner, at: u64, n: NodeId) -> bool {
     match held(g, at, n) {
         Held::Epoch => true,
-        Held::Lease => lease_at(g, at).is_some_and(|l| l.holder == n),
+        Held::Lease => !doubt_fenced(g, at, n) && lease_at(g, at).is_some_and(|l| l.holder == n),
         Held::LeaseLapsed => {
             g.lapsed_as_root.get() && lease_at(g, at).is_some_and(|l| l.holder == n)
         }
@@ -1126,9 +1144,204 @@ fn doubt_allowance(g: &Inner) -> u64 {
         .saturating_add(g.s3_hi_ms.saturating_mul(2))
 }
 
-/// The I4 judgement of an unsettled `EIO`'s window (plumbing: main's).
+/// The I4 judgement of an unsettled `EIO`'s window, ADR-58's in-doubt
+/// amendment (review M2): main's verdict, unless it is `Reachable` while a
+/// holder's release was in doubt in the window; then the window is judged
+/// again with such holders fenced until they could have resolved their doubt
+/// ([`doubt_fenced`]). A sequencer found then is the verdict (still a
+/// violation); none found, the `EIO` is `no_sequencer_in_time` under its own
+/// cause. Only former violations are relabelled, and every one of them under
+/// that cause.
 fn classify_unsettled(g: &Inner, q: Question) -> Verdict {
-    classify(g, q)
+    let main = classify(g, q.clone());
+    if !matches!(main, Verdict::Reachable { .. }) || !doubt_in_window(g, &q) {
+        return main;
+    }
+    g.doubt_fence.set(true);
+    let fenced = judge(g, &q);
+    g.doubt_fence.set(false);
+    fenced
+        .reachable
+        .unwrap_or_else(|| Verdict::NoSequencerInTime {
+            why: why_in_doubt(g, &q),
+        })
+}
+
+/// Whether `n`'s view at `at` says its release is in doubt.
+fn in_doubt(g: &Inner, at: u64, n: NodeId) -> bool {
+    view_at(g, at, n).is_some_and(|v| v.in_doubt)
+}
+
+/// Whether any node's release was in doubt at some instant of `q`'s window.
+fn doubt_in_window(g: &Inner, q: &Question) -> bool {
+    g.views.iter().any(|(n, vs)| {
+        in_doubt(g, q.from_ms, *n)
+            || vs
+                .iter()
+                .any(|v| v.in_doubt && v.at > q.from_ms && v.at <= q.to_ms)
+    })
+}
+
+/// When `n`'s current doubt began: the first of the unbroken run of its
+/// views (since its last attach) that say it is in doubt, ending at `at`.
+/// (A view is published after the step that entered the doubt: a few ms
+/// late, the loose side by one step.)
+fn doubt_since(g: &Inner, at: u64, n: NodeId) -> u64 {
+    let since = attach_since(g, at, n);
+    let mut start = at;
+    for v in g
+        .views
+        .get(&n)
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter(|v| v.at <= at)
+    {
+        if v.at < since || !v.in_doubt {
+            break;
+        }
+        start = v.at;
+    }
+    start
+}
+
+/// When `n`'s S3 path last came up by `at` (review M3): the first heal after
+/// the last cut, a redundant heal of an overlapping cut moving nothing; 0
+/// when it was never cut; `at` itself while the path is still cut (so
+/// `resolvable_at` lies past `at` then: the allowance is never 0, the look
+/// cap being at least 50 ms).
+fn s3_healed_at(g: &Inner, at: u64, n: NodeId) -> u64 {
+    let events: Vec<(u64, bool)> =
+        g.s3.iter()
+            .filter(|(t, node, _)| *node == n && *t <= at)
+            .map(|(t, _, cut)| (*t, *cut))
+            .collect();
+    let Some(last_cut) = events.iter().rposition(|(_, cut)| *cut) else {
+        return 0;
+    };
+    events
+        .get(last_cut + 1..)
+        .and_then(|rest| rest.iter().find(|(_, cut)| !*cut))
+        .map_or(at, |(t, _)| *t)
+}
+
+/// The instant from which `n`, in doubt at `at`, could have resolved it: its
+/// path up and its doubt begun, plus [`doubt_allowance`].
+fn resolvable_at(g: &Inner, at: u64, n: NodeId) -> u64 {
+    doubt_since(g, at, n)
+        .max(s3_healed_at(g, at, n))
+        .saturating_add(doubt_allowance(g))
+}
+
+/// ADR-58's in-doubt amendment: inside the fenced judgement only, a lease
+/// holder whose release is in doubt is no root until it could have resolved
+/// it (its path up for one allowance since the later of the heal and the
+/// doubt's start). An epoch holder is never fenced (review M4: the product
+/// gives a release in doubt up at once under an epoch hold).
+// (The `!s3_up` term is implied by `at < resolvable_at` while the path is
+// cut, `s3_healed_at` returning `at` then and the allowance being positive;
+// it is kept for the reader. Mutation m07 is equivalent.)
+fn doubt_fenced(g: &Inner, at: u64, n: NodeId) -> bool {
+    if !g.doubt_fence.get() {
+        return false;
+    }
+    match held(g, at, n) {
+        Held::Lease => in_doubt(g, at, n) && (!s3_up(g, at, n) || at < resolvable_at(g, at, n)),
+        Held::LeaseLapsed | Held::Epoch | Held::No => false,
+    }
+}
+
+/// The instants in `(from, to]` at which a fenced holder becomes a root
+/// (its `resolvable_at`), seen from `points`: marks the fenced judgement's
+/// segments must split at (review S8). Empty outside it.
+fn doubt_marks(g: &Inner, points: &[u64], from: u64, to: u64) -> Vec<u64> {
+    if !g.doubt_fence.get() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &m in points {
+        for n in g.views.keys() {
+            if held(g, m, *n) == Held::Lease && in_doubt(g, m, *n) {
+                let r = resolvable_at(g, m, *n);
+                if r > from && r <= to {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The reason of an `EIO` the fence relabelled: each node in doubt in the
+/// window, with its doubt's start, the heal, when it could have resolved, and
+/// how many doubt runs it had in the window (review S4).
+fn why_in_doubt(g: &Inner, q: &Question) -> String {
+    let mut parts = Vec::new();
+    for (n, vs) in &g.views {
+        let mut points: Vec<u64> = vs
+            .iter()
+            .filter(|v| v.at > q.from_ms && v.at <= q.to_ms && v.in_doubt)
+            .map(|v| v.at)
+            .collect();
+        if in_doubt(g, q.from_ms, *n) {
+            points.insert(0, q.from_ms);
+        }
+        let Some(&last) = points.last() else {
+            continue;
+        };
+        let mut runs = usize::from(in_doubt(g, q.from_ms, *n));
+        let mut was = in_doubt(g, q.from_ms, *n);
+        for v in vs.iter().filter(|v| v.at > q.from_ms && v.at <= q.to_ms) {
+            if v.in_doubt && !was {
+                runs += 1;
+            }
+            was = v.in_doubt;
+        }
+        // How the last doubt ended inside the window, if it did (review S1):
+        // the first view after it that does not say in doubt.
+        let ended = vs
+            .iter()
+            .filter(|v| v.at > last && v.at <= q.to_ms)
+            .find(|v| !v.in_doubt);
+        let end = match ended {
+            Some(v) => format!(
+                "doubt ended at {} ms ({})",
+                v.at,
+                match v.held {
+                    Held::Lease => "resolved, kept",
+                    Held::No => "gave up or deposed",
+                    Held::LeaseLapsed => "lapsed",
+                    Held::Epoch => "epoch",
+                }
+            ),
+            None => "still in doubt at the window's end".to_string(),
+        };
+        // The doubt's last instant in the window: where its path and its
+        // allowance are read (review S1: the last view saying "in doubt"
+        // may be long before the doubt ended).
+        let at_end = ended.map_or(q.to_ms, |v| v.at.saturating_sub(1));
+        let path = if s3_up(g, at_end, *n) {
+            format!("S3 up from {} ms", s3_healed_at(g, at_end, *n))
+        } else {
+            format!("S3 cut at {at_end} ms")
+        };
+        parts.push(format!(
+            "node {n}: in doubt from {} ms, {path}, could resolve at {} ms, {end}; {runs} doubt \
+             run{} in the window",
+            doubt_since(g, at_end, *n),
+            resolvable_at(g, at_end, *n),
+            if runs == 1 { "" } else { "s" }
+        ));
+    }
+    format!(
+        "the sequencer found was a lease holder {WHY_HOLDER_IN_DOUBT}, which could not have \
+         resolved it in time (allowance {} ms: a look back-off of {} ms, a lease read, a CAS; \
+         then the ask-cycle floor of {} ms): {}",
+        doubt_allowance(g),
+        g.doubt_retry_ms,
+        g.root_floor_ms,
+        parts.join("; ")
+    )
 }
 
 /// Whether `n` holds the lease the latest body names, but not `usable()`.
@@ -1423,6 +1636,8 @@ fn change_marks(g: &Inner, from: u64, to: u64) -> Vec<u64> {
     for (_, a, b) in &g.stopped {
         marks.extend([*a, *b].into_iter().filter(inside));
     }
+    let points: Vec<u64> = std::iter::once(from).chain(marks.iter().copied()).collect();
+    marks.extend(doubt_marks(g, &points, from, to));
     marks.sort_unstable();
     marks.dedup();
     marks
@@ -2287,6 +2502,9 @@ fn runs_of(g: &Inner, q: &Question) -> Runs {
     for (_, from, to) in &g.stopped {
         marks.extend([*from, *to].into_iter().filter(|t| inside(*t)));
     }
+    // (ADR-58's in-doubt amendment: where a fenced holder becomes a root.)
+    let fenced_ends = doubt_marks(g, &marks, q.from_ms, q.to_ms.saturating_sub(1));
+    marks.extend(fenced_ends);
     marks.sort_unstable();
     marks.dedup();
     // The instants at which the root becomes due to have ended a generation
