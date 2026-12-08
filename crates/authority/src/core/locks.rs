@@ -7896,7 +7896,10 @@ impl Core {
         // A new local turn waits for an earlier turn's op in doubt until
         // the core finishes it (`finish`, `finish_in_doubt`), at most the
         // settle's own bound from the doubt: the op's attempts, then its
-        // settle, which no extension takes past `settle_cap_span`.
+        // settle, which no outwait (ADR-79, ADR-82, ADR-83) and no inbox
+        // lease-path re-arm takes past `settle_cap_span` (plus the once-only
+        // final asks); plan 43 C7b's claim for an op that met no outwait is
+        // uncapped, as before.
         let dl = self.dl_t();
         replica
             .locks()

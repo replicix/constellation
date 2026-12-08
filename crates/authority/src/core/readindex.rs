@@ -2409,14 +2409,34 @@ impl Core {
         // Plan 46 M1.2 step 13: a settle this root holds for the end of a
         // generation it outwaits says how long (relative, so no clock is
         // shared): the settling client moves its second deadline past it.
-        let outwait_ms = match self.rd.parked.get(&id) {
+        // ADR-82 (Q-ARCHIVE-HELD-WINDOW, `sticky-s4-idle+unsettled+s3ack` seed
+        // 691 at lr): a decided answer of the root's own (generation 0)
+        // parked only for its commit (`durable`: the archive, a delegate's
+        // row the log does not hold, the requester's own upload) says it
+        // holds the op, outwait 0 (unknown: each answer rolls the
+        // requester's deadline one window, capped), while this node's lease
+        // is usable for it (`commit_wait_holds_settle`). Not behind a lost
+        // chunk (ADR-58 C3/C5's labelled end), and step 13's value stays the
+        // one source for an execution parked for a settle (one entry, one
+        // outwait). A plain `Held` let the window end first while the root
+        // that held the answer was reachable.
+        let (outwait_ms, commit_hold) = match self.rd.parked.get(&id) {
             Some(Parked {
                 what: ParkedWhat::ExecuteReply { settle: true, .. },
                 ..
-            }) => self
-                .park_outwait_end(id)
-                .map(|end| (end.0 - now.wait.0).max(0) as u64),
-            _ => None,
+            }) => (
+                self.park_outwait_end(id)
+                    .map(|end| (end.0 - now.wait.0).max(0) as u64),
+                false,
+            ),
+            Some(Parked {
+                what: ParkedWhat::Reply { rid, gen: 0, .. },
+                durable: Some(_),
+                ..
+            }) if self.commit_wait_holds_settle(now) && !replica.rid_behind_lost_chunk(*rid) => {
+                (Some(0), true)
+            }
+            _ => (None, false),
         };
         // ADR-58 C3: an answer waiting for the durability of a row that the
         // ship plan holds behind a lost chunk says so. FX-3 (C5): with
@@ -2488,6 +2508,9 @@ impl Core {
         *held_timer = None;
         if let Some(req) = req.take() {
             self.stats.held_replies += 1;
+            if commit_hold {
+                self.stats.settles_held_for_commit += 1;
+            }
             out.push(Action::Send {
                 to: *to,
                 msg: PeerMsg::MutateReply {

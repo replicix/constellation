@@ -341,10 +341,11 @@ pub(crate) struct ClientOp {
     /// Plan 43 C7b: the deadline was moved once to cover this node's own
     /// claim of the lease ([`Core::on_client_deadline_timer`]).
     pub deadline_extended: bool,
-    /// ADR-79: a takeover gate's outwait moved the deadline while the op
-    /// waited on the lease, its claim extension not taken: the next firing
-    /// of the deadline takes it, whatever the phase then, capped by the
-    /// settle's cap; cleared at that firing (taken or forfeited).
+    /// ADR-79, ADR-83: an outwait moved the deadline before its plan 43 C7b
+    /// claim extension was spent (in any phase): the next firing of the
+    /// deadline takes it, whatever the phase then, while this node's claim
+    /// or its one retry is still ahead, capped by the settle's cap; cleared
+    /// at that firing (taken or forfeited).
     pub claim_owed: bool,
     /// ADR-83: an outwait has moved this settle's deadline (sticky): every
     /// claim extension from then on is capped by the settle's cap, also one
@@ -2562,15 +2563,16 @@ impl Core {
                 MutateOutcome::NotHolder { holder: 0 }
                     | MutateOutcome::Busy
                     | MutateOutcome::Held {
-                        kind: HoldKind::Gate,
+                        kind: HoldKind::Gate | HoldKind::Releasing,
                         ..
                     }
             ) {
-                // ADR-79: a takeover gate's `Held` is heard as a `Busy` is
-                // (no adoption, no hint: the rotation moves on), but its
-                // outwait holds the second deadline, capped.
+                // ADR-79, ADR-83: a takeover gate's or a releasing root's
+                // `Held` is heard as a `Busy` is (no adoption, no hint: the
+                // rotation moves on), but its outwait holds the second
+                // deadline, capped.
                 if let MutateOutcome::Held {
-                    kind: HoldKind::Gate,
+                    kind: HoldKind::Gate | HoldKind::Releasing,
                     outwait_ms: Some(d),
                     ..
                 } = &outcome
@@ -2602,6 +2604,18 @@ impl Core {
                     }
                     MutateOutcome::Held { .. } => c.ask_hint = Some(from),
                     _ => {}
+                }
+                // ADR-82: a sequencer's own `Held` that says how long it holds
+                // the op (step 13's, a commit wait's) holds the second
+                // deadline too, capped; heard, not adopted.
+                if let MutateOutcome::Held {
+                    outwait_ms: Some(d),
+                    ..
+                } = &outcome
+                {
+                    if self.settle_outwait(now, rid, *d, out) {
+                        self.stats.settles_extended_for_outwait += 1;
+                    }
                 }
                 self.note_p2p_result(now, from, true);
                 return;
@@ -2667,13 +2681,14 @@ impl Core {
                 MutateOutcome::NotHolder { .. }
                     | MutateOutcome::Busy
                     | MutateOutcome::Held {
-                        kind: HoldKind::Gate,
+                        kind: HoldKind::Gate | HoldKind::Releasing,
                         ..
                     }
             )
         {
             // (ADR-79: nor does a takeover gate's `Held`: the gated node may
-            // have been deposed without knowing it yet.)
+            // have been deposed without knowing it yet. ADR-83: nor a
+            // releasing root's: its release may land.)
             // (A late answer is old evidence of who holds the lease: not
             // cached, as a stale holder would take this node's lock renewals,
             // below.)
@@ -2708,8 +2723,15 @@ impl Core {
             ?outcome,
             "forward reply"
         );
-        if !matches!(&outcome, MutateOutcome::Held { .. }) {
-            // ADR-58 C3: only a `Held` that says so labels a settle.
+        if !matches!(
+            &outcome,
+            MutateOutcome::Held {
+                kind: HoldKind::Plain | HoldKind::Gate,
+                ..
+            }
+        ) {
+            // ADR-58 C3: only a `Held` that says so labels a settle. (ADR-83:
+            // a releasing root's `Held` stands for a `Busy` here too.)
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.unsay_mine();
                 if c.settle {
@@ -2968,13 +2990,31 @@ impl Core {
                     c.held_by = Some((from, 0));
                 }
             }
+            // ADR-83: a releasing root's `Held` moves the settle's second
+            // deadline by its outwait (capped) and is otherwise the `Busy` it
+            // replaces: an attempt spent, then the lease path, where a release
+            // that has landed is claimed (`flex-tight-late-applied` seed 1159:
+            // held in `Backoff` without spending, the settle kept asking the
+            // released node). No label, no holder named, no durability grace.
+            MutateOutcome::Held {
+                kind: HoldKind::Releasing,
+                outwait_ms,
+                ..
+            } => {
+                if let Some(d) = outwait_ms {
+                    if self.settle_outwait(now, rid, d, out) {
+                        self.stats.settles_extended_for_outwait += 1;
+                    }
+                }
+                self.retry_or_lease(now, rid, replica, out)
+            }
             MutateOutcome::Held {
                 retry_ms,
                 outwait_ms,
                 lost_chunk,
                 releasing,
                 yours,
-                kind: _,
+                kind: HoldKind::Plain | HoldKind::Gate,
             } => {
                 // The last `Held`'s word on whose the op is
                 // (`MutateOutcome::Held::yours`).
@@ -3689,14 +3729,22 @@ impl Core {
         }
         if from_inbox {
             // The inbox wait had its own deadline; the lease path gets
-            // the ordinary one from here.
+            // the ordinary one from here. A settle's is clamped to its
+            // settle cap (ADR-83): an outwait never moves an armed deadline
+            // earlier, so an unclamped one here (`now + client_deadline`,
+            // 120 s at the defaults against a 69.5 s cap span) would be kept
+            // past the cap, and recorded so that later moves compare with it.
             self.cancel_timer(old_deadline, out);
-            let deadline = self.set_timer_wait(
-                now.wait.plus(self.dl_t().client_deadline),
-                Timer::ClientDeadline(rid),
-                out,
-            );
-            self.clients.get_mut(&rid).expect("present").deadline = deadline;
+            let ordinary = now.wait.plus(self.dl_t().client_deadline);
+            let c = self.clients.get(&rid).expect("present");
+            let settle_cap = (c.settle && c.settle_cap > WaitMs(0)).then_some(c.settle_cap);
+            let at = settle_cap.map_or(ordinary, |cap| ordinary.min(cap).max(c.settle_until));
+            let deadline = self.set_timer_wait(at, Timer::ClientDeadline(rid), out);
+            let c = self.clients.get_mut(&rid).expect("present");
+            c.deadline = deadline;
+            if settle_cap.is_some() {
+                c.settle_until = at;
+            }
         }
         self.enqueue_job(
             now,
@@ -5461,32 +5509,50 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        // ADR-79: a claim a gate's outwait owed to this deadline (it moved
-        // the deadline while the op waited on the lease) is taken whatever
-        // the phase now, and, waiting or not, never past the settle's cap.
-        let (take, capped) = self.clients.get(&rid).map_or((false, None), |c| {
+        // ADR-79, ADR-83: a claim an outwait owed to this deadline (it moved
+        // the deadline before the one-shot was spent, in any phase) is
+        // judged here, with the lease as this node sees it now, whatever the
+        // phase: taken while the claim or its one retry is still ahead. An op
+        // that met no outwait keeps plan 43 C7b exactly (waiting on the lease,
+        // the claim itself ahead). Every claim after an outwait (`outwaited`)
+        // is capped by the settle's cap, also one taken after an owed claim
+        // was forfeited.
+        let (take, owed, capped) = self.clients.get(&rid).map_or((false, false, None), |c| {
             let waiting = matches!(c.phase, Phase::WaitingLease | Phase::AcquireRetry);
             let take = (waiting || c.claim_owed) && !c.deadline_extended;
-            (take, c.claim_owed.then_some(c.settle_cap))
+            (take, c.claim_owed, c.outwaited.then_some(c.settle_cap))
         });
         if take {
-            if let Some(due) = self
-                .lease
-                .claim_due(&self.cfg)
-                .filter(|due| *due > now.wait)
-            {
+            let due = self.lease.claim_due(&self.cfg);
+            tracing::debug!(
+                node = self.cfg.node_id,
+                ?rid,
+                owed,
+                ?capped,
+                now = ?now.wait,
+                ?due,
+                "deadline: judging the claim extension"
+            );
+            if let Some(due) = due {
                 let claim = due.plus(self.cfg.acquire_retry_max_ms);
+                let ahead = if owed {
+                    claim > now.wait
+                } else {
+                    due > now.wait
+                };
                 let until = capped.map_or(claim, |cap| claim.min(cap));
                 // (A claim the cap leaves no room for moves nothing.)
-                if until > now.wait {
+                if ahead && until > now.wait {
                     let timer = self.set_timer_wait(until, Timer::ClientDeadline(rid), out);
                     let c = self.clients.get_mut(&rid).expect("present");
                     c.deadline = timer;
                     c.deadline_extended = true;
+                    c.claim_owed = false;
                     if capped.is_some() {
                         // (Recorded, so a later move only lengthens it.)
                         c.settle_until = until;
-                        c.claim_owed = false;
+                    }
+                    if owed {
                         self.stats.gate_outwait_claims_kept += 1;
                     }
                     self.stats.client_deadlines_extended += 1;
@@ -6396,17 +6462,20 @@ impl Core {
             && self.settled_outcome(rid, replica).is_none()
     }
 
-    /// Plan 46 M1.2 step 13, ADR-79: a sequencer (or a takeover gate) holds
-    /// this settle for `d` ms more: its second deadline moves to `now + d +
-    /// w`, never earlier and never past its settle cap. Whether it moved.
+    /// Plan 46 M1.2 step 13, ADR-79, ADR-82, ADR-83: a sequencer (or a
+    /// takeover gate, or a releasing root) holds this settle for `d` ms more:
+    /// its second deadline moves to `now + d + w`, never earlier and never
+    /// past its settle cap. Whether it moved.
     ///
-    /// A settle waiting on the lease (`WaitingLease`, `AcquireRetry`) whose
-    /// deadline has not had its one-shot claim extension
-    /// (`on_client_deadline_timer`: to this node's claim of the lease and one
-    /// acquire retry) keeps it: the later of the two now, if this node can
-    /// claim later than the hold ends; else owed to the moved deadline
-    /// (`claim_owed`), which may fire after the wait has ended, where the
-    /// extension would not apply (`flex-tight+unsettled` seed 707 and
+    /// The move never spends the deadline's one-shot claim extension (plan
+    /// 43 C7b, `on_client_deadline_timer`: this node's claim of the lease and
+    /// one acquire retry): if it is not spent, the moved deadline owes it
+    /// (`claim_owed`), in any phase, and its firing judges it with the lease
+    /// as this node sees it then. Judged at the move, the one-shot was lost
+    /// to a lease read renewed later (`sticky-s4-idle+unsettled` seed 1606
+    /// at lr) or to a reply heard outside the lease wait (seed 1760 of the
+    /// `s3ack` cell), and a moved deadline that fired after the wait ended
+    /// lost it too (`flex-tight+unsettled` seed 707,
     /// `flex-tight-late-applied-shortcut+unsettled` seed 700 at lr).
     fn settle_outwait(&mut self, now: Now, rid: Rid, d: u64, out: &mut Vec<Action>) -> bool {
         let window = self.dl_t().settle_window;
@@ -6418,27 +6487,28 @@ impl Core {
             return false;
         };
         let cap = c.settle_cap;
-        let waiting =
-            matches!(c.phase, Phase::WaitingLease | Phase::AcquireRetry) && !c.deadline_extended;
         let held = now.wait.plus(d).plus(window).min(cap);
-        // The claim this node can make now, if it ends later than the hold:
-        // taken at once (the one-shot extension is spent).
-        let claim = waiting
+        // The claim this node can make now, if the one-shot is not spent:
+        // the move goes at least that far at once (as ADR-79 did), without
+        // spending it (`flex-tight-late-applied-shortcut+unsettled` seed 700
+        // and the `s3ack` cell's seed 1760 at lr: the lease is seen released
+        // or fenced by the time the moved deadline fires, and a claim judged
+        // only there was lost).
+        let claim = (!c.deadline_extended)
             .then(|| self.lease.claim_due(&self.cfg))
             .flatten()
             .filter(|due| *due > now.wait)
-            .map(|due| due.plus(self.cfg.acquire_retry_max_ms).min(cap))
-            .filter(|at| *at > held);
-        if !self.extend_settle_deadline(rid, claim.unwrap_or(held), None, out) {
+            .map(|due| due.plus(self.cfg.acquire_retry_max_ms).min(cap));
+        let to = claim.map_or(held, |at| at.max(held));
+        if !self.extend_settle_deadline(rid, to, None, out) {
             return false;
         }
+        if claim.is_some_and(|at| at > held) {
+            self.stats.gate_outwait_claims_kept += 1;
+        }
         if let Some(c) = self.clients.get_mut(&rid) {
-            if claim.is_some() {
-                c.deadline_extended = true;
-                c.claim_owed = false;
-                self.stats.client_deadlines_extended += 1;
-                self.stats.gate_outwait_claims_kept += 1;
-            } else if waiting {
+            c.outwaited = true;
+            if !c.deadline_extended {
                 c.claim_owed = true;
             }
         }
@@ -6447,8 +6517,8 @@ impl Core {
 
     /// Move a settle's second deadline to `at` (the wait clock): cancels the
     /// armed one and records the new one in `settle_until`. `false` (nothing changed) if the op is
-    /// gone or `at` is not later than the deadline in force: a deadline is
-    /// never shortened.
+    /// gone or `at` is not later than the deadline in force (the later of
+    /// `settle_until` and the armed timer): a deadline is never shortened.
     ///
     /// `fired`: the deadline in force has just fired (at that reading of
     /// the wait clock), so the new one only has to lie after that; `None`:
@@ -6463,7 +6533,20 @@ impl Core {
         let Some(c) = self.clients.get(&rid) else {
             return false;
         };
-        if at <= fired.unwrap_or(c.settle_until) {
+        // The deadline in force is the armed timer's too, not only the
+        // recorded `settle_until`: a settle sent down the lease path from the
+        // inbox gets the ordinary deadline there (`lease_path`'s
+        // `from_inbox`), which `settle_until` does not record, and an
+        // outwait moved that deadline earlier (`sticky-s4-idle+unsettled`
+        // seed 1606 at lr: armed for 29.8 s, moved to 24.8 s by a releasing
+        // root's `Held`, an unsettled `EIO` there).
+        let armed = match self.timer_at(c.deadline) {
+            Some(super::TimerAt::Wait(w)) => w,
+            // (A client deadline is armed on the wait clock; anything else
+            // leaves the recorded one.)
+            Some(super::TimerAt::Honour(_)) | None => c.settle_until,
+        };
+        if at <= fired.unwrap_or(c.settle_until.max(armed)) {
             return false;
         }
         let old = c.deadline;
@@ -6527,7 +6610,16 @@ impl Core {
         // (A holder's `Held` is its parked answer, waiting for the archive:
         // alive and undecided as well; its other answers say nothing of the
         // root.)
-        if holder == Some(from) && !matches!(outcome, MutateOutcome::Held { .. }) {
+        // (ADR-83: a releasing root's `Held` counts as the `Busy` it replaces.)
+        if holder == Some(from)
+            && !matches!(
+                outcome,
+                MutateOutcome::Held {
+                    kind: HoldKind::Plain | HoldKind::Gate,
+                    ..
+                }
+            )
+        {
             return;
         }
         if let Some(c) = self.clients.get_mut(&rid) {

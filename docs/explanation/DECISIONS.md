@@ -8070,7 +8070,8 @@ journals nothing for such a settle, and no row landed late.
 **Decision**:
 
 - The gate answers such a settle `Held` with its outwait (`MutateOutcome::
-  gate_held`, `Held { gate: true, outwait_ms: Some(left) }`, `left` = what is
+  gate_held`, `Held { gate: true, outwait_ms: Some(left) }`, now
+  `kind: Gate` (ADR-83), `left` = what is
   left of the quarantine, 0 once it has passed or while the marker, tail or
   drain run: an estimate). The plan's own hold (`GateSettle::Held`, the
   gate's journal work not done) carries it too. The recall, re-adoption and
@@ -8088,8 +8089,14 @@ journals nothing for such a settle, and no row landed late.
   usually is the root: the requester's lock renewals then keep going to the
   holder it had cached.
   Other `Held` answers with an outwait (step 13's) heard by a probe are
-  unchanged.
-- A settle waiting on the lease (`WaitingLease`, `AcquireRetry`) whose
+  unchanged. (Amended by
+  [ADR-82](#adr-82-a-roots-decided-answer-waiting-only-for-its-commit-holds-a-settle-capped):
+  a probe applies those outwaits too.)
+- (Amended by
+  [ADR-83](#adr-83-a-releasing-root-holds-a-settles-deadline-and-is-otherwise-its-busy)'s
+  claim rule: an outwait no longer takes or spends the claim; it owes it in
+  any phase and the firing judges it. The text below is the original rule.)
+  A settle waiting on the lease (`WaitingLease`, `AcquireRetry`) whose
   deadline has not had its one-shot claim extension (plan 43 C7b,
   `on_client_deadline_timer`: this node's claim of the lease plus one acquire
   retry) keeps it when a gate's outwait moves the deadline: the later of the
@@ -8180,7 +8187,8 @@ hold is capped, unlike ADR-77's.
 - *An archive-wait `Held`* (seed 691 of
   `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` at lr): the gate refused
   the rid at once, but under `ack=s3` its answer waits for the archive and is
-  a plain `Held` past the window.
+  a plain `Held` past the window. Closed by
+  [ADR-82](#adr-82-a-roots-decided-answer-waiting-only-for-its-commit-holds-a-settle-capped).
 - *Flex continuation epochs* (the `flex-tight*` configurations at lr): a
   gated requester whose own-gate hold outlasts the window ADR-58 C2 excuses
   for a settle that asked in a frozen epoch, and stops while its gate stands
@@ -8191,7 +8199,8 @@ hold is capped, unlike ADR-77's.
   cure 309 but undo the own-gate hold for the designated cell's own settles,
   which carry the same mark.
 - *A releasing root's `Busy`* (seed 917 of the `ack=local` sticky cell at lr):
-  excluded on purpose.
+  excluded on purpose. Closed by
+  [ADR-83](#adr-83-a-releasing-root-holds-a-settles-deadline-and-is-otherwise-its-busy).
 
 **Numbers**: the 2,000-seed figures above (29 failures) are main's. The
 prototype (no fence-only or expiry guard, no shared helper, no probe arm, the
@@ -8203,7 +8212,7 @@ See: `crates/authority/src/core/holder.rs` (`gate_settle_outwait`,
 `on_forward`'s fenced branch, `GateSettle::Held`),
 `crates/authority/src/core/client.rs` (`settle_outwait`, the probe arm, the
 own-gate rule in `client_deadline_until`), `crates/meta/src/mutate.rs`
-(`MutateOutcome::Held::gate`), `crates/authority/src/core/gbusy_tests.rs`.
+(`MutateOutcome::Held::gate`, now `kind: Gate`), `crates/authority/src/core/gbusy_tests.rs`.
 
 ## ADR-80: A settle takes over only a withdrawal tombstone that is in flight
 
@@ -8315,3 +8324,156 @@ the `flex-tight` cells (the watch reads each store after each step).
 See: `crates/authority/tests/sim/check.rs` (`no_late_execution`),
 `crates/authority/tests/sim/oracle.rs` (`EioWatch`, `holds_run`,
 `holds_copy`, `eio_watch_start`, `eio_note_store`, `end_of_run`).
+
+## ADR-82: A root's decided answer waiting only for its commit holds a settle, capped
+
+**Status**: decided 2026-12-08 (`Q-ARCHIVE-HELD-WINDOW`, seed 691 of
+`sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` at lr; reviewed). A
+product change, both ack modes. Closes the "archive-wait `Held`" item of
+[ADR-79](#adr-79-a-takeover-gate-holds-a-settle-it-cannot-answer-yet).
+
+**Context**: a root answers a peer's settle from its dedup or with its
+refusal, and that answer waits for its commit (`durable`): under `ack=s3` the
+archive. Meanwhile the requester hears `Held` every hold interval with no
+outwait, which keeps it asking the same node (no attempt spent) but does not
+move its second deadline, so a commit wait longer than the settle window ends
+in an unsettled `EIO` while the root that holds the decided answer is
+reachable (I4). In seed 691 root 3, in its takeover gate, refused the rid at
+21,822 ms; a job round stalled 1.75 s on slow lease reads and nothing
+shipped; the window ended at 24,811 ms. ADR-77's hold did not apply (no
+forward routed by a generation). Availability only.
+
+**Decision**:
+
+- A decided answer of the root's own (generation 0) parked for its commit
+  (`ParkedWhat::Reply` with `durable`) answers `Held` with an outwait of 0
+  (unknown: each answer rolls the requester's second deadline one window,
+  never earlier, never past the settle cap, `settle_outwait`).
+- Only while this node's lease is usable for it
+  (`Core::commit_wait_holds_settle`): a held lease inside its term
+  (`holds_unexpired`: not lost, no epoch hold), not releasing (a releasing
+  root answers new asks with ADR-83's hold, which sends the requester on to
+  the lease path; a commit wait would keep it asking here), and not a
+  fence-only gate (it never ships: the park could only end with the term). A
+  pending or shippable takeover gate is included (691 is one).
+- Not for a row behind a lost chunk (ADR-58 C3/C5's labelled end), and step
+  13's outwait stays the one value for an execution parked for a settle.
+- The requester applies an outwait only to a settle; non-settle forwards are
+  unchanged. ADR-78's tick probe now applies a sequencer's own outwait too
+  (heard, not adopted; `ask_hint` as before).
+- `durable` is wider than the archive: a dedup answer resting on a
+  delegate's row the log does not hold yet, an earlier tenure's row
+  (`unsettled_hold_of`), and the requester's own chunk upload. The hold
+  applies to all of them: the answer is decided in each.
+- Counted per reply: `settles_held_for_commit`.
+
+**Bound**: every move this hold makes is capped by the settle cap
+(`2w + H + T + max(2F, seal) + drt`: 69.5 s at the defaults, 14.9 s in the
+sim); the settle then ends there plus one forward timeout on the lease path.
+A deadline armed later by another rule (plan 43 C7b's claim for an op that
+met no outwait) is kept, never pulled back (ADR-83's never-shorten rule). The
+requester stays in `Backoff` on this root and spends nothing (as before), so
+a root that is deposed without knowing it holds the settle at most to the end
+of its own term; under an S3 outage the root can neither archive nor renew,
+so the hold also ends within one lease term, and the settle then ends at its
+window as before.
+
+**Integrity**: none. The answer is decided and journaled; the hold runs and
+journals nothing, and only makes the unsettled `EIO` later (never earlier).
+ADR-77's uncapped hold, where it applies, is unchanged (`settle_outwait`
+never shortens a deadline).
+
+**Consequences**: a settle may now wait up to the settle cap (69.5 s instead
+of the 30 s window) for a slow archive, a delegate's stream or its own
+upload, while the root's lease is usable; the FUSE request is held that long.
+
+**Not covered**: a delegate's commit wait (`gen != 0`); the root's own settle
+parked for its commit (`ParkedWhat::Finish`); `gate_settles_held_executed`
+(ADR-79 S7).
+
+See: `crates/authority/src/core/readindex.rs` (`on_held_reply_timer`),
+`crates/authority/src/core/holder.rs` (`commit_wait_holds_settle`),
+`crates/authority/src/core/client.rs` (the probe arm),
+`crates/authority/src/core/avail2_tests.rs`.
+
+## ADR-83: A releasing root holds a settle's deadline and is otherwise its Busy
+
+**Status**: decided 2026-12-08 (`Q-RELEASING-BUSY`, seed 917 of
+`sticky-s4-idle+unsettled+part2-1_4000_12000` at lr; reviewed). A product
+change, both ack modes. Closes the "releasing root's `Busy`" item of
+[ADR-79](#adr-79-a-takeover-gate-holds-a-settle-it-cannot-answer-yet) and
+amends its claim rule.
+
+**Context**: a root whose lease release is in its final section
+(`releasing`: the release CAS and its re-read) answers every forward `Busy`.
+In seed 917 root 2's idle release ran from 32,180 to 34,178 ms under slow
+lease reads; node 3's settle spent its attempts on `Busy`, its tick probes
+heard `Busy`, and its window ended (EIO at 35,632 ms) while root 2 was a
+sequencer until 34,274. Availability only.
+
+**Decision**:
+
+- A releasing root (`Core::releasing_holds_settle`: a held lease inside its
+  term) answers a peer's settle (`req != 0`) `Held` of the releasing kind
+  (`HoldKind::Releasing`, outwait 0). Non-settle forwards stay `Busy`; the
+  recall, re-adoption and release-in-doubt holds come first, unchanged.
+- The requester moves its second deadline by it (`settle_outwait`, capped)
+  and otherwise treats it exactly as the `Busy` it replaces: an attempt
+  spent (`retry_or_lease`), then the lease path, where a release that has
+  landed is claimed; no holder named, no `held_by`, no lost-chunk label, no
+  durability grace (FX-3 (c)), and ADR-77's `note_undecided` hears it as a
+  `Busy`. ADR-78's tick hears it as a gate's `Held`.
+- `Held::gate` became `Held::kind` (`Plain`, `Gate`, `Releasing`); no wire
+  compatibility is kept.
+- **The claim rule** (amends ADR-79): an outwait never spends plan 43 C7b's
+  one-shot claim extension. It moves the deadline to `now + d + w` (capped)
+  only; if the one-shot is not spent, the moved deadline owes it
+  (`claim_owed`) in any phase, and the op is marked `outwaited` (sticky). At
+  a firing an owed claim is judged with the lease as this node sees it then:
+  taken while `claim_due + acquire_retry_max_ms` is still ahead; an op that
+  met no outwait keeps C7b exactly (waiting on the lease, `claim_due` ahead,
+  uncapped). Every claim after an outwait is capped by the settle cap, also
+  one taken at a later firing after an owed claim was forfeited. The move
+  itself still goes at once to the claim seen then, when that is later than
+  the hold, without spending the one-shot (as ADR-79 did): judged only at
+  the firing, the claim was lost where the lease is seen released or fenced
+  by then (`flex-tight-late-applied-shortcut+unsettled` seed 700 and the
+  `s3ack` sticky cell's seed 1760 at lr). With a renewed lease observation
+  the firing's claim can be later still.
+- **Never shorten** (amends every outwait: step 13, ADR-79, ADR-82, this
+  ADR, and FX-3 (c)'s move): `extend_settle_deadline` compares a new
+  deadline with the later of `settle_until` and the armed timer, so no move
+  makes a deadline earlier. A settle sent down the lease path from the inbox
+  is re-armed there with the ordinary deadline, which `settle_until` did not
+  record; the first releasing `Held` moved it earlier and the settle ended
+  in doubt (seed 1606 of `sticky-s4-idle+unsettled+part2-1_4000_12000` at lr:
+  armed for 29.8 s, moved to 24.8 s; main answers it at 27.8 s). That re-arm
+  is now clamped to the settle cap for a settle (and recorded in
+  `settle_until`), so the rule keeps no deadline past the cap that an
+  outwait could have pulled back.
+- Counted per reply: `settles_held_releasing`; claims taken by an owed
+  firing: `gate_outwait_claims_kept`.
+
+**Bound**: every move an outwait makes, and every claim after one, is
+capped by the settle cap; the settle ends there plus one forward timeout, as
+ADR-79. Kept beyond it only what is armed past the cap by a rule that makes
+no outwait: plan 43 C7b's uncapped claim for an op that met no outwait (as
+on main). The inbox's lease-path re-arm is clamped to the cap for a settle.
+The lock doubt hold's sizing (attempts + `settle_cap_span`) therefore holds
+for every settle an outwait or the inbox re-arm touched; C7b's own case is
+unchanged from main. The releasing node is asked again at the tick;
+`holds_unexpired` ends the hold within one term if the release never
+resolves.
+
+**Integrity**: none. A releasing root executes and journals nothing for the
+settle, before (`Busy`) and now (`Held`), and does not touch the release.
+
+**Not covered**: the release in doubt (`release_unresolved`) keeps its plain
+`Held` (follow-up `Q-RELEASE-UNRESOLVED-HELD`: in the prototype holding those
+settles halved the `flex-tight*` lr failures, with its own fix-only class);
+the root's own settle while releasing.
+
+See: `crates/authority/src/core/holder.rs` (`releasing_holds_settle`, the
+fenced branch), `crates/authority/src/core/client.rs` (`settle_outwait`,
+`on_client_deadline_timer`, the releasing arm), `crates/meta/src/mutate.rs`
+(`HoldKind`), `crates/authority/src/core/avail2_tests.rs`.

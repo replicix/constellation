@@ -733,6 +733,19 @@ impl Core {
                 // (`delegated-designated+unsettled+s3ack` seeds 1808, 644).
                 self.stats.gate_settles_held_outwait += 1;
                 MutateOutcome::gate_held(self.cfg.recall_hold_ms.max(50), left)
+            } else if settle && req != OpId(0) && self.releasing_holds_settle(now) {
+                // ADR-83 (Q-RELEASING-BUSY, `sticky-s4-idle+unsettled` seed
+                // 917 at lr): a root whose release is in its final section
+                // (the CAS and its re-read under slow lease reads) answered a
+                // settle `Busy` for the whole release, and the settle's window
+                // ended first. It now moves the settle's deadline (outwait 0,
+                // capped); the requester still counts it as a `Busy`.
+                if self.owed_settles.contains_key(&rid) {
+                    // The hold did not keep the root open for this settle.
+                    self.stats.cut_settles_busy_releasing += 1;
+                }
+                self.stats.settles_held_releasing += 1;
+                MutateOutcome::releasing_held(self.cfg.recall_hold_ms.max(50))
             } else {
                 if settle && self.lease.releasing && self.owed_settles.contains_key(&rid) {
                     // The hold did not keep the root open for this settle.
@@ -2277,6 +2290,38 @@ impl Core {
             .since(now.wait)
             .max(0);
         Some(u64::try_from(left).expect("clamped at 0"))
+    }
+
+    /// ADR-83: whether this node, releasing its lease (the release's final
+    /// section: the CAS, its re-read), holds a peer's settle (`Held` with an
+    /// outwait of 0, of the releasing kind) instead of answering `Busy`: it
+    /// holds the lease and its term has not run out (`holds_unexpired`: not
+    /// lost, no epoch hold). A release in doubt (`release_unresolved`) keeps
+    /// its own plain `Held`, which comes first (not this rule).
+    pub(crate) fn releasing_holds_settle(&self, now: Now) -> bool {
+        self.lease.releasing
+            && self.lease.held.is_some()
+            && self.lease.holds_unexpired(now, &self.cfg)
+    }
+
+    /// ADR-82: whether a decided answer parked here only for its commit (its
+    /// durability wait: the archive, a delegate's row the log does not hold
+    /// yet, the requester's own upload) tells a settling requester to hold
+    /// its deadline (`Held` with an outwait of 0). Only while this node's
+    /// lease is usable for it: held and inside its term (`holds_unexpired`:
+    /// not lost, no epoch hold), not releasing (a releasing root answers new
+    /// asks with ADR-83's hold, which sends the requester on to the lease
+    /// path; a parked commit wait would keep it asking here), and not a
+    /// fence-only gate (it never ships: the park could only end with the
+    /// term). A pending or shippable takeover gate is included: its refusal
+    /// of a settle is parked for its commit (`sticky-s4-idle+unsettled+s3ack`
+    /// seed 691 at lr). Under an S3 outage the root can neither archive nor
+    /// renew, so this ends within one lease term.
+    pub(crate) fn commit_wait_holds_settle(&self, now: Now) -> bool {
+        self.lease.held.is_some()
+            && !self.lease.releasing
+            && self.lease.holds_unexpired(now, &self.cfg)
+            && !self.lease.gate.as_ref().is_some_and(|g| g.fence_only)
     }
 
     /// Plan 46 M0.3 (S1): what this node's takeover gate does with a settle
