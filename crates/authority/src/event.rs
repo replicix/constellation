@@ -1737,6 +1737,14 @@ pub struct LockRenewEntry {
     /// only where it can prove no conflicting grant was issued since
     /// (`LockTables::admit_late`), never as a reclaim.
     pub late: bool,
+    /// ADR-86: a **rotation**: a tagged op of this node under the grant
+    /// ended in doubt, and the owner is asked to re-affirm the grant under
+    /// a new id (minted over its record, so the old id is dead at the owner
+    /// from then on) and to answer with it; the node goes on under the new
+    /// id as for any renewal answered under a newer one. An owner that
+    /// cannot mint now (recalled, a grace, a tenure floor not ready)
+    /// renews it as usual and the node asks again at its next tick.
+    pub rotate: bool,
 }
 
 /// Plan 43 C7-F F-c: the identity of a lease body as a final mirror and a

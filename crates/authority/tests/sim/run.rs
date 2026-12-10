@@ -1691,6 +1691,18 @@ pub struct Report {
     /// positions that waited for a tagged write in its transaction
     /// (`LockStats`, summed over the nodes' last incarnations).
     pub token_rejections_at_write: u64,
+    /// ADR-86 (reporting): `LockStats::doubt_hold_lapsed_turns`
+    /// summed over the nodes alive at the end.
+    pub doubt_hold_lapsed_turns: u64,
+    /// ADR-86: meta lock counters summed over the nodes alive at the end:
+    /// new owners gated by a doubt, ops of fenced owners, lapse parks
+    /// refused (a taint), doubts evicted from the bounded memory.
+    pub doubt_gate_waits: u64,
+    pub coholder_gate_waits: u64,
+    pub coholder_gate_wait_ms_max: u64,
+    pub owner_fenced_ops: u64,
+    pub lapse_parks_refused: u64,
+    pub doubts_evicted: u64,
     pub settle_waits: u64,
     /// Plan 43 C7b: tokens judged exactly (the grant's record live here) and
     /// by their window alone, by path (`TokenPath`: p2p, local, inbox,
@@ -6667,7 +6679,13 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         locks: Arc::new(super::locks::LockGhost::new(seed)),
     });
     cluster.locks.set_strict_turns(cfg.strict_lock_turns);
-    cluster.locks.set_write_wait_ms(cfg.lock_write_wait_ms);
+    // ADR-86 (reporting): an early engine give-up (interrupt,
+    // soft timeout) as production's, by env for a sweep arm.
+    let write_wait = std::env::var("AUTHORITY_SIM_LOCK_WRITE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(cfg.lock_write_wait_ms);
+    cluster.locks.set_write_wait_ms(write_wait);
     for ((a, b), ms) in &cfg.rtts {
         bus.set_rtt(*a, *b, *ms);
     }
@@ -7689,6 +7707,15 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         report.fast_answered += load(&n.shared.fast_answered);
         let ls = n.meta.locks().stats();
         report.token_rejections_at_write += ls.token_rejections_at_write;
+        report.doubt_hold_lapsed_turns += ls.doubt_hold_lapsed_turns;
+        report.doubt_gate_waits += ls.doubt_gate_waits;
+        report.coholder_gate_waits += ls.coholder_gate_waits;
+        report.coholder_gate_wait_ms_max = report
+            .coholder_gate_wait_ms_max
+            .max(ls.coholder_gate_wait_ms_max);
+        report.owner_fenced_ops += ls.owner_fenced_ops;
+        report.lapse_parks_refused += ls.lapse_parks_refused;
+        report.doubts_evicted += ls.doubts_evicted;
         report.settle_waits += ls.settle_waits;
         for i in 0..4 {
             report.tokens_judged_exact[i] += ls.tokens_judged_exact[i];

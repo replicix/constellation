@@ -2553,6 +2553,46 @@ pub struct Stats {
     /// doubt hold is sized by that span. Reporting only.
     pub settles_past_cap_span: u64,
     pub lock_settles_past_cap_span: u64,
+    /// ADR-86 (reporting): own tagged client
+    /// ops the core finished after their lock doubt hold had ended (and
+    /// the largest lapse, ms; of those, settles whose withdrawal gave up),
+    /// tagged settles whose withdrawal gave up, and tagged settles that
+    /// began more than 50 ms past `submit + attempts` (the largest, ms).
+    pub lock_finish_past_hold: u64,
+    pub lock_finish_past_hold_ms_max: u64,
+    pub lock_finish_past_hold_withdraw_failed: u64,
+    pub lock_settle_withdraw_failed: u64,
+    pub lock_settle_late_start: u64,
+    pub lock_settle_late_start_ms_max: u64,
+    /// ADR-86: rotations of a lock grant after a tagged op ended in doubt:
+    /// grants marked at the finish, rotation renewals sent (retries
+    /// included), re-affirmations minted as an owner, rotations the owner
+    /// put off (recalled, a grace, no tenure floor yet: asked again), done
+    /// (the grant held under a newer id, or gone), the longest from the
+    /// finish to done (ms, wait clock), and own tagged ops held in the core
+    /// while a rotation was outstanding.
+    pub lock_rotations_wanted: u64,
+    pub lock_rotations_sent: u64,
+    pub lock_rotations_served: u64,
+    pub lock_rotations_deferred: u64,
+    pub lock_rotations_done: u64,
+    pub lock_rotation_pending_ms_max: u64,
+    pub lock_rotation_deferred_ops: u64,
+    /// ADR-86: the most own tagged ops registered with the lock table that
+    /// the core no longer had, at the end of a step (must stay 0).
+    pub lock_holds_orphaned_max: u64,
+    /// ADR-86: rotations whose grant left this node unrotated (released,
+    /// dropped, lapsed; its gates then stand on a timer), and the oldest
+    /// rotation still pending at a tick (ms, wait clock).
+    pub lock_rotations_abandoned: u64,
+    /// ADR-86: rotations minted for a recalled grant (kept recalled).
+    pub lock_rotations_recalled: u64,
+    /// ADR-86: grants a restarted core rotates for its predecessor's ops.
+    pub lock_rotations_restart: u64,
+    /// ADR-86: rotation requests naming an id the record no longer has (a
+    /// duplicate or re-sent one): answered with the record's id, unminted.
+    pub lock_rotations_stale: u64,
+    pub lock_rotation_open_ms_max: u64,
     /// Settles that ended in doubt at or after their settle cap at the
     /// general second-deadline exit (the limit ADR-79 leaves: a gate that
     /// outlasts the cap); the lost-chunk and withdraw-gave-up exits are not
@@ -4067,7 +4107,7 @@ impl Core {
         self.floor_start(now, replica);
         self.read_start(now, replica, out);
         self.deleg_restart_start(now, replica, out);
-        self.locks_start(now, replica);
+        self.locks_start(now, replica, out);
         self.backup_start(now, replica, out);
         self.drop_plans_start(now, replica, out);
         self.promise_start(now, replica, out);
@@ -4110,7 +4150,45 @@ impl Core {
                 "{missed} journal row(s) written by the core without a class of its own"
             );
         }
+        let orphans = self.lock_holds_orphans(replica);
+        if !orphans.is_empty() {
+            let orphaned = orphans.len() as u64;
+            self.stats.lock_holds_orphaned_max = self.stats.lock_holds_orphaned_max.max(orphaned);
+            // Counted, then ended: an orphan would hold new owners for good.
+            for rid in orphans {
+                replica.locks().end_hold(rid);
+            }
+            debug_assert!(
+                false,
+                "ADR-86: {orphaned} own tagged op(s) registered with the lock table that the \
+                 core no longer has (a removal site that skipped `end_lock_hold`)"
+            );
+        }
         out
+    }
+
+    /// ADR-86: own tagged ops of this incarnation the lock table holds as
+    /// the core's that the core no longer has: each would hold new owners
+    /// back for good. 0 unless a removal site skipped `end_lock_hold` (the
+    /// simulation reports the maximum; a debug assertion at every step). An
+    /// earlier incarnation's are forgotten at `locks_start`
+    /// (`LockTables::restart_ops`).
+    pub fn lock_holds_orphaned(&self, replica: &dyn Replica) -> usize {
+        self.lock_holds_orphans(replica).len()
+    }
+
+    fn lock_holds_orphans(&self, replica: &dyn Replica) -> Vec<constellation_meta::Rid> {
+        replica
+            .locks()
+            .registered_ops()
+            .into_iter()
+            .filter(|rid| {
+                rid.node == self.cfg.node_id
+                    && rid.incarnation == self.cfg.incarnation
+                    && !self.clients.contains_key(rid)
+                    && !self.lk.rotation_deferred.iter().any(|d| d.rid == *rid)
+            })
+            .collect()
     }
 
     /// ADR-76: every `MutateReply` this step sends carries this node's

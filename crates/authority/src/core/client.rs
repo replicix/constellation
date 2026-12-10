@@ -1116,6 +1116,14 @@ impl Core {
         // an older incarnation, an evicted rid, a fast-path in-doubt op):
         // the fail-safe reading is "was in an inbox".
         let inbox_ever = was_in_inbox || !inbox_keys.is_empty() || touched_gen == TOUCHED_UNKNOWN;
+        // ADR-86: the lock table learns that the core has this own tagged op
+        // (the same predicate as `end_lock_hold`, which unregisters it): a
+        // doubt noted for it holds new owners back until the core is done.
+        if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
+            replica
+                .locks()
+                .register_op(rid, keys.inos.iter().copied().collect(), &tag);
+        }
         self.next_client_order += 1;
         self.clients.insert(
             rid,
@@ -1359,7 +1367,7 @@ impl Core {
 
     /// An op finished: release the gated ops it was holding back, in
     /// submission order.
-    fn release_gated(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+    pub(crate) fn release_gated(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         let mut ready: Vec<(u64, Rid)> = self
             .clients
             .iter()
@@ -1367,6 +1375,7 @@ impl Core {
             .map(|(rid, c)| (c.order, *rid))
             .collect();
         ready.sort_unstable();
+        let mut held_any = false;
         for (_, rid) in ready {
             // `finish` below re-enters this method for the ops still
             // gated at that point, so an op later in `ready` may already
@@ -1380,6 +1389,27 @@ impl Core {
             if c.phase != Phase::Gated || self.gated(rid) {
                 continue;
             }
+            // ADR-86 (model test): an own tagged op held at the gate behind
+            // the very op that just ended in doubt never left: it is tagged
+            // with each grant's current id now, and stays here while one of
+            // them awaits its rotation (released by `lock_release_deferred`
+            // once none does), as at its submit. Sent now under the dying
+            // id, it would be a new write under it while the doubted copy
+            // can still land.
+            if let Some(c) = self.clients.get_mut(&rid) {
+                if c.origin == Origin::Client && !c.settle && !c.tag.is_empty() {
+                    for t in &mut c.tag.0 {
+                        t.grant = replica.locks().current_id_of(t.grant);
+                    }
+                    if c.tag.0.iter().any(|t| {
+                        replica.locks().rotation_pending(t.grant)
+                            || replica.locks().doubt_gated(t.grant)
+                    }) {
+                        held_any = true;
+                        continue;
+                    }
+                }
+            }
             if let Some(epoch) = self.lease.new_mutation_epoch(now, &self.cfg) {
                 // A gated resubmission is in doubt like any other: the
                 // op it waited behind may have been the takeover gate's
@@ -1392,6 +1422,10 @@ impl Core {
                 c.phase = Phase::WaitingLease;
             }
             self.route(now, rid, replica, out);
+        }
+        if held_any {
+            // (The tick polls while one is held: `lock_release_deferred`.)
+            self.lock_arm_renew_tick(now, replica, out);
         }
     }
 
@@ -6105,6 +6139,7 @@ impl Core {
         // never past `Deadlines::settle_cap_span` from here: the waits it
         // holds for, in the order they can follow each other.
         let cap = WaitMs(self.dl_t().settle_cap(now.wait.0, until.0));
+        let attempts_ms = self.dl_t().attempts;
         let old = c.deadline;
         self.cancel_timer(old, out);
         let deadline = self.set_timer_wait(until, Timer::ClientDeadline(rid), out);
@@ -6114,11 +6149,22 @@ impl Core {
         c.settle_cap = cap;
         c.settle = true;
         c.settle_began = now.wait;
+        // ADR-86 (reporting): a tagged own
+        // client op whose settle began later than its attempts' end.
+        let late_start = (!c.tag.is_empty() && matches!(c.origin, Origin::Client))
+            .then(|| now.wait.since(c.submitted.plus(attempts_ms)))
+            .filter(|late| *late > 50)
+            .map(|late| u64::try_from(late).unwrap_or(0));
         c.wide = None;
         c.attempts = 0;
         c.fence_bounces = 0;
         c.stale_bounces = 0;
         c.redirected = 0;
+        if let Some(late) = late_start {
+            self.stats.lock_settle_late_start += 1;
+            self.stats.lock_settle_late_start_ms_max =
+                self.stats.lock_settle_late_start_ms_max.max(late);
+        }
         self.stats.settles_sent += 1;
         tracing::debug!(
             node = self.cfg.node_id,
@@ -7954,9 +8000,34 @@ impl Core {
     /// The core is done with this node's own tagged op `rid` (answered,
     /// settled or given up in doubt): the lock holder's next turn no longer
     /// waits for it ([`LockTables::end_hold`]).
-    fn end_lock_hold(&self, c: &ClientOp, rid: Rid, replica: &dyn Replica) {
-        if matches!(c.origin, Origin::Client) && rid.node == self.cfg.node_id && !c.tag.is_empty() {
-            replica.locks().end_hold(rid);
+    /// ADR-86: whether `rid` is this node's own tagged client op, which the
+    /// lock table holds a doubt of while the core has it (registered at the
+    /// submit, unregistered by [`Self::end_lock_hold`]).
+    pub(crate) fn holds_lock_op(origin: Origin, rid: Rid, me: NodeId, tag: &LockTag) -> bool {
+        matches!(origin, Origin::Client) && rid.node == me && !tag.is_empty()
+    }
+
+    fn end_lock_hold(&mut self, now: Now, c: &ClientOp, rid: Rid, replica: &dyn Replica) {
+        if Self::holds_lock_op(c.origin, rid, self.cfg.node_id, &c.tag) {
+            // ADR-86 (reporting).
+            if let Some(ms) = replica.locks().end_hold_lapse(rid, now.wait) {
+                self.stats.lock_finish_past_hold += 1;
+                self.stats.lock_finish_past_hold_ms_max =
+                    self.stats.lock_finish_past_hold_ms_max.max(ms);
+                if c.settle_withdraw_failed {
+                    self.stats.lock_finish_past_hold_withdraw_failed += 1;
+                }
+                tracing::debug!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    lapse_ms = ms,
+                    withdraw_failed = c.settle_withdraw_failed,
+                    "lockspan: the core finished a tagged op past its doubt hold"
+                );
+            }
+            if c.settle_withdraw_failed {
+                self.stats.lock_settle_withdraw_failed += 1;
+            }
         }
     }
 
@@ -8053,7 +8124,7 @@ impl Core {
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.inbox.forget_tombstones(rid);
-        self.end_lock_hold(&c, rid, replica);
+        self.end_lock_hold(now, &c, rid, replica);
         if let Some(t) = c.withdraw.and_then(|w| w.retry) {
             self.cancel_timer(t, out);
         }
@@ -8330,7 +8401,7 @@ impl Core {
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.inbox.forget_tombstones(rid);
-        self.end_lock_hold(&c, rid, replica);
+        self.end_lock_hold(now, &c, rid, replica);
         self.log_if_slow(now, rid, &c, &format!("{outcome:?}"), replica);
         self.note_settle_done(now, &c);
         if let Some(t) = c.ask_timer {

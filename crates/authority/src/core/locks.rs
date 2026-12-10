@@ -102,8 +102,11 @@ use crate::event::{
 use crate::ids::{HonourMs, Ms, NodeId, Now, OpId, TimerId, WaitMs};
 use crate::replica::Replica;
 use constellation_fs_core::Ino;
-use constellation_meta::locks::{Grant, GrantId, GrantWire, HeldGrant, Installed, LockMode};
+use constellation_meta::locks::{
+    Grant, GrantId, GrantWire, HeldGrant, Installed, LockMode, LockTag,
+};
 use constellation_meta::Position;
+use constellation_meta::Rid;
 use std::collections::BTreeMap;
 
 /// A client-side lock request in progress.
@@ -252,6 +255,8 @@ struct Recalling {
 #[derive(Debug)]
 struct RenewInFlight {
     entries: Vec<(Ino, GrantId)>,
+    /// ADR-86: the grants this request asked to rotate.
+    rotated: Vec<GrantId>,
     sent: HonourMs,
     timer: TimerId,
     /// The owner it went to.
@@ -268,10 +273,13 @@ struct RenewInFlight {
 /// late, no renewal ever counted, and the grant lapsed under the
 /// holder's writes (`EIO`) although the owner had renewed it each time.
 /// A late grant is honoured from its own send, as one in time would be.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct LateRenew {
     to: NodeId,
     sent: HonourMs,
+    /// ADR-86: the grants the request asked to rotate (settled with its
+    /// late answer, or when it ages out).
+    rotated: Vec<GrantId>,
 }
 
 /// How long a late renewal answer is still used ([`LateRenew`]).
@@ -333,8 +341,29 @@ struct HolderDone {
     holder: Option<NodeId>,
 }
 
+/// ADR-86: an own tagged client op submitted while a grant its tag names
+/// has a rotation outstanding: held here (nothing of it sent) until the
+/// rotation is answered, then re-tagged with the grant's current id and
+/// submitted (`Core::lock_release_deferred`).
+#[derive(Debug)]
+pub(crate) struct DeferredSubmit {
+    pub(crate) rid: Rid,
+    pub(crate) op: constellation_meta::MutateOp,
+    pub(crate) policy: crate::event::Policy,
+    pub(crate) tag: LockTag,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct LockState {
+    /// ADR-86: own tagged ops waiting for a rotation's answer.
+    pub(crate) rotation_deferred: Vec<DeferredSubmit>,
+    /// ADR-86: grants rotated while recalled, whose recall is to be sent
+    /// for the new id, and the old ids' recall timers to cancel.
+    rotated_recalls: Vec<GrantId>,
+    rotation_cancel_timers: Vec<TimerId>,
+    /// ADR-86: grants to rotate, from the in-doubt finish that wanted it
+    /// (`Stats::lock_rotation_pending_ms_max`).
+    rotation_since: BTreeMap<GrantId, WaitMs>,
     // ---- node side ----
     ops: BTreeMap<OpId, LockOp>,
     by_req: BTreeMap<OpId, OpId>,
@@ -666,9 +695,10 @@ pub(crate) struct LockState {
     /// tick for this node's own grants.
     fresh_need: Option<FreshHold>,
     /// Plan 41 L0: this node's own renewals at itself (`Route::Me`)
-    /// decided while stale: `(hold, ino, grant, result)`, applied as
-    /// renewed from the decision once the tenure is proven, or failed.
-    own_held: Vec<(FreshHold, Ino, GrantId, LockRenewResult)>,
+    /// decided while stale: `(hold, ino, grant, result, rotated)`, applied
+    /// as renewed from the decision once the tenure is proven, or failed
+    /// (`rotated`: the renewal carried the grant's rotation, ADR-86).
+    own_held: Vec<(FreshHold, Ino, GrantId, LockRenewResult, bool)>,
 }
 
 /// An owner's answer to a peer held back: until the restart horizon is
@@ -799,6 +829,7 @@ pub struct LockView {
 }
 
 /// Where a lock request for `ino` goes.
+#[cfg_attr(test, derive(Debug))]
 enum Route {
     /// This node owns it: the usable end of its authority (its clock),
     /// and the generation (0: the root).
@@ -1687,23 +1718,38 @@ impl Core {
             let me = self.cfg.node_id;
             let held = std::mem::take(&mut self.lk.own_held);
             let before = held.len();
+            // (Verdicts first: the ones still waiting stay in flight while
+            // the others are applied, ADR-86's rotations out included.)
             let mut keep = Vec::new();
-            for (f, ino, id, r) in held {
-                match self.renew_verdict(now, f) {
-                    FreshVerdict::Ready => {
-                        // Honoured from the decision, as a peer's from its
-                        // renewal's send.
-                        self.lock_apply_renew_result(now, me, ino, id, f.at, r, replica, out);
-                    }
-                    FreshVerdict::Wait => keep.push((f, ino, id, r)),
-                    FreshVerdict::Refuse => {
-                        self.stats.renew_refused += 1;
-                        replica.locks().renewal_failed(ino, id);
-                    }
+            let mut done = Vec::new();
+            for e in held {
+                match self.renew_verdict(now, e.0) {
+                    FreshVerdict::Wait => keep.push(e),
+                    v => done.push((v, e)),
                 }
             }
             let settled = keep.len() < before;
             self.lk.own_held = keep;
+            let mut answered = Vec::new();
+            for (v, (f, ino, id, r, rotated)) in done {
+                if matches!(v, FreshVerdict::Ready) {
+                    // Honoured from the decision, as a peer's from its
+                    // renewal's send.
+                    self.lock_apply_renew_result(now, me, ino, id, f.at, r, replica, out);
+                } else {
+                    // ADR-86: a rotation refused here was minted in this
+                    // table: the next one names a replaced id and is
+                    // answered with the record's (the stale rule).
+                    self.stats.renew_refused += 1;
+                    replica.locks().renewal_failed(ino, id);
+                }
+                if rotated {
+                    answered.push(id);
+                }
+            }
+            for id in answered {
+                self.lock_rotation_answered(now, id, replica, out);
+            }
             // A failed one is due again; an applied one has its next point.
             if settled && replica.locks().held_count() > 0 {
                 self.lock_arm_renew_tick(now, replica, out);
@@ -3810,10 +3856,20 @@ impl Core {
     ) {
         let mut results = Vec::with_capacity(entries.len());
         for e in entries {
-            let r = self.lock_renew_one(now, from, e.ino, e.grant, e.mode, e.late, sent, replica);
+            let r = self.lock_renew_one(
+                now,
+                from,
+                e.ino,
+                e.grant,
+                e.mode,
+                (e.late, e.rotate),
+                sent,
+                replica,
+            );
             results.push((e.ino, e.grant, r));
         }
         self.lock_answer(now, from, PeerMsg::LockRenewed { req, results }, out);
+        self.lock_flush_rotated_recalls(now, replica, out);
         self.lock_renew_authority(now, out);
     }
 
@@ -3846,7 +3902,7 @@ impl Core {
         ino: Ino,
         id: GrantId,
         mode: LockMode,
-        late: bool,
+        (late, _rotate): (bool, bool),
         sent: (u64, i64),
         replica: &dyn Replica,
     ) -> LockRenewResult {
@@ -4046,6 +4102,24 @@ impl Core {
             };
         }
         LockRenewResult::Lost
+    }
+
+    /// ADR-86: recalls of grants rotated while recalled, re-sent for their
+    /// new ids (and the old ids' expiry timers cancelled).
+    fn lock_flush_rotated_recalls(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        for t in std::mem::take(&mut self.lk.rotation_cancel_timers) {
+            self.cancel_timer(t, out);
+        }
+        for id in std::mem::take(&mut self.lk.rotated_recalls) {
+            if let Some(g) = replica.locks().get(id) {
+                self.lock_recall(now, g, replica, out);
+            }
+        }
     }
 
     // ------------------------------------------------------------ getlk
@@ -5390,7 +5464,12 @@ impl Core {
     /// short (capped by what is left of its delegation), with a window
     /// under the cadence: a tick at the cadence alone came after it
     /// closed, and the grant lapsed under the application's lock.
-    fn lock_arm_renew_tick(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+    pub(crate) fn lock_arm_renew_tick(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
         // The whole tick is on the honour clock (plan 43 C7-H1): its
         // cadence, the grants' renewal points (honour stamps) and the
         // relearn floor are durations and stamps of this holder's own
@@ -5417,7 +5496,12 @@ impl Core {
         }
         // Plan 43 C7-F F-c: a lapsing grant asks for its late renewal again
         // until it is answered or gives up, at the owner-poll cadence.
-        if replica.locks().lapsing_any() {
+        // ADR-86: a rotation waits for its grant's in-flight ops to end;
+        // their ends do not wake the tick, so it polls meanwhile. (Ops held
+        // for a rotation need no poll of their own: their grant's rotation
+        // or confirmation keeps `rotation_any`, and every step that drops a
+        // grant lets its held ops go in that step.)
+        if replica.locks().lapsing_any() || replica.locks().rotation_any(now) {
             at = at.min(now.honour.plus(self.dl_t().lock_poll.clamp(1, 1_000)));
         }
         at = at.max(self.lock_relearn_floor(now));
@@ -5430,6 +5514,13 @@ impl Core {
         let t = self.set_timer_honour(at, Timer::LockRenewTick, out);
         self.lk.renew_timer = Some(t);
         self.lk.renew_at = Some(at);
+    }
+
+    /// Releases under way (flushes asked for, releases waiting for tagged
+    /// writes), for the model test's liveness check.
+    #[cfg(test)]
+    pub(crate) fn lock_releases_pending(&self) -> (usize, usize) {
+        (self.lk.flushing.len(), self.lk.release_waiting.len())
     }
 
     pub(crate) fn on_lock_renew_tick(
@@ -5482,6 +5573,7 @@ impl Core {
                 self.lock_release_begin(now, ino, replica, out);
             }
         }
+        let rotations = self.lock_rotation_tick(now, replica, out);
         let mut due: Vec<(Ino, HeldGrant, bool)> = replica
             .locks()
             .due_renewals(now)
@@ -5506,13 +5598,17 @@ impl Core {
             match self.lock_route_for(now, ino, replica, true) {
                 Route::Me { .. } => {
                     let me = self.cfg.node_id;
+                    let rotated = rotations.contains(&h.id);
+                    if rotated {
+                        self.lock_rotation_stamp(h.id, now, replica);
+                    }
                     let r = self.lock_renew_one(
                         now,
                         me,
                         ino,
                         h.id,
                         h.mode,
-                        late,
+                        (late, rotations.contains(&h.id)),
                         (self.cfg.clock_id, now.honour.0),
                         replica,
                     );
@@ -5522,7 +5618,7 @@ impl Core {
                         // lease read proves the tenure (applied as renewed
                         // now) or shows it gone (failed, and due again).
                         self.stats.renew_held += 1;
-                        self.lk.own_held.push((f, ino, h.id, r));
+                        self.lk.own_held.push((f, ino, h.id, r, rotated));
                         self.renew_kick(&[f], out);
                     } else {
                         // Two readings of one step (plan 43 C7-H1): the
@@ -5532,7 +5628,11 @@ impl Core {
                         self.lock_apply_renew_result(
                             now, me, ino, h.id, now.honour, r, replica, out,
                         );
+                        if rotated {
+                            self.lock_rotation_answered(now, h.id, replica, out);
+                        }
                     }
+                    self.lock_flush_rotated_recalls(now, replica, out);
                     self.lock_renew_authority(now, out);
                 }
                 Route::Node(n, _) if self.cfg.p2p && self.reaches(now, n) => {
@@ -5573,10 +5673,19 @@ impl Core {
                 Timer::LockRenewTimeout(req),
                 out,
             );
+            let rotated: Vec<GrantId> = entries
+                .iter()
+                .map(|(_, h, _)| h.id)
+                .filter(|id| rotations.contains(id))
+                .collect();
+            for id in &rotated {
+                self.lock_rotation_stamp(*id, now, replica);
+            }
             self.lk.renews.insert(
                 req,
                 RenewInFlight {
                     entries: entries.iter().map(|(i, h, _)| (*i, h.id)).collect(),
+                    rotated,
                     sent: now.honour,
                     timer,
                     to,
@@ -5599,6 +5708,7 @@ impl Core {
                             grant: h.id,
                             mode: h.mode,
                             late,
+                            rotate: rotations.contains(&h.id),
                         })
                         .collect(),
                     sent: now.honour,
@@ -5606,7 +5716,11 @@ impl Core {
                 },
             });
         }
-        if replica.locks().held_count() > 0 || !self.lk.renews.is_empty() {
+        if replica.locks().held_count() > 0
+            || !self.lk.renews.is_empty()
+            || !self.lk.rotation_deferred.is_empty()
+            || replica.locks().rotation_any(now)
+        {
             self.lock_arm_renew_tick(now, replica, out);
         }
     }
@@ -5763,6 +5877,11 @@ impl Core {
         for (ino, id, result) in results {
             self.lock_apply_renew_result(now, from, ino, id, sent, result, replica, out);
         }
+        for id in r.rotated {
+            self.lock_rotation_answered(now, id, replica, out);
+        }
+        // (A renewal answer may confirm an id held as pending.)
+        self.lock_release_deferred(now, replica, out);
         // The answer may carry a shorter window than the tick allows for.
         if replica.locks().held_count() > 0 {
             self.lock_arm_renew_tick(now, replica, out);
@@ -5771,6 +5890,24 @@ impl Core {
 
     #[allow(clippy::too_many_arguments)]
     fn lock_apply_renew_result(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        ino: Ino,
+        id: GrantId,
+        sent: HonourMs,
+        result: LockRenewResult,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        // (ADR-86: a rename's confirmation looks at the rotations out to
+        // other owners.)
+        self.lock_sync_rotations_out(replica, Some(from));
+        self.lock_apply_renew_result_inner(now, from, ino, id, sent, result, replica, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lock_apply_renew_result_inner(
         &mut self,
         now: Now,
         from: NodeId,
@@ -5852,6 +5989,168 @@ impl Core {
         }
     }
 
+    /// ADR-86: the answer to this node's rotation renewal of `id` came
+    /// (only that request's answer: a timeout, a relearn or another
+    /// renewal's answer says nothing about the mint). A rotation not done is
+    /// sent again when ready; own tagged ops held for it go out once it is
+    /// done (re-tagged).
+    fn lock_rotation_answered(
+        &mut self,
+        now: Now,
+        id: GrantId,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        self.lock_sync_rotations_out(replica, None);
+        replica.locks().rotation_answered(id);
+        self.lock_release_deferred(now, replica, out);
+    }
+
+    /// ADR-86: a renewal carrying `id`'s rotation leaves now (counted here:
+    /// one taken due whose owner is unknown does not leave).
+    fn lock_rotation_stamp(&mut self, id: GrantId, now: Now, replica: &dyn Replica) {
+        replica.locks().rotation_sent(id, now.honour);
+        self.stats.lock_rotations_sent += 1;
+    }
+
+    /// ADR-86 (MUST-J): the ids whose rotation request this core has in
+    /// flight, from its own state (renewals out, late entries not aged out,
+    /// own results held for a lease read), handed to the lock table before
+    /// it is asked: level-triggered, so a request that ended any way (an
+    /// answer, a transport failure, a restart, the aging) is simply gone.
+    /// `except`: the owner whose answer is being applied. A request still out
+    /// to that same owner cannot mint over the id it answered with (the
+    /// owner mints only for its record's current id), so only requests out
+    /// to another owner (a takeover's) keep an id awaiting confirmation.
+    fn lock_sync_rotations_out(&self, replica: &dyn Replica, except: Option<NodeId>) {
+        let me = self.cfg.node_id;
+        let other = |to: NodeId| except != Some(to);
+        let ids: std::collections::BTreeSet<GrantId> = self
+            .lk
+            .renews
+            .values()
+            .filter(|r| other(r.to))
+            .flat_map(|r| r.rotated.iter().copied())
+            .chain(
+                self.lk
+                    .late_renews
+                    .values()
+                    .filter(|l| other(l.to))
+                    .flat_map(|l| l.rotated.iter().copied()),
+            )
+            .chain(
+                self.lk
+                    .own_held
+                    .iter()
+                    .filter(|(.., rotated)| *rotated && other(me))
+                    .map(|(_, _, id, ..)| *id),
+            )
+            .collect();
+        replica.locks().set_rotations_out(ids);
+    }
+
+    /// ADR-86, at each renewal tick: account for the rotations wanted since
+    /// an in-doubt finish (done: the grant held under a newer id; abandoned:
+    /// the grant left this node unrotated, its gates on a timer; open: the
+    /// oldest still pending), let held ops go whose rotation is over, and
+    /// return the rotations to send now.
+    fn lock_rotation_tick(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> std::collections::BTreeSet<GrantId> {
+        // (Level: the gc of a lost or dropped grant's state comes before
+        // the held ops are looked at.)
+        let any = replica.locks().rotation_any(now);
+        self.lock_age_late_renews(now.honour);
+        let mut over = Vec::new();
+        for (id, since) in &self.lk.rotation_since {
+            let ms = u64::try_from(now.wait.since(*since)).unwrap_or(0);
+            if replica.locks().rotation_wanted(*id) {
+                self.stats.lock_rotation_open_ms_max = self.stats.lock_rotation_open_ms_max.max(ms);
+            } else {
+                over.push((*id, ms));
+            }
+        }
+        for (id, ms) in over {
+            self.lk.rotation_since.remove(&id);
+            if replica.locks().current_id_of(id) != id {
+                self.stats.lock_rotations_done += 1;
+                self.stats.lock_rotation_pending_ms_max =
+                    self.stats.lock_rotation_pending_ms_max.max(ms);
+            } else {
+                self.stats.lock_rotations_abandoned += 1;
+            }
+        }
+        self.lock_release_deferred(now, replica, out);
+        // The core's own tagged ops sent and not finished, by grant: a
+        // rotation waits for them (they may be under way under the old id);
+        // ops not yet sent are held for it or tagged after it.
+        let mut sent_ops: BTreeMap<GrantId, u32> = BTreeMap::new();
+        if !any {
+            return std::collections::BTreeSet::new();
+        }
+        for (rid, c) in &self.clients {
+            if !Self::holds_lock_op(c.origin, *rid, self.cfg.node_id, &c.tag) {
+                continue;
+            }
+            // (An op held at the gate was never sent: it waits for the
+            // rotation, `release_gated`, so it cannot hold it back.)
+            if c.phase == super::client::Phase::Gated {
+                continue;
+            }
+            for t in &c.tag.0 {
+                *sent_ops
+                    .entry(replica.locks().current_id_of(t.grant))
+                    .or_insert(0) += 1;
+            }
+        }
+        replica.locks().take_rotations_due(now, &sent_ops)
+    }
+
+    /// ADR-86: own tagged ops held while a rotation of a grant their tag
+    /// names was outstanding go out once none is: each token names the
+    /// grant's current id (the rotation's new one; an op prepared under the
+    /// old id would find it dead at the owner). Nothing of them was sent.
+    pub(crate) fn lock_release_deferred(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if self.lk.rotation_deferred.is_empty() {
+            // (Ops held at the gate for a rotation: see below.)
+            self.release_gated(now, replica, out);
+            return;
+        }
+        let (ready, wait): (Vec<DeferredSubmit>, Vec<DeferredSubmit>) =
+            std::mem::take(&mut self.lk.rotation_deferred)
+                .into_iter()
+                .partition(|d| {
+                    !d.tag.0.iter().any(|t| {
+                        replica.locks().rotation_pending(t.grant)
+                            || replica.locks().doubt_gated(t.grant)
+                    })
+                });
+        self.lk.rotation_deferred = wait;
+        // (`submit_as` tags each with the grant's current id.)
+        for d in ready {
+            self.submit_as(
+                now,
+                d.rid,
+                d.op,
+                d.policy,
+                d.tag,
+                (super::client::Origin::Client, false),
+                replica,
+                out,
+            );
+        }
+        // (Ops held at the gate for a rotation, likewise.)
+        self.release_gated(now, replica, out);
+    }
+
     pub(crate) fn on_lock_renew_timeout(
         &mut self,
         req: OpId,
@@ -5864,12 +6163,15 @@ impl Core {
                 replica.locks().renewal_failed(ino, id);
             }
             let sent = r.sent;
-            self.lk
-                .late_renews
-                .retain(|_, l| sent.since(l.sent) < LATE_RENEW_MS);
-            self.lk
-                .late_renews
-                .insert(req, LateRenew { to: r.to, sent });
+            self.lock_age_late_renews(sent);
+            self.lk.late_renews.insert(
+                req,
+                LateRenew {
+                    to: r.to,
+                    sent,
+                    rotated: r.rotated,
+                },
+            );
             self.lock_relearn_owner(out);
         }
     }
@@ -5910,8 +6212,31 @@ impl Core {
         for (ino, id, result) in granted {
             self.lock_apply_renew_result(now, from, ino, id, late.sent, result, replica, out);
         }
+        for id in late.rotated {
+            self.lock_rotation_answered(now, id, replica, out);
+        }
         if replica.locks().held_count() > 0 {
             self.lock_arm_renew_tick(now, replica, out);
+        }
+    }
+
+    /// Late renewals older than [`LATE_RENEW_MS`] are no longer waited for.
+    fn lock_age_late_renews(&mut self, now: HonourMs) {
+        let old: Vec<OpId> = self
+            .lk
+            .late_renews
+            .iter()
+            .filter(|(_, l)| now.since(l.sent) >= LATE_RENEW_MS)
+            .map(|(req, _)| *req)
+            .collect();
+        // ADR-86: an aged entry's rotations are not settled here: they are
+        // no longer out (`lock_sync_rotations_out`), and stay sent, so the
+        // grant stays renewed and the rotation is sent again until an answer
+        // (the owner answers a re-sent one with its record's id) or the
+        // grant goes. A release flush held for it never goes under the old
+        // id on the aging alone.
+        for req in old {
+            self.lk.late_renews.remove(&req);
         }
     }
 
@@ -7883,7 +8208,7 @@ impl Core {
         }
     }
 
-    pub(crate) fn locks_start(&mut self, now: Now, replica: &dyn Replica) {
+    pub(crate) fn locks_start(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         self.lk.tenure_floor_due = true;
         replica
             .locks()
@@ -7893,21 +8218,23 @@ impl Core {
         replica
             .locks()
             .set_token_memory_ms(self.lock_ttl_ms() + 2 * self.lock_margin_ms());
-        // A new local turn waits for an earlier turn's op in doubt until
-        // the core finishes it (`finish`, `finish_in_doubt`), at most the
-        // settle's own bound from the doubt: the op's attempts, then its
-        // settle, which no outwait (ADR-79, ADR-82, ADR-83, ADR-85) and no
-        // inbox lease-path re-arm takes past its settle cap (plus the
-        // once-only final asks and graces); plan 43 C7b's claim for an op
-        // that met no outwait is uncapped, as before. A withdrawal's give-up
-        // re-bases the cap once (up to `inbox_read_fresh + w` past the span),
-        // a durable grace raises it by `w`: the hold covers those only by the
-        // engine's own wait before it noted the doubt (counted as
-        // `lock_settles_past_cap_span`; Q-LOCK-DOUBT-HOLD-SPAN).
+        // A new local turn waits for an earlier turn's op in doubt while the
+        // core has it (ADR-86: registered at the submit, no time end); this
+        // bound applies only to a doubt whose rid the core never registered.
+        // When the core ends the op in doubt, its grants are rotated
+        // (`lock_rotate_doubted`).
         let dl = self.dl_t();
         replica
             .locks()
             .set_doubt_hold_ms((dl.attempts + dl.settle_cap_span) as i64);
+        for id in replica.locks().restart_ops(self.cfg.incarnation, now) {
+            self.lk.rotation_since.entry(id).or_insert(now.wait);
+            self.stats.lock_rotations_restart += 1;
+        }
+        replica
+            .locks()
+            .set_rotation_resend_ms(self.cfg.forward_timeout_ms as i64);
+        let _ = out;
         if !self.cfg.locks {
             return;
         }

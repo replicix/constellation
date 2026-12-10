@@ -23199,6 +23199,7 @@ mod locks {
                         grant,
                         mode: X,
                         late: false,
+                        rotate: false,
                     }],
                     sent: HonourMs(h.now.0),
                     clock: 1,
@@ -23580,6 +23581,7 @@ mod locks {
                     grant: id,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -24688,6 +24690,7 @@ mod locks {
                     grant: g2,
                     mode: S,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -26285,6 +26288,7 @@ mod locks {
                         grant: g2,
                         mode: X,
                         late: false,
+                        rotate: false,
                     }],
                     sent: HonourMs(h.now.0),
                     clock: 1,
@@ -26433,6 +26437,7 @@ mod locks {
                     grant,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -27901,7 +27906,8 @@ mod locks {
             .expect("quarantined")
             .0;
         let now = h.now;
-        h.core.locks_start(Now::same(now.0), &h.meta);
+        h.core
+            .locks_start(Now::same(now.0), &h.meta, &mut Vec::new());
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         // Past the quarantine, the tenure's floor is taken (the delegate's
@@ -28587,6 +28593,7 @@ mod locks {
                     grant: g2,
                     mode: S,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -29894,6 +29901,7 @@ mod locks {
                     grant: g2,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -29937,6 +29945,7 @@ mod locks {
                     grant: ghost,
                     mode: S,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -29965,6 +29974,7 @@ mod locks {
                     grant: ghost,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -30112,6 +30122,7 @@ mod locks {
                     grant: g2,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -30139,6 +30150,7 @@ mod locks {
                     grant: ghost,
                     mode: S,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -30269,7 +30281,8 @@ mod locks {
             .expect("quarantined")
             .0;
         let now = h.now;
-        h.core.locks_start(Now::same(now.0), &h.meta);
+        h.core
+            .locks_start(Now::same(now.0), &h.meta, &mut Vec::new());
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         h.now = Ms(until + 10);
@@ -31233,6 +31246,7 @@ mod locks {
                             grant: GrantId { node: 3, seq: 1 },
                             mode: X,
                             late: false,
+                            rotate: false,
                         }],
                         sent: HonourMs(h.now.0),
                         clock: 1,
@@ -33130,7 +33144,8 @@ mod locks {
             .load_lock_quarantine(h.clk(), h.core.dl_t().lock_span as i64);
         assert!(until.is_some(), "no quarantine from the persisted horizon");
         let now = h.now;
-        h.core.locks_start(Now::same(now.0), &h.meta);
+        h.core
+            .locks_start(Now::same(now.0), &h.meta, &mut Vec::new());
         let prev = lease_of(1, 1, h.now.0 + 5_000);
         let claimed = claim_over(&mut h, &prev, false);
         assert!(
@@ -34845,6 +34860,7 @@ mod locks {
                     grant: peer_grant,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -35000,6 +35016,7 @@ mod locks {
                         grant: peer_grant,
                         mode: X,
                         late: false,
+                        rotate: false,
                     }],
                     sent: HonourMs(h.now.0),
                     clock: 1,
@@ -36166,6 +36183,7 @@ mod locks {
                     grant: g2,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -37459,6 +37477,7 @@ mod locks {
                     grant: peer_grant,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -37679,6 +37698,7 @@ mod locks {
                     grant: g2,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -37756,6 +37776,7 @@ mod locks {
                             grant: held,
                             mode: X,
                             late: false,
+                            rotate: false,
                         }],
                         sent: HonourMs(h.now.0),
                         clock: 1,
@@ -38068,6 +38089,7 @@ mod locks {
                     grant,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -38259,6 +38281,87 @@ mod locks {
             at.0 + 5_000 - 1_000,
             "renewed from the tick"
         );
+    }
+
+    /// ADR-86 J2 (review 5 MUST-J): the root's own grant is rotated while its
+    /// tenure is stale: the rotation's result waits in `own_held` for the
+    /// lease read. Applied, or refused when deposed, nothing of it is left
+    /// counted as out, and the rotation is over. Red before the fix (the
+    /// held result's rotation stayed counted out for the grant's lineage).
+    #[test]
+    fn lockspan_j2_an_own_rotation_held_for_a_lease_read_leaves_nothing_out() {
+        for taken_by in [None, Some(4)] {
+            let (mut h, ino) = fast_holder_with_file();
+            let out = h.step(Event::Control {
+                op: OpId(5),
+                req: Control::Lock {
+                    ino,
+                    mode: X,
+                    blocking: false,
+                    waited_ms: 0,
+                },
+            });
+            assert!(matches!(lock_answer(&out, 5), LockAnswer::Granted { .. }));
+            let g = h.meta.locks().held(ino).expect("installed").id;
+            h.advance(2_000);
+            assert!(!h.core.renew_fresh(h.honour()));
+            let tag = constellation_meta::locks::LockTag(vec![
+                constellation_meta::locks::LockToken::window(g, i64::MAX / 4),
+            ]);
+            let now = h.clk();
+            let marked = h.meta.locks().rotate_doubted(&tag, h.rid(9), &[ino], now);
+            assert_eq!(marked, vec![g]);
+            let mut probe = None;
+            for _ in 0..200 {
+                h.advance(10);
+                let out = super::lockspan::fire_all(&mut h);
+                if h.core.stats.renew_held > 0 {
+                    probe = Some(lease_probe(&out));
+                    break;
+                }
+            }
+            let probe = probe.expect("the own rotation was not held for a lease read");
+            assert_eq!(h.core.stats.lock_rotations_sent, 1);
+            // An own write under the grant waits for the rotation.
+            let wrid = h.rid(20);
+            h.step(Event::Submit {
+                policy: Policy::Client,
+                rid: wrid,
+                op: MutateOp::Setattr {
+                    ino,
+                    mode: None,
+                    uid: None,
+                    gid: None,
+                    size: None,
+                    atime_ns: None,
+                    mtime_ns: Some(3),
+                },
+                tag: tag.clone(),
+            });
+            assert!(
+                !h.core.clients.contains_key(&wrid),
+                "not held for the rotation"
+            );
+            h.advance(30);
+            let out = answer_probe(&mut h, probe, taken_by);
+            if taken_by.is_none() {
+                assert!(
+                    replies(&out).iter().any(|(r, _)| *r == wrid)
+                        || h.core.clients.contains_key(&wrid),
+                    "the write held for the own rotation was not let go with its answer: {out:?}"
+                );
+            }
+            let state = h.meta.locks().rotation_state_debug();
+            assert!(state.contains("out {}"), "{taken_by:?}: {state}");
+            if taken_by.is_none() {
+                assert_ne!(
+                    h.meta.locks().held(ino).map(|x| x.id),
+                    Some(g),
+                    "not renamed"
+                );
+                assert!(!h.meta.locks().rotation_any(h.clk()), "{state}");
+            }
+        }
     }
 
     #[test]
@@ -39256,6 +39359,7 @@ mod locks {
                     grant: g,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(d.now.0),
                 clock: 1,
@@ -39448,6 +39552,7 @@ mod locks {
                     grant: g,
                     mode: X,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(d.now.0),
                 clock: 1,
@@ -39872,6 +39977,7 @@ mod locks {
                     grant,
                     mode: X,
                     late,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -68425,7 +68531,7 @@ mod c2g_settle {
             HeldGrant, LocalLock, LocalOutcome, LockMode, LockTag, LockToken,
         };
         let (_holder, mut r) = pair();
-        r.core.locks_start(r.clk(), &r.meta);
+        r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
         // The table reads the harness's clock (as the daemon's and the
         // sim's tables read their node's).
         let now = std::sync::Arc::new(std::sync::Mutex::new(r.clk()));
@@ -68444,7 +68550,7 @@ mod c2g_settle {
                 owner: 2,
                 recalled: false,
                 position: constellation_meta::Position::ZERO,
-                renewing: Some(hm(r.now)),
+                renewing: None,
                 releasing: false,
                 first_use: false,
                 idle_since: None,
@@ -68539,6 +68645,37 @@ mod c2g_settle {
         let out = r.step(Event::Timer { id });
         assert!(!replies(&out).is_empty(), "{out:?}");
         assert!(!r.core.clients.contains_key(&rid));
+        // ADR-86: ended in doubt: a new owner waits until the grant is
+        // rotated (its owner re-affirms it under a new id).
+        assert_eq!(next_turn(&r), LocalOutcome::Predecessor);
+        let mut rotation = None;
+        for _ in 0..200 {
+            r.advance(10);
+            *now.lock().unwrap() = r.clk();
+            let out = super::lockspan::fire_all(&mut r);
+            if let Some(x) = super::lockspan::rotations(&out).into_iter().next() {
+                rotation = Some(x);
+                break;
+            }
+        }
+        let (_, req, entry) = rotation.expect("no rotation");
+        let new = constellation_meta::locks::GrantId { node: 1, seq: 99 };
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockRenewed {
+                req,
+                results: vec![(
+                    entry.ino,
+                    entry.grant,
+                    crate::event::LockRenewResult::Ok {
+                        ttl_ms: 1_500,
+                        recalled: false,
+                        id: new,
+                        mode: LockMode::Exclusive,
+                    },
+                )],
+            },
+        });
         assert_eq!(next_turn(&r), LocalOutcome::Done);
     }
 
@@ -102430,6 +102567,7 @@ mod root_own_sticky {
                         grant: id,
                         mode: LockMode::Exclusive,
                         late: false,
+                        rotate: false,
                     }],
                     sent: HonourMs(h.now.0),
                     clock: 1,
@@ -102705,6 +102843,7 @@ mod root_own_sticky {
                         grant: id,
                         mode: LockMode::Exclusive,
                         late: false,
+                        rotate: false,
                     }],
                     sent: HonourMs(h.now.0),
                     clock: 1,
@@ -103031,6 +103170,7 @@ mod root_own_sticky {
                         grant: id,
                         mode: LockMode::Exclusive,
                         late: false,
+                        rotate: false,
                     }],
                     sent: HonourMs(h.now.0),
                     clock: 1,
@@ -103879,6 +104019,7 @@ mod root_own_sticky {
                     grant: id,
                     mode: LockMode::Exclusive,
                     late: false,
+                    rotate: false,
                 }],
                 sent: HonourMs(h.now.0),
                 clock: 1,
@@ -109230,6 +109371,12 @@ mod inbask;
 
 #[path = "relunr_tests.rs"]
 mod relunr;
+
+#[path = "lockspan_tests.rs"]
+mod lockspan;
+
+#[path = "lockspan_model_tests.rs"]
+mod lockspan_model;
 
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's

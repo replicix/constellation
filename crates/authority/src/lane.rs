@@ -630,6 +630,7 @@ impl RenewLane {
                         grant,
                         mode,
                         late: false,
+                        rotate: false,
                     })
                     .collect(),
             });

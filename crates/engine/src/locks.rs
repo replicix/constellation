@@ -2619,6 +2619,7 @@ pub fn renew_entries_wire(entries: &[LockRenewEntry]) -> Vec<LockRenewWire> {
             grant: grant_wire(e.grant),
             exclusive: exclusive(e.mode),
             late: e.late,
+            rotate: e.rotate,
         })
         .collect()
 }
@@ -2631,6 +2632,7 @@ pub fn renew_entries_of(entries: Vec<LockRenewWire>) -> Vec<LockRenewEntry> {
             grant: grant_of(e.grant),
             mode: mode_of(e.exclusive),
             late: e.late,
+            rotate: e.rotate,
         })
         .collect()
 }
@@ -2934,6 +2936,7 @@ mod tests {
             grant: GrantId { node: 1, seq: 2 },
             mode: LockMode::Shared,
             late: true,
+            rotate: false,
         }];
         assert_eq!(renew_entries_of(renew_entries_wire(&entries)), entries);
         let results = vec![

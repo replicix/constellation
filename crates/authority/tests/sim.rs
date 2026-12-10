@@ -9502,6 +9502,54 @@ fn sweep_config() {
                             .map(|s| s.unsettled_held_for_holder_commit)
                             .sum::<u64>()
                     );
+                    // ADR-86 (Q-LOCK-DOUBT-HOLD-SPAN): doubt holds, rotations,
+                    // and what must not rise (fencing, taints, orphaned holds).
+                    {
+                        let sum = |f: fn(&constellation_authority::core::Stats) -> u64| {
+                            report.stats.values().map(f).sum::<u64>()
+                        };
+                        let max = |f: fn(&constellation_authority::core::Stats) -> u64| {
+                            report.stats.values().map(f).max().unwrap_or(0)
+                        };
+                        eprintln!(
+                            "SWEEP-LOCKSPAN {label} seed {seed}: finish_past_hold {} past_hold_ms_max {} \
+                             past_hold_wfail {} wfail {} late_start {} late_start_ms_max {} \
+                             lapsed_turns {} late_unacked {} rot_wanted {} rot_sent {} rot_served {} \
+                             rot_put_off {} rot_done {} rot_pending_ms_max {} rot_deferred_ops {} \
+                             gate_waits {} orphaned_max {} fenced_ops {} lapse_refused {} \
+                             doubts_evicted {} lapsed_refusals {} rot_abandoned {} rot_open_ms_max {} \
+                             coholder_gate_waits {} coholder_gate_wait_ms_max {} rot_recalled {} \
+                             rot_restart {} rot_stale {}",
+                            sum(|s| s.lock_finish_past_hold),
+                            max(|s| s.lock_finish_past_hold_ms_max),
+                            sum(|s| s.lock_finish_past_hold_withdraw_failed),
+                            sum(|s| s.lock_settle_withdraw_failed),
+                            sum(|s| s.lock_settle_late_start),
+                            max(|s| s.lock_settle_late_start_ms_max),
+                            report.doubt_hold_lapsed_turns,
+                            report.locks.late_unacked_turns,
+                            sum(|s| s.lock_rotations_wanted),
+                            sum(|s| s.lock_rotations_sent),
+                            sum(|s| s.lock_rotations_served),
+                            sum(|s| s.lock_rotations_deferred),
+                            sum(|s| s.lock_rotations_done),
+                            max(|s| s.lock_rotation_pending_ms_max),
+                            sum(|s| s.lock_rotation_deferred_ops),
+                            report.doubt_gate_waits,
+                            max(|s| s.lock_holds_orphaned_max),
+                            report.owner_fenced_ops,
+                            report.lapse_parks_refused,
+                            report.doubts_evicted,
+                            sum(|s| s.lock_lapsed_refusals),
+                            sum(|s| s.lock_rotations_abandoned),
+                            max(|s| s.lock_rotation_open_ms_max),
+                            report.coholder_gate_waits,
+                            report.coholder_gate_wait_ms_max,
+                            sum(|s| s.lock_rotations_recalled),
+                            sum(|s| s.lock_rotations_restart),
+                            sum(|s| s.lock_rotations_stale),
+                        );
+                    }
                     eprintln!(
                         "SWEEP-RG {label} seed {seed}: {} {}",
                         report.stats.values().map(|s| s.read_grants).sum::<u64>(),

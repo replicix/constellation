@@ -120,7 +120,7 @@ use crate::owner_table::{LapsedMemory, OwnerTable};
 use crate::session::Position;
 use constellation_types::clock::{HonourMs, Now, WaitMs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -937,6 +937,26 @@ pub struct LockStats {
     /// of released, because a mutation tagged with them had ended in
     /// doubt (it may still be committing at an executor).
     pub doubt_lapses: u64,
+    /// ADR-86 (reporting): new local turns
+    /// admitted while an op in doubt of the grant's lineage was still
+    /// unfinished in the core but past its doubt hold.
+    #[serde(default)]
+    pub doubt_hold_lapsed_turns: u64,
+    /// ADR-86: lock requests of new owners answered `Predecessor` because
+    /// an op in doubt mutates the inode (while the core has it) or names a
+    /// grant not yet rotated.
+    #[serde(default)]
+    pub doubt_gate_waits: u64,
+    /// ADR-86: requests of owners already holding a lock on the inode held
+    /// back the same way (once per request), and the longest such wait
+    /// (ms, wait clock, for those that went on).
+    #[serde(default)]
+    pub coholder_gate_waits: u64,
+    #[serde(default)]
+    pub coholder_gate_wait_ms_max: u64,
+    /// Doubts evicted from the node's bounded doubt memory (`ENDED_KEPT`).
+    #[serde(default)]
+    pub doubts_evicted: u64,
     // ---- plan 43 C7-F F-c ----
     /// Node side: grants whose window ended while they pinned something
     /// (they park the fenced I/O instead of fencing it), and how those
@@ -1079,6 +1099,51 @@ struct Inner {
     /// Ops the core finished before their doubt was noted (the caller's
     /// give-up raced the answer): no wait for them. Bounded.
     finished_rids: std::collections::VecDeque<crate::rid::Rid>,
+    /// ADR-86: this node's own tagged client ops the core has (registered
+    /// at the submit, [`LockTables::register_op`]; gone at the core's
+    /// finish, [`LockTables::end_hold`]), with the inodes each mutates. A
+    /// doubt noted for one holds new owners back while the core has it:
+    /// on the grant's lineage and on those inodes. As large as the core's
+    /// client map of tagged ops; never evicted.
+    core_ops: BTreeMap<crate::rid::Rid, Vec<u64>>,
+    /// ADR-86: the grants each registered op's tag names (for a restarted
+    /// core to rotate the ops its predecessor left: [`LockTables::restart_ops`]).
+    core_op_grants: BTreeMap<crate::rid::Rid, Vec<GrantId>>,
+    /// ADR-86: the lock owners each held grant was minted into a tag for
+    /// ([`LockTables::owner_tag`]): an op tagged with it is registered with
+    /// every inode those owners hold a lock on (the whole files the caller's
+    /// process works on, whichever grant its token names). Pruned with the
+    /// grant.
+    tag_owners: BTreeMap<GrantId, BTreeSet<u64>>,
+    /// ADR-86: held grants to be re-affirmed by their owner under a new id
+    /// (a tagged op under them ended in doubt), with the inode each is held
+    /// on: kept while the grant is held there under that id
+    /// ([`Inner::gc_rotations`]).
+    rotate: BTreeMap<GrantId, u64>,
+    /// ADR-86: those whose rotation renewal left, and when (honour clock):
+    /// sent again once [`LockTables::set_rotation_resend_ms`] has passed
+    /// with no answer to it.
+    rotate_sent: BTreeMap<GrantId, HonourMs>,
+    /// ADR-86: inodes a new owner (one with no local lock there) may not
+    /// lock while one of these grants may still be live at its owner.
+    gates: BTreeMap<u64, BTreeMap<GrantId, Gate>>,
+    /// ADR-86: see [`LockTables::set_rotation_resend_ms`].
+    rotation_resend_ms: i64,
+    /// ADR-86: rotations sent more than once (a timeout came first): the
+    /// owner may have minted twice, so the first answer's id may already
+    /// be minted over.
+    rotate_resent: BTreeSet<GrantId>,
+    /// ADR-86: the ids whose rotation request the core has in flight (a
+    /// renewal out, a late entry not yet aged out, an own result held for
+    /// its lease read), as the core last set them (`set_rotations_out`, before
+    /// each use): level-triggered, nothing to settle. An id renamed by a
+    /// re-sent rotation is confirmed only once none of its lineage is out (a
+    /// later mint of the one still out would kill it).
+    rotations_out: BTreeSet<GrantId>,
+    /// ADR-86: ids a re-sent rotation renamed the grant to, held as pending
+    /// (own ops wait, a release flush too) until a renewal answer confirms
+    /// the id (renewed again at once at the rename).
+    confirm: BTreeSet<GrantId>,
     /// Node side (phase 2): the grant last held on each inode, for a
     /// fence captured after the lapsed grant left `held`
     /// ([`FencedOwner::grant`]).
@@ -1120,6 +1185,19 @@ pub type LockClock = std::sync::Arc<dyn Fn() -> Now + Send + Sync>;
 /// See [`LockTables::set_release_wake`]: called with the inode whose
 /// held grant has no tagged mutation in flight any more.
 pub type ReleaseWake = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+/// ADR-86: a gate (`Inner::gates`) of grant `id` held on `grant_ino`.
+/// While held there under that id, the grant is live at its owner. Once
+/// re-affirmed under a newer id (minted over its record), it is dead there.
+/// Gone any other way (released, dropped unreleased, lapsed, never held
+/// here), its record may live at the owner up to its window and margins: the
+/// gate stands until `end`, a token memory (`TTL + 2 × margin`) from when it
+/// was first seen gone.
+#[derive(Clone, Copy, Debug)]
+struct Gate {
+    grant_ino: u64,
+    end: Option<HonourMs>,
+}
 
 /// See `Inner::inflight`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1216,6 +1294,11 @@ impl Inner {
             _ => vec![old],
         };
         self.lineages.insert(ino, (new, olds));
+        // ADR-86: the owners its tags stood for go with the grant, whichever
+        // way it was renamed.
+        if let Some(o) = self.tag_owners.remove(&old) {
+            self.tag_owners.entry(new).or_default().extend(o);
+        }
         let held = &self.held;
         self.lineages
             .retain(|ino, (cur, _)| held.get(ino).is_some_and(|h| h.id == *cur));
@@ -1464,6 +1547,9 @@ impl Inner {
                 break;
             };
             self.doubted.remove(&oldest);
+            // ADR-86 (review S-4): a later release of that grant is then a
+            // normal one, not dropped unreleased (as before; counted).
+            self.stats.doubts_evicted += 1;
         }
     }
 
@@ -1476,6 +1562,141 @@ impl Inner {
             self.holds
                 .iter()
                 .any(|((_, g), end)| end.0 > now.0 && ids.contains(g))
+        }
+    }
+
+    /// ADR-86: `id` is held here on `ino` under exactly that id.
+    fn holds_id(&self, ino: u64, id: GrantId) -> bool {
+        self.held.get(&ino).is_some_and(|h| h.id == id)
+    }
+
+    /// ADR-86: the grant held on `ino` is `id` re-affirmed under a newer id
+    /// (renamed in place): `id` was minted over at its owner, so it is dead.
+    fn renamed_from(&self, ino: u64, id: GrantId) -> bool {
+        self.held
+            .get(&ino)
+            .is_some_and(|h| h.id != id && self.lineage(h.id).contains(&id))
+    }
+
+    /// ADR-86: forget rotations of grants no longer held here under that id,
+    /// and gates whose grant is renamed or past its `end`
+    /// ([`Gate`]). Level-triggered: a lapsing grant is still held.
+    fn gc_rotations(&mut self, now: HonourMs) {
+        if self.rotate.is_empty()
+            && self.gates.is_empty()
+            && self.rotate_sent.is_empty()
+            && self.confirm.is_empty()
+        {
+            return;
+        }
+        let gone: Vec<GrantId> = self
+            .rotate
+            .iter()
+            .filter(|(id, ino)| !self.holds_id(**ino, **id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            self.rotate.remove(&id);
+        }
+        let rotate = &self.rotate;
+        self.rotate_sent.retain(|id, _| rotate.contains_key(id));
+        self.rotate_resent.retain(|id| rotate.contains_key(id));
+        if !self.confirm.is_empty() {
+            let held: BTreeSet<GrantId> = self.held.values().map(|h| h.id).collect();
+            self.confirm.retain(|id| held.contains(id));
+        }
+        let keep = self.ended_keep_ms;
+        let mut verdicts: Vec<(u64, GrantId, Option<Option<HonourMs>>)> = Vec::new();
+        for (ino, ids) in &self.gates {
+            for (id, gate) in ids {
+                let v = if self.holds_id(gate.grant_ino, *id) {
+                    Some(None)
+                } else if self.renamed_from(gate.grant_ino, *id) {
+                    None
+                } else {
+                    let end = gate.end.unwrap_or(HonourMs(now.0.saturating_add(keep)));
+                    (now < end).then_some(Some(end))
+                };
+                verdicts.push((*ino, *id, v));
+            }
+        }
+        for (ino, id, v) in verdicts {
+            let Some(ids) = self.gates.get_mut(&ino) else {
+                continue;
+            };
+            match v {
+                None => {
+                    ids.remove(&id);
+                }
+                Some(end) => {
+                    if let Some(gate) = ids.get_mut(&id) {
+                        gate.end = end;
+                    }
+                }
+            }
+            if ids.is_empty() {
+                self.gates.remove(&ino);
+            }
+        }
+    }
+
+    /// ADR-86: a rotation request of `id`'s lineage is on the wire.
+    fn rotation_out_of(&self, id: GrantId) -> bool {
+        !self.rotations_out.is_empty()
+            && self
+                .lineage(id)
+                .iter()
+                .any(|x| self.rotations_out.contains(x))
+    }
+
+    /// ADR-86: mark the grants a doubted op's tag names (by their current
+    /// ids) for rotation, and gate `inos` and each grant's own inode until it
+    /// is dead at its owner; a grant not held here any more gates `inos` for
+    /// a token memory from `now`. Returns the grants marked.
+    fn gate_doubted(&mut self, grants: &[GrantId], inos: &[u64], now: HonourMs) -> Vec<GrantId> {
+        let mut marked = Vec::new();
+        for grant in grants {
+            let id = self.current_id(*grant);
+            let held_on = self
+                .held
+                .iter()
+                .find(|(_, h)| h.id == id)
+                .map(|(ino, _)| *ino);
+            let (gate, own) = match held_on {
+                Some(ino) => {
+                    self.rotate.insert(id, ino);
+                    marked.push(id);
+                    (
+                        Gate {
+                            grant_ino: ino,
+                            end: None,
+                        },
+                        Some(ino),
+                    )
+                }
+                None => (
+                    Gate {
+                        grant_ino: u64::MAX,
+                        end: Some(HonourMs(now.0.saturating_add(self.ended_keep_ms))),
+                    },
+                    None,
+                ),
+            };
+            for i in inos.iter().copied().chain(own) {
+                self.gates.entry(i).or_default().insert(id, gate);
+            }
+        }
+        marked
+    }
+
+    /// ADR-86 (reporting): a hold of `grant`'s lineage is
+    /// still present (the core has not finished its op) but past its end.
+    fn rid_doubt_lapsed(&self, grant: GrantId, now: WaitMs) -> bool {
+        !self.holds.is_empty() && {
+            let ids = self.lineage(grant);
+            self.holds
+                .iter()
+                .any(|((_, g), end)| end.0 <= now.0 && ids.contains(g))
         }
     }
 
@@ -1666,6 +1887,9 @@ pub struct LockTables {
     /// The sum of `Inner::pins`: [`LockTables::unsettled_writes`]'s fast
     /// path while no tagged write is in a transaction here.
     pinned: AtomicUsize,
+    /// ADR-86: `Inner::core_ops.len()`: [`LockTables::registered_ops`]'s
+    /// fast path (the core checks it at every step).
+    core_ops_n: AtomicUsize,
     /// Plan 43 C7-F F-c: how long a lapsing grant parks the I/O it fences
     /// before the lapse is handled as before (ms, wait clock; `lock_owner_wait_max_ms`,
     /// set by the core). 0: a lapse is never parked (the rule before).
@@ -2864,14 +3088,305 @@ impl LockTables {
         out
     }
 
+    /// ADR-86: the core has this node's own tagged client op `rid`, which
+    /// mutates `inos`: a doubt noted for it holds while the core has it
+    /// ([`Self::end_hold`] ends it). A rid finished earlier and submitted
+    /// again (a retry by rid) is held again: a registered rid's doubt is
+    /// held before `finished_rids` is looked at.
+    pub fn register_op(&self, rid: crate::rid::Rid, inos: Vec<u64>, tag: &LockTag) {
+        let mut g = self.lock();
+        // The whole files the op's process works on: every inode its lock
+        // owners hold a lock on (those the tag's grants were minted for) and
+        // each token grant's own inode, beside the op's own.
+        let mut inos = inos;
+        let mut grants = Vec::new();
+        if !tag.is_empty() {
+            let held_ids: BTreeSet<GrantId> = g.held.values().map(|h| h.id).collect();
+            g.tag_owners.retain(|id, _| held_ids.contains(id));
+            let mut owners: BTreeSet<u64> = BTreeSet::new();
+            for t in &tag.0 {
+                let id = g.current_id(t.grant);
+                grants.push(id);
+                if let Some(o) = g.tag_owners.get(&id) {
+                    owners.extend(o.iter().copied());
+                }
+                if let Some((ino, _)) = g.held.iter().find(|(_, h)| h.id == id) {
+                    inos.push(*ino);
+                }
+            }
+            for (ino, v) in &g.local {
+                if v.iter().any(|l| owners.contains(&l.owner)) {
+                    inos.push(*ino);
+                }
+            }
+            inos.sort_unstable();
+            inos.dedup();
+        }
+        // Registered again (a held op submitted, a retry by rid): never
+        // narrowed while registered.
+        let e = g.core_ops.entry(rid).or_default();
+        e.extend(inos);
+        e.sort_unstable();
+        e.dedup();
+        let e = g.core_op_grants.entry(rid).or_default();
+        e.extend(grants);
+        e.sort_unstable();
+        e.dedup();
+        // (Owners with no lock left here stop standing for a grant: a grant
+        // held for long does not gather every owner that ever used it.)
+        if !g.tag_owners.is_empty() {
+            let live: BTreeSet<u64> = g
+                .local
+                .values()
+                .flat_map(|v| v.iter().map(|l| l.owner))
+                .collect();
+            for o in g.tag_owners.values_mut() {
+                o.retain(|x| live.contains(x));
+            }
+            g.tag_owners.retain(|_, o| !o.is_empty());
+        }
+        self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
+    }
+
+    /// ADR-86: a core of this node (re)started as `incarnation`: the ops an
+    /// earlier core registered died with it, so they are forgotten, and a
+    /// doubt held for one of them keeps the timed bound from `now` (the
+    /// table outlived that core: an in-process restart) instead of no end.
+    pub fn restart_ops(&self, incarnation: u32, now: Now) -> Vec<GrantId> {
+        let mut g = self.lock();
+        let marked = Vec::new();
+        let gone: Vec<crate::rid::Rid> = g
+            .core_ops
+            .keys()
+            .filter(|r| r.incarnation != incarnation)
+            .copied()
+            .collect();
+        if gone.is_empty() {
+            g.rotate_sent.clear();
+            g.rotations_out.clear();
+            return marked;
+        }
+        let end = WaitMs(now.wait.0.saturating_add(g.doubt_hold_ms));
+        for r in &gone {
+            // Its copies may still execute (the earlier core may have sent
+            // it): its grants are rotated and its inodes gated, as at an
+            // in-doubt end, beside the timed hold below.
+            let inos = g.core_ops.remove(r).unwrap_or_default();
+            let grants = g.core_op_grants.remove(r).unwrap_or_default();
+            let _ = (grants, inos);
+        }
+        for ((r, _), e) in g.holds.iter_mut() {
+            if gone.contains(r) && e.0 == i64::MAX {
+                *e = end;
+            }
+        }
+        self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
+        marked
+    }
+
+    /// ADR-86: the rotation state, for a test's failure message.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn rotation_state_debug(&self) -> String {
+        let g = self.lock();
+        format!(
+            "rotate {:?} sent {:?} resent {:?} out {:?} confirm {:?} gates {:?} held {:?} local {:?}",
+            g.rotate,
+            g.rotate_sent,
+            g.rotate_resent,
+            g.rotations_out,
+            g.confirm,
+            g.gates,
+            g.held,
+            g.local
+        )
+    }
+
+    /// ADR-86: the inodes registered for `rid` (tests, checks).
+    pub fn registered_inos(&self, rid: crate::rid::Rid) -> Option<Vec<u64>> {
+        self.lock().core_ops.get(&rid).cloned()
+    }
+
+    /// ADR-86: whether the core has registered `rid` (tests, checks).
+    pub fn has_op(&self, rid: crate::rid::Rid) -> bool {
+        self.lock().core_ops.contains_key(&rid)
+    }
+
+    /// ADR-86: the registered rids (the core's end-of-step check).
+    pub fn registered_ops(&self) -> Vec<crate::rid::Rid> {
+        if self.core_ops_n.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        self.lock().core_ops.keys().copied().collect()
+    }
+
+    /// ADR-86: the core ended this node's tagged op `rid` in doubt. Every
+    /// grant its tag names (through the lineage: the held grant's current
+    /// id, whatever inode it is held on) is to be re-affirmed by its owner
+    /// under a new id. Until each is dead at its owner, a new owner may not
+    /// lock the inodes the op mutates (those registered at the submit, else
+    /// `inos`) nor the grant's own inode. A token grant not held here any
+    /// more (dropped unreleased, released, lapsed) may still be live at its
+    /// owner: its gates stand for a token memory from `now` ([`Gate`]).
+    /// Returns the grants marked for rotation.
+    pub fn rotate_doubted(
+        &self,
+        tag: &LockTag,
+        rid: crate::rid::Rid,
+        inos: &[u64],
+        now: Now,
+    ) -> Vec<GrantId> {
+        let mut g = self.lock();
+        let inos: Vec<u64> = g
+            .core_ops
+            .get(&rid)
+            .cloned()
+            .unwrap_or_else(|| inos.to_vec());
+        let grants: Vec<GrantId> = tag.0.iter().map(|t| t.grant).collect();
+        g.gate_doubted(&grants, &inos, now.honour)
+    }
+
+    /// ADR-86: how long a rotation renewal is waited for before it is sent
+    /// again (the core's forward timeout).
+    pub fn set_rotation_resend_ms(&self, ms: i64) {
+        self.lock().rotation_resend_ms = ms.max(1);
+    }
+
+    /// ADR-86: whether any rotation is wanted (the renewal tick polls then).
+    pub fn rotation_any(&self, now: Now) -> bool {
+        let mut g = self.lock();
+        g.gc_rotations(now.honour);
+        !g.rotate.is_empty() || !g.confirm.is_empty() || !g.gates.is_empty()
+    }
+
+    /// ADR-86 (model test seed 20736): `id` was named by an op that ended in
+    /// doubt and the grant left this node unrotated (released, dropped,
+    /// lapsed): its gate stands until the record may live at the owner no
+    /// longer (a token memory). A write under `id` sent meanwhile could be
+    /// judged exactly there, as a copy of the doubted op could, in either
+    /// order: the core holds own writes naming it until the gate ends
+    /// (then they are refused, the record gone).
+    pub fn doubt_gated(&self, id: GrantId) -> bool {
+        let mut g = self.lock();
+        if g.gates.is_empty() {
+            return false;
+        }
+        let now = g.now_or(Now::same(i64::MIN)).honour;
+        g.gc_rotations(now);
+        g.gates
+            .values()
+            .any(|ids| ids.get(&id).is_some_and(|gate| gate.end.is_some()))
+    }
+
+    /// ADR-86: the rotations to send now. A grant is ready once no op of
+    /// the core's own tagged with it is sent and unfinished (`sent_ops`), it
+    /// is not lapsing, not being released before any rotation left, no
+    /// renewal of it is out, and none of its rotations left within the
+    /// resend time. Each is made due now; the core stamps those that leave
+    /// ([`Self::rotation_sent`]).
+    pub fn take_rotations_due(
+        &self,
+        now: Now,
+        sent_ops: &BTreeMap<GrantId, u32>,
+    ) -> BTreeSet<GrantId> {
+        let mut g = self.lock();
+        g.gc_rotations(now.honour);
+        let resend = g.rotation_resend_ms;
+        let mut out = BTreeSet::new();
+        let ids: Vec<(GrantId, u64)> = g.rotate.iter().map(|(id, ino)| (*id, *ino)).collect();
+        for (id, ino) in ids {
+            let sent_at = g.rotate_sent.get(&id).copied();
+            if sent_at.is_some_and(|at| now.honour.0 < at.0.saturating_add(resend)) {
+                continue;
+            }
+            // Busy while an op of the core's own, sent and not finished, is
+            // tagged with it (the engine's open scopes are not: an op not
+            // yet submitted is held for the rotation or tagged after it).
+            let busy = sent_ops.get(&id).copied().unwrap_or(0) > 0;
+            let Some(h) = g.held.get_mut(&ino).filter(|h| h.id == id) else {
+                continue;
+            };
+            // (A release holds its flush for the rotation, which is sent
+            // while it is released too.)
+            if busy || h.lapsing.is_some() || h.renewing.is_some() || h.until <= now.honour {
+                continue;
+            }
+            h.renew_at = h.renew_at.min(now.honour);
+            out.insert(id);
+        }
+        out
+    }
+
+    /// ADR-86: a renewal carrying the rotation of `id` left now (stamped
+    /// only for one that actually went: a resend is a real one).
+    pub fn rotation_sent(&self, id: GrantId, at: HonourMs) {
+        let mut g = self.lock();
+        if g.rotate_sent.insert(id, at).is_some() {
+            g.rotate_resent.insert(id);
+        }
+    }
+
+    /// ADR-86: the ids whose rotation request the core has in flight now
+    /// (set before each use: the core's own state is the truth).
+    pub fn set_rotations_out(&self, ids: BTreeSet<GrantId>) {
+        self.lock().rotations_out = ids;
+    }
+
+    /// ADR-86: whether the grant `id` is an id of awaits its rotation: new
+    /// own tagged ops naming it wait in the core until it is done (renamed)
+    /// or the grant is gone here.
+    pub fn rotation_pending(&self, id: GrantId) -> bool {
+        let g = self.lock();
+        let id = g.current_id(id);
+        if g.confirm.contains(&id) && g.held.values().any(|h| h.id == id) {
+            return true;
+        }
+        // Being released too (F-5): the release flush waits for the
+        // rotation and goes out under the new id. Under the old one, a copy
+        // of the doubted op could land after it, over the writes of the
+        // owners who unlocked.
+        g.rotate
+            .get(&id)
+            .is_some_and(|ino| g.held.get(ino).is_some_and(|h| h.id == id))
+    }
+
+    /// ADR-86: the answer to a rotation renewal of `id` came (re-affirmed or
+    /// not): a rotation not done is sent again when ready.
+    pub fn rotation_answered(&self, id: GrantId) {
+        let mut g = self.lock();
+        g.rotate_sent.remove(&id);
+        // An id awaiting confirmation is confirmed by a renewal answered
+        // once none of its lineage is out: ask for one now.
+        let cur = g.current_id(id);
+        if g.confirm.contains(&cur) && !g.rotation_out_of(cur) {
+            let at = g.now_or(Now::same(i64::MIN)).honour;
+            if let Some(h) = g.held.values_mut().find(|h| h.id == cur) {
+                h.renew_at = h.renew_at.min(at);
+            }
+        }
+    }
+
+    /// ADR-86: whether `id` itself still awaits its rotation (tests,
+    /// counters).
+    pub fn rotation_wanted(&self, id: GrantId) -> bool {
+        let g = self.lock();
+        g.rotate.get(&id).is_some_and(|ino| g.holds_id(*ino, id))
+    }
+
+    /// ADR-86: the current id of the held grant `id` is an id of.
+    pub fn current_id_of(&self, id: GrantId) -> GrantId {
+        self.lock().current_id(id)
+    }
+
     /// A new local turn waits for an earlier turn's op left in doubt (a
     /// rid known) until the core finishes it ([`Self::end_hold`]) or its
     /// outcome is known, at most `ms` from the doubt: a grant that is live
     /// at its executor judges the op exactly, whatever its token's window
     /// says, so the op can land after the new turn's writes until the core
-    /// has finished it (settled it, or given it up, ADR-49). `ms` is the
-    /// settle's own bound, which the core's finish always comes before.
-    /// `0`: the window only.
+    /// has finished it (settled it, or given it up, ADR-49). ADR-86: for an
+    /// op the core registered ([`Self::register_op`]) the wait has no time
+    /// end, since the core's finish can come later than any bound (a
+    /// withdrawal's give-up, ADR-77, a C7b claim); `ms` bounds only a doubt
+    /// whose rid the core never registered. `0`: the window only.
     pub fn set_doubt_hold_ms(&self, ms: i64) {
         self.lock().doubt_hold_ms = ms.max(0);
     }
@@ -2880,10 +3395,27 @@ impl LockTables {
     /// it, or gave it up in doubt): a new turn no longer waits for it. If
     /// its doubt is noted only afterwards, none is waited for.
     pub fn end_hold(&self, rid: crate::rid::Rid) {
+        let _ = self.end_hold_lapse(rid, WaitMs(i64::MIN));
+    }
+
+    /// ADR-86 (reporting): [`Self::end_hold`], returning how
+    /// long (ms) past the latest end of `rid`'s holds that had ended by
+    /// `now` the core finished it (`None`: no hold, or none ended).
+    pub fn end_hold_lapse(&self, rid: crate::rid::Rid, now: WaitMs) -> Option<u64> {
         let mut g = self.lock();
-        if g.doubt_hold_ms == 0 {
-            return;
+        if g.core_ops.remove(&rid).is_some() {
+            self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
         }
+        g.core_op_grants.remove(&rid);
+        if g.doubt_hold_ms == 0 {
+            return None;
+        }
+        let lapse = g
+            .holds
+            .iter()
+            .filter(|((r, _), end)| *r == rid && end.0 <= now.0)
+            .map(|(_, end)| u64::try_from(now.0.saturating_sub(end.0)).unwrap_or(0))
+            .max();
         let before = g.holds.len();
         g.holds.retain(|(r, _), _| *r != rid);
         if g.holds.len() == before {
@@ -2892,6 +3424,7 @@ impl LockTables {
                 g.finished_rids.pop_front();
             }
         }
+        lapse
     }
 
     /// The in-doubt op `rid` under `grant` has a definitive outcome (it
@@ -3609,9 +4142,22 @@ impl LockTables {
         let budget = self.first_use_budget_ms();
         let mut g = self.lock();
         let mut due = Vec::new();
-        let Inner { held, local, .. } = &mut *g;
+        let Inner {
+            held,
+            local,
+            rotate,
+            confirm,
+            ..
+        } = &mut *g;
         for (ino, h) in held.iter_mut() {
-            let pinned = local.get(ino).is_some_and(|v| !v.is_empty());
+            // ADR-86: a grant whose rotation is wanted (sent or not), or whose
+            // new id awaits its confirmation, is renewed even recalled and
+            // unpinned (its release flush is held for it): the rotation goes
+            // out, and is re-sent, on these renewals, and the window is kept
+            // meanwhile.
+            let pinned = local.get(ino).is_some_and(|v| !v.is_empty())
+                || rotate.contains_key(&h.id)
+                || confirm.contains(&h.id);
             if h.until > now
                 && now >= h.renew_at
                 && h.renewing.is_none()
@@ -3812,6 +4358,13 @@ impl LockTables {
                 h.id = now_id;
                 g.tombstone(old);
                 g.note_superseded(ino, old, now_id);
+                // A re-sent rotation (or an id still to be confirmed): held
+                // until a renewal answer confirms the new id.
+                if g.rotate_resent.contains(&old) || g.confirm.remove(&old) {
+                    g.confirm.insert(now_id);
+                }
+            } else if id == now_id && !g.rotation_out_of(now_id) {
+                g.confirm.remove(&now_id);
             }
             g.stats.renewals += 1;
             if let Some(l) = resumed {
@@ -4208,7 +4761,7 @@ impl LockTables {
                 owners.contains(o)
             }
         };
-        let g = self.lock();
+        let mut g = self.lock();
         let mut per_minter: BTreeMap<u64, LockToken> = BTreeMap::new();
         for (ino, v) in &g.local {
             for l in v.iter().filter(|l| mine(&l.owner)) {
@@ -4225,6 +4778,14 @@ impl LockTables {
                 if t.until_ms < e.until_ms {
                     *e = t;
                 }
+            }
+        }
+        // ADR-86: which owners each token grant stands for (an op in doubt
+        // under it gates every inode they lock: `register_op`).
+        for t in per_minter.values() {
+            let set = g.tag_owners.entry(t.grant).or_default();
+            if owners.iter().any(|o| !set.contains(o)) {
+                set.extend(owners.iter().copied());
             }
         }
         Ok(LockTag(per_minter.into_values().collect()))
@@ -4735,6 +5296,9 @@ impl LockTables {
                 // Counted once per request by the caller, which may ask
                 // again many times (`LockStats::predecessor_waits`).
                 return LocalOutcome::Predecessor;
+            }
+            if id.is_some_and(|id| g.rid_doubt_lapsed(id, now.wait)) {
+                g.stats.doubt_hold_lapsed_turns += 1;
             }
         }
         if let Some(h) = g.held.get_mut(&ino) {
@@ -7085,6 +7649,489 @@ mod token_tests {
         assert!(t.unsettled_writes(), "moved: no window to wait by");
         t.unpin(&tag);
         assert!(!t.unsettled_writes());
+    }
+
+    /// ADR-86 (M2): a node's
+    /// own grant re-affirmed under a new id (the owner's `grant` over the
+    /// node's live record, as `lock_grant` mints for `reaffirm`) kills the
+    /// old id at once for a copy with no receipt (an inbox batch), and a copy
+    /// that passed its check at the write just before is waited for by the
+    /// new grant's position (`settle_tagged_writes` reads
+    /// `unsettled_writes`).
+    #[test]
+    fn lockspan_m2_reaffirm_kills_the_old_id_and_waits_for_its_pinned_write() {
+        let t = LockTables::default();
+        t.set_clock(std::sync::Arc::new(|| readings(10_000, 70_000)));
+        let g = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(100_000), 0);
+        let mut r = foreign(1_000_000);
+        r.0[0].grant = g;
+        r.0[0].recv = None;
+        // G live and minted here: the batch's copy is judged exactly.
+        assert_eq!(t.check_tag(&r, readings(10_000, 70_000)), Ok(()));
+        assert_eq!(t.check_tag_at_write(&r, readings(10_000, 70_000)), Ok(()));
+        assert!(!t.unsettled_writes(), "live here: nothing to wait for");
+        // S6: a forward of R (a receipt) delayed long past its token's
+        // window still passes exactly while G is live here (main).
+        let mut fwd = r.clone();
+        fwd.0[0].until_ms = 1_000;
+        fwd.0[0].until_h = 1_000;
+        fwd.0[0].remaining_ms = 0;
+        fwd.0[0].recv = Some(1_000);
+        assert_eq!(t.check_tag(&fwd, readings(10_000, 70_000)), Ok(()));
+        // The node re-asks its own grant: G' minted over G's record.
+        let g2 = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(100_000), 0);
+        assert_ne!(g, g2);
+        assert!(t.get(g).is_none(), "G's record is gone with the mint");
+        assert!(
+            t.unsettled_writes(),
+            "the new grant's position must wait for the write pinned under G"
+        );
+        t.unpin(&r);
+        assert!(!t.unsettled_writes());
+        // A later copy of R under G: refused, before and at the write; the
+        // delayed forward too (its window is over).
+        assert!(t.check_tag(&fwd, readings(10_000, 70_000)).is_err());
+        assert!(t.check_tag(&r, readings(10_000, 70_000)).is_err());
+        assert!(t.check_tag_at_write(&r, readings(10_000, 70_000)).is_err());
+        // The next turn's write under G' passes.
+        let mut w = r.clone();
+        w.0[0].grant = g2;
+        assert_eq!(t.check_tag(&w, readings(10_000, 70_000)), Ok(()));
+    }
+
+    /// ADR-86 (M3): the holder
+    /// installs the owner's newer id for its grant while a local lock and
+    /// written data are under it: the lock continues (not fenced, no taint),
+    /// `written` carries over (the release still flushes it), and a doubt
+    /// noted under the old id still gates a new turn under the new one
+    /// through the lineage while its hold runs.
+    #[test]
+    fn lockspan_m3_rotation_continues_locks_and_keeps_the_doubt_by_lineage() {
+        let t = LockTables::default();
+        t.set_doubt_hold_ms(1_000_000);
+        let g = GrantId { node: 1, seq: 1 };
+        let first = HeldGrant {
+            written: true,
+            ..held(LockMode::Exclusive, 10_000)
+        };
+        assert!(matches!(t.install_held(7, first), Installed::Ok { .. }));
+        assert_eq!(
+            t.local_set(7, lk(100, true, 0, 9), Now::same(0)),
+            LocalOutcome::Done
+        );
+        let tag = LockTag(vec![LockToken::window(g, 50)]);
+        let rid = crate::rid::Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        t.pin_in_doubt(&tag, Some(rid));
+        // The owner re-affirmed the grant under a newer id.
+        let g2 = GrantId { node: 1, seq: 2 };
+        let second = HeldGrant {
+            id: g2,
+            ..held(LockMode::Exclusive, 20_000)
+        };
+        assert!(matches!(t.install_held(7, second), Installed::Ok { .. }));
+        let h = t.held(7).expect("held");
+        assert_eq!(h.id, g2);
+        assert!(h.written, "the data written under G is still to flush");
+        assert!(!h.first_use, "the local lock continued under G'");
+        assert_eq!(t.fenced(7, Now::same(100)), Fence::Ok);
+        assert!(t.lineage(g2).contains(&g), "G is in G' lineage");
+        // The owner unlocks; a new owner's turn waits for the doubt of G.
+        let _woke = t.local_unlock(7, 100, 0, 9, Now::same(100));
+        assert!(t.held(7).is_some_and(|h| h.id == g2));
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), Now::same(200)),
+            LocalOutcome::Predecessor
+        );
+        t.end_hold(rid);
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), Now::same(300)),
+            LocalOutcome::Done
+        );
+    }
+
+    fn lockspan_rid(seq: u64) -> crate::rid::Rid {
+        crate::rid::Rid {
+            node: 2,
+            incarnation: 1,
+            seq,
+        }
+    }
+
+    /// ADR-86 (m1, L3): a doubt of an op the core has holds new owners back
+    /// with no time end, on the grant and on the inodes the op mutates,
+    /// until the core finishes it; far past the timed bound too.
+    #[test]
+    fn lockspan_level_hold_lasts_while_the_core_has_the_op() {
+        let t = LockTables::default();
+        t.set_doubt_hold_ms(1_000);
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        t.install_held(
+            9,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 2 },
+                ..held(LockMode::Exclusive, i64::MAX / 4)
+            },
+        );
+        let rid = lockspan_rid(1);
+        t.register_op(rid, vec![9], &LockTag::NONE);
+        t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
+        let far = Now::same(10_000_000);
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), far),
+            LocalOutcome::Predecessor
+        );
+        assert_eq!(
+            t.local_set(9, lk(101, true, 0, 9), far),
+            LocalOutcome::Predecessor,
+            "the inode the op mutates is gated too"
+        );
+        t.end_hold(rid);
+        assert_eq!(t.local_set(7, lk(101, true, 0, 9), far), LocalOutcome::Done);
+        assert_eq!(t.local_set(9, lk(102, true, 0, 9), far), LocalOutcome::Done);
+    }
+
+    /// ADR-86: a core restarted in-process (the table outlived it): the
+    /// earlier incarnation's ops are forgotten and their doubts fall back to
+    /// the timed bound from the restart, so they do not hold for good.
+    #[test]
+    fn lockspan_a_restart_ends_the_level_holds_of_the_old_core() {
+        let t = LockTables::default();
+        t.set_doubt_hold_ms(1_000);
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        let rid = lockspan_rid(1);
+        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
+        t.restart_ops(2, Now::same(5_000));
+        assert!(!t.has_op(rid));
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), Now::same(5_500)),
+            LocalOutcome::Predecessor,
+            "the timed bound from the restart"
+        );
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), Now::same(6_001)),
+            LocalOutcome::Done
+        );
+    }
+
+    /// ADR-86 (review N-1): a doubt noted before the core registered the op
+    /// (a held op whose caller gave up) holds as long as the core has it.
+    #[test]
+    fn lockspan_a_doubt_before_the_registration_becomes_level() {
+        let t = LockTables::default();
+        t.set_doubt_hold_ms(1_000);
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        let rid = lockspan_rid(1);
+        t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
+        t.register_op(rid, vec![7], &LockTag::NONE);
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), Now::same(10_000_000)),
+            LocalOutcome::Predecessor
+        );
+    }
+
+    /// ADR-86 (review S-6): the gate covers the inodes registered at the
+    /// submit (a name-resolving op's at the finish may differ).
+    #[test]
+    fn lockspan_the_gate_uses_the_registered_inodes() {
+        let t = LockTables::default();
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        t.install_held(
+            9,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 5 },
+                ..held(LockMode::Exclusive, i64::MAX / 4)
+            },
+        );
+        let rid = lockspan_rid(1);
+        t.register_op(rid, vec![9], &LockTag::NONE);
+        assert_eq!(
+            t.rotate_doubted(
+                &LockTag(vec![LockToken::window(g, 50)]),
+                rid,
+                &[],
+                Now::same(0)
+            ),
+            vec![g]
+        );
+        assert_eq!(
+            t.local_set(9, lk(101, true, 0, 9), Now::same(10)),
+            LocalOutcome::Predecessor
+        );
+    }
+
+    /// ADR-86 (review 2 S-2): a rotation sent again after a timeout may be
+    /// minted twice: the first answer renames G to G', already minted over
+    /// at the owner. A rename makes the grant due at once, so the next
+    /// renewal (answered with the latest id) follows within a round trip.
+    #[test]
+    fn lockspan_a_renamed_grant_is_renewed_again_at_once() {
+        let t = LockTables::default();
+        let g = GrantId { node: 1, seq: 1 };
+        let g1 = GrantId { node: 1, seq: 2 };
+        let mut h = held(LockMode::Exclusive, 10_000);
+        h.renew_at = HonourMs(5_000);
+        t.install_held(7, h);
+        t.renewed(
+            7,
+            g,
+            g1,
+            LockMode::Exclusive,
+            HonourMs(100),
+            10_000,
+            500,
+            false,
+            1,
+            Now::same(100),
+        );
+        assert_eq!(t.held(7).map(|h| h.id), Some(g1));
+        let due = t.due_renewals(Now::same(100));
+        assert_eq!(
+            due.first().map(|(_, h)| h.id),
+            Some(g1),
+            "not renewed again at once"
+        );
+    }
+
+    /// ADR-86 (review 2 S-4): a core restarted in-process: the grants the
+    /// earlier core's ops were tagged with are rotated, and their inodes
+    /// gated, as at an in-doubt end.
+    #[test]
+    fn lockspan_a_restart_rotates_the_old_cores_grants() {
+        let t = LockTables::default();
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        t.install_held(
+            9,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 5 },
+                ..held(LockMode::Exclusive, i64::MAX / 4)
+            },
+        );
+        let rid = lockspan_rid(1);
+        t.register_op(rid, vec![9], &LockTag(vec![LockToken::window(g, 50)]));
+        t.restart_ops(2, Now::same(10));
+        assert!(t.rotation_wanted(g));
+        assert_eq!(
+            t.local_set(9, lk(101, true, 0, 9), Now::same(20)),
+            LocalOutcome::Predecessor
+        );
+    }
+
+    /// ADR-86 (review 2 S-3): a restarted core's rotation requests went with
+    /// the earlier core: a rotation marked sent is due again at once.
+    #[test]
+    fn lockspan_a_restart_resends_the_rotations_sent() {
+        let t = LockTables::default();
+        t.set_rotation_resend_ms(1_000_000);
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        t.rotate_doubted(
+            &LockTag(vec![LockToken::window(g, 50)]),
+            lockspan_rid(1),
+            &[],
+            Now::same(0),
+        );
+        let none = BTreeMap::new();
+        assert!(t.take_rotations_due(Now::same(10), &none).contains(&g));
+        t.rotation_sent(g, HonourMs(10));
+        t.renewed(
+            7,
+            g,
+            g,
+            LockMode::Exclusive,
+            HonourMs(10),
+            10_000,
+            500,
+            false,
+            1,
+            Now::same(10),
+        );
+        assert!(
+            t.take_rotations_due(Now::same(20), &none).is_empty(),
+            "resent within the resend time"
+        );
+        t.restart_ops(2, Now::same(30));
+        assert!(t.take_rotations_due(Now::same(30), &none).contains(&g));
+        assert!(t.lock().rotate_resent.contains(&g), "not marked re-sent");
+    }
+
+    /// ADR-86 (m3): a rid the core finished, retried by rid, is held again.
+    #[test]
+    fn lockspan_a_retried_rid_is_held_again() {
+        let t = LockTables::default();
+        t.set_doubt_hold_ms(1_000);
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        let rid = lockspan_rid(1);
+        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.end_hold(rid);
+        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
+        assert_eq!(
+            t.local_set(7, lk(101, true, 0, 9), Now::same(5_000)),
+            LocalOutcome::Predecessor
+        );
+    }
+
+    /// ADR-86 (m10, m17, m18): a rotation acts on the token's grant's current
+    /// id (re-affirmed since), stays wanted across a plain renewal of that
+    /// id and while it is lapsing, and is done once the grant is held under
+    /// a newer id.
+    #[test]
+    fn lockspan_a_rotation_follows_the_lineage_and_ends_only_with_the_id() {
+        let t = LockTables::default();
+        let g = GrantId { node: 1, seq: 1 };
+        let g2 = GrantId { node: 1, seq: 2 };
+        t.install_held(7, held(LockMode::Exclusive, 10_000));
+        t.install_held(
+            9,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 5 },
+                ..held(LockMode::Exclusive, i64::MAX / 4)
+            },
+        );
+        // Re-affirmed under g2 before the doubt: the token still names g.
+        t.renewed(
+            7,
+            g,
+            g2,
+            LockMode::Exclusive,
+            HonourMs(0),
+            10_000,
+            500,
+            false,
+            1,
+            Now::same(0),
+        );
+        assert_eq!(
+            t.local_set(7, lk(100, true, 0, 9), Now::same(0)),
+            LocalOutcome::Done
+        );
+        let marked = t.rotate_doubted(
+            &LockTag(vec![LockToken::window(g, 50)]),
+            lockspan_rid(1),
+            &[9],
+            Now::same(0),
+        );
+        assert_eq!(marked, vec![g2]);
+        assert!(t.rotation_wanted(g2));
+        // A plain renewal of g2 is not the rotation.
+        t.renewed(
+            7,
+            g2,
+            g2,
+            LockMode::Exclusive,
+            HonourMs(100),
+            10_000,
+            500,
+            false,
+            1,
+            Now::same(100),
+        );
+        assert!(t.rotation_wanted(g2));
+        // Lapsing (its window over under a local lock): still held under
+        // g2, still wanted.
+        t.set_lapse_park_ms(100_000);
+        let late = Now::same(20_000);
+        let _tick = t.lapse_tick(late);
+        assert!(t.held(7).is_some_and(|h| h.id == g2 && h.lapsing.is_some()));
+        assert!(t.rotation_wanted(g2));
+        assert!(t.rotation_any(late), "a lapsing grant is still rotated");
+        assert!(
+            t.rotation_wanted(g2),
+            "the gc dropped a lapsing grant's rotation"
+        );
+        assert_eq!(
+            t.local_set(9, lk(101, true, 0, 9), late),
+            LocalOutcome::Predecessor
+        );
+        // The owner's newer id: done, gates gone.
+        let g3 = GrantId { node: 3, seq: 7 };
+        t.renewed(
+            7,
+            g2,
+            g3,
+            LockMode::Exclusive,
+            HonourMs(20_000),
+            10_000,
+            500,
+            false,
+            3,
+            late,
+        );
+        assert!(!t.rotation_wanted(g2));
+        assert_eq!(
+            t.local_set(9, lk(101, true, 0, 9), late),
+            LocalOutcome::Done
+        );
+    }
+
+    /// ADR-86 (L2c, review MUST-2 and S-1, m22): the rotation answered by a
+    /// new owner (the grant moved from a delegate to the root, or a
+    /// takeover: another minter node) under its own id, while the grant was
+    /// lapsing and wrote data: the node goes on under the new id with the
+    /// data still to flush, nothing fenced or tainted, the old id in the
+    /// lineage.
+    #[test]
+    fn lockspan_a_rotation_answered_by_another_owner_continues_the_grant() {
+        let t = LockTables::default();
+        let g = GrantId { node: 4, seq: 1 };
+        t.install_held(
+            7,
+            HeldGrant {
+                id: g,
+                written: true,
+                ..held(LockMode::Exclusive, 1_000)
+            },
+        );
+        assert_eq!(
+            t.local_set(7, lk(100, true, 0, 9), Now::same(0)),
+            LocalOutcome::Done
+        );
+        t.set_lapse_park_ms(100_000);
+        let _tick = t.lapse_tick(Now::same(1_100));
+        assert!(t.held(7).is_some_and(|h| h.lapsing.is_some()), "lapsing");
+        assert_eq!(
+            t.rotate_doubted(
+                &LockTag(vec![LockToken::window(g, 50)]),
+                lockspan_rid(1),
+                &[],
+                Now::same(1_100)
+            ),
+            vec![g]
+        );
+        let g2 = GrantId { node: 1, seq: 9 };
+        t.renewed(
+            7,
+            g,
+            g2,
+            LockMode::Exclusive,
+            HonourMs(1_100),
+            10_000,
+            500,
+            false,
+            1,
+            Now::same(1_200),
+        );
+        let h = t.held(7).expect("held");
+        assert_eq!(h.id, g2);
+        assert!(
+            h.written,
+            "the data written under the old id is still to flush"
+        );
+        assert!(h.lapsing.is_none());
+        assert_eq!(t.fenced(7, Now::same(1_200)), Fence::Ok);
+        assert!(t.lineage(g2).contains(&g));
+        assert!(!t.rotation_wanted(g));
     }
 
     /// The token's cost on the wire (postcard, as `MutateRequest` and the

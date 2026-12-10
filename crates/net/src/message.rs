@@ -1119,6 +1119,8 @@ pub struct LockRenewWire {
     pub exclusive: bool,
     /// Plan 43 C7-F F-c: a late renewal (appended).
     pub late: bool,
+    /// ADR-86: a rotation (re-affirm under a new id; appended).
+    pub rotate: bool,
 }
 
 /// Plan 30 §M14: `constellation_authority::LockRenewResult` on the wire.
@@ -1769,6 +1771,7 @@ mod tests {
     fn maximum_lock_renewals_fit_a_frame() {
         let entries = (0..LOCK_RENEW_MAX_ENTRIES)
             .map(|_| LockRenewWire {
+                rotate: true,
                 ino: u64::MAX,
                 grant: (u64::MAX, u64::MAX),
                 exclusive: true,
@@ -1811,6 +1814,7 @@ mod tests {
         // Four times as many would not fit: the bound is the frame's.
         let entries = (0..4 * LOCK_RENEW_MAX_ENTRIES)
             .map(|_| LockRenewWire {
+                rotate: true,
                 ino: u64::MAX,
                 grant: (u64::MAX, u64::MAX),
                 exclusive: true,
