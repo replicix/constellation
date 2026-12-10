@@ -191,6 +191,28 @@ on a file nobody locks answers `EAGAIN`, after a sequencer or S3 blip
 (through xcheckfs, which runs every application as one process, that
 is any mirrored application's operation).
 
+A write under a lock whose caller gave up on it (an interrupt, the soft
+timeout) is waited for longer: while the node's core still settles it,
+every owner on the file it writes and on every file the writer's process
+holds a lock on (for SQLite the database, `-shm` and `-wal`) waits
+(`Predecessor`) for a new range or a stronger mode, with no time limit; a
+re-assert or downgrade of a range it already holds goes on. If the core ends it in doubt, the node has the
+grant its token named re-affirmed by the owner under a new id (the next
+renewal asks for it); until that answer is installed, new owners on those
+files wait, and the node's own new writes under the grant wait in the core
+and go out under the new id. If the grant leaves the node first (released,
+dropped, lapsed), new owners wait a lock TTL and two margins instead, the
+longest its record can live at the owner. Owners that already hold a lock
+on the file wait as well, for any new range: on that node every connection
+to those files (for SQLite in WAL mode, every connection to the database) waits,
+or gets `EAGAIN` (`SQLITE_BUSY`), until the doubted write settles and the
+grant is rotated: seconds, up to about 90 s at the defaults, longer under a
+lease claim. A recalled grant is rotated too and stays recalled, so the
+wait never depends on an unlock. A late copy of the abandoned write (an inbox
+batch, a forward delayed in transit) is then refused at the owner instead
+of landing over the next owner's writes
+([ADR-86](../../explanation/DECISIONS.md#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)).
+
 ### Leases, renewal and fencing
 
 A grant lasts `CONSTELLATION_LOCK_TTL_MS` (20 s). It never outlives the

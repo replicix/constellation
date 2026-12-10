@@ -1034,6 +1034,46 @@ impl Core {
             tracing::warn!(node = self.cfg.node_id, ?rid, "duplicate submit ignored");
             return;
         }
+        // ADR-86: an own tagged op is tagged with the current id of each grant
+        // (a grant re-affirmed under a newer id since the engine built the
+        // tag: the old id is dead at its owner). One whose grant awaits its
+        // rotation is held here, nothing sent, until the rotation is done or
+        // the grant is gone (`lock_release_deferred`): an op that left under
+        // the old id would be refused once the owner mints, and the ops in
+        // flight under the grant must end before the rotation goes out.
+        let mut tag = tag;
+        if origin == Origin::Client && !settle && !tag.is_empty() {
+            for t in &mut tag.0 {
+                t.grant = replica.locks().current_id_of(t.grant);
+            }
+            if tag.0.iter().any(|t| {
+                replica.locks().rotation_pending(t.grant) || replica.locks().doubt_gated(t.grant)
+            }) {
+                // Registered now (`end_lock_hold` ends it once it has been
+                // submitted and finished): a caller that gives up on it while
+                // it waits here leaves a doubt that holds as long.
+                if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
+                    replica.locks().register_op(
+                        rid,
+                        conflict_keys(&op, replica).inos.iter().copied().collect(),
+                        &tag,
+                    );
+                }
+                self.stats.lock_rotation_deferred_ops += 1;
+                self.lk
+                    .rotation_deferred
+                    .push(super::locks::DeferredSubmit {
+                        rid,
+                        op,
+                        policy,
+                        tag,
+                    });
+                // (The tick polls while it is held: its release does not
+                // always follow a renewal answer, e.g. a gate's end.)
+                self.lock_arm_renew_tick(now, replica, out);
+                return;
+            }
+        }
         // Plan 43 C2 (§5.3 item 5, Q9): a client op's own attempts end a
         // settle window before its deadline; the settle has the rest.
         let tries_for = if settle {
@@ -8124,6 +8164,14 @@ impl Core {
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.inbox.forget_tombstones(rid);
+        // ADR-86: a copy of the op may still execute somewhere (a batch whose
+        // tombstone failed, a forward delayed in transit, a park), judged
+        // exactly while its grant is live: the grant is rotated, and new
+        // owners wait for it. Before the hold ends (the doubt is noted while
+        // the core still has the op).
+        if Self::holds_lock_op(c.origin, rid, self.cfg.node_id, &c.tag) {
+            self.lock_rotate_doubted(now, rid, &c.tag, &c.op, replica, out);
+        }
         self.end_lock_hold(now, &c, rid, replica);
         if let Some(t) = c.withdraw.and_then(|w| w.retry) {
             self.cancel_timer(t, out);

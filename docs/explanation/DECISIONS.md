@@ -4319,7 +4319,17 @@ and not bookkeeping at the requester or the root.
   most the settle's own bound from the doubt (`attempts + settle_cap_span`,
   about 100 s at the defaults; an outwait extension of the settle, `Held`,
   never takes it further). That wait is the whole bound: a separate client
-  deadline would end it while the root can still execute the write. Latency
+  deadline would end it while the root can still execute the write.
+  *Amended by [ADR-86](#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)
+  (2026-12-09)*: the bound was not the settle's own (a withdrawal's give-up
+  re-bases the cap, a durable grace and a final ask extend it, ADR-77 and
+  plan 43 C7b do not cap it, and the inbox moves the first deadline), so the
+  wait is now level: it lasts while the core has the op, with no time end,
+  and covers the inodes the op mutates as well as the grant. The bound
+  above is kept only for a doubt whose rid the core never registered. And
+  the core's finish was not the end of the hazard: a batch whose tombstone
+  failed and a forward delayed in transit can still execute exactly under
+  the still-renewed grant, so the in-doubt finish now rotates the grant. Latency
   only. A non-blocking request in that time gets `EAGAIN` with no
   conflicting lock, as it does inside the token window: an accepted,
   bounded deviation (typically the rest of the core's attempt, seconds;
@@ -8722,3 +8732,204 @@ See: `crates/authority/src/core/holder.rs` (the fenced branch,
 `crates/authority/src/core/client.rs` (`settle_outwait`, the `Held` arm, the
 probe arm), `crates/meta/src/mutate.rs` (`MutateOutcome::held_outwait`),
 `crates/authority/src/core/relunr_tests.rs`.
+
+## ADR-86: A lock grant is rotated when a write under it ends in doubt
+
+**Status**: decided by the maintainer on 2026-12-09 (`Q-LOCK-DOUBT-HOLD-SPAN`,
+option U-c: stop the abandoned write from landing). A product change in the
+lock tables, the core's client and lock code, and one field on the renewal
+message. Amends [ADR-49](#adr-49-a-late-landing-is-bounded-by-what-the-executor-itself-can-see)'s
+lock rule.
+
+**Context**: ADR-49 made a new local turn wait for a tagged write left in
+doubt until the core finishes it, at most `attempts + settle_cap_span` from
+the doubt, on the premise that the core's finish comes before that bound and
+that nothing of the write can execute after the finish. Both were false. A
+settle runs past the bound: a withdrawal's give-up re-bases its cap (up to
+`f + w` more), a durable grace and a final ask extend it, ADR-77's hold and
+plan 43 C7b's claim are not capped, and the inbox moves the first deadline.
+An engine give-up at once (an interrupt, the soft timeout, the kernel cap)
+starts the wait at the submit, so the wait lapsed while the core still held
+the op. And two copies of the write can still execute after the core ends it
+in doubt: an inbox batch whose tombstone failed (U1) and a forward delayed in
+transit to the root or a stealable holder, which no echo binds (U2). Every
+P2P request is its own stream, so renewals and later writes overtake a stuck
+one. The executor judges such a copy exactly while the grant is live at its
+owner, and the node keeps the grant live by renewing it for its next turn:
+the copy landed over the next turn's acknowledged write.
+
+**Decision**:
+
+- **The wait is level.** The core registers its own tagged client ops with
+  the lock table at the submit and unregisters them at its two removal
+  sites. A doubt noted for a registered op holds new owners back while the
+  core has the op, with no time end, on the grant's lineage and on every
+  inode the op mutates. A doubt of an op the core never registered keeps the
+  timed bound. A registration the core no longer has is a bug, checked at
+  every step (`lock_holds_orphaned_max`, a debug assertion).
+- **The in-doubt finish rotates the grant.** Before the in-doubt answer
+  leaves, the core notes the doubt itself and marks every grant the tag
+  names (through the lineage: the held grant's current id, possibly
+  another file's, since a tag names one grant per minter). Every owner waits
+  on the op's inodes and on every inode the op's lock owners hold a lock on
+  (the whole files its process works on: for SQLite the database, `-shm`
+  and `-wal`; registered at the submit, with each token grant's own inode)
+  until each grant is held here under a newer id. The same inodes are held
+  while the core still has the op. A grant that leaves the
+  node unrotated (released, dropped unreleased, lapsed), or had left it
+  before the in-doubt end, may still be live at its owner up to its window:
+  its gates then stand for a token memory (`TTL + 2 × margin`) from when its
+  absence is first seen. An owner that already holds a lock on the inode
+  waits too, for any new range or a stronger mode (decided by the maintainer
+  on 2026-12-09; closes `Q-LOCK-COHOLDER-GATE` for the doubt path): a late
+  copy of the doubted write replaces the file's whole manifest or its
+  attributes, which no byte range of the write bounds, so narrowing by
+  overlap was not sound. A re-assert or downgrade of a range the owner
+  already holds goes on: it gives no new write turn.
+- **The rotation rides the renewal.** Once no op of the core's own tagged
+  with the grant is sent and unfinished (ops not yet sent are held for the
+  rotation or tagged after it), and the grant is not lapsing, its next
+  renewal carries `rotate`, also while the grant is being released (a
+  wanted rotation keeps a recalled grant renewed, unpinned or not). The tick polls
+  while a rotation is wanted. It is sent again when its answer has not come
+  within a forward timeout, so two may be out (or one delivered twice);
+  the owner mints for the first only (below). After a rename from a
+  rotation sent again, the node still renews at once and holds its new ops
+  until a renewal answer confirms the id while no rotation request of the
+  grant's lineage is out to another owner (one out to the owner that
+  answered cannot mint over its answer; one out to a takeover's successor
+  could). "Out" is read from what the core has in flight, renewals and their
+  late entries and its own results held for a lease read, so a request that
+  ended any way (an answer, a transport failure, a restart, the aging below)
+  is simply gone (a late entry stops counting as out when it ages, after
+  `LATE_RENEW_MS`, 60 s). A release begun after the rotation left holds its
+  flush for the answer. Only an answer to a rotation request clears it (a
+  re-sent one is answered with the record's id): a timeout, a relearn, the
+  aging or another renewal's answer says nothing about the mint. The grant
+  stays renewed meanwhile, recalled or not, so the rotation is sent again
+  until it is answered or the grant goes. The owner does not mint
+  under a final mirror nor on an epoch re-claim's renewal-only route. A
+  recalled grant is rotated too, in place, and stays recalled (its recall
+  is sent again for the new id), as `lock_grant` upgrades a recalled grant:
+  its release waits for the node's owners under it, who may be waiting at
+  this very gate, so waiting for the release would wait on itself.
+- **The owner re-affirms under a new id.** For the node's live record
+  (recalled or not), outside a grace and with its tenure floor known, the owner mints
+  a new id over the record (`LockTables::grant` removes the record and mints
+  in one critical section), settles the tagged writes pinned under the old id
+  and answers with the new id. A request naming an id the record no longer
+  has (a copy or a re-sent request whose first one minted, or an id
+  replaced meanwhile) is done: the owner settles the tagged writes and
+  answers with the record's id, unminted (`lock_rotations_stale`), since a
+  second mint would kill the id the first answer handed out, under which
+  the node may already write. Otherwise it renews as usual. The node
+  renames its held grant in place, as for any renewal answered under a newer
+  id: local locks, unpublished writes and the release in flight continue,
+  the old id joins the lineage, nothing is fenced or tainted, and a lapsing
+  grant resumes. That holds whatever node minted the new id (a moved
+  delegation, a takeover).
+- **Writes wait in the core while the rotation is pending.** An own tagged
+  op is tagged with each grant's current id at the submit (a tag the engine
+  built before a rename), and one naming a grant whose rotation is wanted is
+  held, with nothing sent (registered as the core's, so its caller giving up
+  holds its files), until the grant is renamed or gone here (or, renamed by a
+  rotation sent twice, until a renewal confirms the id), then submitted
+  under the current id; so is one held at the core's gate behind the doubted
+  op, which that op's finish lets go. An own write under an id whose grant
+  left the node unrotated after a doubt (released, dropped, lapsed) is held
+  until that id's gate ends, a token memory, after which its record cannot
+  live at the owner (it is then refused there): sent earlier, it could be
+  judged exactly before or after a copy of the doubted op. A grant being released holds its flush
+  for the rotation too, whether or not one left yet, and stays renewed
+  meanwhile, recalled or not, so the rotation goes out and is re-sent: a
+  flush under the old id could land before a copy of the doubted op, which
+  would then overwrite what the unlocking owners wrote (model seed 206). The
+  recall waits for it: one rotation round trip after the grant's own ops in
+  flight end (each within its deadline), plus a forward timeout per re-send;
+  nothing in it waits for a local unlock (the release began after the last
+  one), and a grant whose owner stays unreachable lapses, which ends the
+  wait. So no copy under the dying id (an inbox
+  batch would be refused) leaves the node, and the grant's in-flight ops
+  drain for the rotation to go out.
+
+**Why it is enough**: from the mint, the old id has no record at its owner.
+A copy with no receipt is refused, and one with a receipt is long past its
+window: the window ends within a lock TTL of the write, and the finish comes
+at least the attempts later. A copy that passed its check at the write just
+before the mint is in its transaction, and the answer waits for it, so the
+next turn's writes under the new id execute after it, or it never runs.
+Residual: a renewal of the old id delayed past the mint, installed at a
+table that still has an unconfirmed record or reclaims it in a grace, would
+confirm the old copy again. That takes a transit delay longer than the
+attempts: ADR-49's accepted transit residual. Likewise a rotation request
+out to another owner and delayed in transit past its late entry's aging
+(60 s), then minted there: an id it renamed to was confirmed meanwhile by
+the owner the node now renews with, and the late mint kills it (writes
+under it refused). A release flush is never let go on the aging alone.
+
+A request naming an id the record no longer has includes an older id after
+a takeover: a successor whose non-final mirror predates the mint has the
+pre-mint id, and its answer to a rotation or renewal of the minted id
+(`own_grant`) renames the holder back to it, as a plain renewal does. That
+is safe because the mirror's record is unconfirmed: the renewal that
+confirms it is sent after the doubt's finish, which comes at least the
+attempts after the doubted op's token window, so a no-receipt copy tagged
+with it fails `confirms()` and a receipt copy is past its window. It rests
+on the attempts being at least the window.
+
+**Consequences**: latency only, and only after a write under a lock already
+ended in `EIO` (in doubt). Every connection of that node to the files of the
+writer's process waits:
+for SQLite in WAL mode, `SQLITE_BUSY` (or a blocking wait) on that node's
+connections to that database until the doubted write settles, from seconds
+up to about 90 s at the defaults (the rest of its attempts and its settle),
+longer under a C7b claim or ADR-77's hold, then one rotation round trip.
+Nothing in it waits for a local unlock, so it cannot wait on itself: the
+hold ends with the core's finish, the gate with the rotation (sent also for
+a recalled grant) or, for a grant gone from the node, a token memory; every
+state that puts a rotation off ends on its own (a renewal answered or timed
+out, a lapse decided, a grace or a re-claim over, a tenure's floor known, a
+final mirror's tenure ended). Another node's lock request on a doubted
+grant's file waits for the recall: the release's flush waits for the
+rotation, one round trip after the grant's own in-flight operations end
+(each bounded by its deadline), plus a forward timeout per lost request; it
+needs no local unlock, and an unreachable owner ends it by the grant's
+lapse. Counters: `locks.coholder_gate_waits`,
+`locks.coholder_gate_wait_ms_max`, `lock_rotations_recalled`. New owners on the inodes involved wait for one renewal round trip
+after the grant's in-flight operations end (the node's own new writes under
+the grant wait meanwhile; a continuing writer's operation that stays in
+flight delays it, up to that operation's own bounds), for a token memory
+when the grant left the node unrotated, and before the finish while the
+core has the op (the settle's real overruns, unbounded under ADR-77 and C7b).
+With the owner unreachable they wait until the grant lapses on the node. A
+recalled grant is released as before, dropped unreleased as a doubted one.
+The cost may fall on another file's lock. Counters: `lock_rotations_wanted`,
+`lock_rotations_sent`, `lock_rotations_served`, `lock_rotations_deferred`,
+`lock_rotations_done`, `lock_rotations_abandoned`, `lock_rotation_pending_ms_max`,
+`lock_rotation_open_ms_max`, `lock_rotations_restart`,
+`lock_rotations_stale`, `lock_rotation_deferred_ops`, `lock_holds_orphaned_max`, `locks.doubt_gate_waits`,
+`locks.doubts_evicted` (`SWEEP-LOCKSPAN`).
+
+An in-process restart of the core rotates the grants of the ops the earlier
+core had and gates their files, as at an in-doubt end (`lock_rotations_restart`).
+The restarted core arms its renewal tick for the grants it finds, counts the
+earlier core's renewals as unanswered, keeps the earlier core's rotations as
+sent (due again at once, a release's flush still waiting for them) and asks
+again for the flush of a release that core began.
+
+**Rejected**: gating only co-holders whose new range overlaps what the
+doubted write wrote (the core sees no written extents: a data write is a
+whole-manifest commit, a `Setattr` is inode-wide); dropping the grant at the withdrawal's give-up (a no-op while
+the writer still holds its lock, it skips the release's flush, and it misses
+the delayed forward); acting at the give-up (it misses U2 and parks, and a
+give-up settle that is answered later needs nothing); a larger timed bound
+(still not the settle's real end, and it does nothing after the finish).
+
+**May revert**: no.
+
+See: `crates/meta/src/locks.rs` (`register_op`, `rotate_doubted`,
+`take_rotations_due`, `rotation_pending`, `local_set`'s gate),
+`crates/authority/src/core/locks.rs` (`lock_rotate`, `lock_rotate_doubted`,
+`lock_release_deferred`, the renewal tick), `crates/authority/src/core/client.rs`
+(`submit_as`, `finish_in_doubt`, `holds_lock_op`),
+`crates/authority/src/core/lockspan_tests.rs`.

@@ -3902,7 +3902,7 @@ impl Core {
         ino: Ino,
         id: GrantId,
         mode: LockMode,
-        (late, _rotate): (bool, bool),
+        (late, rotate): (bool, bool),
         sent: (u64, i64),
         replica: &dyn Replica,
     ) -> LockRenewResult {
@@ -4048,6 +4048,24 @@ impl Core {
             // durable; a failed write only makes the owner wait longer
             // (it refuses the answer, the table keeps the later expiry).
             self.lk.unproven.remove(&target);
+            // ADR-86: a rotation naming an id the record no longer has (a
+            // duplicate or re-sent request whose first copy rotated it, or
+            // an id replaced meanwhile) is done: the named id is dead, and
+            // a second mint would kill the id the first answer handed out,
+            // under which the holder may already write (the model test's
+            // duplicated request). Its tagged writes are settled as a
+            // rotation's are; the answer renames the holder to the record.
+            if rotate && target != id {
+                replica.settle_tagged_writes();
+                self.stats.lock_rotations_stale += 1;
+            }
+            if rotate && target == id {
+                if let Some(r) =
+                    self.lock_rotate(now, from, ino, target, (until, ttl, gen), hold, replica)
+                {
+                    return r;
+                }
+            }
             if let Some((mode, recalled)) = replica.locks().extend(target, from, until, sent) {
                 if from != self.cfg.node_id {
                     self.lock_need_horizon(until, until.plus((ttl / 4).max(0) as u64));
@@ -4102,6 +4120,91 @@ impl Core {
             };
         }
         LockRenewResult::Lost
+    }
+
+    /// ADR-86: a rotation. `from`'s own live record `target` on `ino` is
+    /// re-affirmed under a new id, minted over it (`LockTables::grant`
+    /// removes the record and mints in one critical section), so a copy of
+    /// an op tagged with the old id that is judged from now on finds no
+    /// record: no receipt (an inbox batch) is refused at once, a forward is
+    /// judged by its window, long over. A copy that passed its check at the
+    /// write just before is in its transaction: the answer waits for it
+    /// (`settle_tagged_writes`, as a grant's position does), so whatever
+    /// the holder does under the new id executes after it. As a
+    /// re-affirmation in `lock_grant`: no conflict, barrier or reservation
+    /// (the node gets nothing new); a recalled grant is rotated in place and
+    /// stays recalled. Never inside a grace (a mint is settled), before the
+    /// tenure's floor is known, under a final mirror or on the epoch
+    /// re-claim's renewal-only route. `None`: not now; the caller renews it
+    /// as usual and the node asks again.
+    #[allow(clippy::too_many_arguments)]
+    fn lock_rotate(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        ino: Ino,
+        target: GrantId,
+        (until, ttl, gen): (WaitMs, i64, u64),
+        hold: Option<FreshHold>,
+        replica: &dyn Replica,
+    ) -> Option<LockRenewResult> {
+        let old = replica.locks().get(target)?;
+        // Nothing is added under a final mirror (as for a late admission),
+        // nor on the epoch re-claim's renewal-only route (new grants wait
+        // for the re-claim): a mint the successor's mirror never saw.
+        if self.lock_final_blocks()
+            || (gen == 0 && self.epoch_reclaim_expires(now).is_some())
+            || (gen == 0 && !self.lock_tenure_floor_ready(replica))
+            || self.lock_grace_active(now, ino, replica)
+        {
+            self.stats.lock_rotations_deferred += 1;
+            return None;
+        }
+        if from != self.cfg.node_id {
+            self.lock_need_horizon(until, until.plus((ttl / 4).max(0) as u64));
+        }
+        if hold.is_some() {
+            self.lk.fresh_need = hold;
+        }
+        // A recalled grant is rotated too, in place, and stays recalled (as
+        // `lock_grant` upgrades a recalled one): its release waits for the
+        // node's owners under it, and they may be the very owners the
+        // rotation's gate holds back, so waiting for the release would wait
+        // on itself. The recall moves to the new id (its bookkeeping now,
+        // the message with the caller's actions: `lock_flush_rotated_recalls`).
+        if old.recalled {
+            if let Some(r) = self.lk.recalls.remove(&old.id) {
+                self.lk.rotation_cancel_timers.push(r.timer);
+                if let Some(req) = r.req {
+                    self.lk.recall_by_req.remove(&req);
+                }
+            }
+        }
+        let new = replica
+            .locks()
+            .grant(self.cfg.node_id, from, ino, old.mode, until, gen);
+        replica.locks().note_continues(&old, new);
+        if old.recalled {
+            self.lk.rotated_recalls.push(new);
+            self.stats.lock_rotations_recalled += 1;
+        }
+        replica.settle_tagged_writes();
+        self.lk.mirror_dirty = true;
+        self.stats.lock_rotations_served += 1;
+        tracing::info!(
+            node = self.cfg.node_id,
+            from,
+            ino,
+            old_seq = target.seq,
+            new_seq = new.seq,
+            "re-affirmed a lock grant under a new id: an op tagged with it ended in doubt"
+        );
+        Some(LockRenewResult::Ok {
+            ttl_ms: ttl as u64,
+            recalled: old.recalled,
+            id: new,
+            mode: old.mode,
+        })
     }
 
     /// ADR-86: recalls of grants rotated while recalled, re-sent for their
@@ -6149,6 +6252,35 @@ impl Core {
         }
         // (Ops held at the gate for a rotation, likewise.)
         self.release_gated(now, replica, out);
+    }
+
+    /// ADR-86: a tagged op of this node ended in doubt (`finish_in_doubt`).
+    /// The core notes the doubt itself (the engine notes it only when its
+    /// caller gave up first), before the hold ends, and asks for every
+    /// grant the tag names to be rotated; new owners on the inodes the op
+    /// mutates and on those grants' own wait until it is done.
+    pub(crate) fn lock_rotate_doubted(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        tag: &LockTag,
+        op: &constellation_meta::MutateOp,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        replica.locks().pin_in_doubt(tag, Some(rid));
+        let inos: Vec<u64> = super::client::conflict_keys(op, replica)
+            .inos
+            .into_iter()
+            .collect();
+        let marked = replica.locks().rotate_doubted(tag, rid, &inos, now);
+        for id in &marked {
+            self.lk.rotation_since.entry(*id).or_insert(now.wait);
+        }
+        self.stats.lock_rotations_wanted += marked.len() as u64;
+        if !marked.is_empty() {
+            self.lock_arm_renew_tick(now, replica, out);
+        }
     }
 
     pub(crate) fn on_lock_renew_timeout(
@@ -8234,7 +8366,24 @@ impl Core {
         replica
             .locks()
             .set_rotation_resend_ms(self.cfg.forward_timeout_ms as i64);
-        let _ = out;
+        // The grants the earlier core held (an in-process restart keeps the
+        // table) and the rotations of its ops ride this core's renewal
+        // tick: armed now, or nothing sends them (an idle grant's renewal
+        // point may be far; the model test found a rotation never left).
+        if replica.locks().held_count() > 0 || replica.locks().rotation_any(now) {
+            self.lock_arm_renew_tick(now, replica, out);
+        }
+        // A release the earlier core began (the lock table outlived it)
+        // has its flush asked for again: its answer went with that core.
+        // Should that answer still arrive, the release runs twice: the
+        // second finds the grant gone, or sends a release of a dead id,
+        // which the owner ignores.
+        for (ino, h) in replica.locks().held_all() {
+            if h.releasing {
+                self.lk.flushing.insert(ino, 0);
+                out.push(Action::LockFlush { ino, grant: h.id });
+            }
+        }
         if !self.cfg.locks {
             return;
         }

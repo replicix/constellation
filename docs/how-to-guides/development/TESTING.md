@@ -1988,7 +1988,36 @@ prints them summed over a sweep. Per seed, `SWEEP-RELUNR` prints
 `release_unresolved_settles_held`, `settles_past_cap_span` (client settles that
 ended past their start plus `settle_cap_span`: a re-based cap, a grace, a final
 ask, or timer lag), `lock_settles_past_cap_span` (those with a lock tag) and
-ADR-77's `unsettled_held_for_holder_commit`. The sim has the store fault
+ADR-77's `unsettled_held_for_holder_commit`. Per seed, `SWEEP-LOCKSPAN`
+prints ADR-86's lock counters: tagged ops finished past the timed hold
+(`finish_past_hold`, with withdrawal give-ups `wfail` and late settle starts
+`late_start`), rotations (`rot_wanted`, `rot_sent`, `rot_served`, `rot_put_off`,
+`rot_done`, `rot_pending_ms_max`, `rot_deferred_ops`), new owners gated
+(`gate_waits`), `orphaned_max` (must be 0), `fenced_ops`, `lapse_refused`,
+`doubts_evicted`, `lapsed_refusals`, `rot_abandoned`, `rot_open_ms_max`,
+`coholder_gate_waits`, `coholder_gate_wait_ms_max`, `rot_recalled`,
+`rot_restart`, `rot_stale` and the oracle's `late_unacked`. `AUTHORITY_SIM_LOCK_WRITE_WAIT_MS` overrides
+the lock lane's writer wait (an early engine give-up). The authority unit test
+`lockspan_model_random_rotations_keep_the_invariants` is ADR-86's seeded model:
+a holder core and its owner (the root, or a successor after a takeover from a
+non-final mirror) over one lossy queue (lost, duplicated and reordered
+messages, renewals failing at the transport, time past the late-renewal
+aging), with writes given up in doubt, local locks and unlocks, grant
+requests and upgrades, another node's request (a recall), releases, the lock
+lane and in-process restarts of the holder's core. After every step no new
+write leaves under an id of a held grant dead at the owner, no registered
+op's inodes shrink, and, for an op that ended in doubt, while a copy of it
+would still pass the owner's token check no new write leaves under that
+lineage and no new local range is granted on its inodes (I4; except ids a
+renewal kept live after a transit longer than the attempts, ADR-49's
+residual); once messages stop being dropped every held write, rotation,
+confirmation and release ends within a bound. `LOCKSPAN_MODEL_SEEDS`
+(default 20), `LOCKSPAN_MODEL_START` and `LOCKSPAN_MODEL_STEPS` (default 600)
+size it; `LOCKSPAN_MODEL_I4_ONLY=1` checks I4 alone,
+`LOCKSPAN_MODEL_DOUBT_HOLD_MS` shortens the timed doubt hold (a settle that
+outruns it: without ADR-86, I4 then fails) and `LOCKSPAN_MODEL_TRACE` sets
+how many steps a failure prints. With `--nocapture` it prints
+`LOCKSPAN-MODEL seeds a..b steps N doubts D faults {...}`. The sim has the store fault
 `Fault::TimeoutThenApplied { after_ms }` (the caller sees a timeout now, the
 request is applied later if its precondition holds) and
 `TimeoutThenAppliedCut` (the node's path is cut meanwhile), with

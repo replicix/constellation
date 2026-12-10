@@ -2356,7 +2356,15 @@ granting the lock elsewhere, so the fence always comes first, and an
 operation of the owner already on its way is refused by whichever
 sequencer executes it (the fencing token). With P2P up
 but the sequencer unreachable, a lock request waits for it or its
-successor, bounded (§6, Failover), and a blocking one keeps retrying.
+successor, bounded (§6, Failover), and a blocking one keeps retrying. A
+write under a lock that its caller gave up on holds new owners of the
+files involved back while the node's core still settles it; ended in doubt,
+it has its grant re-affirmed under a new id (also when recalled) before
+they go on, on every file the writer's process holds a lock on, owners
+already holding a lock there included, so a late
+copy of it (an inbox batch whose withdrawal failed, a forward delayed in
+transit) is refused instead of landing over their writes
+([ADR-86](DECISIONS.md#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)).
 
 ### Other failures
 

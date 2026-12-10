@@ -1144,6 +1144,11 @@ struct Inner {
     /// (own ops wait, a release flush too) until a renewal answer confirms
     /// the id (renewed again at once at the rename).
     confirm: BTreeSet<GrantId>,
+    /// ADR-86: lock requests (by inode and owner) waiting at a gate since
+    /// (wait clock): each counted once, and `coholder_gate_wait_ms_max`.
+    /// Bounded (`HOLDS_KEPT`, the oldest goes): a request never asked again
+    /// leaves its entry.
+    gate_waiting: BTreeMap<(u64, u64), WaitMs>,
     /// Node side (phase 2): the grant last held on each inode, for a
     /// fence captured after the lapsed grant left `held`
     /// ([`FencedOwner::grant`]).
@@ -1523,7 +1528,11 @@ impl Inner {
             Some(r) => {
                 e.rids.insert(r);
                 if self.doubt_hold_ms > 0 {
-                    if let Some(i) = self.finished_rids.iter().position(|f| *f == r) {
+                    if self.core_ops.contains_key(&r) {
+                        // ADR-86: the core has the op: held until it
+                        // finishes it, whatever that takes.
+                        self.holds.insert((r, grant), WaitMs(i64::MAX));
+                    } else if let Some(i) = self.finished_rids.iter().position(|f| *f == r) {
                         self.finished_rids.remove(i);
                     } else {
                         let end = WaitMs(since.0.saturating_add(self.doubt_hold_ms));
@@ -1563,6 +1572,14 @@ impl Inner {
                 .iter()
                 .any(|((_, g), end)| end.0 > now.0 && ids.contains(g))
         }
+    }
+
+    /// ADR-86: an op the core still has, in doubt, mutates `ino`.
+    fn ino_doubt_holds(&self, ino: u64, now: WaitMs) -> bool {
+        !self.holds.is_empty()
+            && self.holds.iter().any(|((r, _), end)| {
+                end.0 > now.0 && self.core_ops.get(r).is_some_and(|inos| inos.contains(&ino))
+            })
     }
 
     /// ADR-86: `id` is held here on `ino` under exactly that id.
@@ -3122,6 +3139,13 @@ impl LockTables {
             inos.sort_unstable();
             inos.dedup();
         }
+        // A doubt noted before the core had the op (a deferred op whose
+        // caller gave up, a retry by rid) holds as long now.
+        for ((r, _), end) in g.holds.iter_mut() {
+            if *r == rid {
+                *end = WaitMs(i64::MAX);
+            }
+        }
         // Registered again (a held op submitted, a retry by rid): never
         // narrowed while registered.
         let e = g.core_ops.entry(rid).or_default();
@@ -3154,16 +3178,26 @@ impl LockTables {
     /// table outlived that core: an in-process restart) instead of no end.
     pub fn restart_ops(&self, incarnation: u32, now: Now) -> Vec<GrantId> {
         let mut g = self.lock();
-        let marked = Vec::new();
+        let mut marked = Vec::new();
         let gone: Vec<crate::rid::Rid> = g
             .core_ops
             .keys()
             .filter(|r| r.incarnation != incarnation)
             .copied()
             .collect();
+        // The earlier core's renewals went with it (their answers come to
+        // no one here): due again at once, a renewal done twice being
+        // harmless. Its rotation requests may still be served: each is sent
+        // again at once (still wanted, a release's flush still held for it:
+        // model test seed 608), and its rename is confirmed as a re-sent
+        // one's is (S-D); their answers come to no one either.
+        for h in g.held.values_mut() {
+            h.renewing = None;
+        }
+        let sent: Vec<GrantId> = std::mem::take(&mut g.rotate_sent).into_keys().collect();
+        g.rotate_resent.extend(sent);
+        g.rotations_out.clear();
         if gone.is_empty() {
-            g.rotate_sent.clear();
-            g.rotations_out.clear();
             return marked;
         }
         let end = WaitMs(now.wait.0.saturating_add(g.doubt_hold_ms));
@@ -3173,7 +3207,7 @@ impl LockTables {
             // in-doubt end, beside the timed hold below.
             let inos = g.core_ops.remove(r).unwrap_or_default();
             let grants = g.core_op_grants.remove(r).unwrap_or_default();
-            let _ = (grants, inos);
+            marked.extend(g.gate_doubted(&grants, &inos, now.honour));
         }
         for ((r, _), e) in g.holds.iter_mut() {
             if gone.contains(r) && e.0 == i64::MAX {
@@ -4356,6 +4390,11 @@ impl LockTables {
                 // tagged with the old one hold the new one's release too.
                 let old = h.id;
                 h.id = now_id;
+                // ADR-86: renewed again at once. A rotation sent twice across
+                // a timeout can be minted twice, and the first answer names
+                // an id already minted over: the next answer names the
+                // latest (spurious refusals of no-receipt copies meanwhile).
+                h.renew_at = h.renew_at.min(now.honour);
                 g.tombstone(old);
                 g.note_superseded(ino, old, now_id);
                 // A re-sent rotation (or an id still to be confirmed): held
@@ -5299,6 +5338,62 @@ impl LockTables {
             }
             if id.is_some_and(|id| g.rid_doubt_lapsed(id, now.wait)) {
                 g.stats.doubt_hold_lapsed_turns += 1;
+            }
+        }
+        // ADR-86: a new owner on an inode an op in doubt mutates waits while
+        // the core has the op, and after it, while a grant the op's tag
+        // names is not yet rotated (its token, which may be another file's,
+        // passes exactly while the grant is live at its owner). An owner
+        // already holding a lock here goes on, as the co-holders above.
+        g.gc_rotations(now.honour);
+        let gated = g.gates.contains_key(&ino) || g.ino_doubt_holds(ino, now.wait);
+        // A re-assert or downgrade of a range this owner already holds gives
+        // it no new write turn: it goes on (POSIX never fails it; SQLite
+        // reads a refused downgrade as an I/O error).
+        let own_range = continuing
+            && g.local.get(&ino).is_some_and(|v| {
+                v.iter().any(|l| {
+                    l.owner == lock.owner
+                        && l.start <= lock.start
+                        && lock.end <= l.end
+                        && (l.write || !lock.write)
+                })
+            });
+        // Every other request waits, an owner already holding a lock here
+        // included (ADR-86, the user's decision 2026-12-09): a late copy of
+        // the doubted write replaces the whole file's manifest or its
+        // attributes, whatever range this owner holds. Counted once per
+        // waiting request (by inode and owner), and how long an owner that
+        // already held a lock waited when it goes on.
+        let key = (ino, lock.owner);
+        if gated && !own_range {
+            if let std::collections::btree_map::Entry::Vacant(e) = g.gate_waiting.entry(key) {
+                e.insert(now.wait);
+                if continuing {
+                    g.stats.coholder_gate_waits += 1;
+                } else {
+                    g.stats.doubt_gate_waits += 1;
+                }
+                // (A request never asked again leaves its entry: bounded,
+                // the oldest goes.)
+                while g.gate_waiting.len() > HOLDS_KEPT {
+                    let Some(oldest) = g
+                        .gate_waiting
+                        .iter()
+                        .min_by_key(|(_, t)| **t)
+                        .map(|(k, _)| *k)
+                    else {
+                        break;
+                    };
+                    g.gate_waiting.remove(&oldest);
+                }
+            }
+            return LocalOutcome::Predecessor;
+        }
+        if let Some(since) = g.gate_waiting.remove(&key) {
+            if continuing {
+                let ms = u64::try_from(now.wait.0.saturating_sub(since.0)).unwrap_or(0);
+                g.stats.coholder_gate_wait_ms_max = g.stats.coholder_gate_wait_ms_max.max(ms);
             }
         }
         if let Some(h) = g.held.get_mut(&ino) {
