@@ -361,6 +361,10 @@ pub(crate) struct ClientOp {
     /// made (BestEffort sends promise nothing; a replay's client has been
     /// told already).
     pub promised: Option<WaitMs>,
+    /// ADR-88: where the stamp of the latest forward's echo came from
+    /// (`None`: it carried no echo). Only for the counter of expiries of
+    /// echoes built from a frame's or a relay's stamp.
+    pub echo_origin: Option<super::StampOrigin>,
     /// What the op's sends to a possible sequencer say about running it
     /// here: see [`Sent`]. Set only through [`ClientOp::mark_sent`] and
     /// [`ClientOp::sequencer_says_mine`].
@@ -1305,6 +1309,7 @@ impl Core {
                 fence_bounces: 0,
                 stale_bounces: 0,
                 promised: None,
+                echo_origin: None,
                 sent: if in_doubt {
                     Sent::MayHaveRun
                 } else {
@@ -2368,13 +2373,20 @@ impl Core {
         to: NodeId,
         (window, client_deadline): (u64, u64),
     ) -> Option<crate::event::Echo> {
+        c.echo_origin = None;
         if c.settle {
             return None;
         }
-        let Some(&super::HeldStamp { stamp, heard, .. }) = stamps.get(&to) else {
+        let Some(&super::HeldStamp {
+            stamp,
+            heard,
+            origin,
+        }) = stamps.get(&to)
+        else {
             stats.echo_sent_without_stamp += 1;
             return None;
         };
+        c.echo_origin = Some(origin);
         let budget_ms = match (c.origin, c.policy) {
             (Origin::Client, Policy::BestEffort) => 0,
             (Origin::Client, _) => window,
@@ -2399,30 +2411,115 @@ impl Core {
     /// the safe side of `elapsed`). Only a stamp the sender minted itself
     /// counts (a reply this node's driver built for itself carries none),
     /// and within one clock of the sender the larger reading wins; across
-    /// clocks (a restart) the later receipt does.
-    fn note_stamp(&mut self, now: Now, from: NodeId, stamp: Option<crate::event::Stamp>) {
+    /// clocks (a restart) the later receipt does. ADR-88: the same for
+    /// every stamp received from its minter (`origin`: a reply or a carrier,
+    /// or a log frame's own); one received directly always replaces a
+    /// relayed one. No pair is preferred for being the most optimistic: a
+    /// fresher reading replaces an older one, so a short suspend the host
+    /// did not count never stays in the pair for good (`clock.rs` P2).
+    /// Whether the stamp was kept.
+    fn note_stamp_as(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        stamp: Option<crate::event::Stamp>,
+        origin: super::StampOrigin,
+    ) -> bool {
         let Some(stamp) = stamp else {
-            return;
+            return false;
         };
+        if from == self.cfg.node_id {
+            return false;
+        }
         if stamp.node != from {
             self.stats.echo_stamps_ignored += 1;
-            return;
+            return false;
         }
-        if self
-            .echo_stamps
-            .get(&from)
-            .is_some_and(|h| h.stamp.clock == stamp.clock && h.stamp.honour >= stamp.honour)
-        {
-            return;
+        if self.echo_stamps.get(&from).is_some_and(|h| {
+            h.origin.is_direct() && h.stamp.clock == stamp.clock && h.stamp.honour >= stamp.honour
+        }) {
+            return false;
         }
         self.echo_stamps.insert(
             from,
             super::HeldStamp {
                 stamp,
                 heard: now.wait,
-                origin: super::StampOrigin::Direct,
+                origin,
             },
         );
+        true
+    }
+
+    fn note_stamp(&mut self, now: Now, from: NodeId, stamp: Option<crate::event::Stamp>) {
+        self.note_stamp_as(now, from, stamp, super::StampOrigin::Direct);
+    }
+
+    /// ADR-88: the stamps a node relays in a frame it sent: nodes it heard
+    /// from directly. They fill an entry nothing is held for, or replace a
+    /// relayed one of the same clock with a larger reading; one of another
+    /// clock (a restart this node cannot order) replaces a relayed entry
+    /// only when the same node relayed it (frames of one subscription are
+    /// ordered); a stamp received directly is never displaced, and the
+    /// stamp of this node or of the relaying node (which minted its own for
+    /// itself) is not taken. The receipt is this step's WAIT reading, as for
+    /// a reply: a frame was never read before the step that handles it.
+    fn note_relayed(&mut self, now: Now, from: NodeId, relayed: &[crate::event::Stamp]) {
+        for &s in relayed {
+            if s.node == self.cfg.node_id || s.node == from {
+                continue;
+            }
+            let take = match self.echo_stamps.get(&s.node) {
+                None => true,
+                Some(h) if h.stamp.clock != s.clock => {
+                    let same_relayer = h.origin == super::StampOrigin::Relayed { via: from };
+                    if !same_relayer {
+                        self.stats.echo_relay_other_clock += 1;
+                    }
+                    same_relayer
+                }
+                Some(h) if h.origin.is_direct() => {
+                    self.stats.echo_relay_kept_direct += 1;
+                    false
+                }
+                Some(h) => s.honour > h.stamp.honour,
+            };
+            if take {
+                self.echo_stamps.insert(
+                    s.node,
+                    super::HeldStamp {
+                        stamp: s,
+                        heard: now.wait,
+                        origin: super::StampOrigin::Relayed { via: from },
+                    },
+                );
+                self.stats.echo_stamps_relayed_in += 1;
+            }
+        }
+    }
+
+    /// ADR-88: every stamp a peer's message carries, before anything else
+    /// is decided about the message: a refused, stale or dropped message's
+    /// stamp was really received. (The reply's is noted by
+    /// `on_mutate_reply`.)
+    pub(crate) fn note_carrier_stamps(&mut self, now: Now, from: NodeId, msg: &PeerMsg) {
+        let carried = match msg {
+            PeerMsg::LogStream { stamp, relayed, .. } => {
+                if self.note_stamp_as(now, from, *stamp, super::StampOrigin::Frame) {
+                    self.stats.echo_stamps_from_frames += 1;
+                }
+                self.note_relayed(now, from, relayed);
+                return;
+            }
+            PeerMsg::LogSubscribe { stamp, .. }
+            | PeerMsg::DelegRenew { stamp, .. }
+            | PeerMsg::DelegateStream { stamp, .. }
+            | PeerMsg::BackupAck { stamp, .. } => *stamp,
+            _ => return,
+        };
+        if self.note_stamp_as(now, from, carried, super::StampOrigin::Direct) {
+            self.stats.echo_stamps_from_carriers += 1;
+        }
     }
 
     pub(crate) fn send_forward(
@@ -3220,14 +3317,27 @@ impl Core {
             // `gen`, at most twice (it is no attempt); past that, and for
             // an expiry, which a resend would only repeat, an attempt is
             // spent and the op backs off, as `Fenced` does past its limit.
-            // `BestEffort` has no budget to resend with.
+            // `BestEffort` has no budget to resend with. ADR-88: an expiry of
+            // an echo built from a stamp that came by a frame or a relay is
+            // sent again like a challenge: the pair lost the time its stamp
+            // travelled (the root held it, a queue held the frame), which a
+            // reply's stamp does not, and the resend carries that reply's.
+            // The same bound (two), the same fresh promise; nothing ran.
             MutateOutcome::Stale { gen: stale, why } => {
+                let by_frame_or_relay = why == constellation_meta::StaleWhy::Expired
+                    && self.clients.get(&rid).is_some_and(|c| {
+                        c.echo_origin
+                            .is_some_and(|o| o != super::StampOrigin::Direct)
+                    });
+                if by_frame_or_relay {
+                    self.stats.echo_expired_relayed += 1;
+                }
                 let bounced = self.clients.get_mut(&rid).map(|c| {
                     c.close_open_send(req);
                     c.stale_bounces += 1;
                     (c.stale_bounces, c.policy)
                 });
-                let resend = why == constellation_meta::StaleWhy::Challenge
+                let resend = (why == constellation_meta::StaleWhy::Challenge || by_frame_or_relay)
                     && bounced.is_some_and(|(n, policy)| n <= 2 && policy != Policy::BestEffort);
                 if resend {
                     self.stats.echo_stale_resends += 1;

@@ -1131,6 +1131,12 @@ pub struct SimConfig {
     /// Test-only non-vacuity: the lock client does not re-check its fence
     /// after the watermark wait before it enters.
     pub skip_fence_recheck: bool,
+    /// Test-only forced schedule: a lock client's read-only turn waits this
+    /// long (sim ms) after its grant before it reads, as a watermark wait
+    /// that outlasts its grant does (counted as a position wait that timed
+    /// out), so the grant lapses meanwhile and another node's critical
+    /// section runs. 0: off.
+    pub lock_turn_delay_ms: u64,
     /// Test-only non-vacuity: a recall does not close the slot of its
     /// generation (the transition R1's rule 2 requires), so a renewal
     /// answered off the core after the recall began extends the window
@@ -1670,6 +1676,7 @@ impl Default for SimConfig {
             lock_lane_ignores_freshness: false,
             swallow_lock_idle: false,
             skip_fence_recheck: false,
+            lock_turn_delay_ms: 0,
             skip_close_on_recall: false,
             strict_commit: false,
             strict_commit_exempt: None,
@@ -6949,6 +6956,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         lock_lane_ignores_freshness: cfg.lock_lane_ignores_freshness,
         swallow_lock_idle: cfg.swallow_lock_idle,
         skip_fence_recheck: cfg.skip_fence_recheck,
+        lock_turn_delay_ms: cfg.lock_turn_delay_ms,
         skip_close_on_recall: cfg.skip_close_on_recall,
         oracles: oracles.clone(),
         rebuild_stub: cfg.rebuild_stub,

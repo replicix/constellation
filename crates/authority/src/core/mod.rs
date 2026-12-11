@@ -4366,7 +4366,7 @@ impl Core {
         // debug assertion for the tests and the simulation.
         let from_session = replica.class_from_session();
         let mut out = self.handle_event(now, event, replica);
-        self.stamp_replies(now, &mut out);
+        self.stamp_sends(now, &mut out);
         self.stats.recent_over_cap += replica.take_recent_over_cap();
         self.stats.deps_capped += self
             .deps_capped
@@ -4421,24 +4421,41 @@ impl Core {
             .collect()
     }
 
-    /// ADR-76: every `MutateReply` this step sends carries this node's
-    /// stamp, set here and nowhere else so that no reply site can forget
-    /// it. The step's reading is earlier than the real send: the safe
-    /// direction (the holder's decision is judged against a stamp that is
-    /// not later than the instant the requester heard it).
-    fn stamp_replies(&self, now: Now, out: &mut [Action]) {
+    /// ADR-76, ADR-88: every message this step sends that carries a stamp
+    /// (a `MutateReply`, a log frame, a subscription, a delegate's renewal
+    /// and stream batch, a backup's acknowledgement) carries this node's,
+    /// set here and nowhere else so that no site can forget it. The step's
+    /// reading is earlier than the real send: the safe direction (the
+    /// holder's decision is judged against a stamp that is not later than
+    /// the instant the requester heard it). A log frame also relays the
+    /// stamps this node received directly from other nodes recently
+    /// ([`Self::relay_list`]); only the stamp crosses, never when it was
+    /// heard.
+    fn stamp_sends(&mut self, now: Now, out: &mut [Action]) {
         let stamp = crate::event::Stamp {
             node: self.cfg.node_id,
             clock: self.cfg.clock_id,
             honour: now.honour,
         };
         for action in out {
-            if let Action::Send {
-                msg: PeerMsg::MutateReply { stamp: slot, .. },
-                ..
-            } = action
-            {
-                *slot = Some(stamp);
+            let Action::Send { to, msg } = action else {
+                continue;
+            };
+            match msg {
+                PeerMsg::MutateReply { stamp: slot, .. }
+                | PeerMsg::LogSubscribe { stamp: slot, .. }
+                | PeerMsg::DelegRenew { stamp: slot, .. }
+                | PeerMsg::DelegateStream { stamp: slot, .. }
+                | PeerMsg::BackupAck { stamp: slot, .. } => *slot = Some(stamp),
+                PeerMsg::LogStream {
+                    stamp: slot,
+                    relayed,
+                    ..
+                } => {
+                    *slot = Some(stamp);
+                    *relayed = self.relay_list(now, *to);
+                }
+                _ => {}
             }
         }
     }
@@ -4809,6 +4826,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        self.note_carrier_stamps(now, from, &msg);
         match msg {
             PeerMsg::MutateRequest {
                 req,

@@ -9178,6 +9178,36 @@ never fenced.
   that re-attaches to the park refreshes it. Exempt: settles, decided rids,
   journal replays, best-effort atime batches (budget 0, max-merge), and the
   restart quarantine's `Held`.
+- **Stamps before the first forward (DF4's first contact).** A requester
+  keeps a stamp it receives, whatever carried it, with its own WAIT reading at
+  receipt: the proof of [ADR-76](#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)
+  needs only that the mint precedes the receipt, so the gate is unchanged and
+  only the ways to receive a stamp grow. Every log frame carries its sender's
+  own stamp; a subscription, a delegate's renewal and stream batch and a
+  backup's acknowledgement carry theirs; the root keeps them (before it judges
+  the message: a refused or dropped message's stamp was received) and relays,
+  in each frame, the stamps it received directly from other nodes, once per
+  subscriber, at most 64 (the freshest), none heard longer ago than the relay
+  window (`relay_cap_ms`: a heartbeat and a quarter, at most half a settle
+  window). Only the stamp crosses, never when the root heard it: the
+  requester's elapsed time counts from its own receipt, so a relayed pair loses
+  the time the root held it, which only moves `run_by` earlier (`Expired` at
+  worst, never later). A held pair's quality is fixed at receipt and does not
+  decay with its age, which is why the window is applied at the root only. Held
+  with an origin: a stamp received from its minter (a reply, a carrier, a
+  frame's own) replaces a relayed one and is replaced by a later reading of
+  its clock (no pair is kept for being the most optimistic: a suspend the host
+  did not count, `clock.rs` P2, would then stay in the pair for good); a
+  relayed one fills an absent entry or replaces a relayed one of its clock with
+  a larger reading, never a direct one, and one of another clock (a restart
+  this node cannot order) only from the node that relayed the one held. Only a
+  stamp received directly is relayed. The simulation audits every bound forward
+  in true time against its requester's promise (`echo_bound_true_time`).
+  An expiry of an echo built from a frame's or a relay's stamp is sent again at
+  once like a challenge (nothing ran; the reply's stamp binds the resend, so a
+  second expiry spends an attempt as before). Residual first-contact challenges: a forward before the first frame of a
+  just-learned holder that was not a backup (S3 acquire), a delegate that
+  renewed outside the window before a requester subscribed, a minter restart.
 - **Oracles.** O2 (a final refusal a requester is sent has the decider's row
   before it leaves), O6 (a rid with both an executed and a refusal row in the
   log: the existing `refused_and_completed`), O7 (a journal replay is never
@@ -9202,8 +9232,12 @@ refusal waits one commit before it is answered; a peer's first forward to a
 root (or to a stealable delegate) is challenged once (the reply brings the
 stamp), which is one round trip more at every first contact, so after every
 takeover and every new delegate too: about 5% of the root-bound forwards in
-the sweeps (2.9 a seed, against 55 the root judged); a forward a root parks
-past its requester's budget is `Stale` and sent again.
+the sweeps (2.9 a seed, against 55 the root judged), except where a stamp was
+received first (above); a forward a root parks past its requester's budget is
+`Stale` and sent again. A relayed stamp costs its forward the time the root
+held it (at most the relay window) of its budget; wire: 24 bytes per stamp on
+a frame, a subscription, a renewal, a stream batch and an acknowledgement, at
+most 64 on a frame.
 
 **Accepted cost, deferred to phase 4** (review SHOULD-5): the per-incarnation
 state is never pruned: `Core::floor_journaled`, `Meta::floors` and the `local`

@@ -6018,6 +6018,27 @@
           "minimum": 0,
           "type": "integer"
         },
+        "stamps_from_carriers": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stamps_from_frames": {
+          "description": "ADR-88 (stamps before the first forward): stamps this node kept from\na log frame's own stamp, from a carrier sent to it (a subscription, a\ndelegate's renewal or stream batch, a backup's acknowledgement), and\nfrom a frame's relayed list; and, as the holder, stamps it relayed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stamps_relayed_in": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stamps_relayed_out": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "subscribers_dropped": {
           "format": "uint64",
           "minimum": 0,
@@ -6065,7 +6086,11 @@
         "served",
         "declined",
         "frames_sent",
-        "subscribers_dropped"
+        "subscribers_dropped",
+        "stamps_from_frames",
+        "stamps_from_carriers",
+        "stamps_relayed_in",
+        "stamps_relayed_out"
       ],
       "type": "object"
     },

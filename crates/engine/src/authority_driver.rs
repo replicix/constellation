@@ -588,6 +588,62 @@ struct SubscriberSink {
     queued_bytes: Arc<AtomicU64>,
 }
 
+/// `Driver::stream_to`'s body: queue one frame for subscriber `to` or, when
+/// its queue is full, over the byte budget or closed, remove it and tell the
+/// core (`Event::SubscriberGone`), which forgets what it marked as relayed on
+/// the dropped stream (ADR-88: the subscription that follows starts clean).
+fn offer_frame(
+    subscribers: &mut HashMap<NodeId, SubscriberSink>,
+    int_tx: &mpsc::UnboundedSender<Internal>,
+    stream_buffer_bytes: u64,
+    (to, req): (NodeId, OpId),
+    event: LogEvent,
+    (bytes, seq): (u64, Option<u64>),
+) {
+    let Some(sink) = subscribers.get(&to) else {
+        let _ = int_tx.send(Internal::Event(Event::SubscriberGone { node: to, req }));
+        return;
+    };
+    if sink.req != req {
+        return;
+    }
+    let over_budget =
+        sink.queued_bytes.load(Ordering::Relaxed) + bytes > stream_buffer_bytes && bytes > 0;
+    let sent = if over_budget {
+        Err("byte budget")
+    } else {
+        sink.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+        match sink.tx.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err("queue full"),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("gone"),
+        }
+    };
+    match sent {
+        Ok(()) => {
+            if let Some(seq) = seq {
+                tracing::debug!(
+                    target: "constellation::log_stream",
+                    to,
+                    seq,
+                    bytes,
+                    "stream send queued"
+                );
+            }
+        }
+        Err(why) => {
+            tracing::info!(
+                target: "constellation::log_stream",
+                subscriber = to,
+                why,
+                "dropping a log-stream subscriber; it falls back to S3"
+            );
+            subscribers.remove(&to);
+            let _ = int_tx.send(Internal::Event(Event::SubscriberGone { node: to, req }));
+        }
+    }
+}
+
 /// Plan 30 §M7: how long a sync round waits for the upload pass before
 /// shipping what is already shippable (`CONSTELLATION_ROUND_UPLOAD_WAIT_MS`,
 /// default 250). The ship defers every transaction whose manifest still
@@ -7023,53 +7079,14 @@ impl Driver {
     /// more than the byte budget, drops the subscriber (it falls back to
     /// S3 and resubscribes), and the core is told.
     fn stream_to(&mut self, to: NodeId, req: OpId, event: LogEvent, bytes: u64, seq: Option<u64>) {
-        let Some(sink) = self.subscribers.get(&to) else {
-            let _ = self
-                .int_tx
-                .send(Internal::Event(Event::SubscriberGone { node: to, req }));
-            return;
-        };
-        if sink.req != req {
-            return;
-        }
-        let over_budget = sink.queued_bytes.load(Ordering::Relaxed) + bytes
-            > self.stream_buffer_bytes
-            && bytes > 0;
-        let sent = if over_budget {
-            Err("byte budget")
-        } else {
-            sink.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
-            match sink.tx.try_send(event) {
-                Ok(()) => Ok(()),
-                Err(mpsc::error::TrySendError::Full(_)) => Err("queue full"),
-                Err(mpsc::error::TrySendError::Closed(_)) => Err("gone"),
-            }
-        };
-        match sent {
-            Ok(()) => {
-                if let Some(seq) = seq {
-                    tracing::debug!(
-                        target: "constellation::log_stream",
-                        to,
-                        seq,
-                        bytes,
-                        "stream send queued"
-                    );
-                }
-            }
-            Err(why) => {
-                tracing::info!(
-                    target: "constellation::log_stream",
-                    subscriber = to,
-                    why,
-                    "dropping a log-stream subscriber; it falls back to S3"
-                );
-                self.subscribers.remove(&to);
-                let _ = self
-                    .int_tx
-                    .send(Internal::Event(Event::SubscriberGone { node: to, req }));
-            }
-        }
+        offer_frame(
+            &mut self.subscribers,
+            &self.int_tx,
+            self.stream_buffer_bytes,
+            (to, req),
+            event,
+            (bytes, seq),
+        );
     }
 
     /// Plan 30 §M7, subscriber side: open the stream and turn what it
@@ -8968,6 +8985,83 @@ mod tests {
     };
     use constellation_net::Payload;
     use std::collections::HashMap;
+
+    fn heartbeat(n: u64) -> constellation_net::LogEvent {
+        constellation_net::LogEvent::Frame {
+            n,
+            epoch: 1,
+            head: 0,
+            segment: None,
+            stamp: None,
+            relayed: Vec::new(),
+        }
+    }
+
+    /// ADR-88 (review SHOULD-B): a frame the driver cannot queue (the queue is
+    /// full, or the bytes over the budget, or the stream closed) takes its
+    /// subscriber with it and tells the core (`SubscriberGone`): the core
+    /// marks a stamp relayed when it builds the frame, and only the
+    /// subscriber's end lets the next subscription relay it again. A frame
+    /// that fits keeps the subscriber and tells nothing.
+    #[test]
+    fn a_frame_that_does_not_fit_removes_its_subscriber_and_tells_the_core() {
+        use super::{offer_frame, SubscriberSink};
+        use constellation_authority::{Event, OpId};
+        use std::sync::atomic::AtomicU64;
+        for case in ["queue full", "byte budget", "closed", "fits"] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let (int_tx, mut int_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut subscribers = HashMap::new();
+            subscribers.insert(
+                3,
+                SubscriberSink {
+                    req: OpId(31),
+                    tx,
+                    queued_bytes: Arc::new(AtomicU64::new(0)),
+                },
+            );
+            let (budget, bytes) = if case == "byte budget" {
+                (10, 11)
+            } else {
+                (100, 5)
+            };
+            match case {
+                "queue full" => {
+                    subscribers[&3].tx.try_send(heartbeat(0)).expect("one fits");
+                }
+                "closed" => rx.close(),
+                _ => {}
+            }
+            offer_frame(
+                &mut subscribers,
+                &int_tx,
+                budget,
+                (3, OpId(31)),
+                heartbeat(1),
+                (bytes, None),
+            );
+            let told = int_rx.try_recv().ok();
+            if case == "fits" {
+                assert!(
+                    subscribers.contains_key(&3),
+                    "{case}: the subscriber was dropped"
+                );
+                assert!(told.is_none(), "{case}: the core was told");
+            } else {
+                assert!(subscribers.is_empty(), "{case}: the subscriber stayed");
+                assert!(
+                    matches!(
+                        told,
+                        Some(super::Internal::Event(Event::SubscriberGone {
+                            node: 3,
+                            req: OpId(31)
+                        }))
+                    ),
+                    "{case}: the core was not told"
+                );
+            }
+        }
+    }
 
     /// TFIX R2: a settle's RPC stays open past the forward timeout: its late
     /// answer is delivered (the arm hands it to the core as the normal

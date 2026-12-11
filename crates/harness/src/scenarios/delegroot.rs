@@ -306,6 +306,31 @@ pub(super) fn delegate_d1(name: &str, clients: &[Client], backed: bool) -> Resul
     })?;
     delegate(a, "/d1", b_id)?;
     let gen = wait_installed(b, "/d1", Duration::from_secs(20))?;
+    // ADR-88: the stamps reach the cores through the driver (the codec's
+    // round trip does not cover its mapping; the simulation's bus carries
+    // the core's own messages). The root keeps the stamps its delegate's
+    // renewals and subscription carry, and the delegate keeps the stamp of
+    // every frame the root streams to it.
+    eventually(
+        "the stamps cross the driver (a keeps b's, b keeps a's)",
+        Duration::from_secs(30),
+        || {
+            let (sa, sb) = (a.control_status()?, b.control_status()?);
+            let kept = |s: &serde_json::Value, k: &str| s["log_stream"][k].as_u64().unwrap_or(0);
+            anyhow::ensure!(
+                kept(&sa, "stamps_from_carriers") > 0,
+                "a kept no stamp a carrier brought: {}",
+                sa["log_stream"]
+            );
+            anyhow::ensure!(
+                !sb["log_stream"]["enabled"].as_bool().unwrap_or(false)
+                    || kept(&sb, "stamps_from_frames") > 0,
+                "b kept no stamp a frame brought: {}",
+                sb["log_stream"]
+            );
+            Ok(())
+        },
+    )?;
     if backed {
         let backups = super::m9::wait_for_backup(a, Duration::from_secs(30))?;
         anyhow::ensure!(

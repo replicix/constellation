@@ -640,6 +640,8 @@ pub struct NodeEnv {
     pub swallow_lock_idle: bool,
     /// See `SimConfig::skip_fence_recheck`.
     pub skip_fence_recheck: bool,
+    /// See `SimConfig::lock_turn_delay_ms`.
+    pub lock_turn_delay_ms: u64,
     /// See `SimConfig::skip_close_on_recall`.
     pub skip_close_on_recall: bool,
     /// Plan 43 C0: the commit-rule oracles' shared plumbing.

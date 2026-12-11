@@ -935,6 +935,10 @@ impl EngineControl {
                     declined: stats.stream_declined,
                     frames_sent: stats.stream_frames_sent,
                     subscribers_dropped: stats.stream_subscribers_dropped,
+                    stamps_from_frames: stats.echo_stamps_from_frames,
+                    stamps_from_carriers: stats.echo_stamps_from_carriers,
+                    stamps_relayed_in: stats.echo_stamps_relayed_in,
+                    stamps_relayed_out: stats.echo_stamps_relayed_out,
                 }
             },
             forward_dedup_hits: stats.forward_dedup_hits,

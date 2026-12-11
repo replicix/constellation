@@ -68691,6 +68691,72 @@ mod c2g_settle {
         assert!(forward_to_1(&out).is_none(), "{out:?}");
     }
 
+    /// FX-3 (c), plain form, directed: the replacement of the plain-`Held`
+    /// slot of the sim pin `fx3_settle_and_drop_held_agree_at_the_c5_boundary`
+    /// (no seed of 0..89,999 has the final ask answered by a plain `Held` since
+    /// ADR-88's stamps moved the schedules, so the sim cannot hold it). The
+    /// settle's final ask is answered `Held` that says no lost chunk and no
+    /// drop (the hold ended, the row waits for what follows): the deadline
+    /// moves one settle window past that answer (never past the cap), once,
+    /// the op is not told in doubt, and the root's later answer, after the
+    /// deadline the final ask would have ended the settle at, settles it. Fails
+    /// if a plain `Held` at the final ask moves nothing (the settle would end
+    /// in doubt with the root reachable: the I4 violation FX-3 closed).
+    #[test]
+    fn fx3_directed_a_plain_held_at_the_final_ask_leaves_the_settle_its_window() {
+        let (mut r, rid, req) = final_ask_out(true, false);
+        let window = r.core.dl_t().settle_window;
+        let before = r.core.clients[&rid].settle_until;
+        r.advance(20);
+        let out = r.step(held_reply_saying(req, false, false));
+        assert!(!told_in_doubt(&out, rid), "ended at once: {out:?}");
+        let moved = r.core.clients[&rid].settle_until;
+        assert_eq!(
+            moved,
+            r.clk()
+                .wait
+                .plus(window)
+                .min(r.core.clients[&rid].settle_cap),
+            "one window past the answer"
+        );
+        assert!(moved > before, "the deadline did not move");
+        assert_eq!(r.core.stats.settle_final_asks_ended_hold, 1);
+        assert_eq!(r.core.stats.settle_final_asks_releasing, 0);
+        assert_eq!(r.core.stats.settle_final_asks_held, 0);
+        // The clock passes the deadline the final ask had: the settle lives.
+        let retry = r.core.clients[&rid].timer.expect("the backoff");
+        let past = before.since(r.clk().wait).max(0) as u64 + 1;
+        assert!(r.clk().wait.plus(past) < moved, "the window outlasts it");
+        r.advance(past);
+        let out = r.step(Event::Timer { id: retry });
+        let Some(PeerMsg::MutateRequest { req: again, .. }) = forward_to_1(&out) else {
+            panic!("no re-ask: {out:?}");
+        };
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::MutateReply {
+                req: again,
+                outcome: MutateOutcome::Abandoned,
+                base: None,
+                position: constellation_meta::Position::ZERO,
+                gen: 0,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp: None,
+            },
+        });
+        assert!(!told_in_doubt(&out, rid), "{out:?}");
+        assert!(
+            replies(&out)
+                .iter()
+                .any(|(x, a)| *x == rid
+                    && matches!(a, ClientReply::Outcome(MutateOutcome::Abandoned))),
+            "the root's later answer settles the op: {out:?}"
+        );
+    }
+
     /// ADR-58 M3 (one window for a frozen-epoch settle): a deadline moved by
     /// the frozen-epoch grace (`forward_grace`) takes neither C5's final ask
     /// nor C5b's final route: they would stack a second forward timeout.
@@ -112698,6 +112764,49 @@ mod echo_requester {
             "sorted by node"
         );
         assert_eq!(root.core.stats.echo_relay_over_cap, extra as u64);
+    }
+
+    /// Review SHOULD-6: a stamp is marked relayed when the frame is built,
+    /// and a frame the driver drops takes its subscriber with it
+    /// (`SubscriberGone`), so the subscription that follows starts with
+    /// nothing marked and gets the stamp again. (The driver's side of it is
+    /// `a_frame_that_does_not_fit_removes_its_subscriber_and_tells_the_core`.)
+    #[test]
+    fn a_stamp_marked_relayed_is_relayed_again_after_the_subscriber_is_dropped() {
+        let (mut root, hb) = root_serving_3();
+        let every = root.core.stream_heartbeat_every();
+        root.advance(every - 100);
+        let s4 = stamp_of(4, 1, 4_000_000);
+        root.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::BackupAck {
+                req: OpId(42),
+                epoch: 1,
+                acked: 0,
+                sealed: false,
+                fresh: false,
+                stamp: Some(s4),
+            },
+        });
+        root.advance(100);
+        let out = root.step(Event::Timer { id: hb });
+        assert_eq!(relayed_to(&out, 3), vec![s4], "{out:?}");
+        // The driver dropped the subscriber (its queue was full) and the
+        // node subscribes again.
+        root.step(Event::SubscriberGone {
+            node: 3,
+            req: OpId(31),
+        });
+        let served = root.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LogSubscribe {
+                req: OpId(32),
+                from: 1,
+                stamp: None,
+            },
+        });
+        // (The opening frame of the new subscription relays it again.)
+        assert_eq!(relayed_to(&served, 3), vec![s4], "{served:?}");
     }
 
     /// T5, MUST-1: a relayed stamp fills an absent entry or replaces a

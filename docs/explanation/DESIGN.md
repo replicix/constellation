@@ -1642,7 +1642,12 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   requester has no stamp yet. Settles, the designee's own ops and rids it has
   already decided are exempt. Since ADR-88 every executor is bound alike (the
   root and every generation of the node, with journal replays and best-effort
-  atime batches exempt), and a root judges a park again when it releases it. No cross-node clock is read, and a designee cut
+  atime batches exempt), and a root judges a park again when it releases it.
+  A requester receives a stamp from a reply, from a log frame (its sender's
+  own, and the stamps the root received directly from other nodes within a
+  relay window) and the root from a subscription, a renewal, a stream batch or
+  an acknowledgement, so the first forward to the root, to a delegate or to a
+  backup that took over usually carries an echo already. No cross-node clock is read, and a designee cut
   from the root serves its peers as before. Not closed: a row executed in time
   whose reply is lost and which lands after the in-doubt answer (a holder
   outage longer than the remaining budget); the renewal window

@@ -278,6 +278,13 @@ node that re-bootstraps across a gap wider than that window cannot
 resolve an op stranded in it; such an op fails with `EIO`, never with a
 re-execution.
 
+A forward to a non-stealable holder carries an echo of the stamp its requester
+last heard from that holder (the holder challenges one that carries none, one
+round trip). A requester hears a holder's stamp on any reply, and also before
+its first forward: every log frame carries its sender's stamp and the stamps the
+root received directly from its delegates, backups and subscribers within a
+short window (ADR-88).
+
 The age is not the whole rule (ADR-88). A `completed` row, and a `recent`
 outcome the holder keeps, is dropped only when its rid is *dead* as well: at or
 below the floor its requester published and not pinned. The requester's floor

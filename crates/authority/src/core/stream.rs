@@ -80,7 +80,7 @@
 use super::{Core, Timer};
 use crate::action::Action;
 use crate::event::PeerMsg;
-use crate::ids::{Epoch, NodeId, Now, OpId, Seq, TimerId, WaitMs};
+use crate::ids::{Epoch, HonourMs, NodeId, Now, OpId, Seq, TimerId, WaitMs};
 use crate::replica::Replica;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -91,6 +91,9 @@ struct Served {
     /// The next frame number.
     n: u64,
     last_sent: WaitMs,
+    /// ADR-88: the `(clock, reading)` of each node's stamp last relayed to
+    /// (or left out of, as aged) this subscriber: a stamp goes once.
+    relayed_to: BTreeMap<NodeId, (u64, HonourMs)>,
 }
 
 /// This node's subscription to a holder.
@@ -270,6 +273,55 @@ impl Core {
 
     // ---- holder side ----
 
+    /// ADR-88: the stamps a frame to `to` relays: those this node received
+    /// directly from other nodes (never `to`'s own, never one it got by
+    /// relay itself), heard within [`Self::relay_cap_ms`], not yet sent to
+    /// this subscriber at this reading, the freshest `super::MAX_RELAYED_STAMPS`,
+    /// sorted by node. Only a stamp received from its minter is relayed:
+    /// the loss a relayed pair carries (the time this node held it) is then
+    /// at most the cap, whatever the number of hops.
+    pub(crate) fn relay_list(&mut self, now: Now, to: NodeId) -> Vec<crate::event::Stamp> {
+        let cap = self.relay_cap_ms();
+        let me = self.cfg.node_id;
+        let sent = self
+            .stream
+            .served
+            .get(&to)
+            .map(|s| s.relayed_to.clone())
+            .unwrap_or_default();
+        let mut fresh: Vec<(WaitMs, crate::event::Stamp)> = Vec::new();
+        let mut considered: Vec<crate::event::Stamp> = Vec::new();
+        let mut aged = 0u64;
+        for h in self.echo_stamps.values() {
+            if !h.origin.is_direct() || h.stamp.node == me || h.stamp.node == to {
+                continue;
+            }
+            if sent.get(&h.stamp.node) == Some(&(h.stamp.clock, h.stamp.honour)) {
+                continue;
+            }
+            if now.wait.since(h.heard) > cap {
+                aged += 1;
+                considered.push(h.stamp);
+                continue;
+            }
+            fresh.push((h.heard, h.stamp));
+        }
+        fresh.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.node.cmp(&b.1.node)));
+        let over = fresh.len().saturating_sub(super::MAX_RELAYED_STAMPS);
+        fresh.truncate(super::MAX_RELAYED_STAMPS);
+        let mut list: Vec<crate::event::Stamp> = fresh.into_iter().map(|(_, s)| s).collect();
+        list.sort_by_key(|s| s.node);
+        if let Some(served) = self.stream.served.get_mut(&to) {
+            for s in list.iter().chain(&considered) {
+                served.relayed_to.insert(s.node, (s.clock, s.honour));
+            }
+        }
+        self.stats.echo_stamps_relayed_out += list.len() as u64;
+        self.stats.echo_relay_aged += aged;
+        self.stats.echo_relay_over_cap += over as u64;
+        list
+    }
+
     /// The holder's cursor passed `seq` (shipped it, landed its marker,
     /// or read it back from S3): remember it and stream it.
     pub(crate) fn stream_passed(
@@ -371,6 +423,7 @@ impl Core {
                 req,
                 n: 0,
                 last_sent: now.wait,
+                relayed_to: BTreeMap::new(),
             },
         );
         if self.epoch_streams_ahead() {

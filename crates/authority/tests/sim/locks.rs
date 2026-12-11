@@ -1477,13 +1477,24 @@ pub async fn client_lock(
                 let keys = [ReadKey::Ino(data)];
                 let mut spent = 0;
                 turn_ready = true;
-                while !h.meta.session_ready_at(&keys, &grant_position) {
-                    if spent >= wait_budget_ms || !h.alive() {
+                // (`lock_turn_delay_ms`: a read-only turn is held back this long
+                // whatever the watermark says, and counted as the position wait
+                // that timed out.)
+                let delay = if step.write {
+                    0
+                } else {
+                    cluster.env.lock_turn_delay_ms
+                };
+                while !h.meta.session_ready_at(&keys, &grant_position) || spent < delay {
+                    if spent >= wait_budget_ms.max(delay) || !h.alive() {
                         turn_ready = false;
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     spent += 5;
+                }
+                if delay > 0 {
+                    turn_ready = false;
                 }
                 if !turn_ready {
                     ghost.count(|c| c.position_timeouts += 1);

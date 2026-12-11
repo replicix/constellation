@@ -2418,6 +2418,14 @@ pub struct LogStreamStatus {
     pub declined: u64,
     pub frames_sent: u64,
     pub subscribers_dropped: u64,
+    /// ADR-88 (stamps before the first forward): stamps this node kept from
+    /// a log frame's own stamp, from a carrier sent to it (a subscription, a
+    /// delegate's renewal or stream batch, a backup's acknowledgement), and
+    /// from a frame's relayed list; and, as the holder, stamps it relayed.
+    pub stamps_from_frames: u64,
+    pub stamps_from_carriers: u64,
+    pub stamps_relayed_in: u64,
+    pub stamps_relayed_out: u64,
 }
 
 /// Plan 30 §M4: records held back behind unrecoverable pending chunks.
