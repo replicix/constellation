@@ -941,33 +941,20 @@ fn an_op_sent_after_a_renewal_carries_the_renewed_window() {
 }
 
 /// Must-fix 2's re-issue rule: an op refused for its token's window is
-/// sent again (fresh rid, fresh token) only while every grant it named is
-/// still held and honoured here under a window renewed since — never for
-/// a grant that is no longer honoured, and not for one whose window did
-/// not move (an ended grant is renewed no more), so it cannot loop.
+/// sent again (fresh rid, fresh token) at once while every grant it named
+/// is still held and honoured here under a window renewed since, and never
+/// for a grant that is no longer honoured. ADR-89: honoured but not renewed
+/// since, its renewal is urged and the caller asked to wait (`Wait`); the
+/// renewal's answer, here written into the table as the lane would, lets it
+/// go again.
 #[test]
 fn a_refused_op_is_reissued_only_under_a_renewed_honoured_grant() {
-    // The window an op was sent with is the grant's end mapped onto the wall
-    // clock, and the mapping moves by a millisecond as the host's clocks
-    // drift apart (a slewed wall clock against the raw one the honour clock
-    // counts): between two readings a host that ran something else may have
-    // moved it, which is no renewal. Such a re-issue is harmless (the grant
-    // is honoured) and ends with it: the op taking the window it is sent
-    // under again leaves nothing to re-issue.
-    let settled = |why: &str| {
-        for _ in 0..8 {
-            if crate::locks::reissue_after_lapse() == Reissue::No {
-                return;
-            }
-            crate::locks::current_tag().unwrap();
-        }
-        panic!("{why}: re-issued over and over");
-    };
     let f = fenced_fs();
     let me = std::process::id();
     let root = Caller::root();
     let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
-    f.lock(turn.attr.ino, me, crate::locks::now().honour.plus(10_000));
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(10_000));
     let locks = f.fs.cluster_locks().unwrap().clone();
     let _scope = locks.tag_scope(Some(me), None, None);
     assert_eq!(
@@ -976,23 +963,267 @@ fn a_refused_op_is_reissued_only_under_a_renewed_honoured_grant() {
         "nothing sent yet"
     );
     crate::locks::current_tag().unwrap();
-    settled("the window did not move");
-    let mut h = f.meta.locks().held(turn.attr.ino).unwrap();
+    let due_before = f.meta.locks().held(ino).unwrap().renew_at;
+    assert_eq!(
+        crate::locks::reissue_after_lapse(),
+        Reissue::Wait,
+        "honoured, the window did not move"
+    );
+    let mut h = f.meta.locks().held(ino).unwrap();
+    assert!(
+        h.renew_at < due_before && h.renew_at <= crate::locks::now().honour,
+        "its renewal was urged: {:?} (due {due_before:?})",
+        h.renew_at
+    );
+    // The renewal's answer moves the window.
     h.until = crate::locks::now().honour.plus(30_000);
-    f.meta.locks().install_held(turn.attr.ino, h);
+    f.meta.locks().install_held(ino, h);
     assert_eq!(
         crate::locks::reissue_after_lapse(),
         Reissue::Yes,
         "renewed and honoured"
     );
-    // The re-sent op takes the renewed window: nothing left to re-issue.
+    // The re-sent op takes the renewed window.
     crate::locks::current_tag().unwrap();
-    settled("the renewed window was taken");
+    assert_eq!(
+        crate::locks::reissue_after_lapse(),
+        Reissue::Wait,
+        "the renewed window was taken: honoured, not renewed since"
+    );
     crate::locks::advance_test_clock(31_000);
     assert_eq!(
         crate::locks::reissue_after_lapse(),
         Reissue::No,
         "no longer honoured"
+    );
+}
+
+/// The grant `9:1` as [`Fenced::lock`] installs it, renamed by its owner
+/// to `9:2`: the renewal's answer to an id the owner replaced (an
+/// upgrade's or a re-grant's answer this node never learned).
+fn renamed(meta: &Meta, ino: Ino) {
+    let mut h = meta.locks().held(ino).unwrap();
+    h.id = GrantId { node: 9, seq: 2 };
+    h.renewing = None;
+    meta.locks().install_held(ino, h);
+}
+
+/// Waits, bounded, until `cond` (a helper thread answering for the owner).
+/// The renew-through tests (review 7 M2, review 8 A1) run such a helper on
+/// the wall clock beside the waiting op, as the lapse-wait tests do; every
+/// wait is bounded by `ANSWER`.
+fn until_seen(cond: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !cond() {
+        assert!(started.elapsed() < ANSWER, "never seen");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// ADR-89 (Q-UPGRADE-DROP), review 7 M2 (a): a commit refused under a
+/// grant the owner renamed urges the grant's renewal and waits for its
+/// answer, which renames the grant here: it goes again, under the new id,
+/// and is counted.
+#[test]
+fn a_refused_op_waits_for_the_urged_renewals_rename_and_goes_under_the_new_id() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    let sent = crate::locks::current_tag().unwrap();
+    assert_eq!(sent.0[0].grant, GrantId { node: 9, seq: 1 });
+    let due_before = f.meta.locks().held(ino).unwrap().renew_at;
+    let meta = f.meta.clone();
+    let decided = std::thread::scope(|s| {
+        s.spawn(|| {
+            // The lane sends the urged renewal; its answer renames.
+            until_seen(|| meta.locks().held(ino).unwrap().renew_at < due_before);
+            renamed(&meta, ino);
+        });
+        crate::locks::reissue_after_refusal()
+    });
+    assert_eq!(decided, Reissue::Yes);
+    assert_eq!(f.meta.locks().stats().refused_renewed_reissues, 1);
+    let again = crate::locks::current_tag().unwrap();
+    assert_eq!(
+        again.0[0].grant,
+        GrantId { node: 9, seq: 2 },
+        "re-sent under the owner's id: {again:?}"
+    );
+}
+
+/// Review 8 A1: as (a), but the grant is recalled and its process unlocked
+/// (no local lock left: a release flush refused under the replaced id). The
+/// urged renewal is still sent: the helper renames only once the lane has
+/// taken the grant (`due_renewals_lane`). Before, a recalled grant with
+/// nothing pinning it was never renewed and the commit waited for the
+/// window's end, then stayed refused.
+#[test]
+fn a_refused_op_under_a_recalled_unlocked_grant_has_its_renewal_sent() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    let t = f.meta.locks();
+    let l = t.local_locks(ino)[0];
+    assert!(t.local_unlock(ino, l.owner, l.start, l.end, crate::locks::now()));
+    let mut h = t.held(ino).unwrap();
+    h.recalled = true;
+    t.install_held(ino, h);
+    let _ = t.abandon_first_use(ino, crate::locks::now());
+    assert!(t.local_locks(ino).is_empty());
+    let none = |_: u64, _: GrantId| false;
+    assert!(
+        t.due_renewals_lane(crate::locks::now(), 60_000, false, none)
+            .is_empty(),
+        "renewed though recalled and unpinned: the test checks nothing"
+    );
+    let meta = f.meta.clone();
+    let decided = std::thread::scope(|s| {
+        s.spawn(|| {
+            until_seen(|| {
+                !meta
+                    .locks()
+                    .due_renewals_lane(crate::locks::now(), 60_000, false, none)
+                    .is_empty()
+            });
+            renamed(&meta, ino);
+        });
+        crate::locks::reissue_after_refusal()
+    });
+    assert_eq!(decided, Reissue::Yes);
+    assert_eq!(
+        crate::locks::current_tag().unwrap().0[0].grant,
+        GrantId { node: 9, seq: 2 }
+    );
+}
+
+/// Review 7 M2 (b): a renewal already in flight when the commit is refused
+/// counts too (nothing is urged, it is out): its answer, a rename, lets the
+/// commit go again. Before, the engine looked once, found nothing to urge,
+/// and kept the commit as a conflict copy.
+#[test]
+fn a_refused_op_waits_for_a_renewal_already_in_flight() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let mut h = f.meta.locks().held(ino).unwrap();
+    h.renewing = Some(crate::locks::now().honour);
+    f.meta.locks().install_held(ino, h);
+    assert!(f.meta.locks().held(ino).unwrap().renewing.is_some());
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    let meta = f.meta.clone();
+    let decided = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            renamed(&meta, ino);
+        });
+        crate::locks::reissue_after_refusal()
+    });
+    assert_eq!(decided, Reissue::Yes);
+    assert_eq!(
+        crate::locks::current_tag().unwrap().0[0].grant,
+        GrantId { node: 9, seq: 2 }
+    );
+}
+
+/// Review 7 M2 (c): the urged renewal's answer is `Lost` (the grant is gone
+/// here): the commit stays refused at once, without waiting out the bound.
+#[test]
+fn a_refused_op_under_a_grant_found_lost_stays_refused_at_once() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    let due_before = f.meta.locks().held(ino).unwrap().renew_at;
+    let now = crate::locks::now();
+    let meta = f.meta.clone();
+    let started = Instant::now();
+    let decided = std::thread::scope(|s| {
+        s.spawn(|| {
+            until_seen(|| meta.locks().held(ino).unwrap().renew_at < due_before);
+            assert!(meta.locks().lost(ino, GrantId { node: 9, seq: 1 }, now));
+        });
+        crate::locks::reissue_after_refusal()
+    });
+    assert_eq!(decided, Reissue::No);
+    assert!(
+        started.elapsed() < ANSWER,
+        "waited {:?}: the bound, not the answer",
+        started.elapsed()
+    );
+    assert_eq!(f.meta.locks().stats().refused_renewed_reissues, 0);
+}
+
+/// Review 8 A3: unanswered (the owner unreachable), the wait for the
+/// renewal ends at the lapse wait's bound (`owner_wait_max` and its slack),
+/// not at the grant's window: the commit stays refused.
+#[test]
+fn a_refused_ops_wait_for_an_unanswered_renewal_ends_at_the_bound() {
+    let f = fenced_fs_waiting(Duration::from_millis(100));
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(120_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    let started = Instant::now();
+    assert_eq!(crate::locks::reissue_after_refusal(), Reissue::No);
+    let took = started.elapsed();
+    let bound = Duration::from_millis(100) + crate::locks::PARK_BOUND_SLACK;
+    assert!(took >= bound, "ended before its bound: {took:?}");
+    assert!(took < ANSWER, "waited {took:?}: the window, not the bound");
+    assert!(f.meta.locks().held(ino).is_some());
+}
+
+/// Review 7 M2 (d): its caller's signal ends the wait for the renewal's
+/// answer (`EINTR`); nothing is decided about the grant.
+#[test]
+fn a_signal_ends_a_refused_ops_wait_for_the_renewal() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let cancel = constellation_vfs::CancelToken::new();
+    let _scope = locks.tag_scope(Some(me), None, Some(&cancel));
+    crate::locks::current_tag().unwrap();
+    let started = Instant::now();
+    let decided = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+        });
+        crate::locks::reissue_after_refusal()
+    });
+    assert_eq!(decided, Reissue::Interrupted);
+    assert!(started.elapsed() < ANSWER);
+    assert!(
+        f.meta.locks().held(ino).is_some(),
+        "the grant is still held"
     );
 }
 
@@ -3933,6 +4164,12 @@ fn deferred_close_under_a_lock(outcome: constellation_meta::MutateOutcome) -> Cl
                 }) => {
                     seen.commit_tags.push(tag);
                     seen.blocked_at_commit.push(blocked());
+                    if matches!(outcome, constellation_meta::MutateOutcome::LockLapsed) {
+                        // ADR-89: the grant's urged renewal is answered
+                        // `Lost` (the stale token's grant is gone at its
+                        // owner), so the refused commit is not sent again.
+                        meta.locks().lost(turn.attr.ino, grant, crate::locks::now());
+                    }
                     let _ = reply.send(constellation_authority::ClientReply::Outcome(
                         outcome.clone(),
                     ));
@@ -3984,10 +4221,10 @@ fn a_deferred_close_commits_under_its_callers_fencing_token() {
     );
 }
 
-/// A commit the executor refuses for the grant's window (a stale token) is
-/// answered `EIO` and not retried: the deferred close does not send it
-/// again under a token that is over, and the data is discarded as for an
-/// inline close.
+/// A commit the executor refuses for the grant's window (a stale token),
+/// whose grant the owner then says is lost, is answered `EIO` and not
+/// retried: the deferred close does not send it again under a token that
+/// is over, and the data is discarded as for an inline close.
 #[test]
 fn a_deferred_close_with_a_stale_token_is_refused_and_not_retried() {
     let seen = deferred_close_under_a_lock(constellation_meta::MutateOutcome::LockLapsed);

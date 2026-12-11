@@ -361,6 +361,9 @@ pub(crate) struct LockState {
     /// for the new id, and the old ids' recall timers to cancel.
     rotated_recalls: Vec<GrantId>,
     rotation_cancel_timers: Vec<TimerId>,
+    /// ADR-86: the rotations-out set last handed to the lock table was not
+    /// empty (`lock_sync_rotations_out` skips its walk otherwise).
+    rotations_out_set: bool,
     /// ADR-86: grants to rotate, from the in-doubt finish that wanted it
     /// (`Stats::lock_rotation_pending_ms_max`).
     rotation_since: BTreeMap<GrantId, WaitMs>,
@@ -431,6 +434,10 @@ pub(crate) struct LockState {
     /// owner recalls. Bounded (`DONE_REQS_KEPT`). With the inode, when
     /// that RPC was sent: the reply's window counts from it.
     done_reqs: BTreeMap<OpId, (Ino, HonourMs)>,
+    /// ADR-89: requests answered (a copy delivered twice is served twice:
+    /// its later answer is installed late too), kept apart from `done_reqs`
+    /// so that a busy node's answers do not evict the given-up requests.
+    answered_reqs: BTreeMap<OpId, (Ino, HonourMs)>,
     /// Plan 43 C7-H1 (R8): the end, on this node's wait clock, of each
     /// token window of its own queued replays (by grant and wall end), for
     /// the release that waits for them (`replay_blocks_release`).
@@ -801,6 +808,7 @@ impl LockState {
     pub(crate) fn container_sizes(&self) -> Vec<(&'static str, usize)> {
         vec![
             ("lk_done_reqs", self.done_reqs.len()),
+            ("lk_answered_reqs", self.answered_reqs.len()),
             ("lk_served", self.served.len()),
             ("lk_unused_grants", self.unused_grants.len()),
             ("lk_unproven", self.unproven.len()),
@@ -4508,6 +4516,10 @@ impl Core {
                 let Some(o) = self.lk.ops.get_mut(&op) else {
                     return;
                 };
+                // (Every caller routes an op with no request out: the
+                // timeout and the transport failure keep theirs first,
+                // `lock_keep_abandoned_req`.)
+                debug_assert!(o.req.is_none(), "lock op routed with a request out");
                 o.req = Some(req);
                 o.owner = n;
                 o.sent_at = now.honour;
@@ -4891,6 +4903,12 @@ impl Core {
         self.note_p2p_result(now, from, true);
         if let Some(o) = self.lk.ops.get_mut(&op) {
             o.req = None;
+            // ADR-89: a copy of the request delivered twice may be answered
+            // again with a newer grant: that answer is installed late.
+            self.lk.answered_reqs.insert(req, (o.ino, o.sent_at));
+            while self.lk.answered_reqs.len() > DONE_REQS_KEPT {
+                self.lk.answered_reqs.pop_first();
+            }
         }
         self.lock_op_outcome(now, op, from, outcome, replica, out);
     }
@@ -4911,7 +4929,16 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Some((ino, sent)) = self.lk.done_reqs.remove(&req) else {
+        // (Kept, not taken: a request delivered twice is served twice, each
+        // time minting over the last, and the later answer must be
+        // installed too, ADR-89; `DONE_REQS_KEPT` bounds them.)
+        let Some((ino, sent)) = self
+            .lk
+            .done_reqs
+            .get(&req)
+            .or_else(|| self.lk.answered_reqs.get(&req))
+            .copied()
+        else {
             return;
         };
         let LockOutcome::Granted {
@@ -4923,10 +4950,15 @@ impl Core {
         else {
             return;
         };
-        let Some(cur) = replica.locks().held(ino) else {
-            return;
-        };
-        if cur.id.node != id.node || cur.id.seq > id.seq || cur.owner != from {
+        // ADR-89: only over a grant held here from the same minter (an
+        // answer that finds none is not installed: the request's op went on
+        // without it, and the owner outwaits the record; installing it too
+        // held recalls up in the sim's late-applied cells).
+        let cur = replica.locks().held(ino);
+        // (By the minter, not the holder record's `owner`: a grant renamed
+        // in place by a takeover's successor keeps the owner it was
+        // granted by, model test seed 6375.)
+        if cur.is_none_or(|cur| cur.id.node != id.node || cur.id.seq > id.seq) {
             return;
         }
         let margin = self.lock_margin_ms();
@@ -4940,7 +4972,7 @@ impl Core {
         if sent.0 + ttl - margin <= now.honour.0 {
             return;
         }
-        if cur.id == id {
+        if cur.is_some_and(|cur| cur.id == id) {
             // The owner's recall of the new id came first and adopted it
             // (`LockTables::recall_held`): the reply extends that grant
             // like a renewal answer, its local locks and flags kept.
@@ -5325,11 +5357,16 @@ impl Core {
                 };
                 let ino = o.ino;
                 let waited = now.wait.since(o.created).max(0) as u64;
+                // (An answer older than the grant installed here from the
+                // same minter, two answers of this op's requests reordered,
+                // is refused by `install_held`'s newest-id check: the op asks
+                // again. ADR-89.)
                 let recalled = match replica.locks().install_held(ino, held) {
                     Installed::Ok { recalled } => recalled,
                     Installed::Released => {
                         // This node released that id already (the reply
-                        // crossed the release): ask again.
+                        // crossed the release), or a newer one of the same
+                        // minter is installed: ask again.
                         self.stats.lock_released_replies += 1;
                         self.lock_retry(now, op, replica, out);
                         return;
@@ -5495,8 +5532,26 @@ impl Core {
         if let Some(o) = self.lk.ops.get_mut(&op) {
             if o.req == Some(req) {
                 o.req = None;
+                let kept = (o.ino, o.sent_at);
+                self.lock_keep_abandoned_req(req, kept);
                 self.lock_retry(now, op, replica, out);
             }
+        }
+    }
+
+    /// Q-UPGRADE-DROP: a request this node gave up waiting for (timed out,
+    /// failed at the transport, replaced by a re-send) may still be served:
+    /// the owner mints for it and replaces this node's record on the inode
+    /// (an upgrade of a held grant, a re-grant). Its answer, coming late,
+    /// is installed over the grant held here (`lock_late_reply`), so the id
+    /// this node writes under is the owner's. Dropped as superseded, the
+    /// node went on honouring the replaced id: its writes under it were
+    /// refused, a release flush became a conflict copy and the next owner
+    /// read the file without them (model test seed 7).
+    fn lock_keep_abandoned_req(&mut self, req: OpId, (ino, sent): (Ino, HonourMs)) {
+        self.lk.done_reqs.insert(req, (ino, sent));
+        while self.lk.done_reqs.len() > DONE_REQS_KEPT {
+            self.lk.done_reqs.pop_first();
         }
     }
 
@@ -5525,15 +5580,21 @@ impl Core {
         }
         if let Some(op) = self.lk.by_req.remove(&req) {
             self.note_p2p_result(now, to, !outage);
+            let mut kept = None;
             if let Some(o) = self.lk.ops.get_mut(&op) {
                 if o.req == Some(req) {
                     o.req = None;
+                    // (Delivery unknown: it may still be served.)
+                    kept = Some((o.ino, o.sent_at));
                 }
                 // Twice unanswered: the holder this node remembers may be
                 // gone; the next attempt reads the lease.
                 if o.attempts >= 2 && self.lease.cached_holder == Some(to) {
                     self.lease.cached_holder = None;
                 }
+            }
+            if let Some(kept) = kept {
+                self.lock_keep_abandoned_req(req, kept);
             }
             self.lock_retry(now, op, replica, out);
             return true;
@@ -6125,7 +6186,15 @@ impl Core {
     /// to that same owner cannot mint over the id it answered with (the
     /// owner mints only for its record's current id), so only requests out
     /// to another owner (a takeover's) keep an id awaiting confirmation.
-    fn lock_sync_rotations_out(&self, replica: &dyn Replica, except: Option<NodeId>) {
+    fn lock_sync_rotations_out(&mut self, replica: &dyn Replica, except: Option<NodeId>) {
+        // (The common case, no rotation request anywhere and none set last
+        // time: nothing to walk, and no table lock per renewal result.)
+        let any = self.lk.renews.values().any(|r| !r.rotated.is_empty())
+            || self.lk.late_renews.values().any(|l| !l.rotated.is_empty())
+            || self.lk.own_held.iter().any(|(.., rotated)| *rotated);
+        if !any && !self.lk.rotations_out_set {
+            return;
+        }
         let me = self.cfg.node_id;
         let other = |to: NodeId| except != Some(to);
         let ids: std::collections::BTreeSet<GrantId> = self
@@ -6149,6 +6218,7 @@ impl Core {
                     .map(|(_, _, id, ..)| *id),
             )
             .collect();
+        self.lk.rotations_out_set = !ids.is_empty();
         replica.locks().set_rotations_out(ids);
     }
 
@@ -6648,10 +6718,21 @@ impl Core {
             // would let it land, at an executor that only checks the
             // window, after the next holder's writes. Waited for until it
             // is resolved or its token's window is over.
-            let blocked = replica.locks().release_blocked(grant, now).or_else(|| {
-                self.replay_blocks_release(grant, now, replica)
-                    .map(|until| Some(until.min(now.wait.plus(RELEASE_WAIT_POLL_MS as u64))))
-            });
+            let blocked = replica
+                .locks()
+                .release_blocked(grant, now)
+                .or_else(|| {
+                    self.replay_blocks_release(grant, now, replica)
+                        .map(|until| Some(until.min(now.wait.plus(RELEASE_WAIT_POLL_MS as u64))))
+                })
+                .or_else(|| {
+                    // ADR-86: a doubt's gate on this file, its op tagged with
+                    // another file's token (model test seed 93).
+                    replica
+                        .locks()
+                        .release_held_by_ops(ino, now)
+                        .then(|| Some(now.wait.plus(RELEASE_WAIT_POLL_MS as u64)))
+                });
             if let Some(until) = blocked {
                 tracing::debug!(
                     node = self.cfg.node_id,

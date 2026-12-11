@@ -990,6 +990,11 @@ pub struct LockStats {
     pub lapse_inline_wait_ms_total: u64,
     pub lapse_inline_interrupted: u64,
     pub lapse_inline_refused_thread: u64,
+    /// Q-UPGRADE-DROP: commits refused for their token while their grants
+    /// were still held and honoured here, sent again once a renewal named
+    /// the owner's id (renamed) or moved the window, instead of being kept
+    /// as a conflict copy.
+    pub refused_renewed_reissues: u64,
     /// Sequencer side: late renewals admitted (the grant's continuity
     /// proven: a settled record, or its memory) and refused (`Lost`).
     pub late_admitted: u64,
@@ -1136,10 +1141,20 @@ struct Inner {
     /// ADR-86: the ids whose rotation request the core has in flight (a
     /// renewal out, a late entry not yet aged out, an own result held for
     /// its lease read), as the core last set them (`set_rotations_out`, before
-    /// each use): level-triggered, nothing to settle. An id renamed by a
+    /// each of its own uses): level-triggered, nothing to settle. A renewal
+    /// answer the lock lane applies reads the set as the core last left it
+    /// (stale-high keeps an id awaiting confirmation longer; stale-low can
+    /// only clear one early within the non-final-mirror class, an
+    /// availability matter). An id renamed by a
     /// re-sent rotation is confirmed only once none of its lineage is out (a
     /// later mint of the one still out would kill it).
     rotations_out: BTreeSet<GrantId>,
+    /// ADR-89 (review 8 A1): grants whose renewal a refused commit urged
+    /// ([`LockTables::urge_renewal`]): renewable for that renewal though
+    /// recalled with nothing pinning them (a release flush refused under a
+    /// replaced id waits for it). Cleared by the renewal's answer, its
+    /// failure, or the grant's loss; held ids only.
+    urged: BTreeSet<GrantId>,
     /// ADR-86: ids a re-sent rotation renamed the grant to, held as pending
     /// (own ops wait, a release flush too) until a renewal answer confirms
     /// the id (renewed again at once at the rename).
@@ -3310,8 +3325,12 @@ impl LockTables {
         if g.gates.is_empty() {
             return false;
         }
-        let now = g.now_or(Now::same(i64::MIN)).honour;
-        g.gc_rotations(now);
+        // (Without a clock, no gc: a gate is never ended early, fail
+        // closed. Production sets the clock.)
+        if g.clock.is_some() {
+            let now = g.now_or(Now::same(i64::MIN)).honour;
+            g.gc_rotations(now);
+        }
         g.gates
             .values()
             .any(|ids| ids.get(&id).is_some_and(|gate| gate.end.is_some()))
@@ -3853,10 +3872,10 @@ impl LockTables {
             held.written = old.written;
             held.lapsing = old.lapsing;
         } else if let Some(old) = g.held.get(&ino).copied().filter(|o| {
-            o.id.node == held.id.node
-                && o.id.seq < held.id.seq
-                && o.owner == held.owner
-                && held.mode.covers(o.mode)
+            // (By the minter, not the record's `owner`: a grant a takeover's
+            // successor renamed in place keeps the earlier owner there, and
+            // its own newer id is the same grant; ADR-89, review 7 M1.)
+            o.id.node == held.id.node && o.id.seq < held.id.seq && held.mode.covers(o.mode)
         }) {
             // The same owner re-affirmed the grant under a newer id (a
             // request of this node it answered after pushing the old
@@ -4185,8 +4204,9 @@ impl LockTables {
         let Inner {
             held,
             local,
-            rotate,
             confirm,
+            gates,
+            urged,
             ..
         } = &mut *g;
         for (ino, h) in held.iter_mut() {
@@ -4195,9 +4215,12 @@ impl LockTables {
             // unpinned (its release flush is held for it): the rotation goes
             // out, and is re-sent, on these renewals, and the window is kept
             // meanwhile.
+            // (A wanted rotation always gates its grant's own inode, so the
+            // gate pins it: `gate_doubted`.)
             let pinned = local.get(ino).is_some_and(|v| !v.is_empty())
-                || rotate.contains_key(&h.id)
-                || confirm.contains(&h.id);
+                || confirm.contains(&h.id)
+                || gates.contains_key(ino)
+                || urged.contains(&h.id);
             if h.until > now
                 && now >= h.renew_at
                 && h.renewing.is_none()
@@ -4234,7 +4257,9 @@ impl LockTables {
         let budget = self.first_use_budget_ms();
         let mut g = self.lock();
         let mut due = Vec::new();
-        let Inner { held, local, .. } = &mut *g;
+        let Inner {
+            held, local, urged, ..
+        } = &mut *g;
         for (ino, h) in held.iter_mut() {
             // The cheap tests first: a grant not due yet costs two
             // comparisons, not a lookup of its local locks (plan 41 item
@@ -4247,7 +4272,7 @@ impl LockTables {
             if marked {
                 continue;
             }
-            let pinned = local.get(ino).is_some_and(|v| !v.is_empty());
+            let pinned = local.get(ino).is_some_and(|v| !v.is_empty()) || urged.contains(&h.id);
             if Self::renewable(h, pinned, now, budget) {
                 h.renewing = Some(now);
                 due.push((*ino, *h));
@@ -4297,7 +4322,8 @@ impl LockTables {
                 }
                 _ if h.renew_at > now => h.renew_at,
                 _ => {
-                    let pinned = g.local.get(ino).is_some_and(|v| !v.is_empty());
+                    let pinned =
+                        g.local.get(ino).is_some_and(|v| !v.is_empty()) || g.urged.contains(&h.id);
                     if Self::renewable(h, pinned, now, budget) {
                         now
                     } else {
@@ -4326,7 +4352,8 @@ impl LockTables {
         g.held
             .iter()
             .filter(|(ino, h)| {
-                let pinned = g.local.get(ino).is_some_and(|v| !v.is_empty());
+                let pinned =
+                    g.local.get(ino).is_some_and(|v| !v.is_empty()) || g.urged.contains(&h.id);
                 h.until > now && h.renewing.is_none() && Self::renewable(h, pinned, now, budget)
             })
             .map(|(_, h)| h.renew_at)
@@ -4361,6 +4388,8 @@ impl LockTables {
         now: Now,
     ) {
         let mut g = self.lock();
+        g.urged.remove(&id);
+        g.urged.remove(&now_id);
         if let Some(h) = g
             .held
             .get_mut(&ino)
@@ -4465,7 +4494,7 @@ impl LockTables {
         let budget = self.first_use_budget_ms();
         let mut g = self.lock();
         let now = g.now_or(fallback);
-        let pinned = g.local.get(&ino).is_some_and(|v| !v.is_empty());
+        let pinned = g.local.get(&ino).is_some_and(|v| !v.is_empty()) || g.urged.contains(&id);
         let Some(h) = g.held.get(&ino).copied().filter(|h| h.id == id) else {
             return false;
         };
@@ -4500,6 +4529,7 @@ impl LockTables {
                 e.recalled
             })
             .unwrap_or(false);
+        g.urged.remove(&id);
         if let Some(h) = g.held.get_mut(&ino) {
             h.renewing = None;
             h.route = Some(me);
@@ -4534,6 +4564,7 @@ impl LockTables {
         // its own, which a recall made this node adopt, fails for the grant
         // held now: its late renewal, if lapsing, is sent again.)
         let mut due = None;
+        g.urged.remove(&id);
         if let Some(h) = g
             .held
             .get_mut(&ino)
@@ -4553,6 +4584,7 @@ impl LockTables {
     pub fn lost(&self, ino: u64, id: GrantId, now: Now) -> bool {
         let mut g = self.lock();
         let gone = matches!(g.held.get(&ino), Some(h) if h.id == id);
+        g.urged.remove(&id);
         if gone {
             let held = g.held.remove(&ino);
             let since = held.map_or(HonourMs(0), |h| h.until);
@@ -5023,13 +5055,12 @@ impl LockTables {
                     // A grant this node still holds and honours is named with
                     // the end of its current window (a renewal moved it); the
                     // token is received here, now (the op leaves from here).
-                    match g
-                        .held
-                        .values()
-                        .find(|h| h.id == t.grant && h.until > now.honour)
-                    {
-                        Some(h) if h.until.0 >= t.until_h => {
-                            LockToken::minted(t.grant, h.until, now, t.clock)
+                    // Q-UPGRADE-DROP: under its current id when the owner
+                    // renamed it since (the old one is dead there).
+                    let id = g.current_id(t.grant);
+                    match g.held.values().find(|h| h.id == id && h.until > now.honour) {
+                        Some(h) if h.until.0 >= t.until_h || id != t.grant => {
+                            LockToken::minted(id, h.until, now, t.clock)
                         }
                         _ => LockToken {
                             remaining_ms: (t.until_h - now.honour.0).max(0),
@@ -5040,6 +5071,63 @@ impl LockTables {
                 })
                 .collect(),
         )
+    }
+
+    /// ADR-86 (model test seed 93): the grant held on `ino` is not released
+    /// while a doubt's gate stands on it: the doubted op may have been
+    /// tagged with another file's grant (the cross-file token), live at its
+    /// owner, so a copy of it can still land on `ino` after the next owner's
+    /// writes once this grant is released and granted elsewhere. The grant
+    /// stays renewed meanwhile (`due_renewals`); the wait ends with the gate
+    /// (the rotation, or a token memory).
+    pub fn release_held_by_ops(&self, ino: u64, now: Now) -> bool {
+        let mut g = self.lock();
+        if g.gates.is_empty() {
+            return false;
+        }
+        g.gc_rotations(now.honour);
+        g.gates.contains_key(&ino)
+    }
+
+    /// Q-UPGRADE-DROP: a commit was refused at the owner for its token while
+    /// this node still holds and honours every grant it named (not
+    /// lapsing): the owner may have replaced the record by an id this node
+    /// never learned (an upgrade's or re-grant's answer lost). Each such
+    /// grant is renewed at once (its answer renames it, or says it is
+    /// lost), so the commit can go again under the owner's id. `true` if
+    /// one was made due.
+    pub fn urge_renewal(&self, tag: &LockTag, now: Now) -> bool {
+        if tag.is_empty() {
+            return false;
+        }
+        let mut g = self.lock();
+        let ids: BTreeSet<GrantId> = tag.0.iter().map(|t| g.current_id(t.grant)).collect();
+        let mut due = None;
+        let mut urged = Vec::new();
+        for h in g.held.values_mut() {
+            if ids.contains(&h.id)
+                && h.until > now.honour
+                && h.lapsing.is_none()
+                && h.renewing.is_none()
+            {
+                h.renew_at = h.renew_at.min(now.honour);
+                due = Some(now.honour);
+                urged.push(h.id);
+            }
+        }
+        // Review 8 A1: renewable for this renewal even recalled with no
+        // local lock left (a refused release flush waits for it; the
+        // renewal tick and the lane otherwise skip such a grant).
+        let Inner {
+            held, urged: set, ..
+        } = &mut *g;
+        set.retain(|id| held.values().any(|h| h.id == *id));
+        set.extend(urged);
+        drop(g);
+        if let Some(at) = due {
+            self.wake_lane_for(at);
+        }
+        due.is_some()
     }
 
     /// Whether `grant` must not be released yet: a mutation tagged with it
@@ -8193,6 +8281,59 @@ mod token_tests {
             t.local_set(7, lk(101, true, 0, 9), Now::same(5_000)),
             LocalOutcome::Predecessor
         );
+    }
+
+    /// ADR-89, review 8 A1: a refused commit urges the renewal of a grant
+    /// recalled with no local lock left (its release flush was refused under
+    /// it): the lane and the renewal tick send that renewal, which they
+    /// otherwise skip for such a grant, and its answer ends the urge. Before,
+    /// no renewal went out and the refused flush waited for the window's end.
+    #[test]
+    fn lockspan_an_urged_recalled_grant_with_no_local_lock_is_renewed() {
+        let g = GrantId { node: 1, seq: 1 };
+        let tag = LockTag(vec![LockToken::window(g, 50)]);
+        let recalled = || HeldGrant {
+            recalled: true,
+            ..held(LockMode::Exclusive, 100_000)
+        };
+        let none = |_: u64, _: GrantId| false;
+        // The lane.
+        let t = LockTables::default();
+        t.install_held(7, recalled());
+        let _ = t.abandon_first_use(7, Now::same(0));
+        assert!(t
+            .due_renewals_lane(Now::same(10), 1_000, false, none)
+            .is_empty());
+        assert!(t.urge_renewal(&tag, Now::same(10)));
+        let due: Vec<u64> = t
+            .due_renewals_lane(Now::same(20), 1_000, false, none)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(due, vec![7], "the urged renewal was not sent");
+        // Its answer ends the urge: not renewed again.
+        t.renewed(
+            7,
+            g,
+            g,
+            LockMode::Exclusive,
+            HonourMs(20),
+            1_000,
+            10,
+            true,
+            1,
+            Now::same(30),
+        );
+        assert!(t
+            .due_renewals_lane(Now::same(5_000), 1_000, false, none)
+            .is_empty());
+        // The renewal tick.
+        let t = LockTables::default();
+        t.install_held(7, recalled());
+        let _ = t.abandon_first_use(7, Now::same(0));
+        assert!(t.due_renewals(Now::same(10)).is_empty());
+        assert!(t.urge_renewal(&tag, Now::same(10)));
+        assert_eq!(t.due_renewals(Now::same(20)).len(), 1);
     }
 
     /// ADR-86 (m10, m17, m18): a rotation acts on the token's grant's current

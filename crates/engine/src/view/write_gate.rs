@@ -421,12 +421,15 @@ impl View {
             // node still holds and honours every grant the token named,
             // under a window renewed since: the executor judged the old
             // window (its clock, or a wait that outlasted it), not an
-            // ended grant. Nothing ran (a refusal is never journaled), so
-            // the op goes again under a fresh rid and token; dropped, a
-            // continuously renewed holder's write failed with `EIO`.
+            // ended grant. Nothing ran (the refusal is journaled as the
+            // rid's outcome, so that rid never executes), so the op goes
+            // again under a fresh rid and token; dropped, a continuously
+            // renewed holder's write failed with `EIO`. ADR-89: not
+            // renewed since, the grants are renewed first and the answer
+            // waited for (`reissue_after_refusal`).
             let again =
                 if matches!(result, Err(MutateFail::LockLapsed)) && reissued < LAPSED_REISSUES {
-                    crate::locks::reissue_after_lapse()
+                    crate::locks::reissue_after_refusal()
                 } else {
                     crate::locks::Reissue::No
                 };

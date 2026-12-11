@@ -736,7 +736,7 @@ const PARK_POLL: Duration = Duration::from_millis(20);
 
 /// How long past the lapse's own bound a parked op waits for the table to
 /// give up before it asks again regardless.
-const PARK_BOUND_SLACK: Duration = Duration::from_secs(5);
+pub(crate) const PARK_BOUND_SLACK: Duration = Duration::from_secs(5);
 
 impl WaitPool {
     /// Threads running now.
@@ -2272,6 +2272,13 @@ pub fn current_tag() -> Result<LockTag, Code> {
 /// more, so this is `false` again soon and the op is not re-sent for
 /// ever.
 pub fn reissue_after_lapse() -> Reissue {
+    reissue_look(std::time::Instant::now(), &mut false)
+}
+
+/// [`reissue_after_lapse`] within a wait that began at `started` (its
+/// lapse wait ends at the same bound: review 8 A2); `counted`: the inline
+/// lapse wait was counted for this op already.
+fn reissue_look(started: std::time::Instant, counted: &mut bool) -> Reissue {
     SCOPE.with(|s| {
         let s = s.borrow();
         let Some(st) = s.as_ref() else {
@@ -2287,7 +2294,7 @@ pub fn reissue_after_lapse() -> Reissue {
         // refused as lapsed, goes again under the renewed one. Lock-wait
         // follow-ups (W1): its caller's signal ends the wait (`EINTR`), and
         // the wait is counted with the other inline waits.
-        let started = std::time::Instant::now();
+        let looked = std::time::Instant::now();
         let bound = st.locks.owner_wait_max + PARK_BOUND_SLACK;
         let mut waited = false;
         let mut interrupted = false;
@@ -2296,13 +2303,14 @@ pub fn reissue_after_lapse() -> Reissue {
                 interrupted = true;
                 break;
             }
-            if !std::mem::replace(&mut waited, true) {
+            waited = true;
+            if !std::mem::replace(counted, true) {
                 locks.with_stats(|s| s.lapse_inline_waits += 1);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         if waited {
-            let ms = started.elapsed().as_millis() as u64;
+            let ms = looked.elapsed().as_millis() as u64;
             locks.with_stats(|s| {
                 s.lapse_inline_wait_ms_total += ms;
                 s.lapse_inline_interrupted += u64::from(interrupted);
@@ -2314,11 +2322,72 @@ pub fn reissue_after_lapse() -> Reissue {
         let now = now();
         let fresh = locks.refresh_tag(&st.sent, now);
         if fresh.windows() != st.sent.windows() && locks.tag_honoured(&fresh, now) {
-            Reissue::Yes
-        } else {
-            Reissue::No
+            return Reissue::Yes;
         }
+        // ADR-89 (Q-UPGRADE-DROP): still held and honoured here, not renewed
+        // since: the owner may have replaced its record by an id this node
+        // never learned (an upgrade's or a re-grant's answer lost or
+        // reordered). Its grants are renewed at once (re-urged on every look:
+        // a renewal already in flight counts as well) and the answer waited
+        // for ([`reissue_after_refusal`]): renamed, or with a moved window,
+        // the op goes again under the owner's id; lost (no longer honoured),
+        // it stays refused. Given up, a release flush under the replaced id
+        // became a conflict copy and the next lock holder read the file
+        // without the unlocking owner's writes.
+        if locks.tag_honoured(&fresh, now) {
+            let _ = locks.urge_renewal(&st.sent, now);
+            return Reissue::Wait;
+        }
+        Reissue::No
     })
+}
+
+/// [`reissue_after_lapse`], waiting while it answers [`Reissue::Wait`]: until
+/// the grants' renewal renames them or moves their window (`Yes`), they are
+/// no longer honoured here (`No`: lost, or their window over, the lapse
+/// contract), the op's caller's signal (`Interrupted`), or the lapse wait's
+/// bound (`owner_wait_max` and its slack: `No`). Latency only: the op was
+/// not executed (its refusal is journaled as its rid's outcome) and goes
+/// again under a fresh rid.
+pub fn reissue_after_refusal() -> Reissue {
+    let started = std::time::Instant::now();
+    let mut waited = false;
+    let mut counted = false;
+    loop {
+        match reissue_look(started, &mut counted) {
+            Reissue::Wait => {}
+            Reissue::Yes => {
+                if waited {
+                    SCOPE.with(|s| {
+                        if let Some(st) = s.borrow().as_ref() {
+                            st.locks
+                                .meta
+                                .locks()
+                                .with_stats(|s| s.refused_renewed_reissues += 1);
+                        }
+                    });
+                }
+                return Reissue::Yes;
+            }
+            other => return other,
+        }
+        waited = true;
+        let (cancelled, bound) = SCOPE.with(|s| {
+            s.borrow().as_ref().map_or((false, Duration::ZERO), |st| {
+                (
+                    st.cancel.as_ref().is_some_and(CancelToken::is_cancelled),
+                    st.locks.owner_wait_max + PARK_BOUND_SLACK,
+                )
+            })
+        });
+        if cancelled {
+            return Reissue::Interrupted;
+        }
+        if started.elapsed() >= bound {
+            return Reissue::No;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// What [`reissue_after_lapse`] decided.
@@ -2330,6 +2399,10 @@ pub enum Reissue {
     No,
     /// Its caller's signal came while it waited (`EINTR`).
     Interrupted,
+    /// ADR-89: refused under grants still held and honoured here, not
+    /// renewed since: their renewal is urged; ask again
+    /// ([`reissue_after_refusal`] waits).
+    Wait,
 }
 
 /// A tagged mutation of this op ended in doubt (it may still execute

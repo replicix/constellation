@@ -1435,7 +1435,10 @@ impl Core {
             // them awaits its rotation (released by `lock_release_deferred`
             // once none does), as at its submit. Sent now under the dying
             // id, it would be a new write under it while the doubted copy
-            // can still land.
+            // can still land. (Held here it keeps its client deadline,
+            // unlike one held at its submit: answered `EIO` at it while it
+            // waits. A release flush then reattaches its writes and flushes
+            // again, `view/flush.rs`.)
             if let Some(c) = self.clients.get_mut(&rid) {
                 if c.origin == Origin::Client && !c.settle && !c.tag.is_empty() {
                     for t in &mut c.tag.0 {
@@ -3355,6 +3358,18 @@ impl Core {
                 // ended before it reached the executor. Nothing ran;
                 // final (`EIO`), never retried by rid.
                 self.stats.lock_lapsed_refusals += 1;
+                // Q-UPGRADE-DROP: a grant it named that this node still
+                // holds and honours is renewed at once: the owner may have
+                // replaced its record by an id never learned here (an
+                // upgrade's answer lost), and the engine sends the op again
+                // under a fresh rid once the answer renames the grant
+                // (`reissue_after_lapse`).
+                let tag = self.clients.get(&rid).map(|c| c.tag.clone());
+                if let Some(tag) = tag {
+                    if replica.locks().urge_renewal(&tag, now) {
+                        self.lock_arm_renew_tick(now, replica, out);
+                    }
+                }
                 self.finish_as(
                     now,
                     rid,

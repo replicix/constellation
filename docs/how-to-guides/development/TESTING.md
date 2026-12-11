@@ -2008,10 +2008,11 @@ lane and in-process restarts of the holder's core. After every step no new
 write leaves under an id of a held grant dead at the owner, no registered
 op's inodes shrink, and, for an op that ended in doubt, while a copy of it
 would still pass the owner's token check no new write leaves under that
-lineage and no new local range is granted on its inodes (I4; except ids a
-renewal kept live after a transit longer than the attempts, ADR-49's
-residual); once messages stop being dropped every held write, rotation,
-confirmation and release ends within a bound. `LOCKSPAN_MODEL_SEEDS`
+lineage, no new local range is granted on its inodes and the owner grants
+no other node a lock on them (I4; except ids a renewal kept live after a
+transit longer than the attempts, ADR-49's residual); once messages stop
+being dropped every held write, rotation, confirmation and release ends
+within a bound. `LOCKSPAN_MODEL_SEEDS`
 (default 20), `LOCKSPAN_MODEL_START` and `LOCKSPAN_MODEL_STEPS` (default 600)
 size it; `LOCKSPAN_MODEL_I4_ONLY=1` checks I4 alone,
 `LOCKSPAN_MODEL_DOUBT_HOLD_MS` shortens the timed doubt hold (a settle that

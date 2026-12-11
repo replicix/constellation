@@ -19746,7 +19746,8 @@ fn run_clocked_seed(seed: u64, cfg: SimConfig) -> Result<Report, String> {
 /// 2994 of `locks-writer-hold-delegated-unsettled` and seeds 627 and 2000
 /// with `AUTHORITY_SIM_LEASE_READS=0:0:800:1000` showed the held write inside the
 /// next holder's section (or lost after an acknowledged turn) before; with
-/// the release settle off they still do, and this test fails with it.
+/// the release settle off they still did, and this test failed with it
+/// (no control seed is left: see below).
 #[test]
 fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
     let slow_lease_reads = |cfg: SimConfig| SimConfig {
@@ -19767,6 +19768,10 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
     // (Plan 46 M1.4 R4 moved 7927 to a clean run without the release settle:
     // of seeds 0..99,999 plain and 0..79,999 under slow lease reads only plain
     // 81379 shows the held write without it and is clean with it.)
+    // (ADR-89 and ADR-86's doubt-gate release hold moved 81379 to a clean run
+    // without the release settle too: of seeds 0..199,999 plain and
+    // 0..79,999 under slow lease reads none shows the held write without it.
+    // No control is left; the seed stays, checked clean with the settle.)
     let seeds: [(u64, bool); 1] = [(81379, false)];
     for (seed, slow) in seeds {
         let cfg = |release_settle: bool| {
@@ -19780,9 +19785,6 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
                 c
             }
         };
-        let e = run_clocked_seed(seed, cfg(false))
-            .expect_err("the run is clean without the release settle: no control");
-        assert!(e.contains("held write"), "seed {seed}: {e}");
         run_clocked_seed(seed, cfg(true))
             .unwrap_or_else(|e| panic!("seed {seed}: not clean with the release settle: {e}"));
     }

@@ -8839,13 +8839,27 @@ the copy landed over the next turn's acknowledged write.
   left the node unrotated after a doubt (released, dropped, lapsed) is held
   until that id's gate ends, a token memory, after which its record cannot
   live at the owner (it is then refused there): sent earlier, it could be
-  judged exactly before or after a copy of the doubted op. A grant being released holds its flush
+  judged exactly before or after a copy of the doubted op. A grant is not
+  released either while a doubt's gate stands on its file: the doubted op
+  may carry another file's token (a cross-file token), live at its owner,
+  and a copy of it land on this file after the next holder's writes (model
+  test seed 93). The grant stays renewed meanwhile; the recall waits for the
+  gate (the rotation, or a token memory). The hold does not cover the
+  gated file's grant lapsing instead (its renewals failing) while the
+  token grant is live at another owner: that file's owner outwaits it and
+  may grant the file elsewhere, and its executor, which does not hold the
+  other owner's record, judges the token by its window alone (up to a lock
+  TTL from the send), so a copy can still land there within that window.
+  This is an open integrity item, not an accepted residual: open, tracked
+  by Q-LOCK-CROSSFILE-INFLIGHT. A grant being released holds its flush
   for the rotation too, whether or not one left yet, and stays renewed
   meanwhile, recalled or not, so the rotation goes out and is re-sent: a
   flush under the old id could land before a copy of the doubted op, which
   would then overwrite what the unlocking owners wrote (model seed 206). The
   recall waits for it: one rotation round trip after the grant's own ops in
-  flight end (each within its deadline), plus a forward timeout per re-send;
+  flight end (each at its deadline, or for an `ack=s3` op held by ADR-77,
+  when that hold ends: no time bound, on purpose; see below), plus a
+  forward timeout per re-send;
   nothing in it waits for a local unlock (the release began after the last
   one), and a grant whose owner stays unreachable lapses, which ends the
   wait. So no copy under the dying id (an inbox
@@ -8892,7 +8906,12 @@ out, a lapse decided, a grace or a re-claim over, a tenure's floor known, a
 final mirror's tenure ended). Another node's lock request on a doubted
 grant's file waits for the recall: the release's flush waits for the
 rotation, one round trip after the grant's own in-flight operations end
-(each bounded by its deadline), plus a forward timeout per lost request; it
+(each at its deadline; an op ADR-77 holds unsettled, for an S3 outage or a
+holder-to-root cut, ends only with that hold: then so does the recall's
+wait, see ADR-77's Consequences), plus a forward timeout per lost request.
+The busy wait is not capped on purpose: such an op may already be executed
+and parked at the holder, and a flush under the new id could then land
+before its row, the overwrite this ADR exists to stop. It
 needs no local unlock, and an unreachable owner ends it by the grant's
 lapse. Counters: `locks.coholder_gate_waits`,
 `locks.coholder_gate_wait_ms_max`, `lock_rotations_recalled`. New owners on the inodes involved wait for one renewal round trip
@@ -8933,3 +8952,71 @@ See: `crates/meta/src/locks.rs` (`register_op`, `rotate_doubted`,
 `lock_release_deferred`, the renewal tick), `crates/authority/src/core/client.rs`
 (`submit_as`, `finish_in_doubt`, `holds_lock_op`),
 `crates/authority/src/core/lockspan_tests.rs`.
+
+## ADR-89: A commit refused under a held grant is renewed through, not kept aside
+
+**Context**: an owner replaces a node's record on an inode whenever it
+answers a lock request of that node with a grant (an upgrade of a shared
+grant to exclusive, a re-grant), and notes the old id as continued by the
+new one. When that answer did not reach the node, or reached it after the
+request had timed out, failed at the transport or been re-sent (it was
+dropped as superseded), the node went on honouring the old id. Its commits
+under it were refused at the owner (`LockLapsed`), and the engine re-sent a
+refused commit only when the grant's window had moved since the token was
+taken. Before the next renewal (up to half a TTL) nothing had moved, so a
+close's or a release flush's content became a conflict copy, the release
+went on, and the next lock holder read the file without the unlocking
+owner's writes: a lost update at the file's name, with no fault and no
+lapse (Q-UPGRADE-DROP; model test seed 7; review 6 MUST-K). It needs no
+doubt, so it is not part of ADR-86, which neither causes nor widens it.
+
+**Decision**:
+- A lock request this node gives up waiting for (timed out, failed at the
+  transport, replaced by a re-send) keeps its send time, so a late answer
+  is installed over a grant held here from the same minter
+  (`lock_late_reply`), as a pushed grant's request already was; an
+  answered request is kept too, in its own bounded map (a copy delivered
+  twice is served twice, and the later answer is the owner's record). The
+  install continues the grant whenever the answer is the same minter's
+  newer id covering the held mode (`install_held`: local locks, the
+  recalled, releasing and written flags kept, the old id joining the
+  lineage, so ops in flight or in doubt under it still hold the release),
+  whatever the held record names as its owner (a grant a takeover's
+  successor renamed in place keeps the earlier owner there). An answer
+  older than the installed grant of that minter is refused by the newest-id
+  check and its op asks again. An answer that finds no grant held here is
+  not installed: the owner outwaits its record (installing it held recalls
+  up).
+- A commit refused for its token under grants the node still holds and
+  honours (not lapsing), not renewed since: their renewal is urged
+  (`LockTables::urge_renewal`, by the core on its own refusal, and by the
+  engine on every look while it waits, a renewal already in flight
+  counting too; the urge makes the grant renewable for that renewal even
+  recalled with no local lock left, `urged`), and the engine waits for the
+  answer (`reissue_after_refusal`, one bound for the whole wait, a lapse
+  wait inside it included): a rename (the owner's continuation of the old
+  id) or a moved window, and the commit goes again under a fresh rid and a
+  token naming the owner's id (`refresh_tag` follows the lineage); the
+  grant no longer honoured (`Lost`, or its window over), the caller's
+  signal, or the lapse wait's own bound (`owner_wait_max` and its slack),
+  and it stays refused: only then does its content become a conflict copy.
+  Counter: `refused_renewed_reissues`.
+
+**Why it is enough**: the owner answers a renewal of a replaced id with
+the record's id (`own_grant`, the continuation note), so the renewal is
+the one round trip that tells the node the id it must write under, whether
+the replacing answer was lost, reordered or duplicated. A conflict copy
+remains for a grant that truly ended here: a lapse, a `Lost` answer, an
+owner unreachable past the bound, which the lapse contract already
+covers (the application hears `EIO`). A takeover whose non-final mirror
+lacks the id is handled the same way: the successor's answer renames the
+grant (its mirror record) or says it is lost.
+
+**Consequences**: latency only: a refused commit under a held grant waits
+for its renewal's answer (one round trip; at most the lapse wait's bound)
+before it is sent again or kept aside. Renewal traffic rises only on
+refusals. Q-LOCK-CROSSFILE-INFLIGHT (an own op in flight on a file under
+another file's live token, not doubted, landing after that file's release;
+pre-existing, its own item): the wait keeps such an op in flight longer,
+up to the same bound, before its second send, so within that bound it
+widens the window that item describes; it does not add a new way in.

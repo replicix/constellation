@@ -208,7 +208,15 @@ to those files (for SQLite in WAL mode, every connection to the database) waits,
 or gets `EAGAIN` (`SQLITE_BUSY`), until the doubted write settles and the
 grant is rotated: seconds, up to about 90 s at the defaults, longer under a
 lease claim. A recalled grant is rotated too and stays recalled, so the
-wait never depends on an unlock. A late copy of the abandoned write (an inbox
+wait never depends on an unlock. Another node's lock request on such a
+file waits for the rotation as well: the release's flush goes out under
+the new id, one round trip after the node's writes under the grant that
+are in flight end (each at its deadline, or for an `ack=s3` write held by
+ADR-77, when that hold ends). The node's own writes under a grant that
+left it unrotated wait a lock TTL and two margins, then fail with `EIO`.
+A recall of a file a doubted write touched under another file's lock
+waits for that lock's rotation in the same way.
+A late copy of the abandoned write (an inbox
 batch, a forward delayed in transit) is then refused at the owner instead
 of landing over the next owner's writes
 ([ADR-86](../../explanation/DECISIONS.md#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)).
@@ -973,6 +981,17 @@ written under it. So the check also happens where the write is recorded
     that waited): the node sends the operation again under a fresh rid
     and a fresh token, at most 3 times. An ended grant is renewed no
     more, so this stops.
+  - If the node still holds and honours every grant the token named but
+    has not renewed them since, the owner may have replaced its record
+    by an id the node never learned (the answer to an upgrade or a
+    re-grant was lost or overtaken by a re-send). The node renews those
+    grants at once (even a recalled grant with no local lock left) and
+    waits for the answer, one round trip (at most the lapse wait's
+    bound): renamed to the owner's id, or with a moved window, the
+    operation goes again as above; answered lost, it fails as below. An
+    answer that arrives after its request was re-sent or gave up is
+    installed over the grant held, so the node writes under the owner's
+    id ([ADR-89](../../explanation/DECISIONS.md#adr-89-a-commit-refused-under-a-held-grant-is-renewed-through-not-kept-aside)).
   - Otherwise the operation fails with `EIO`. A refused manifest commit
     (a close, `fsync`, a recalled grant's flush) is never published into
     the file, which the next holder may have written since: its content
