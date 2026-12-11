@@ -793,6 +793,17 @@ impl Core {
         self.lk.unreachable.len()
     }
 
+    /// Owner side: the modes of `node`'s requests parked on `ino` (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_parked_modes(&self, node: NodeId, ino: Ino) -> Vec<LockMode> {
+        self.lk
+            .waiters
+            .iter()
+            .filter(|w| w.node == node && w.ino == ino)
+            .map(|w| w.mode)
+            .collect()
+    }
+
     /// Owner side: the barrier on directory `dir` itself (tests).
     #[cfg(test)]
     pub(crate) fn lock_dir_barrier_at(&self, dir: Ino) -> Option<i64> {

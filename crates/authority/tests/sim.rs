@@ -19790,7 +19790,8 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
     }
 }
 
-/// Seeds 12914, 13059, 41931 and 59476 of `locks-writer-hold-delegated-unsettled`
+/// Seeds 12914, 13059, 41931 (42146 since Q-LOCK-DUP-WAITER shifted the
+/// schedule) and 59476 of `locks-writer-hold-delegated-unsettled`
 /// (plain clock mix) failed "held write" for a write that was never
 /// acknowledged and never reached the log: the delegate was cut off, the
 /// root ended its generation itself (reclaim, outwait or a forward) and the
@@ -19802,7 +19803,7 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
 /// delegate reported (the release-settle control above).
 #[test]
 fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() {
-    for seed in [12_914, 13_059, 41_931, 59_476] {
+    for seed in [12_914, 13_059, 42_146, 59_476] {
         let r = run_clocked_seed(seed, locks_writer_hold_delegated_unsettled_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert!(

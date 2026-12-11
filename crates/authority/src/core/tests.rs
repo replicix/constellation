@@ -24598,6 +24598,120 @@ mod locks {
     /// turn after turn): the queue is served in the order the requests
     /// arrived, whatever the list order, and a holder that releases and
     /// asks again queues behind everyone parked meanwhile.
+    /// Q-LOCK-DUP-WAITER: node 2's request for `mode` that it re-sent at
+    /// `resent` while holding grant `g` (renewed with the holder's honour
+    /// reading `renew_sent`); whether it is still parked after the renewal.
+    fn parked_after_renewal(
+        h: &mut Harness,
+        ino: Ino,
+        g: GrantId,
+        held: LockMode,
+        renew_sent: HonourMs,
+    ) -> bool {
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockRenew {
+                req: OpId(40),
+                entries: vec![LockRenewEntry {
+                    ino,
+                    grant: g,
+                    mode: held,
+                    late: false,
+                    rotate: false,
+                }],
+                sent: renew_sent,
+                clock: 1,
+            },
+        });
+        assert!(
+            matches!(
+                renewed(&out, 2).as_deref(),
+                Some([LockRenewResult::Ok { .. }])
+            ),
+            "the grant not renewed: {out:?}"
+        );
+        !h.core.lock_parked_modes(2, ino).is_empty()
+    }
+
+    /// Q-LOCK-DUP-WAITER (capped_grants seed 20 on the ADR-88 tree): node 2
+    /// re-sends its request on its retry timer while the grant that answers
+    /// it is on the wire, and is recalled for node 3. The re-send parks
+    /// behind node 3; pushed after node 2's release, its grant would reach a
+    /// node that no longer wants it, be left uninstalled and be outwaited
+    /// (TTL + margin, then the outwait's barrier: 7.5 s idle). Node 2's
+    /// renewal proves it holds the grant, so the re-send is dropped there;
+    /// node 3's waiter stays.
+    #[test]
+    fn a_re_send_that_crossed_its_grant_is_dropped_at_the_renewal() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "node 3 parked: {out:?}");
+        assert_eq!(recalls(&out).len(), 1, "node 2 recalled: {out:?}");
+        h.advance(10);
+        let _ = request(&mut h, 2, 17, ino, X, true);
+        assert!(
+            !h.core.lock_parked_modes(2, ino).is_empty(),
+            "the crossing re-send is not parked: the test lost its premise"
+        );
+        h.advance(10);
+        let at = h.honour();
+        assert!(
+            !parked_after_renewal(&mut h, ino, g2, X, at),
+            "the re-send that crossed its grant is still parked"
+        );
+        assert!(
+            !h.core.lock_parked_modes(3, ino).is_empty(),
+            "node 3's waiter was dropped"
+        );
+    }
+
+    /// Q-LOCK-DUP-WAITER, the negative halves: a parked request the renewed
+    /// grant does not cover (exclusive under a shared grant: an upgrade) is
+    /// kept, and so is one sent after the renewal (a renewal sent earlier
+    /// that arrives later proves nothing about it).
+    #[test]
+    fn a_parked_upgrade_or_a_request_sent_after_the_renewal_is_kept() {
+        // An upgrade: node 2 holds shared beside node 3, asks for exclusive.
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, S, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        let out = request(&mut h, 3, 8, ino, S, true);
+        let _ = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let _ = request(&mut h, 2, 17, ino, X, true);
+        assert!(
+            h.core.lock_parked_modes(2, ino).contains(&X),
+            "the upgrade is not parked: the test lost its premise"
+        );
+        h.advance(10);
+        let at = h.honour();
+        assert!(
+            parked_after_renewal(&mut h, ino, g2, S, at),
+            "an exclusive request was dropped by a shared grant's renewal"
+        );
+        // A request sent after the renewal (which arrives late).
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let _ = request(&mut h, 3, 8, ino, X, true);
+        let renew_sent = h.honour();
+        h.advance(10);
+        let _ = request(&mut h, 2, 17, ino, X, true);
+        assert!(
+            !h.core.lock_parked_modes(2, ino).is_empty(),
+            "the later request is not parked: the test lost its premise"
+        );
+        h.advance(10);
+        assert!(
+            parked_after_renewal(&mut h, ino, g2, X, renew_sent),
+            "a request sent after the renewal was dropped"
+        );
+    }
+
     #[test]
     fn waiters_are_served_in_arrival_order_and_a_re_request_queues_behind_them() {
         let (mut h, ino) = holder_with_file();
