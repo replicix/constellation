@@ -1393,7 +1393,7 @@ impl From<CommitRule> for constellation_meta::RowCommit {
 /// accepted or refused) as opposed to a redirect, a retry or a hold.
 /// The path of an answer that reached the I1 emission gate
 /// ([`Core::send_answer`], [`Core::finish`]), for the held counters.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmissionPath {
     Finish,
     DelegExec,
@@ -1416,6 +1416,28 @@ pub(crate) enum EmissionHold {
     /// (`Replica::drop_plan_names_rid`): the answer waits for the apply,
     /// which refuses it, or the fence, which cancels the drop.
     DropPlan(u64),
+    /// Q-STALE-ROOT-ANSWER (ADR-87 amendment A): it rests on a root row
+    /// (`gen` 0) of this node's own journal that is not committed for the
+    /// asker ([`Core::root_row_hold`]): `tenure` says whether this node
+    /// holds one (the answer parks on the row's first seq) or none (it is
+    /// not given: `Held`/`Busy` to another node, in doubt for its own
+    /// client). `unreadable`: the rid's row could not be read, so the hold
+    /// is the fail-closed answer, not a decision of the rule.
+    RootRow {
+        seq: u64,
+        tenure: bool,
+        unreadable: bool,
+    },
+}
+
+/// [`Core::root_row_hold`]'s answer: the journal seq the answer waits on,
+/// whether this node holds a tenure to commit it under, and whether the hold
+/// is the fail-closed answer of a failed read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RootRowHold {
+    pub(crate) seq: u64,
+    pub(crate) tenure: bool,
+    pub(crate) unreadable: bool,
 }
 
 pub(crate) fn is_answer(outcome: &MutateOutcome) -> bool {
@@ -2327,7 +2349,19 @@ impl Core {
             // the tenure past its seq.)
             return self.archive_covers(jseq, shipped) || replica.drop_plan_shipped(*ino);
         }
-        if !self.park_durable(jseq, what.to_remote(self.cfg.node_id), shipped) {
+        // (An answer to this node's own client is committed by the remote
+        // rule too when its row says so, not only when the outcome it is told
+        // as does: a settle's refusal told as the dropped errno
+        // (`row_answers_remote`, as the emission gate asks it).)
+        let remote = what.to_remote(self.cfg.node_id)
+            || match what {
+                super::readindex::ParkedWhat::Reply { rid, .. }
+                | super::readindex::ParkedWhat::Finish { rid, .. } => {
+                    self.row_answers_remote(*rid, replica)
+                }
+                _ => false,
+            };
+        if !self.park_durable(jseq, remote, shipped) {
             return false;
         }
         match what {
@@ -2917,6 +2951,7 @@ impl Core {
         &self,
         rid: Rid,
         class: constellation_meta::RowCommit,
+        remote: bool,
         replica: &dyn Replica,
     ) -> Option<EmissionHold> {
         // (`lone_delegate`, the negative control of the retired lone
@@ -2943,14 +2978,20 @@ impl Core {
         // ADR-59 part B (D3, the release rule): whatever path produced it, an
         // answer of a rid a decided, unapplied drop names does not leave.
         // One atomic load on a node with no plan.
-        replica.drop_plan_names_rid(rid).then(|| {
-            EmissionHold::DropPlan(
+        if replica.drop_plan_names_rid(rid) {
+            return Some(EmissionHold::DropPlan(
                 replica
                     .journal_class_of_rid(rid)
                     .map(|(first, _)| first)
                     .unwrap_or(0),
-            )
-        })
+            ));
+        }
+        self.root_row_hold(rid, remote, replica)
+            .map(|h| EmissionHold::RootRow {
+                seq: h.seq,
+                tenure: h.tenure,
+                unreadable: h.unreadable,
+            })
     }
 
     /// Count an answer the emission gate held for a decided drop's plan
@@ -2964,6 +3005,108 @@ impl Core {
             "an answer of a rid a decided drop names reached the point it leaves: held until \
              the apply or the fence"
         );
+    }
+
+    /// Q-STALE-ROOT-ANSWER (ADR-87 amendment A, invariant I-SR): whether an
+    /// answer to `rid` rests on a root row (`gen` 0) of this node's own
+    /// journal that it may not leave on. `remote`: the asker is another
+    /// node. Otherwise the asker is this node's own client, and the rule is
+    /// the row's own ([`Self::row_answers_remote`]): a settle's refusal is
+    /// committed by the remote rule, whatever outcome it is told as.
+    /// The archive carrying the row ends it. A node that holds a tenure (its
+    /// lease, not lost, or an epoch hold) commits the row by the tenure's
+    /// rule for the asker (`park_durable`; an earlier tenure's row is
+    /// `unsettled_root_row`'s, decided before this); one that holds none
+    /// never answers from its own journal (`settled_outcome`'s rule).
+    /// Reads `completed_entry` first: one get, and a row of the log (position
+    /// 0) or one shipped ends it there. A failed read holds (fail closed).
+    pub(crate) fn root_row_hold(
+        &self,
+        rid: Rid,
+        remote: bool,
+        replica: &dyn Replica,
+    ) -> Option<RootRowHold> {
+        if self.cfg.deleg_dedup_root_rows_unawaited {
+            return None;
+        }
+        let shipped = replica.journal_acked_seq().unwrap_or(0);
+        let tenure = self.holds_tenure();
+        let pos = match replica.completed_entry(rid) {
+            Ok(Some((_, pos))) => pos,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    %error,
+                    "the emission gate could not read the rid's row: held"
+                );
+                return Some(RootRowHold {
+                    seq: replica.journal_tip(),
+                    tenure,
+                    unreadable: true,
+                });
+            }
+        };
+        // (`pos` is a journal seq inside the outcome row's own transaction,
+        // between its first and last seq, and a transaction ships whole: the
+        // archive covers `pos` exactly when it covers `row.jseq` below.
+        // `completed_entry` and `outcome_row` read the same `completed`
+        // position, so this early exit and the row test agree: the
+        // equivalence M08 rests on.)
+        if pos == 0 || self.archive_covers(pos, shipped) {
+            return None;
+        }
+        let row = replica.outcome_row(rid).filter(|r| r.gen == 0)?;
+        if self.archive_covers(row.jseq, shipped) {
+            return None;
+        }
+        if !tenure {
+            return Some(RootRowHold {
+                seq: row.jseq,
+                tenure: false,
+                unreadable: false,
+            });
+        }
+        let remote = remote || self.row_answers_remote(rid, replica);
+        (!self.park_durable(row.jseq, remote, shipped)).then_some(RootRowHold {
+            seq: row.jseq,
+            tenure: true,
+            unreadable: false,
+        })
+    }
+
+    /// Whether an answer to this node's own client from `rid`'s own root row
+    /// is committed by the remote rule (never the lone shortcut), judged by
+    /// the row, not by the outcome it is told as: a refusal of this node's
+    /// own rid journaled with the `Archive` class, which is answered as
+    /// another node's would be.
+    /// That is a settle's refusal (`ABANDONED_CODE`, or the dropped code)
+    /// and the designation's refusal of an own rid
+    /// (`journal_inbox_ever_refusal`, whose batch a successor may drain, as
+    /// `execute_local_outcome` has it): each promises "the op never takes
+    /// effect", which a strand can break. An own op's executed outcome or
+    /// errno refusal is journaled `Lone` (its own client's rule) and stays
+    /// the lone answer. Another node's rid is not this node's client's: the
+    /// refusal of a replay copy refused elsewhere is dealt with by the drain
+    /// as it was (`a_folded_truncate_refused_elsewhere_leaves_without_a_copy`).
+    /// A refusal journaled under a group keeps that group's rule
+    /// (`park_durable`), which the class alone decides.
+    pub(crate) fn row_answers_remote(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        rid.node == self.cfg.node_id
+            && matches!(
+                replica.completed_outcome(rid),
+                Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }))
+            )
+            && replica
+                .journal_class_of_rid(rid)
+                .is_some_and(|(_, class)| class.is_archive())
+    }
+
+    /// This node holds a tenure it may answer from its own journal under: its
+    /// lease, not lost, or a continuation epoch's hold.
+    pub(crate) fn holds_tenure(&self) -> bool {
+        (self.lease.held.is_some() && !self.lease.lost) || self.lease.epoch_held()
     }
 
     /// The I1 emission gate's delegation half: the journal seq to park
@@ -3144,7 +3287,53 @@ impl Core {
         } = &mut msg
         {
             if is_answer(outcome) {
-                let hold = self.emission_hold_of(rid, class, replica);
+                let hold = self.emission_hold_of(rid, class, true, replica);
+                if let Some(EmissionHold::RootRow { tenure: false, .. }) = hold {
+                    // No tenure: the row is this disk's alone and a deposition
+                    // rolls it back. Nothing final leaves: a stream's requester
+                    // hears `Stale { NoTenure }` (not an answer of a live
+                    // sequencer that has not decided, which would hold its
+                    // settle with no cap, ADR-77, ADR-87; it asks this node no
+                    // more and reads the lease), a root reply is `Busy` (as
+                    // `abort_durable_parks` answers).
+                    self.stats.answers_held_root_row_no_tenure += 1;
+                    tracing::debug!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        ?path,
+                        "an answer on an unshipped root row of a tenure this node no longer holds: not given"
+                    );
+                    *outcome = if *gen != 0 {
+                        MutateOutcome::Stale {
+                            gen: *gen,
+                            why: constellation_meta::StaleWhy::NoTenure,
+                        }
+                    } else {
+                        MutateOutcome::Busy
+                    };
+                    *base = None;
+                    *position = constellation_meta::Position::ZERO;
+                    *committed = false;
+                    out.push(Action::Send { to, msg });
+                    return;
+                }
+                if let Some(EmissionHold::RootRow {
+                    tenure: true,
+                    unreadable,
+                    ..
+                }) = hold
+                {
+                    self.stats.answers_held_root_row_holding += 1;
+                    // (The delegate path decides such a row before the gate,
+                    // unless its read failed: the gate's fail-closed hold of
+                    // any rid. The F1-off control leaves it to the gate.)
+                    debug_assert!(
+                        path != EmissionPath::DelegExec
+                            || unreadable
+                            || self.cfg.deleg_dedup_root_rows_f1_off,
+                        "Q-STALE-ROOT-ANSWER: the delegate path let an answer on an uncommitted root row reach the gate ({rid:?})"
+                    );
+                }
                 if let Some(EmissionHold::StaleLease(seq)) = hold {
                     self.note_held_stale_lease(path, rid);
                     let id = self.park_stale_reply(
@@ -3168,11 +3357,16 @@ impl Core {
                     }
                     return;
                 }
-                if let Some(EmissionHold::Unsettled(seq) | EmissionHold::DropPlan(seq)) = hold {
-                    if matches!(hold, Some(EmissionHold::DropPlan(_))) {
-                        self.note_held_drop_plan(path, rid);
-                    } else {
-                        self.note_held_at_emission(path, rid, replica);
+                if let Some(
+                    EmissionHold::Unsettled(seq)
+                    | EmissionHold::DropPlan(seq)
+                    | EmissionHold::RootRow { seq, .. },
+                ) = hold
+                {
+                    match hold {
+                        Some(EmissionHold::DropPlan(_)) => self.note_held_drop_plan(path, rid),
+                        Some(EmissionHold::RootRow { .. }) => {}
+                        _ => self.note_held_at_emission(path, rid, replica),
                     }
                     self.park_reply(
                         now,

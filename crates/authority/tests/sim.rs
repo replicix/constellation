@@ -12020,6 +12020,12 @@ struct FloorSums {
     /// I4's late landings and the strict unsettled violations.
     late_landings: u64,
     unsettled_violations: u64,
+    /// Q-STALE-ROOT-ANSWER: dedups at the delegate path from a root row of the
+    /// node's own unshipped journal (`deleg_dedup_root_row_*`), and answers
+    /// the emission gate held for such a row at a node with a tenure (a path
+    /// that did not decide it first).
+    stale_root_dedups: u64,
+    stale_root_gate_holding: u64,
 }
 
 impl FloorSums {
@@ -12033,6 +12039,9 @@ impl FloorSums {
             self.archive_waits += st.archive_wait_resends + st.archive_wait_probes;
             self.archive_probes += st.archive_wait_probes;
             self.archive_resends += st.archive_wait_resends;
+            self.stale_root_dedups +=
+                st.deleg_dedup_root_row_holding + st.deleg_dedup_root_row_no_tenure;
+            self.stale_root_gate_holding += st.answers_held_root_row_holding;
         }
         self.eio_after_awaiting += r.eio_after_awaiting as u64;
         self.unsettled_eio_landed += r.unsettled_eio_landed as u64;
@@ -12100,6 +12109,15 @@ fn floor_bounds(label: &str) -> Vec<(&'static str, Bound)> {
         // steals the generation and decides the rid, 0 of 200 seeds, main's
         // answers or the fix's.)
         "delegated-backup-and-delegate-die" => return vec![("unsettled_eio", Bound::Floor(1))],
+        // Q-STALE-ROOT-ANSWER: the directed chain reaches the dedup of a root
+        // row (the floor), and no path but the delegate path's own decision
+        // lets such an answer reach the emission gate at a node with a tenure.
+        "stale-root-gate-crash" => {
+            return vec![
+                ("stale_root_dedups", Bound::Floor(1)),
+                ("stale_root_gate_holding", Bound::Ceiling(0)),
+            ]
+        }
         _ => {}
     }
     let Some(r2_label) = floor_label_family(label) else {
@@ -12145,6 +12163,8 @@ impl FloorSums {
             "no_eio_ran_nowhere" => self.no_eio_ran_nowhere,
             "late_landings" => self.late_landings,
             "unsettled_violations" => self.unsettled_violations,
+            "stale_root_dedups" => self.stale_root_dedups,
+            "stale_root_gate_holding" => self.stale_root_gate_holding,
             other => panic!("unknown floor {other}"),
         }
     }
@@ -18001,6 +18021,20 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
         // ADR-76: `s3ack`: the configuration under `ack=s3` (the answer of a
         // non-stealable holder waits for the archive, so the echo's bound on
         // the run is not the whole of it: the renewal window stays).
+        // Q-STALE-ROOT-ANSWER's negative control
+        // (`Config::deleg_dedup_root_rows_unawaited`): main's answer from a
+        // root row of the node's own journal; the directed chain must fail.
+        "rootrows-unawaited" => {
+            let core = cfg.core.clone();
+            SimConfig {
+                core: std::sync::Arc::new(move |node, inc| {
+                    let mut c = core(node, inc);
+                    c.deleg_dedup_root_rows_unawaited = true;
+                    c
+                }),
+                ..cfg
+            }
+        }
         "s3ack" => {
             let core = cfg.core.clone();
             SimConfig {
@@ -29879,3 +29913,35 @@ const STALE_ROOT_DIRECTED_LABEL: &str = "stale-root-gate-crash+s3ack";
 
 /// The directed seeds that reached the answer before the fix.
 const STALE_ROOT_DIRECTED_SEEDS: [u64; 5] = [17, 128, 167, 225, 468];
+
+/// The directed chain's floor and its negative control: the fix's dedup of
+/// a root row runs on these seeds (`stale_root_dedups` > 0, and the
+/// emission gate never holds such an answer at a node with a tenure), and
+/// with `Config::deleg_dedup_root_rows_unawaited` (main's answer) the chain
+/// fails I1 or I1r again.
+#[test]
+fn the_directed_stale_root_chain_reaches_the_dedup_and_fails_without_the_fix() {
+    let mut floors = FloorSums::default();
+    for seed in STALE_ROOT_DIRECTED_SEEDS {
+        let r = run_seed(seed, label_config(STALE_ROOT_DIRECTED_LABEL))
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        floors.add(&r);
+    }
+    let misses = floors.misses(
+        STALE_ROOT_DIRECTED_LABEL,
+        STALE_ROOT_DIRECTED_SEEDS.len() as u64,
+    );
+    assert!(misses.is_empty(), "{misses:?}");
+    let control = format!("{STALE_ROOT_DIRECTED_LABEL}+rootrows-unawaited");
+    let failed: Vec<u64> = STALE_ROOT_DIRECTED_SEEDS
+        .into_iter()
+        .filter(|seed| {
+            run_seed(*seed, label_config(&control))
+                .is_err_and(|e| e.contains("I1r") || e.contains("acked_implies_committed"))
+        })
+        .collect();
+    assert!(
+        !failed.is_empty(),
+        "the negative control passed every directed seed: the cell is vacuous"
+    );
+}

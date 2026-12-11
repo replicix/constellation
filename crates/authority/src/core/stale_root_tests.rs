@@ -94,6 +94,38 @@ fn run_as_root(h: &mut Harness, dir: Ino, rid: Rid, name: &str, asker: Asker) {
     assert_unshipped_root_row(h, rid);
 }
 
+/// The fix's counters: (the delegate dedup's holding, no tenure; the
+/// emission gate's holding, no tenure).
+fn counters(h: &Harness) -> (u64, u64, u64, u64) {
+    let st = &h.core.stats;
+    (
+        st.deleg_dedup_root_row_holding,
+        st.deleg_dedup_root_row_no_tenure,
+        st.answers_held_root_row_holding,
+        st.answers_held_root_row_no_tenure,
+    )
+}
+
+/// The delegate path decided it (holding: `holding`), and the emission gate
+/// never had to at a node with a tenure.
+fn decided_by_f1(h: &Harness, holding: bool) {
+    let (dh, dn, gh, _) = counters(h);
+    if holding {
+        assert!(
+            dh >= 1,
+            "the delegate path's dedup did not decide it: {:?}",
+            counters(h)
+        );
+    } else {
+        assert!(
+            dn >= 1,
+            "the delegate path's dedup did not decide it: {:?}",
+            counters(h)
+        );
+    }
+    assert_eq!(gh, 0, "the emission gate held it at a node with a tenure");
+}
+
 /// The outcome and generation of node 2's reply in `out`.
 fn reply_to_2(out: &[Action]) -> Option<(MutateOutcome, u64)> {
     sends(out).into_iter().find_map(|(t, m)| match m {
@@ -162,6 +194,7 @@ fn deposed_case(ack_s3: bool) {
         !is_final(&o),
         "a deposed root answered {o:?} from an unshipped root row: {out:?}"
     );
+    decided_by_f1(&h, false);
 }
 
 /// SR1 (`ack=s3`, seed 1618).
@@ -188,6 +221,7 @@ fn holding_case(ack_s3: bool) {
         !is_final(&o),
         "answered {o:?} from an unshipped root row: {out:?}"
     );
+    decided_by_f1(&h, true);
     let released = h.archive_lands();
     if !is_final(&outcome_to(&released, 2)) {
         let out = forward_into(&mut h, dir, rid.seq, gen, true);
@@ -264,6 +298,7 @@ fn sr6_a_deposed_root_answers_the_retry_stale_naming_the_stream() {
         }
         other => panic!("not an expired Stale of the stream: {other:?} ({out:?})"),
     }
+    decided_by_f1(&h, false);
 }
 
 /// SR23: the requester of a held settle (`ack=s3`, a send of it reached
@@ -362,6 +397,7 @@ fn sr7_an_accepted_dedup_from_an_unshipped_root_row_waits_as_the_root_path() {
     assert!(pending.is_some(), "no journal position for the blockers");
     assert!(kept, "the completed snapshot was not kept");
     assert_eq!(durable, Some(jseq), "not parked on the row's own seq");
+    decided_by_f1(&h, true);
     let released = h.archive_lands();
     assert!(
         matches!(
@@ -396,6 +432,7 @@ fn sr11_a_second_retry_reattaches_to_the_parked_answer() {
         })
         .count();
     assert_eq!(finals, 1, "{released:?}");
+    decided_by_f1(&h, true);
 }
 
 /// SR8: a node whose lease is no longer held but that was never told it
@@ -413,6 +450,7 @@ fn sr8_a_node_with_no_lease_and_not_lost_does_not_answer_from_its_root_row() {
         !is_final(&o),
         "a node with no lease answered {o:?} from its unshipped root row: {out:?}"
     );
+    decided_by_f1(&h, false);
 }
 
 /// SR4 (the third case after a deposition): the recovery strands the row
@@ -495,6 +533,7 @@ fn sr9_the_own_client_is_not_answered_from_an_unshipped_root_row() {
         !own_final(&out, rid),
         "the own client was answered from an unshipped root row: {out:?}"
     );
+    decided_by_f1(&h, true);
     let mut out = h.archive_lands();
     if !own_final(&out, rid) {
         out = poke(&mut h);
@@ -517,6 +556,7 @@ fn sr10_a_deposed_roots_own_client_is_not_answered_from_its_unshipped_root_row()
         !own_final(&out, rid),
         "a deposed root answered its own client from an unshipped root row: {out:?}"
     );
+    decided_by_f1(&h, false);
 }
 
 // ---- the emission gate (the backstop, every path) ----
@@ -606,6 +646,10 @@ fn sr5_the_emission_gate_holds_an_answer_on_an_uncommitted_root_row() {
         "not released once the row shipped: {released:?}"
     );
     let _ = gen;
+    // Counted where it held: twice at the holding root, three times with no
+    // tenure.
+    assert_eq!(counters(&h).2, 2, "{:?}", counters(&h));
+    assert_eq!(counters(&h2).3, 3, "{:?}", counters(&h2));
 }
 
 /// SR12 (the replay drain's use of an own root row, SHOULD-6): this node's
@@ -685,6 +729,343 @@ fn sr13_the_drain_tick_keeps_an_own_entry_until_its_root_refusal_commits() {
     assert!(!queued(&h), "kept after the refusal shipped: {out:?}");
 }
 
+// ---- the backstops alone (F1 off: `deleg_dedup_root_rows_f1_off`) ----
+
+/// SR14 (M19): with F1 off the own client's dedup reaches `finish` as the
+/// old path made it; at a deposed root the finish gate holds it (in doubt),
+/// and counts it.
+#[test]
+fn sr14_the_finish_gate_holds_an_own_answer_at_a_node_with_no_tenure() {
+    let (mut h, dir, _gen) = root_with_own_stream(true);
+    h.core.cfg.deleg_dedup_root_rows_f1_off = true;
+    let rid = h.rid(7);
+    run_as_root(&mut h, dir, rid, "own7", Asker::Remote);
+    depose(&mut h);
+    let out = submit_own(&mut h, rid, dir, "own7");
+    assert!(
+        !own_final(&out, rid),
+        "the finish gate let an own answer leave from a root row with no tenure: {out:?}"
+    );
+    assert!(
+        h.core.stats.answers_held_root_row_no_tenure >= 1,
+        "the finish gate did not hold it: {:?}",
+        counters(&h)
+    );
+    assert_eq!(counters(&h).1, 0, "F1 decided it (it is off)");
+}
+
+/// SR15 (M20b): the same at a holding root: the finish gate parks the own
+/// answer on the row, and it leaves once the row ships.
+#[test]
+fn sr15_the_finish_gate_parks_an_own_answer_at_a_holding_root() {
+    let (mut h, dir, _gen) = root_with_own_stream(true);
+    h.core.cfg.deleg_dedup_root_rows_f1_off = true;
+    let rid = h.rid(7);
+    run_as_root(&mut h, dir, rid, "own7", Asker::Remote);
+    let out = submit_own(&mut h, rid, dir, "own7");
+    assert!(
+        !own_final(&out, rid),
+        "the finish gate let an own answer leave before its root row shipped: {out:?}"
+    );
+    assert!(
+        h.core.stats.answers_held_root_row_finish_holding >= 1,
+        "the finish gate did not park it: {:?}",
+        counters(&h)
+    );
+    // (Counted apart from the send gate's, which the directed label's
+    // ceiling is on.)
+    assert_eq!(
+        counters(&h).2,
+        0,
+        "the finish path's hold was counted as the send gate's"
+    );
+    let released = h.archive_lands();
+    assert!(
+        own_final(&released, rid),
+        "not released once the row shipped: {released:?}"
+    );
+}
+
+/// SR16 (M18, the root path's own dedup rule, which the delegate path now
+/// shares): a lone `ack=local` root (its own client would be answered alone)
+/// answers another node's retry of a rid it settled as the root only once
+/// the archive carries the refusal: the remote rule, never the lone
+/// shortcut. The emission gate is off here (`deleg_dedup_root_rows_unawaited`):
+/// the rule itself must hold it.
+#[test]
+fn sr16_a_lone_roots_dedup_answers_another_node_by_the_remote_rule() {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.hold(1, None);
+    h.core.cfg.deleg_dedup_root_rows_unawaited = true;
+    let rid = peer_rid(1);
+    let ino = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let op = MutateOp::Create {
+        parent: ROOT_INO,
+        name: "lone".into(),
+        ino,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    let outcome = h
+        .core
+        .settle_refusal(rid, Some(&op), Asker::Remote, &h.meta);
+    assert_eq!(outcome, MutateOutcome::Abandoned);
+    assert_unshipped_root_row(&h, rid);
+    let shipped = Replica::journal_acked_seq(&h.meta).unwrap_or(0);
+    let jseq = Replica::outcome_row(&h.meta, rid).expect("row").jseq;
+    assert!(
+        h.core.park_durable(jseq, false, shipped),
+        "not a lone root: the lone shortcut would not answer either"
+    );
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(501),
+            rid,
+            op: op.clone(),
+            acked_through: 0,
+            deps: Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle: true,
+            routed_gen: 0,
+            touched_gen: 0,
+            inbox_ever: false,
+            echo: None,
+        },
+    });
+    let o = outcome_to(&out, 2);
+    assert!(
+        !is_final(&o),
+        "a lone root answered {o:?} to another node from its unshipped root row: {out:?}"
+    );
+    let released = h.archive_lands();
+    assert_eq!(
+        outcome_to(&released, 2),
+        Some(MutateOutcome::Abandoned),
+        "not released once the row shipped: {released:?}"
+    );
+}
+
+/// The fixture of SR17: an earlier tenure's root row at the own stream. The
+/// lone `ack=local` root ran its client's op as the root under the remote
+/// (`Archive`) rule, let its lease go and took it again lone at a higher
+/// configuration (`archive_row_then_a_tenure_gap`'s steps).
+fn earlier_tenure_row() -> (Harness, Ino, u64, Rid) {
+    let (mut h, dir, gen) = root_with_own_stream(false);
+    let rid = h.rid(7);
+    run_as_root(&mut h, dir, rid, "own7", Asker::Remote);
+    let held = h.core.lease.held.as_ref().expect("held").0.clone();
+    h.core.lease.held = None;
+    h.advance(100);
+    activity(&mut h);
+    let lease = replicix_objcas::Lease {
+        config_version: held.config_version + 2,
+        backups: Vec::new(),
+        singleton: true,
+        ..held
+    };
+    h.core.roster.make_singleton_for_test(1);
+    h.core.lease.adopt(h.clk(), lease, tag(), None);
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    activity(&mut h);
+    assert!(
+        h.core.dl.mine.contains_key(&gen),
+        "the own stream is not installed"
+    );
+    assert!(
+        h.core.unsettled_root_row(rid, &h.meta).is_some(),
+        "not an earlier tenure's unsettled root row"
+    );
+    (h, dir, gen, rid)
+}
+
+/// The own client's retry of `rid`, routed to the own stream (its renewals
+/// answered).
+fn retry_own_at_stream(h: &mut Harness, dir: Ino, gen: u64, rid: Rid) -> Vec<Action> {
+    let mut out = submit_own(h, rid, dir, "own7");
+    for _ in 0..3 {
+        if let Some((req, _)) = h.core.dl.mine.get(&gen).and_then(|d| d.renew) {
+            let ttl = h.core.cfg.delegation_ttl_ms;
+            out.extend(h.step(renewed(h, req, gen, ttl)));
+        }
+        out.extend(poke(h));
+    }
+    out
+}
+
+/// SR17 (MUST-3a): an earlier tenure's root row at the own stream. Its own
+/// client's retry, routed to its own stream, is not answered on the lone
+/// shortcut: the row's rule (the archive) holds it (`unsettled_root_row`),
+/// through the shared `own_completed_answer`, and `answer_need_of`'s early
+/// check decides it: the emission gate is never reached. (Two gates back the
+/// early check up: ADR-53's `Unsettled`, whose assert panics in a debug build
+/// without `emission_hold_expected`, and this amendment's `RootRow`, which
+/// holds the answer in any build. The gates' counters are asserted, so the
+/// test fails the same way in both builds when the early check is missing,
+/// M23.)
+#[test]
+fn sr17_an_earlier_tenures_root_row_waits_for_the_archive_at_the_own_stream() {
+    let (mut h, dir, gen, rid) = earlier_tenure_row();
+    let out = retry_own_at_stream(&mut h, dir, gen, rid);
+    assert!(
+        !own_final(&out, rid),
+        "an earlier tenure's root row was answered before the archive: {out:?}"
+    );
+    assert!(
+        counters(&h).0 >= 1,
+        "F1 did not decide it: {:?}",
+        counters(&h)
+    );
+    assert!(
+        h.core.stats.deleg_dedup_root_row_earlier_tenure >= 1,
+        "not decided as an earlier tenure's row"
+    );
+    assert_eq!(
+        (
+            h.core.stats.answers_held_at_emission,
+            h.core.stats.answers_held_root_row_finish_holding
+        ),
+        (0, 0),
+        "the answer was left to the emission gate: the early check did not decide it"
+    );
+}
+
+/// SR17b: the ADR-53 backstop, pinned on its own: with the paths that decide
+/// an earlier tenure's row early blind to it (`root_row_emission_only`) and
+/// this amendment's own rule off (`deleg_dedup_root_rows_unawaited`: the old
+/// delegate dedup answers through `finish`), the emission gate's `Unsettled`
+/// hold alone holds the own client's answer for the archive, and it leaves
+/// once the row ships.
+#[test]
+fn sr17b_the_emission_gate_alone_holds_an_earlier_tenures_root_row() {
+    let (mut h, dir, gen, rid) = earlier_tenure_row();
+    h.core.cfg.root_row_emission_only = true;
+    h.core.cfg.deleg_dedup_root_rows_unawaited = true;
+    h.core.emission_hold_expected = true;
+    let out = retry_own_at_stream(&mut h, dir, gen, rid);
+    assert!(
+        !own_final(&out, rid),
+        "the gate let an earlier tenure's root row leave before the archive: {out:?}"
+    );
+    assert!(
+        h.core.stats.held_at_emission_root_row >= 1,
+        "the emission gate did not hold it: counters {:?} at_emission {} phase {:?} out {out:?}",
+        counters(&h),
+        h.core.stats.answers_held_at_emission,
+        h.core.clients.get(&rid).map(|c| format!("{:?}", c.phase))
+    );
+    let released = h.archive_lands();
+    assert!(
+        own_final(&released, rid),
+        "not released once the row shipped: {released:?}"
+    );
+}
+
+/// SR21 (M17): a continuation epoch's hold is a tenure: the root row of a
+/// node that holds one is answered by the tenure's rule (here an epoch of one:
+/// another node's answer waits for the archive), not as by a node with no
+/// tenure.
+#[test]
+fn sr21_an_epoch_hold_is_a_tenure_for_the_root_row() {
+    // (An epoch hold is never under `ack=s3`.)
+    let (mut h, dir, gen, rid) = root_with_unshipped_root_refusal(false);
+    h.core.lease.held = None;
+    h.adopt_hold_at(h.clk(), 1);
+    assert!(h.core.lease.epoch_held() && !h.core.lease.lost);
+    let out = forward_into(&mut h, dir, rid.seq, gen, true);
+    assert!(
+        !is_final(&outcome_to(&out, 2)),
+        "answered from an unshipped root row in an epoch of one: {out:?}"
+    );
+    assert!(
+        h.core.stats.deleg_dedup_root_row_holding >= 1,
+        "the epoch hold was not a tenure: {:?}",
+        counters(&h)
+    );
+    assert_eq!(
+        counters(&h).1,
+        0,
+        "the epoch hold was counted as no tenure: {:?}",
+        counters(&h)
+    );
+}
+
+/// SR22 (S5): a deposed root's own client, left in doubt on its unshipped
+/// root row, does not loop on its own delegation: the retry takes the lease
+/// path, so the dedup that finds the same row runs once, not at every
+/// backoff.
+#[test]
+fn sr22_a_no_tenure_own_retry_does_not_loop_on_the_own_stream() {
+    let (mut h, dir, _gen) = root_with_own_stream(true);
+    let rid = h.rid(7);
+    run_as_root(&mut h, dir, rid, "own7", Asker::Remote);
+    depose(&mut h);
+    let out = submit_own(&mut h, rid, dir, "own7");
+    assert!(!own_final(&out, rid), "{out:?}");
+    assert!(
+        counters(&h).1 >= 1,
+        "F1 did not decide it: {:?}",
+        counters(&h)
+    );
+    // The route out is the lease path, entered at once (the acquisition that
+    // ends the in-doubt row): not a backoff to the own delegation, whatever
+    // the op's later flags make of the next retry.
+    // (The acquisition may have ended at once in this harness: the acquire
+    // backoff then, never the forward backoff.)
+    assert!(
+        matches!(
+            h.core.clients[&rid].phase,
+            crate::core::client::Phase::WaitingLease | crate::core::client::Phase::AcquireRetry
+        ),
+        "the own retry did not take the lease path: {:?}",
+        h.core.clients[&rid].phase
+    );
+    // Fire what the core armed, in order, for ten seconds.
+    let start = h.clk().wait;
+    let mut due: Vec<(WaitMs, TimerId)> = Vec::new();
+    let note = |h: &Harness, out: Vec<Action>, due: &mut Vec<(WaitMs, TimerId)>| {
+        for a in out {
+            match a {
+                Action::SetTimer { id, after_ms, .. } => {
+                    due.push((h.clk().wait.plus(after_ms), id))
+                }
+                Action::CancelTimer { id } => due.retain(|(_, t)| *t != id),
+                _ => {}
+            }
+        }
+    };
+    note(&h, out, &mut due);
+    // A settle the hold of ADR-77 keeps asking for (`ack=s3`, a holder may
+    // have run it): its backoff spends no attempt, so only the route out
+    // ends the loop.
+    {
+        let c = h.core.clients.get_mut(&rid).expect("client");
+        c.settle = true;
+        c.ns_open_sends = 1;
+    }
+    for _ in 0..200 {
+        due.sort();
+        let Some(&(at, id)) = due.first() else { break };
+        if at.since(start) > 10_000 {
+            break;
+        }
+        due.remove(0);
+        h.advance(at.since(h.clk().wait).max(0) as u64);
+        let out = h.step(Event::Timer { id });
+        note(&h, out, &mut due);
+    }
+    assert!(
+        counters(&h).1 <= 2,
+        "the own retry looped on its own delegation: {:?}",
+        counters(&h)
+    );
+}
+
 // ---- the asker rule is the row's, not the outcome's (S3, S4) ----
 
 /// A lone `ack=local` root: its own client's answer would leave on its disk
@@ -718,8 +1099,8 @@ enum LoneRow {
     /// as an errno, committed by the remote rule all the same.
     SettleDropped,
     /// An own op's errno refusal journaled for the designation
-    /// (`journal_inbox_ever_refusal`, class `Archive`): promises nothing a
-    /// strand can break, so it stays the own client's lone answer.
+    /// (`journal_inbox_ever_refusal`, class `Archive`): the row's class is
+    /// the remote rule's, whatever code it carries.
     OwnRefusal,
     /// An own op run as the root for its own client: the lone shortcut.
     OwnExecuted,
@@ -735,7 +1116,7 @@ impl LoneRow {
 
     /// Whether the row waits for the archive before its own client is told.
     fn waits(self) -> bool {
-        matches!(self, LoneRow::SettleAbandoned | LoneRow::SettleDropped)
+        !matches!(self, LoneRow::OwnExecuted)
     }
 }
 
@@ -825,11 +1206,19 @@ fn sr18_a_lone_roots_own_answer_follows_the_rows_rule_not_the_outcomes() {
                 "{kind:?}: the own client was answered from the unshipped row on the lone shortcut: {out:?}"
             );
             // Nor released by the next round before the row ships.
+            let parked_by_finish = h.core.stats.answers_held_root_row_finish_holding;
             let mut early = Vec::new();
             h.core.complete_ready(h.clk(), &h.meta, &mut early);
             assert!(
                 !own_final(&early, rid),
                 "{kind:?}: a parked answer was released before the row shipped: {early:?}"
+            );
+            // (And not released to be parked again: `park_released` derives
+            // the row's rule too, so the park stays and `finish`'s gate does
+            // not decide it a second time.)
+            assert_eq!(
+                h.core.stats.answers_held_root_row_finish_holding, parked_by_finish,
+                "{kind:?}: the park was released and parked again by the finish gate"
             );
             let released = h.archive_lands();
             assert!(
@@ -849,11 +1238,12 @@ fn sr18_a_lone_roots_own_answer_follows_the_rows_rule_not_the_outcomes() {
 /// the drain tick and the local replay): an entry whose rid is a lone root's
 /// settle refusal (told as `Abandoned` or as the dropped errno) is kept until
 /// the archive carries the row, and one whose row is the own client's
-/// executed op or an own errno refusal is forgotten at once.
+/// executed op is forgotten at once.
 fn drain_case(tick: bool) {
     for kind in LoneRow::ALL {
-        // (An errno refusal's entry is settled by the drain's other arms
-        // whatever its row says: the asker rule is not what judges it.)
+        // (The designation's refusal of an own rid is settled by the drain's
+        // other arms whatever its row says: the asker rule is not what judges
+        // it here; `sr18` pins its answer.)
         if matches!(kind, LoneRow::OwnRefusal) {
             continue;
         }
@@ -919,3 +1309,46 @@ fn sr19l_the_local_replay_follows_the_rows_rule_at_a_lone_root() {
 
 // ---- the replay entry's unacked mark (NIT) ----
 
+/// An own client left in doubt on a root row of its unshipped journal is
+/// marked unacked for the recovery's replay; the mark goes when the client is
+/// told, so that a recovery that never comes leaves nothing behind.
+#[test]
+fn sr20_the_unacked_mark_goes_when_the_client_is_told() {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    let rid = h.rid(7);
+    let op = create_at_root(&h, "own7");
+    h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    assert!(h.core.clients.contains_key(&rid), "no client");
+    let mut out = Vec::new();
+    h.core
+        .own_answer_in_doubt(h.clk(), rid, RowCommit::LONE, false, &h.meta, &mut out);
+    assert!(
+        h.core.replay.unacked.contains(&rid),
+        "an own answer left in doubt on its root row was not marked unacked"
+    );
+    h.core.clients.get_mut(&rid).expect("client").answered_by =
+        Some(crate::AnswerSource::Sequenced(RowCommit::LONE));
+    let mut out = Vec::new();
+    h.core.finish(
+        h.clk(),
+        rid,
+        MutateOutcome::Accepted {
+            epoch: 1,
+            records: Vec::new(),
+        },
+        &h.meta,
+        &mut out,
+    );
+    assert!(own_final(&out, rid), "{out:?}");
+    assert!(
+        !h.core.replay.unacked.contains(&rid),
+        "the mark outlived the client's answer"
+    );
+}

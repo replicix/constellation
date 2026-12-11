@@ -9223,3 +9223,97 @@ See: `crates/authority/src/core/delegate.rs` (`ns_rows_wait_for_root`,
 `crates/authority/src/core/ackfix_req_tests.rs`,
 `crates/authority/src/core/ackfix_barrier_tests.rs`,
 `crates/authority/tests/sim/ackfix.rs`.
+
+### ADR-87 amendment A: a dedup answer from a root row of the node's own journal waits for that row's commit
+
+**Status**: decided on 2026-12-11 (Q-STALE-ROOT-ANSWER). An amendment, not a new
+number: it is ADR-87's commit rule for final answers, applied to a path that
+skipped it; ADR-88 is doubtfence's.
+
+**Context**: a root that holds its own sticky stream (ADR-55) answers a
+retry routed by that stream's generation on the delegate path. When the
+rid's outcome was decided by the root itself (a settle its takeover gate
+answered, an op it ran as the root), the outcome is a root row (`gen` 0) of
+its own journal. The delegate path's dedup took any row that is not a stream
+row for one the log carries and answered at once: to another node and to
+its own client, holding the lease or deposed. A deposition's strand rolls an
+unshipped root row back, and a takeover that completed without the node's
+tail (ADR-51 R2, the holder dead or its rows lost) never ships it, so a
+requester could be told `Abandoned` (the op never takes effect) while
+nothing refuses the rid any more, or `Accepted` for a write the log never
+carries. Simulation seed 1618 (`sticky-claim+s3ack`, slow lease reads) and
+the directed label `stale-root-gate-crash+s3ack`. The emission gate did not
+hold it: it held delegation rows and an earlier tenure's root rows only. The
+lease-honour clock was not involved (the node had already lost its lease).
+
+**Decision** (invariant I-SR): a final answer leaves a node only if the row it
+rests on is committed by the asker's rule:
+1. In the log (applied, or archive-covered by this node's own shipped
+   watermark), for any asker.
+2. Else, while the node holds the tenure (its lease, not lost, or an epoch
+   hold), by that tenure's rule for the asker, exactly as the root path's own
+   dedup answers it. The delegate path now shares the root path's code:
+   `Core::holder_reply` for another node (the row's own seq for a remote, an
+   earlier tenure's row by the archive (ADR-53), the `completed` snapshot,
+   the requester's own-chunk blockers, the read-delegation quarantine) and
+   `Core::own_completed_answer` for its own client (`answer_need_of`; a
+   settle's refusal by the remote rule).
+3. A node that holds no tenure (deposed, lapsed into a release, restarted, a
+   hold ended) never answers from a row of its own journal. Another node hears
+   `Stale { NoTenure }` naming the stream: it asks that node no more (its
+   cached holder and the hold's `held_by` are dropped, so a held settle's next
+   route reads the lease or hears the new root) and caches no holder. It is
+   counted apart from the expiries (`echo_stale_no_tenure`). Not a `Held`: a requester hears a `Held` as a live sequencer that
+   has not decided and holds its settle for it with no cap (ADR-77's
+   `undecided_at`, ADR-87's `archive_wait`), and this node can decide nothing
+   until its recovery; a `Stale` counts for neither, so the answer adds no wait
+   without a bound. A root reply is `Busy`, as `abort_durable_parks` answers.
+   Its own client is in doubt (retried by rid, on the lease path), as a
+   deposition leaves a parked `finish`. What ends the wait: the deposition's recovery (the row stranded, or the successor's
+   re-ship applied), a newer epoch's segment, its own late segment landing,
+   or a re-acquisition (then rule 2). If none comes, the requester ends at its
+   settle window: availability only.
+4. The emission gate checks the same rule for every path (`EmissionHold::RootRow`,
+   `Core::root_row_hold`): parked on the row's first seq at a node with a
+   tenure, not given at one without. One `completed_entry` read decides most
+   answers (a log row, or one shipped). The asker rule for this node's own
+   client is the row's (`Core::row_answers_remote`): a refusal of this
+   node's own rid journaled with the `Archive` class (a settle's refusal, told `Abandoned` or as the dropped
+   errno, and the designation's refusal of an own rid,
+   `journal_inbox_ever_refusal`) is committed by the remote rule, whatever
+   outcome it is told as; `finish`, the replay drain and a released park ask
+   it so. (An own op's executed outcome or errno refusal is journaled `Lone`
+   and stays the own client's lone answer.)
+5. The replay drain forgets an entry on such a row only once the row commits
+   by rule 2 (a settle's refusal by the remote rule): a deposition's strand
+   neither keeps nor re-queues a stranded own settle refusal, and the entry
+   is then the only thing that carries the rid
+   (`sr12_the_replay_drain_keeps_an_own_entry_until_its_root_refusal_commits`).
+
+After a deposition, the strand and the successor's re-ship can both reach the
+rid: a retry between them journals a fresh refusal in the stream, and the
+re-ship's root refusal then lands too. Both say the same thing, and the root's
+append skips a completed rid, so the rid keeps one outcome kind
+(`sr4_a_strand_then_the_successors_reship_leave_one_outcome`).
+
+**Consequences**: such an answer waits for what the first answer waited for
+(the ship, or the group); at a node with no tenure it waits for the recovery.
+There are no new timers, constants, fsyncs or S3 traffic. Two existing tests
+encoded the old answer and now wait for the archive:
+- `a_parked_inbox_ever_run_dedups_to_the_drains_outcome`;
+- the hold-label test `an_answer_that_waited_for_no_copy_is_not_relabelled_by_a_hold`,
+  whose fixture now ships its row.
+
+**Verification**: `crates/authority/src/core/stale_root_tests.rs` (both ack
+modes, holding, deposed, own client, the gate on every path); the simulation's
+`a_deposed_root_does_not_answer_from_its_unshipped_root_row_seed_1618` and the
+directed label `stale-root-gate-crash+s3ack`, whose floor is
+`stale_root_dedups`. The label's ceiling is `stale_root_gate_holding = 0`.
+Its negative control is `Config::deleg_dedup_root_rows_unawaited` (variant
+`+rootrows-unawaited`), which restores main's answer and fails I1r.
+
+See: `crates/authority/src/core/delegate.rs` (`answer_from_own_root_row`),
+`crates/authority/src/core/holder.rs` (`holder_reply`),
+`crates/authority/src/core/client.rs` (`own_completed_answer`),
+`crates/authority/src/core/backup.rs` (`root_row_hold`),
+`crates/authority/src/core/replay.rs` (the drain's forget).

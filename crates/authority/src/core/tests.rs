@@ -74645,7 +74645,8 @@ mod await_retry {
             .answer_need_of(rid, &constellation_meta::Position::ZERO, &r.meta)
             .is_some());
         assert!(matches!(
-            r.core.emission_hold_of(rid, RowCommit::ARCHIVE, &r.meta),
+            r.core
+                .emission_hold_of(rid, RowCommit::ARCHIVE, true, &r.meta),
             Some(crate::core::backup::EmissionHold::DropPlan(_))
         ));
     }
@@ -78298,6 +78299,11 @@ mod hold_ack {
         };
         let parked = RowCommit::group(3, GroupOn::Root);
         journal_tagged(&h, rid, "pre", parked);
+        // (The row is in the archive: an answer released with its row
+        // uncommitted is held at emission, Q-STALE-ROOT-ANSWER; what this
+        // test judges is the label.)
+        let tip = h.meta.journal_tip().unwrap();
+        h.core.note_shipped(&[], tip);
         let mut out = Vec::new();
         h.core.park_reply(
             h.clk(),
@@ -96360,6 +96366,32 @@ mod route_fence_executor {
         let mut out = Vec::new();
         h.core.deleg_after_event(h.clk(), &h.meta, &mut out);
         assert!(h.core.dl.mine[&7].parked.is_empty());
+        // Q-STALE-ROOT-ANSWER: the refusal stands for the drain's as a root
+        // row of this node's own unshipped journal, and this node holds no
+        // tenure: nothing final leaves on it (an expired `Stale` of the
+        // stream); once the archive carries it, the retry is answered from it.
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Stale { .. })),
+            "answered unshipped: {out:?}"
+        );
+        h.archive_lands();
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::MutateRequest {
+                req: OpId(2),
+                rid,
+                op: op.clone(),
+                acked_through: 0,
+                deps: Position::ZERO,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 7,
+                touched_gen: 7,
+                inbox_ever: true,
+                echo: None,
+            },
+        });
         assert_eq!(
             outcome_to(&out, 2),
             Some(MutateOutcome::Errno(Code::ReadOnly)),

@@ -1343,6 +1343,34 @@ impl Core {
                 },
             }
         };
+        self.holder_reply(
+            now, from, req, rid, outcome, base, position, applied, fresh, replica, out,
+        );
+    }
+
+    /// The answer the root path gives a peer's op it decided here: freshly
+    /// executed (`fresh`: the inodes it touched), or from the rid's earlier
+    /// outcome (the dedup). It waits for the recalls and for the row's commit
+    /// under the asker's rule (`answer_need`, `dedup_answer_need`, the
+    /// emission gate's `unsettled_hold_of`), parks with the row's `completed`
+    /// snapshot and the requester's own-chunk blockers, or leaves. Shared with
+    /// the delegate path's dedup of a root row in this node's own journal
+    /// (Q-STALE-ROOT-ANSWER), so the two cannot drift.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn holder_reply(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        req: OpId,
+        rid: Rid,
+        outcome: MutateOutcome,
+        base: Option<Seq>,
+        position: Position,
+        applied: Seq,
+        fresh: Option<Vec<u64>>,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
         // Plan 30 §M8: the op took effect here just now; its reply may
         // leave only once no other node still honours a read delegation
         // on what it touched. The requester's own delegation is not

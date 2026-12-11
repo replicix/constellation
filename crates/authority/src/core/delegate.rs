@@ -5781,6 +5781,16 @@ impl Core {
                 }
             }
         };
+        // Q-STALE-ROOT-ANSWER (ADR-87 amendment A): the rid's outcome is a
+        // root row (`gen` 0) of this node's own journal, journaled when it
+        // settled or ran the rid as the root (its takeover gate included).
+        // That row is the root tenure's, not this stream's: answered by the
+        // root's rule, never as a row the log carries.
+        if dedup
+            && self.answer_from_own_root_row(now, gen, from, req, rid, op, &outcome, replica, out)
+        {
+            return;
+        }
         let position = Position {
             seq: replica.applied_seq().unwrap_or(0),
             pending: None,
@@ -5909,6 +5919,131 @@ impl Core {
                 out,
             );
         }
+    }
+
+    /// Q-STALE-ROOT-ANSWER (ADR-87 amendment A, invariant I-SR): a dedup at
+    /// the delegate path whose outcome row is a root row (`gen` 0) still in
+    /// this node's journal and not in the archive. `false`: not such a row
+    /// (the caller answers as before). Otherwise the answer is given here:
+    ///
+    /// - holding a tenure: exactly as the root path's dedup answers it, by
+    ///   the shared code (`holder_reply` for another node: the row's own
+    ///   commit for a remote asker, an earlier tenure's row by the archive,
+    ///   the `completed` snapshot, the requester's own-chunk blockers, the
+    ///   read-delegation quarantine; `own_completed_answer` for this node's
+    ///   own client);
+    /// - holding none (deposed, lapsed, restarted, a hold ended): nothing is
+    ///   answered from the row, which a deposition's strand rolls back. The
+    ///   requester hears `Stale` (expired) naming the stream: it backs off and
+    ///   asks again, and the answer is neither a final one nor one of a live
+    ///   sequencer that has not decided, so it moves no settle deadline (D7:
+    ///   no new unbounded wait). This node's own client is in doubt and takes
+    ///   the lease path. What ends it: the deposition's recovery (the row
+    ///   stranded, or the successor's re-ship applied), a newer epoch's
+    ///   segment applied, this node's own late segment landing, or a
+    ///   re-acquisition (then the holding rule). If none comes the requester
+    ///   ends at its settle window (availability only).
+    #[allow(clippy::too_many_arguments)]
+    fn answer_from_own_root_row(
+        &mut self,
+        now: Now,
+        gen: u64,
+        from: NodeId,
+        req: Option<OpId>,
+        rid: Rid,
+        op: &MutateOp,
+        outcome: &MutateOutcome,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        if self.cfg.deleg_dedup_root_rows_unawaited || self.cfg.deleg_dedup_root_rows_f1_off {
+            return false;
+        }
+        let Some(row) = replica.outcome_row(rid).filter(|r| r.gen == 0) else {
+            return false;
+        };
+        let shipped = replica.journal_acked_seq().unwrap_or(0);
+        if self.archive_covers(row.jseq, shipped) {
+            return false;
+        }
+        let epoch = self
+            .lease
+            .epoch_hold()
+            .or(self.lease.held_epoch())
+            .unwrap_or(self.ship.max_epoch)
+            .max(1);
+        if !self.holds_tenure() {
+            self.stats.deleg_dedup_root_row_no_tenure += 1;
+            tracing::debug!(
+                node = self.cfg.node_id,
+                ?rid,
+                from,
+                jseq = row.jseq,
+                "a dedup on a root row of a tenure this node no longer holds: not answered from it"
+            );
+            if from == 0 {
+                self.own_answer_in_doubt(now, rid, row.class, true, replica, out);
+            } else if let Some(req) = req {
+                out.push(Action::Send {
+                    to: from,
+                    msg: PeerMsg::MutateReply {
+                        req,
+                        // `Stale { NoTenure }`: the requester asks no more this
+                        // node (it reads the lease, or hears the new root), as
+                        // it does a node that ran nothing. Not a `Held`, which a requester hears as a
+                        // live sequencer that has not decided and holds its
+                        // settle for with no cap (ADR-77's `undecided_at`,
+                        // ADR-87's `archive_wait`): this node can decide
+                        // nothing until its recovery.
+                        outcome: MutateOutcome::Stale {
+                            gen,
+                            why: constellation_meta::StaleWhy::NoTenure,
+                        },
+                        base: None,
+                        position: Position::ZERO,
+                        // The stream's: the requester caches no holder from it.
+                        gen,
+                        own_chunks: OwnChunks::None,
+                        own_rows: None,
+                        committed: false,
+                        non_stealable: false,
+                        stamp: None,
+                    },
+                });
+            }
+            return true;
+        }
+        self.stats.deleg_dedup_root_row_holding += 1;
+        if self.unsettled_root_row(rid, replica).is_some() {
+            self.stats.deleg_dedup_root_row_earlier_tenure += 1;
+        }
+        if from == 0 {
+            let Some(outcome) = self.own_completed_answer(now, rid, epoch, replica, out) else {
+                return false;
+            };
+            self.finish(now, rid, outcome, replica, out);
+            return true;
+        }
+        let base = self.reply_base(op, replica);
+        let position = Position {
+            seq: self.ship.head_seq,
+            pending: replica.journal_position(epoch),
+            streams: Default::default(),
+        };
+        self.holder_reply(
+            now,
+            from,
+            req.unwrap_or(OpId(0)),
+            rid,
+            outcome.clone(),
+            base,
+            position,
+            0,
+            None,
+            replica,
+            out,
+        );
+        true
     }
 
     /// The rule stored with a row of generation `gen` this delegate

@@ -3129,12 +3129,31 @@ impl Core {
                     self.stats.echo_stale_resends += 1;
                     self.send_forward(now, rid, from, stale, replica, out);
                 } else {
-                    if why == constellation_meta::StaleWhy::Challenge {
-                        self.stats.echo_stale_bounce_limit += 1;
-                    } else {
-                        self.stats.echo_stale_expired += 1;
+                    match why {
+                        constellation_meta::StaleWhy::Challenge => {
+                            self.stats.echo_stale_bounce_limit += 1;
+                        }
+                        constellation_meta::StaleWhy::Expired => {
+                            self.stats.echo_stale_expired += 1;
+                        }
+                        constellation_meta::StaleWhy::NoTenure => {
+                            self.stats.echo_stale_no_tenure += 1;
+                        }
                     }
-                    if let Some(c) = self.clients.get_mut(&rid) {
+                    if why == constellation_meta::StaleWhy::NoTenure {
+                        // The node holds no tenure (it was deposed): no later
+                        // answer of it decides the op, and `held_by` naming it
+                        // would send a held settle back to it, routed by its
+                        // stream, until the settle deadline. Asked no more:
+                        // the next route reads the lease, or the new root's
+                        // redirect names it.
+                        if self.lease.cached_holder == Some(from) {
+                            self.lease.cached_holder = None;
+                        }
+                        if let Some(c) = self.clients.get_mut(&rid) {
+                            c.held_by = None;
+                        }
+                    } else if let Some(c) = self.clients.get_mut(&rid) {
                         c.held_by = Some((from, stale));
                     }
                     self.retry_or_lease(now, rid, replica, out);
@@ -4864,72 +4883,7 @@ impl Core {
             (c.forwarded() || c.attempts > 0 || c.settle, c.settle)
         });
         if in_doubt {
-            if let Some(outcome) =
-                completed_as_outcome(replica, rid, epoch).filter(|o| *o == MutateOutcome::Abandoned)
-            {
-                // The rid's settle refusal (an earlier settle of it here): it
-                // is answered once committed, as when it was journaled — never
-                // re-tagged `Lone` for this node's own client
-                // (`Core::settle_refusal`).
-                self.stats.forward_indoubt_resolved += 1;
-                let position = Position {
-                    seq: self.ship.head_seq,
-                    pending: replica.journal_position(epoch),
-                    streams: Default::default(),
-                };
-                let class = if replica.outcome_from_log(rid) {
-                    Ok(constellation_meta::RowCommit::ARCHIVE)
-                } else {
-                    self.journaled_answer_class_for(replica, rid, super::Asker::Remote)
-                };
-                let (outcome, class) =
-                    Self::eio_unless_recorded(outcome, class, constellation_meta::RowCommit::LONE);
-                if !replica.outcome_from_log(rid) {
-                    let shipped = replica.journal_acked_seq().unwrap_or(0);
-                    if let Some(need) =
-                        self.answer_need(&position, class, super::Asker::Remote, shipped)
-                    {
-                        self.rd
-                            .parked_local
-                            .insert(rid, (Default::default(), Some(need)));
-                    }
-                }
-                if let Some(c) = self.clients.get_mut(&rid) {
-                    c.answered_by = Some(AnswerSource::Sequenced(class));
-                }
-                return outcome;
-            }
-            if let Some(outcome) = completed_as_outcome(replica, rid, epoch) {
-                self.stats.forward_indoubt_resolved += 1;
-                // Plan 30 §M9: a completion found in this node's own
-                // unshipped journal is not durable yet under a
-                // `Backup`/`S3` policy; the answer waits like a fresh
-                // execution's would.
-                let position = Position {
-                    seq: self.ship.head_seq,
-                    pending: replica.journal_position(epoch),
-                    streams: Default::default(),
-                };
-                let durable = self.answer_need_of(rid, &position, replica);
-                // Plan 41 P41-01: an acceptance found completed waits for the
-                // read-delegation quarantine as a fresh execution's does
-                // (`dedup_acceptance_wait`).
-                let wait = matches!(outcome, MutateOutcome::Accepted { .. })
-                    .then(|| self.dedup_acceptance_wait(now, rid, replica, out))
-                    .flatten();
-                if wait.is_some() || durable.is_some() {
-                    self.rd
-                        .parked_local
-                        .insert(rid, (wait.unwrap_or_default(), durable));
-                }
-                let (outcome, source) = Self::eio_unless_recorded(
-                    outcome,
-                    self.completed_source(replica, rid),
-                    AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
-                );
-                if let Some(c) = self.clients.get_mut(&rid) {
-                    c.answered_by = Some(source);
-                }
+            if let Some(outcome) = self.own_completed_answer(now, rid, epoch, replica, out) {
                 return outcome;
             }
         }
@@ -4939,6 +4893,92 @@ impl Core {
             return MutateOutcome::held(0);
         }
         self.execute_local(now, rid, epoch, replica, out)
+    }
+
+    /// The answer to this node's own client from the rid's `completed` row,
+    /// at a node that holds the lease (`None`: no outcome here). The answer
+    /// waits as the row's rule says (`answer_need_of`; a settle's refusal by
+    /// the remote rule, `Core::settle_refusal`), parked in `parked_local` for
+    /// `finish`, and `answered_by` is set. Shared by the root path's in-doubt
+    /// resolution and the delegate path's dedup of a root row in this node's
+    /// own journal (Q-STALE-ROOT-ANSWER).
+    pub(crate) fn own_completed_answer(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        epoch: Epoch,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> Option<MutateOutcome> {
+        if let Some(outcome) =
+            completed_as_outcome(replica, rid, epoch).filter(|o| *o == MutateOutcome::Abandoned)
+        {
+            // The rid's settle refusal (an earlier settle of it here): it
+            // is answered once committed, as when it was journaled — never
+            // re-tagged `Lone` for this node's own client
+            // (`Core::settle_refusal`).
+            self.stats.forward_indoubt_resolved += 1;
+            let position = Position {
+                seq: self.ship.head_seq,
+                pending: replica.journal_position(epoch),
+                streams: Default::default(),
+            };
+            let class = if replica.outcome_from_log(rid) {
+                Ok(constellation_meta::RowCommit::ARCHIVE)
+            } else {
+                self.journaled_answer_class_for(replica, rid, super::Asker::Remote)
+            };
+            let (outcome, class) =
+                Self::eio_unless_recorded(outcome, class, constellation_meta::RowCommit::LONE);
+            if !replica.outcome_from_log(rid) {
+                let shipped = replica.journal_acked_seq().unwrap_or(0);
+                if let Some(need) =
+                    self.answer_need(&position, class, super::Asker::Remote, shipped)
+                {
+                    self.rd
+                        .parked_local
+                        .insert(rid, (Default::default(), Some(need)));
+                }
+            }
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.answered_by = Some(AnswerSource::Sequenced(class));
+            }
+            return Some(outcome);
+        }
+        if let Some(outcome) = completed_as_outcome(replica, rid, epoch) {
+            self.stats.forward_indoubt_resolved += 1;
+            // Plan 30 §M9: a completion found in this node's own
+            // unshipped journal is not durable yet under a
+            // `Backup`/`S3` policy; the answer waits like a fresh
+            // execution's would.
+            let position = Position {
+                seq: self.ship.head_seq,
+                pending: replica.journal_position(epoch),
+                streams: Default::default(),
+            };
+            let durable = self.answer_need_of(rid, &position, replica);
+            // Plan 41 P41-01: an acceptance found completed waits for the
+            // read-delegation quarantine as a fresh execution's does
+            // (`dedup_acceptance_wait`).
+            let wait = matches!(outcome, MutateOutcome::Accepted { .. })
+                .then(|| self.dedup_acceptance_wait(now, rid, replica, out))
+                .flatten();
+            if wait.is_some() || durable.is_some() {
+                self.rd
+                    .parked_local
+                    .insert(rid, (wait.unwrap_or_default(), durable));
+            }
+            let (outcome, source) = Self::eio_unless_recorded(
+                outcome,
+                self.completed_source(replica, rid),
+                AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
+            );
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.answered_by = Some(source);
+            }
+            return Some(outcome);
+        }
+        None
     }
 
     /// Execute as holder, on this node's own behalf (`dispatch_forward`'s
@@ -8875,7 +8915,38 @@ impl Core {
                     matches!(c.origin, Origin::Client)
                         || matches!(c.origin, Origin::Replay { .. }) && c.also_client,
                 ) {
-                    match self.emission_hold_of(rid, class, replica) {
+                    // (The asker is this node's own client: the row's own rule
+                    // decides whether it is committed by the remote rule, as a
+                    // settle's refusal is, `Core::row_answers_remote`.)
+                    match self.emission_hold_of(rid, class, false, replica) {
+                        // Q-STALE-ROOT-ANSWER: a root row of this node's own
+                        // journal, and no tenure to commit it: in doubt, as a
+                        // deposition's abort leaves a parked `finish`.
+                        Some(EmissionHold::RootRow { tenure: false, .. }) => {
+                            self.stats.answers_held_root_row_no_tenure += 1;
+                            self.own_answer_in_doubt(now, rid, class, true, replica, out);
+                            return;
+                        }
+                        Some(EmissionHold::RootRow {
+                            seq, tenure: true, ..
+                        }) => {
+                            // (Counted apart from the send gate's: an own
+                            // answer a path left to this gate, as an
+                            // `ack_need(position)` judged on the tip does when
+                            // the tip shipped out of order and the row's own
+                            // seq did not, ADR-59 A, is the backstop working,
+                            // not a path that failed to decide.)
+                            self.stats.answers_held_root_row_finish_holding += 1;
+                            self.park_finish(
+                                now,
+                                rid,
+                                (Default::default(), None),
+                                Some(seq),
+                                outcome,
+                                class,
+                            );
+                            return;
+                        }
                         // ADR-52: the lease is no longer usable on a fresh
                         // reading: the singleton's answer waits for the
                         // archive or a usable lease, in doubt if deposed.
@@ -8910,6 +8981,11 @@ impl Core {
         let Some(c) = self.clients.remove(&rid) else {
             return;
         };
+        // The client was told: no deposition recovery has an answer left to
+        // keep for it (`own_answer_in_doubt` marked it unacked).
+        if matches!(c.origin, Origin::Client) {
+            self.replay.unacked.remove(&rid);
+        }
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.inbox.forget_tombstones(rid);

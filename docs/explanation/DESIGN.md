@@ -1240,6 +1240,10 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   final for its holder's own clients; another node's forward waits for the
   root's archive, or its epoch group
   ([ADR-87](DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)).
+  A retry the root's own stream answers from a row the root decided as the
+  root waits for that row's commit by the root's rule. A node that no
+  longer holds the lease never answers from its own journal
+  ([ADR-87 amendment A](DECISIONS.md#adr-87-amendment-a-a-dedup-answer-from-a-root-row-of-the-nodes-own-journal-waits-for-that-rows-commit)).
   The delegate's own FUSE fast path writes
   first and waits for the group afterwards: it journals the row with the
   commit rule the core has published for the generation at the moment the row

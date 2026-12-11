@@ -1128,6 +1128,39 @@ impl Core {
         self.rd.parked.values().any(|p| p.stream_need.is_some())
     }
 
+    /// This node's own client's answer, executed (or refused) here and never
+    /// given, is in doubt from now on: retried by the same rid. A row that is
+    /// not gated is replayed by this node's recovery, and its replay entry is
+    /// marked unacked, so that a refusal of it is this client's answer, not a
+    /// conflict copy (the mark is dropped when the client is told, `finish`).
+    /// `to_lease`: this node holds no tenure to answer from the row under
+    /// (Q-STALE-ROOT-ANSWER), so the retry takes the lease path (the op is
+    /// routed to the sequencer in force, or this node takes the lease and the
+    /// holding rule applies) instead of backing off at `forward_backoff_ms` to
+    /// its own delegation, which finds the same row each time.
+    pub(crate) fn own_answer_in_doubt(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        class: constellation_meta::RowCommit,
+        to_lease: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if !class.gated() {
+            self.replay.unacked.insert(rid);
+        }
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.phase = ClientPhase::WaitingLease;
+            c.mark_sent();
+        }
+        if to_lease {
+            self.lease_path(now, rid, replica, out);
+        } else {
+            self.retry_or_lease(now, rid, replica, out);
+        }
+    }
+
     /// Phase 2b: answer a parked acknowledgement `Busy` (the requester,
     /// or this node's client, retries by rid).
     pub(crate) fn abort_park_busy(
@@ -1183,14 +1216,7 @@ impl Core {
                 // of it is this client's answer, not a conflict copy. (A
                 // stalled singleton held for its lease and found deposed
                 // already, in the window before `finish_recovery`.)
-                if !class.gated() {
-                    self.replay.unacked.insert(rid);
-                }
-                if let Some(c) = self.clients.get_mut(&rid) {
-                    c.phase = ClientPhase::WaitingLease;
-                    c.mark_sent();
-                }
-                self.retry_or_lease(now, rid, replica, out);
+                self.own_answer_in_doubt(now, rid, class, false, replica, out);
             }
             // Phase 2b: the root's execution parks (a lease lost with a
             // recall in flight): the requester is answered `Busy` and

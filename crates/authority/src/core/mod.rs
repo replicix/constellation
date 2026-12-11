@@ -517,6 +517,18 @@ pub struct Config {
     /// from a delegate's row it appended without waiting for the append to
     /// be acknowledged. `strict_commit` must fail with it.
     pub dedup_deleg_rows_unawaited: bool,
+    /// Q-STALE-ROOT-ANSWER's negative control (never set by the daemon): the
+    /// delegate path's dedup answers from a root row (`gen` 0) of this node's
+    /// own journal as from a row the log carries, and the emission gate does
+    /// not hold such a row (`Core::root_row_hold`): main's behaviour before
+    /// ADR-87 amendment A. The directed simulation's loss cell must fail
+    /// with it.
+    pub deleg_dedup_root_rows_unawaited: bool,
+    /// The backstop's control (tests only, never set by the daemon): the
+    /// delegate path's dedup of a root row is left to the old path (F1 off)
+    /// while the emission gate, the finish gate and the replay drain keep
+    /// the rule, so a test shows the backstop holds what F1 would.
+    pub deleg_dedup_root_rows_f1_off: bool,
     /// `CONSTELLATION_BACKUP_ACK_TIMEOUT_MS` (default 1000): a backup
     /// that makes no acknowledgement progress for this long is removed by
     /// a lease CAS before the holder acknowledges anything further —
@@ -911,6 +923,8 @@ impl Config {
             resumed_span_dropped: false,
             root_row_emission_only: false,
             dedup_deleg_rows_unawaited: false,
+            deleg_dedup_root_rows_unawaited: false,
+            deleg_dedup_root_rows_f1_off: false,
             backup_ack_timeout_ms: 1_000,
             backup_slow_max_ms: 10_000,
             backup_takeover_ms: 1_500,
@@ -2731,6 +2745,33 @@ pub struct Stats {
     pub held_stale_lease_holder_reply: u64,
     pub held_stale_lease_designation: u64,
     pub held_stale_lease_release: u64,
+    /// Q-STALE-ROOT-ANSWER (ADR-87 amendment A): the delegate path's dedup
+    /// found the rid's outcome in a root row (`gen` 0) of this node's own
+    /// unshipped journal. `_holding`: this node holds a tenure, and the
+    /// answer waits as the root path's dedup does (`Core::holder_reply`, own
+    /// client: `Core::own_completed_answer`). `_no_tenure`: it holds none,
+    /// and nothing is answered from the row (another node hears `Held`, the
+    /// own client is in doubt).
+    pub deleg_dedup_root_row_holding: u64,
+    pub deleg_dedup_root_row_no_tenure: u64,
+    /// Of `deleg_dedup_root_row_holding`: the row is an earlier tenure's
+    /// (`unsettled_root_row`, ADR-53), which only the archive commits.
+    pub deleg_dedup_root_row_earlier_tenure: u64,
+    /// The emission gate's backstop of the same rule (`EmissionHold::RootRow`):
+    /// a final answer resting on an uncommitted root row of this node's own
+    /// journal, at a node that holds a tenure (expected 0: every path decides
+    /// it first) and at one that holds none (expected: a park released after
+    /// the tenure ended, a recall-only park; held, nothing asserted).
+    pub answers_held_root_row_holding: u64,
+    /// `answers_held_root_row_holding` for `finish`'s gate, an own client's
+    /// answer parked on its row: kept apart, as a path that left the decision
+    /// to the gate may be right to (the directed label's ceiling is on the
+    /// send gate's alone).
+    pub answers_held_root_row_finish_holding: u64,
+    pub answers_held_root_row_no_tenure: u64,
+    /// Replay entries the drain kept because the rid's outcome is a root row
+    /// of this node's own journal not yet committed (ADR-87 amendment A).
+    pub replays_held_for_root_row: u64,
     /// Plan 43 C1-3: the tail fetch. `SealTail`s answered by this node as a
     /// holder (it sealed its own epoch), as a backup, and refused;
     /// attempts of a claim to fetch, fetches completed (of those, of a

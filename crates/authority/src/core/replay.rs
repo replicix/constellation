@@ -299,9 +299,18 @@ impl Core {
             // then the only thing that carries the op (a restart lost the
             // replay in flight that journaled the row). The drain submits
             // it again; the dedup answers it when the row commits.
-            if let Some(outcome) = completed_as_outcome(replica, head.rid, 0)
-                .filter(|_| self.completed_row_settled(head.rid, replica))
-            {
+            // Q-STALE-ROOT-ANSWER (ADR-87 amendment A): nor by a root row of
+            // this node's own journal its tenure has not committed for the
+            // answer it stands for (a settle's refusal, by the remote rule,
+            // judged by the row: `Core::row_answers_remote`): a deposition
+            // strands it and queues nothing for it. A held entry is not
+            // skipped: it falls through to the replay submission below and to
+            // the stuck/lease fallback, which at a deposed node enqueues an
+            // `Acquire` after `replay_lease_fallback_ms`.
+            if let Some(outcome) = completed_as_outcome(replica, head.rid, 0).filter(|_| {
+                self.completed_row_settled(head.rid, replica)
+                    && self.root_row_hold(head.rid, false, replica).is_none()
+            }) {
                 self.replay.stuck_since = None;
                 if folded {
                     // Settled; a refusal of it is no conflict of its own.
@@ -1575,6 +1584,18 @@ impl Core {
         if foreign_owner && completed_as_outcome(replica, queued.rid, 0).is_none() {
             held.hold();
             self.stats.replays_held_for_stream += 1;
+            return Ok(());
+        }
+        // Q-STALE-ROOT-ANSWER (ADR-87 amendment A): an outcome resting on a
+        // root row of this node's own journal that its tenure has not
+        // committed (a settle's refusal by the remote rule) is not yet the
+        // entry's end: a deposition strands the row and queues nothing for
+        // it. Held until the row commits (each drain asks again).
+        if completed_as_outcome(replica, queued.rid, 0).is_some()
+            && self.root_row_hold(queued.rid, false, replica).is_some()
+        {
+            held.hold();
+            self.stats.replays_held_for_root_row += 1;
             return Ok(());
         }
         if let Some(outcome) = completed_as_outcome(replica, queued.rid, 0) {
