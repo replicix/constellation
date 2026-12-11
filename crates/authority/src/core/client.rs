@@ -197,10 +197,6 @@ pub(crate) struct LateReq {
 /// (`MutateOutcome::AwaitingArchive`) or "decided, waits for the archive"
 /// (`HoldKind::Archive`) keeps asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "ADR-87 plumbing: read by the requester's archive wait in the next commit"
-)]
 pub(crate) struct ArchiveWait {
     /// The node that said it.
     pub(crate) node: NodeId,
@@ -290,10 +286,6 @@ pub(crate) struct ClientOp {
     /// ADR-87: the node that last told this op "alive, nothing ran, ask
     /// again" or "decided, waits for the archive" (see [`ArchiveWait`]). Fresh
     /// for one settle window after it was heard.
-    #[allow(
-        dead_code,
-        reason = "ADR-87 plumbing: read by the requester's archive wait in the next commit"
-    )]
     pub archive_wait: Option<ArchiveWait>,
     /// ADR-77: the last silence-ended hold was given its final ask (a root
     /// still reached is asked once more and the end waits one forward
@@ -2466,9 +2458,11 @@ impl Core {
     /// Plan 43 C2 (§5.3): a shadow or hint installed for an answer its
     /// sequencer did not say is committed. A non-stealable sequencer's — a
     /// designee or a sticky holder (`gen` names a designation) — is one by
-    /// design and counted apart; any other is an answer outside the commit
-    /// rule: counted and warned once, so a sequencer that still gives one is
-    /// seen.
+    /// design, to its own node's clients only (ADR-87: an answer to another
+    /// node is committed: the log, or an epoch group of two members or more,
+    /// holds the row), and counted apart; any other is an answer outside the
+    /// commit rule: counted and warned once, so a sequencer that still gives
+    /// one is seen.
     /// Plan 46 M1.4 step 5: whether an answer (not `committed`) came from a
     /// designee or a sticky holder. An uncommitted answer in an open epoch is
     /// no longer one (a hold with two members or more answers committed).
@@ -2658,6 +2652,27 @@ impl Core {
                     ?outcome,
                     "a late answer to a timed-out settle forward is not adopted"
                 );
+                // ADR-87 (3.1, amended in the sweep round, seed 160): it is
+                // still the word of a node that is alive and has not let go of
+                // the op. When that node is the one this op waits for, the
+                // wait is refreshed as a current answer refreshes it
+                // (`undecided_at` was refreshed above). Nothing else of the
+                // late answer is taken.
+                if matches!(
+                    outcome,
+                    MutateOutcome::AwaitingArchive { .. }
+                        | MutateOutcome::Held {
+                            kind: HoldKind::Plain
+                                | HoldKind::Gate
+                                | HoldKind::Releasing
+                                | HoldKind::Archive,
+                            ..
+                        }
+                ) {
+                    if let Some(aw) = c.archive_wait.as_mut().filter(|aw| aw.node == from) {
+                        aw.heard = aw.heard.max(now.wait);
+                    }
+                }
                 return;
             }
             tracing::debug!(
@@ -2814,6 +2829,13 @@ impl Core {
         if !matches!(c.phase, Phase::Forwarded { req: r, .. } if r == req) {
             return;
         }
+        // ADR-87 (S10): a settle is exempt from `AwaitingArchive`, so this is
+        // a late reply. It closes its send and changes nothing else: the
+        // settle's phase and timer stay.
+        if c.settle && matches!(outcome, MutateOutcome::AwaitingArchive { .. }) {
+            c.close_open_send(req);
+            return;
+        }
         if let Some(t) = c.timer.take() {
             self.cancel_timer(t, out);
         }
@@ -2895,6 +2917,9 @@ impl Core {
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.accepted_by_delegate = gen != 0;
             }
+        }
+        if self.archive_wait_hears(now, rid, from, (&outcome, gen), replica, out) {
+            return;
         }
         match outcome {
             MutateOutcome::Accepted { epoch, records } if !base_ok || records.is_empty() => {
@@ -3092,14 +3117,7 @@ impl Core {
             // an expiry, which a resend would only repeat, an attempt is
             // spent and the op backs off, as `Fenced` does past its limit.
             // `BestEffort` has no budget to resend with.
-            MutateOutcome::Stale { gen: stale, .. }
-            | MutateOutcome::AwaitingArchive { gen: stale, .. } => {
-                // (ADR-87 plumbing: an `AwaitingArchive` is heard as an
-                // expiry, as a `Stale` of that kind is.)
-                let why = match &outcome {
-                    MutateOutcome::Stale { why, .. } => *why,
-                    _ => constellation_meta::StaleWhy::Expired,
-                };
+            MutateOutcome::Stale { gen: stale, why } => {
                 let bounced = self.clients.get_mut(&rid).map(|c| {
                     c.close_open_send(req);
                     c.stale_bounces += 1;
@@ -3122,6 +3140,10 @@ impl Core {
                     self.retry_or_lease(now, rid, replica, out);
                 }
             }
+            MutateOutcome::AwaitingArchive {
+                gen: waiting,
+                retry_ms,
+            } => self.on_awaiting_archive(now, (rid, req), from, (waiting, retry_ms), replica, out),
             // ADR-47: the root holds an op that touched a non-stealable
             // generation whose holder it does not reach (nothing journaled).
             // Held like a `Held`: asked again, no attempt spent; the op ends
@@ -3164,13 +3186,65 @@ impl Core {
                 }
                 self.retry_or_lease(now, rid, replica, out)
             }
+            // ADR-87 (2.3.3): the owner of a continuation epoch of one member
+            // has decided the op and its answer waits for the archive. Its own
+            // arm (N-2): the final ask of `finish_in_doubt` (ADR-58 C5) and the
+            // settle's cap clamp (FX-3 (c), `settle_outwait`) must not apply.
+            MutateOutcome::Held {
+                retry_ms,
+                yours,
+                kind: HoldKind::Archive,
+                ..
+            } => {
+                if let Some(c) = self.clients.get_mut(&rid) {
+                    if yours {
+                        c.sequencer_says_mine();
+                    } else {
+                        c.unsay_mine();
+                    }
+                }
+                self.stats.held_retries += 1;
+                if self
+                    .clients
+                    .get(&rid)
+                    .is_some_and(|c| matches!(c.origin, Origin::Replay { .. }))
+                {
+                    self.replay.stuck_since = None;
+                }
+                let timer =
+                    self.set_timer_wait(now.wait.plus(retry_ms), Timer::ForwardBackoff(rid), out);
+                if let Some(c) = self.clients.get_mut(&rid) {
+                    c.phase = Phase::Backoff;
+                    c.timer = Some(timer);
+                    c.held_by = Some((from, gen));
+                    // (The send stays open: the op ran there. A best-effort
+                    // op has no budget to wait with: it is held as a plain
+                    // `Held` holds it.)
+                    if c.policy != Policy::BestEffort {
+                        let sends = c
+                            .archive_wait
+                            .filter(|a| a.node == from && a.decided)
+                            .map_or(0, |a| a.sends);
+                        c.archive_wait = Some(ArchiveWait {
+                            node: from,
+                            gen: 0,
+                            heard: now.wait,
+                            decided: true,
+                            sends,
+                        });
+                    }
+                }
+                if matches!(own_chunks, OwnChunks::Upload(_)) {
+                    self.await_own_records(now, rid, own_chunks, out);
+                }
+            }
             MutateOutcome::Held {
                 retry_ms,
                 outwait_ms,
                 lost_chunk,
                 releasing,
                 yours,
-                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Archive,
+                kind: HoldKind::Plain | HoldKind::Gate,
             } => {
                 // The last `Held`'s word on whose the op is
                 // (`MutateOutcome::Held::yours`).
@@ -3435,12 +3509,280 @@ impl Core {
         }
     }
 
+    /// ADR-87 (2.2.3): `from` is alive and has run nothing for `rid`
+    /// (`MutateOutcome::AwaitingArchive`): ask it again after `retry_ms`.
+    /// The send is closed (nothing ran for it), no attempt is spent and no
+    /// redirect, fence or stale bounce is counted. An op that has no budget
+    /// (`BestEffort`) hears it as the expiry it is, as `Stale { Expired }`.
+    /// (A settle's late reply never gets here: `on_mutate_reply`.)
+    fn on_awaiting_archive(
+        &mut self,
+        now: Now,
+        (rid, req): (Rid, OpId),
+        from: NodeId,
+        (gen, retry_ms): (u64, u64),
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return;
+        };
+        c.close_open_send(req);
+        if c.policy == Policy::BestEffort {
+            c.held_by = Some((from, gen));
+            self.retry_or_lease(now, rid, replica, out);
+            return;
+        }
+        let replay = matches!(c.origin, Origin::Replay { .. });
+        // The probe alternation goes on while the same node keeps answering.
+        let same = c.archive_wait.filter(|a| a.node == from && a.gen == gen);
+        c.archive_wait = Some(ArchiveWait {
+            node: from,
+            gen,
+            heard: now.wait,
+            decided: same.is_some_and(|a| a.decided),
+            sends: same.map_or(0, |a| a.sends),
+        });
+        c.phase = Phase::Backoff;
+        if replay {
+            self.replay.stuck_since = None;
+        }
+        let timer = self.set_timer_wait(now.wait.plus(retry_ms), Timer::ForwardBackoff(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.timer = Some(timer);
+        }
+    }
+
+    /// ADR-87 (2.2.3): `rid`'s archive wait while it is fresh, that is for one
+    /// settle window after its node was last heard.
+    fn archive_wait_fresh(&self, now: Now, rid: Rid) -> Option<ArchiveWait> {
+        let aw = self.clients.get(&rid)?.archive_wait?;
+        (now.wait < aw.heard.plus(self.dl_t().settle_window)).then_some(aw)
+    }
+
+    /// The instant `rid`'s fresh archive wait ends if its node says nothing
+    /// more: what every deadline of the op is moved to, never earlier.
+    fn archive_wait_until(&self, now: Now, rid: Rid) -> Option<WaitMs> {
+        self.archive_wait_fresh(now, rid)
+            .map(|aw| aw.heard.plus(self.dl_t().settle_window))
+    }
+
+    /// ADR-87 (2.2.3, "Answers while `archive_wait` is fresh"): an answer of
+    /// another node than the one waited for says only that it is alive and has
+    /// not decided the op. `NotHolder`, `Busy`, `HolderUnreachable` and a
+    /// plain, gate or releasing `Held` back the op off for the hold interval:
+    /// they neither replace `held_by` nor count against `redirected` or the
+    /// attempts, and do not refresh the wait (only its node does). A
+    /// `NotHolder` or `Fenced` from the node waited for says its generation
+    /// ended: the wait is dropped and the answer is heard as ever. Whether the
+    /// answer was handled here.
+    fn archive_wait_hears(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        from: NodeId,
+        (outcome, gen): (&MutateOutcome, u64),
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Some(aw) = self.archive_wait_fresh(now, rid) else {
+            return false;
+        };
+        if from == aw.node {
+            if matches!(
+                outcome,
+                MutateOutcome::NotHolder { .. } | MutateOutcome::Fenced { .. }
+            ) {
+                if let Some(c) = self.clients.get_mut(&rid) {
+                    c.archive_wait = None;
+                }
+            } else if matches!(
+                outcome,
+                MutateOutcome::Held {
+                    kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Releasing,
+                    ..
+                }
+            ) {
+                // (N-2 amended, sweep seeds 113 and 160: the node waited for ran
+                // the op and holds its answer, or holds it for another reason,
+                // and says so with a `Held` of any kind. It is alive and has not
+                // let go: the wait is refreshed, for a settle as for any op, as
+                // a `Held` of kind `Archive` refreshes it. The generation stays
+                // the route; every outer bound is unchanged.)
+                if let Some(a) = self
+                    .clients
+                    .get_mut(&rid)
+                    .and_then(|c| c.archive_wait.as_mut())
+                {
+                    a.heard = now.wait;
+                }
+            }
+            return false;
+        }
+        let retry_ms = match outcome {
+            MutateOutcome::HolderUnreachable { retry_ms, .. }
+            | MutateOutcome::Held {
+                retry_ms,
+                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Releasing,
+                ..
+            } => *retry_ms,
+            MutateOutcome::NotHolder { .. } | MutateOutcome::Busy => {
+                self.cfg.delegation_stream_tick_ms.max(10)
+            }
+            _ => return false,
+        };
+        if let MutateOutcome::NotHolder { holder } = outcome {
+            // (As the redirect's own arm: the lease holder it names is
+            // cached, a delegate it names is only a route.)
+            let names_delegate = *holder != 0
+                && (gen != 0 || replica.delegation_table().iter().any(|e| e.node == *holder));
+            if *holder != 0 && !names_delegate {
+                self.lease.name_holder(*holder, self.clk.honour);
+            }
+        }
+        let replay = self
+            .clients
+            .get(&rid)
+            .is_some_and(|c| matches!(c.origin, Origin::Replay { .. }));
+        if replay {
+            self.replay.stuck_since = None;
+        }
+        let timer = self.set_timer_wait(now.wait.plus(retry_ms), Timer::ForwardBackoff(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.phase = Phase::Backoff;
+            c.timer = Some(timer);
+            if matches!(outcome, MutateOutcome::HolderUnreachable { .. }) {
+                c.designation_held = true;
+            }
+        }
+        true
+    }
+
+    /// ADR-87 (2.2.3, "Resend target"): the backoff of an op with a fresh
+    /// archive wait goes to the node that gave it, ahead of the cached
+    /// holder's rule. For a generation this node's table still lists as
+    /// owning the op's keys, every second send is the probe: the lease
+    /// holder, routed 0, which answers finally once the generation is gone
+    /// (an abandon), where the holder alone would answer `AwaitingArchive`
+    /// for ever. A decided op (`Held { Archive }`) and the epoch owner
+    /// (generation 0) are asked alone. The wait is dropped only on positive
+    /// evidence that the generation ended (S-1): its void cut applied, or a
+    /// newer generation owning the keys. A table that merely does not list it
+    /// yet is no evidence. A wait gone stale is dropped too. Whether the op
+    /// was sent.
+    fn archive_resend(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        // (A wait gone stale is kept, not cleared: the op is on today's path,
+        // but a late or current answer of the node waited for refreshes it
+        // (spec 3.1 amended, sweep seed 160), and every use judges freshness.)
+        let Some(aw) = self.archive_wait_fresh(now, rid) else {
+            return false;
+        };
+        let probe = if aw.decided || aw.gen == 0 {
+            false
+        } else {
+            if replica.void_cut(aw.gen).is_some() {
+                self.drop_archive_wait(rid);
+                return false;
+            }
+            let keys = self
+                .clients
+                .get(&rid)
+                .map(|c| super::holder::keys_of_op_in(&c.op, replica));
+            match keys.map(|k| replica.resolve_ownership(&k)) {
+                Some(Ownership::Delegated(d)) if d.gen == aw.gen => aw.sends % 2 == 1,
+                Some(Ownership::Delegated(d)) if d.gen > aw.gen => {
+                    self.drop_archive_wait(rid);
+                    return false;
+                }
+                _ => false,
+            }
+        };
+        if let Some(c) = self.clients.get_mut(&rid) {
+            if let Some(a) = c.archive_wait.as_mut() {
+                a.sends = a.sends.saturating_add(1);
+            }
+        }
+        if !probe {
+            let routed = if aw.decided { 0 } else { aw.gen };
+            self.send_forward(now, rid, aw.node, routed, replica, out);
+            self.stats.archive_wait_resends += 1;
+            return true;
+        }
+        match self.route_holder().filter(|h| *h != self.cfg.node_id) {
+            // The lease holder this node has cached is unreachable. A probe to
+            // it gets only silence, and the holder being waited for answers
+            // `AwaitingArchive` as long as it cannot renew, so a root lost for
+            // good would leave the wait uncapped with nobody claiming the
+            // lease: the probe takes the lease path (no attempt is spent). The
+            // acquisition's retry asks the holder again (`on_acquire_retry`),
+            // so the wait stays fresh while the acquisition goes on or fails.
+            Some(holder) if !self.reaches(now, holder) => {
+                self.stats.archive_wait_probes += 1;
+                self.lease_path(now, rid, replica, out);
+                return true;
+            }
+            Some(holder) => self.send_forward(now, rid, holder, 0, replica, out),
+            // No lease holder is cached (a restarted node, or one that has
+            // not read the lease): the lease read is no probe. It needs S3,
+            // which this node may not reach, and the op would leave the
+            // backoff and stop asking the node it waits for, until its wait
+            // went stale. A peer answers `NotHolder` naming the lease holder,
+            // which `archive_wait_hears` caches for the next probe; with no
+            // peer to ask, the node waited for is asked again, which keeps
+            // the wait fresh.
+            None => match self.archive_probe_peer(now, aw) {
+                Some(peer) => self.send_forward(now, rid, peer, 0, replica, out),
+                None => {
+                    self.send_forward(now, rid, aw.node, aw.gen, replica, out);
+                    self.stats.archive_wait_resends += 1;
+                    return true;
+                }
+            },
+        }
+        self.stats.archive_wait_probes += 1;
+        true
+    }
+
+    /// ADR-87 (2.2.3): the peer a probe asks while no lease holder is cached:
+    /// the directory's reachable peers other than the node waited for, in
+    /// turn (each probe asks the next).
+    fn archive_probe_peer(&mut self, now: Now, aw: ArchiveWait) -> Option<NodeId> {
+        let me = self.cfg.node_id;
+        let peers: Vec<NodeId> = self
+            .roster
+            .links()
+            .keys()
+            .copied()
+            .filter(|n| *n != me && *n != 0 && *n != aw.node)
+            .collect();
+        let mut reached: Vec<NodeId> = Vec::new();
+        for n in peers {
+            if self.reaches(now, n) {
+                reached.push(n);
+            }
+        }
+        let turn = usize::try_from(aw.sends / 2).ok()?;
+        reached.get(turn.checked_rem(reached.len())?).copied()
+    }
+
     /// Whether request `req` is still mapped to an op of this node (an open
     /// forward, a kept late settle forward or a probe): an answer to it is
     /// heard, not dropped as late. Read-only; the simulation's oracles use it
     /// to count only what the core heard (it errs towards counting more).
     pub fn forward_open(&self, req: OpId) -> bool {
         self.by_req.contains_key(&req)
+    }
+
+    fn drop_archive_wait(&mut self, rid: Rid) {
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.archive_wait = None;
+        }
     }
 
     pub(crate) fn on_forward_timeout(
@@ -3549,12 +3891,27 @@ impl Core {
         // nothing asks the holder or the root again before the hold ends with
         // the root alive.
         let held = self.hold_applies(rid, replica);
+        // ADR-87: so is an op that hears a node that is alive and has not run
+        // it (`archive_wait`): a silent send or a lost reply keeps it asking at
+        // the backoff cadence, spending no attempt, until the node has said
+        // nothing for a settle window.
+        let waits = self.archive_wait_fresh(now, rid).is_some();
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
         match c.policy {
             Policy::BestEffort => {
                 self.finish_in_doubt(now, rid, replica, out);
+            }
+            Policy::Client | Policy::System if waits => {
+                let delay = self.cfg.forward_backoff_ms.max(10);
+                c.phase = Phase::Backoff;
+                let timer =
+                    self.set_timer_wait(now.wait.plus(delay), Timer::ForwardBackoff(rid), out);
+                self.clients
+                    .get_mut(&rid)
+                    .expect("c was found in clients at the top of this function, and nothing here removes it")
+                    .timer = Some(timer);
             }
             Policy::Client if held => {
                 let delay = self.cfg.forward_backoff_ms.max(10);
@@ -3709,6 +4066,11 @@ impl Core {
         // writes asks the next reachable node instead of only backing off.
         if settle && self.epoch_refuses_writes() {
             self.settle_ask_frozen(now, rid, held_by, replica, out);
+            return;
+        }
+        // ADR-87: an op that heard "alive, nothing ran" or "decided, waits for
+        // the archive" keeps asking that node.
+        if self.archive_resend(now, rid, replica, out) {
             return;
         }
         // (ADR-47, §4.2: a rid that was ever in an inbox is not retried at a
@@ -4318,6 +4680,24 @@ impl Core {
         self.arm_settle_ask(now, rid, out);
     }
 
+    /// Whether this node's own observation of the cached lease holder makes
+    /// the claim due (the holder's lease went unrenewed for its TTL) and
+    /// this node can make it (it forwards nowhere, has S3).
+    fn claim_due_now(&self, now: Now) -> bool {
+        !self.mode.forwards()
+            && !self.cfg.single_writer
+            && !self.s3_less()
+            && self
+                .lease
+                .claim_due(&self.cfg)
+                .is_some_and(|due| due <= now.wait)
+            && self
+                .lease
+                .obs
+                .as_ref()
+                .is_some_and(|o| Some(o.body.holder) == self.lease.cached_holder)
+    }
+
     pub(crate) fn on_acquire_retry(
         &mut self,
         now: Now,
@@ -4359,6 +4739,18 @@ impl Core {
             self.lease_path(now, rid, replica, out);
             return;
         }
+        // ADR-87: an op in a fresh archive wait is still waiting for the node
+        // that said it is alive and has not decided it: after an acquisition a
+        // probe started, this retry asks that node again instead of routing
+        // the op to the unreachable lease holder's inbox (which never asks it
+        // and let the wait go stale while the node answered). After the lost-deps
+        // hold and the deposed node's lease path above, as in `on_forward_backoff`:
+        // a later write must not overtake this node's own replays.
+        if self.archive_wait_fresh(now, rid).is_some()
+            && self.archive_resend(now, rid, replica, out)
+        {
+            return;
+        }
         // Before re-asking S3, one more look at forwarding: the holder may
         // simply have changed (the lease read told us who). Not to a holder
         // whose lease this node has itself watched go unrenewed for its TTL
@@ -4370,18 +4762,7 @@ impl Core {
         // either: the claim it would make needs S3 (the lease read would
         // wait on a dead path), and a live holder it can reach is the way
         // out (`s3_less`).
-        let claim_due = !self.mode.forwards()
-            && !self.cfg.single_writer
-            && !self.s3_less()
-            && self
-                .lease
-                .claim_due(&self.cfg)
-                .is_some_and(|due| due <= now.wait)
-            && self
-                .lease
-                .obs
-                .as_ref()
-                .is_some_and(|o| Some(o.body.holder) == self.lease.cached_holder);
+        let claim_due = self.claim_due_now(now);
         if (self.cfg.forwarding || self.mode.forwards()) && !claim_due {
             if let Some(holder) = self.lease.cached_holder {
                 if holder != self.cfg.node_id && self.reaches(now, holder) {
@@ -5887,6 +6268,19 @@ impl Core {
                 return;
             }
         }
+        // ADR-87: no deadline ends an op that hears a node that is alive and
+        // has not decided it: the attempt deadline, the second, the S3-less
+        // one and the settle's cap all move to a settle window after the last
+        // answer, never earlier, with no cap. A silent window later the op goes
+        // on, as ever (its wait is kept, stale: a later answer of the node
+        // refreshes it, spec 3.1 amended).
+        if let Some(at) = self.archive_wait_until(now, rid) {
+            // (The S3-less deadline has not fired its timer: it only ever
+            // moves the deadline later.)
+            let fired = (rule != SettleUntil::S3Less).then_some(now.wait);
+            self.extend_settle_deadline(rid, at, fired, out);
+            return;
+        }
         let Some(c) = self.clients.get(&rid) else {
             return;
         };
@@ -6779,9 +7173,9 @@ impl Core {
             | MutateOutcome::Held { .. }
             | MutateOutcome::NotHolder { .. }
             | MutateOutcome::Fenced { .. }
+            | MutateOutcome::AwaitingArchive { .. }
             | MutateOutcome::HolderUnreachable { .. } => true,
             MutateOutcome::Stale { .. }
-            | MutateOutcome::AwaitingArchive { .. }
             | MutateOutcome::Accepted { .. }
             | MutateOutcome::Errno(_)
             | MutateOutcome::Conflict { .. }
@@ -8218,6 +8612,14 @@ impl Core {
         // `designation_held` stays set, so a silence-ended `EIO` is counted
         // as it is today.
         if self.hold_for_holder_commit(now, rid, None, replica, out) {
+            return;
+        }
+        // ADR-87: an op that hears a node that is alive and has not decided
+        // it is not ended in doubt either: its deadline moves to a window
+        // after the last answer. (After the holds above, before the op leaves
+        // `clients`: the doubt is not noted.)
+        if let Some(at) = self.archive_wait_until(now, rid) {
+            self.extend_settle_deadline(rid, at, None, out);
             return;
         }
         let Some(c) = self.clients.remove(&rid) else {

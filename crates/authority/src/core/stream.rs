@@ -758,6 +758,7 @@ impl Core {
             self.stats.stream_applied += applied;
             self.stats.stream_applied_in_acquire_read += applied_in_read;
             self.answer_awaiting_log(now, replica, out);
+            self.answer_forwarded_barriers(replica, out);
         }
         // Missing a sequence the stream will not deliver: S3 has it. (Not
         // during an epoch: S3 is what the epoch is without, and its probe

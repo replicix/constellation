@@ -1865,12 +1865,16 @@ impl Core {
     /// Keyed on the member count, never on `epoch_held() && !hold_group()`:
     /// the negative control `hold_answers_uncommitted` (two members or more)
     /// stays exactly as before for every asker.
-    #[allow(
-        dead_code,
-        reason = "ADR-87 plumbing: used by the epoch rules in the next commit"
-    )]
     pub(crate) fn epoch_of_one(&self) -> bool {
         self.lease.epoch_held() && self.pr.epoch_members.len() < 2
+    }
+
+    /// ADR-87: an answer to `remote` (another node than this one) rests on
+    /// no disk but the owner's, so it waits for the archive: the owner of a
+    /// continuation epoch of one member (the negative control
+    /// `Config::ns_remote_final` restores the old answer).
+    pub(crate) fn epoch_one_waits(&self, remote: bool) -> bool {
+        remote && self.epoch_of_one() && !self.cfg.ns_remote_final
     }
 
     /// Plan 46 M1.4 step 4 (the sim's oracle): the members of the epoch this
@@ -2273,7 +2277,9 @@ impl Core {
     /// class the row was parked under (a `RootGroup` row whose backup set
     /// emptied while it waited included).
     pub(crate) fn park_durable(&self, jseq: u64, remote: bool, shipped: u64) -> bool {
-        if self.archive_covers(jseq, shipped) || (self.lease.epoch_held() && !self.hold_group()) {
+        if self.archive_covers(jseq, shipped)
+            || (self.lease.epoch_held() && !self.hold_group() && !self.epoch_one_waits(remote))
+        {
             return true;
         }
         if self.left_by_hold(jseq) {
@@ -2339,7 +2345,8 @@ impl Core {
     /// `asker`, evaluated at `position`, must wait for, or `None` when it may
     /// leave now: [`Self::ack_need`] for this node's own client, and for
     /// another node the same except that a lone root's answer waits for the
-    /// archive ([`Self::park_durable`]). A non-stealable answer never waits.
+    /// archive ([`Self::park_durable`]). A non-stealable answer to its own
+    /// node's clients never waits.
     pub(crate) fn answer_need(
         &self,
         position: &constellation_meta::Position,
@@ -2444,6 +2451,10 @@ impl Core {
     /// is never answered on the lone root's disk alone (§5.1's table, the
     /// `Remote` column).
     pub fn root_rule(&self, asker: Asker) -> CommitRule {
+        // ADR-87: every adoption of an epoch hold refuses under `ack=s3`
+        // (`adopt_epoch_hold_in_memory` is their sink), so none is ever in
+        // force there.
+        debug_assert!(!(self.cfg.ack_s3 && self.lease.epoch_held()));
         let version = self.root_config_version();
         let archive = CommitRule::Group {
             version,
@@ -2459,7 +2470,13 @@ impl Core {
                 on: GroupOn::Hold,
             }
         } else if self.lease.epoch_held() {
-            CommitRule::Final
+            // ADR-87: one disk holds the row: another node's answer waits for
+            // the archive, the hold's end; the root's own clients' is `Final`.
+            if self.epoch_one_waits(asker == Asker::Remote) {
+                archive
+            } else {
+                CommitRule::Final
+            }
         } else if self.lease.ack_policy() == AckPolicy::S3 {
             archive
         } else if !self.lease.backups().is_empty() || self.doubted_backups().next().is_some() {
@@ -2719,6 +2736,18 @@ impl Core {
         if self.hold_group() {
             return self.hold_answer_class(replica, rid);
         }
+        // ADR-87: another node is not answered from the disk of an owner with
+        // no member: no `FINAL` re-tag, and a row of the hold, `Final` or
+        // `Hold`, is labelled as the answer that waits for the archive.
+        if self.epoch_one_waits(true) {
+            return Ok(match replica.journal_class_of_rid(rid) {
+                Some((first, class)) if class.is_final() || class.is_hold() => {
+                    self.ended_hold_label(first, class, true)
+                }
+                Some((_, class)) => class.as_archive(self.root_config_version()),
+                None => self.root_commit(asker),
+            });
+        }
         if self.lease.epoch_held() {
             if let Some((first, class)) = replica.journal_class_of_rid(rid) {
                 if !class.is_final() {
@@ -2749,13 +2778,11 @@ impl Core {
                     on: GroupOn::Root, ..
                 },
             )) => class,
-            // A row of a continuation epoch's hold is non-stealable while
-            // the hold lasts; once it ended, the row is one more unshipped
-            // row of this tenure, and another node's answer waits for the
-            // log (`flex-crash` seed 39: a rename journaled in the hold and
-            // held back behind a dead member's chunk, answered at a retry
-            // after the hold as the hold's).
-            Some((_, class)) if class.is_final() && self.lease.epoch_held() => class,
+            // A row of a continuation epoch's hold, once it ended, is one more
+            // unshipped row of this tenure, and another node's answer waits
+            // for the log (`flex-crash` seed 39: a rename journaled in the
+            // hold and held back behind a dead member's chunk, answered at a
+            // retry after the hold as the hold's).
             Some((first, class)) if class.is_final() || class.is_hold() => {
                 self.ended_hold_label(first, class, true)
             }

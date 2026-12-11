@@ -188,8 +188,9 @@ through the delegate. It then:
      that dies blocks its subtree (`EROFS`, and `EXDEV` for an op across its
      boundary) until it returns, releases or the operator abandons it, and a
      writer that reaches the root only through the inbox gets `EROFS` where
-     fence rule C9 applies. Sticky and designated grants are final and need
-     no group. A delegate whose links later leave the
+     fence rule C9 applies. Sticky and designated grants are final to their
+     holder's own clients and need no group; another node's op under them waits
+     for the archive (or its epoch group). A delegate whose links later leave the
      budget answers nothing until its group holds the row: only latency
      degrades, never an acknowledged row. `delegation_stream_rows` (256) is
      the size of a stream batch.
@@ -808,7 +809,7 @@ and node, and evaluates it every tenth of the window:
   `CONSTELLATION_DELEGATION_ROOT_STICKY=off` keeps the archive wait. A root
   that is deposed but alive keeps the grant and streams it to the next root; one
   that dies for good blocks its own sticky subtrees (`EROFS`, `EXDEV`) until it
-  returns or the operator runs `constellation repair abandon --node N`
+  returns or the operator runs `constellation repair abandon --node N --force`
   (see Troubleshooting). A writer that reaches the root only through the
   inbox, during a partition, gets `EROFS` in the root's stream where fence rule
   C9 applies (`holder_inbox_refusals`, apart for the root's own stream as
@@ -1017,8 +1018,9 @@ every grant it holds
   within `abandon_heard_window` (the window of `repair abandon` below) is
   refused at once with `node N holds a sticky grant on <dirs>; run repair
   abandon --node N first (add --force, ...)`, and the leave is run again after
-  the abandon. Without `--force` the abandon refuses only while the root heard
-  from the delegate or a member lately; `--force` is the operator's word that
+  the abandon. A sticky or designated stream always needs `--force` (see
+  below). Without `--force` the abandon of a placed generation refuses only
+  while the root heard from the delegate or a member lately; `--force` is the operator's word that
   the node is down. A holder heard lately is asked to release, as a live node
   is. A root that took over only just has not heard from a live holder yet:
   a generation it inherited counts its holder and its strict members as heard
@@ -1070,7 +1072,8 @@ every grant it holds
   its deadline with "run the leave again". The `NodeLeaving { true }` row of a
   node that retired stays in the log for good.
 
-A designee answers its rows at once, and its commits reach the OS, not
+A designee answers its own clients' rows at once, and another node's once the
+bucket (or its epoch group) holds them. Its commits reach the OS, not
 the disk, so a power loss can drop the end of its journal. Nothing ends
 the designation then (it renews nothing and the root never reclaims it):
 after the reboot the designee journals on from what its disk kept. Its
@@ -1081,8 +1084,10 @@ store done off the core thread; `status.delegation.designee_syncs`, and
 backs off and asks again), so the root's cursor never passes what a restart
 finds, and the next rows never take an index the root already appended
 (the root skips an index at or below its cursor as appended: the log and
-the designee would part). Rows lost before they streamed are lost as a
-holder's own unsynced writes are (a forwarded op's requester replays it).
+the designee would part). Only the designee's own clients' rows can be lost so.
+Another node's op is answered only once the bucket holds its row, so a
+forward whose row was lost was never answered, and its requester retries
+it by rid (its own retry; nothing is replayed by a server).
 
 ### Failures
 
@@ -1214,8 +1219,15 @@ holder's own unsynced writes are (a forwarded op's requester replays it).
 
   (`--gen G` alone names one stream; `--node N` every live stream the root
   lists for node N, and a placed one that is not waiting for its group is
-  left to its TTL and named in the answer.) The refusals and `--force` are
-  those of a generation waiting for its group, and it is refused for the
+  left to its TTL and named in the answer.) A sticky or designated stream is
+  refused without `--force`, whatever the root heard: its holder may be alive
+  and cut off, still answering its own clients from rows the log does not
+  have, and the abandon discards every write the holder acknowledged to its
+  own clients past the root's cursor. Writes it acknowledged to other nodes
+  are in the bucket or on the epoch's group, and are kept. Run it with `--force` only after
+  confirming from elsewhere that the node is down for good. For a placed
+  generation the refusals and `--force` are those of a generation waiting
+  for its group, and it is refused for the
   node it runs on (`constellation release` is that). Before it ends the
   stream, the root recalls, else waits out, the read delegations the holder
   granted (plan 46 Q5, C11: no read is served under a stream's grant after
@@ -1566,9 +1578,11 @@ The root held a sticky grant on the subtree ([ADR-55](../../explanation/DECISION
 op across its boundary, as for any sticky holder that is gone. Its rows are
 final on its disk and are not rolled back; wait for it to return (it streams
 them to the next root), or, once you are sure it will not, run
-`constellation repair abandon --node N` on the root (`--force` when the node
-is confirmed down): the rows past the stream's cut are replayed by rid or
-become conflict copies, the operator's accepted cost.
+`constellation repair abandon --node N --force` on the root (`--force` is
+required for a sticky stream; confirm the node is down first): the root's own
+clients' rows past the stream's cut are replayed by rid or become conflict
+copies, the operator's accepted cost. What the root answered to other nodes
+is in the bucket and is kept.
 
 ### A generation is `waiting_for_group`
 

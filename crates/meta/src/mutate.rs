@@ -174,6 +174,14 @@ impl MutateOp {
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
         crate::record::from_bytes_exact(bytes)
     }
+
+    /// The refusal this op's replay forgets as satisfied: removing a name
+    /// that is already gone is what the op wanted, so no divergence is
+    /// noted for it. The one rule the replay and the `--fsync-mode s3`
+    /// barrier's judgement of a pending replay share (ADR-87).
+    pub fn satisfied_refusal(&self) -> Option<Code> {
+        matches!(self, MutateOp::Unlink { .. } | MutateOp::Rmdir { .. }).then_some(Code::NotFound)
+    }
 }
 
 /// What kind of node answers [`MutateOutcome::Held`], for the requester.

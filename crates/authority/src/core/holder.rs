@@ -277,6 +277,38 @@ impl Core {
             || replica.completed_outcome(rid).ok().flatten().is_some()
     }
 
+    /// ADR-87 (2.3.2): whether this node, the owner of a continuation epoch of
+    /// one member, runs no op of `from` (another node's): a new op, not a
+    /// settle, that has no outcome here yet. Its answer would rest on the
+    /// owner's disk alone, and the epoch has no other. A read error counts as
+    /// "has an outcome": the op goes on to the dedup path, which waits.
+    pub(crate) fn epoch_one_refuses(
+        &self,
+        from: NodeId,
+        settle: bool,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> bool {
+        self.epoch_one_waits(from != 0 && from != self.cfg.node_id)
+            && !settle
+            && !(replica.recent_outcome(rid).is_some()
+                || !matches!(replica.completed_outcome(rid), Ok(None)))
+    }
+
+    /// ADR-87: answers `to`'s request `req` `AwaitingArchive` under `gen` (the
+    /// generation this node runs the keys under; 0 for the epoch's hold):
+    /// nothing was run, parked or journaled.
+    pub(crate) fn send_awaiting_archive(
+        &mut self,
+        to: NodeId,
+        req: Option<OpId>,
+        gen: u64,
+        out: &mut Vec<Action>,
+    ) {
+        self.stats.epoch_hold_remote_awaiting += 1;
+        self.send_ns_awaiting_archive(to, req, gen, out);
+    }
+
     /// Whether `rid`'s outcome here is a journaled refusal.
     pub(crate) fn rid_refused_here(&self, rid: Rid, replica: &dyn Replica) -> bool {
         matches!(
@@ -501,6 +533,18 @@ impl Core {
         // since is back (and the root, holding its lease for it, answers it).
         if settle && req != OpId(0) && self.owed_settle_is_back(now, rid) {
             self.stats.cut_settles_back_under_hold += 1;
+        }
+        // ADR-87 (2.3.2): a continuation epoch of one member runs no peer's
+        // op under its own non-stealable generation either (ADR-55's own
+        // stream): nothing is journaled in the hold for it.
+        if self.cfg.delegation && self.epoch_one_refuses(from, settle, rid, replica) {
+            let keys = keys_of_op_in(&op, replica);
+            if let Some(gen) = self.my_generation_for(&keys, replica) {
+                if self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable) {
+                    self.send_awaiting_archive(from, Some(req), gen, out);
+                    return;
+                }
+            }
         }
         // Plan 30 §M11: a delegate executes what is its own; the root
         // recalls what a live delegation owns before it executes, and
@@ -776,6 +820,15 @@ impl Core {
             // its answer orders nothing, so it waits for neither `deps` nor the
             // replay queue.
             let mut refused_now = false;
+            // ADR-87 (2.3.2): without a delegation to redirect to, a continuation
+            // epoch of one member runs no peer's op: the first statement of
+            // the branch.
+            if !(self.cfg.delegation && self.deleg_known())
+                && self.epoch_one_refuses(from, settle, rid, replica)
+            {
+                self.send_awaiting_archive(from, Some(req), 0, out);
+                return;
+            }
             if self.cfg.delegation && self.deleg_known() {
                 let keys = keys_of_op_in(&op, replica);
                 let mut answered_from_outcome = false;
@@ -946,6 +999,15 @@ impl Core {
                         });
                         return;
                     }
+                }
+                // ADR-87 (2.3.2): after the redirect (a peer's write under
+                // another node's live generation still completes there) and
+                // before the refusal of an inbox-ever rid is journaled in the
+                // hold: nothing of a peer's op is journaled in an epoch of one
+                // member.
+                if self.epoch_one_refuses(from, settle, rid, replica) {
+                    self.send_awaiting_archive(from, Some(req), 0, out);
+                    return;
                 }
                 // A rid that already has its outcome here (a retry, a forward
                 // of an op an inbox drain refused) is answered from it below,

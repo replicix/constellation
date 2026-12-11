@@ -431,6 +431,12 @@ pub(crate) struct GenState {
     /// was committed when it was sent); a new round of the stream resets it
     /// to 0.
     pub committed_sent: u64,
+    /// ADR-87: the `committed_on_group` of the last acknowledgement sent for
+    /// this generation; the push goes out also when the epoch group's word
+    /// rises above it (the root's own stream's `committed` is its cursor at
+    /// once, so the word has to be pushed on its own). Reset with
+    /// `committed_sent`.
+    pub group_sent: u64,
     // The window (`until`: the root outwaits the delegate once its **wait**
     // clock reaches it; plan 43 C7-H1) lives in `Core::dw`, the root's
     // shared window table (plan 41 R1, `DelegWindows`).
@@ -712,8 +718,8 @@ enum StalePark {
     /// It holds no usable echo (`Fence::run_by` is `None`) and the rule
     /// applies to it now: it was parked under an exemption that is gone.
     Unbound,
-    /// `ack=s3` only: its non-stealable generation has no renewal answered
-    /// inside the window.
+    /// Its non-stealable generation has no renewal answered inside the
+    /// window (ADR-87: in both modes).
     Unrenewed,
 }
 
@@ -4111,6 +4117,7 @@ impl Core {
                         cursor,
                         last_batch: None,
                         committed_sent: 0,
+                        group_sent: 0,
                         recall: RecallPhase::None,
                         recall_before_seal: RecallPhase::None,
                         release_cut: None,
@@ -4644,7 +4651,7 @@ impl Core {
     /// Whether `op` is this node's to execute as a delegate right now:
     /// the generation that owns every key, if it is one of this node's,
     /// not stopped, and its grant honoured.
-    fn my_generation_for(&self, keys: &TouchSet, replica: &dyn Replica) -> Option<u64> {
+    pub(crate) fn my_generation_for(&self, keys: &TouchSet, replica: &dyn Replica) -> Option<u64> {
         if self.dl.mine.is_empty() {
             return None;
         }
@@ -5036,8 +5043,8 @@ impl Core {
     /// generation applies to it now and the instant its echo allowed has
     /// passed or it holds none (`None` means "no valid echo", never
     /// "exempt": the exemptions are judged here, at release, not when it was
-    /// parked); or, under `ack=s3`, the generation has no renewal answered
-    /// inside `ns_forward_fresh`. This node's own ops, settles (and
+    /// parked); or the generation has no renewal answered inside
+    /// `ns_forward_fresh` (ADR-87: in both modes). This node's own ops, settles (and
     /// inbox-ever forwards, which run as settles) and rids already decided
     /// here are never stale: the release answers those from the stream or the
     /// dedup. The only loop that executes parks calls it.
@@ -5111,7 +5118,7 @@ impl Core {
     }
 
     /// ADR-76 (review M2): whether a non-stealable holder's answer to a peer
-    /// waits for something the root decides (`ack=s3`: the archive). The
+    /// waits for something the root decides (the archive, ADR-87). The
     /// echo bounds the time to the run, not the time to the answer; a
     /// requester that settled meanwhile is answered by the same row, and the
     /// row lands after its later ops. So the holder's reach to the root is
@@ -5121,20 +5128,34 @@ impl Core {
             || !matches!(self.deleg_rule(gen, Asker::Remote), CommitRule::Final)
     }
 
-    /// ADR-77: whether a non-stealable holder's rows (a sticky or designated
-    /// grant's) wait for the root's archive before anyone is told their
-    /// outcome (`ack=s3`). One predicate for the commit rule of such a grant
-    /// (`deleg_rule`), the renewal window of its answers (`ns_answer_waits`)
-    /// and the requester's hold of an unsettled end (`holder_commit_hold`),
-    /// so they cannot drift.
-    pub(crate) fn ns_rows_wait_for_root(&self, _asker: Asker) -> bool {
-        self.cfg.ack_s3
+    /// ADR-77, ADR-87: whether a non-stealable holder's row answered to
+    /// `asker` waits for the root's archive: under `ack=s3` every answer;
+    /// under `ack=local` every answer to another node (the holder's own
+    /// clients are answered on its disk, the accepted cost of `ack=local`).
+    /// One predicate for the commit rule of such a grant (`deleg_rule`), the
+    /// renewal window of its answers (`ns_answer_waits`) and the requester's
+    /// hold of an unsettled end (`holder_commit_hold`), so they cannot drift.
+    pub(crate) fn ns_rows_wait_for_root(&self, asker: Asker) -> bool {
+        self.cfg.ack_s3 || (asker == Asker::Remote && !self.cfg.ns_remote_final)
     }
 
-    /// s4fence, `ack=s3` only (ADR-76, review M2): whether a bound peer
+    /// s4fence (ADR-76, review M2, ADR-87): whether a bound peer
     /// forward under `gen` has no renewal answered inside the window.
     pub(crate) fn ns_peer_stale(&self, now: Now, from: NodeId, gen: u64) -> bool {
+        // The root's own stream has no root to renew with: this node is it
+        // (a hold's owner is not "holding the lease" for `echo_governs`, so
+        // without this its own stream would refuse every peer for the hold's
+        // length). Only while it holds the epoch: a root whose lease expired
+        // or was lost holds nothing that answers, and a peer's forward is
+        // then refused as before (ADR-87).
+        let own_root = self.lease.epoch_held()
+            && self
+                .dl
+                .gens
+                .get(&gen)
+                .is_some_and(|g| g.node == self.cfg.node_id && !g.ended);
         self.echo_governs(now, from, gen)
+            && !own_root
             && self.ns_answer_waits(gen)
             && self
                 .dl
@@ -5209,6 +5230,41 @@ impl Core {
         }
     }
 
+    /// ADR-87: sends `AwaitingArchive` to a peer's forward this node has
+    /// not run (the sticky/stale refusals use this one directly: they are
+    /// not the epoch-of-one refusals `epoch_hold_remote_awaiting` counts): alive, nothing journaled, ask again after the hold interval
+    /// (the one `Held` answers use; no new constant). The callers send it
+    /// only for a generation this node still holds: one it has learned has
+    /// ended is answered as any node that holds no keys.
+    pub(crate) fn send_ns_awaiting_archive(
+        &mut self,
+        to: NodeId,
+        req: Option<OpId>,
+        gen: u64,
+        out: &mut Vec<Action>,
+    ) {
+        if let Some(req) = req.filter(|r| *r != OpId(0)) {
+            out.push(Action::Send {
+                to,
+                msg: PeerMsg::MutateReply {
+                    req,
+                    outcome: MutateOutcome::AwaitingArchive {
+                        gen,
+                        retry_ms: self.cfg.delegation_stream_tick_ms.max(10),
+                    },
+                    base: None,
+                    position: Position::ZERO,
+                    gen,
+                    own_chunks: OwnChunks::None,
+                    own_rows: None,
+                    committed: false,
+                    non_stealable: false,
+                    stamp: None,
+                },
+            });
+        }
+    }
+
     /// ADR-76: the one place a peer's forward under a non-stealable
     /// generation is judged at the read. It runs (or parks, with its
     /// `run_by`) only before the instant its echo allows, so that its row is
@@ -5239,7 +5295,7 @@ impl Core {
         }
         if self.ns_peer_stale(now, from, gen) {
             self.stats.ns_stale_forwards_fenced += 1;
-            self.send_stale(from, req, gen, StaleWhy::Expired, out);
+            self.send_ns_awaiting_archive(from, req, gen, out);
             return EchoGate::Refused;
         }
         let why = match self.echo_run_by(now, fence.echo) {
@@ -5550,7 +5606,14 @@ impl Core {
         }
         // (A settle's refusal is never `Lone`: it waits for the group, also
         // for this node's own client — see `Core::settle_refusal`.)
-        let class_asker = if settle_like { Asker::Remote } else { asker };
+        // A non-stealable generation's own client keeps its answer on its
+        // disk, a settle's refusal included (ADR-87).
+        let ns = self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable);
+        let class_asker = if settle_like && !ns {
+            Asker::Remote
+        } else {
+            asker
+        };
         let rule = self.deleg_rule(gen, class_asker);
         let mut class: constellation_meta::RowCommit = rule.into();
         let dedup = replica.recent_outcome(rid).is_some()
@@ -5723,7 +5786,26 @@ impl Core {
             pending: None,
             streams: {
                 let mut s = constellation_meta::Streams::NONE;
-                s.raise(gen, replica.stream_applied(gen));
+                match exec_idx {
+                    // ADR-87: an answer to another node that waits names the
+                    // row's own index (the fast path journals this node's own
+                    // clients' rows on other threads, so `stream_applied`
+                    // read here can name one that is not in the bucket).
+                    Some(idx) if from != 0 && class.gated() => {
+                        s.raise(wait_gen, idx);
+                        if wait_gen != gen {
+                            s.raise(gen, replica.log_stream_idx(gen));
+                        }
+                    }
+                    // A dedup answer from the log (the row left the journal):
+                    // what the log carries of the stream is no index past it.
+                    _ if from != 0 && class.gated() => {
+                        s.raise(gen, replica.log_stream_idx(gen));
+                    }
+                    _ => {
+                        s.raise(gen, replica.stream_applied(gen));
+                    }
+                }
                 s
             },
         };
@@ -5817,8 +5899,8 @@ impl Core {
                     // everything through the position.
                     own_rows: None,
                     committed: false,
-                    // ADR-55: a non-stealable grant's answer is final by
-                    // design; the requester may not list the grant yet.
+                    // ADR-55: a non-stealable grant says so in its answer;
+                    // the requester may not list the grant yet.
                     non_stealable: self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable),
                     stamp: None,
                 },
@@ -5855,8 +5937,9 @@ impl Core {
     /// Plan 46 M1.1 step 2: the commit rule of this node's delegate
     /// generation `gen`, for an answer to `asker`. Under `ack=s3`, or once the generation ended here
     /// (what is left of it is in the log), the group has no member and the
-    /// archive carries it; a designation (or a sticky grant) is `Final`;
-    /// otherwise the generation's group at its applied `DelegateNodeGroup`
+    /// archive carries it; a designation (or a sticky grant) is `Final` to
+    /// this node's own clients and waits for the archive for every other
+    /// node (ADR-87, `ns_rows_wait_for_root`); otherwise the generation's group at its applied `DelegateNodeGroup`
     /// version. Plan 46 M1.2 step 13: no delegate answers on its disk alone
     /// (the root grants only to a node whose group is within budget, or a
     /// non-stealable grant); only the negative control
@@ -5871,7 +5954,13 @@ impl Core {
             return archive;
         }
         match self.dl.mine.get(&gen) {
-            Some(d) if d.non_stealable => CommitRule::Final,
+            Some(d) if d.non_stealable => {
+                if self.ns_rows_wait_for_root(asker) {
+                    archive
+                } else {
+                    CommitRule::Final
+                }
+            }
             Some(d)
                 if self.cfg.lone_delegate
                     && asker == Asker::Own
@@ -5918,28 +6007,37 @@ impl Core {
         from: NodeId,
         replica: &dyn Replica,
     ) -> (constellation_meta::RowCommit, Option<(u64, u64)>) {
-        let committed_class = |row: constellation_meta::RowCommit| {
-            constellation_meta::RowCommit::group(
-                row.config_version().unwrap_or(0),
-                if self.cfg.ack_s3 {
-                    GroupOn::Archive
-                } else {
-                    GroupOn::Delegate
-                },
-            )
-        };
         match replica.outcome_row(rid) {
             Some(r) if r.gen != 0 => {
                 if class.is_final() {
                     (class, None)
                 } else if r.class.gated() || from != 0 || r.gen != gen {
-                    (committed_class(r.class), Some((r.gen, r.idx)))
+                    let committed = constellation_meta::RowCommit::group(
+                        r.class.config_version().unwrap_or(0),
+                        self.dedup_on(r.gen, from),
+                    );
+                    (committed, Some((r.gen, r.idx)))
                 } else {
                     (r.class.as_singleton(0), None)
                 }
             }
             _ if class.is_final() => (class, None),
             _ => (class.as_archive(0), None),
+        }
+    }
+
+    /// What a retry's answer from the row of generation `row_gen` waits on
+    /// ([`Self::deleg_dedup_wait`]): the archive under `ack=s3`, and for
+    /// another node's retry of a non-stealable row (ADR-87) too; otherwise
+    /// the delegate's group.
+    fn dedup_on(&self, row_gen: u64, from: NodeId) -> GroupOn {
+        let ns_remote = from != 0
+            && self.dl.mine.get(&row_gen).is_some_and(|d| d.non_stealable)
+            && self.ns_rows_wait_for_root(Asker::Remote);
+        if self.cfg.ack_s3 || ns_remote {
+            GroupOn::Archive
+        } else {
+            GroupOn::Delegate
         }
     }
 
@@ -6035,23 +6133,30 @@ impl Core {
         if tip <= shipped {
             return false;
         }
+        // ADR-87: a non-stealable stream's row answered to another node
+        // counts the group's copy only while the epoch's group of two or
+        // more holds it; a backup's or the one-member epoch's copy does not.
+        let group_counts = !(self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable)
+            && self.ns_rows_wait_for_root(Asker::Remote))
+            || self.hold_group();
         match replica.holder_append_of(gen, idx) {
             Ok(None) => false,
-            Ok(Some(last)) => !self.holder_append_committed(last, shipped),
+            Ok(Some(last)) => !self.holder_append_committed(last, shipped, group_counts),
             Err(_) => true,
         }
     }
 
     /// Whether this tenure committed its journal row ending at `last`
-    /// (shipped through `shipped`, or out of order, or on every committed
-    /// backup of a tenure that still holds and is not lone).
-    fn holder_append_committed(&self, last: u64, shipped: u64) -> bool {
+    /// (shipped through `shipped`, or out of order, or, when `group_counts`,
+    /// on every committed backup of a tenure that still holds and is not
+    /// lone).
+    fn holder_append_committed(&self, last: u64, shipped: u64, group_counts: bool) -> bool {
         let holds = self.lease.held.is_some() && !self.lease.lost;
         let durable = self.durable_jseq();
         last <= shipped
             || holds
                 && (self.ack.shipped_rows.contains(&last)
-                    || (durable != u64::MAX && last <= durable))
+                    || (group_counts && durable != u64::MAX && last <= durable))
     }
 
     /// [`Self::holder_append_cap`] without the cache: for a read-only caller
@@ -6073,7 +6178,7 @@ impl Core {
         };
         appends
             .iter()
-            .find(|(_, last)| !self.holder_append_committed(*last, shipped))
+            .find(|(_, last)| !self.holder_append_committed(*last, shipped, true))
             .map_or(u64::MAX, |(idx, _)| idx.saturating_sub(1))
     }
 
@@ -6218,11 +6323,16 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        let in_group = self.hold_group();
         let due: Vec<u64> = self
             .dl
             .gens
             .iter()
-            .filter(|(_, g)| !g.ended && g.last_batch.is_some() && g.cursor > g.committed_sent)
+            .filter(|(_, g)| {
+                !g.ended
+                    && g.last_batch.is_some()
+                    && (g.cursor > g.committed_sent || (in_group && g.cursor > g.group_sent))
+            })
             .map(|(gen, _)| *gen)
             .collect();
         if due.is_empty() || !self.root_serves_generations(now) {
@@ -6233,15 +6343,18 @@ impl Core {
             .retain(|g, _| self.dl.gens.get(g).is_some_and(|g| !g.ended));
         for gen in due {
             let cap = self.root_append_cap(gen, replica);
+            let group_cap = self.group_word_cap(gen, replica);
             let g = self.dl.gens.get_mut(&gen).expect("present");
             let committed = g.cursor.min(cap);
-            if committed <= g.committed_sent {
+            let word = committed.min(group_cap);
+            if committed <= g.committed_sent && word <= g.group_sent {
                 continue;
             }
             let Some((round, req)) = g.last_batch else {
                 continue;
             };
-            g.committed_sent = committed;
+            g.committed_sent = g.committed_sent.max(committed);
+            g.group_sent = g.group_sent.max(word);
             let (to, through) = (g.node, g.cursor);
             let archive_bound = self.config_archive_bound();
             let every = self.cfg.delegation_push_drop_every;
@@ -6264,10 +6377,45 @@ impl Core {
                     committed,
                     refused: false,
                     archive_bound: archive_bound && committed < through,
-                    committed_on_group: 0,
+                    committed_on_group: word,
                 },
             });
         }
+    }
+
+    /// ADR-87: the stream index through which this root's epoch group of two
+    /// or more members holds generation `gen`'s rows, the cap of
+    /// `DelegateStreamAck.committed_on_group` (itself capped by `committed`
+    /// where the rows are the root's appends of a delegate's). 0 outside such
+    /// a group: a backup group, or one member's copy, is never the word.
+    /// For the root's own stream the rows are the root's journal's own, not
+    /// appends (`root_append_cap` does not see them): each is held once a
+    /// member acknowledged its journal seq, or it shipped.
+    fn group_word_cap(&self, gen: u64, replica: &dyn Replica) -> u64 {
+        if !self.hold_group() {
+            return 0;
+        }
+        if !self
+            .dl
+            .gens
+            .get(&gen)
+            .is_some_and(|g| g.node == self.cfg.node_id)
+        {
+            return u64::MAX;
+        }
+        // (A failed read holds nothing: the word stays where it was.)
+        let Ok(rows) = replica.stream_rows_from(gen, 0) else {
+            return 0;
+        };
+        let shipped = replica.journal_acked_seq().unwrap_or(0);
+        let holds = self.lease.held.is_some() && !self.lease.lost;
+        let durable = self.config_committed_jseq();
+        rows.iter()
+            .find(|(_, last)| {
+                !(*last <= shipped
+                    || holds && (self.ack.shipped_rows.contains(last) || *last <= durable))
+            })
+            .map_or(u64::MAX, |(idx, _)| idx.saturating_sub(1))
     }
 
     /// [`Self::deleg_stream_state_with`] with what it reads cached across
@@ -6377,6 +6525,11 @@ impl Core {
     fn deleg_committed_through(&self, d: &DelegateState, log_idx: u64) -> u64 {
         if self.cfg.ack_s3 {
             log_idx
+        } else if d.non_stealable && !self.cfg.ns_remote_final {
+            // ADR-87: a non-stealable stream's rows answered to another node
+            // are committed by the log, or by the root's epoch group of two
+            // or more members; never by the root's journal or a backup.
+            log_idx.max(d.root_group_committed)
         } else {
             Self::deleg_group_through(d).max(log_idx)
         }
@@ -7599,6 +7752,14 @@ impl Core {
                 if p.from == 0 && !self.clients.contains_key(&p.rid) {
                     continue;
                 }
+                // ADR-87 (2.3.2, N-3): a peer's park admitted before a
+                // continuation epoch of one member and released in it runs
+                // nothing there: the requester asks again when the epoch is
+                // over.
+                if self.epoch_one_refuses(p.from, p.settle, p.rid, replica) {
+                    self.send_awaiting_archive(p.from, p.req, gen, out);
+                    continue;
+                }
                 // Late-landing S2b, and s4fence: a peer's attempt that waited
                 // too long is not executed (its requester sends it again if
                 // it is still waiting; that arrival executes).
@@ -7638,7 +7799,19 @@ impl Core {
                         }
                         StalePark::Unrenewed => {
                             self.stats.ns_stale_parks_unrenewed += 1;
-                            self.send_stale(p.from, p.req, gen, StaleWhy::Expired, out);
+                            // (A generation that ended meanwhile is no wait:
+                            // the requester is told as main does.)
+                            let live = self
+                                .dl
+                                .mine
+                                .get(&gen)
+                                .is_some_and(|d| !d.stopped && !d.lapsed)
+                                && !replica.deleg_ended_at_gate(gen);
+                            if live {
+                                self.send_ns_awaiting_archive(p.from, p.req, gen, out);
+                            } else {
+                                self.send_stale(p.from, p.req, gen, StaleWhy::Expired, out);
+                            }
                         }
                     }
                     tracing::debug!(
@@ -8314,7 +8487,7 @@ impl Core {
                 continue;
             }
             let mut last = txs.last().map(|t| t.idx).unwrap_or(from);
-            // A designee answers its rows at once and its commits reach
+            // A designee answers its own clients' rows at once and its commits reach
             // the OS, not the disk: a power loss can drop the end of its
             // journal. Nothing ends a designation then (it renews nothing,
             // the root never reclaims it), and the designee journals on
@@ -8526,7 +8699,9 @@ impl Core {
         // one. Cumulative, and never past what the root appended.
         let committed = committed.min(through);
         let committed_rose = committed > d.root_committed;
-        d.root_group_committed = d.root_group_committed.max(committed_on_group.min(through));
+        let group = committed_on_group.min(through);
+        let group_rose = group > d.root_group_committed;
+        d.root_group_committed = d.root_group_committed.max(group);
         // The root's word on its commit's cadence (an answer older than what
         // the delegate already counted says nothing new).
         if committed >= d.root_committed {
@@ -8548,9 +8723,11 @@ impl Core {
             d.root_committed = committed;
             self.stats.deleg_root_committed_raised += 1;
             self.stats.deleg_root_asks_raised += u64::from(is_ask);
-            if self.has_stream_parks() {
-                self.complete_ready(now, replica, out);
-            }
+        }
+        // (A rise of the epoch group's word alone releases a non-stealable
+        // stream's parks as well.)
+        if (committed_rose || group_rose) && self.has_stream_parks() {
+            self.complete_ready(now, replica, out);
         }
         let Some(d) = self.dl.mine.get_mut(&gen) else {
             return;
@@ -14030,6 +14207,19 @@ impl Core {
                     g.prev_tails.len()
                 ));
             }
+            // ADR-87: a sticky or designated stream's holder answers its own
+            // node's clients from rows the log may not have, whatever this
+            // root has heard of it: never given up without `--force`.
+            if !force && stream {
+                return Err(format!(
+                    "generation {gen} is node {}'s sticky or designated stream. Its holder may be alive and cut off, still \
+                     answering its own clients from rows the log does not have. Abandoning it discards every write that holder \
+                     acknowledged to its own clients past the root's cursor. Writes it acknowledged to other nodes are in the \
+                     bucket or on the epoch's group, and are kept. If you have confirmed from elsewhere that node {} is down for good, run the command \
+                     again with --force",
+                    g.node, g.node
+                ));
+            }
             // The discriminator (C2e follow-up): a delegate or a strict
             // member this root heard from within a grant's ttl may be alive
             // and cut from it only; its tail, or the delegate's rows, are not
@@ -14687,7 +14877,12 @@ impl Core {
         // lost — seeds 196252, 196102) come back to this table, where
         // the subtree's next delegation takes them along. An outwaited
         // generation also leaves a grace on the subtree (sim seed 96046).
-        self.lock_on_generation_ended(now, gen, replica);
+        self.lock_on_generation_ended(
+            now,
+            gen,
+            matches!(sticky_why, Some(StickyEnd::Abandon)),
+            replica,
+        );
         if !drained {
             for dir in &dirs {
                 self.lock_on_generation_outwaited(now, *dir);
@@ -15161,12 +15356,15 @@ impl Core {
         if let Some(g) = self.dl.gens.get_mut(&gen) {
             if g.last_batch.is_none_or(|(r, _)| r != round) {
                 g.committed_sent = 0;
+                g.group_sent = 0;
             }
         }
         let committed = cursor.min(self.root_append_cap(gen, replica));
+        let word = committed.min(self.group_word_cap(gen, replica));
         if let Some(g) = self.dl.gens.get_mut(&gen) {
             g.last_batch = Some((round, req));
             g.committed_sent = committed;
+            g.group_sent = word;
         }
         out.push(Action::Send {
             to: from,
@@ -15178,7 +15376,7 @@ impl Core {
                 committed,
                 refused: false,
                 archive_bound: self.config_archive_bound() && committed < cursor,
-                committed_on_group: 0,
+                committed_on_group: word,
             },
         });
         self.root_progress(now, replica, out);
@@ -15615,6 +15813,7 @@ impl Core {
                 cursor: 0,
                 last_batch: None,
                 committed_sent: 0,
+                group_sent: 0,
                 recall: RecallPhase::None,
                 recall_before_seal: RecallPhase::None,
                 release_cut: None,

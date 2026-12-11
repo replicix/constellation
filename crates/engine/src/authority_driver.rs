@@ -676,7 +676,7 @@ impl BulkPass {
 /// it (plan 39: an `fsync` retries a transient one and answers a permanent
 /// one with `EIO`).
 fn barrier_failure(text: String) -> crate::sync::SyncFailure {
-    crate::sync::SyncFailure::from_text(text)
+    crate::sync::SyncFailure::from_barrier_text(text)
 }
 
 /// What a control-plane request is waiting for.
@@ -11753,11 +11753,17 @@ mod tests {
             (format!("{t1} injected forwarded read failure"), Transient),
             (format!("{t1} HTTP 404 permission denied"), Transient),
             (format!("{p1} (rid 1.2.3: refused)"), Permanent),
-            (format!("{p1} (rid 1.2.3: conflict copy)"), Permanent),
+            (
+                format!("{p1} (rid 1.2.3: refused or conflict copy)"),
+                Permanent,
+            ),
             (format!("{p1} (rid 1.2.3: executed for a hint)"), Permanent),
             // A rid that reads as an HTTP status to the generic classifier.
             (format!("{p1} (rid 503: refused)"), Permanent),
-            (format!("{p1} (rid 404: conflict copy)"), Permanent),
+            (
+                format!("{p1} (rid 404: refused or conflict copy)"),
+                Permanent,
+            ),
             (
                 "journal not shipped: this node was deposed and is recovering \
                  (its unshipped rows are replayed to the new holder)"

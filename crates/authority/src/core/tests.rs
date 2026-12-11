@@ -372,6 +372,44 @@ impl Harness {
         out
     }
 
+    /// ADR-87: a segment that carries the rows a non-stealable holder
+    /// journaled so far (origins and records, as its root appended them) is
+    /// applied here: the log's index of each such stream reaches its last
+    /// row and the journal rows retire.
+    fn ns_log_carries(&mut self) {
+        let gens: Vec<u64> = self
+            .core
+            .dl
+            .mine
+            .values()
+            .filter(|d| d.non_stealable)
+            .map(|d| d.gen)
+            .collect();
+        let (mut origins, mut records) = (Vec::new(), Vec::new());
+        for gen in gens {
+            let from = crate::replica::Replica::log_stream_idx(&self.meta, gen) + 1;
+            for tx in crate::replica::Replica::delegate_txs_from(&self.meta, gen, from, usize::MAX)
+            {
+                origins.push((gen, tx.idx));
+                records.extend(tx.records);
+            }
+        }
+        if origins.is_empty() {
+            return;
+        }
+        let seq = crate::replica::Replica::applied_seq(&self.meta).unwrap_or(0) + 1;
+        crate::replica::Replica::apply_segment(&self.meta, seq, 1, 0, &[], &origins, &records)
+            .unwrap();
+    }
+
+    /// [`Self::ns_log_carries`], and the answers waiting for the log leave.
+    fn ns_log_lands(&mut self) -> Vec<Action> {
+        self.ns_log_carries();
+        let mut out = Vec::new();
+        self.core.complete_ready(self.clk(), &self.meta, &mut out);
+        out
+    }
+
     /// [`Self::step`], then the archive lands: a lone holder's answer to a
     /// forward, which waits for the log (plan 43 C2), in the same step.
     fn step_archived(&mut self, event: Event) -> Vec<Action> {
@@ -23753,7 +23791,7 @@ mod locks {
         // One step: outwaited, ended, re-delegated as gen 8.
         h.core.lock_on_generation_outwaited(Now::same(now.0), dir);
         h.core
-            .lock_on_generation_ended(Now::same(now.0), 7, &h.meta);
+            .lock_on_generation_ended(Now::same(now.0), 7, false, &h.meta);
         crate::replica::Replica::apply_segment(
             &h.meta,
             3,
@@ -43294,7 +43332,7 @@ fn a_delegate_reply_base_covers_what_it_applied_before_the_grant_and_streamed_st
         )
         .unwrap();
     let mut ask = |name: &str, req: u64| {
-        let out = h.step(Event::Peer {
+        let mut out = h.step(Event::Peer {
             from: 2,
             msg: PeerMsg::MutateRequest {
                 req: OpId(req),
@@ -43318,6 +43356,8 @@ fn a_delegate_reply_base_covers_what_it_applied_before_the_grant_and_streamed_st
                 echo: None,
             },
         });
+        // (The designee's answer to another node waits for the log, ADR-87.)
+        out.extend(h.ns_log_lands());
         match sends(&out).first().map(|(_, m)| *m) {
             Some(PeerMsg::MutateReply { base, outcome, .. }) => {
                 assert!(
@@ -67284,7 +67324,9 @@ mod c2f_lone_root {
     /// while the hold lasts: another node's retry answered after it waits
     /// for the log (`flex-crash` seed 39: answered as the hold's after the
     /// hold had ended, the row held back behind a dead member's chunk).
-    /// Fails on the parent: `NonStealable` whatever the hold.
+    /// Fails on the parent: `NonStealable` whatever the hold. (ADR-87: in a
+    /// hold of one member the retry waits for the log inside the hold too,
+    /// labelled so: one disk holds the row.)
     #[test]
     fn a_hold_row_answered_after_the_hold_waits_for_the_archive() {
         let (mut h, _) = listed_holder();
@@ -67300,65 +67342,80 @@ mod c2f_lone_root {
                 .journaled_answer_class_for(&h.meta, forwarded(1), Asker::Remote)
                 .unwrap()
         };
-        assert_eq!(class(&h).versionless(), RowCommit::FINAL, "in the hold");
+        assert_eq!(
+            class(&h).versionless(),
+            RowCommit::ARCHIVE,
+            "in a hold of one member"
+        );
+        assert_eq!(
+            classes_of(&h, forwarded(1)),
+            vec![RowCommit::FINAL],
+            "no re-tag"
+        );
         h.core.lease.release_local();
         assert!(!h.core.lease.epoch_held());
         assert_eq!(class(&h).versionless(), RowCommit::ARCHIVE, "after it");
         assert_eq!(classes_of(&h, forwarded(1)), vec![RowCommit::FINAL]);
     }
 
-    /// The C2f review, MUST 1 (a): a lone root's answer to another node,
-    /// parked for the log, is released when a continuation epoch's hold is
-    /// adopted (never a wait for S3 in an epoch, §5.2): it leaves as the
-    /// hold's (non-stealable), its row re-tagged so: what a deposition or
-    /// `repair drop-held` does with it follows the answer. Fails on the
-    /// parent: answered `Lone` and the row re-tagged `Lone`.
+    /// The C2f review, MUST 1 (a), as ADR-87 has it: a lone root's answer to
+    /// another node, parked for the log, is not released when a continuation
+    /// epoch's hold of one member is adopted: one disk holds the row, and the
+    /// answer waits for the archive, the hold's end, as it did. Its row keeps
+    /// its tag (no re-tag as the hold's), and the archive releases it as an
+    /// `Archive` answer.
     #[test]
-    fn a_remote_answer_released_by_a_hold_is_the_holds() {
+    fn a_remote_answer_parked_for_the_archive_is_not_released_by_a_hold() {
         let mut h = lone_root();
         let out = h.step(forward(&h, 71, 1, "f"));
         assert!(answers(&out).is_empty(), "waits for the archive: {out:?}");
         let epoch = h.core.lease.epoch().unwrap();
         h.adopt_hold_at(h.clk(), epoch);
+        let out = release(&mut h);
+        assert!(answers(&out).is_empty(), "released by the hold: {out:?}");
+        assert_eq!(classes_of(&h, forwarded(1)), vec![RowCommit::ARCHIVE]);
         let before = h.core.stats.ack_classes;
+        ship_all(&mut h);
         let out = release(&mut h);
         assert!(
             matches!(
                 answers(&out).as_slice(),
-                [(MutateOutcome::Accepted { .. }, false)]
+                [(MutateOutcome::Accepted { .. }, true)]
             ),
             "{out:?}"
         );
-        let ns = ack_counter(RowCommit::FINAL);
-        assert_eq!(h.core.stats.ack_classes[ns], before[ns] + 1);
-        assert_eq!(classes_of(&h, forwarded(1)), vec![RowCommit::FINAL]);
+        let archive = ack_counter(RowCommit::ARCHIVE);
+        assert_eq!(h.core.stats.ack_classes[archive], before[archive] + 1);
         assert_eq!(h.core.stats.acks_downgraded_lone, 0);
     }
 
-    /// MUST 1 (b): another node's retry of a row journaled `Archive` before
-    /// the hold, answered inside it (at once: the hold), is the hold's — not
-    /// an `Archive` answer for a row the log does not carry. Fails on the
-    /// parent: answered `Archive`, `committed`.
+    /// MUST 1 (b), as ADR-87 has it: another node's retry of a row journaled
+    /// `Archive` before a hold of one member is not answered inside it: the
+    /// row is on one disk, so it waits for the log, as an `Archive` answer for
+    /// a row the log carries then. No re-tag as the hold's.
     #[test]
-    fn a_remote_retry_in_a_hold_is_answered_as_the_holds() {
+    fn a_remote_retry_in_a_hold_of_one_waits_for_the_archive() {
         let mut h = lone_root();
         h.step(forward(&h, 71, 1, "f"));
         let mut out = Vec::new();
         h.core.abort_durable_parks(h.clk(), &h.meta, &mut out);
         let epoch = h.core.lease.epoch().unwrap();
         h.adopt_hold_at(h.clk(), epoch);
-        let before = h.core.stats.ack_classes;
         let out = h.step(forward(&h, 72, 1, "f"));
+        assert!(answers(&out).is_empty(), "answered in the hold: {out:?}");
+        assert_eq!(classes_of(&h, forwarded(1)), vec![RowCommit::ARCHIVE]);
+        let before = h.core.stats.ack_classes;
+        ship_all(&mut h);
+        let out = release(&mut h);
         assert!(
             matches!(
                 answers(&out).as_slice(),
-                [(MutateOutcome::Accepted { .. }, false)]
+                [(MutateOutcome::Accepted { .. }, true)]
             ),
             "{out:?}"
         );
-        let ns = ack_counter(RowCommit::FINAL);
-        assert_eq!(h.core.stats.ack_classes[ns], before[ns] + 1);
-        assert_eq!(classes_of(&h, forwarded(1)), vec![RowCommit::FINAL]);
+        let archive = ack_counter(RowCommit::ARCHIVE);
+        assert_eq!(h.core.stats.ack_classes[archive], before[archive] + 1);
     }
 
     /// SHOULD 5 (restored in C2g): a journaled refusal of another node's
@@ -78342,8 +78399,11 @@ mod hold_ack {
         );
     }
 
+    /// ADR-87: a hold of one member answers its owner's own client at once.
+    /// Another node's op is not run: one disk holds the row, so the owner
+    /// answers it `AwaitingArchive` and journals nothing.
     #[test]
-    fn a_one_member_hold_answers_at_once() {
+    fn a_one_member_hold_answers_its_own_client_at_once() {
         use constellation_meta::RowCommit;
         let mut h = owner(0);
         h.core.pr.epoch_members = vec![1];
@@ -78355,8 +78415,21 @@ mod hold_ack {
             Replica::journal_class_of_rid(&h.meta, rid).map(|(_, c)| c),
             Some(RowCommit::FINAL)
         );
+        let before = tip(&h);
         let (_, out) = remote_create(&mut h, 3, 1, "remote");
-        assert!(accepted_to_peer(&out, 3), "{out:?}");
+        assert!(!accepted_to_peer(&out, 3), "{out:?}");
+        assert!(
+            sends(&out).iter().any(|(n, m)| *n == 3
+                && matches!(
+                    m,
+                    PeerMsg::MutateReply {
+                        outcome: MutateOutcome::AwaitingArchive { gen: 0, .. },
+                        ..
+                    }
+                )),
+            "{out:?}"
+        );
+        assert_eq!(tip(&h), before, "a peer's op was journaled in the hold");
     }
 
     /// Plan 46 M1.4 step 3: a delegate's row the hold's owner appended counts
@@ -88094,7 +88167,7 @@ mod step4_sticky {
     #[test]
     fn an_abandon_with_a_live_read_grant_waits() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
         assert_eq!(voids.len(), 1, "{out:?}");
         assert_eq!((voids[0].0, voids[0].2), (2, gen), "{out:?}");
@@ -88147,7 +88220,7 @@ mod step4_sticky {
         // The negative control: the code without the read recall.
         let (mut h, gen) = root_with_a_silent_sticky_holder();
         h.core.cfg.abandon_skips_read_recall = true;
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(void_reqs(&out).is_empty(), "{out:?}");
         assert!(matches!(answer_of(&out, 910), Some(Ok(_))), "{out:?}");
         assert!(h.core.dl.gens[&gen].ended);
@@ -88159,7 +88232,7 @@ mod step4_sticky {
     #[test]
     fn a_dead_holders_read_grant_is_waited_out() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
         assert_eq!(voids.len(), 1, "{out:?}");
         let wait = h.core.cfg.read_delegation_ttl_ms + h.core.cfg.expiry_margin_ms;
@@ -88198,7 +88271,7 @@ mod step4_sticky {
     fn an_abandon_before_the_directory_is_known_waits_the_deadline() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
         h.core.roster.mark_seen_for_test(false);
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(void_reqs(&out).is_empty(), "{out:?}");
         assert!(
             answer_of(&out, 910).is_none(),
@@ -88282,9 +88355,9 @@ mod step4_sticky {
         assert!(h.core.dl.abandons.is_empty());
         // The right pair starts; a second abandon of the same stream takes
         // the wait over (see `a_repeated_abandon_takes_over_the_wait`).
-        let out = abandon_node(&mut h, 915, 3, Some(gen), false);
+        let out = abandon_node(&mut h, 915, 3, Some(gen), true);
         assert!(answer_of(&out, 915).is_none(), "{out:?}");
-        let out = abandon_node(&mut h, 916, 3, None, false);
+        let out = abandon_node(&mut h, 916, 3, None, true);
         assert!(refused(&out, 915).contains("taken over"));
         assert!(answer_of(&out, 916).is_none(), "{out:?}");
     }
@@ -88474,8 +88547,9 @@ mod step4_sticky {
     /// generation counts it as heard at the inheritance, for
     /// `abandon_heard_window`. An abandon without `--force` is refused, and
     /// an admin leave recalls the holder rather than refusing it as gone.
-    /// Past the window the abandon goes on without `--force`, and the leave
-    /// is refused naming the abandon, as for any holder unheard that long.
+    /// Past the window the leave is refused naming the abandon, as for any
+    /// holder unheard that long (the abandon of a sticky stream needs
+    /// `--force` whatever was heard, ADR-87).
     /// Fails on the parent: the abandon went on at once (the holder's
     /// acknowledged rows past the cut would have been lost).
     #[test]
@@ -88522,7 +88596,7 @@ mod step4_sticky {
         match answer_of(&out, 910) {
             Some(Err(e)) => {
                 assert!(e.contains("--force"), "{e}");
-                assert!(e.contains("took generation 7 over"), "{e}");
+                assert!(e.contains("sticky or designated stream"), "{e}");
             }
             other => panic!("the abandon went on right after the takeover: {other:?} {out:?}"),
         }
@@ -88544,13 +88618,15 @@ mod step4_sticky {
             !matches!(answer_of(&out, 912), Some(Err(_))),
             "a forced abandon was refused: {out:?}"
         );
-        // Past the window, unheard: the abandon without `--force` goes on.
+        // Past the window, unheard: still refused without `--force` (ADR-87:
+        // a sticky or designated stream's holder may be alive and cut off,
+        // whatever was heard).
         let mut l = takeover();
         l.advance(l.core.dl_t().abandon_heard_window + 1);
         let out = abandon_node(&mut l, 913, 3, None, false);
         assert!(
-            !matches!(answer_of(&out, 913), Some(Err(_))),
-            "refused past the window: {out:?}"
+            matches!(answer_of(&out, 913), Some(Err(e)) if e.contains("--force")),
+            "not refused past the window: {out:?}"
         );
     }
 
@@ -88559,7 +88635,7 @@ mod step4_sticky {
     #[test]
     fn a_release_during_the_abandon_wait_ends_the_stream_as_released() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(answer_of(&out, 910).is_none());
         // The holder's own release row reaches the root and ends the stream
         // (not an abandon's end).
@@ -88584,7 +88660,7 @@ mod step4_sticky {
     #[test]
     fn an_abandon_waiting_when_the_root_loses_its_lease_is_refused() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(answer_of(&out, 910).is_none());
         // Deposed: the lease is lost.
         h.core.lease.lost = true;
@@ -88609,7 +88685,7 @@ mod step4_sticky {
     fn an_abandon_waits_out_a_root_that_is_not_usable_for_a_moment() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
         // The root is fenced when the reader's answer comes.
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
         h.core.lease.releasing = true;
         let out = h.step(Event::Peer {
@@ -88636,7 +88712,7 @@ mod step4_sticky {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
         // A short wait, so that the lease outlasts the deadline.
         h.core.cfg.read_delegation_ttl_ms = 0;
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(answer_of(&out, 910).is_none());
         h.advance(h.core.cfg.expiry_margin_ms + 1);
         h.core.lease.releasing = true;
@@ -88663,7 +88739,7 @@ mod step4_sticky {
     fn an_abandon_past_its_deadline_gives_up_once_the_roots_lease_expired() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
         h.core.cfg.read_delegation_ttl_ms = 0;
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(answer_of(&out, 910).is_none());
         h.advance(h.core.cfg.expiry_margin_ms + 1);
         h.core.lease.releasing = true;
@@ -88688,10 +88764,10 @@ mod step4_sticky {
     #[test]
     fn a_repeated_abandon_takes_over_the_wait() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
-        let out = abandon_node(&mut h, 910, 3, None, false);
+        let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
         assert!(answer_of(&out, 910).is_none());
-        let out = abandon_node(&mut h, 911, 3, None, false);
+        let out = abandon_node(&mut h, 911, 3, None, true);
         assert!(
             matches!(answer_of(&out, 910), Some(Err(e)) if e.contains("taken over")),
             "{out:?}"
@@ -91244,6 +91320,13 @@ mod step5_sticky_release {
                     // The root's designee redirect carries the generation.
                     let (outcome, gen) = if redirected {
                         refusals += 1;
+                        // (ADR-87: a root that answers is heard, and the
+                        // requester holds the op for the holder's answer in
+                        // both modes; the root then goes silent, and one
+                        // silent window ends the op in doubt.)
+                        if refusals > 3 {
+                            continue;
+                        }
                         (
                             MutateOutcome::HolderUnreachable {
                                 gen: 7,
@@ -92973,6 +93056,10 @@ mod step5_sticky_release {
         let until = r.core.dl.mine[&7].restart_q.as_ref().unwrap().until;
         r.advance(until.since(r.clk().wait) as u64);
         r.step(Event::Timer { id });
+        // (The root answered a renewal sent now: ADR-87 asks the renewal
+        // window under `ack=local` too, and this test is about the echo.)
+        let sent = r.honour();
+        r.core.dl.mine.get_mut(&7).unwrap().answered_sent = sent;
         // ADR-76: after the quarantine's `Held` the echo's rule follows: the
         // forward, which carries none, is challenged; the restarted holder
         // is a new clock, and the resend with the stamp the challenge
@@ -95297,7 +95384,7 @@ mod route_fence_executor {
         (routed_gen, touched_gen): (u64, u64),
         deps: Position,
     ) -> Vec<Action> {
-        forward_as(
+        let mut out = forward_as(
             h,
             dir,
             from,
@@ -95305,10 +95392,18 @@ mod route_fence_executor {
             (seq, settle),
             (routed_gen, touched_gen, false),
             deps,
-        )
+        );
+        // (Under `ack=s3` the answer waits for the archive: it lands. A
+        // non-stealable holder's answer to a peer waits for the log, ADR-87.)
+        if h.core.cfg.ack_s3 {
+            out.extend(h.archive_lands());
+        }
+        out.extend(h.ns_log_lands());
+        out
     }
 
-    /// `forward`, with the rid's `inbox_ever` flag.
+    /// `forward` without the answers' landing, with the rid's `inbox_ever`
+    /// flag.
     fn forward_as(
         h: &mut Harness,
         dir: constellation_fs_core::Ino,
@@ -95326,7 +95421,7 @@ mod route_fence_executor {
             uid: 0,
             gid: 0,
         };
-        let mut out = h.step(Event::Peer {
+        h.step(Event::Peer {
             from,
             msg: PeerMsg::MutateRequest {
                 req: OpId(req),
@@ -95346,12 +95441,7 @@ mod route_fence_executor {
                 inbox_ever,
                 echo: None,
             },
-        });
-        // (Under `ack=s3` the answer waits for the archive: it lands.)
-        if h.core.cfg.ack_s3 {
-            out.extend(h.archive_lands());
-        }
-        out
+        })
     }
 
     pub(super) fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
@@ -95445,9 +95535,9 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 2, (2, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
+            Some(MutateOutcome::AwaitingArchive {
                 gen: 7,
-                why: constellation_meta::StaleWhy::Expired
+                retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
             }),
             "the holder ran a forward read past its renewal window: {out:?}"
         );
@@ -95481,9 +95571,9 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 5, (4, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
+            Some(MutateOutcome::AwaitingArchive {
                 gen: 7,
-                why: constellation_meta::StaleWhy::Expired
+                retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
             })
         );
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 2);
@@ -95501,9 +95591,9 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
+            Some(MutateOutcome::AwaitingArchive {
                 gen: 7,
-                why: constellation_meta::StaleWhy::Expired
+                retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
             }),
             "the holder ran a forward before its first renewal answer: {out:?}"
         );
@@ -95530,9 +95620,9 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
+            Some(MutateOutcome::AwaitingArchive {
                 gen: 7,
-                why: constellation_meta::StaleWhy::Expired
+                retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
             }),
             "{out:?}"
         );
@@ -95570,9 +95660,9 @@ mod route_fence_executor {
         let out = forward(&mut h, d1, 2, 3, (2, false), (7, 7), Position::ZERO);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
+            Some(MutateOutcome::AwaitingArchive {
                 gen: 7,
-                why: constellation_meta::StaleWhy::Expired
+                retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
             })
         );
         assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
@@ -95871,9 +95961,9 @@ mod route_fence_executor {
         assert_eq!(h.core.stats.echo_parks_expired, 0);
         assert_eq!(
             outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
+            Some(MutateOutcome::AwaitingArchive {
                 gen: 7,
-                why: constellation_meta::StaleWhy::Expired
+                retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
             }),
             "{out:?}"
         );
@@ -97100,17 +97190,21 @@ mod route_fence_executor {
         let (mut h, d1) = designee();
         h.hold(5, None);
         let out = forward_direct(&mut h, d1, 2, 1, 1, (0, 0, true));
-        assert_eq!(
-            outcome_to(&out, 2),
-            Some(MutateOutcome::Errno(Code::ReadOnly)),
-            "{out:?}"
-        );
+        // (The refusal is a row of the stream: its answer to another node
+        // waits for the log, ADR-87.)
+        assert_eq!(outcome_to(&out, 2), None, "{out:?}");
         assert_eq!(refusals_of(&h, 7, 2, 1), vec![Code::ReadOnly]);
         assert!(!completed_in(&h, 7, 2, 1));
         assert!(h.meta.lookup(d1, "f1").unwrap().is_none(), "executed");
         assert_eq!(h.core.stats.deleg_executed, 0);
         assert_eq!(h.core.stats.holder_inbox_refusals, 1);
         assert_eq!(h.core.stats.settles_refused, 0);
+        let out = h.ns_log_lands();
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Errno(Code::ReadOnly)),
+            "{out:?}"
+        );
     }
 
     /// A rid the holder ran under its generation (routed by it, not yet
@@ -97121,18 +97215,17 @@ mod route_fence_executor {
         let (mut h, d1) = designee();
         h.hold(5, None);
         let out = forward_direct(&mut h, d1, 2, 1, 1, (7, 7, false));
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert_eq!(outcome_to(&out, 2), None, "waits for the log: {out:?}");
         let out = forward_direct(&mut h, d1, 2, 2, 1, (0, 0, true));
-        assert!(
-            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
-            "{out:?}"
-        );
+        assert_eq!(outcome_to(&out, 2), None, "waits for the log: {out:?}");
         assert!(refusals_of(&h, 7, 2, 1).is_empty());
         assert!(completed_in(&h, 7, 2, 1));
         assert_eq!(h.core.stats.holder_inbox_refusals, 0);
+        let out = h.ns_log_lands();
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
     }
 
     /// A designee that is not the lease holder refuses an inbox-ever forward
@@ -97141,22 +97234,22 @@ mod route_fence_executor {
     #[test]
     fn a_designee_refuses_an_inbox_ever_forward_whatever_its_route() {
         let (mut h, d1) = designee();
+        // (The refusal is a row of the stream: its answer to another node
+        // waits for the log, ADR-87.)
         let out = forward_as(&mut h, d1, 2, 1, (1, false), (0, 0, true), Position::ZERO);
-        assert_eq!(
-            outcome_to(&out, 2),
-            Some(MutateOutcome::Errno(Code::ReadOnly)),
-            "{out:?}"
-        );
+        assert_eq!(outcome_to(&out, 2), None, "{out:?}");
         let out = forward_as(&mut h, d1, 2, 2, (1, false), (7, 7, true), Position::ZERO);
-        assert_eq!(
-            outcome_to(&out, 2),
-            Some(MutateOutcome::Errno(Code::ReadOnly)),
-            "{out:?}"
-        );
+        assert_eq!(outcome_to(&out, 2), None, "{out:?}");
         assert_eq!(refusals_of(&h, 7, 2, 1), vec![Code::ReadOnly]);
         assert_eq!(h.core.stats.holder_inbox_refusals, 1);
         assert_eq!(h.core.stats.deleg_fenced_forwards, 0);
         assert!(h.meta.lookup(d1, "f1").unwrap().is_none());
+        let out = h.ns_log_lands();
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::Errno(Code::ReadOnly)),
+            "{out:?}"
+        );
     }
 
     /// Under a stealable (placed) generation nobody refuses for good: a
@@ -97217,13 +97310,15 @@ mod route_fence_executor {
         h.core.cfg.holder_runs_inbox_ever = true;
         h.hold(5, None);
         let out = forward_direct(&mut h, d1, 2, 1, 1, (0, 0, true));
+        assert_eq!(outcome_to(&out, 2), None, "waits for the log: {out:?}");
+        assert!(completed_in(&h, 7, 2, 1));
+        assert!(refusals_of(&h, 7, 2, 1).is_empty());
+        assert_eq!(h.core.stats.holder_inbox_refusals, 0);
+        let out = h.ns_log_lands();
         assert!(
             matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
             "{out:?}"
         );
-        assert!(completed_in(&h, 7, 2, 1));
-        assert!(refusals_of(&h, 7, 2, 1).is_empty());
-        assert_eq!(h.core.stats.holder_inbox_refusals, 0);
     }
 }
 
@@ -98151,6 +98246,10 @@ mod route_fence_root {
             a.hold(5, None);
             let out = ex::forward_direct(&mut a, a_d1, 2, 1, 1, (0, 0, true));
             let a_ran = ex::completed_in(&a, 7, 2, 1);
+            let a_refusals = ex::refusals_of(&a, 7, 2, 1);
+            // (The answer to another node waits for the log, ADR-87.)
+            let mut out = out;
+            out.extend(a.ns_log_lands());
             let a_answer = outcome_to(&out, 2);
             // The successor: the same rid, inbox-ever, untouched.
             let (mut b, d1, _gen) = sticky_root();
@@ -98167,7 +98266,7 @@ mod route_fence_root {
             } else {
                 assert!(!a_ran, "node 3 ran what node 1 then refused");
                 assert_eq!(a_answer, Some(MutateOutcome::Errno(Code::ReadOnly)));
-                assert_eq!(ex::refusals_of(&a, 7, 2, 1), vec![Code::ReadOnly]);
+                assert_eq!(a_refusals, vec![Code::ReadOnly]);
             }
         }
     }
@@ -102239,7 +102338,7 @@ mod root_own_sticky {
         let d = own_grant_of(&h, dirs[0]).expect("granted");
         archive_and_step(&mut h);
         let op = create_in(&h, dirs[0], "ie");
-        let out = h.step(Event::Peer {
+        let mut out = h.step(Event::Peer {
             from: 2,
             msg: PeerMsg::MutateRequest {
                 req: OpId(600),
@@ -102260,6 +102359,8 @@ mod root_own_sticky {
                 echo: None,
             },
         });
+        // (The refusal's answer to another node waits for the log, ADR-87.)
+        out.extend(h.ns_log_lands());
         assert_eq!(
             outcome_to(&out, 2),
             Some(MutateOutcome::Errno(Code::ReadOnly)),
@@ -102441,8 +102542,10 @@ mod root_own_sticky {
         );
         assert_eq!(h.meta.journal_tip().unwrap(), tip, "journaled");
         assert_eq!(h.core.stats.deleg_fenced_forwards, 1);
-        // Routed by the grant, the same forward runs in the stream.
-        let out = forward_into(&mut h, dirs[0], 2, d.gen, false);
+        // Routed by the grant, the same forward runs in the stream (its
+        // answer to another node waits for the log, ADR-87).
+        let mut out = forward_into(&mut h, dirs[0], 2, d.gen, false);
+        out.extend(h.ns_log_lands());
         assert!(
             matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
             "{out:?}"
@@ -103374,7 +103477,7 @@ mod root_own_sticky {
         .unwrap();
         let now = h.now;
         h.core
-            .lock_on_generation_ended(Now::same(now.0), gen, &h.meta);
+            .lock_on_generation_ended(Now::same(now.0), gen, false, &h.meta);
         let after = renew(&mut h, 81);
         assert!(
             matches!(
@@ -109634,8 +109737,10 @@ mod echo_holes {
     /// Runs the requester's op `seq` (a create in `/d1`) to the answer its
     /// application is told. Every send to the holder is held in flight
     /// (returned in send order, never delivered here); the root redirects the
-    /// first send it gets to the holder (with generation 7) and answers every
-    /// later one `HolderUnreachable` (it cannot reach the holder either).
+    /// first send it gets to the holder (with generation 7) and says nothing
+    /// to any later one (it is cut from the requester too: under ADR-87 a
+    /// root that answers `HolderUnreachable` is heard, and the requester
+    /// holds the op for the holder's answer).
     pub(super) fn run_cut_from_holder(
         r: &mut Harness,
         d1: Ino,
@@ -109688,20 +109793,15 @@ mod echo_holes {
                     if to != 1 {
                         continue;
                     }
-                    let answer = if redirected {
-                        root_answer(
-                            *req,
-                            MutateOutcome::HolderUnreachable {
-                                gen: 7,
-                                retry_ms: 100,
-                            },
-                            0,
-                        )
-                    } else {
-                        redirected = true;
-                        root_answer(*req, MutateOutcome::NotHolder { holder: 3 }, 7)
-                    };
-                    queue.push_back(r.step(answer));
+                    if redirected {
+                        continue;
+                    }
+                    redirected = true;
+                    queue.push_back(r.step(root_answer(
+                        *req,
+                        MutateOutcome::NotHolder { holder: 3 },
+                        7,
+                    )));
                 }
             }
             if told.is_some() {
@@ -109900,7 +110000,18 @@ mod echo_holes {
         then: (MutateOutcome, u64),
         accept_at: u64,
     ) -> (Option<(ClientReply, u64)>, u64) {
+        run_hold_as(ack_s3, false, then, accept_at)
+    }
+
+    /// [`run_hold`] with ADR-87's negative control `ns_remote_final` as given.
+    fn run_hold_as(
+        ack_s3: bool,
+        remote_final: bool,
+        then: (MutateOutcome, u64),
+        accept_at: u64,
+    ) -> (Option<(ClientReply, u64)>, u64) {
         let (mut r, d1, a, w) = s3hold_requester(ack_s3);
+        r.core.cfg.ns_remote_final = remote_final;
         let mut rig = Rig::start(&mut r, d1, 1, false);
         let settling = a - w + 500;
         let mut root = move |at: u64| {
@@ -109935,11 +110046,30 @@ mod echo_holes {
         assert_eq!(held, 1, "the hold was not counted once");
     }
 
-    /// s3hold control: without `ack=s3` the same root answers end the op in
-    /// doubt at the window (the holder may answer without the archive).
+    /// ADR-87: the same without `ack=s3`: a holder's answer to another node
+    /// waits for the archive in both modes, so the requester holds for a root
+    /// that is alive and has not decided.
     #[test]
-    fn without_ack_s3_a_holder_unreachable_root_ends_the_op_in_doubt_at_the_window() {
+    fn without_ack_s3_a_holder_unreachable_root_does_not_end_the_op_in_doubt() {
         let (told, held) = run_hold(false, unreachable_outcome(), 300_000);
+        assert!(
+            matches!(
+                told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 300_000
+            ),
+            "the requester was told {told:?}"
+        );
+        assert_eq!(held, 1, "the hold was not counted once");
+    }
+
+    /// s3hold control, with ADR-87's negative control `ns_remote_final` (a
+    /// holder answers another node from its own journal, as before): without
+    /// `ack=s3` the same root answers end the op in doubt at the window (the
+    /// holder may answer without the archive).
+    #[test]
+    fn with_the_remote_final_control_a_holder_unreachable_root_ends_the_op_in_doubt_at_the_window()
+    {
+        let (told, held) = run_hold_as(false, true, unreachable_outcome(), 300_000);
         assert!(
             matches!(told, Some((ClientReply::InDoubt, at)) if at < 300_000),
             "the requester was told {told:?}"
@@ -110519,7 +110649,7 @@ mod echo_holes {
 /// clock; every test here turns the harness's minted echo off and builds the
 /// echo it means.
 mod echo_holder {
-    use super::route_fence_executor::{advance_to, designee, root_renews};
+    use super::route_fence_executor::{advance_to, designee, root_renews, root_renews_again};
     use super::*;
     use crate::event::{Echo, Stamp};
     use constellation_meta::{Position, StaleWhy};
@@ -110584,14 +110714,40 @@ mod echo_holder {
         }
     }
 
+    /// The holder's renewals keep coming (ADR-87 applies the renewal window
+    /// under `ack=local` too, and these tests are about the echo alone): the
+    /// one its root last answered was sent now.
+    fn renewed_now(h: &mut Harness) {
+        let honour = h.honour();
+        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = honour;
+    }
+
+    /// A forward of node 2 to the renewed holder; its answer waits for the
+    /// log (ADR-87), which lands.
     fn forward(
         h: &mut Harness,
         d1: constellation_fs_core::Ino,
         seq: u64,
         echo: Option<Echo>,
     ) -> Vec<Action> {
+        renewed_now(h);
+        forward_as_is(h, d1, seq, echo)
+    }
+
+    /// [`forward`] to the holder as its renewals stand.
+    fn forward_as_is(
+        h: &mut Harness,
+        d1: constellation_fs_core::Ino,
+        seq: u64,
+        echo: Option<Echo>,
+    ) -> Vec<Action> {
         let ev = request(h, d1, (2, seq, seq), false, echo, Position::ZERO);
-        h.step(ev)
+        let mut out = h.step(ev);
+        // (A step, so that the reply that leaves is stamped as the core's
+        // step stamps it.)
+        h.ns_log_carries();
+        out.extend(poke(h));
+        out
     }
 
     fn outcome_to_2(out: &[Action]) -> Option<MutateOutcome> {
@@ -110802,7 +110958,8 @@ mod echo_holder {
     fn a_settle_and_an_own_op_need_no_echo() {
         let (mut h, d1) = holder();
         let ev = request(&mut h, d1, (2, 1, 1), true, None, Position::ZERO);
-        let out = h.step(ev);
+        let mut out = h.step(ev);
+        out.extend(h.ns_log_lands());
         let outcome = outcome_to_2(&out);
         assert!(
             matches!(&outcome, Some(o) if !matches!(o, MutateOutcome::Stale { .. })),
@@ -110869,13 +111026,15 @@ mod echo_holder {
         // The first is released at once, inside its bound.
         let rid2 = h.core.dl.mine[&7].parked[1].rid;
         h.core.dl.mine.get_mut(&7).unwrap().parked[0].deps = Position::ZERO;
-        let out = poke(&mut h);
+        let mut out = poke(&mut h);
+        out.extend(h.ns_log_lands());
         assert!(is_accepted(&out), "{out:?}");
         assert!(ran(&h, 1));
         // A suspend carries the honour clock past the second's bound.
         let wait_before = h.clk().wait;
         h.step_wall((w + 1) as i64);
         assert_eq!(h.clk().wait, wait_before);
+        renewed_now(&mut h);
         h.core.dl.mine.get_mut(&7).unwrap().parked[0].deps = Position::ZERO;
         let out = poke(&mut h);
         assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
@@ -110999,39 +111158,46 @@ mod echo_holder {
         assert_eq!(h.core.stats.echo_challenged, 1);
     }
 
-    /// M2: under `ack=s3` a non-stealable holder's answer waits for the
-    /// archive, which needs the root, so the renewal window stays a second
-    /// condition: a valid echo with no renewal answered inside the window is
-    /// answered `Stale { Expired }`, and one inside it runs. Fails if the echo
-    /// alone decides.
+    /// M2, ADR-87: a non-stealable holder's answer to another node waits for
+    /// the archive, which needs the root, so the renewal window stays a
+    /// second condition in both modes: a valid echo with no renewal answered
+    /// inside the window is answered `AwaitingArchive`, and one inside it
+    /// runs. Fails if the echo alone decides.
     #[test]
-    fn under_ack_s3_a_valid_echo_needs_a_renewal_inside_the_window_too() {
-        let (mut h, d1) = designee();
-        h.echo_off();
-        h.core.cfg.ack_s3 = true;
-        let fresh = h.core.dl_t().ns_forward_fresh;
-        root_renews(&mut h);
-        let sent = h.core.dl.mine[&7].answered_sent;
-        let w = budget(&h);
-        advance_to(&mut h, sent.plus(fresh - 1));
-        let echo = Some(h.echo_now(w));
-        let out = forward(&mut h, d1, 1, echo);
-        assert_eq!(h.core.dl.mine[&7].executed, 1, "{out:?}");
-        assert!(ran(&h, 1));
-        advance_to(&mut h, sent.plus(fresh));
-        let echo = Some(h.echo_now(w));
-        let out = forward(&mut h, d1, 2, echo);
-        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
-        assert!(!ran(&h, 2));
-        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
-        assert_eq!(h.core.stats.echo_expired, 0);
-        // Without `ack=s3` the same unrenewed holder runs it on the echo
-        // alone, which is the availability the echo gives back.
-        h.core.cfg.ack_s3 = false;
-        let echo = Some(h.echo_now(w));
-        let out = forward(&mut h, d1, 2, echo);
-        assert!(is_accepted(&out), "{out:?}");
-        assert_eq!(h.core.stats.echo_ran_unrenewed, 1);
+    fn a_valid_echo_needs_a_renewal_inside_the_window_too() {
+        for ack_s3 in [true, false] {
+            let (mut h, d1) = designee();
+            h.echo_off();
+            h.core.cfg.ack_s3 = ack_s3;
+            let fresh = h.core.dl_t().ns_forward_fresh;
+            root_renews(&mut h);
+            let sent = h.core.dl.mine[&7].answered_sent;
+            let w = budget(&h);
+            advance_to(&mut h, sent.plus(fresh - 1));
+            let echo = Some(h.echo_now(w));
+            let out = forward_as_is(&mut h, d1, 1, echo);
+            assert_eq!(h.core.dl.mine[&7].executed, 1, "{ack_s3}: {out:?}");
+            assert!(ran(&h, 1));
+            advance_to(&mut h, sent.plus(fresh));
+            let echo = Some(h.echo_now(w));
+            let out = forward_as_is(&mut h, d1, 2, echo);
+            assert_eq!(
+                outcome_to_2(&out),
+                Some(MutateOutcome::AwaitingArchive {
+                    gen: 7,
+                    retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
+                }),
+                "{ack_s3}: {out:?}"
+            );
+            assert!(!ran(&h, 2));
+            assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
+            assert_eq!(h.core.stats.echo_expired, 0);
+            // A renewal answered now: the resend runs.
+            root_renews_again(&mut h);
+            let echo = Some(h.echo_now(w));
+            let out = forward_as_is(&mut h, d1, 2, echo);
+            assert!(is_accepted(&out), "{ack_s3}: {out:?}");
+        }
     }
 
     /// M7: the bound is judged on a reading taken right before the run, not on

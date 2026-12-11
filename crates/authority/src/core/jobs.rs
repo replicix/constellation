@@ -24,7 +24,7 @@ use crate::ids::{Epoch, NodeId, Now, OpId, Seq, WaitMs};
 use crate::replica::{GateFact, Replica};
 use crate::segment;
 use constellation_fs_core::Ino;
-use constellation_meta::{JournalPos, LogRecord};
+use constellation_meta::{CompletedOutcome, FwdKind, JournalPos, LogRecord, Rid};
 use replicix_objcas::{AckPolicy, Lease, LeaseTag};
 use std::collections::BTreeSet;
 
@@ -93,22 +93,98 @@ const TAIL_DIVERGED_LOG_EVERY_MS: i64 = 60_000;
 /// journaled before it asked is in the log. So it waits for exactly
 /// that, and is answered as soon as the segment that carries its last
 /// row lands, mid-round, whatever was journaled since.
+///
+/// ADR-87: a `forwarded` barrier (`--fsync-mode s3`, every `Durable` fsync)
+/// also waits, in a second phase, until the outcome of every write another
+/// sequencer answered this node for is in the log this node applied, as
+/// acknowledged.
 #[derive(Debug)]
 pub(crate) struct BarrierWait {
     op: OpId,
     upto: u64,
     /// Rounds begun since it was admitted.
     rounds: u32,
+    /// The inode the caller syncs: an unreported divergence of a write to it
+    /// fails the barrier (`Replica::take_fwd_diverged`).
+    ino: Option<Ino>,
+    /// `Control::Barrier::forwarded`.
+    forwarded: bool,
+    /// The writes the second phase waits for, fixed at admission (a write
+    /// acknowledged later is not this caller's), or when the read that
+    /// takes them first succeeds ([`Self::fwd_pending_read`]).
+    fwd: Vec<(Rid, FwdKind)>,
+    /// Reading `fwd` failed at admission: retried at each round's end,
+    /// within the rounds the first phase has.
+    fwd_pending_read: bool,
+    phase: BarrierPhase,
+}
+
+/// What a [`BarrierWait`] is waiting for (ADR-87, 2.4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarrierPhase {
+    /// This node's own journal rows are shipped: main's rule, with its
+    /// failures (`can_ship`, the round bound, a deposition).
+    Journal,
+    /// The outcomes of `fwd` are in the log. Never failed by `can_ship`, the
+    /// round count or a deposition: it waits as long as the sequencers of its
+    /// rids cannot get them into the bucket, or this node cannot tail.
+    Forwarded,
 }
 
 impl BarrierWait {
-    pub(crate) fn new(op: OpId, upto: u64) -> BarrierWait {
+    pub(crate) fn new(op: OpId, upto: u64, ino: Option<Ino>, forwarded: bool) -> BarrierWait {
         BarrierWait {
             op,
             upto,
             rounds: 0,
+            ino,
+            forwarded,
+            fwd: Vec::new(),
+            fwd_pending_read: false,
+            phase: BarrierPhase::Journal,
         }
     }
+
+    /// Sets the writes it waits for from the read made at admission.
+    pub(crate) fn admit_fwd(&mut self, read: Result<Vec<(Rid, FwdKind)>, String>) {
+        match read {
+            Ok(fwd) => self.fwd = fwd,
+            Err(error) => {
+                tracing::warn!(
+                    op = ?self.op,
+                    %error,
+                    "a forwarded barrier could not read the writes it waits for; retried at each round's end"
+                );
+                self.fwd_pending_read = true;
+            }
+        }
+    }
+}
+
+/// What judging a barrier came to.
+enum BarrierStep {
+    Done,
+    Fail(String),
+    Wait,
+}
+
+/// ADR-87 (2.4.5): the engine classifies a barrier failure by these prefixes
+/// before the generic text classifier: T1 is transient, P1 permanent.
+pub const BARRIER_FWD_UNREADABLE: &str = "barrier: cannot read this node's forwarded writes yet";
+/// See [`BARRIER_FWD_UNREADABLE`].
+pub const BARRIER_FWD_LOST: &str =
+    "barrier: a forwarded write acknowledged to this node did not reach the bucket as acknowledged";
+
+/// What a divergence record says: `fwd_diverged` stores the rid only, and a
+/// replay that was refused without a conflict copy (`try_copy` failed) is
+/// recorded like one that made it.
+const FWD_DIVERGED: &str = "refused or conflict copy";
+
+fn barrier_fwd_lost(rid: Rid, what: &str) -> String {
+    format!(
+        "{BARRIER_FWD_LOST} (rid {}.{}.{}: {what})",
+        rid.node, rid.incarnation, rid.seq
+    )
 }
 
 /// A request for the slot.
@@ -1020,6 +1096,7 @@ impl Core {
         if n > 0 {
             self.stats.segments_applied += n as u64;
             self.answer_awaiting_log(now, replica, out);
+            self.answer_forwarded_barriers(replica, out);
         }
         Ok(n >= width && n > 0 && (last_new || !round))
     }
@@ -2919,7 +2996,7 @@ impl Core {
         // This round takes the journal the waiting forward depends on.
         self.ship_for_forward = false;
         for barrier in &mut self.barriers {
-            barrier.rounds += 1;
+            barrier.rounds = barrier.rounds.saturating_add(1);
         }
         tracing::trace!(node = self.cfg.node_id, poll_triggered, "round begins");
         self.job = Some(Job {
@@ -2970,7 +3047,7 @@ impl Core {
             ino: None,
             round: true,
             complete: !self.round_waiters.is_empty()
-                || !self.barriers.is_empty()
+                || self.journal_barrier_waiting()
                 || self.publish_forced,
         });
     }
@@ -4210,6 +4287,10 @@ impl Core {
         }
         let backlog_left = !replica.journal_is_empty().unwrap_or(true);
         let productive = self.nudged
+            || self
+                .barriers
+                .iter()
+                .any(|b| b.phase == BarrierPhase::Forwarded)
             || self.ship.head_seq != head_before
             || backlog_left
             || !poll_triggered
@@ -4249,7 +4330,7 @@ impl Core {
             out.push(Action::ControlDone { op, result });
         }
         self.finish_barriers(now, failed.as_deref(), replica, out);
-        if !self.round_waiters.is_empty() || !self.barriers.is_empty() {
+        if !self.round_waiters.is_empty() || self.journal_barrier_waiting() {
             self.nudged = true;
         }
         out.push(Action::RoundDone { failed });
@@ -4298,8 +4379,17 @@ impl Core {
     /// This node was deposed: fail every waiting barrier now, before the
     /// recovery round strands its rows (which would empty the journal
     /// without shipping them — [`Self::barrier_shipped`]).
+    ///
+    /// Not a barrier in its second phase (ADR-87): its own journal rows were
+    /// shipped before it got there, and what it waits for is the log's
+    /// outcome of writes other sequencers answered; a deposition strands
+    /// none of that (the stranded shadows are judged by their replays).
     pub(crate) fn fail_barriers(&mut self, out: &mut Vec<Action>) {
-        for barrier in std::mem::take(&mut self.barriers) {
+        let (second, first): (Vec<_>, Vec<_>) = std::mem::take(&mut self.barriers)
+            .into_iter()
+            .partition(|b| b.phase == BarrierPhase::Forwarded);
+        self.barriers = second;
+        for barrier in first {
             out.push(Action::ControlDone {
                 op: barrier.op,
                 result: Err(Self::barrier_refused_deposed()),
@@ -4307,22 +4397,234 @@ impl Core {
         }
     }
 
+    /// ADR-87: the caller of barrier `op` stopped waiting.
+    pub(crate) fn cancel_barrier(&mut self, op: OpId) {
+        self.barriers.retain(|b| b.op != op);
+    }
+
+    /// Whether a barrier still waits for this node's own journal: what makes
+    /// a round run again at once and upload completely. A barrier in its
+    /// second phase waits for the log, which neither speeds up.
+    pub(super) fn journal_barrier_waiting(&self) -> bool {
+        self.barriers
+            .iter()
+            .any(|b| b.phase == BarrierPhase::Journal)
+    }
+
     /// A segment landed: answer every barrier whose rows have now all
     /// shipped, without waiting for the round to end (a busy holder's
-    /// round ships for as long as its clients write).
+    /// round ships for as long as its clients write). A barrier in its
+    /// second phase is judged here too: the root, or a node that executed
+    /// or replayed the rid itself, completes it by shipping.
     fn answer_shipped_barriers(&mut self, replica: &dyn Replica, out: &mut Vec<Action>) {
+        self.answer_barriers(replica, true, out);
+    }
+
+    /// ADR-87: a log segment was applied: the barriers in their second phase
+    /// are judged by what it carried.
+    pub(super) fn answer_forwarded_barriers(
+        &mut self,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        self.answer_barriers(replica, false, out);
+    }
+
+    fn answer_barriers(&mut self, replica: &dyn Replica, journal: bool, out: &mut Vec<Action>) {
         if self.barriers.is_empty() {
             return;
         }
         let barriers = std::mem::take(&mut self.barriers);
-        for barrier in barriers {
-            if self.barrier_shipped(&barrier, replica) {
-                out.push(Action::ControlDone {
+        for mut barrier in barriers {
+            let step = match barrier.phase {
+                BarrierPhase::Forwarded => self.judge_forwarded(&mut barrier, replica),
+                BarrierPhase::Journal if journal && self.barrier_shipped(&barrier, replica) => {
+                    self.leave_journal_phase(&mut barrier, replica)
+                }
+                BarrierPhase::Journal => BarrierStep::Wait,
+            };
+            match step {
+                BarrierStep::Done => out.push(Action::ControlDone {
                     op: barrier.op,
                     result: Ok(ControlOk::Done),
-                });
-            } else {
-                self.barriers.push(barrier);
+                }),
+                BarrierStep::Fail(error) => out.push(Action::ControlDone {
+                    op: barrier.op,
+                    result: Err(error),
+                }),
+                BarrierStep::Wait => self.barriers.push(barrier),
+            }
+        }
+    }
+
+    /// The first phase is over (this node's rows are in the log): a barrier
+    /// that does not wait for forwarded writes is done; the others go on to
+    /// the second phase, reading the writes they wait for first if the read
+    /// at admission failed. That read is retried within the rounds the
+    /// first phase has (`BARRIER_ROUNDS`), then fails transiently: never
+    /// `Ok` for writes it could not name.
+    fn leave_journal_phase(
+        &mut self,
+        barrier: &mut BarrierWait,
+        replica: &dyn Replica,
+    ) -> BarrierStep {
+        if !barrier.forwarded {
+            return BarrierStep::Done;
+        }
+        if barrier.fwd_pending_read {
+            match replica.forwarded_awaiting_log() {
+                Ok(fwd) => {
+                    barrier.fwd = fwd;
+                    barrier.fwd_pending_read = false;
+                }
+                Err(error) => {
+                    return if barrier.rounds >= BARRIER_ROUNDS {
+                        BarrierStep::Fail(format!("{BARRIER_FWD_UNREADABLE}: {error}"))
+                    } else {
+                        BarrierStep::Wait
+                    };
+                }
+            }
+        }
+        if !barrier.fwd.is_empty() {
+            self.stats.barriers_forwarded_waited += 1;
+        }
+        barrier.phase = BarrierPhase::Forwarded;
+        self.judge_forwarded(barrier, replica)
+    }
+
+    /// Whether journal seq `pos` of this node, the position its `completed`
+    /// row carries, is in the bucket (2.4.3): 0 is the log's own row; any
+    /// other is a seq this node journaled or appended, which says nothing
+    /// until it is positively shipped. Absence from the journal is never
+    /// evidence (a deposition removes rows without shipping them), and a
+    /// read error is "not yet".
+    ///
+    /// Counting a position absent from the journal as shipped would add
+    /// nothing today: a row's journal entry and its `completed` row are one
+    /// KV transaction, a power loss drops a prefix of the WAL and so loses
+    /// both (`Meta::drop_losing_unsynced_for_tests`), and the deposition
+    /// strand removes both. A `completed` row without its journal row, which
+    /// the shortcut would misjudge, therefore does not arise. The
+    /// `lease.lost` guard (spec 2.4.3) is not equivalent to anything else: a
+    /// deposed node judges nothing by its shipped marker, only by the log's
+    /// own row (position 0).
+    fn forwarded_in_bucket(&self, pos: u64, replica: &dyn Replica) -> bool {
+        if pos == 0 {
+            return true;
+        }
+        if self.lease.lost {
+            return false;
+        }
+        replica
+            .journal_acked_seq()
+            .is_ok_and(|shipped| self.archive_covers(pos, shipped))
+    }
+
+    /// ADR-87 (2.4.3): the second phase's judgement, per rid, of `barrier`.
+    ///
+    /// A rid judged done in the bucket is dropped from `barrier.fwd` and is
+    /// never read again: its `completed` row is only retained for a window
+    /// (`prune_completed`), so a barrier that re-judged it could wedge on a
+    /// row pruned while a slower rid was still open. The barrier is done
+    /// when `fwd` is empty (and the inode check passes). A rid whose
+    /// outcome is a failure fails the barrier at once.
+    fn judge_forwarded(&self, barrier: &mut BarrierWait, replica: &dyn Replica) -> BarrierStep {
+        let rids: Vec<Rid> = barrier.fwd.iter().map(|(rid, _)| *rid).collect();
+        // A replay of an acknowledged write that settled refused or as a
+        // conflict copy: reported once.
+        match replica.take_fwd_diverged(None, &rids) {
+            Ok(Some(rid)) => return BarrierStep::Fail(barrier_fwd_lost(rid, FWD_DIVERGED)),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(op = ?barrier.op, %error, "a forwarded barrier could not read the divergences; not yet");
+                return BarrierStep::Wait;
+            }
+        }
+        // Read once, only if a hint is still open: the hint's presence is
+        // what says the log has not reached it.
+        let mut live: Option<Option<Vec<(Rid, FwdKind)>>> = None;
+        let mut open = Vec::with_capacity(barrier.fwd.len());
+        for (rid, kind) in std::mem::take(&mut barrier.fwd) {
+            let entry = match replica.completed_entry(rid) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(op = ?barrier.op, ?rid, %error, "a forwarded barrier could not read a write's outcome; not yet");
+                    open.push((rid, kind));
+                    continue;
+                }
+            };
+            let Some((outcome, pos)) = entry else {
+                // A hint retired at its position (the log reached what the
+                // refusal was read from) is judged: nothing is left to wait
+                // for. Any other rid, or a hint that cannot be read, is not
+                // yet.
+                if kind == FwdKind::Hint {
+                    let still = live.get_or_insert_with(|| replica.forwarded_awaiting_log().ok());
+                    if still
+                        .as_ref()
+                        .is_none_or(|still| still.contains(&(rid, kind)))
+                    {
+                        open.push((rid, kind));
+                    }
+                } else {
+                    open.push((rid, kind));
+                }
+                continue;
+            };
+            let in_bucket = self.forwarded_in_bucket(pos, replica);
+            match (kind, outcome) {
+                (
+                    FwdKind::Shadow | FwdKind::StreamedOwn | FwdKind::Replay { .. },
+                    CompletedOutcome::Executed { .. },
+                )
+                | (FwdKind::Hint, CompletedOutcome::Refused { .. }) => {
+                    if !in_bucket {
+                        open.push((rid, kind));
+                    }
+                }
+                // The replay forgets this refusal as satisfied
+                // (`replay::refusal_is_satisfied`), so it noted no
+                // divergence: the write's effect holds.
+                (FwdKind::Replay { forgives }, CompletedOutcome::Refused { code })
+                    if forgives == Some(code) =>
+                {
+                    if !in_bucket {
+                        open.push((rid, kind));
+                    }
+                }
+                (
+                    FwdKind::Shadow | FwdKind::StreamedOwn | FwdKind::Replay { .. },
+                    CompletedOutcome::Refused { .. },
+                ) => {
+                    if in_bucket {
+                        return BarrierStep::Fail(barrier_fwd_lost(rid, "refused"));
+                    }
+                    open.push((rid, kind));
+                }
+                (FwdKind::Hint, CompletedOutcome::Executed { .. }) => {
+                    if in_bucket {
+                        return BarrierStep::Fail(barrier_fwd_lost(rid, "executed for a hint"));
+                    }
+                    open.push((rid, kind));
+                }
+            }
+        }
+        barrier.fwd = open;
+        if !barrier.fwd.is_empty() {
+            return BarrierStep::Wait;
+        }
+        // The divergences of writes to the inode the caller syncs, whose
+        // replay settled before this barrier was admitted.
+        let Some(ino) = barrier.ino else {
+            return BarrierStep::Done;
+        };
+        match replica.take_fwd_diverged(Some(ino), &[]) {
+            Ok(Some(rid)) => BarrierStep::Fail(barrier_fwd_lost(rid, FWD_DIVERGED)),
+            Ok(None) => BarrierStep::Done,
+            Err(error) => {
+                tracing::warn!(op = ?barrier.op, %error, "a forwarded barrier could not read the divergences; not yet");
+                BarrierStep::Wait
             }
         }
     }
@@ -4344,45 +4646,75 @@ impl Core {
         }
         let can_ship = self.lease.journal_ship_epoch(now, &self.cfg).is_some();
         let barriers = std::mem::take(&mut self.barriers);
-        for barrier in barriers {
-            let result = if self.barrier_shipped(&barrier, replica) {
-                Ok(ControlOk::Done)
-            } else if let Some(error) = failed {
-                Err(error.to_string())
-            } else if !can_ship {
-                Err(format!(
-                    "journal not shipped through position {}: {}",
-                    barrier.upto,
-                    if self.lease.lost {
-                        "this node was deposed and is recovering"
-                    } else if self.own_replays_unsettled(replica) {
-                        "this node's stranded ops are still being replayed to the holder"
-                    } else if self.lease.held.is_some() {
-                        "this node's write lease is not usable yet (a takeover gate or an expiry)"
-                    } else {
-                        "this node does not hold the write lease"
+        for mut barrier in barriers {
+            let step = match barrier.phase {
+                BarrierPhase::Forwarded => Some(self.judge_forwarded(&mut barrier, replica)),
+                BarrierPhase::Journal if self.barrier_shipped(&barrier, replica) => {
+                    Some(self.leave_journal_phase(&mut barrier, replica))
+                }
+                BarrierPhase::Journal => None,
+            };
+            let result = match step {
+                Some(BarrierStep::Done) => Ok(ControlOk::Done),
+                Some(BarrierStep::Fail(error)) => Err(error),
+                Some(BarrierStep::Wait) => {
+                    self.barriers.push(barrier);
+                    continue;
+                }
+                None => match self.unshipped_barrier_result(&barrier, failed, can_ship, replica) {
+                    Some(result) => Err(result),
+                    None => {
+                        self.barriers.push(barrier);
+                        continue;
                     }
-                ))
-            } else if barrier.rounds < BARRIER_ROUNDS {
-                self.barriers.push(barrier);
-                continue;
-            } else if self.own_replays_unsettled(replica) {
-                Err(format!(
-                    "journal not shipped through position {} after {} sync rounds: \
-                     this node's stranded ops are still being replayed",
-                    barrier.upto, barrier.rounds
-                ))
-            } else {
-                Err(format!(
-                    "journal not shipped through position {} after {} sync rounds \
-                     (held back behind a chunk that cannot be uploaded)",
-                    barrier.upto, barrier.rounds
-                ))
+                },
             };
             out.push(Action::ControlDone {
                 op: barrier.op,
                 result,
             });
+        }
+    }
+
+    /// Main's failures of a barrier whose rows are not all shipped when a
+    /// round ends; `None`: it waits for the next round.
+    fn unshipped_barrier_result(
+        &self,
+        barrier: &BarrierWait,
+        failed: Option<&str>,
+        can_ship: bool,
+        replica: &dyn Replica,
+    ) -> Option<String> {
+        if let Some(error) = failed {
+            Some(error.to_string())
+        } else if !can_ship {
+            Some(format!(
+                "journal not shipped through position {}: {}",
+                barrier.upto,
+                if self.lease.lost {
+                    "this node was deposed and is recovering"
+                } else if self.own_replays_unsettled(replica) {
+                    "this node's stranded ops are still being replayed to the holder"
+                } else if self.lease.held.is_some() {
+                    "this node's write lease is not usable yet (a takeover gate or an expiry)"
+                } else {
+                    "this node does not hold the write lease"
+                }
+            ))
+        } else if barrier.rounds < BARRIER_ROUNDS {
+            None
+        } else if self.own_replays_unsettled(replica) {
+            Some(format!(
+                "journal not shipped through position {} after {} sync rounds: \
+                 this node's stranded ops are still being replayed",
+                barrier.upto, barrier.rounds
+            ))
+        } else {
+            Some(format!(
+                "journal not shipped through position {} after {} sync rounds \
+                 (held back behind a chunk that cannot be uploaded)",
+                barrier.upto, barrier.rounds
+            ))
         }
     }
 
@@ -7284,7 +7616,7 @@ impl Core {
         }
     }
 
-    /// Take an offered transfer of the epoch hold (FX-5, rules T1 to T6; T1
+    /// Take an offered transfer of the epoch hold (FX-5, rules T1 to T7; T1
     /// is the caller's). A first answer and a re-offer alike: the guard is
     /// the same, because it decides on the records, not on who sent what. A
     /// refusal ends the acquisition; the giver's record re-offers later.
@@ -7343,6 +7675,13 @@ impl Core {
             refuse(self, out, |s| s.epoch_hold_offers_refused_record += 1);
             return;
         }
+        // T7 (ADR-87): never under `ack=s3`: the offered hold would answer
+        // from the group's copy. Refused before any record is written; the
+        // giver's record stays `Given`, and this node ignores its nudges.
+        if self.epoch_hold_refused_under_s3(self.epoch_hold_epoch_for(0)) {
+            refuse(self, out, |_| {});
+            return;
+        }
         // The hold's epoch is the one this node's flush will ship under
         // (`epoch_hold_epoch_for`): the carried lease's for the carrier, the
         // next for anyone else, so what it journals and captures under the
@@ -7371,7 +7710,10 @@ impl Core {
         // like a takeover (no marker: nothing ships). Plan 30 §M10: the
         // predecessor hands over only with an empty journal
         // (`give_epoch_hold`).
-        self.adopt_epoch_hold_in_memory(now, mine, replica);
+        if !self.adopt_epoch_hold_in_memory(now, mine, replica) {
+            refuse(self, out, |_| {});
+            return;
+        }
         self.lease.gate = Some(PendingGate {
             epoch: mine,
             takeover: false,

@@ -692,7 +692,7 @@ impl Deadlines {
             w >= 2 * f + m,
             format!(
                 "the settle window ({w} ms) is below two forward timeouts ({f}) and the margin \
-                 ({m}): the hold of an unsettled op for a non-stealable holder's row (`ack=s3`) \
+                 ({m}): the hold of an unsettled op for a non-stealable holder's row \
                  could end on one lost reply of the root"
             ),
         );

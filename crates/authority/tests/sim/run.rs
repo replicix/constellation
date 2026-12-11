@@ -7238,6 +7238,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             // would otherwise keep the operator, and the seed, waiting for
             // ever.
             let mut retrying_since: BTreeMap<(NodeId, u64), u64> = BTreeMap::new();
+            // The non-stealable generations whose refusal the log recorded.
+            let mut refused_ns: BTreeSet<(NodeId, u64)> = BTreeSet::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 for id in cluster.ids() {
@@ -7317,6 +7319,26 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                                 // rebooted since its grant), and every strict
                                 // member is dead. Any other refusal of this
                                 // kind is the rule misjudging, a failure.
+                                // A sticky or designated stream's holder may be alive
+                                // and cut off, still answering its own clients: the
+                                // refusal is the rule (ADR-87), not a misjudgement.
+                                // The operator forces only once the holder is dead
+                                // or its generation is stopped, and asks again.
+                                let non_stealable = n
+                                    .meta
+                                    .delegation_table()
+                                    .iter()
+                                    .any(|d| d.gen == gen && d.non_stealable());
+                                if non_stealable && !delegate_gone {
+                                    if refused_ns.insert((id, gen)) {
+                                        fault_log.lock().unwrap().push(format!(
+                                            "t={now_ms} node {id}: abandon of a live non-stealable holder \
+                                             refused, as required (generation {gen}, delegate {delegate}): {e}"
+                                        ));
+                                    }
+                                    done.remove(&(id, gen));
+                                    continue;
+                                }
                                 if !(delegate_gone && members_dead) {
                                     operator_failures.lock().unwrap().push(format!(
                                         "t={now_ms} node {id}: abandon --gen {gen} refused while the group \
@@ -7480,10 +7502,29 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                 if gen_waits {
                     break;
                 }
+                // What the oracles recorded before the cap names the cause
+                // when there is one (a retired holder whose grants stayed
+                // live leaves its peers' ops waiting for an archive that
+                // cannot come): the failure carries it, so a control of such
+                // an oracle fails by its own text, not only by the cap.
+                let recorded: Vec<String> = cluster
+                    .leave_violations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .chain(cluster.operator_failures.lock().unwrap().iter())
+                    .chain(operator_failures.lock().unwrap().iter())
+                    .cloned()
+                    .collect();
                 failures.lock().unwrap().push(format!(
                     "a client op was never answered within {client_cap:?} of simulated time; \
-                     waiting: {:?}",
-                    super::node::WAITING.lock().unwrap()
+                     waiting: {:?}{}",
+                    super::node::WAITING.lock().unwrap(),
+                    if recorded.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n  already recorded: {recorded:?}")
+                    }
                 ));
                 break;
             }

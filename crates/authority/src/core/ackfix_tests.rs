@@ -428,6 +428,11 @@ fn u7r_an_epoch_hold_is_not_adopted_under_ack_s3() {
     assert!(!h.core.lease.epoch_held());
     assert_eq!(h.core.stats.epoch_hold_refused_under_s3, 1);
     assert_eq!(h.core.stats.epoch_hold_adopted_under_s3, 0);
+    assert_eq!(
+        h.meta.epoch_hold_record().unwrap(),
+        None,
+        "a record of a hold this node never took"
+    );
     // Without `ack=s3` the same carrier adopts (the test's premise).
     let mut h = Harness::new(1);
     h.core.pr.carried = Some(crate::event::Carrier {
@@ -519,7 +524,7 @@ fn u9_an_abandon_of_a_sticky_stream_is_refused_without_force() {
         "node 3's sticky or designated stream",
         "may be alive and cut off",
         "past the root's cursor",
-        "are in the bucket and are kept",
+        "are in the bucket or on the epoch's group, and are kept",
         "--force",
     ] {
         assert!(text.contains(part), "{part:?} missing from {text}");

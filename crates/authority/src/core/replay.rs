@@ -97,7 +97,7 @@ fn copy_backoff_ms(attempts: u32) -> u64 {
 /// `recovery::refusal_is_satisfied`: removing a name that is already gone
 /// is what the op wanted.
 fn refusal_is_satisfied(op: &MutateOp, code: Code) -> bool {
-    matches!(op, MutateOp::Unlink { .. } | MutateOp::Rmdir { .. }) && code == Code::NotFound
+    op.satisfied_refusal() == Some(code)
 }
 
 /// Whether `op` is a size-only `setattr` (the FUSE truncate path) with a
@@ -1083,6 +1083,15 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // ADR-87: the client of an acknowledged write was told it is
+        // committed; its replay settling refused or as a conflict copy is
+        // what the next `fsync` of the inodes it touched must report. On
+        // record before the refusal is, so a refusal never settles unseen: if
+        // the record cannot be written the entry stays queued and the drain
+        // settles it again.
+        if queued.acked && !self.note_fwd_diverged(queued, replica) {
+            return;
+        }
         let _ = replica.mark_replay_refused(queued.queue_seq, reason.clone());
         tracing::error!(
             node = self.cfg.node_id,
@@ -1093,6 +1102,35 @@ impl Core {
         );
         self.stats.replay_conflicts += 1;
         self.try_copy(now, queued, reason, replica, out);
+    }
+
+    /// Records, per inode the op of the acknowledged replay `queued` touches,
+    /// that it settled differently (`Replica::note_fwd_diverged`). `false`:
+    /// the record could not be written.
+    fn note_fwd_diverged(&mut self, queued: &StrandedOp, replica: &dyn Replica) -> bool {
+        let keys = super::holder::keys_of_op_in(&queued.op, replica);
+        let mut inos: Vec<constellation_fs_core::Ino> = keys
+            .inos
+            .iter()
+            .chain(keys.shared.iter())
+            .copied()
+            .chain(keys.dentries.iter().map(|(parent, _)| *parent))
+            .collect();
+        inos.sort_unstable();
+        inos.dedup();
+        match replica.note_fwd_diverged(queued.rid, &inos) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    rid = ?queued.rid,
+                    %error,
+                    "could not record the divergence of an acknowledged write's replay; \
+                     its refusal is retried"
+                );
+                false
+            }
+        }
     }
 
     /// One attempt, subject to backoff, at a refused replay's conflict

@@ -293,13 +293,21 @@ acknowledgement policy (plan 30 M9, see
 In every case the requester applies the returned records at once, so
 read-your-writes does not wait for shipping. Every answer to a forward
 says it is committed (`MutateReply.committed`), except a non-stealable
-sequencer's (an epoch's hold owner, a designee), and the requester's
+sequencer's answer to its own node's clients (an epoch's hold owner, a
+designee): its answer to another node is given only once the bucket or an
+epoch group holds the row, and is committed. The requester's
 shadow of a committed answer is not speculation: it survives a takeover
 and retires when the log carries the row. A shadow installed for an answer
 not said to be committed is counted (`status.ack.ungated_shadows`).
 
 `--fsync-mode s3` makes `fsync()` wait for the inode's dirty chunks and
-records to reach S3. The default `--fsync-mode local` forces the node's
+records to reach S3, and for every write this node was answered for by
+another sequencer (a sticky or designated holder, a placed delegate, the
+root, its backup group included) to be in the log it applied, as
+acknowledged: `--fsync-mode s3` is `ack=s3` for the calls that use it. A
+forwarded write that was refused or became a conflict copy after it was
+acknowledged fails the fsync with `EIO`. The fsync waits as long as that
+write's sequencer cannot reach the bucket. The default `--fsync-mode local` forces the node's
 own metadata store to disk and nudges the background shipper.
 
 ## Speculation and stranded-op recovery
@@ -332,6 +340,8 @@ always a prefix of the durable log plus speculation it can take back:
   `Completed { rid }`. A hint retires when the applied position reaches
   the floor the holder answered with. A local entry retires when its
   transaction ships. Rows are deleted once nothing older is outstanding.
+  A shadow of a non-stealable holder's answer is installed only from the
+  bucket or an epoch group, so it retires by the next applied segment.
 - **Stranding.** The fencing rule means a holder's epoch can no longer add
   to the log once a segment from a later epoch exists. So applying a
   segment from a later epoch than an outstanding entry's *strands* it: the

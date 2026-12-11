@@ -62,8 +62,8 @@ opt-in.
 | Only distant peers | `Local` | none for the holder's own writes; one S3 commit for a write another node forwards | nothing lost | nothing forwarded lost (it was answered only once in the bucket); the holder's own un-shipped writes come back when it returns, as a replay | lease TTL (60 s default) |
 | A peer within the RTT budget | `Backup` (automatic) | one round trip to the backup | nothing lost | nothing lost | detection + one CAS (≈ 1.5 s in the harness; 2.3–4.7 s from `kill -9` to a new holder on EC2, with one unexplained 60 s first failover on a fresh filesystem; see [RESULTS.md](../../../bench/remote/RESULTS.md#failover-time)) |
 | `fs create --ack-policy s3`, any topology | `S3` | one S3 round trip per group commit | nothing lost | nothing lost | detection + one CAS (needs P2P) |
-| S3 unreachable, a continuation epoch of two or more members | the epoch's hold (a group of the owner and one member) | one LAN round trip more than before plan 46 M1.4 (an answer waits for one member's `StreamAheadAck`); measured 0.25 to 0.44 ms at the median for a serial writer's own ops on four file systems, two nodes (see below) | nothing lost: an answer is given only once a member's store holds the row | nothing lost: the member keeps the rows it acknowledged and the next claimant carries them | as in the epoch: the hold is never deposed except by `leave` (retire); see [Flexible continuation epochs](#flexible-continuation-epochs) |
-| S3 unreachable, an epoch of one member | the epoch's hold, final | none: it answers from its own disk | nothing lost | nothing lost | as above |
+| S3 unreachable, a continuation epoch of two or more members | the epoch's hold (a group of the owner and one member) | one LAN round trip more than before plan 46 M1.4 (an answer waits for one member's `StreamAheadAck`); measured 0.25 to 0.44 ms at the median for a serial writer's own ops on four file systems, two nodes (see below) | nothing lost: an answer is given only once a member's store holds the row (another node's write into a sticky or designated subtree is answered on the same group) | nothing lost: the member keeps the rows it acknowledged and the next claimant carries them | as in the epoch: the hold is never deposed except by `leave` (retire); see [Flexible continuation epochs](#flexible-continuation-epochs) |
+| S3 unreachable, an epoch of one member | the epoch's hold, final | none for its own node's clients; another node's write waits for the hold's end (`AwaitingArchive`) | nothing lost | nothing lost | as above |
 
 There is no `backup` setting: `Backup` is chosen automatically when a
 peer is in budget and the filesystem's policy is not `s3`. "Nothing
@@ -122,10 +122,14 @@ survives before its segment is in the bucket:
 | `Local` | everything short of losing the bucket for a forwarded op (the holder answers it once its segment is in the bucket, plan 43 C2); a holder process crash for its own clients' writes | the holder's *own* clients' unshipped writes, if the holder machine loses power or its kernel crashes (they are lost together with the clients that wrote them) |
 | `Backup` | any failure of the holder (process, kernel, power), any failure of a backup (the holder still has it, and removes the backup by lease CAS), a backup's process crash at any time | writes acknowledged within the OS write-back window if the holder **and every backup** lose power (or their kernels crash) together: a correlated failure, such as one power domain. A backup commits an append before acknowledging it but does not fsync it (an fsync per append would put a disk flush on every acknowledgement, the latency Layer B exists to avoid) |
 | `S3` | everything short of losing the bucket | nothing |
+| `Final` (a sticky holder, a designee, the root's own stream; `ack=local`) | everything for another node's writes (answered from the bucket or an epoch group); a holder process crash for its own clients' writes | the holder's own clients' unshipped writes, if its machine loses power or its kernel crashes (they were answered from the OS buffers) |
+| `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
+| `Final` (a continuation epoch of one member) | as `Final` above for its own clients' writes | another node's writes are not answered until the hold ends |
 
 Plan 30 §3's "nothing lost" for `Backup` is the single-failure
 contract: one machine, whatever happens to it. Use `ack_policy = s3`, or
-`fsync()` with `--fsync-mode s3`, for writes that must survive a
+`fsync()` with `--fsync-mode s3` (which also waits for writes this node
+forwarded), for writes that must survive a
 correlated power loss.
 
 ### Layer A: requesters keep what they were acknowledged
@@ -139,8 +143,11 @@ a replay by rid (see
 [Forwarded mutations](forwarded-mutations.md#speculation-and-stranded-op-recovery)).
 Lone is judged as of the event that answers. A holder with a write-eligible
 peer on the roster, however far, unlinked or unmounted, is not lone: it waits
-for the archive (or for the backup it brings up) and never answers from its
-disk alone (a node that will not be mounted again is retired with `leave`).
+for the archive (or for the backup it brings up) and never answers another
+node from its disk alone; its own clients' writes under its own sticky or
+designated grants are final on its disk ([ADR-54](../../explanation/DECISIONS.md#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell),
+[ADR-55](../../explanation/DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant)),
+the accepted cost of `ack=local` (a node that will not be mounted again is retired with `leave`).
 Read-only nodes do not count. An incomplete roster read means peers unknown,
 which means peers. Lone is also
 judged on a directory taken after the node's own last lapse (a pause, a
@@ -348,8 +355,13 @@ generation of a delegation whose delegate and recorded backup are both gone
 waits the same way, and ends only by a member's tail or by
 `abandon --gen G` on the root (see [Delegations](delegations.md#failures)).
 The same command ends the streams of a sticky or designated holder that is
-gone for good (`abandon --node N`): after the read delegations that holder
-granted are recalled from the other nodes, or waited out
+gone for good (`abandon --node N`). It needs `--force` for such a stream,
+whatever the root heard of the holder: the holder may be alive and cut off,
+still answering its own clients from rows the log does not have, and the
+abandon discards every write it acknowledged to its own clients past the
+root's cursor. Writes it acknowledged to other nodes are in the bucket or on the
+epoch's group, and are kept. Confirm from elsewhere that the node is down for good first. After the read delegations that
+holder granted are recalled from the other nodes, or waited out
 (`read_delegation_ttl_ms` plus the expiry margin), the root ends them at its
 cursor.
 
@@ -995,8 +1007,14 @@ These are older, per-mount knobs that combine with the policies above:
   The file's data is then in the bucket; its latest
   manifest is as durable as the ack policy makes this node's journal.
   `--fsync-mode s3`: `fsync()` also waits until the journal up to the call
-  (the file's records) is in the bucket. It is the per-call form of
-  Layer C.
+  (the file's records) is in the bucket, and every write this node was
+  answered for by another sequencer (a sticky or designated holder, a placed
+  delegate, the root, its backup group included) is in the log it applied,
+  as acknowledged. It is the per-call form of Layer C: `--fsync-mode s3` is
+  `ack=s3` for the calls that use it. A forwarded write that was refused or
+  became a conflict copy after it was acknowledged fails the fsync with
+  `EIO`. The fsync waits as long as that write's sequencer cannot reach the
+  bucket.
 - Before plan 39b the two modes were asymmetric: under `local`, an
   `fsync` only uploaded the chunks of writes it published itself, so
   `open` + `fsync` of a file closed under `back` (a PostgreSQL
@@ -1091,7 +1109,8 @@ the same in every mode:
   there with the chunks only on this node.
 - **`fsync` of a directory** (`fsyncdir`) is the same barrier for its
   entries: their mutations committed, the local store synced, under
-  `--fsync-mode s3` the journal shipped. A directory has no chunks, so
+  `--fsync-mode s3` the journal shipped and the writes forwarded to this
+  directory acknowledged in the log, as for a file. A directory has no chunks, so
   there is nothing to upload; it does not upload its files' chunks either
   (`fsync` each file for that, as on Linux). Before plan 39 it was a
   silent no-op.
@@ -1305,7 +1324,11 @@ holdoff again. Only the send time changed: the
 answer still waits for the member's acknowledgement. The holdoff keeps
 batching everywhere else (backups, subscribers outside the epoch).
 An epoch of one
-member has nobody to wait for: its hold is final and answers at once. The
+member has nobody to wait for: its hold is final for its own node's clients
+and answers them at once. Another node's write waits for the hold's end: the
+owner answers `AwaitingArchive` (nothing ran) or, for a row it journaled,
+`Held`, and the requester keeps asking, without a cap, while it hears it
+([ADR-87](../../explanation/DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)). The
 owner sends a batch no member has acknowledged again after
 `hold_resend_ms` (250 ms). A member that never answers (a partition, a
 stopped process) parks the epoch's answers until the client's settle

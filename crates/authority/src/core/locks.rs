@@ -7725,11 +7725,25 @@ impl Core {
     /// tenure, which an outwait waited out). A grant here of the same node
     /// on the same inode, or a conflicting one, is newer and stays (see
     /// `LockTables::install_if_consistent`).
-    pub(crate) fn lock_on_generation_ended(&mut self, now: Now, gen: u64, replica: &dyn Replica) {
+    ///
+    /// `abandoned` (ADR-87): the operator abandoned a non-stealable stream.
+    /// Its holder may have rotated, released or re-granted after its last
+    /// archived row, and the abandon discards those rows, so nothing handed to
+    /// it comes back: no record of any of its ids, the rotated one included,
+    /// returns to this table (ADR-86). The holders re-acquire after the grace
+    /// the outwait leaves.
+    pub(crate) fn lock_on_generation_ended(
+        &mut self,
+        now: Now,
+        gen: u64,
+        abandoned: bool,
+        replica: &dyn Replica,
+    ) {
         self.lk.returned.remove(&gen);
-        if self.lock_final_blocks() {
+        if abandoned || self.lock_final_blocks() {
             // Plan 43 C7-F F-c: nothing is added under a lease whose final
-            // mirror went (the copies are not a grant of this table).
+            // mirror went (the copies are not a grant of this table); nor,
+            // ADR-87, after an abandon.
             self.lk.handoff.remove(&gen);
             self.lk.handed.remove(&gen);
             return;

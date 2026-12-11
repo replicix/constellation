@@ -4796,7 +4796,8 @@ See: `crates/authority/src/core/backup.rs` (`sync_cfg_spans`,
 ## ADR-54: Placement grants a far dominant writer a sticky subtree and recalls placed grants only after a long dwell
 
 **Status**: decided by the maintainer on 2026-11-11 (plan 46 M1.3 step 7;
-the order 7, 9, 8 and the budget-0 rule). Replaces the 30 s-window recall of
+the order 7, 9, 8 and the budget-0 rule). Amended by [ADR-87](#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group): the answers are
+final only to the holder's own clients. Replaces the 30 s-window recall of
 placed grants and completes plan 46 M1.2 step 13 (no lone delegate), which
 forwarded a far writer.
 
@@ -4837,11 +4838,12 @@ subtrees on a burst.
   `_FAR_RTT_MS` (20), `_FAR_DWELL_MS` (30000); `_DWELL_MS` default 300000.
 - **Sticky grants and the other rules.** A sticky holder that dies blocks its
   subtree (`EROFS`, `EXDEV` across its boundary) until it returns or the
-  operator abandons it; the answers are final and nothing is rolled back. An
+  operator abandons it; its own clients' answers are final and nothing is rolled back. An
   inbox-only writer into the subtree gets `EROFS` where fence rule C9 applies.
 
-**Consequences**: far writers run at their own node's speed once a window and a
-far dwell have passed; the first ops of a new subtree wait for the grant
+**Consequences**: a far writer's own writes run at its node's speed once a window and a
+far dwell have passed (another node's writes into its subtree wait for the archive or
+an epoch group, ADR-87); the first ops of a new subtree wait for the grant
 record's archive once. A wrong choice (a near node judged far, a holder that
 stops writing) costs availability, not integrity; the holder's release
 (unmount, suspend) and the operator undo it. A cluster at a budget of 0 now
@@ -4856,7 +4858,8 @@ smooths a burst); judging a link by its last sample (load inflates it).
 ## ADR-55: A root with peers and no group writes the subtrees it dominates under its own sticky grant
 
 **Status**: decided by the maintainer on 2026-11-11 (plan 46 M1.3 step 9, D3(b);
-the order 7, 9, 8). The numbering follows the landing order (ADR-54 is step 7,
+the order 7, 9, 8). Amended by [ADR-87](#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group): a peer's forward under the stream is not
+answered at local speed. The numbering follows the landing order (ADR-54 is step 7,
 ADR-56 step 8).
 
 **Context**: after [ADR-50](#adr-50-a-root-answers-alone-only-when-one-roster-object-lists-no-write-eligible-peer)
@@ -4880,7 +4883,9 @@ every op; its own subtrees are exactly the ones a sticky grant makes local.
   The root executes under it once the archive carries the record (R-I3): its
   first op in the subtree parks (the stream is not honoured yet), the engine's fast path
   does not admit under it, and the next ops are answered `Final` at local speed
-  (`root_own_answers`). The root's own path never executes a key of its live own
+  (`root_own_answers`) to the root's own clients; a peer's forward under the stream
+  waits until the root has shipped and applied its row, or its epoch group holds it
+  (ADR-87). The root's own path never executes a key of its live own
   stream and never refuses one (R-I4): an op the delegate executor did not take
   is held (`Held`, `root_own_holds`). Forwards are fenced as at any holder
   (ADR-47 rule 1, no exception for the lease holder).
@@ -7639,8 +7644,8 @@ See: `crates/net/src/endpoint/lanes.rs`, `crates/net/src/endpoint.rs`
 
 **Status**: decided on 2026-12-03, as an interim fence; the wire echo
 ([ADR-76](#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget))
-replaced it, except under `ack=s3`, where the renewal window stays as a second
-condition.
+replaced it, except that the renewal window stays as a second condition in
+both modes (ADR-87); its refusal is `AwaitingArchive`, a wait.
 
 **Context**: a non-stealable generation (a sticky grant, a designation) is
 honoured whatever the root says or the clock does
@@ -7697,10 +7702,14 @@ freshness test is one function (`ns_fresh`), which the echo replaces.
 did. No product change; the simulation counts the case apart. `ack=local`
 only; under `ack=s3` see
 [ADR-77](#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided).
+Since [ADR-87](#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group) a peer's row is answered only from the bucket or an epoch group,
+and ADR-77's hold applies in both modes. The class remains for ADR-77's
+silence, which goes to doubtfence.
 
 **Context** (R2): under
 [ADR-40](#adr-40-every-acknowledgement-is-committed-or-final-one-stream-per-delegate-node-no-server-side-replay)
-a non-stealable holder's row is final from its fsync. A holder that runs a
+a non-stealable holder's row was final once journaled (from the OS
+buffers, not after an fsync). A holder that runs a
 peer's forward, loses the answer and goes dark before the row leaves it can be
 neither outwaited nor overruled: the root may not decide a rid such a holder
 may have run
@@ -7748,7 +7757,7 @@ execution time closes it: the holder cannot know that its answer was lost.
   comes up. A run that arms no such fault must classify none (a ceiling of 0).
 - The window, in production terms: `A` = 2 x lease TTL (120 s), `w` = `A`/4
   (30 s, the op's attempts end at 90 s). The holder must go dark
-  within one stream-ship step (milliseconds) of fsyncing the peer's forward,
+  within one stream-ship step (milliseconds) of journaling the peer's forward,
   with that answer lost, and stay unreachable from every peer until within one
   ask cycle of the requester's deadline: up to `A` after the submit. A power
   loss or panic right after the fsync, followed by a reboot longer than the
@@ -7833,7 +7842,7 @@ and no cross-node comparison.
 - Settles, the holder's own ops, the unexpired lease holder, stealable
   generations and rids the holder already decided (answered their outcome) are
   exempt, and the restart quarantine's `Held` stays first.
-- Under `ack=s3` the holder's answer waits for the archive, which needs the
+- In both modes (ADR-87) the holder's answer to a peer waits for the archive, which needs the
   root, so the echo (a bound on the time to the run) is not enough: ADR-74's
   renewal window stays there as a second condition.
 
@@ -7883,7 +7892,8 @@ See: `crates/authority/src/core/delegate.rs` (`echo_gate`, `stale_park`,
 ## ADR-77: Under ack=s3 an unsettled end for a non-stealable holder's row is held while the root is alive and undecided
 
 **Status**: decided by the maintainer on 2026-12-06 (option B of the
-`Q-S3-INBOX-LATE` diagnosis). A product change under `ack=s3`. Amends the
+`Q-S3-INBOX-LATE` diagnosis). A product change under `ack=s3`; it applies in
+both modes since [ADR-87](#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group). Amends the
 "every unsettled `EIO` ends a settle window" of
 [ADR-58](#adr-58-every-unsettled-eio-ends-a-settle-window-and-a-settles-refusal-waits-for-nothing)
 and the "or in doubt at its deadlines" of
@@ -7966,7 +7976,6 @@ for the length of an S3 outage under `ack=s3`: the root answers `Held` while
 its answer waits for the archive. The dispatch thread and the admission slot
 are held meanwhile: the engine waits for the core's reply without a timeout
 outside an `fsync` scope, and a FUSE interrupt does not free a write there.
-`ack=local` is unchanged.
 
 **Not closed**:
 
@@ -7981,7 +7990,7 @@ outside an `fsync` scope, and a FUSE interrupt does not free a write there.
   [ADR-78](#adr-78-a-client-settle-on-the-lease-path-keeps-probing-reachable-nodes)
   closes it, and its tick leaves a settle the hold applies to alone.
 - *The inbox hold* (`client.rs`, inbox-ever ops) is not changed.
-- ADR-75's `ack=local` case.
+- Silence: handed to doubtfence.
 
 See: `crates/authority/src/core/client.rs` (`note_undecided`,
 `holder_commit_hold`, `hold_for_holder_commit`, `finish_in_doubt`,
@@ -8917,9 +8926,13 @@ lapse. Counters: `locks.coholder_gate_waits`,
 `locks.coholder_gate_wait_ms_max`, `lock_rotations_recalled`. New owners on the inodes involved wait for one renewal round trip
 after the grant's in-flight operations end (the node's own new writes under
 the grant wait meanwhile; a continuing writer's operation that stays in
-flight delays it, up to that operation's own bounds), for a token memory
+flight delays it, up to that operation's own bounds; under ADR-87's archive
+waits (`AwaitingArchive`, `Held` of kind `Archive`) those bounds are the
+holder-to-root cut or the S3 outage, so the rotation and every new tagged
+write under the grant wait that long: latency only), for a token memory
 when the grant left the node unrotated, and before the finish while the
-core has the op (the settle's real overruns, unbounded under ADR-77 and C7b).
+core has the op (the settle's real overruns, unbounded under ADR-77 (both modes since
+[ADR-87](#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)), ADR-87's archive waits and C7b).
 With the owner unreachable they wait until the grant lapses on the node. A
 recalled grant is released as before, dropped unreleased as a doubted one.
 The cost may fall on another file's lock. Counters: `lock_rotations_wanted`,
@@ -9043,3 +9056,170 @@ served by the held grant while it is honoured, and otherwise asks again on
 its own retry, keeping its place (`waited_ms`). A request the grant does not
 cover (an upgrade) or sent after the renewal is kept. Counted in
 `Stats::lock_crossed_waiters_dropped`.
+
+## ADR-87: Under ack=local another node's write is acknowledged only once it is in the bucket or on a group
+
+**Status**: decided by the maintainer on 2026-12-09 (the ack contract
+check; O1-O5 and the r1 review decisions the same day). Amends
+[ADR-54](#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell),
+[ADR-55](#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant),
+[ADR-74](#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window),
+[ADR-75](#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline),
+[ADR-76](#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)
+and
+[ADR-77](#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided);
+and the designations' "final" answers (DESIGN 5.2, delegations.md "Offline
+designations").
+
+**Context**: under `ack=local`, three sequencers answered another node's
+forward `Final` from their own journal, before the row left the node and
+from the OS buffers: a sticky holder, a designee, and the root's own sticky
+stream. A one-member continuation epoch did the same.
+
+When the holder's machine was lost, writes another node had been told
+were done were lost with it. Then:
+- the requester's shadow diverged;
+- the designee reused the lost indexes;
+- the rid was replayed after the requester's later work;
+- `repair abandon` discarded the rows.
+
+`--fsync-mode s3` did not cover forwarded writes.
+
+**Decision**:
+- A non-stealable holder answers its own node's clients `Final`, as
+  before. It answers every other node only once the row is in the bucket,
+  or, in a continuation epoch of two or more members, once the epoch's
+  group holds it (`ns_rows_wait_for_root(asker)`). A reply names no index
+  past its own row. For the root's own sticky stream the group's word is
+  capped just below the first row that has neither shipped nor been
+  acknowledged by a member (by journal sequence), counted in stream
+  indexes: the root's own stream journals its rows unappended, so the cap
+  that serves a delegate's appended rows does not see them.
+- ADR-74's renewal window and ADR-77's hold apply in both modes. The
+  renewal window does not apply to the root's own generation: the root
+  renews nothing to itself, so inside an epoch hold it would refuse every
+  peer for the hold's length.
+- A holder that cannot reach its root, and a root in a one-member epoch
+  asked for a new op by another node, answer `AwaitingArchive` and run
+  nothing. The requester keeps asking that holder, probes the root, and
+  waits without a cap while it hears it. It alternates the two: a send to
+  the holder, then a send to the root, and a root that answers
+  `NotHolder` naming the holder again neither spends an attempt nor moves
+  the op toward the lease path. The wait
+  ends on the holder's answer, on an abandon (seen by the probe, the log
+  or the holder), or after one silent window.
+- In a one-member epoch, an answer to another node that rests on a
+  journaled row waits for the archive. The owner says `Held` of kind
+  `Archive`, and the requester waits without a cap while it hears it. A
+  settle the root's own client sent, and any refusal such a client is
+  owed, waits in the same way, because a refusal that says "will not
+  happen" rests on a committed row.
+- `--fsync-mode s3` (and any `Durable` fsync) also waits until every write
+  this node was answered for by another sequencer is in the bucket, as
+  acknowledged. The wait has two phases (`BarrierPhase`): the journal
+  phase as before, then the forwarded phase, which survives a deposition
+  and is judged at each applied segment.
+  - Shadows, hints, its own ops adopted from a stream and pending replays of
+    acknowledged writes are covered.
+  - A write that was replayed as a conflict copy or refused is reported
+    by the next fsync of the inode: the divergence is recorded with the
+    write's rid (`fwd_diverged`) and survives a restart.
+  - The snapshot is fixed when the fsync starts.
+  - A refused or conflicted write fails the fsync with a permanent error.
+- `repair abandon` of a sticky or designated stream needs `--force`.
+- A node under `ack=s3` refuses to adopt an epoch hold on every path: a
+  fresh adoption, a transfer from another member and the restore of a persisted
+  hold at restart. In a mount mixing `ack=local` and `ack=s3` nodes, a member
+  that offers its hold to an `ack=s3` node is refused and stays without the
+  hold, so its writes wait for the bucket (availability only).
+- A `--fsync-mode s3` barrier drops each forwarded write from its snapshot once
+  it is judged in the bucket, so a completion record that is pruned meanwhile
+  cannot hold the barrier. A write that a replay settled as already satisfied
+  (for example an unlink refused for a missing name) does not fail it.
+
+**Cost**:
+- Latency: a write another node forwards into a sticky or designated
+  subtree, or into the root's own sticky subtrees, waits for one archive
+  commit more (the root's ship plus the holder's apply). In the simulation
+  p50 and p90 are below 64 ms, with about 1 % over 1 s under partitions.
+  In a continuation epoch of two or more members it waits for one member's
+  acknowledgement instead. The holder's own writes do not wait.
+- Availability: such writes wait, rather than succeed, in two cases. The
+  first is while the holder is cut from its root, or the root fails over
+  past the renewal window: they wait until the holder renews. The second
+  is a one-member epoch: they wait for the hold's end, which is the S3
+  outage. In an epoch of two or more they continue.
+- A `Held` (plain, gate or releasing) from the node a non-settle op waits for
+  keeps that wait fresh, as a `Held` of kind `Archive` does: the node ran the op
+  and holds its answer, or holds it for another reason, and is alive. This only
+  makes the wait longer; every outer bound is unchanged.
+- A late `Held` or `AwaitingArchive` from the node an op waits for, answering
+  a settle forward that timed out, refreshes the wait and adopts nothing else,
+  and a wait gone stale is kept so that it can be revived: a holder suspended
+  for a few seconds that comes back keeps its op. A `Held` of any kind from
+  that node refreshes the wait the same way in time, for a settle as for any
+  op. The refresh is the whole of it: no bound is added.
+- The requester of a write that waits probes the lease holder too. When the
+  lease holder it has cached is unreachable (a root lost for good while the
+  sticky holder, which cannot renew, keeps answering `AwaitingArchive`), the
+  probe takes the lease path, so the normal acquisition claims the lease if it
+  can be claimed. With no lease holder cached it asks a reachable peer, in
+  turn, which names the lease holder; with no peer it asks the holder again.
+- A mount mixing `ack=local` and `ack=s3` nodes: a member that offers its
+  epoch hold to an `ack=s3` node is refused, nothing tells the giver, and it
+  stays without the hold (fail-safe, availability only; telling the giver is a
+  follow-up).
+- `--fsync-mode s3` after a forwarded write waits until that write is in
+  the bucket and applied here.
+- An op whose holder keeps answering `Held` of any kind (a parked answer, or a
+  gate or a release the holder is holding for another reason) waits without a
+  cap while it hears it, one settle window after the last answer. The exits are
+  the holder's final answer, `repair abandon --force`, the holder's silence for
+  a window, and killing the client.
+- Locks: a tagged write that waits keeps the lock hold of [ADR-86](#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt) on its
+  inodes.
+
+**Rejected**:
+- `ack=s3` as the default (plan 46 D4): it also costs the holder's own
+  writes.
+- Answering a peer from the holder's disk plus the root's append alone:
+  that is two copies, one of them on the holder that fails.
+
+**Not closed** (handed over):
+- An abandoned holder, or any holder whose renewals are silent, still
+  serves strict reads from its own replica under a grant that has no time
+  bound, until it applies the abandon from the log. A peer's create that the
+  root completed after the abandon can then be missed by a read at that node
+  (close-to-open). The hazard is on main and ackfix does not change it; the
+  simulation pins it as an expected failure (sticky-holder-abandoned-s3less,
+  seed 498, slow lease reads). It goes to the freshreads item: such a holder
+  waits instead of serving the read.
+- The first renewal window after a cut: an op sent to the holder inside it
+  runs there, the holder parks the answer without telling the requester, and
+  the requester can end in doubt by ADR-77's silence, so the row can land after
+  an unsettled `EIO` (the late-landing class). It is as on main and ackfix does
+  not make it worse. The simulation counts it (`unsettled_eio_landed`); it goes
+  to doubtfence (ADR-88, phase 3).
+- ADR-77's silence: a requester cut from the root and from the holder for
+  a settle window ends in `EIO`, and the row can land after it. It now
+  applies in both modes and to the epoch-of-one wait. It goes to
+  doubtfence: a durable doubt tombstone before any `EIO`.
+- A root with a backup, and an epoch group, answer other nodes on their
+  group. A correlated loss of the group goes to backuploss: the requester
+  drops its shadow and reports the write lost (loss, never wrong data).
+
+**Verification**: the simulation judges every final answer of a
+non-stealable generation against the bucket (`peer_answer_in_bucket`), and
+its negative control `AUTHORITY_SIM_NS_REMOTE_FINAL=1` restores main's
+answer so the loss cells must fire (docs/how-to-guides/development/TESTING.md,
+"ack=local contract oracles").
+
+See: `crates/authority/src/core/delegate.rs` (`ns_rows_wait_for_root`,
+`ns_peer_stale`, `group_word_cap`), `crates/authority/src/core/holder.rs`,
+`crates/authority/src/core/backup.rs` (`epoch_of_one`),
+`crates/authority/src/core/client.rs` (`ArchiveWait`),
+`crates/authority/src/core/jobs.rs` (`BarrierPhase`),
+`crates/authority/src/core/ackfix_tests.rs`,
+`crates/authority/src/core/ackfix_req_tests.rs`,
+`crates/authority/src/core/ackfix_barrier_tests.rs`,
+`crates/authority/tests/sim/ackfix.rs`.

@@ -72,6 +72,24 @@ impl SyncFailure {
         }
     }
 
+    /// [`Self::from_text`] for a barrier's failure text (ADR-87): the
+    /// barrier's own two failures are classified by their prefix, before the
+    /// generic text classifier can read an HTTP status into a rid or a store
+    /// error. Not being able to read the forwarded writes is transient (the
+    /// `fsync` retries); one that did not reach the bucket as acknowledged
+    /// is permanent (`EIO`).
+    pub fn from_barrier_text(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let class = if message.starts_with(constellation_authority::core::BARRIER_FWD_UNREADABLE) {
+            ErrorClass::Transient
+        } else if message.starts_with(constellation_authority::core::BARRIER_FWD_LOST) {
+            ErrorClass::Permanent
+        } else {
+            replicix_objcas::classify_message(&message)
+        };
+        Self { class, message }
+    }
+
     /// A failure known only as text (a sync round's outcome crosses the
     /// authority core as a string).
     pub fn from_text(message: impl Into<String>) -> Self {

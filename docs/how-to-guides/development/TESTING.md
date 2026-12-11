@@ -5624,6 +5624,203 @@ The models carry the same invariants as properties
 `hold_owner_never_deposed_except_by_retire` (`flex.rs`, checked clean in
 `full_rule_is_clean`); the violating tests are named `today_*`.
 
+### The ack=local contract oracles (ADR-87)
+
+[ADR-87](../../explanation/DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)
+makes another node's write final only once it is in the bucket or on an epoch
+group. The simulation judges that rule with five oracles
+(`tests/sim/ackfix.rs`), all strict in every configuration:
+
+- **I1r `peer_answer_in_bucket`**, at the emission of a final `MutateReply`
+  (`Accepted`, `Exists`, `Conflict`, `LockLapsed`, `Abandoned`, an errno)
+  by a non-stealable holder (a sticky grant, a designation, the root's own
+  sticky stream) or by a root under its epoch hold. The bucket's applied log
+  must carry the outcome, or, in a hold of two or more members, the oracle's
+  class for the answer must be `Group`. The scope is the reply's generation,
+  not the journaled transaction: once a row is applied it has left the
+  journals. The floor counter is `peer_answers_checked`.
+- **`acked_in_log`** (end of run): every answer judged by I1r is in the final
+  log.
+- **`acked_never_replayed`** (end of run): no rid answered to another node
+  ran again afterwards, completed twice, or was rolled back or queued at any
+  node.
+- **`no_eio_ran_nowhere`** (end of run): no client op ended in doubt while
+  every send of it was answered `AwaitingArchive`, `Stale`, `Fenced`,
+  `NotHolder`, `Busy` or `HolderUnreachable`, with the last `AwaitingArchive`
+  sender alive and linked to the requester.
+- **`positions_name_log_rows`** (end of run): a position of a non-stealable
+  stream delivered to another node names, at that index, the row the log has
+  for the rid that was recorded with it (read from the journal, else from the
+  log). The floor counter is `positions_recorded`.
+- **`barrier_forwarded_in_log`**: a `--fsync-mode s3` barrier that asks for
+  the forwarded writes (`Control::Barrier { forwarded: true }`) was answered
+  while a write its node was answered for by another sequencer is not in the
+  applied log.
+- **`abandon_ends_waits`** (end of run): an op that heard `AwaitingArchive`
+  from a generation the operator abandoned, and whose wait was still open at
+  the abandon, hears a final answer within one settle window plus `F` (the
+  classifier's root floor) of the later of its first wait and the abandon.
+
+`acked_in_log` and `acked_never_replayed` skip rids the operator gave up on
+purpose (`drop-held`, a forced abandon). The epoch-of-one labels are exempt
+from the I1r floor, because an epoch of one refuses every peer op and answers
+none.
+
+**Faults** (`FaultKind`, `tests/sim/run.rs`):
+
+- `LoseAfterPeerExec { node, peer, restart_ms, keep }`: the first step of
+  `node` that runs a non-settle forward of `peer` is let finish, with its
+  sends except the frames of its delegation streams, then the node is lost.
+  `keep` is what the restart finds: `Nothing` is a machine loss (a fresh
+  store), `Synced` a power loss (the journal as it was at the last sync of
+  the node's own streams, `Meta::truncate_unsynced_journal`, which also
+  resets the generation's index counter). `restart_ms: None` leaves the node
+  down for good.
+- `CutHolderFromRoot { holder, for_ms }`: P2P between a sticky or designated
+  holder and the lease holder only is cut, the lease holder read at the
+  fault's time. S3 and every other link stay up.
+- `BarrierForwarded { node }`: asks the node's forwarded `--fsync-mode s3`
+  barrier when it holds an answer of another sequencer that the log lacks,
+  and waits up to 30 s for it. The simulation never drove a barrier before.
+- `AbandonAfterLoss { node, within_ms }`: the operator's forced `repair
+  abandon --node` once the node is down. It retries for `within_ms`, and a
+  node that never goes down is not abandoned (the operator forces only a node
+  it has confirmed down). The operator of the `abandon_after_ms` labels also
+  asks again, without recording a failure, after a `--force` refusal of a
+  live non-stealable holder.
+- `AbandonNode { node, force, within_ms, live }`: the operator's `repair
+  abandon --node`. With `live` the operator forces the abandon of a node that
+  is alive, cut from the root and answering the nodes it reaches (it took the
+  node for down by what it could reach, wrongly): the generation ends at the
+  root, and the holder learns of it only through the log or a renewal.
+  Without `live`, a forced abandon of a node that is alive is not made.
+
+**Cells.** Fifteen labels (replay and sweep names; the tests are
+`ackfix_cell_*` in `tests/sim.rs`, 20 seeds each). The sticky cells run three
+nodes with a sticky grant of `a` on node 2, node 3's first client and node
+2's second client both writing `a`; the epoch cells run two nodes with
+`epoch_slack` 1 and a `HolderCutEpoch` that declines, so the root's epoch has
+one member.
+
+| Label | Shape | Positive check |
+|---|---|---|
+| `sticky-peer-lost` | node 2 is lost for good after it ran a forward of node 3, then the operator forces the abandon | node 3's answers are in the log; its create ends |
+| `designated-peer-lost` | the same with `a` an offline designation | as above (to the simulation it is the same non-stealable stream) |
+| `far-root-peer-lost` | the root's own sticky stream, lost after it ran node 2's forward; a new root takes over | as above |
+| `sticky-index-reuse` | lost answers make node 2 retry by rid, then node 2 loses power; the journal is cut back to its last sync and the restart journals over the lost indexes | `indexes_reused` and `positions_recorded` above 0 |
+| `epoch-one-peer-lost` | the root, in an epoch of one, is lost after it ran the peer's forward | `epoch_hold_remote_awaiting` above 0 |
+| `epoch-one-peer-waits` | no loss; the hold outlasts the settle cap | the peer's ops end `Accepted` after it; `Held { Archive }` answers were sent |
+| `sticky-holder-root-cut` | the holder is cut from the root for two renewal windows | `ns_stale_forwards_fenced` above 0 |
+| `sticky-root-failover-slow` | the root crashes and its takeover outlasts the renewal window | `ns_stale_forwards_fenced` above 0 |
+| `sticky-holder-abandoned` | the holder is cut off for good and abandoned | node 3's ops end |
+| `sticky-holder-abandoned-s3less` | `sticky-holder-abandoned` with node 3's own S3 and the holder's down for the run, so neither applies a segment, and the operator's forced abandon of the holder (`live`) while it still answers node 3: the probe of the lease holder is the only exit | `abandon_ends_waits`; floors `archive_wait_resends` and `archive_wait_probes` above 0 |
+| `sticky-holder-root-cut-requester-too` | the holder and node 3 both cut from the root for longer than a settle window, linked to each other: only the resends to the holder keep node 3's waits fresh | no unsettled `EIO` (ceiling 0); floor `archive_wait_resends` above 0 |
+| `sticky-backed-root-latency` | a backed root, node 3 within its budget, the holder far from both | I1r judged answers; `SWEEP-PARKED-WAIT` reports the waits |
+| `barrier-forwarded` | node 3 forwards into a placed delegate's subtree (with a backup), then asks the forwarded barrier | the barrier passes only with the writes in the log; `barriers_forwarded_waited` above 0 |
+| `barrier-forwarded-b` | a sticky holder under the negative control, with the peer-answer oracles report-only | the barrier alone waits for the log |
+| `barrier-forwarded-c` | a backed root and a subscriber of its pre-S3 stream: its own forwarded writes come back as `StreamedOwn` before the log has them | as `barrier-forwarded` |
+
+Every cell fails on a tree with main's answers, at the first seed for the
+loss cells.
+
+**`SWEEP-ACKFIX`**, one line per sweep label:
+`peer_answers_checked`, `positions_recorded`, `epoch_hold_remote_awaiting`
+(a peer's op refused by a root in an epoch of one),
+`epoch_hold_adopted_under_s3` and `epoch_hold_refused_under_s3` (a node under
+`ack=s3` is refused an epoch hold on every path, adopt, transfer and restore,
+so the adopted count must stay 0; the refused count is 0 in the sweeps too,
+which run one acknowledgement mode on all nodes, and rises only in a mixed-mount
+test),
+`ns_stale_forwards_fenced` (a forward refused for the renewal window),
+`barriers_forwarded_waited`, `unsettled_held_for_holder_commit` (ADR-77's
+hold), `indexes_reused` (indexes a power loss gave back that the restart
+reused), `oracle_violations_in_passing_seeds` (0), `unsettled_eio_landed`
+(ops told an unsettled `EIO` whose row is in the final log: the first renewal
+window after a cut, handed to doubtfence, reported and never a ceiling) and
+`power_loss_excused` (a node's own clients' acknowledged writes a `Keep::Synced`
+power loss took from its journal, `ack=local`'s accepted loss, excused by
+`check_exactly_once` for that node's own rids only). `SWEEP-FLOOR-MISSED
+<label>` is printed when a sticky, designated, far-root, epoch (not
+`epoch-one-*`), `flex` or continuation-epoch label judged no answer at all:
+its ceiling of 0 would be vacuous. It is not a `SWEEP-FAIL`, which needs a seed
+number for `cst-sweep-agg`. `eio_after_awaiting` (ceiling 0 on
+`sticky-holder-root-cut-requester-too`) counts an op that heard
+`AwaitingArchive` from its holder and ended in doubt while the holder answered:
+only an answer to the op's current request that the core still held counts, and
+only an op whose holder answered within a settle window plus F before its end
+(a holder silent longer ends the op by ADR-77's silence exit). (The holder-only labels, `sticky-holder-dies`,
+`-fresh`, `-restarts`, `-restarts-cut` and `-returns`, have no peer writer and
+no floor); `cst-sweep-agg` fails its CHECKS for any
+`SWEEP-FLOOR-MISSED` or `SWEEP-CEILING-EXCEEDED` line of the fix tree.
+
+**Probes and resends.** The core counts the two kinds of send an op with a
+fresh archive wait makes: `archive_wait_resends` (to the node that answered,
+routed by its generation) and `archive_wait_probes` (the odd sends: the lease
+holder, routed 0). Mutations M24 (the cached holder is asked first) and M25c
+(no probe) die in the unit tests and in the two cells above: without the
+resends, node 3's wait goes stale and ends in an unsettled `EIO`; without the
+probe, the operator's abandon never ends it.
+
+**Floors and ceilings on the hazard labels** (`floor_bounds`,
+`FloorSums` in `tests/sim.rs`). The R2 and S4 labels (`sticky-r2-directed`,
+`sticky-r2-directed-susp`, `sticky-r2-part`, `sticky-r2-susp` and
+`sticky-s4-suspend`, with any variants) are judged by sums over their seeds,
+printed as `SWEEP-FLOORS-ACKFIX` with a `SWEEP-FLOOR-MISSED` or
+`SWEEP-CEILING-EXCEEDED` line per bound missed (not `SWEEP-FAIL`s: they carry
+no seed, so `cst-sweep-agg` fails its CHECKS on a miss of the fix tree and shows them in `totals.txt`). The same function
+judges the tests `ackfix_floors_*`.
+
+- The default arm shows what the fix does instead of the hazard:
+  `unsettled_held_for_holder_commit`, forwards refused `AwaitingArchive` or
+  `Stale` (`ns_stale_forwards_fenced` plus `epoch_hold_remote_awaiting`) and
+  archive waits heard (`archive_wait_resends` plus `archive_wait_probes`) all
+  above 0; the R2 `EIO` told (`r2_told`) and `no_eio_ran_nowhere` at the
+  ceiling 0.
+- The `+main` arm keeps the old floors in reach: label suffix `+main`
+  (`config_variant`: `main_answers`, so the peer-answer oracles only count).
+  For `cst-sweep` it is an ordinary label, on the `plain` arm, for example
+  `--labels sticky-r2-directed+main,sticky-r2-directed-susp+main,sticky-r2-part+main,sticky-r2-susp+main,sticky-s4-suspend+unsettled+main`.
+  The negative control with strict peer-answer oracles is the env arm
+  `--arm main=AUTHORITY_SIM_NS_REMOTE_FINAL=1` (then `--arms main`): its seeds
+  fail I1r or `acked_in_log`, as the loss cells do. The `+main` floors: R2
+  told, `r2-dark-holder` classified (the R2 labels) and unsettled `EIO`s of
+  the non-stealable-holder class above 0, with I4 late landings and strict
+  unsettled violations at the ceiling 0.
+
+**The negative control** `AUTHORITY_SIM_NS_REMOTE_FINAL=1` sets
+`Config::ns_remote_final` (never the engine's, the CLI's or `meta.json`'s): a
+non-stealable holder, and a root in an epoch of one, answer another node from
+their journal, as before ADR-87. The loss cells must then fail (I1r or
+`acked_in_log`); `ackfix_loss_cells_fire_under_the_negative_control` pins it.
+`+s3ack` on a label also keeps the cells green, with
+`epoch_hold_adopted_under_s3` and `epoch_hold_refused_under_s3` at 0.
+
+**`main_answers`.** The tests that pin a hazard ADR-87 removes (an `EIO` told
+under a cut, an `R2` landing, a handover or own-stream control, the `S4` tags)
+take their control arm through `main_answers(cfg)`: `ns_remote_final` plus
+`peer_answer_oracles_report_only`. The oracles then only count: they judge
+exactly the answers the control restores, and the oracle the control
+demonstrates is the one that speaks. The pinned seeds and expected error text
+are unchanged; no oracle is relaxed in a default configuration. Use it for
+any new control of this kind rather than setting the knob alone.
+
+Each of these controls also fires on the default configuration, on other
+seeds, so the fix's answers do not hide the injected bug
+(`the_controls_also_fire_under_the_fixes_answers`: `handover_grants_before_release`
+3 of 2,000 seeds, `deposed_root_strands_own_stream` 4, `own_stream_honours_on_record`
+9, `root_ignores_touched` 1,111; each pinned seed
+passes without the knob). A control that fired on no seed of 2,000 would be
+recorded as "masked by ADR-87" with its count, not weakened. When the client cap
+("a client op was never answered ...") is what ends a run, its failure carries
+what the leave and operator oracles had already recorded ("already recorded:
+..."), so `a_leave_that_keeps_the_grants_fails_the_run` fails by the oracle's own
+text, in bounded time, on the default configuration.
+
+**Unit tests** (`crates/authority/src/core/ackfix_tests.rs`, holder side;
+`ackfix_req_tests.rs`, requester side and the epoch of one;
+`ackfix_barrier_tests.rs`, the `--fsync-mode s3` barrier) mount through
+`#[path]` in `core/tests.rs`, because the `Harness` is private to `tests`.
+
 ## Kubernetes CSI driver (plan 37)
 
 - `make csi-sanity`: csi-sanity's Identity, Controller and Node groups —

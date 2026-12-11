@@ -211,9 +211,15 @@ impl HintInstall {
 /// ([`Meta::forwarded_awaiting_log`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FwdKind {
-    /// A shadow of an accepted forward (`LiveEntry::Shadow`), or a pending
-    /// replay of an acknowledged write (`QueuedReplay::acked`).
+    /// A shadow of an accepted forward (`LiveEntry::Shadow`).
     Shadow,
+    /// A pending replay of an acknowledged write (`QueuedReplay::acked`).
+    /// Judged as a shadow, except that a refusal the replay forgets as
+    /// satisfied (`forgives`, [`crate::MutateOp::satisfied_refusal`]) is the
+    /// outcome it wanted: no divergence, so not a failure of the barrier.
+    Replay {
+        forgives: Option<constellation_types::Code>,
+    },
     /// This node's own op carried by a holder's stream and adopted as the
     /// reply (`Streamed { own: Some(..) }`): acknowledged, not in this
     /// node's journal.
@@ -1975,7 +1981,6 @@ fn enqueue_replay_tx(
     op: MutateOp,
     tag: LockTag,
     before: &Before,
-    acked: bool,
 ) -> Result<(), MetaError> {
     enqueue_replay_as_tx(
         tx,
@@ -1988,7 +1993,33 @@ fn enqueue_replay_tx(
         0,
         Streams::NONE,
         before,
-        acked,
+        false,
+    )
+}
+
+/// [`enqueue_replay_tx`] for this node's own op carried by a holder's
+/// stream, whose client was answered (`QueuedReplay::acked`).
+fn enqueue_acked_replay_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    key: u64,
+    rid: Rid,
+    op: MutateOp,
+    tag: LockTag,
+    before: &Before,
+) -> Result<(), MetaError> {
+    enqueue_replay_as_tx(
+        tx,
+        meta,
+        key,
+        rid,
+        op,
+        tag,
+        None,
+        0,
+        Streams::NONE,
+        before,
+        true,
     )
 }
 
@@ -2948,7 +2979,7 @@ fn redo_row_tx(
                 // node's own op (adopted by `install_shadow`) replays as
                 // a shadow's would.
                 if let Some((rid, op, tag)) = own {
-                    enqueue_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before, true)?;
+                    enqueue_acked_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before)?;
                     if gated {
                         mark_queued_class_tx(tx, meta, row.origin, RowCommit::ROOT_GROUP)?;
                     }
@@ -5199,7 +5230,8 @@ impl Meta {
         }
         for queued in read_pending_replays(&r, self)? {
             if queued.acked {
-                out.push((queued.rid, FwdKind::Shadow));
+                let forgives = queued.op.satisfied_refusal();
+                out.push((queued.rid, FwdKind::Replay { forgives }));
             }
         }
         Ok(out)
@@ -5232,10 +5264,15 @@ impl Meta {
         ino: Option<Ino>,
         rids: &[Rid],
     ) -> Result<Option<Rid>, MetaError> {
-        let mut tx = self.db.write_tx();
+        // A read first: this runs at every judgement of a waiting barrier,
+        // and the table is empty but for an unreported divergence. The read
+        // and the removal below are two transactions: safe only because the
+        // core is the single writer of `fwd_diverged` (a record cannot be
+        // added, changed or taken between them).
+        let r = self.db.read_tx();
         let mut hit: Vec<Vec<u8>> = Vec::new();
         let mut first = None;
-        for guard in tx.prefix(&self.local, FWD_DIVERGED_PREFIX.as_bytes()) {
+        for guard in r.prefix(&self.local, FWD_DIVERGED_PREFIX.as_bytes()) {
             let (k, v) = guard.into_inner()?;
             let rid =
                 Rid::from_key(&v).ok_or_else(|| MetaError::Invalid("fwd_diverged row".into()))?;
@@ -5245,9 +5282,11 @@ impl Meta {
                 hit.push(k.to_vec());
             }
         }
+        drop(r);
         if hit.is_empty() {
             return Ok(None);
         }
+        let mut tx = self.db.write_tx();
         for key in hit {
             tx.remove(&self.local, key);
         }
@@ -8930,7 +8969,7 @@ impl Meta {
     pub fn queue_replay(&self, rid: Rid, op: &MutateOp, tag: &LockTag) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let key = next_spec_seq_tx(&mut tx, &self.local)?;
-        enqueue_replay_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), &[], false)?;
+        enqueue_replay_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), &[])?;
         tx.commit()?;
         Ok(())
     }

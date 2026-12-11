@@ -322,7 +322,13 @@ acknowledgement of the manifest means is set per filesystem:
   write-mode` switches a running mount.
 - `--fsync-mode local` (default): `fsync()` forces the node's metadata
   store to disk. `--fsync-mode s3`: `fsync()` also waits until the inode's
-  chunks and records are in the bucket.
+  chunks and records are in the bucket, and every write this node was
+  answered for by another sequencer (a sticky or designated holder, a placed
+  delegate, the root, its backup group included) is in the log it applied,
+  as acknowledged: `--fsync-mode s3` is `ack=s3` for the calls that use it.
+  A forwarded write that was refused or became a conflict copy after it was
+  acknowledged fails the fsync with `EIO`. The fsync waits as long as that
+  write's sequencer cannot reach the bucket.
 - `close()` and `fsync()` are the only durability points. `syncfs(2)`,
   `sync -f` and `sync(2)` never reach the daemon: Linux sends
   `FUSE_SYNCFS` only to connections with `fc->sync_fs` set — `fuseblk`
@@ -670,7 +676,9 @@ and a serial writer's own ops take 0.25 to 0.44 ms at the median on four file
 systems with two nodes (an epoch of three or more nodes loses the speed-up when
 one member is slow). A batch no member
 has acknowledged is sent again after 250 ms. An epoch of one member has no one
-to wait for: its hold is `Final` and answers at once. A member that does not
+to wait for: its hold is `Final` for its own node's clients and answers them
+at once; another node's op waits for the hold's end (`AwaitingArchive`, the
+requester keeps asking, [ADR-87](DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)). A member that does not
 answer parks the epoch's answers until the client's deadline or the hold's
 end, as any group does. The hold's rows are no longer a second copy that a
 delegate counts without a member's acknowledgement, and no requester holds a
@@ -1229,7 +1237,9 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   sample), so every answer of a delegate waits for its group (the root's
   append, when no backup is recorded) and a writer with no peer in budget is
   forwarded to the root until a sticky grant. A sticky or designated grant is
-  final. Another node's forward always waits for the root.
+  final for its holder's own clients; another node's forward waits for the
+  root's archive, or its epoch group
+  ([ADR-87](DECISIONS.md#adr-87-under-acklocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group)).
   The delegate's own FUSE fast path writes
   first and waits for the group afterwards: it journals the row with the
   commit rule the core has published for the generation at the moment the row
@@ -1312,8 +1322,8 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   ops commit by the archive (a write-eligible peer evident: listed, heard or
   linked, never only a lapse or an unread roster; no group): it takes a
   sticky grant on the topmost subtree it dominates, never `/`, becomes the
-  holder of its own stream and answers its ops there `Final` at local speed,
-  once the root rows its position names are in the log (a deposition rolls
+  holder of its own stream and answers its own clients' ops there `Final` at
+  local speed, once the root rows its position names are in the log (a deposition rolls
   those back while the stream's rows stay);
   a deposed root that is alive keeps the grant and streams it to the next root, and
   one that is a singleton again releases its own stream as its holder
@@ -1587,7 +1597,9 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
 
 - **Designee reachable → everyone still writes.** Other nodes' ops under
   the path are forwarded to the designee and sequenced there, and it
-  streams them to the root like any delegate. At any instant the designee
+  streams them to the root like any delegate. Its answers are final to the
+  designee's own clients; another node's op is answered once the bucket (or
+  the root's epoch group) holds its row. At any instant the designee
   holds every change under the path, so its offline writes are always
   linear continuations.
 - **Designee unreachable → others cannot write under the path.** An op
@@ -1620,18 +1632,19 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   already decided are exempt. No cross-node clock is read, and a designee cut
   from the root serves its peers as before. Not closed: a row executed in time
   whose reply is lost and which lands after the in-doubt answer (a holder
-  outage longer than the remaining budget); under `ack=s3` the renewal window
-  of the interim fence stays as a second condition
+  outage longer than the remaining budget); the renewal window
+  of the interim fence stays as a second condition in both modes, as a wait
+  (`AwaitingArchive`)
   ([ADR-76](DECISIONS.md#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)).
 - **Designee goes dark right after running a peer's write → that write may
-  land after its `EIO`.** A designee that fsyncs a peer's forward, loses the
+  land after its `EIO`.** A designee that journals a peer's forward, loses the
   answer and goes dark to every peer within milliseconds, staying away until
   within one ask cycle of the requester's deadline (up to `A` = 2 x lease TTL
   after the submit), ships the row when it returns: the requester's `EIO`
   means "may still land", as on an NFS soft mount. Retry a non-idempotent op
   only after reading the state again (a retry of the same keys is ordered
   after the first op at the designee; the application's other work is not;
-  `ack=local` only, see ADR-77 for `ack=s3`)
+  since ADR-87 only ADR-77's silence reaches it, in both modes)
   ([ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline));
   the follow-up (doubt tombstones) closes it.
 - **Designee gone for good → the operator ends the stream.** `constellation
@@ -2198,7 +2211,7 @@ Layer B's single-failure contract below
 [plan 46](../plans/v1/wip/46-committed-or-final.md)
 ([ADR-40](DECISIONS.md#adr-40-every-acknowledgement-is-committed-or-final-one-stream-per-delegate-node-no-server-side-replay)):
 the holder's own writes go under sticky grants on its subtrees (final,
-no replay on return) or wait for the archive; plan 46 §7 has the full
+no replay on return; a peer's write there waits for the archive) or wait for the archive; plan 46 §7 has the full
 per-topology table.*
 
 | Topology | Policy | Added acknowledgement latency | Holder crashes and returns before a takeover | Holder away past a takeover | Failover |
@@ -2211,10 +2224,14 @@ per-topology table.*
 "Nothing lost" is the single-failure contract: any failure of one machine,
 power included. A power loss of the holder and every backup together can
 lose `Backup`-acknowledged writes of the last seconds; `ack=s3` (or
-`fsync()` with `--fsync-mode s3`) covers that. A holder with a
-write-eligible peer acknowledges nothing that rests on its disk alone,
-whether or not a backup is being brought up: those acknowledgements wait for
-S3 or for the backup ([ADR-50](DECISIONS.md#adr-50-a-root-answers-alone-only-when-one-roster-object-lists-no-write-eligible-peer)).
+`fsync()` with `--fsync-mode s3`, which also waits for writes this node
+forwarded) covers that. A holder with a
+write-eligible peer never answers another node from its disk alone, whether
+or not a backup is being brought up: those acknowledgements wait for S3 or
+for the backup. Its own clients' writes under its own sticky or designated
+grants are final on its disk ([ADR-54](DECISIONS.md#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell),
+[ADR-55](DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant)),
+the accepted cost of `ack=local` ([ADR-50](DECISIONS.md#adr-50-a-root-answers-alone-only-when-one-roster-object-lists-no-write-eligible-peer)).
 
 ### Seal-based failover
 

@@ -131,7 +131,7 @@ pub enum HandEvent {
     HandoverReleased { dir: constellation_fs_core::Ino },
 }
 pub use inbox::InboxView;
-pub use jobs::JobKind;
+pub use jobs::{JobKind, BARRIER_FWD_LOST, BARRIER_FWD_UNREADABLE};
 pub use lease::{backup_claim_grace_ms, LeaseState, PendingGate, Plan, ReconfigDoubt};
 pub use locks::LockView;
 pub use mode::AuthorityMode;
@@ -1264,12 +1264,12 @@ pub struct Stats {
     /// ADR-47: forwards a delegate answered `Fenced` (not routed by the
     /// generation it holds the keys under; nothing parked or journaled).
     pub deleg_fenced_forwards: u64,
-    /// s4fence, kept for `ack=s3` only (ADR-76): peers' forwards a
-    /// non-stealable holder answered `Stale` because no renewal of the
-    /// generation, sent within `ns_forward_fresh` of now and after its
-    /// install, was answered. Under `ack=s3` the holder's answer waits for
-    /// the archive, which needs the root, so the echo alone does not bound
-    /// the time between the run and the answer.
+    /// s4fence (ADR-76, ADR-87): peers' forwards a non-stealable holder
+    /// answered `AwaitingArchive` because no renewal of the generation, sent
+    /// within `ns_forward_fresh` of now and after its install, was answered.
+    /// The holder's answer to another node waits for the archive, which
+    /// needs the root, so the echo alone does not bound the time between
+    /// the run and the answer.
     pub ns_stale_forwards_fenced: u64,
     /// ADR-76: a parked peer's forward of a non-stealable generation was
     /// answered `Stale` at release because the instant its echo allowed
@@ -1283,9 +1283,9 @@ pub struct Stats {
     /// under an exemption that no longer holds, or its echo was never
     /// valid): answered `Stale`, which makes the requester send it again.
     pub echo_parks_unbound: u64,
-    /// s4fence, kept for `ack=s3` only: such a park was dropped at release
+    /// s4fence (ADR-87: both modes): such a park was dropped at release
     /// because the generation had no renewal answered within
-    /// `ns_forward_fresh` by then.
+    /// `ns_forward_fresh` by then (answered `AwaitingArchive`).
     pub ns_stale_parks_unrenewed: u64,
     /// ADR-76, holder: peers' forwards a non-stealable holder ran inside
     /// their echo's budget.
@@ -1322,7 +1322,7 @@ pub struct Stats {
     /// ADR-76: `Stale` answers past the resend limit: an attempt spent.
     pub echo_stale_bounce_limit: u64,
     /// ADR-76: `Stale { Expired }` answers: the forward outlived its
-    /// budget (or the holder has no renewal under `ack=s3`).
+    /// budget (a holder with no renewal answers `AwaitingArchive`, ADR-87).
     pub echo_stale_expired: u64,
     /// ADR-76: replies whose stamp named another node than the sender, or
     /// that were older than the one held: not taken.
@@ -2687,7 +2687,8 @@ pub struct Stats {
     /// the archive). Warned once (`status.ack.ungated_shadows`).
     pub ungated_shadows: u64,
     /// The same for a non-stealable sequencer's answers (a designee's or a
-    /// sticky holder's): uncommitted by design
+    /// sticky holder's) to its own node's clients only: uncommitted by
+    /// design; a remote's is committed (ADR-87)
     /// (`status.ack.ungated_shadows_non_stealable`).
     pub ungated_shadows_non_stealable: u64,
     /// Plan 43 C2f: answers parked for durability whose row was rolled back
@@ -5372,15 +5373,22 @@ impl Core {
                     result: Err(Self::barrier_refused_deposed()),
                 });
             }
-            Control::Barrier { .. } => {
+            Control::Barrier { ino, forwarded } => {
                 // Its position is taken here, as it is admitted: every row
                 // journaled before it — every write acknowledged before
                 // the caller asked — is at or below the journal's tip.
                 let upto = replica.journal_tip();
-                self.barriers.push(jobs::BarrierWait::new(op, upto));
+                let mut wait = jobs::BarrierWait::new(op, upto, ino, forwarded);
+                if forwarded {
+                    // ADR-87: and every write another sequencer answered
+                    // this node for before it asked, which the log does not
+                    // carry yet.
+                    wait.admit_fwd(replica.forwarded_awaiting_log().map_err(|e| e.to_string()));
+                }
+                self.barriers.push(wait);
                 self.nudge(now, out);
             }
-            Control::BarrierCancel { .. } => {}
+            Control::BarrierCancel { op: waiting } => self.cancel_barrier(waiting),
             Control::PublishNow => {
                 self.publish_forced = true;
                 self.round_waiters.push((op, req));

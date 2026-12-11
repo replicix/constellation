@@ -3794,12 +3794,14 @@ fn an_unfenced_designee_fails_the_stale_route_config() {
 /// the knob's counter. The same seeds pass with the rule. (Plan 46 M1.4 R4
 /// moved seed 4 to a clean run with the knob: 5, the next of seeds 0..299,
 /// took its place.)
+/// (ADR-87: the control arm runs with main's answers (`main_answers`), which keeps
+/// the seeds on the schedules they were found on; the rule arm is the default.)
 #[test]
 fn a_root_that_ignores_touched_fails_sticky_ttl() {
-    let config = SimConfig {
+    let config = main_answers(SimConfig {
         root_ignores_touched: true,
         ..sticky_ttl_config()
-    };
+    });
     // (ADR-76: the echo moved the schedules; of seeds 0..199 the finder gives
     // 2, 4, 5, 9, 10, ... and the rule passes them.)
     for seed in [2u64, 4, 5] {
@@ -8122,11 +8124,13 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// moved 2052 off the path (its run now ends an op unsettled with a sequencer
 /// reachable for 190 ms by the lease path, a class of this configuration the
 /// base has on 5 of seeds 0..1,499 and this tree on 2); of seeds 0..1,499 the
-/// finder gives 545 for it, and the pin runs 1558, 1754 and 545.
+/// finder gives 545 for it, and the pin runs 1558, 1754 and 545. ADR-87 moved
+/// 1754 and 545 off the path; of seeds 300..4,499 the finder gives 1045, 1558,
+/// 1559, 1791, 2052, 3002 and 4445, and the pin runs 1558, 1045 and 1791.
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [1558, 1754, 545] {
+    for seed in [1558, 1045, 1791] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -21747,16 +21751,18 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
 /// The stream had installed that id once already and skipped the re-sent
 /// handoff: the grant was in no table, and the same step granted node 3
 /// `lk1` beside node 1's section (two exclusive holders).
+/// (ADR-87: with main's answers (`main_answers`): the fix moves seed 128 off the grow
+/// path, and no seed of 0..299 reaches it by default.)
 #[test]
 fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
     // (s4fence: the simulation's renewal cap of non-stealable generations is
     // off here, the schedule seed 128 reaches the path on. That configuration
     // violates check D20 (the renewal period equals the fence's window), which
     // no label may: do not copy `uncapped_renewals` for a new pin.)
-    let config = uncapped_renewals(SimConfig {
+    let config = main_answers(uncapped_renewals(SimConfig {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
-    });
+    }));
     let report = run_seed(128, config).unwrap_or_else(|e| {
         panic!(
             "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
@@ -25647,8 +25653,10 @@ fn a_drop_fills_the_stream_indices_it_rolls_back() {
 /// pinned.)
 #[test]
 fn a_reappended_seed_is_dropped_under_its_own_rid() {
+    // (ADR-87 moved 226 off the drop; of seeds 0..299 the finder gives 35, 172,
+    // 184, 206, 222, 235, 251 and 279.)
     let report = run_seed(
-        226,
+        35,
         config_variant(far_root_writes_config(), "lost-chunk-late"),
     )
     .unwrap();
@@ -26014,6 +26022,11 @@ fn the_root_takes_its_own_grants_and_keeps_them_across_a_deposition() {
 ///   `far-root-writes-held-own`: the deposed root resumes a stream row whose
 ///   root-row premise the takeover rolled back; the witnessed check or
 ///   `own_stream_observed_rolled_back` fails the run.
+///
+/// (ADR-87: `deposed_root_strands_own_stream` and `own_stream_honours_on_record` run
+/// with main's answers (`main_answers`): the answers a peer gets before the log has
+/// the row are what the deposed root's rolled-back rows are seen through, and the
+/// new peer-answer oracles would otherwise speak first.)
 #[test]
 fn the_root_own_controls_fail_the_oracles() {
     let controls: [(&str, SimConfig, &[&str]); 4] = [
@@ -26031,10 +26044,10 @@ fn the_root_own_controls_fail_the_oracles() {
         ),
         (
             "deposed_root_strands_own_stream",
-            SimConfig {
+            main_answers(SimConfig {
                 deposed_root_strands_own_stream: true,
                 ..far_root_writes_paused_config()
-            },
+            }),
             &[
                 "deposed_root_strands_own_stream",
                 "deposed_root_strands_own_stream",
@@ -26055,10 +26068,10 @@ fn the_root_own_controls_fail_the_oracles() {
         ),
         (
             "own_stream_honours_on_record",
-            SimConfig {
+            main_answers(SimConfig {
                 own_stream_honours_on_record: true,
                 ..far_root_writes_held_own_config()
-            },
+            }),
             &[
                 "took effect in the log but the spec refuses it",
                 "own_stream_observed_rolled_back",
@@ -26090,15 +26103,17 @@ fn the_root_own_controls_fail_the_oracles() {
 /// `far-root-writes-held-own` fail by it (a `Final` answer of the root's own
 /// stream saw an effect the deposition rolled back), and the same seeds pass
 /// without the knob.
+/// (ADR-87: the knob arm runs with main's answers (`main_answers`), the plain arm is
+/// the default.)
 #[test]
 fn the_own_stream_observer_oracle_fails_the_control_seeds() {
     for seed in [1029u64, 1496] {
         let e = run_seed(
             seed,
-            SimConfig {
+            main_answers(SimConfig {
                 own_stream_honours_on_record: true,
                 ..far_root_writes_held_own_config()
-            },
+            }),
         )
         .err()
         .unwrap_or_else(|| panic!("seed {seed} passed with the knob"));
@@ -26240,6 +26255,9 @@ fn the_handover_configurations_hand_subtrees_over_and_stay_strict() {
 /// asks inside the tenure (`handover_ignores_tenure`: `handover_tenure`), and
 /// grants the requester before the holder's row (`handover_grants_before_release`:
 /// two sequencers for the subtree).
+/// (ADR-87: `handover_grants_before_release` runs with main's answers
+/// (`main_answers`): two sequencers for the subtree only show when a peer's
+/// answer does not wait for the archive.)
 #[test]
 fn the_handover_controls_fail_the_oracles() {
     let controls: [(&str, SimConfig, &[&str]); 4] = [
@@ -26277,10 +26295,10 @@ fn the_handover_controls_fail_the_oracles() {
         ),
         (
             "handover_grants_before_release",
-            SimConfig {
+            main_answers(SimConfig {
                 handover_grants_before_release: true,
                 ..sticky_handover_ping_pong_config()
-            },
+            }),
             &[
                 "I1",
                 "I2",
@@ -26763,12 +26781,14 @@ fn a_leave_that_keeps_the_grants_fails_the_run() {
 /// root's appended index from the stores (`Oracles::note_release_rows`), not
 /// by the core's own counter of the knob's branch
 /// (`deleg_sticky_release_undrained`, which the oracle does not consult).
+/// (ADR-87: with main's answers (`main_answers`), which keeps the seeds below on the
+/// schedules they were found on.)
 #[test]
 fn a_release_before_the_drain_fails_the_run() {
-    let config = SimConfig {
+    let config = main_answers(SimConfig {
         holder_releases_before_drain: true,
         ..sticky_idle_release_config()
-    };
+    });
     // (Seeds re-pinned when the idle release moved into the core, which
     // changed when the holders release: the oracle is the same.)
     // (s4fence: the renewal cap of the simulation moved every sticky schedule;
@@ -26995,7 +27015,10 @@ fn uncapped_renewals(cfg: SimConfig) -> SimConfig {
 
 /// ADR-64 pin: `seed` of `config` fails with the strict S4 tag with the
 /// control (`no_release_cut`: the held release), and passes on the fix with
-/// settles answered at a cut and nothing tagged.
+/// settles answered at a cut and nothing tagged. The control arm runs with
+/// main's answers (`main_answers`): under ADR-87 a holder's row is not answered
+/// to a peer, so no peer is told an unsettled `EIO` under a held release, and
+/// the S4 hazard needs the answer the control restores.
 fn s4_pin(label: &str, config: fn() -> SimConfig, seed: u64) {
     s4_pin_with(label, config, seed, true);
 }
@@ -27006,10 +27029,10 @@ fn s4_pin(label: &str, config: fn() -> SimConfig, seed: u64) {
 fn s4_pin_with(label: &str, config: fn() -> SimConfig, seed: u64, answered_at_cut: bool) -> Report {
     let control = run_seed(
         seed,
-        SimConfig {
+        main_answers(SimConfig {
             no_release_cut: true,
             ..config()
-        },
+        }),
     );
     let e = control.expect_err(&format!(
         "{label} seed {seed}: the control arm did not fail: the S4 control is vacuous"
@@ -27331,13 +27354,15 @@ fn s4_suspend_settle_answered_at_the_cut() {
 /// wakes after the `EIO` and the requester's later ops. The forward queued
 /// while it slept must not run then (I4 `unacked_fails_never_lands_late`).
 /// Seeds 38, 101 and 200 fail on the parent with that late landing.
+/// (ADR-87: with main's answers (`main_answers`): the requester is no longer told
+/// an unsettled `EIO` for a row the holder alone has, which is what this pin needs.)
 #[test]
 fn s4_suspend_in_doubt_rid_does_not_land_after_the_requesters_later_ops() {
     let mut fenced = 0;
     for seed in [38, 101, 200] {
         let report = run_seed(
             seed,
-            config_variant(sticky_s4_suspend_config(), "unsettled"),
+            main_answers(config_variant(sticky_s4_suspend_config(), "unsettled")),
         )
         .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(report.late_landings, 0, "seed {seed}");
@@ -27666,21 +27691,27 @@ fn avail2_a_commit_wait_holds_the_settle() {
 /// its CAS in flight from 32,180 ms to 34,178 (slow lease reads); it
 /// answered node 3's settle of R3.1.40 `Busy` throughout, and the window
 /// ended (EIO at 35,632, I4 "Root(2) during [32632, 34274]"). Non-vacuous:
-/// releasing `Held`s were sent.
+/// releasing `Held`s were sent. (ADR-87: a peer's op under the holder is held
+/// for the archive instead of told `EIO`, which moved 917 off the path; of
+/// seeds 0..299 the finder gives 37, 48, 151, 165, 190, 196, 244 and 248, and
+/// the pin runs 37 and 48.)
 #[test]
 fn avail2_a_releasing_root_holds_the_settle() {
-    let (label, seed) = ("sticky-s4-idle+unsettled+part2-1_4000_12000", 917);
-    let config = SimConfig {
-        lease_reads: SLOW_LEASE_READS,
-        ..label_config(label)
-    };
-    let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
-    assert_eq!(report.late_landings, 0);
-    let held = report
-        .stats
-        .values()
-        .map(|s| s.settles_held_releasing)
-        .sum::<u64>();
+    let label = "sticky-s4-idle+unsettled+part2-1_4000_12000";
+    let mut held = 0;
+    for seed in [37, 48] {
+        let config = SimConfig {
+            lease_reads: SLOW_LEASE_READS,
+            ..label_config(label)
+        };
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+        assert_eq!(report.late_landings, 0);
+        held += report
+            .stats
+            .values()
+            .map(|s| s.settles_held_releasing)
+            .sum::<u64>();
+    }
     assert!(held > 0, "no releasing Held: the pin is vacuous");
 }
 
@@ -27780,7 +27811,8 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
     for (label, seed) in [
         ("flex-tight-late-applied-all+unsettled", 169),
         ("flex-tight-late-applied-all+unsettled", 1144),
-        ("locks-unlinked-delegated-blips-late-applied+unsettled", 106),
+        // (ADR-87 moved 106 off the path; of seeds 0..299 the finder gives 168.)
+        ("locks-unlinked-delegated-blips-late-applied+unsettled", 168),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
@@ -27870,10 +27902,13 @@ fn late511_a_settle_after_a_failed_forward_tombstone_withdraws_its_batch() {
 /// qsla: the same class under `ack=local` (the cell without `s3ack`), at lr,
 /// seeds 1898 and 1606 (Busy x4, then the lease path, with the root reachable
 /// and never asked). (Seed 1381 settles through the inbox: ADR-84's pin below.)
+/// (ADR-87: a peer's op under the holder is held for the archive instead of
+/// told `EIO`, which moved both seeds off the path; of seeds 0..299 the
+/// finder gives 0, 5, 7, 11, 61, ... and the pin runs 0 and 5.)
 #[test]
 fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
-    for seed in [1898, 1606] {
+    for seed in [0, 5] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
@@ -27915,7 +27950,10 @@ fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
 /// must not be pinned green.)
 #[test]
 fn inbask_a_rerouted_inbox_settle_on_the_lease_path_asks_the_root() {
-    let seed = 1381;
+    // (ADR-87: a peer's op under the holder is held for the archive instead of
+    // told `EIO`, which moved 1381 off the path; of seeds 0..299 the finder
+    // gives 0, 7, 61, 88, 192 and 242, and the pin runs 0.)
+    let seed = 0;
     let config = SimConfig {
         lease_reads: SLOW_LEASE_READS,
         ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
@@ -27935,13 +27973,15 @@ fn inbask_a_rerouted_inbox_settle_on_the_lease_path_asks_the_root() {
 
 /// s3hold control: the same cell and seeds without `s3ack` pass (under
 /// `ack=local` the non-stealable holder answers at once).
+/// (ADR-87: the control is main's `ack=local` rule (`main_answers`); by default the
+/// cell holds like the `s3ack` one.)
 #[test]
 fn s3hold_control_the_same_cell_without_s3ack_does_not_land_late() {
     for seed in [1283, 1781] {
-        let config = SimConfig {
+        let config = main_answers(SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
-        };
+        });
         let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(report.late_landings, 0, "seed {seed}");
         assert_eq!(
@@ -28053,7 +28093,7 @@ fn r2_a_lost_answer_and_a_dark_holder_is_classified_r2_dark_holder() {
         ("sticky-r2-directed-susp", true),
     ] {
         let seed = 1;
-        let report = run_seed(seed, sticky_r2_directed_config(suspend))
+        let report = run_seed(seed, main_answers(sticky_r2_directed_config(suspend)))
             .unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
         let p = &report.r2;
         let (fire, _, later) = r2_fired(label, &report);
@@ -28086,7 +28126,10 @@ fn r2_a_lost_answer_and_a_dark_holder_is_classified_r2_dark_holder() {
         );
         let strict = run_seed(
             seed,
-            config_variant(sticky_r2_directed_config(suspend), "unsettled"),
+            config_variant(
+                main_answers(sticky_r2_directed_config(suspend)),
+                "unsettled",
+            ),
         )
         .unwrap_or_else(|e| panic!("{label} seed {seed} +unsettled: {e}"));
         assert_eq!(
@@ -28137,6 +28180,7 @@ fn r2_fired(label: &str, report: &Report) -> (sim::node::DarkFire, u64, constell
 /// the miss of clause `clause`, and the class counts nothing.
 fn r2_stays_a_violation(label: &str, cfg: SimConfig, clause: &str) -> Report {
     let seed = 1;
+    let cfg = main_answers(cfg);
     let report = run_seed(seed, cfg.clone()).unwrap_or_else(|e| panic!("{label}: {e}"));
     let (fire, _, later) = r2_fired(label, &report);
     let p = &report.r2;
@@ -28192,7 +28236,13 @@ fn r2_holder_cut_only_from_the_requester_is_never_classified() {
     let label = "sticky-r2-directed spare [1]";
     let report = run_seed(
         1,
-        sticky_r2_directed_shaped(15_000, false, vec![1], None, None),
+        main_answers(sticky_r2_directed_shaped(
+            15_000,
+            false,
+            vec![1],
+            None,
+            None,
+        )),
     )
     .unwrap_or_else(|e| panic!("{label}: {e}"));
     let p = &report.r2;
@@ -28243,7 +28293,8 @@ fn r2_an_answer_that_reached_the_requester_stays_a_violation() {
 /// itself is pinned by the unit tests, `r2x_holder_back_at_the_window_end`.)
 #[test]
 fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
-    let report = run_seed(1, sticky_r2_directed_config(false)).expect("sticky-r2-directed");
+    let report =
+        run_seed(1, main_answers(sticky_r2_directed_config(false))).expect("sticky-r2-directed");
     let p = &report.r2;
     let eio = p.eio_at_ms.expect("an EIO");
     assert_eq!(
@@ -28252,7 +28303,8 @@ fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
         "the directed run's run-to-EIO span moved: {p:?}"
     );
     let label = "sticky-r2-directed back 20 ms before the EIO";
-    let report = run_seed(1, sticky_r2_back_config(20)).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let report = run_seed(1, main_answers(sticky_r2_back_config(20)))
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
     r2_fired(label, &report);
     let p = &report.r2;
     assert!(
@@ -28269,7 +28321,8 @@ fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
         "{label}: {p:?}"
     );
     let label = "sticky-r2-directed back 300 ms before the EIO";
-    let report = run_seed(1, sticky_r2_back_config(300)).unwrap_or_else(|e| panic!("{label}: {e}"));
+    let report = run_seed(1, main_answers(sticky_r2_back_config(300)))
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
     let p = &report.r2;
     let fire = p.fire.unwrap_or_else(|| panic!("{label}: no fire: {p:?}"));
     assert!(fire.executed && p.landed.is_some(), "{label}: {p:?}");
@@ -28326,7 +28379,9 @@ fn a_whole_release_ends_the_grows_it_did_not_see_root_restart() {
 /// Round 6 (review MUST-2): the final tag has fired on the fix arm. Each
 /// fix-arm negative control, run on the pin seed of its label, fails by the
 /// strict S4 tag with a cut span in its text: (a) the cut row kept off the
-/// stream until the reads clear, (b) the root ignoring the cut mark.
+/// stream until the reads clear, (b) the root ignoring the cut mark. Both run
+/// with main's answers (`main_answers`): the hazard they demonstrate is an
+/// unsettled `EIO` under a cut, which ADR-87 removes from the default.
 fn s4_knob_fires(label: &str, config: fn() -> SimConfig, seed: u64) {
     for (name, knob) in [
         (
@@ -28341,7 +28396,7 @@ fn s4_knob_fires(label: &str, config: fn() -> SimConfig, seed: u64) {
             ..c
         }),
     ] {
-        let e = run_seed(seed, knob(config())).expect_err(&format!(
+        let e = run_seed(seed, main_answers(knob(config()))).expect_err(&format!(
             "{label} seed {seed} +{name}: the tag did not fire"
         ));
         assert!(
@@ -28368,14 +28423,15 @@ fn the_s4_tag_fires_on_the_fix_arm_with_either_negative_control_merge() {
 /// from 4.5 s whose row the root holds from the cut on; the `EIO` must print
 /// the root's append time, not `None` (the history used to keep a table only
 /// when the generations changed, so the cut was seen only with the release).
+/// (ADR-87: with main's answers (`main_answers`), as the other S4 negative controls.)
 #[test]
 fn a_cut_that_arrives_alone_is_in_the_table_history() {
     let e = run_seed(
         3,
-        SimConfig {
+        main_answers(SimConfig {
             root_ignores_cut: true,
             ..sticky_s4_suspend_config()
-        },
+        }),
     )
     .expect_err("suspend seed 3 +root_ignores_cut: the tag did not fire");
     assert!(
@@ -28403,11 +28459,13 @@ fn the_s4_control_arm_reaches_a_held_release_and_the_sweep_line_says_so() {
         ("sticky-s4-idle", sticky_s4_idle_config as fn() -> SimConfig),
         ("sticky-s4-leave", sticky_s4_leave_config),
     ] {
-        let config = move || SimConfig {
-            // The instrument measures the held release; with the cut (the
-            // default) a row release holds nothing back.
-            no_release_cut: true,
-            ..config()
+        let config = move || {
+            main_answers(SimConfig {
+                // The instrument measures the held release; with the cut (the
+                // default) a row release holds nothing back.
+                no_release_cut: true,
+                ..config()
+            })
         };
         let mut totals = OracleTotals::default();
         // The scan from seed 0 has both conditions by seed 78 in both labels
@@ -29464,8 +29522,8 @@ fn ackfix_loss_cells_fire_under_the_negative_control() {
 /// - `handover_grants_before_release`: 3 (864, 1917, 1997; none of the seeds
 ///   0..120 the control's own test runs),
 /// - `deposed_root_strands_own_stream`: 4 (1043, 1289, 1656, 1979),
-/// - `own_stream_honours_on_record`: 9 of the first 12 failing seeds
-///   (95, 223, 594, 997, ...),
+/// - `own_stream_honours_on_record`: 9 (95, 223, 594, 997, ...; 3 more seeds
+///   fail `acked_never_replayed` first),
 /// - `root_ignores_touched` (`sticky-ttl`): 1,111.
 ///
 /// A control that fires on no seed of 2,000 under the fix would be recorded as
@@ -29488,7 +29546,14 @@ fn the_controls_also_fire_under_the_fixes_answers() {
             },
             sticky_handover_ping_pong_config(),
             &[864, 1997],
-            &["I2c unjustified_ships", "did not reach quiescence"],
+            // (A debug build trips `Meta`'s `debug_assert` on the same
+            // condition, shipping a row of an unlisted generation, before
+            // the oracle reads it: `I2c unjustified_ships` in release.)
+            &[
+                "I2c unjustified_ships",
+                "shipping own delegate row",
+                "did not reach quiescence",
+            ],
         ),
         (
             "deposed_root_strands_own_stream",

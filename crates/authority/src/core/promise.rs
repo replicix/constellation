@@ -1383,12 +1383,19 @@ impl Core {
     /// (`strand_for_takeover(gate.epoch)`), and a member's position
     /// `(epoch, jseq)` is reached by the flush's segments and by nothing
     /// earlier: see [`Self::epoch_hold_epoch_for`].
+    ///
+    /// `false`: refused under `ack=s3`, nothing changed. The callers check
+    /// before they write a record; this is the sink's own guard, so no
+    /// path adds a hold that skips it.
     pub(crate) fn adopt_epoch_hold_in_memory(
         &mut self,
         now: Now,
         epoch: Epoch,
         replica: &dyn Replica,
     ) -> bool {
+        if self.epoch_hold_refused_under_s3(epoch) {
+            return false;
+        }
         let carried = self
             .pr
             .carried
@@ -1415,6 +1422,11 @@ impl Core {
             }
         }
         replica.set_holder_epoch(self.lease.epoch_hold().unwrap_or(0));
+        // Unreachable behind the guard above: a real ceiling-0 counter for
+        // the gates, were an adoption under `ack=s3` ever to complete.
+        if self.cfg.ack_s3 {
+            self.stats.epoch_hold_adopted_under_s3 += 1;
+        }
         true
     }
 
@@ -1645,13 +1657,20 @@ impl Core {
             self.owe_epoch_move(replica);
             return;
         }
+        self.skip_ship = true;
+        if !self.adopt_epoch_hold_in_memory(now, at, replica) {
+            // ADR-87: a hold persisted under another `ack` setting is not
+            // restored under `ack=s3`; the move is owed like the other
+            // non-restores (the record is ended by `promise_after_event`).
+            self.skip_ship = false;
+            self.owe_epoch_move(replica);
+            return;
+        }
         tracing::info!(
             node = self.cfg.node_id,
             epoch = at,
-            "re-adopting the persisted epoch hold"
+            "re-adopted the persisted epoch hold"
         );
-        self.skip_ship = true;
-        self.adopt_epoch_hold_in_memory(now, at, replica);
         if self.lease.gate.is_some_and(|g| g.fence_only) {
             self.stats.epoch_restore_fenced += 1;
         }

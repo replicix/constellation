@@ -220,6 +220,14 @@ A late copy of the abandoned write (an inbox
 batch, a forward delayed in transit) is then refused at the owner instead
 of landing over the next owner's writes
 ([ADR-86](../../explanation/DECISIONS.md#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)).
+A write that waits for the archive (ADR-87: a peer's write into a sticky or
+designated subtree while its holder cannot reach the root, or while the root
+is in a one-member epoch) keeps that hold for the whole wait, so the rotation
+and every new tagged write under the grant wait as long: latency only. When
+`repair abandon --force` ends a sticky or designated stream, the root
+reinstates no grant copy it had handed to that generation (the holder may have
+rotated, released or re-granted after its last archived row): the holders
+re-acquire after the grace.
 
 ### Leases, renewal and fencing
 

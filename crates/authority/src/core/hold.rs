@@ -397,8 +397,9 @@ impl Core {
             return;
         }
         // A5: it holds nothing and is not retired (nor with an unwritten
-        // end of a hold of its own).
-        if self.lease.epoch_held() || self.pr.retired || self.hold_rec_dirty() {
+        // end of a hold of its own), and takes holds at all (`ack=s3`
+        // refuses every one, so asking only repeats the refusal).
+        if self.lease.epoch_held() || self.pr.retired || self.hold_rec_dirty() || self.cfg.ack_s3 {
             self.stats.epoch_hold_nudges_ignored_unfit += 1;
             return;
         }
@@ -542,6 +543,31 @@ impl Core {
         }
     }
 
+    /// ADR-87 (fail closed): under `ack=s3` an epoch hold would answer from
+    /// a group's copy while the setting promises the archive, so this node
+    /// takes no hold authority and its writes wait for the bucket. Every
+    /// path that writes a hold record first (the carrier's adoption, a
+    /// transfer) asks this before the record, so none is left for a hold
+    /// that is not taken; the sink asks it again, which is the only guard
+    /// of the restart's restore (it writes none). The setting is per
+    /// mount, so a carried lease of another node's policy, a transfer or a
+    /// restart can all meet it. The warning is once per node (the counter
+    /// is the per-event record).
+    pub(crate) fn epoch_hold_refused_under_s3(&mut self, epoch: Epoch) -> bool {
+        if !self.cfg.ack_s3 {
+            return false;
+        }
+        if self.stats.epoch_hold_refused_under_s3 == 0 {
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch,
+                "an epoch hold is not adopted under ack=s3: writes wait for the bucket"
+            );
+        }
+        self.stats.epoch_hold_refused_under_s3 += 1;
+        true
+    }
+
     /// The carrier takes (adopts) the hold of its carried lease. The record
     /// `Held { key, n, at }` is written durably first: no in-memory hold
     /// without a durable record of it. `false`: no hold (the record forbids
@@ -555,6 +581,9 @@ impl Core {
         via: Adopt,
         replica: &dyn Replica,
     ) -> bool {
+        if self.epoch_hold_refused_under_s3(epoch) {
+            return false;
+        }
         let Some(key) = self.my_carried_key() else {
             return false;
         };
@@ -596,9 +625,8 @@ impl Core {
             // tried (the activation, a report, a round).
             self.stats.epoch_closed_leases_reheld += 1;
         }
-        self.adopt_epoch_hold_in_memory(now, epoch, replica);
-        if self.cfg.ack_s3 {
-            self.stats.epoch_hold_adopted_under_s3 += 1;
+        if !self.adopt_epoch_hold_in_memory(now, epoch, replica) {
+            return false;
         }
         if via == Adopt::ClosedCarried && self.lease.gate.is_some_and(|g| g.fence_only) {
             self.stats.epoch_rehold_gate_carried += 1;

@@ -2406,6 +2406,18 @@ impl Core {
         // requester caches no holder from it. Plan 43 C2g's sweeps: a
         // requester settling at a delegate cut from its dead root took the
         // delegate for the root and never took the lease over.)
+        // ADR-87 (2.3.3): a decided answer to another node that waits for the
+        // archive in a continuation epoch of one member says `Held { Archive }`:
+        // the requester holds for it without a cap while it hears it, so the
+        // capped outwait of ADR-82 is not used.
+        let archive_hold = matches!(
+            self.rd.parked.get(&id),
+            Some(Parked {
+                what: ParkedWhat::Reply { to, .. },
+                durable: Some(_),
+                ..
+            }) if self.epoch_one_waits(*to != self.cfg.node_id)
+        );
         // Plan 46 M1.2 step 13: a settle this root holds for the end of a
         // generation it outwaits says how long (relative, so no clock is
         // shared): the settling client moves its second deadline past it.
@@ -2421,6 +2433,7 @@ impl Core {
         // outwait). A plain `Held` let the window end first while the root
         // that held the answer was reachable.
         let (outwait_ms, commit_hold) = match self.rd.parked.get(&id) {
+            _ if archive_hold => (None, false),
             Some(Parked {
                 what: ParkedWhat::ExecuteReply { settle: true, .. },
                 ..
@@ -2521,7 +2534,11 @@ impl Core {
                         lost_chunk,
                         releasing,
                         yours,
-                        kind: constellation_meta::HoldKind::Plain,
+                        kind: if archive_hold {
+                            constellation_meta::HoldKind::Archive
+                        } else {
+                            constellation_meta::HoldKind::Plain
+                        },
                     },
                     base: None,
                     position: Position::ZERO,
@@ -2983,12 +3000,17 @@ impl Core {
                 // Released by the log, not by the group's commit: the row
                 // reached the log while the root's committed prefix (or the
                 // backup's acknowledgement) had not been heard (ADR-41).
+                // (A non-stealable stream's rows answered to another node
+                // count only the epoch group's word, ADR-87.)
                 let by_log = !self.cfg.ack_s3
-                    && self
-                        .dl
-                        .mine
-                        .get(&g)
-                        .is_some_and(|d| Core::deleg_group_through(d) < i);
+                    && self.dl.mine.get(&g).is_some_and(|d| {
+                        let group = if d.non_stealable && !self.cfg.ns_remote_final {
+                            d.root_group_committed
+                        } else {
+                            Core::deleg_group_through(d)
+                        };
+                        group < i
+                    });
                 self.stats.deleg_stream_acks_by_log += u64::from(by_log);
             }
             // Plan 43 C1-2 (D4): a gated answer released because the gate
