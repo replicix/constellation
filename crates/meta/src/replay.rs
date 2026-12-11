@@ -153,6 +153,7 @@ impl TouchSet {
             | LogRecord::Completed { .. }
             | LogRecord::Refused { .. }
             | LogRecord::InboxAck { .. }
+            | LogRecord::RequesterFloor { .. }
             | LogRecord::DelegateNode { .. }
             | LogRecord::SubtreeReleased { .. }
             | LogRecord::StreamReleased { .. }
@@ -1231,6 +1232,26 @@ fn apply_one(
                 rid.to_key(),
                 crate::store::Meta::encode_refused_row(0, now_ms, *code),
             );
+            Ok(Applied::Done)
+        }
+        // ADR-88 (DF0): node-local like `InboxAck`, durable log content only.
+        LogRecord::RequesterFloor { .. } if !durable => Ok(Applied::Done),
+        LogRecord::RequesterFloor {
+            node,
+            incarnation,
+            floor,
+            pins,
+        } => {
+            crate::store::floor::set_requester_floor_tx(
+                tx,
+                &meta.local,
+                *node,
+                *incarnation,
+                &crate::floor::FloorPins {
+                    floor: *floor,
+                    pins: pins.clone(),
+                },
+            )?;
             Ok(Applied::Done)
         }
         LogRecord::InboxAck { .. } if !durable => Ok(Applied::Done),

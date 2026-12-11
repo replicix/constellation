@@ -2017,6 +2017,13 @@ struct ArchiveInner {
     stream_holes: Vec<String>,
     /// The stream positions the log's `DropHeld` records fill.
     stream_fills: BTreeSet<(u64, u64)>,
+    /// ADR-88 O7 (inbox): the journal replays (`InboxOp::from_journal`,
+    /// not settles) the requesters put into inbox batches, by position
+    /// `(epoch, node, n, i)`.
+    batched_replays: HashMap<(u64, u64, u64, u32), Rid>,
+    /// ADR-88 O7 (inbox): every `InboxAck` position in an applied, unfenced
+    /// segment, with the segment.
+    inbox_acks: Vec<((u64, u64, u64, u32), Seq)>,
 }
 
 /// `top` raised over the consecutive fills of `gen` right above it.
@@ -2078,6 +2085,15 @@ impl ArchiveIndex {
                 g.fenced.insert(seq);
             } else {
                 for (i, rec) in seg.records.iter().enumerate() {
+                    if let LogRecord::InboxAck {
+                        epoch,
+                        node,
+                        n,
+                        i: at,
+                    } = rec
+                    {
+                        g.inbox_acks.push(((*epoch, *node, *n, *at), seq));
+                    }
                     if let Some((rid, code)) = record_outcome(rec) {
                         match g.outcomes.get(&rid).copied() {
                             None => {
@@ -2142,6 +2158,49 @@ impl ArchiveIndex {
                     c0.map_or("Completed".to_string(), |c| format!("Refused({c:?})")),
                     c1.map_or("Completed".to_string(), |c| format!("Refused({c:?})")),
                 )
+            })
+            .collect()
+    }
+
+    /// ADR-88 O7 (inbox): the journal replays a requester put into the
+    /// inbox batch `batch` (each by its position), noted when it is PUT.
+    pub fn note_inbox_batch(&self, batch: &constellation_store_s3::inbox::InboxBatch) {
+        let mut g = self.inner.lock().unwrap();
+        for (i, op) in batch.ops.iter().enumerate() {
+            let Ok(i) = u32::try_from(i) else {
+                continue;
+            };
+            if op.from_journal && !op.settle {
+                let rid = Rid {
+                    node: op.rid.node,
+                    incarnation: op.rid.incarnation,
+                    seq: op.rid.seq,
+                };
+                g.batched_replays
+                    .insert((batch.epoch, batch.node, batch.n, i), rid);
+            }
+        }
+    }
+
+    /// ADR-88 O7 (inbox): a journal replay whose batch position the log
+    /// acknowledges (an `InboxAck`: the drain answered the position) while
+    /// the log carries no outcome of its rid: the drain skipped it, so a row
+    /// that executed and may have been acknowledged never landed. One
+    /// description per rid.
+    pub fn skipped_journal_replays(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        let mut seen = HashSet::new();
+        g.inbox_acks
+            .iter()
+            .filter_map(|(at, seq)| {
+                let rid = *g.batched_replays.get(at)?;
+                (!g.outcomes.contains_key(&rid) && seen.insert(rid)).then(|| {
+                    format!(
+                        "O7 journal_replay_skipped: the inbox position {at:?} of the journal replay of \
+                         rid {rid:?} is acknowledged in segment {seq}, but the log carries no outcome \
+                         of the rid: a replay of a row that executed is never skipped"
+                    )
+                })
             })
             .collect()
     }
@@ -3976,6 +4035,12 @@ pub struct Findings {
     /// Plan 43 C2a, D6 of C0: an unjournaled refusal answered to a client
     /// whose rid the log later completes (a failure under `strict_settle`).
     pub unjournaled_landed: Vec<String>,
+    /// ADR-88 O2: a final refusal a requester was sent (a forward's reply)
+    /// with no row of its rid in the answerer's journal before it left: one
+    /// description each. Counted by [`Self::unjournaled_refusals`] too; this
+    /// is the failing subset (a frozen epoch's `EROFS`, which the requester
+    /// holds back and retries, is not).
+    pub o2: Vec<String>,
     /// I1: the descriptions, in emission order.
     pub i1: Vec<String>,
     /// Answers RootGroup committed by the answerer's epoch's configuration
@@ -4049,6 +4114,7 @@ impl Findings {
             &self.i2c,
             &self.i4,
             &self.unjournaled_landed,
+            &self.o2,
             &self.i5,
             &self.i6,
             &self.cut,
@@ -4458,6 +4524,24 @@ pub fn end_of_run(
                 *f.unjournaled_refusals
                     .entry(a.kind.refusal_name())
                     .or_default() += 1;
+                // ADR-88 O2: a final refusal that left a node as a forward's
+                // reply (a requester hears it, or relays it) has the decider's
+                // row before it goes: this one had none. (`EROFS` of a frozen
+                // epoch is no final answer: its requester holds it and asks
+                // again.)
+                if a.reply && a.kind != OutcomeKind::Refused(Code::ReadOnly) {
+                    f.o2.push(format!(
+                        "O2 refusal_without_a_row: node {} answered rid {:?} ({}) at t={} ms \
+                         (tick {}) as a forward's reply with no row of the rid in its journal \
+                         (what the judgement saw: {})",
+                        a.node,
+                        a.rid,
+                        a.kind.name(),
+                        a.at_ms,
+                        a.tick,
+                        j.detail
+                    ));
+                }
                 // `EROFS` (a frozen epoch's refusal) is not final: the
                 // caller retries the op, the sim's client under the same
                 // rid, and the op then runs.
@@ -6745,6 +6829,40 @@ mod tests {
         );
     }
 
+    /// ADR-88 O2: a final refusal that left a node as a forward's reply with
+    /// no row of its rid in the journal is a violation, whether or not the rid
+    /// lands; an own client's answer, a frozen epoch's `EROFS` and a refusal
+    /// a row backs are not.
+    #[test]
+    fn o2_a_forward_replys_refusal_with_no_row_is_reported() {
+        let r = rid(1, 1);
+        let mut a = ack(1, r, 1, OutcomeKind::Refused(Code::CrossDevice), true);
+        if let Some(j) = a.judged.as_mut() {
+            j.class = None;
+            j.expected = Expected::Unjournaled;
+        }
+        let f = findings(vec![a.clone()], &[]);
+        assert_eq!(f.o2.len(), 1, "{:?}", f.o2);
+        assert!(f.o2[0].contains("O2 refusal_without_a_row"));
+        let mut own = a.clone();
+        own.reply = false;
+        assert!(
+            findings(vec![own], &[]).o2.is_empty(),
+            "an own client's answer"
+        );
+        let mut frozen = a.clone();
+        frozen.kind = OutcomeKind::Refused(Code::ReadOnly);
+        assert!(
+            findings(vec![frozen], &[]).o2.is_empty(),
+            "a frozen epoch's EROFS"
+        );
+        let backed = ack(1, r, 1, OutcomeKind::Refused(Code::CrossDevice), true);
+        assert!(
+            findings(vec![backed], &[]).o2.is_empty(),
+            "a refusal a row backs"
+        );
+    }
+
     /// lki1 triage (`delegated-designated+commit` seed 69000): a lone root's
     /// `EROFS` under an unreachable designation journals nothing; its claim
     /// (the nominal rule of nothing journaled) is not compared with the
@@ -6773,6 +6891,50 @@ mod tests {
         );
         assert!(a.is_fenced(2));
         assert_eq!(a.outcome_of(rid(1, 3)).map(|(s, _, _)| s), Some(3));
+    }
+
+    /// ADR-88 O7 (inbox; mutation m53): a journal replay whose batch
+    /// position the log acknowledges with no outcome of its rid was skipped
+    /// by the drain: reported. One with its outcome, a client op of the
+    /// batch, and a replay whose position is not acknowledged are not.
+    #[test]
+    fn o7_an_acknowledged_inbox_replay_with_no_outcome_is_reported() {
+        use constellation_store_s3::inbox::{InboxBatch, InboxOp, InboxRid};
+        let op = |seq: u64, from_journal: bool| InboxOp {
+            rid: InboxRid {
+                node: 2,
+                incarnation: 1,
+                seq,
+            },
+            op: Vec::new(),
+            deps: Vec::new(),
+            lock_tag: Vec::new(),
+            settle: false,
+            touched_gen: 0,
+            from_journal,
+        };
+        let a = ArchiveIndex::default();
+        a.note_inbox_batch(&InboxBatch {
+            epoch: 1,
+            node: 2,
+            incarnation: 1,
+            n: 0,
+            submitted_unix_ms: 0,
+            ops: vec![op(3, true), op(4, true), op(5, false), op(6, true)],
+            wants_lease: false,
+        });
+        let ack = |i: u32| LogRecord::InboxAck {
+            epoch: 1,
+            node: 2,
+            n: 0,
+            i,
+        };
+        let mut s = seg(1, &[rid(2, 4)]);
+        s.records.extend([ack(0), ack(1), ack(2)]);
+        a.note_segment(1, s);
+        let found = a.skipped_journal_replays();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("seq: 3"), "{found:?}");
     }
 
     #[test]

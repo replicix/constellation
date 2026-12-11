@@ -2218,6 +2218,7 @@ fn forward(req: u64, rid: Rid, op: MutateOp, settle: bool) -> Event {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     }
 }

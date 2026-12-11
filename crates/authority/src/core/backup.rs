@@ -3394,6 +3394,18 @@ impl Core {
         out.push(Action::Send { to, msg });
     }
 
+    /// ADR-88 (DF2): the S-check at the executor's answer funnel. Not wired
+    /// on this tree (main's behaviour): the tests of the check call it, and it
+    /// does nothing.
+    #[cfg(test)]
+    pub(crate) fn s_check_answer(
+        &mut self,
+        _rid: Rid,
+        _outcome: &mut MutateOutcome,
+        _replica: &dyn Replica,
+    ) {
+    }
+
     /// `ship_landed`: journal rows `seqs` are in the log, shipped through
     /// `through`.
     pub(crate) fn note_shipped(&mut self, seqs: &[u64], through: u64) {

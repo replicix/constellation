@@ -100,6 +100,7 @@ fn forward(
             touched_gen: 7,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     (out, ino)
@@ -310,6 +311,7 @@ fn u2h_a_settle_refused_for_the_log_tells_its_requester_held() {
             touched_gen: 7,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     assert_eq!(

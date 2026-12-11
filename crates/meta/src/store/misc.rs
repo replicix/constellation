@@ -306,6 +306,27 @@ impl Meta {
         Ok(())
     }
 
+    /// Tests only (`test-util`): fail this store's next `n` reads of a
+    /// requester's logged floor (`req_floor:*`, [`Meta::requester_floor`])
+    /// with an I/O error.
+    pub fn fail_floor_reads_for_tests(&self, n: u32) {
+        self.floor_read_faults
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests only (`test-util`): forget the floors seen on forwards, as a
+    /// restart does (the logged ones stay).
+    pub fn forget_seen_floors_for_tests(&self) {
+        self.floors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn take_floor_read_fault(&self) -> Result<(), MetaError> {
+        Self::take_fault(&self.floor_read_faults, "floor read")
+    }
+
     pub(crate) fn take_released_mark_fault(&self) -> Result<(), MetaError> {
         Self::take_fault(&self.released_mark_faults, "read")
     }

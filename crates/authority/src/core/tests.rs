@@ -1445,6 +1445,7 @@ fn a_peers_forward_is_busy_while_fenced_and_executes_once_the_gate_opens() {
         touched_gen: 0,
         inbox_ever: false,
         echo: None,
+        df: Default::default(),
     };
     let out = h.step(Event::Peer {
         from: 2,
@@ -1539,6 +1540,7 @@ fn a_reply_base_names_the_unshipped_overlap() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         match sends(&out)[0].1 {
@@ -1605,6 +1607,7 @@ fn a_reply_base_counts_an_unshipped_link_of_the_inode_a_name_leaves() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         match sends(&out)[0].1 {
@@ -2042,6 +2045,7 @@ fn forward_event(h: &mut Harness, req: u64, name: &str) -> Event {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     }
 }
@@ -6025,6 +6029,7 @@ fn a_reply_base_is_the_last_shipped_touch_not_the_head() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         match sends(&out)[0].1 {
@@ -6712,6 +6717,56 @@ fn a_base_held_shadow_still_covers_its_keys() {
         .is_some());
 }
 
+/// D13 (ADR-88, DF2, MUST-8): the sequencer accepted the op, and this
+/// replica's shadow install fails (a store error). The caller is not told
+/// `EIO` for a write that ran: the op waits for its row in the log and is
+/// answered `Accepted` from it. Fails on the parent: `EIO` at once.
+#[test]
+fn doubtfence_d13_a_failed_shadow_install_waits_for_the_log_then_accepts() {
+    let mut t = stale_base_rename(true);
+    let applied = t.requester.meta.applied_seq().unwrap();
+    let position = constellation_meta::Position {
+        seq: 1,
+        ..constellation_meta::Position::ZERO
+    };
+    let records = t.rename.clone();
+    constellation_meta::fail_shadow_installs_on_this_thread_for_tests(1);
+    let out = stale_base_reply(
+        &mut t,
+        MutateOutcome::Accepted {
+            epoch: 1,
+            records: records.clone(),
+        },
+        Some(applied),
+        position,
+    );
+    constellation_meta::fail_shadow_installs_on_this_thread_for_tests(0);
+    assert!(
+        replies(&out).is_empty(),
+        "an op the sequencer accepted is not answered EIO: {out:?}"
+    );
+    assert_eq!(t.requester.core.stats.shadow_install_waits, 1);
+    // The log delivers the rows; the op is answered from it.
+    let mut delivered = t.unshipped.clone();
+    delivered.extend(records);
+    delivered.push(LogRecord::Completed { rid: t.rid });
+    crate::replica::Replica::apply_segment(&t.requester.meta, 2, 1, 9, &[], &[], &delivered)
+        .unwrap();
+    let mut out = Vec::new();
+    let now = t.requester.clk();
+    t.requester
+        .core
+        .answer_awaiting_log(now, &t.requester.meta, &mut out);
+    let told = replies(&out);
+    assert!(
+        matches!(
+            told.as_slice(),
+            [(r, ClientReply::Outcome(MutateOutcome::Accepted { .. }))] if *r == t.rid
+        ),
+        "{out:?}"
+    );
+}
+
 /// `long-delegated+links-local+stalebase` seed 579: the holder accepted a
 /// rename of one name of an inode onto another name of the same inode (POSIX
 /// no-op, `Same`; the holder's records are `[Completed]`), on a link this
@@ -7094,6 +7149,7 @@ fn replay_copy_at(h: &mut Harness, from: NodeId, rid: Rid, op: MutateOp) -> Muta
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     if let Some(outcome) = reply_in(&out) {
@@ -9451,6 +9507,7 @@ mod own_chunks {
                     touched_gen: 0,
                     inbox_ever: false,
                     echo: None,
+                    df: Default::default(),
                 },
             });
             let [(2, reply @ PeerMsg::MutateReply { base, .. })] = sends(&out)[..] else {
@@ -9561,6 +9618,7 @@ mod own_chunks {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         };
         let tick = |holder: &mut Harness, ms: u64| {
             let out = holder.step(Event::Peer {
@@ -10044,6 +10102,7 @@ mod own_chunks {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             }
         }
 
@@ -11802,6 +11861,7 @@ mod cto {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -14028,6 +14088,7 @@ mod cto {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         let answered = |out: &[Action]| {
@@ -16421,6 +16482,7 @@ mod refusal_outcomes {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -36109,6 +36171,7 @@ mod locks {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -40931,6 +40994,7 @@ fn a_forward_refused_by_a_journaled_designation_refusal_waits_for_its_row() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     };
@@ -41045,6 +41109,7 @@ fn a_write_into_a_fresh_delegation_is_recalled_until_the_root_sees_the_delegate(
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -41163,6 +41228,7 @@ mod s3_no_loops {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -41744,6 +41810,7 @@ mod s3_no_loops {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         }
     }
@@ -42836,6 +42903,7 @@ fn inbox_batch(
             lock_tag: Vec::new(),
             settle: false,
             touched_gen: 0,
+            from_journal: false,
         }],
         wants_lease: false,
     }
@@ -43354,6 +43422,7 @@ fn a_delegate_reply_base_covers_what_it_applied_before_the_grant_and_streamed_st
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         // (The designee's answer to another node waits for the log, ADR-87.)
@@ -45394,6 +45463,7 @@ fn a_forward_to_a_restarted_holder_readopts_its_own_lease() {
         touched_gen: 0,
         inbox_ever: false,
         echo: None,
+        df: Default::default(),
     };
     let out = h.step(Event::Peer {
         from: 2,
@@ -45481,6 +45551,7 @@ fn a_readoption_claims_nothing_but_its_own_unreleased_lease() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         let (get, _) = s3_ops(&out)
@@ -45522,6 +45593,7 @@ fn a_readoption_claims_nothing_but_its_own_unreleased_lease() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(
@@ -45592,6 +45664,7 @@ fn readopt_started() -> (Harness, Lease, Vec<Action>) {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     assert_eq!(h.core.job(), Some(JobKind::Acquire));
@@ -45840,6 +45913,7 @@ fn a_readoption_that_keeps_losing_its_cas_is_refused_after_the_bound() {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     assert_eq!(h.core.job(), Some(JobKind::Acquire), "{out:?}");
@@ -45881,6 +45955,7 @@ fn a_released_lease_is_not_readopted_for_a_forward() {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     assert!(
@@ -54971,6 +55046,7 @@ mod answer_sources {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(matches!(
@@ -55017,6 +55093,7 @@ mod answer_sources {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert_eq!(h.core.stats.ack_classes, before);
@@ -55153,6 +55230,7 @@ mod stream_end {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(
@@ -55750,6 +55828,7 @@ mod deleg_group {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -55952,6 +56031,7 @@ mod deleg_group {
                     touched_gen: 0,
                     inbox_ever: false,
                     echo: None,
+                    df: Default::default(),
                 },
             })
         };
@@ -57395,6 +57475,7 @@ mod deleg_group {
                     touched_gen: 0,
                     inbox_ever: false,
                     echo: None,
+                    df: Default::default(),
                 },
             })
         };
@@ -57489,6 +57570,7 @@ mod deleg_group {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert_eq!(
@@ -57742,6 +57824,7 @@ mod deleg_group {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -65427,6 +65510,7 @@ mod c1_class {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(sends(&out).iter().all(|(_, m)| !matches!(
@@ -65562,6 +65646,61 @@ mod c1_class {
         assert_eq!(h.core.stats.acks_downgraded_lone, 0);
     }
 
+    /// D4, the C1-2/C1-3 review, amended by ADR-88 (DF2): the gate goes off
+    /// while an answer is parked, and the store fails the `Lone` re-tag. The
+    /// row keeps its gated class, so the answer can claim neither it nor
+    /// `Lone`; the row stands and may land, so the op is not answered `EIO`:
+    /// it stays registered and asks again at its backoff.
+    /// Fails on the parent: the op was answered `EIO` (and before the C1-2
+    /// review, `Accepted` as `Lone`).
+    #[test]
+    fn a_failed_retag_at_the_gate_off_keeps_the_op_asking() {
+        let (mut h, _) = listed_holder();
+        let rid = h.rid(2);
+        let out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: h.create("r"),
+            tag: Default::default(),
+        });
+        assert!(sources(&out).is_empty(), "parked for the backup: {out:?}");
+        gate_goes_off(&mut h);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
+        let mut out = Vec::new();
+        h.core.complete_ready(h.clk(), &h.meta, &mut out);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
+        let replies: Vec<_> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::Reply { rid: r, reply, .. } if *r == rid => Some(reply.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(replies.is_empty(), "no answer, least of all `EIO`: {out:?}");
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::SetTimer {
+                    kind: TimerKind::ForwardBackoff,
+                    ..
+                }
+            )),
+            "the op asks again at its backoff: {out:?}"
+        );
+        assert!(h.core.clients.contains_key(&rid), "the op stays registered");
+        assert_eq!(h.core.stats.held_unrecorded, 1);
+        // (Held by the re-tag's own refusal, not by the requester funnel.)
+        assert_eq!(
+            (
+                h.core.stats.requester_answer_mismatch_log,
+                h.core.stats.requester_answer_withheld_own_row
+            ),
+            (0, 0)
+        );
+        assert_eq!(classes_of(&h, rid), vec![RowCommit::ROOT_GROUP]);
+        assert_eq!(h.core.stats.acks_downgraded_lone, 0);
+    }
+
     /// The same at a dedup: a forward's retry finds its gated row with the
     /// gate off. Plan 43 C2: another node is never answered on this disk
     /// alone, so nothing is re-tagged (a re-tag the store would fail is
@@ -65589,6 +65728,7 @@ mod c1_class {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         };
         let replies = |out: &[Action]| {
@@ -65675,6 +65815,7 @@ mod c1_class {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         };
         let committed = |out: &[Action]| {
@@ -67071,6 +67212,7 @@ mod c2f_lone_root {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         }
     }
@@ -67444,6 +67586,7 @@ mod c2f_lone_root {
                     touched_gen: 0,
                     inbox_ever: false,
                     echo: None,
+                    df: Default::default(),
                 },
             });
             assert!(answers(&out).is_empty(), "waits for the archive: {out:?}");
@@ -67753,6 +67896,7 @@ mod c2g_settle {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         }
     }
@@ -67884,6 +68028,7 @@ mod c2g_settle {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         };
         let op = h.create("p");
@@ -69669,6 +69814,7 @@ mod c2g_settle {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         let reply = sends(&out).into_iter().find_map(|(to, m)| match m {
@@ -71885,6 +72031,7 @@ mod c2g_settle {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(
@@ -72906,6 +73053,7 @@ fn a_delegates_held_answer_is_not_the_roots() {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     let held = sends(&out).into_iter().find_map(|(to, m)| match m {
@@ -73100,6 +73248,7 @@ mod await_retry {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -73194,6 +73343,7 @@ mod await_retry {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert_eq!(
@@ -73243,6 +73393,7 @@ mod await_retry {
                     touched_gen: 0,
                     inbox_ever: false,
                     echo: None,
+                    df: Default::default(),
                 },
             });
             // (A ship round: the plan the answer's flag reads.)
@@ -73638,6 +73789,7 @@ mod await_retry {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert_eq!(
@@ -73736,6 +73888,7 @@ mod await_retry {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -75140,6 +75293,7 @@ mod await_retry {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(
@@ -76333,6 +76487,7 @@ mod await_retry {
                     touched_gen: 0,
                     inbox_ever: false,
                     echo: None,
+                    df: Default::default(),
                 },
             })
         };
@@ -76697,6 +76852,7 @@ mod m11_step5 {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(!h.core.root_lone(), "a peer asked: no singleton any more");
@@ -76766,6 +76922,7 @@ mod m11_step5 {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(swap_lease(&out).is_some_and(|l| !l.singleton), "{out:?}");
@@ -77295,6 +77452,7 @@ mod hold_ack {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         (rid, out)
@@ -78051,6 +78209,40 @@ mod hold_ack {
         );
     }
 
+    /// FX-1 round 2, MUST 1, the release path, amended by ADR-88 (DF2): an
+    /// own answer parked under a root group and released by a member's copy
+    /// in the hold whose re-tag the store fails is not `EIO` (the row stands
+    /// and may land) and never the parked root group's claim for a row the
+    /// store still tags so: the op stays registered and asks again at its
+    /// backoff, and the retry by rid re-tags and answers.
+    #[test]
+    fn a_failed_retag_at_the_holds_release_keeps_the_op_asking() {
+        use constellation_meta::{GroupOn, RowCommit};
+        let mut h = pre_epoch(replicix_objcas::AckPolicy::Backup, vec![2]);
+        let (rid, out) = create_nowait(&mut h, 1, "parked");
+        assert!(!accepted_to_client(&out, rid), "waits for the group");
+        form_epoch(&mut h, 1);
+        let tip = tip(&h);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
+        let out = ack(&mut h, 2, 1, tip);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
+        assert!(own_outcomes(&out, rid).is_empty(), "no `EIO`: {out:?}");
+        assert!(h.core.clients.contains_key(&rid), "the op stays registered");
+        assert_eq!(h.core.stats.held_unrecorded, 1);
+        assert_eq!(
+            (
+                h.core.stats.requester_answer_mismatch_log,
+                h.core.stats.requester_answer_withheld_own_row
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            tag_of(&h, rid),
+            Some(RowCommit::group(3, GroupOn::Root)),
+            "the failed re-tag changed nothing"
+        );
+    }
+
     /// The same for a remote requester (the `Reply` arm): `EIO`, not
     /// committed, counted as the uncommitted answer it is.
     #[test]
@@ -78075,6 +78267,93 @@ mod hold_ack {
             (after[0] - before[0], after[2] - before[2]),
             (0, 1),
             "counted as an uncommitted (lone) answer"
+        );
+        assert_eq!(tag_of(&h, rid), Some(RowCommit::group(3, GroupOn::Root)));
+    }
+
+    /// Review SHOULD-4: an in-doubt op whose completed row's class the store
+    /// cannot record (`own_completed_answer`) asks again at its backoff and
+    /// leaves nothing behind: no parked answer for `finish` to find later
+    /// (a leak if the op then ends in doubt), and no resolved count. Fails
+    /// on the parent: the entry was parked and counted before the bail-out.
+    #[test]
+    fn an_in_doubt_completion_the_store_cannot_class_parks_and_counts_nothing() {
+        let mut h = pre_epoch(replicix_objcas::AckPolicy::Backup, vec![2]);
+        let (rid, _) = create_nowait(&mut h, 1, "parked");
+        form_epoch(&mut h, 1);
+        h.core.rd.parked_local.remove(&rid);
+        let resolved = h.core.stats.forward_indoubt_resolved;
+        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
+        let mut out = Vec::new();
+        let got = h
+            .core
+            .own_completed_answer(h.clk(), rid, 1, &h.meta, &mut out);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
+        assert!(matches!(got, Some(MutateOutcome::Held { .. })), "{got:?}");
+        assert_eq!(h.core.stats.held_unrecorded, 1);
+        assert!(
+            !h.core.rd.parked_local.contains_key(&rid),
+            "an answer was parked for an op that asks again"
+        );
+        assert_eq!(h.core.stats.forward_indoubt_resolved, resolved);
+    }
+
+    /// Review SHOULD-4, the `Abandoned` branch of `own_completed_answer`: a
+    /// settle's refusal row whose class the store cannot record asks again
+    /// and leaves nothing behind either (no parked answer, no resolved
+    /// count). Fails on the parent: both were done before the bail-out.
+    #[test]
+    fn an_in_doubt_refusal_the_store_cannot_class_parks_and_counts_nothing() {
+        let mut h = pre_epoch(replicix_objcas::AckPolicy::Backup, vec![2]);
+        form_epoch(&mut h, 1);
+        let rid = h.rid(77);
+        h.meta
+            .journal_refusal(rid, crate::ABANDONED_CODE, None)
+            .expect("journal the refusal");
+        let resolved = h.core.stats.forward_indoubt_resolved;
+        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
+        let mut out = Vec::new();
+        let got = h
+            .core
+            .own_completed_answer(h.clk(), rid, 1, &h.meta, &mut out);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
+        assert!(matches!(got, Some(MutateOutcome::Held { .. })), "{got:?}");
+        assert_eq!(h.core.stats.held_unrecorded, 1);
+        assert!(
+            !h.core.rd.parked_local.contains_key(&rid),
+            "an answer was parked for an op that asks again"
+        );
+        assert_eq!(h.core.stats.forward_indoubt_resolved, resolved);
+    }
+
+    /// The same for a remote requester (the `Reply` arm), ADR-88 (DF2): a
+    /// non-final `Held` (its requester asks again, spending no attempt), not
+    /// `EIO`, and no answer is counted.
+    #[test]
+    fn a_failed_retag_at_the_holds_release_holds_a_remote_requester() {
+        use constellation_meta::{GroupOn, RowCommit};
+        let mut h = pre_epoch(replicix_objcas::AckPolicy::Backup, vec![2]);
+        let (rid, out) = remote_create(&mut h, 3, 1, "parked");
+        assert!(peer_replies(&out, 3).is_empty(), "waits for the group");
+        form_epoch(&mut h, 1);
+        let tip = tip(&h);
+        let before = h.core.stats.ack_classes;
+        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
+        let out = ack(&mut h, 2, 1, tip);
+        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
+        assert_eq!(
+            peer_replies(&out, 3),
+            vec![(
+                MutateOutcome::held(h.core.cfg.recall_hold_ms.max(50)),
+                false
+            )],
+            "{out:?}"
+        );
+        let after = h.core.stats.ack_classes;
+        assert_eq!(
+            (after[0] - before[0], after[2] - before[2]),
+            (0, 0),
+            "no answer given, none counted"
         );
         assert_eq!(tag_of(&h, rid), Some(RowCommit::group(3, GroupOn::Root)));
     }
@@ -78312,7 +78591,10 @@ mod hold_ack {
             3,
             OpId(77),
             rid,
-            MutateOutcome::Abandoned,
+            MutateOutcome::Accepted {
+                epoch: 1,
+                records: Vec::new(),
+            },
             None,
             Default::default(),
             0,
@@ -78350,7 +78632,10 @@ mod hold_ack {
             3,
             OpId(78),
             rid,
-            MutateOutcome::Abandoned,
+            MutateOutcome::Accepted {
+                epoch: 1,
+                records: Vec::new(),
+            },
             None,
             Default::default(),
             0,
@@ -92953,6 +93238,7 @@ mod step5_sticky_release {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -93266,6 +93552,7 @@ mod step5_sticky_release {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert_eq!(r.core.stats.settles_refused, 1);
@@ -95446,6 +95733,7 @@ mod route_fence_executor {
                 touched_gen,
                 inbox_ever,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -95942,6 +96230,42 @@ mod route_fence_executor {
         assert!(ran(&h, 2, 1), "the lease holder did not run the forward");
     }
 
+    /// s4fence, amended by ADR-88 (DF4): a node that holds the lease (and is
+    /// also the designee of the generation) was never "stale"; the lease-holder
+    /// exemption is gone, the echo and the renewal window bind every executor.
+    /// The predicate that guards the delegate path and the park release: stale
+    /// without a renewal whoever holds the lease. The forward itself, routed
+    /// by the generation, is run by the lease holder's own path (it calls only
+    /// the route fence) under the root's echo gate, which a valid echo meets.
+    #[test]
+    fn the_lease_holder_designee_is_stale_for_a_peers_forward_like_any_executor() {
+        let (mut h, d1) = designee();
+        h.core.cfg.ack_s3 = true;
+        let now = h.clk();
+        assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
+        assert!(
+            h.core.ns_peer_stale(now, 2, 7),
+            "an unrenewed designee is stale"
+        );
+        h.hold(5, None);
+        let now = h.clk();
+        // ADR-88 (DF4): no lease-holder exemption any more. Its own
+        // designee path is judged like any executor's, so an unrenewed
+        // generation is stale for a peer's forward whoever holds the lease.
+        assert!(
+            h.core.ns_peer_stale(now, 2, 7),
+            "the lease holder is no exemption"
+        );
+        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
+        assert!(
+            matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+            "{out:?}"
+        );
+        assert!(ran(&h, 2, 1), "the lease holder did not run the forward");
+        // (The root's own gate judged it by its echo: bound, and it ran.)
+        assert_eq!(h.core.stats.echo_bound_root, 1);
+    }
+
     /// s4fence (Fable M1b): a park released while the holder has no renewal
     /// answered inside the window is not run, though it is young on both
     /// clocks. Fails without the freshness test at the release.
@@ -96049,6 +96373,7 @@ mod route_fence_executor {
             inbox_ever: false,
             echo: None,
             run_by: None,
+            from_journal: false,
         };
         let now = h.clk();
         assert!(
@@ -96092,6 +96417,7 @@ mod route_fence_executor {
             inbox_ever: true,
             echo: None,
             run_by: None,
+            from_journal: false,
         };
         let now = h.clk();
         for routed in [0, 7] {
@@ -96161,6 +96487,7 @@ mod route_fence_executor {
             inbox_ever: true,
             echo: None,
             run_by: None,
+            from_journal: false,
         };
         assert!(h
             .core
@@ -96347,6 +96674,7 @@ mod route_fence_executor {
                 touched_gen: 7,
                 inbox_ever: true,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert!(outcome_to(&out, 2).is_none(), "{out:?}");
@@ -96390,6 +96718,7 @@ mod route_fence_executor {
                 touched_gen: 7,
                 inbox_ever: true,
                 echo: None,
+                df: Default::default(),
             },
         });
         assert_eq!(
@@ -97152,12 +97481,15 @@ mod route_fence_executor {
             incarnation: 1,
             seq,
         };
+        // (ADR-88: every executor judges a forward by its echo; the harness
+        // sends the one a requester that has just heard this node would.)
         let fence = crate::core::holder::Fence {
             routed_gen,
             touched_gen,
             inbox_ever,
-            echo: None,
+            echo: h.auto_echo.then(|| h.echo_now(h.core.dl_t().settle_window)),
             run_by: None,
+            from_journal: false,
         };
         let mut out = Vec::new();
         let now = h.clk();
@@ -97518,7 +97850,7 @@ mod route_fence_root {
     /// The root (node 1, epoch 2) with `/d1` granted sticky to node 3 as
     /// generation `gen`, node 3 not reached; node 2's link is down (its
     /// inbox is polled).
-    fn sticky_root() -> (Harness, Ino, u64) {
+    pub(super) fn sticky_root() -> (Harness, Ino, u64) {
         sticky_root_to(3)
     }
 
@@ -97564,7 +97896,7 @@ mod route_fence_root {
         })
     }
 
-    fn create_in(h: &Harness, dir: Ino, name: &str) -> MutateOp {
+    pub(super) fn create_in(h: &Harness, dir: Ino, name: &str) -> MutateOp {
         MutateOp::Create {
             parent: dir,
             name: name.into(),
@@ -97576,7 +97908,7 @@ mod route_fence_root {
     }
 
     /// A rename from the root into `/d1`: keys across the grant.
-    fn cross_op(h: &Harness, d1: Ino) -> MutateOp {
+    pub(super) fn cross_op(h: &Harness, d1: Ino) -> MutateOp {
         let x = h.meta.allocate_ino(ROOT_INO).unwrap();
         Replica::apply_segment(
             &h.meta,
@@ -97605,7 +97937,7 @@ mod route_fence_root {
         }
     }
 
-    fn rid_of(from: NodeId, seq: u64) -> Rid {
+    pub(super) fn rid_of(from: NodeId, seq: u64) -> Rid {
         Rid {
             node: from,
             incarnation: 1,
@@ -97613,7 +97945,7 @@ mod route_fence_root {
         }
     }
 
-    fn forward(
+    pub(super) fn forward(
         h: &mut Harness,
         from: NodeId,
         req: u64,
@@ -97651,18 +97983,19 @@ mod route_fence_root {
                 touched_gen,
                 inbox_ever,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
 
-    fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
+    pub(super) fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
         sends(out).into_iter().find_map(|(t, m)| match m {
             PeerMsg::MutateReply { outcome, .. } if t == to => Some(outcome.clone()),
             _ => None,
         })
     }
 
-    fn has_outcome(h: &Harness, from: NodeId, seq: u64) -> bool {
+    pub(super) fn has_outcome(h: &Harness, from: NodeId, seq: u64) -> bool {
         let rid = rid_of(from, seq);
         h.meta.recent_outcome(rid).is_some()
             || h.meta.completed_outcome(rid).ok().flatten().is_some()
@@ -97688,7 +98021,7 @@ mod route_fence_root {
 
     /// The poll of node 2's inbox answered with `batch`; the actions of the
     /// answer.
-    fn drain_poll(
+    pub(super) fn drain_poll(
         h: &mut Harness,
         batch: constellation_store_s3::inbox::InboxBatch,
     ) -> Vec<Action> {
@@ -97699,7 +98032,7 @@ mod route_fence_root {
         })
     }
 
-    fn batch_of(
+    pub(super) fn batch_of(
         op: &MutateOp,
         seq: u64,
         touched_gen: u64,
@@ -100911,6 +101244,7 @@ mod late_landing_replay {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         }
     }
@@ -101018,6 +101352,93 @@ mod late_landing_replay {
         h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
         assert_eq!(h.core.stats.unacked_replay_settles_sent, 1, "{out:?}");
         assert!(settled_as_abandoned(&h, rid), "{out:?}");
+    }
+
+    /// D9k D (ADR-88, DF0 rule 6): a foreign (or unacknowledged) replay entry
+    /// whose rid is at or below its requester's floor, not pinned, with no
+    /// outcome, is retired: the requester decided it and no copy runs, so
+    /// there is nothing to settle and the queue head moves on. Fails on the
+    /// parent: the settle went out.
+    #[test]
+    fn doubtfence_d9k_d_a_dead_foreign_replay_entry_is_retired_not_settled() {
+        let rid = rid3(11);
+        let mut h = root_with_queued(rid, "w");
+        let queued = h.meta.pending_replays().unwrap();
+        h.meta.mark_replay_unacked(queued[0].queue_seq).unwrap();
+        // The requester's floor, seen on a forward, kills the rid.
+        h.meta.note_requester_floor(
+            3,
+            1,
+            constellation_meta::FloorPins {
+                floor: 20,
+                pins: Vec::new(),
+            },
+        );
+        h.advance(h.core.dl_t().attempts + 1);
+        h.hold(1, None);
+        let mut out = Vec::new();
+        h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+        out.extend(h.archive_lands());
+        h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+        assert_eq!(h.core.stats.replay_retired_below_floor, 1, "{out:?}");
+        assert_eq!(h.core.stats.unacked_replay_settles_sent, 0, "{out:?}");
+        assert!(
+            !settled_as_abandoned(&h, rid),
+            "nothing was journaled for it"
+        );
+        assert!(
+            h.meta.pending_replays().unwrap().is_empty(),
+            "the queue head moved on"
+        );
+    }
+
+    /// D9k D, MUST-A: a logged floor that cannot be read retires nothing and
+    /// settles nothing (a settle of a dead rid could journal a refusal against
+    /// an execution that took place): the entry waits, counted, and the tick
+    /// that reads the floor retires it. Fails on the parent: a read error
+    /// counted as "not dead" and the settle went out.
+    #[test]
+    fn doubtfence_d9k_d_a_floor_that_cannot_be_read_neither_retires_nor_settles() {
+        let rid = rid3(11);
+        let mut h = root_with_queued(rid, "w");
+        let queued = h.meta.pending_replays().unwrap();
+        h.meta.mark_replay_unacked(queued[0].queue_seq).unwrap();
+        h.meta
+            .journal_requester_floor(
+                3,
+                1,
+                &constellation_meta::FloorPins {
+                    floor: 20,
+                    pins: Vec::new(),
+                },
+            )
+            .unwrap();
+        h.advance(h.core.dl_t().attempts + 1);
+        h.hold(1, None);
+        h.meta.fail_floor_reads_for_tests(1);
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+            out.extend(h.archive_lands());
+            if h.core.stats.floor_read_held > 0 {
+                break;
+            }
+        }
+        assert_eq!(h.core.stats.floor_read_held, 1, "{out:?}");
+        assert_eq!(h.core.stats.replay_retired_below_floor, 0);
+        assert_eq!(h.core.stats.unacked_replay_settles_sent, 0, "{out:?}");
+        assert_eq!(
+            h.meta.pending_replays().unwrap().len(),
+            1,
+            "the entry stays"
+        );
+        for _ in 0..3 {
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+            out.extend(h.archive_lands());
+        }
+        assert_eq!(h.core.stats.replay_retired_below_floor, 1, "{out:?}");
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        assert!(!settled_as_abandoned(&h, rid));
     }
 
     /// SHOULD-3: a forced loss (`Reintegrate` of a persisted deposition)
@@ -102389,6 +102810,7 @@ mod root_own_sticky {
                 touched_gen: d.gen,
                 inbox_ever: true,
                 echo: None,
+                df: Default::default(),
             },
         });
         // (The refusal's answer to another node waits for the log, ADR-87.)
@@ -102545,6 +102967,7 @@ mod root_own_sticky {
                 touched_gen: routed_gen,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -109067,6 +109490,7 @@ mod readopt_after_deposition {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         })
     }
@@ -109685,6 +110109,9 @@ mod ackfix_req;
 mod lockspan_model;
 #[path = "stale_root_tests.rs"]
 mod stale_root;
+
+#[path = "doubtfence_tests.rs"]
+mod doubtfence;
 
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
@@ -110580,6 +111007,7 @@ mod echo_holes {
                 touched_gen: 7,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         let reply = sends(&out)
@@ -110744,6 +111172,7 @@ mod echo_holder {
                 touched_gen: 7,
                 inbox_ever: false,
                 echo,
+                df: Default::default(),
             },
         }
     }
@@ -111126,6 +111555,7 @@ mod echo_holder {
                     inbox_ever: false,
                     echo: None,
                     run_by: None,
+                    from_journal: false,
                 },
                 held: false,
                 arrived,
@@ -111180,6 +111610,7 @@ mod echo_holder {
                     inbox_ever: false,
                     echo: Some(echo),
                     run_by: Some(echo.stamp.honour.plus(echo.budget_ms)),
+                    from_journal: false,
                 },
             ),
             false,
@@ -111190,6 +111621,165 @@ mod echo_holder {
         assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Challenge), "{out:?}");
         assert!(!ran(&h, 5), "the re-entered forward ran");
         assert_eq!(h.core.stats.echo_challenged, 1);
+    }
+
+    /// M3, the root's park, amended by ADR-88 (DF4): a forward the root
+    /// parked for a recall re-enters `on_mutate_request` when it wakes, with the
+    /// echo stripped (it is not kept across the park) but the instant its first
+    /// judgement allowed (`run_by`) kept and judged again at the release: inside
+    /// it the forward runs, past it it is `Stale { Expired }`; one no gate had
+    /// judged is challenged, never run unbound. Fails if the release does not
+    /// judge the kept bound (or the stored fence is passed back with its echo).
+    #[test]
+    fn a_forward_parked_at_the_root_is_judged_again_at_its_release() {
+        for (run_by, want) in [
+            (Some((true, 1_000u64)), "ran"),
+            (Some((false, 1_000)), "expired"),
+            (None, "challenged"),
+        ] {
+            let (mut h, d1) = holder();
+            let echo = h.echo_now(budget(&h));
+            let Event::Peer {
+                msg: PeerMsg::MutateRequest { rid, op, .. },
+                ..
+            } = request(&mut h, d1, (2, 5, 5), false, None, Position::ZERO)
+            else {
+                unreachable!()
+            };
+            let mut out = Vec::new();
+            let now = h.clk();
+            h.core.park_exec_reply(
+                now,
+                (std::collections::BTreeSet::new(), None),
+                None,
+                2,
+                (
+                    OpId(5),
+                    rid,
+                    op,
+                    0,
+                    Default::default(),
+                    false,
+                    crate::core::holder::Fence {
+                        routed_gen: 7,
+                        touched_gen: 7,
+                        inbox_ever: false,
+                        echo: Some(echo),
+                        run_by: run_by.map(|(future, d)| {
+                            let at = h.core.fresh_now().honour;
+                            if future {
+                                at.plus(d)
+                            } else {
+                                at.minus(d)
+                            }
+                        }),
+                        from_journal: false,
+                    },
+                ),
+                false,
+                &mut out,
+            );
+            let mut out = Vec::new();
+            h.core.complete_ready(h.clk(), &h.meta, &mut out);
+            match want {
+                "ran" => {
+                    // (The answer to another node waits for the log, ADR-87.)
+                    out.extend(h.ns_log_lands());
+                    assert!(
+                        matches!(outcome_to_2(&out), Some(MutateOutcome::Accepted { .. })),
+                        "{out:?}"
+                    );
+                    assert!(ran(&h, 5), "the park inside its bound did not run");
+                }
+                "expired" => {
+                    assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Expired), "{out:?}");
+                    assert!(!ran(&h, 5), "the park past its bound ran");
+                    assert_eq!(h.core.stats.echo_expired, 1);
+                }
+                _ => {
+                    assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Challenge), "{out:?}");
+                    assert!(!ran(&h, 5), "the unjudged park ran");
+                    assert_eq!(h.core.stats.echo_challenged, 1);
+                }
+            }
+        }
+    }
+
+    /// M2 at a park's release (ADR-87, ADR-88 review MUST-1): a forward the
+    /// non-stealable holder parked (it keeps the instant its echo allowed,
+    /// `run_by`) and that wakes with no renewal of its generation answered
+    /// inside the window is answered `AwaitingArchive`, not run on the old
+    /// bound: the bound limits the time to the run, not to the answer. Woken
+    /// inside the window it runs. Fails if the kept bound is honoured before
+    /// the renewal window is judged. The park is made inside the window and
+    /// the clock then passes it, with the release's `echo: None` (the fast
+    /// path of `echo_gate`, which keeps `run_by`): the order of the incident.
+    #[test]
+    fn a_park_released_with_no_renewal_in_the_window_is_not_run() {
+        for renewed in [true, false] {
+            let (mut h, d1) = holder();
+            let fresh = h.core.dl_t().ns_forward_fresh;
+            let sent = h.core.dl.mine[&7].answered_sent;
+            advance_to(&mut h, sent.plus(fresh - 1));
+            let Event::Peer {
+                msg: PeerMsg::MutateRequest { rid, op, .. },
+                ..
+            } = request(&mut h, d1, (2, 5, 5), false, None, Position::ZERO)
+            else {
+                unreachable!()
+            };
+            let run_by = h.core.fresh_now().honour.plus(budget(&h));
+            let mut out = Vec::new();
+            let now = h.clk();
+            h.core.park_exec_reply(
+                now,
+                (std::collections::BTreeSet::new(), None),
+                None,
+                2,
+                (
+                    OpId(5),
+                    rid,
+                    op,
+                    0,
+                    Default::default(),
+                    false,
+                    crate::core::holder::Fence {
+                        routed_gen: 7,
+                        touched_gen: 7,
+                        inbox_ever: false,
+                        echo: None,
+                        run_by: Some(run_by),
+                        from_journal: false,
+                    },
+                ),
+                false,
+                &mut out,
+            );
+            if !renewed {
+                // The renewal was lost: the window closes while the park waits.
+                advance_to(&mut h, sent.plus(fresh + 1));
+            }
+            let mut out = Vec::new();
+            h.core.complete_ready(h.clk(), &h.meta, &mut out);
+            if renewed {
+                out.extend(h.ns_log_lands());
+                assert!(is_accepted(&out), "inside the window: {out:?}");
+                assert!(ran(&h, 5));
+                assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
+            } else {
+                assert_eq!(
+                    outcome_to_2(&out),
+                    Some(MutateOutcome::AwaitingArchive {
+                        gen: 7,
+                        retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
+                    }),
+                    "{out:?}"
+                );
+                assert!(!ran(&h, 5), "the park ran with no renewal in the window");
+                assert_eq!(h.core.stats.ns_stale_forwards_fenced, 1);
+                assert_eq!(h.core.stats.echo_expired, 0);
+            }
+        }
     }
 
     /// M2, ADR-87: a non-stealable holder's answer to another node waits for

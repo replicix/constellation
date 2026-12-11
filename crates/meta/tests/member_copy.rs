@@ -4,7 +4,7 @@
 
 use constellation_fs_core::types::ROOT_INO;
 use constellation_meta::{
-    execute_mutate, BackupTx, GroupOn, LogRecord, MemberTx, Meta, MetaStore, MutateOp,
+    execute_mutate, BackupTx, FloorPins, GroupOn, LogRecord, MemberTx, Meta, MetaStore, MutateOp,
     PendingClass, Position, ReadKey, Rid, RowCommit, TouchSet,
 };
 
@@ -1497,6 +1497,139 @@ fn tail_follows_drops_member_rows_past_through() {
     assert_eq!(applied.member.dropped, 1);
     let (_, rows) = meta.member_copy_rows(1).unwrap().unwrap();
     assert_eq!(rows.iter().map(|r| r.tx.first).collect::<Vec<_>>(), [1, 2]);
+}
+
+/// ADR-88 (flex-backup seeds 351, 716, 772, 1464): a deposed holder's
+/// `RequesterFloor` row, kept as a member copy of its epoch, goes when a newer
+/// epoch names that epoch's tail. The new holder ships what its gate carries
+/// and never the floor (the requester's next forward publishes it again), so
+/// nothing would cover the row, and it outlived the archive
+/// (`member_copies_drained`).
+#[test]
+fn a_deposed_holders_floor_row_is_dropped_when_a_newer_epoch_names_the_tail() {
+    let meta = Meta::open_in_memory().unwrap();
+    put(
+        &meta,
+        &[
+            mtx(1, 1, RowCommit::ROOT_GROUP, vec![create("a", ino(1), 10)]),
+            mtx(
+                2,
+                2,
+                RowCommit::ROOT_GROUP,
+                vec![LogRecord::RequesterFloor {
+                    node: 2,
+                    incarnation: 1,
+                    floor: 7,
+                    pins: Vec::new(),
+                }],
+            ),
+        ],
+    );
+    let marker = vec![LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 2,
+    }];
+    let applied = meta
+        .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
+        .unwrap();
+    assert_eq!(applied.member.dropped, 1, "{applied:?}");
+    let (_, rows) = meta.member_copy_rows(1).unwrap().unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.tx.first).collect::<Vec<_>>(),
+        [1],
+        "the row the tail carries stays; the floor row goes"
+    );
+}
+
+/// The same, with a row of records above the floor row: the floor row leaves a
+/// record-less span, not a gap, so the copy stays contiguous and the rows past
+/// it are not dropped by the gate (`tail_answer_gaps`, flex-tight-late-applied
+/// seed 1956: dropped outright, an answered row went with the gap).
+#[test]
+fn a_dropped_floor_row_leaves_a_span_while_a_row_with_records_stays_above() {
+    let meta = Meta::open_in_memory().unwrap();
+    put(
+        &meta,
+        &[
+            mtx(
+                1,
+                1,
+                RowCommit::ROOT_GROUP,
+                vec![LogRecord::RequesterFloor {
+                    node: 2,
+                    incarnation: 1,
+                    floor: 7,
+                    pins: Vec::new(),
+                }],
+            ),
+            mtx(2, 2, RowCommit::ROOT_GROUP, vec![create("a", ino(1), 10)]),
+        ],
+    );
+    let marker = vec![LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 2,
+    }];
+    meta.apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
+        .unwrap();
+    let (_, rows) = meta.member_copy_rows(1).unwrap().unwrap();
+    let shape: Vec<(u64, bool)> = rows
+        .iter()
+        .map(|r| (r.tx.first, r.tx.records.is_empty()))
+        .collect();
+    assert_eq!(shape, [(1, true), (2, false)], "{rows:?}");
+}
+
+/// ADR-88 (review confirm (i)): the tail drop of a deposed holder's floor row
+/// removes the member copy only. The floor the holder journaled is applied to
+/// this node's `local` keyspace in the journaling transaction, and nothing
+/// but `set_requester_floor_tx` (a monotone merge) writes `req_floor:*`: a
+/// prune that relied on the floor before it shipped still finds it after the
+/// drop, so a rid it pruned stays dead here.
+#[test]
+fn a_tail_drop_of_the_floor_row_leaves_the_logged_floor() {
+    let meta = Meta::open_in_memory().unwrap();
+    let fp = FloorPins {
+        floor: 7,
+        pins: vec![(3, 4)],
+    };
+    meta.journal_requester_floor(2, 1, &fp).unwrap();
+    put(
+        &meta,
+        &[
+            mtx(1, 1, RowCommit::ROOT_GROUP, vec![create("a", ino(1), 10)]),
+            mtx(
+                2,
+                2,
+                RowCommit::ROOT_GROUP,
+                vec![LogRecord::RequesterFloor {
+                    node: 2,
+                    incarnation: 1,
+                    floor: fp.floor,
+                    pins: fp.pins.clone(),
+                }],
+            ),
+        ],
+    );
+    let marker = vec![LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 2,
+    }];
+    let applied = meta
+        .apply_segment_rows(1, 2, 0, &[], &[], &marker, &TouchSet::default())
+        .unwrap();
+    assert_eq!(
+        applied.member.dropped, 1,
+        "the floor row was not dropped: {applied:?}"
+    );
+    assert_eq!(meta.requester_floor(2, 1).unwrap(), Some(fp));
+    for (seq, dead) in [(2, true), (3, false), (4, false), (5, true), (8, false)] {
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq,
+        };
+        assert_eq!(meta.rid_is_dead(rid).unwrap(), dead, "seq {seq}");
+    }
 }
 
 /// A deposed holder's two committed rows, rolled back into the member copy of

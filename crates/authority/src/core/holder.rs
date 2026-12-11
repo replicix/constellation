@@ -40,6 +40,9 @@ pub(crate) struct Fence {
     /// park keeps it; `None` on a forward under the rule means "no valid
     /// echo" and is answered `Stale` wherever it is next judged.
     pub run_by: Option<HonourMs>,
+    /// ADR-88: the forward is a replay of a journal row, which executed
+    /// before and may have been acknowledged: no floor and no echo fences it.
+    pub from_journal: bool,
 }
 
 /// `Fence::touched_gen` of a rid whose send history is not known here (a
@@ -416,6 +419,7 @@ impl Core {
         }
         self.note_final_nonholder_refusal(rid, code, true);
         self.stats.inbox_ever_refusals_journaled += 1;
+        self.stats.final_refusals_journaled += 1;
         // Its answer waits for the row's commit: start a round now, not at
         // the idle backoff's next one.
         self.nudge(now, out);
@@ -505,7 +509,6 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        replica.forget_acked_through(rid.node, rid.incarnation, acked_through);
         self.note_foreign(now, replica, out);
         if from != self.cfg.node_id {
             self.note_demand(now, from, true);

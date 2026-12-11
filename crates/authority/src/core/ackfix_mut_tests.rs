@@ -85,6 +85,7 @@ fn forward(
             touched_gen: 7,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     (out, ino)

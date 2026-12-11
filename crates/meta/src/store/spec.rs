@@ -877,6 +877,36 @@ pub fn delay_next_reship_before_commit_on_this_thread_for_tests(ms: u64) {
     DELAY_RESHIP_BEFORE_COMMIT_MS.with(|c| c.set(ms));
 }
 
+/// Fail the next `n` shadow installs of the stores on this thread
+/// ([`Meta::install_shadow_answered`] and its kin) with an I/O error: the
+/// requester's install of an op its sequencer accepted (ADR-88, DF2: the op
+/// must wait for its row in the log, never be answered `EIO`).
+#[cfg(any(test, feature = "test-util"))]
+pub fn fail_shadow_installs_on_this_thread_for_tests(n: u32) {
+    shadow_install_fault::LEFT.with(|c| c.set(n));
+}
+
+#[cfg(any(test, feature = "test-util"))]
+mod shadow_install_fault {
+    use crate::error::MetaError;
+    thread_local! {
+        pub(super) static LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn check() -> Result<(), MetaError> {
+        LEFT.with(|c| {
+            let n = c.get();
+            if n == 0 {
+                return Ok(());
+            }
+            c.set(n - 1);
+            Err(MetaError::Io(std::io::Error::other(
+                "injected shadow install fault",
+            )))
+        })
+    }
+}
+
 /// Test hook: the next re-ship's transaction on this thread fails after the
 /// tail and the own rows' re-append, just before it commits.
 #[cfg(any(test, feature = "test-util"))]
@@ -2188,6 +2218,7 @@ fn derive_replay_op(records: &[LogRecord]) -> Option<MutateOp> {
                     | LogRecord::Atime { .. }
                     | LogRecord::Refused { .. }
                     | LogRecord::InboxAck { .. }
+                    | LogRecord::RequesterFloor { .. }
                     | LogRecord::DelegateNode { .. }
                     | LogRecord::SubtreeReleased { .. }
                     | LogRecord::StreamReleased { .. }
@@ -5441,6 +5472,8 @@ impl Meta {
         records: &[LogRecord],
         (committed, non_stealable): (bool, Option<i64>),
     ) -> Result<ShadowInstall, MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        shadow_install_fault::check()?;
         let mut tx = self.db.write_tx();
         if tx.get(&self.completed, rid.to_key())?.is_some() {
             return Ok(ShadowInstall::InLog);

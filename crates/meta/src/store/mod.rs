@@ -104,6 +104,7 @@
 pub(crate) mod atime;
 pub mod backup;
 mod bootstrap;
+pub(crate) mod floor;
 pub(crate) mod gate;
 pub mod horizon;
 pub(crate) mod member;
@@ -639,6 +640,12 @@ pub struct Meta {
     /// at or below this seq" a single `split_off`, not a linear
     /// `retain`.
     pub(crate) recent: std::sync::Mutex<RecentOutcomes>,
+    /// ADR-88 (DF0): the latest floor and pins a forward of each requester
+    /// incarnation carried here (`store::floor`). Volatile like `recent`:
+    /// the logged floors, in `local`, are what survives a restart.
+    pub(crate) recent_over_cap: AtomicU64,
+    pub(crate) floors:
+        std::sync::Mutex<std::collections::HashMap<(u64, u32), crate::floor::FloorPins>>,
     /// Plan 30 §M3b: the lease epoch this node currently executes under
     /// as holder, 0 when it holds none. Written by the lease layer
     /// (`cli::lease::LeaseKeeper`, through [`Self::holder_epoch_cell`])
@@ -684,6 +691,10 @@ pub struct Meta {
     /// ([`Meta::fail_released_whole_reads_for_tests`]).
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) released_mark_faults: std::sync::atomic::AtomicU32,
+    /// Tests only: how many of the next logged-floor reads fail
+    /// ([`Meta::fail_floor_reads_for_tests`]).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) floor_read_faults: std::sync::atomic::AtomicU32,
     /// Tests only: how many of the next [`Meta::mark_released_whole`] calls
     /// fail before writing anything
     /// ([`Meta::fail_released_whole_writes_for_tests`]).
@@ -1569,6 +1580,8 @@ impl Meta {
             completed,
             backup_tail,
             recent: std::sync::Mutex::new(std::collections::HashMap::new()),
+            floors: std::sync::Mutex::new(std::collections::HashMap::new()),
+            recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
             holder_append_tip: AtomicU64::new(0),
             drop_plans_state: AtomicU64::new(1),
@@ -1578,6 +1591,8 @@ impl Meta {
             journal_read_faults: std::sync::atomic::AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             released_mark_faults: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            floor_read_faults: std::sync::atomic::AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             released_mark_write_faults: std::sync::atomic::AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
@@ -2242,6 +2257,12 @@ impl Meta {
         while bucket.len() > MAX_RECENT_PER_INCARNATION {
             bucket.pop_first();
         }
+    }
+
+    /// How many outcomes were kept past [`MAX_RECENT_PER_INCARNATION`] for
+    /// want of a dead one to evict, since the last call (ADR-88, DF0).
+    pub fn take_recent_over_cap(&self) -> u64 {
+        self.recent_over_cap.swap(0, Ordering::Relaxed)
     }
 
     /// Forget the holder's answer for `rid` (plan 30 §M3b): its
@@ -3015,9 +3036,20 @@ mod tests {
 
     /// Plan 30 §M2 GC: a `completed` row older than the retention window
     /// is pruned; a fresher one, or one right at the boundary, survives.
+    /// (ADR-88: a row is pruned only if its rid is dead by its requester's
+    /// floor too, which this test publishes.)
     #[test]
     fn prune_completed_removes_only_rows_past_retention() {
         let meta = Meta::open_in_memory().unwrap();
+        meta.journal_requester_floor(
+            1,
+            1,
+            &crate::floor::FloorPins {
+                floor: 100,
+                pins: Vec::new(),
+            },
+        )
+        .unwrap();
         let old_rid = crate::rid::Rid {
             node: 1,
             incarnation: 1,
@@ -3035,12 +3067,12 @@ mod tests {
             tx.insert(
                 &meta.completed,
                 old_rid.to_key(),
-                Meta::encode_completed_row(1, now - retention_ms - 1),
+                Meta::encode_completed_row(0, now - retention_ms - 1),
             );
             tx.insert(
                 &meta.completed,
                 fresh_rid.to_key(),
-                Meta::encode_completed_row(2, now - retention_ms + 1),
+                Meta::encode_completed_row(0, now - retention_ms + 1),
             );
             tx.commit().unwrap();
         }
@@ -3055,10 +3087,20 @@ mod tests {
     /// *independent of whether anything ever acks it* — a requester that
     /// never sends `acked_through` (crashed, or simply idle) must not
     /// let this grow without bound. Oldest (lowest-seq) entries drop
-    /// first.
+    /// first. (ADR-88: an entry is evicted only if its rid is dead by the
+    /// requester's floor, which this test has seen on a forward; a bucket
+    /// with no dead entry grows past the cap, `store::floor`'s tests.)
     #[test]
     fn remember_outcome_caps_a_bucket_that_is_never_acked() {
         let meta = Meta::open_in_memory().unwrap();
+        meta.note_requester_floor(
+            1,
+            1,
+            crate::floor::FloorPins {
+                floor: u64::MAX / 2,
+                pins: Vec::new(),
+            },
+        );
         let over = MAX_RECENT_PER_INCARNATION as u64 + 10;
         for seq in 0..over {
             let rid = crate::rid::Rid {
@@ -3140,6 +3182,17 @@ mod tests {
                         time_ns: 0,
                     }],
                 ),
+            );
+        }
+        // ADR-88: only an outcome whose rid is dead by its requester's floor
+        // is pruned, so both requesters have published one.
+        for node in [1, 2] {
+            meta.floors.lock().unwrap().insert(
+                (node, 1),
+                crate::floor::FloorPins {
+                    floor: 10,
+                    pins: Vec::new(),
+                },
             );
         }
         let pruned = meta.prune_recent_older_than(100_000, 60_000);

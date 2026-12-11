@@ -21,6 +21,12 @@ use replicix_objcas::{Lease, LeaseTag};
 
 /// One input to the core.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`Peer` carries a forward by value, as every step of the core takes it; ADR-88's \
+              `DoubtFence` put it a few bytes over the lint's gap to the next variant, and boxing \
+              would add an allocation per message"
+)]
 pub enum Event {
     /// A local client (a FUSE thread, or a system op such as retention
     /// pruning) submitted a mutation. `rid` is allocated by the caller
@@ -668,6 +674,19 @@ pub struct Echo {
     pub budget_ms: u64,
 }
 
+/// ADR-88: what a forward carries beyond its op, besides the echo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DoubtFence {
+    /// DF0: the pins of the requester's floor (`acked_through` is the
+    /// floor): inclusive `(first, last)` ranges of seqs at or below it that
+    /// a copy of may still run.
+    pub pins: Vec<(u64, u64)>,
+    /// A replay of a journal row (`Origin::Replay`): its row executed before
+    /// and may have been acknowledged, so it is neither fenced by a floor
+    /// nor judged by an echo (it is not a requester's fresh attempt).
+    pub from_journal: bool,
+}
+
 /// Messages between cores. The driver maps these to and from
 /// `constellation_net::Payload`; the core never sees the wire format.
 /// Variants for later milestones are declared now so their arrival needs
@@ -726,6 +745,9 @@ pub enum PeerMsg {
         /// holder does not bound). A non-stealable holder runs a peer's
         /// forward only before the instant the echo allows.
         echo: Option<Echo>,
+        /// ADR-88 (DF0, DF4): what else the forward says about its sender's
+        /// rid.
+        df: DoubtFence,
     },
     /// The holder's answer. `base` is the first form of plan 30 §M6's
     /// position on replies: the log position the requester must have

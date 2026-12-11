@@ -1616,6 +1616,7 @@ pub trait PeerService: Send + Sync + 'static {
         _touched_gen: u64,
         _inbox_ever: bool,
         _echo: Option<crate::message::WireEcho>,
+        _df: crate::message::WireDoubtFence,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
         Box::pin(async move {
             Payload::MutateReply {

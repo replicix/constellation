@@ -71,3 +71,85 @@ fn a_rebuild_keeps_the_orphans_that_are_held_open_and_drops_the_rest() {
     assert!(meta.orphans().unwrap().is_empty());
     assert!(meta.getattr(open.ino).unwrap().is_none());
 }
+
+/// ADR-88 (review confirm (ii)): a rebuild adopts the rebuilt log's applied
+/// position, so a `RequesterFloor` row below it is never applied to this
+/// store; the floor the rebuilt replica holds is merged into this one's
+/// (monotone: what either killed stays dead), or a rid this node's prune
+/// dropped by that floor would run again. Fails if the rebuild leaves the
+/// store's own floors as they were.
+#[test]
+fn a_rebuild_carries_the_requesters_floors_of_the_rebuilt_log() {
+    use constellation_meta::{FloorPins, Rid};
+    let rid = |node, seq| Rid {
+        node,
+        incarnation: 1,
+        seq,
+    };
+    let meta = Meta::open_in_memory().unwrap();
+    meta.journal_requester_floor(
+        2,
+        1,
+        &FloorPins {
+            floor: 4,
+            pins: vec![(2, 2)],
+        },
+    )
+    .unwrap();
+    // A floor this store holds above the rebuilt log's: it stays.
+    meta.journal_requester_floor(
+        4,
+        1,
+        &FloorPins {
+            floor: 12,
+            pins: Vec::new(),
+        },
+    )
+    .unwrap();
+    let side = Meta::open_in_memory().unwrap();
+    side.journal_requester_floor(
+        4,
+        1,
+        &FloorPins {
+            floor: 10,
+            pins: vec![(7, 7)],
+        },
+    )
+    .unwrap();
+    side.journal_requester_floor(
+        2,
+        1,
+        &FloorPins {
+            floor: 10,
+            pins: vec![(7, 7)],
+        },
+    )
+    .unwrap();
+    side.journal_requester_floor(
+        3,
+        1,
+        &FloorPins {
+            floor: 5,
+            pins: Vec::new(),
+        },
+    )
+    .unwrap();
+    meta.replace_ns_from_rebuilt(&side, &HashSet::new())
+        .unwrap();
+    // Merged: dead by either floor, live only where both leave it (pinned).
+    for (seq, dead) in [(1, true), (2, true), (6, true), (7, false), (11, false)] {
+        assert_eq!(
+            meta.rid_is_dead(rid(2, seq)).unwrap(),
+            dead,
+            "node 2 seq {seq}"
+        );
+    }
+    // Merged, not replaced: the higher floor of this store, the pin of neither.
+    for seq in [7, 11, 12] {
+        assert!(meta.rid_is_dead(rid(4, seq)).unwrap(), "node 4 seq {seq}");
+    }
+    assert!(!meta.rid_is_dead(rid(4, 13)).unwrap());
+    // A requester only the rebuilt log knew.
+    assert!(meta.rid_is_dead(rid(3, 5)).unwrap());
+    assert!(!meta.rid_is_dead(rid(3, 6)).unwrap());
+}

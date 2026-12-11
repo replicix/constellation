@@ -2751,6 +2751,7 @@ impl Meta {
                             | LogRecord::Atime { .. }
                             | LogRecord::Refused { .. }
                             | LogRecord::InboxAck { .. }
+                            | LogRecord::RequesterFloor { .. }
                     )
             })
             .collect();

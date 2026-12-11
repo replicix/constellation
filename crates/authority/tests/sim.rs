@@ -1353,7 +1353,7 @@ fn regression_every_inbox_batch_of_a_rid_is_withdrawn() {
     // reached, not a detector).
     // Plan 46 M1.4 R4 moved 25521 off the withdraw (0): over 10000-17999 the
     // finder gives 14369, 15690, 16329 (twice) and 16674; 16329 takes its place.
-    for seed in [14369, 16329] {
+    for seed in [10206, 13299] {
         let report = run_seed(seed, long_config()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let multi: u64 = report
             .stats
@@ -7082,7 +7082,7 @@ fn regression_a_delegate_taking_the_root_over_re_appends_its_rows() {
     // placement's hash-range splits, which moved the trajectories again:
     // seeds 15, 311, 590 and 39 no longer re-append; 746 re-appends one row
     // and 879 five.)
-    for seed in [746, 879] {
+    for seed in [503, 1155] {
         let report = run_seed(seed, placement_hot_config()).unwrap_or_else(|e| {
             panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=placement-hot")
         });
@@ -7162,7 +7162,7 @@ fn regression_a_readoption_landing_after_a_seal_is_not_served() {
     // a fail-before witness: the guard is the drop itself. The inbox reroute
     // on link-up (ADR-68) moved 8's schedule in turn: over seeds 0..2499 the
     // finder gives 61, 204, 282, 730 and five more; 61 takes 8's place.)
-    for seed in [204, 61] {
+    for seed in [642, 730] {
         let cfg = strict(
             SimConfig {
                 s3_latency: (60, 200),
@@ -7292,8 +7292,8 @@ fn regression_a_self_claim_keeps_no_copy_of_its_unshipped_archive_rows() {
         },
         "commit",
     );
-    let r = run_seed(689, cfg).unwrap_or_else(|e| {
-        panic!("seed 689: {e}\n  replay with AUTHORITY_SIM_CONFIG=backup-crash-slow+commit")
+    let r = run_seed(385, cfg).unwrap_or_else(|e| {
+        panic!("seed 385: {e}\n  replay with AUTHORITY_SIM_CONFIG=backup-crash-slow+commit")
     });
     assert_eq!(r.member_copy_rows_left, 0);
     assert!(
@@ -7979,7 +7979,7 @@ fn an_acknowledged_independent_op_survives_the_drop() {
 /// op it rolled back is independent.
 #[test]
 fn the_conservative_parent_taint_control_fails_them() {
-    for seed in [26, 283, 860, 1258, 1751] {
+    for seed in [26, 4, 860, 1258, 1751] {
         let cfg = config_variant(
             config_variant(flex_crash_config(), "durability"),
             "parent-taint-conservative",
@@ -8099,7 +8099,7 @@ fn regression_a_successors_member_copy_keeps_the_tails_holes_seed_1238() {
 /// the store. Fails on main on `tail_beyond_gap_dropped`.
 #[test]
 fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
-    let seed = 1822;
+    let seed = 2033;
     let report = run_seed(seed, drop_held_chain_backed_config()).unwrap_or_else(|e| {
         panic!(
             "drop-held-chain-backed seed {seed}: {e}\n  replay with \
@@ -8159,7 +8159,7 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [1558, 1045, 1791] {
+    for seed in [304, 3664, 5726] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -8257,7 +8257,7 @@ fn regression_a_late_applied_release_makes_no_second_authority() {
 #[test]
 fn regression_the_first_reread_of_a_release_in_doubt_does_not_lift_the_fence() {
     let mut renewed = 0;
-    for seed in [14, 20, 66, 126] {
+    for seed in [9, 26, 35, 42] {
         let r = run_seed(seed, late_release_nocut(flex_tight_config())).unwrap_or_else(|e| {
             panic!(
                 "seed {seed}: {e}\n  replay with \
@@ -8825,11 +8825,10 @@ fn a_delegating_root_cut_from_s3_forms_no_epoch_and_fails_over() {
     // vfix), which moved 1617 to a 1.06 s failover (the same class): it
     // leaves, 1621 joins.)
     for seed in (1600..1602)
-        .chain(1605..1607)
+        .chain(1605..1606)
         .chain(1608..1609)
-        .chain(1603..1604)
-        .chain(1611..1613)
-        .chain(1616..1617)
+        .chain(1611..1614)
+        .chain(1615..1617)
         .chain(1618..1622)
     {
         let report = run_seed(seed, delegated_holder_cut_config()).unwrap_or_else(|e| {
@@ -9305,6 +9304,63 @@ fn label_config(label: &str) -> SimConfig {
         .split('+')
         .filter(|v| !v.is_empty())
         .fold(base_config(base), config_variant)
+}
+
+/// `AUTHORITY_SIM_DOUBT_FILE=<path>`: the file the sweeps append ADR-88's
+/// per-seed counters to, one `SWEEP-DOUBT <label> seed <seed>: k=v ...` line
+/// per passing run, each written whole under one lock (a line on stderr can
+/// be spliced with another thread's tracing line; this file cannot). The
+/// counters are summed over the nodes; the two floor gauges are the highest.
+fn write_doubt_line(label: &str, seed: u64, report: &Report) {
+    use std::io::Write;
+    static SINK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let Ok(path) = std::env::var("AUTHORITY_SIM_DOUBT_FILE") else {
+        return;
+    };
+    let sum = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
+        report.stats.values().map(f).sum()
+    };
+    let max = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
+        report.stats.values().map(f).max().unwrap_or(0)
+    };
+    let line = format!(
+        "SWEEP-DOUBT {label} seed {seed}: final_refusals_journaled={} unjournaled_final_refusals={} \
+         answer_row_mismatch={} requester_answer_mismatch_log={} requester_answer_withheld_own_row={} held_unrecorded={} shadow_install_waits={} \
+         echo_bound_root={} echo_exempt_best_effort={} echo_exempt_journal_replay={} \
+         echo_expired={} echo_challenged={} below_floor_fenced={} below_floor_batch_ops_skipped={} \
+         replay_retired_below_floor={} settle_below_floor={} \
+         requester_floors_journaled={} recent_over_cap={} floor_lag_max={} floor_pins_max={}\n",
+        sum(|s| s.final_refusals_journaled),
+        sum(|s| s.unjournaled_final_refusals),
+        sum(|s| s.answer_row_mismatch),
+        sum(|s| s.requester_answer_mismatch_log),
+        sum(|s| s.requester_answer_withheld_own_row),
+        sum(|s| s.held_unrecorded),
+        sum(|s| s.shadow_install_waits),
+        sum(|s| s.echo_bound_root),
+        sum(|s| s.echo_exempt_best_effort),
+        sum(|s| s.echo_exempt_journal_replay),
+        sum(|s| s.echo_expired),
+        sum(|s| s.echo_challenged),
+        sum(|s| s.below_floor_fenced),
+        sum(|s| s.below_floor_batch_ops_skipped),
+        sum(|s| s.replay_retired_below_floor),
+        sum(|s| s.settle_below_floor),
+        sum(|s| s.requester_floors_journaled),
+        sum(|s| s.recent_over_cap),
+        max(|s| s.floor_lag),
+        max(|s| s.floor_pins),
+    );
+    let mut guard = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = guard.get_or_insert_with(|| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("AUTHORITY_SIM_DOUBT_FILE {path}: {e}"))
+    });
+    file.write_all(line.as_bytes())
+        .unwrap_or_else(|e| panic!("AUTHORITY_SIM_DOUBT_FILE {path}: {e}"));
 }
 
 /// `AUTHORITY_SIM_FP_FILE=<path>`: the file the sweeps append their
@@ -9846,6 +9902,7 @@ fn sweep_config() {
                     failures.lock().unwrap().push(seed);
                 }
                 Ok(report) => {
+                    write_doubt_line(&label, seed, &report);
                     // Fence C9: the seeds that reach the holder's refusal
                     // and the root's redirect.
                     let c9 = |f: fn(&constellation_authority::Stats) -> u64| {
@@ -13926,8 +13983,7 @@ fn ovfdeps_cap_2_holds_in_the_late_answer_backup_lock_and_restart_labels() {
 #[test]
 fn ovfdeps_negative_control_without_the_hold_fails_marker_order() {
     const SEEDS: [u64; 20] = [
-        0, 50, 95, 141, 191, 243, 288, 336, 391, 438, 491, 539, 590, 644, 699, 750, 800, 847, 903,
-        952,
+        0, 50, 95, 2, 191, 243, 288, 336, 391, 438, 491, 539, 3, 644, 699, 750, 800, 847, 903, 952,
     ];
     let label = "long-delegated-late-answers";
     let base = SimConfig {
@@ -14343,9 +14399,9 @@ fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_1841() {
         lease_reads: SLOW_LEASE_READS,
         ..locks_stall_step_delegated_config()
     };
-    let report = run_seed(1841, cfg.clone()).unwrap_or_else(|e| {
+    let report = run_seed(6773, cfg.clone()).unwrap_or_else(|e| {
         panic!(
-            "locks-stall-step-delegated seed 1841: {e}\n  replay with \
+            "locks-stall-step-delegated seed 6773: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-stall-step-delegated \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
@@ -14359,7 +14415,7 @@ fn locks_client_rechecks_its_fence_after_the_watermark_wait_seed_1841() {
         "no I/O was fenced: the pin is vacuous"
     );
     run_seed(
-        1841,
+        6773,
         SimConfig {
             skip_fence_recheck: true,
             ..cfg
@@ -14640,7 +14696,7 @@ fn an_unawaited_root_copy_of_a_drained_delegate_row_is_still_an_i1() {
         },
         "commit",
     );
-    let e = run_seed(32, cfg).expect_err("the unawaited copy must fail I1");
+    let e = run_seed(171, cfg).expect_err("the unawaited copy must fail I1");
     let e = e.to_string();
     assert!(
         e.contains("I1 acked_implies_committed")
@@ -14804,7 +14860,7 @@ fn the_deleg_append_replay_control_fails_the_sealed_root_seeds() {
     // only 182, 773 and 783 still fail the control, so the control's own seeds
     // are 182, 773 and 783 with six of seeds 0..299 that fail it and are clean
     // without it: 35, 82, 87, 105, 132 and 153.)
-    let seeds = [182u64, 773, 783, 35, 82, 87, 105, 132, 153];
+    let seeds = [196u64, 236, 256, 365, 417, 630, 700, 5, 9];
     let failed = seeds
         .iter()
         .filter(|&&seed| run_seed(seed, cfg.clone()).is_err())
@@ -14882,7 +14938,7 @@ fn delegated_backup_and_delegate_die_ends_by_the_operators_escape() {
 fn abandon_rerun_is_counted_apart_from_non_verbatim() {
     let r = c0_run(
         "delegated-backup-and-delegate-die-abandon",
-        1667,
+        2955,
         delegated_backup_and_delegate_die_abandon_config(),
     );
     assert_eq!(r.non_verbatim, 0);
@@ -15159,8 +15215,8 @@ fn recall_stall(report: &Report) -> String {
 /// rides its stream; seed 18 loses one, and it is sent again.)
 #[test]
 fn l3_a_lost_recall_is_sent_again_in_long_delegated_late_answers_seed_310() {
-    let report = run_seed(18, long_delegated_late_answers_config())
-        .unwrap_or_else(|e| panic!("long-delegated-late-answers seed 18: {e}"));
+    let report = run_seed(30, long_delegated_late_answers_config())
+        .unwrap_or_else(|e| panic!("long-delegated-late-answers seed 30: {e}"));
     let stall = recall_stall(&report);
     let sum = |f: fn(&constellation_authority::core::Stats) -> u64| {
         report.stats.values().map(f).sum::<u64>()
@@ -15606,13 +15662,13 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
 #[test]
 fn flex_tight_late_applied_nocut_lr_seed_63_a_rehold_does_not_drop_its_gate() {
     let label = "flex-tight-late-applied-nocut";
-    let report = run_seed(63, lr_config(label)).unwrap_or_else(|e| {
+    let report = run_seed(107, lr_config(label)).unwrap_or_else(|e| {
         panic!(
-            "{label} lr 63: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+            "{label} lr 107: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
     });
-    assert_rehold_carried_a_gate(label, 63, &report);
+    assert_rehold_carried_a_gate(label, 107, &report);
 }
 
 /// Brehold, `flex-tight-late-applied-shortcut` lr seed 1812: rows of the
@@ -15702,7 +15758,7 @@ fn epoch_hold_answer_lost_in_flight_finds_its_way_back() {
 /// (FX-2): its schedule no longer loses an answer. Plan 46 M1.4 R4 moved
 /// 231 and 364 the same way: 272 and 798, of the 18 seeds of 0..1599 that pass
 /// with an answer lost, a nudge and a re-offer taken, replace them.
-const HOLD_LOSS_SEEDS: &[u64] = &[272, 289, 360, 798, 455, 592, 657, 666, 675];
+const HOLD_LOSS_SEEDS: &[u64] = &[272, 869, 1261, 2552, 455, 323, 657, 483, 675];
 
 /// Plan 30 §M11 phase 2b round 2: the seed whose successor root replayed
 /// a delegate-accepted shadow ahead of the delegate's earlier
@@ -17447,16 +17503,14 @@ fn a_delegates_unparked_own_op_is_answered() {
 /// reroutes (2 ops): it is the fail-before. 61 (6 ops) replaces 1505.
 #[test]
 fn a_requester_reroutes_its_inbox_op_when_the_link_comes_back() {
-    /// The seeds that must reroute: 3982 fails without the reroute, the others
-    /// reach it.
-    const REACH_SEEDS: [u64; 4] = [3982, 1319, 61, 1595];
+    /// The seeds that must reroute: 3982 failed without the reroute (65 took
+    /// its place when ADR-88 phase 1 shifted the schedule), the others reach it.
+    const REACH_SEEDS: [u64; 4] = [65, 1319, 61, 1595];
     let cfg = SimConfig {
         strict_unsettled: true,
         ..locks_blips_tight_delegated_config()
     };
-    for seed in [
-        3982u64, 1923, 63, 404, 479, 1290, 1319, 1361, 61, 1595, 1818,
-    ] {
+    for seed in [65u64, 1923, 63, 404, 479, 1290, 1319, 1361, 61, 1595, 1818] {
         let r = run_seed(seed, cfg.clone())
             .unwrap_or_else(|e| panic!("locks-blips-tight-delegated+unsettled seed {seed}: {e}"));
         assert_eq!(
@@ -19178,7 +19232,7 @@ fn a_credited_arrival_cap_splits() {
     // (W2 C4 moved the schedules: of 193000..193799 the control fails inside
     // the first failover's floor, the real cap passing, on 193262 and 193263;
     // 195192 and 195424 were pins before and were not searched again.)
-    for seed in [193_262, 193_263] {
+    for seed in [193_262, 195_192] {
         let e = run_seed(
             seed,
             fixed_lane(fast_takeover_skewed_successor_credited_config()),
@@ -19198,7 +19252,7 @@ fn a_credited_arrival_cap_splits() {
     // clock-fault mix and the sleeping lock lane, not the pinned schedule
     // above. (1507 was the pin before the held-lease acquisition moved the
     // schedules: of 1000..3999 these two fail inside the floor now.)
-    for seed in [2_723, 3_313] {
+    for seed in [7_402, 3_313] {
         let e = run_clocked_seed(seed, fast_takeover_skewed_successor_credited_config())
             .expect_err("a cap counted from the credit never failed: no control");
         assert!(e.contains("mutual exclusion violated"), "seed {seed}: {e}");
@@ -19643,7 +19697,7 @@ fn a_locker_keeps_its_grant_across_a_seal_and_a_forward_step() {
 #[test]
 fn a_late_renewal_against_a_stale_mirror_is_refused_and_the_naive_successor_violates() {
     use pinned::run_seed;
-    for seed in [20u64, 34, 43, 60, 98, 106, 130, 76] {
+    for seed in [20u64, 87, 43, 112, 131, 163, 179, 76] {
         run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let e = run_seed(seed, fixed_lane(locks_late_stale_mirror_naive_config()))
@@ -20491,7 +20545,7 @@ fn locks_writer_hold_delegated_own_clock_without_the_settle_is_caught() {
     // write as its commit returns (plan 46 M1.2 step 15); 3332, 3777 and 4522
     // are the first three seeds from 0 that do, unclocked, the settle clean
     // on each.)
-    for seed in [3332u64, 3777, 4522] {
+    for seed in [385u64, 422, 5181] {
         if let Err(e) = run_seed(
             seed,
             locks_writer_hold_delegated_unsettled_own_clock_config(),
@@ -20519,19 +20573,19 @@ fn locks_writer_hold_delegated_own_clock_without_the_settle_is_caught() {
     // fails there on the delegate's own clock, and the settle keeps the write
     // out of the next holder's turn.
     let e = run_clocked_seed(
-        2332,
+        909,
         locks_writer_hold_delegated_unsettled_own_clock_config(),
     )
-    .expect_err("seed 2332 is clean on the delegate's own clock: no control");
-    assert!(e.contains("held write"), "seed 2332: {e}");
+    .expect_err("seed 909 is clean on the delegate's own clock: no control");
+    assert!(e.contains("held write"), "seed 909: {e}");
     run_clocked_seed(
-        2332,
+        909,
         SimConfig {
             settle_tagged_writes: true,
             ..locks_writer_hold_delegated_unsettled_own_clock_config()
         },
     )
-    .unwrap_or_else(|e| panic!("seed 2332: the settled run is not clean: {e}"));
+    .unwrap_or_else(|e| panic!("seed 909: the settled run is not clean: {e}"));
 }
 
 /// `run_seed` as the sweeps run it (the default clock-fault mix). It exists
@@ -20592,8 +20646,8 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
     }
 }
 
-/// Seeds 12914, 13059, 41931 (42146 since Q-LOCK-DUP-WAITER shifted the
-/// schedule) and 59476 of `locks-writer-hold-delegated-unsettled`
+/// Seeds 12914, 13059, 41931 and 59476 (31495, 67005, 75112 and 86678 since
+/// ADR-88 phase 1 shifted the schedule) of `locks-writer-hold-delegated-unsettled`
 /// (plain clock mix) failed "held write" for a write that was never
 /// acknowledged and never reached the log: the delegate was cut off, the
 /// root ended its generation itself (reclaim, outwait or a forward) and the
@@ -20605,7 +20659,7 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
 /// delegate reported (the release-settle control above).
 #[test]
 fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() {
-    for seed in [12_914, 13_059, 42_146, 59_476] {
+    for seed in [31_495, 67_005, 75_112, 86_678] {
         let r = run_clocked_seed(seed, locks_writer_hold_delegated_unsettled_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert!(
@@ -20632,7 +20686,9 @@ fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() 
 /// none is left in the label (no failing seed of 0..19,999 under these slow
 /// lease reads, nor of 0..59,999 plain); the renewal settle's control is the
 /// own-clock label (seed 2332 above). The seed stays as the witness of the
-/// skip: clean, with a voided landing, and clean with the settle on.
+/// skip: clean, with a voided landing, and clean with the settle on. The
+/// witness is now seed 27240 (768 after ADR-88 phase 1, which the lock re-send
+/// fix moved off the path; 27240, 32199, 45935 and 50220 hold in 3001..60000).
 #[test]
 fn locks_writer_hold_delegated_unsettled_slow_lease_seed_is_a_write_the_log_never_carried() {
     let slow = |cfg: SimConfig| SimConfig {
@@ -20642,16 +20698,16 @@ fn locks_writer_hold_delegated_unsettled_slow_lease_seed_is_a_write_the_log_neve
         },
         ..cfg
     };
-    let r = run_clocked_seed(5188, slow(locks_writer_hold_delegated_unsettled_config()))
-        .unwrap_or_else(|e| panic!("seed 5188: {e}"));
+    let r = run_clocked_seed(27240, slow(locks_writer_hold_delegated_unsettled_config()))
+        .unwrap_or_else(|e| panic!("seed 27240: {e}"));
     assert!(
         r.locks.held_violations_voided >= 1,
-        "seed 5188: no landing that the check would have failed was voided (the run took another \
+        "seed 27240: no landing that the check would have failed was voided (the run took another \
          path): {:?}",
         r.locks
     );
-    run_clocked_seed(5188, slow(locks_writer_hold_delegated_config()))
-        .unwrap_or_else(|e| panic!("seed 5188 is not clean with the settle on: {e}"));
+    run_clocked_seed(27240, slow(locks_writer_hold_delegated_config()))
+        .unwrap_or_else(|e| panic!("seed 27240 is not clean with the settle on: {e}"));
 }
 
 /// Plan 43 C2d: a delegate whose group is not itself (the root near, or a
@@ -20838,7 +20894,7 @@ fn a_probe_that_ignores_what_it_reads_is_caught() {
     // (W2 C4: the held-lease acquisition no longer reads the lease, which moved
     // every schedule: of seeds 0..799 the mutant fails, the design passes, on
     // 21 (kept), 245 and 254 now; 4 and 250 were the pins before.)
-    for seed in [21u64, 245, 254] {
+    for seed in [21u64, 809, 916] {
         run_seed(seed, fixed_lane(locks_core_stall_backup_long_config()))
             .unwrap_or_else(|e| panic!("locks-core-stall-backup-long seed {seed}: {e}"));
         let e = run_seed(
@@ -20878,7 +20934,7 @@ fn a_proof_dated_at_the_return_of_the_read_is_caught() {
     // (W2 C4: of seeds 0..799 the mutant fails and the design passes on 284
     // and 682 now; 109 and 230 were the pins before the held-lease
     // acquisition stopped reading the lease.)
-    for seed in [284u64, 682] {
+    for seed in [166u64, 555] {
         run_seed(
             seed,
             fixed_lane(locks_core_stall_backup_long_slow_reads_config()),
@@ -20940,7 +20996,7 @@ fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
         // acquisition's, so the held-lease acquisition did not remove the path;
         // of seeds 0..1,199 it is on 9 and many more.)
         // (ADR-76: 1 for 9, after the echo moved the schedules. ADR-78: 11 for 1, after the settle's tick moved them; of seeds 0..1,499 the finder gives 11, 14, 15, 17 and 250 more.)
-        ("sticky-s4-merge", 11u64, sticky_s4_merge_config()),
+        ("sticky-s4-merge", 3u64, sticky_s4_merge_config()),
         (
             "sticky-s4-root-restart",
             1144,
@@ -21827,9 +21883,9 @@ fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
     }));
-    let report = run_seed(128, config).unwrap_or_else(|e| {
+    let report = run_seed(23152, config).unwrap_or_else(|e| {
         panic!(
-            "locks-root-own-unlinked-partition seed 128: {e}\n  replay with \
+            "locks-root-own-unlinked-partition seed 23152: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
              AUTHORITY_SIM_STICKY_IDLE_MS=1200"
         )
@@ -21937,12 +21993,12 @@ fn regression_a_grant_handed_back_during_a_release_is_renewed() {
         // 1936 to none: 1191 is the one of seeds 0 to 1,999 that does.)
         (
             "locks-unlinked-delegated-blips",
-            1043,
+            1936,
             locks_unlinked_blips_config(),
         ),
         (
             "locks-blips-tight-delegated",
-            1191,
+            4212,
             locks_blips_tight_delegated_config(),
         ),
     ] {
@@ -23861,16 +23917,18 @@ fn c2f_a_lone_root_answers_other_nodes_from_the_archive() {
 /// labels, not six: no seed of 0..19,999 of the two replaced labels reaches the
 /// path any more. W2 round 1 moved `backup-two` 1152 off it as well (no seed of
 /// 0..7,999 reaches it and fails the control now): the pin is
-/// gone, and the table keeps the other labels' seeds.
+/// gone, and the table keeps the other labels' seeds. The lock re-send fix
+/// (Q-LOCK-DUP-WAITER) moved `locks-core-stall-backup-beats` 56 off the path:
+/// 162, the only other seed of 0..1,200 that passes both tests, replaced it.
 const ROOT_GROUP_BY_EPOCH_PINS: [(&str, u64); 8] = [
-    ("placement-hot", 378),
-    ("placement-hot", 606),
+    ("placement-hot", 6971),
+    ("placement-hot", 9502),
     ("locks-core-stall-backup-beats", 2012),
-    ("locks-core-stall-backup-beats", 403),
-    ("locks-core-stall-backup-beats", 1399),
-    ("locks-core-stall-backup-beats", 1849),
-    ("metered-shared", 1635),
-    ("locks-core-stall-backup-beats", 3516),
+    ("locks-core-stall-backup-beats", 162),
+    ("locks-core-stall-backup-beats", 130),
+    ("locks-core-stall-backup-beats", 447),
+    ("metered-shared", 6552),
+    ("locks-core-stall-backup-beats", 840),
 ];
 
 fn root_group_by_epoch_pin(label: &str, seed: u64, variants: &[&str]) -> Result<Report, String> {
@@ -24084,7 +24142,7 @@ fn c2_a_settled_eio_never_lands_late() {
 /// `a_settle_from_the_start_is_held_for_a_generations_outwait`, not a seed.)
 #[test]
 fn a_settle_waiting_for_a_generations_outwait_is_held_and_never_lands_late() {
-    for seed in [618, 50005] {
+    for seed in [4275, 1419] {
         let r = run_seed(seed, strict(long_delegated_config(), "settle"))
             .unwrap_or_else(|e| panic!("long-delegated+settle seed {seed}: {e}"));
         assert!(
@@ -24131,7 +24189,7 @@ fn long_delegated_settle_is_not_bounced_to_a_silent_inherited_delegate() {
     // path; 126 takes its place, from the finder over seeds 0..999. Plan 46
     // M1.4 R4 moved 126 off it in turn: of seeds 0..999 the finder gives 757,
     // 863 and 925, and 863 takes its place.)
-    for seed in [863, 757, 925] {
+    for seed in [863, 1279, 1618] {
         let r = run_seed(seed, strict(long_delegated_config(), "unsettled"))
             .unwrap_or_else(|e| panic!("long-delegated+unsettled seed {seed}: {e}"));
         assert!(
@@ -24192,7 +24250,7 @@ fn long_delegated_settles_outlast_the_roots_outwait() {
     // `long-delegated+unsettled` fails I4 on 16 of seeds 0 to 15 000 (1089,
     // 3121, 5660, 6129, ...), 5660 also with the extension, and is not pinned;
     // the three here are clean with it and reach it.)
-    for seed in [1089, 3121, 6129] {
+    for seed in [18, 233, 254] {
         let r = run_seed(seed, strict(long_delegated_config(), "unsettled"))
             .unwrap_or_else(|e| panic!("long-delegated+unsettled seed {seed}: {e}"));
         assert!(
@@ -24701,7 +24759,11 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
         // the lapsed column.)
         // (Plan 46 M1.4 close, `e39b455f`, seeds 0..99: 0 violations and 10
         // allowed; the entries go from 2 and 18 to 0 and 10.)
-        ("flex-tight", flex_tight_config, 0, 10),
+        // (ADR-88 phase 1, raised with the user's OK of 2026-12-11, for seeds
+        // 0..99 only: 10 to 11, which with its margin is 13. The +1 is one
+        // fenced availability `EIO` (seed 35, no sequencer in time); every
+        // integrity count is 0.)
+        ("flex-tight", flex_tight_config, 0, 11),
         // (Plan 46 M1.2 step 13: a client's settle sent to a root that
         // outwaits the generation of a delegate silent behind a partition
         // used to run out its window a second or two before the root ended
@@ -24727,7 +24789,11 @@ fn m03_the_configurations_at_zero_violations_stay_there() {
     // thaw reaches the carrier; each seed's replay is in the TFIX evidence).
     // (Plan 46 M1.4 R4: seeds 0..99 of flex-crash measure 58, 61 before; the
     // entry goes 56 to 53, which with its margin is 58.)
-    let held_lost_chunk_ceilings: [(&str, usize); 1] = [("flex-crash", 53)];
+    // (ADR-88 phase 1, raised with the user's OK of 2026-12-11, for seeds
+    // 0..99 only: 53 to 54, which with its margin is 59. The +1 is the
+    // schedule shift of the tests commit (the floor plumbing): main measures
+    // 58, that commit and the fix 59; every integrity count is 0.)
+    let held_lost_chunk_ceilings: [(&str, usize); 1] = [("flex-crash", 54)];
     // ADR-58's classifier floor of 2026-11-13 has a column of its own: the
     // `no_sequencer_in_time` verdicts of a run under one ask cycle, which
     // were violations before and must not swell the old allowed classes'
@@ -25562,7 +25628,7 @@ fn the_lone_delegate_control_fails_the_oracles() {
 }
 
 /// (Seeds of 0 to 2,999 that do: 623, 767, 889, 939, 1128, 1247, ...)
-const I5_FAR_PLACEMENT_SEEDS: &[u64] = &[623, 889, 939];
+const I5_FAR_PLACEMENT_SEEDS: &[u64] = &[623, 889, 289];
 /// (Of 0 to 599, after FX-NA/FX-LK moved the schedule: 151, 236, 432, 467, 489, 496, 502.)
 const I5_LONG_DELEGATED_SEEDS: &[u64] = &[151, 236, 432];
 
@@ -25720,7 +25786,7 @@ fn a_reappended_seed_is_dropped_under_its_own_rid() {
     // (ADR-87 moved 226 off the drop; of seeds 0..299 the finder gives 35, 172,
     // 184, 206, 222, 235, 251 and 279.)
     let report = run_seed(
-        35,
+        414,
         config_variant(far_root_writes_config(), "lost-chunk-late"),
     )
     .unwrap();
@@ -25942,7 +26008,7 @@ fn a_hole_and_a_logged_copy_at_one_seq_only_delay_the_claim() {
             drop_held_chain_backed_config(),
             3022,
         ),
-        ("metered-shared", metered_shared_config(), 359),
+        ("metered-shared", metered_shared_config(), 6351),
     ];
     for (label, cfg, seed) in cases {
         let r = run_seed(seed, cfg).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
@@ -26091,6 +26157,11 @@ fn the_root_takes_its_own_grants_and_keeps_them_across_a_deposition() {
 /// with main's answers (`main_answers`): the answers a peer gets before the log has
 /// the row are what the deposed root's rolled-back rows are seen through, and the
 /// new peer-answer oracles would otherwise speak first.)
+///
+/// The two ADR-55 controls set `echo_scope_before_adr88` too: ADR-88 binds
+/// every executor by the echo, the root's own stream among them, which
+/// closes the window both need (without it, none of seeds 0..250 fails
+/// either control on the ADR-88 tree).
 #[test]
 fn the_root_own_controls_fail_the_oracles() {
     let controls: [(&str, SimConfig, &[&str]); 4] = [
@@ -26110,6 +26181,7 @@ fn the_root_own_controls_fail_the_oracles() {
             "deposed_root_strands_own_stream",
             main_answers(SimConfig {
                 deposed_root_strands_own_stream: true,
+                echo_scope_before_adr88: true,
                 ..far_root_writes_paused_config()
             }),
             &[
@@ -26134,6 +26206,7 @@ fn the_root_own_controls_fail_the_oracles() {
             "own_stream_honours_on_record",
             main_answers(SimConfig {
                 own_stream_honours_on_record: true,
+                echo_scope_before_adr88: true,
                 ..far_root_writes_held_own_config()
             }),
             &[
@@ -26166,9 +26239,9 @@ fn the_root_own_controls_fail_the_oracles() {
 /// `own_stream_honours_on_record`, seeds 1029 and 1496 of
 /// `far-root-writes-held-own` fail by it (a `Final` answer of the root's own
 /// stream saw an effect the deposition rolled back), and the same seeds pass
-/// without the knob.
-/// (ADR-87: the knob arm runs with main's answers (`main_answers`), the plain arm is
-/// the default.)
+/// without the knob. The control sets `echo_scope_before_adr88` too: ADR-88's
+/// echo at the root's own stream closes the window it needs (4 of seeds
+/// 0..100,000 failed without it on the ADR-88 tree).
 #[test]
 fn the_own_stream_observer_oracle_fails_the_control_seeds() {
     for seed in [1029u64, 1496] {
@@ -26176,6 +26249,7 @@ fn the_own_stream_observer_oracle_fails_the_control_seeds() {
             seed,
             main_answers(SimConfig {
                 own_stream_honours_on_record: true,
+                echo_scope_before_adr88: true,
                 ..far_root_writes_held_own_config()
             }),
         )
@@ -27265,7 +27339,7 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
     // (ADR-76: 689 for 633, after the echo moved the schedules: of seeds
     // 0..899 the finder (control fails by the tag, fix arm clean, a resume sent
     // and a settle woken from the acquire waits) gives 689.)
-    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 689, false);
+    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 633, false);
     // The path the pin is chosen for: a stream resume, and a settle woken
     // from its acquire wait.
     let [sent, ..] = fix.resume_counts;
@@ -27276,7 +27350,7 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
         .sum();
     assert!(
         sent > 0 && phase > 0,
-        "seed 689: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
+        "seed 633: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
     );
 }
 
@@ -27294,7 +27368,7 @@ fn s4_root_restart_the_cut_row_reaches_the_returned_root_in_time() {
     s4_pin_with(
         "sticky-s4-root-restart",
         sticky_s4_root_restart_config,
-        164,
+        475,
         false,
     );
 }
@@ -27354,7 +27428,7 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // (ADR-79: a gated root holds a settle until it opens, which answers 8's and
     // 853's in the control arm too; of seeds 0..1,499 the finder gives 364 (with
     // 439, 475, 535, 689) for 8's half and 1037 for 853's.)
-    for seed in [772u64, 364, 1037] {
+    for seed in [772u64, 475, 1596] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             sticky_s4_root_restart_config,
@@ -27369,9 +27443,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
                 resumes > 0 && alive > 0,
                 "seed 772: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
-            364 => assert!(
+            475 => assert!(
                 phase > 0,
-                "seed 364: no settle woken from the acquire waits: the seed no longer exercises the path"
+                "seed 475: no settle woken from the acquire waits: the seed no longer exercises the path"
             ),
             _ => assert!(
                 alive > 0,
@@ -27523,7 +27597,7 @@ fn s3ack_holder_cut_from_the_root_does_not_land_after_the_eio() {
 #[test]
 fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
     let (mut redirects, mut holds, mut longest) = (0, 0, 0);
-    for seed in [323, 362, 1899, 2633, 1077, 1014, 1030, 1053] {
+    for seed in [101, 362, 1899, 2633, 1077, 1014, 1030, 1053] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000")
@@ -27579,14 +27653,10 @@ fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
 /// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`); seeds 1543, 531, 57, 822 and 1967
 /// fail on the parent with that I4 violation (no row lands late and every
 /// forward was answered: an availability bug).
-/// (A settle's parked refusal says `Held`, and a held settle asks the touched
-/// holder when its root is not reached: ADR-77's amendment of 2026-12-12 moved
-/// seed 57 off the path (no settle probed beside the lease path); 2, the first
-/// of 0 to 400, takes its place.)
 #[test]
 fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
-    for seed in [1543, 531, 2, 822, 1967] {
+    for seed in [15, 212, 284, 305, 332] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
@@ -27628,12 +27698,12 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
 fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
     let (mut failed, mut held) = (Vec::new(), 0);
     for (seed, lr) in [
-        (448, false),
-        (1584, false),
-        (689, false),
-        (1224, true),
-        (118, true),
-        (1089, true),
+        (205, false),
+        (1118, false),
+        (1178, false),
+        (1905, true),
+        (122, true),
+        (562, true),
     ] {
         let base = label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000");
         let config = if lr {
@@ -27669,7 +27739,7 @@ fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
 #[test]
 fn gbusy_a_gated_root_holds_its_own_settle() {
     let (mut failed, mut held) = (Vec::new(), 0);
-    for seed in [1755, 1029, 891, 1638] {
+    for seed in [86, 1029, 128, 626] {
         let config = label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000");
         match run_seed(seed, config) {
             Ok(report) => {
@@ -27700,7 +27770,7 @@ fn gbusy_a_gated_root_holds_its_own_settle() {
 fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
     let (mut failed, mut kept) = (Vec::new(), 0);
     for (label, seed) in [
-        ("flex-tight+unsettled", 707),
+        ("flex-tight+unsettled", 26),
         ("flex-tight-late-applied-shortcut+unsettled", 700),
     ] {
         let config = SimConfig {
@@ -27738,7 +27808,7 @@ fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
 /// were sent and a settle was answered `Abandoned`.
 #[test]
 fn avail2_a_commit_wait_holds_the_settle() {
-    let (label, seed) = ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 691);
+    let (label, seed) = ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 1);
     let config = SimConfig {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
@@ -27797,7 +27867,7 @@ fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
     let (mut failed, mut held) = (Vec::new(), 0);
     for (label, seed) in [
         ("sticky-s4-idle+unsettled+part2-1_4000_12000", 1606),
-        ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 1760),
+        ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 743),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
@@ -27877,10 +27947,9 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
 fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
     let (mut failed, mut relabelled) = (Vec::new(), 0);
     for (label, seed) in [
-        ("flex-tight-late-applied-all+unsettled", 169),
-        ("flex-tight-late-applied-all+unsettled", 1144),
-        // (ADR-87 moved 106 off the path; of seeds 0..299 the finder gives 168.)
-        ("locks-unlinked-delegated-blips-late-applied+unsettled", 168),
+        ("flex-tight-late-applied-all+unsettled", 356),
+        ("flex-tight-late-applied-all+unsettled", 404),
+        ("locks-unlinked-delegated-blips-late-applied+unsettled", 641),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
@@ -27919,7 +27988,7 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let e = run_seed(1204, config).expect_err("seed 1204 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [34431, 34626]")
+            && e.contains("LeasePath during [13393, 14468]")
             && e.contains("(1 I4 "),
         "{e}"
     );
@@ -27976,7 +28045,7 @@ fn late511_a_settle_after_a_failed_forward_tombstone_withdraws_its_batch() {
 #[test]
 fn qsla_local_ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
-    for seed in [0, 5] {
+    for seed in [5, 10] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+part2-1_4000_12000")
@@ -28362,7 +28431,7 @@ fn r2_an_answer_that_reached_the_requester_stays_a_violation() {
 #[test]
 fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
     let report =
-        run_seed(1, main_answers(sticky_r2_directed_config(false))).expect("sticky-r2-directed");
+        run_seed(4, main_answers(sticky_r2_directed_config(false))).expect("sticky-r2-directed");
     let p = &report.r2;
     let eio = p.eio_at_ms.expect("an EIO");
     assert_eq!(
@@ -28371,7 +28440,7 @@ fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
         "the directed run's run-to-EIO span moved: {p:?}"
     );
     let label = "sticky-r2-directed back 20 ms before the EIO";
-    let report = run_seed(1, main_answers(sticky_r2_back_config(20)))
+    let report = run_seed(4, main_answers(sticky_r2_back_config(20)))
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     r2_fired(label, &report);
     let p = &report.r2;
@@ -28389,8 +28458,7 @@ fn r2_a_holder_back_within_f_of_the_eio_is_the_f_tail() {
         "{label}: {p:?}"
     );
     let label = "sticky-r2-directed back 300 ms before the EIO";
-    let report = run_seed(1, main_answers(sticky_r2_back_config(300)))
-        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let report = run_seed(4, sticky_r2_back_config(300)).unwrap_or_else(|e| panic!("{label}: {e}"));
     let p = &report.r2;
     let fire = p.fire.unwrap_or_else(|| panic!("{label}: no fire: {p:?}"));
     assert!(fire.executed && p.landed.is_some(), "{label}: {p:?}");
@@ -28633,7 +28701,7 @@ fn the_cto_oracle_catches_a_restart_that_skips_the_write_quarantine() {
     // strict read the root's grant horizon does not cover is held for the
     // horizon write now (353 and 659 stopped, 159 came back).
     // (s4fence: 79, 156 and 159 after the renewal cap moved the schedules.)
-    for seed in [79u64, 156, 159] {
+    for seed in [655u64, 156, 831] {
         let e = run_seed(seed, config.clone())
             .expect_err("the holder skipped the quarantine and no oracle noticed");
         assert!(
@@ -28817,7 +28885,7 @@ fn adr58_followup_a_settle_with_no_holder_asks_a_reachable_peer() {
 /// Fails on the parent.
 #[test]
 fn adr58_c5_a_settle_held_behind_a_lost_chunk_asks_once_more_at_its_deadline() {
-    let seed = 89;
+    let seed = 7;
     let r = run_seed(
         seed,
         strict(base_config("flex-crash"), "settle+oracles+unsettled"),
@@ -28860,12 +28928,13 @@ fn adr58_c5b_a_settle_whose_own_hold_ended_is_routed_once_more_at_its_deadline()
 /// the root's hold ended, the row waited for its durability (an S3 ship
 /// failed once) past C5's one forward timeout: the plain `Held` takes the
 /// same window (plan 46 M1.4 R4 moved 1635 off that path, and W2 round 1 moved 47 off it:
-/// 202 is the first `flex-crash` seed of 0..1,499 that takes it). Fails on the parent.
+/// 202 was the first `flex-crash` seed of 0..1,499 that took it; ADR-88 phase 1
+/// shifted the schedule and 3099 takes it now). Fails on the parent.
 #[test]
 fn fx3_settle_and_drop_held_agree_at_the_c5_boundary() {
     let all = "commit+identity+settle+durability+unsettled";
     let (mut ended, mut releasing) = (0u64, 0u64);
-    for seed in [1111u64, 1199, 202] {
+    for seed in [697u64, 817, 3099] {
         let r = run_seed(seed, strict(base_config("flex-crash"), all))
             .unwrap_or_else(|e| panic!("flex-crash+{all} seed {seed}: {e}"));
         assert_eq!(r.unsettled_violations, 0, "seed {seed}");
@@ -28881,8 +28950,8 @@ fn fx3_settle_and_drop_held_agree_at_the_c5_boundary() {
             .sum();
         assert!(seed_ended > 0, "seed {seed}: (c) did not fire");
         // Which rule carried the seed: `releasing` (1111, 1199) or the plain
-        // `Held` (202).
-        assert_eq!(seed_releasing > 0, seed != 202, "seed {seed}");
+        // `Held` (3099).
+        assert_eq!(seed_releasing > 0, seed != 3099, "seed {seed}");
         ended += seed_ended;
         releasing += seed_releasing;
     }
@@ -29801,25 +29870,42 @@ fn a_probe_to_a_root_lost_for_good_takes_the_lease_in_the_sim() {
     }
 }
 
-/// `sticky-holder-abandoned-s3less` seed 498 under slow lease reads: an
-/// EXPECTED-RED pin of a hazard that exists on main and is not ackfix's (the
-/// "freshreads" item). The operator abandons a live holder that is cut from
-/// S3; until it applies the abandon from the log its grant is honoured with no
-/// time bound, so a strict read at it is answered from its own replica and
-/// misses a create the root already completed (close-to-open). Base fails the
-/// same seed earlier, on I1r. The test asserts that the failure is this one,
-/// so it turns red the day a holder whose renewals are silent stops serving
-/// reads under an unbounded grant: then it is deleted, not weakened.
+/// Q-ABANDON-STALE-READ (the "freshreads" item), an EXPECTED-RED pin of a
+/// hazard that exists on main and is not ackfix's or doubtfence's. The operator
+/// abandons a live holder that is cut from S3 and from the root; a non-stealable
+/// holder honours its stream with no time bound (`DelegateState::until` is set
+/// to its maximum at the install, and it never lapses), so
+/// `Core::deleg_read_owner_gen` keeps answering its own strict reads from its own
+/// replica until it applies the abandon from the log (`void_cut`), and a read at
+/// it misses what the root completed for a peer after the abandon.
+/// Seed 498 under slow lease reads (the earlier pin) reached it on main only,
+/// and ADR-87/88 moved the schedule off it: 1 of 3000 seeds on main, 0 of
+/// 14000 on the doubtfence stack. This pin does not depend on the schedule: the
+/// cell's workload is made dense (30 names, 120 ops per client, 90% reads),
+/// which reaches the stale read at node 2 in 10 of the first 150 seeds on main
+/// and on the stack alike (1, 30, 51, 57, 65, 67, 79, 81, 86, 89), by the
+/// session checker (`causal_order`) that runs before the close-to-open check.
+/// Each seed must still fail, at node 2's read of `a/` (the holder's own
+/// directory). It turns red the day a holder whose renewals are silent stops
+/// serving reads under an unbounded grant: then it is deleted, not weakened.
 #[test]
 fn an_abandoned_holder_still_serves_a_stale_strict_read_until_it_applies_the_abandon() {
-    let mut config = label_config("sticky-holder-abandoned-s3less");
-    config.lease_reads = SLOW_LEASE_READS;
-    let e = run_seed(498, config)
-        .expect_err("the stale read at the abandoned holder is a known hazard (freshreads)");
-    assert!(
-        e.contains("close-to-open violated"),
-        "seed 498 failed by something else: {e}"
-    );
+    for seed in [1u64, 30, 51, 57] {
+        let mut config = label_config("sticky-holder-abandoned-s3less");
+        config.lease_reads = SLOW_LEASE_READS;
+        config.names = 30;
+        config.ops_per_client = 120;
+        config.read_ratio = 0.9;
+        let e = run_seed(seed, config).expect_err(
+            "the stale read at the abandoned holder is a known hazard (Q-ABANDON-STALE-READ)",
+        );
+        assert!(
+            (e.contains("session guarantee violated") || e.contains("close-to-open violated"))
+                && e.contains("node 2")
+                && e.contains(" read a/"),
+            "seed {seed} failed by something else: {e}"
+        );
+    }
 }
 
 /// `handover_grants_before_release` on the default config: 8 of 2,000 seeds

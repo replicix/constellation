@@ -726,7 +726,16 @@ fn u8k_a_pruned_completed_row_of_a_judged_rid_does_not_wedge_the_barrier() {
     let mut d = Drive::default();
     admitted(&mut h, &mut d, BARRIER);
     assert!(d.answer(BARRIER).is_none(), "{:?}", d.answer(BARRIER));
-    d.supply(1, segment(&ex[0].records));
+    // (The segment carries r1's requester's floor as well: the row's rid is
+    // dead, which ADR-88 (DF0) asks of a row the prune drops.)
+    let mut records = ex[0].records.clone();
+    records.push(LogRecord::RequesterFloor {
+        node: ex[0].rid.node,
+        incarnation: ex[0].rid.incarnation,
+        floor: ex[0].rid.seq,
+        pins: Vec::new(),
+    });
+    d.supply(1, segment(&records));
     d.run(&mut h, 300);
     assert!(
         d.answer(BARRIER).is_none(),
@@ -741,7 +750,8 @@ fn u8k_a_pruned_completed_row_of_a_judged_rid_does_not_wedge_the_barrier() {
         ),
         "r1 is in the log: {first:?}"
     );
-    // Past the retention: the whole table goes.
+    // Past the retention (r1's rid is dead: its requester's floor reaches it,
+    // ADR-88 (DF0)): r1's row goes, r2's, still open, stays.
     let pruned = h.meta.prune_completed(i64::MAX, 900_000).unwrap();
     assert!(pruned >= 1, "pruned {pruned}");
     assert!(

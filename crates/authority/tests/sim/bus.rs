@@ -114,6 +114,14 @@ pub struct Bus {
     /// Kept only with a reach history, for the run (a requester restarted
     /// with a reused request id overwrites its entry: out of scope, spec 6).
     forward_rids: Mutex<HashMap<(NodeId, OpId), constellation_meta::Rid>>,
+    /// ADR-88 O7: the rids of journal replays (`DoubtFence::from_journal`)
+    /// sent as forwards (not settles), by `(requester, request id)`, so an
+    /// executor's `Fenced { gen: 0 }` (the discard of a copy below its
+    /// requester's floor) for one is seen.
+    journal_replays: Mutex<HashMap<(NodeId, OpId), constellation_meta::Rid>>,
+    /// ADR-88 O7: a journal replay of a rid its requester may have
+    /// acknowledged was fenced: not run, not deduped.
+    o7: Mutex<Vec<String>>,
 }
 
 /// R2X (v): what a forward's answer tells its requester of the rid: its
@@ -213,6 +221,8 @@ impl Bus {
             hold_answers_lost: Mutex::new(0),
             reach: Mutex::new(None),
             forward_rids: Mutex::new(HashMap::new()),
+            journal_replays: Mutex::new(HashMap::new()),
+            o7: Mutex::new(Vec::new()),
         })
     }
 
@@ -514,6 +524,45 @@ impl Bus {
         }
     }
 
+    /// O7: a journal replay forward is noted by its request; an executor's
+    /// answer to it of `Fenced { gen: 0 }` is the violation. (A delegate's
+    /// route fence answers `Fenced` with its own non-zero generation, which
+    /// is not this.)
+    fn note_journal_replay(&self, from: NodeId, to: NodeId, msg: &PeerMsg) {
+        match msg {
+            PeerMsg::MutateRequest {
+                req,
+                rid,
+                settle: false,
+                df,
+                ..
+            } if df.from_journal => {
+                self.journal_replays
+                    .lock()
+                    .unwrap()
+                    .insert((from, *req), *rid);
+            }
+            PeerMsg::MutateReply {
+                req,
+                outcome: constellation_meta::MutateOutcome::Fenced { gen: 0 },
+                ..
+            } => {
+                if let Some(rid) = self.journal_replays.lock().unwrap().get(&(to, *req)) {
+                    self.o7.lock().unwrap().push(format!(
+                        "O7 journal_replay_fenced: node {from} answered the journal replay of rid {rid:?} \
+                         (sent by node {to}) Fenced: a replay of a row that executed is never fenced"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// ADR-88 O7: the fenced journal replays seen so far.
+    pub fn o7_violations(&self) -> Vec<String> {
+        self.o7.lock().unwrap().clone()
+    }
+
     fn deliver_after(
         self: &Arc<Self>,
         from: NodeId,
@@ -525,6 +574,7 @@ impl Bus {
         if matches!(msg, PeerMsg::MutateRequest { .. }) {
             self.note_forward(from, to, &msg);
         }
+        self.note_journal_replay(from, to, &msg);
         let req: Option<OpId> = msg.requests();
         let bus = self.clone();
         tokio::spawn(async move {
@@ -737,5 +787,77 @@ impl Bus {
                 self.send(from, to, msg.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod o7_tests {
+    use super::*;
+    use constellation_authority::{DoubtFence, PeerMsg};
+    use constellation_meta::{MutateOp, MutateOutcome, OwnChunks, Position, Rid};
+
+    fn request(from_journal: bool, settle: bool) -> PeerMsg {
+        PeerMsg::MutateRequest {
+            req: constellation_authority::OpId(7),
+            rid: Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 3,
+            },
+            op: MutateOp::Records {
+                records: Vec::new(),
+            },
+            acked_through: 0,
+            deps: Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle,
+            routed_gen: 0,
+            touched_gen: 0,
+            inbox_ever: false,
+            echo: None,
+            df: DoubtFence {
+                pins: Vec::new(),
+                from_journal,
+            },
+        }
+    }
+
+    fn fenced(gen: u64) -> PeerMsg {
+        PeerMsg::MutateReply {
+            req: constellation_authority::OpId(7),
+            outcome: MutateOutcome::Fenced { gen },
+            base: None,
+            position: Position::ZERO,
+            gen,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: false,
+            non_stealable: false,
+            stamp: None,
+        }
+    }
+
+    /// O7 (ADR-88): an executor's `Fenced { gen: 0 }` (the discard of a copy
+    /// below its requester's floor) for a journal replay's forward is a
+    /// violation; for a client's forward, for a replay's settle, or with a
+    /// delegate's own route-fence generation, it is not.
+    #[test]
+    fn a_fenced_journal_replay_is_an_o7_violation() {
+        let bus = Bus::new(1, (0, 0), 0.0);
+        bus.note_journal_replay(2, 1, &request(false, false));
+        bus.note_journal_replay(1, 2, &fenced(0));
+        assert!(bus.o7_violations().is_empty(), "a client's forward");
+        bus.note_journal_replay(2, 1, &request(true, true));
+        bus.note_journal_replay(1, 2, &fenced(0));
+        assert!(bus.o7_violations().is_empty(), "a replay's settle");
+        bus.note_journal_replay(2, 1, &request(true, false));
+        bus.note_journal_replay(1, 2, &fenced(5));
+        assert!(
+            bus.o7_violations().is_empty(),
+            "a route fence of generation 5"
+        );
+        bus.note_journal_replay(1, 2, &fenced(0));
+        assert_eq!(bus.o7_violations().len(), 1, "{:?}", bus.o7_violations());
     }
 }

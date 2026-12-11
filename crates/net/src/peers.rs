@@ -1606,6 +1606,7 @@ pub async fn run_gossip<S: PeerService>(
                 touched_gen,
                 inbox_ever,
                 echo,
+                df,
             } => {
                 // The request carries `rid`/`acked_through`, which mutate
                 // per-requester exactly-once dedup state: an enrolled peer
@@ -1631,6 +1632,7 @@ pub async fn run_gossip<S: PeerService>(
                     );
                     let (routed_gen, touched_gen, inbox_ever, echo) =
                         (*routed_gen, *touched_gen, *inbox_ever, *echo);
+                    let df = df.clone();
                     let (part, op, deps, pending, lock_tag) = (
                         part.clone(),
                         op.clone(),
@@ -1657,6 +1659,7 @@ pub async fn run_gossip<S: PeerService>(
                                 touched_gen,
                                 inbox_ever,
                                 echo,
+                                df,
                             )
                             .await;
                     });
@@ -2119,6 +2122,7 @@ async fn handle_stream<S: PeerService>(
                 touched_gen,
                 inbox_ever,
                 echo,
+                df,
             } => {
                 // The request carries `rid`/`acked_through`, which mutate
                 // per-requester exactly-once dedup state: only the node that
@@ -2144,6 +2148,7 @@ async fn handle_stream<S: PeerService>(
                                 touched_gen,
                                 inbox_ever,
                                 echo,
+                                df,
                             )
                             .await,
                     )
@@ -4487,6 +4492,7 @@ mod tests {
                 touched_gen: u64::MAX,
                 inbox_ever: true,
                 echo: None,
+                df: Default::default(),
             },
             Payload::ChunksDurable {
                 from: 2,

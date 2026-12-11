@@ -31,6 +31,13 @@ use anyhow::{Context, Result};
 use iroh::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 
+/// ADR-88: `constellation_authority::DoubtFence` on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireDoubtFence {
+    pub pins: Vec<(u64, u64)>,
+    pub from_journal: bool,
+}
+
 /// ALPN for direct (non-gossip) requests. Versioned so a future
 /// message-set change can be negotiated rather than mis-parsed.
 ///
@@ -375,6 +382,8 @@ pub enum Payload {
         inbox_ever: bool,
         /// ADR-76: `PeerMsg::MutateRequest::echo`.
         echo: Option<WireEcho>,
+        /// ADR-88: `PeerMsg::MutateRequest::df`.
+        df: WireDoubtFence,
     },
     /// Holder's answer: postcard-encoded `MutateOutcome`.
     MutateReply {
@@ -2067,12 +2076,16 @@ mod tests {
                     elapsed_ms: 1,
                     budget_ms: 2,
                 }),
+                df: WireDoubtFence {
+                    pins: vec![(3, 5), (7, 7)],
+                    from_journal: true,
+                },
             };
             let frame = encode_payload(&payload).unwrap();
             let got = decode_payload(&frame[4..]).unwrap();
             assert!(matches!(
                 got,
-                Payload::MutateRequest { settle: s, routed_gen: 7, touched_gen: u64::MAX, inbox_ever: true, echo: Some(WireEcho { stamp: WireStamp { node: 3, clock: 5, honour: 9 }, elapsed_ms: 1, budget_ms: 2 }), .. }
+                Payload::MutateRequest { settle: s, routed_gen: 7, touched_gen: u64::MAX, inbox_ever: true, echo: Some(WireEcho { stamp: WireStamp { node: 3, clock: 5, honour: 9 }, elapsed_ms: 1, budget_ms: 2 }), df: WireDoubtFence { from_journal: true, .. }, .. }
                     if s == settle
             ));
         }

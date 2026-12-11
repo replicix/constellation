@@ -24,16 +24,27 @@ fn rid(seq: u64) -> Rid {
     }
 }
 
+/// Rows of requester 9 (position 0: they came from the log), whose floor the
+/// log carries: every rid is dead, so only the retention decides (ADR-88).
 fn put(meta: &Meta, rows: impl IntoIterator<Item = (u64, i64)>) {
     let mut tx = meta.db.write_tx();
     for (seq, at) in rows {
         tx.insert(
             &meta.completed,
             rid(seq).to_key(),
-            Meta::encode_completed_row(seq + 1, at),
+            Meta::encode_completed_row(0, at),
         );
     }
     tx.commit().unwrap();
+    meta.journal_requester_floor(
+        9,
+        1,
+        &crate::floor::FloorPins {
+            floor: u64::MAX / 2,
+            pins: Vec::new(),
+        },
+    )
+    .unwrap();
 }
 
 fn has(meta: &Meta, seq: u64) -> bool {

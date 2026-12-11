@@ -857,6 +857,7 @@ impl Core {
                     lock_tag: c.tag.to_wire(now.honour),
                     settle: c.settle,
                     touched_gen: c.touched_gen,
+                    from_journal: matches!(c.origin, super::client::Origin::Replay { .. }),
                 })
             })
             .collect();

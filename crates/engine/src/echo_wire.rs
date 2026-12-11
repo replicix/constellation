@@ -4,8 +4,22 @@
 //! in) cannot drop or reshape a field; a dropped field would fail closed
 //! (every forward challenged) but cost the availability the echo exists for.
 
-use constellation_authority::{Echo, HonourMs, Stamp};
-use constellation_net::{WireEcho, WireStamp};
+use constellation_authority::{DoubtFence, Echo, HonourMs, Stamp};
+use constellation_net::{WireDoubtFence, WireEcho, WireStamp};
+
+pub(crate) fn df_to_wire(d: DoubtFence) -> WireDoubtFence {
+    WireDoubtFence {
+        pins: d.pins,
+        from_journal: d.from_journal,
+    }
+}
+
+pub(crate) fn df_from_wire(d: WireDoubtFence) -> DoubtFence {
+    DoubtFence {
+        pins: d.pins,
+        from_journal: d.from_journal,
+    }
+}
 
 pub(crate) fn stamp_to_wire(s: Stamp) -> WireStamp {
     WireStamp {
@@ -62,5 +76,43 @@ mod tests {
         assert_eq!(wire.elapsed_ms, 1_234);
         assert_eq!(wire.budget_ms, 30_000);
         assert_eq!(echo_from_wire(wire), echo);
+    }
+
+    /// S2 of the ADR-88 code review: the most pins a requester publishes
+    /// (`MAX_PIN_RANGES` ranges, each at the largest seqs) take at most an
+    /// eighth of a frame on a forward, so a forward that fit before ADR-88
+    /// still fits.
+    #[test]
+    fn the_most_pins_a_forward_carries_fit_an_eighth_of_a_frame() {
+        use constellation_net::message::{encode_payload, Payload, MAX_FRAME};
+        let pins = vec![(u64::MAX - 1, u64::MAX); constellation_meta::MAX_PIN_RANGES];
+        let df = df_to_wire(DoubtFence {
+            pins,
+            from_journal: true,
+        });
+        assert_eq!(df.pins.len(), constellation_meta::MAX_PIN_RANGES);
+        let payload = Payload::MutateRequest {
+            part: String::new(),
+            requester: u64::MAX,
+            req_id: u64::MAX,
+            epoch_seen: u64::MAX,
+            op: Vec::new(),
+            rid: (u64::MAX, u32::MAX, u64::MAX),
+            acked_through: u64::MAX,
+            deps: Vec::new(),
+            pending: Vec::new(),
+            applied: u64::MAX,
+            lock_tag: Vec::new(),
+            settle: true,
+            routed_gen: u64::MAX,
+            touched_gen: u64::MAX,
+            inbox_ever: true,
+            echo: None,
+            df,
+        };
+        let n = encode_payload(&payload)
+            .expect("the most pins exceed MAX_FRAME")
+            .len();
+        assert!(n <= MAX_FRAME / 8, "{n}");
     }
 }

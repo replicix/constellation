@@ -682,6 +682,9 @@ pub struct SimConfig {
     /// Negative control (`Config::own_stream_honours_on_record`, ADR-55): R-H without its second half: the root's own stream is honoured when the archive carries its record, whatever root rows of its keys are unshipped; a deposition then rolls such a row back after the stream's rows and I5 / the per-key order must fail the run.
     /// `AUTHORITY_SIM_OWN_STREAM_HONOURS_ON_RECORD=1` sets it on every configuration.
     pub own_stream_honours_on_record: bool,
+    /// Negative control (`Config::echo_scope_before_adr88`, ADR-88 DF4): the echo binds only a peer's forward under a non-stealable designation of a node without an unexpired lease, as before ADR-88; the ADR-55 controls set it with their own knob.
+    /// `AUTHORITY_SIM_ECHO_SCOPE_BEFORE_ADR88=1` sets it on every configuration.
+    pub echo_scope_before_adr88: bool,
     /// Negative control (`Config::handover_ends_sticky`, ADR-56): the root recalls a sticky stream instead of asking its holder to hand a subtree over; sticky_ends_only_by_holder_or_operator must fail the run.
     /// `AUTHORITY_SIM_HANDOVER_ENDS_STICKY=1` sets it on every configuration.
     pub handover_ends_sticky: bool,
@@ -1525,6 +1528,8 @@ impl Default for SimConfig {
                 "AUTHORITY_SIM_OWN_STREAM_HONOURS_ON_RECORD",
             )
             .is_some_and(|v| v == "1"),
+            echo_scope_before_adr88: std::env::var_os("AUTHORITY_SIM_ECHO_SCOPE_BEFORE_ADR88")
+                .is_some_and(|v| v == "1"),
             handover_ends_sticky: std::env::var_os("AUTHORITY_SIM_HANDOVER_ENDS_STICKY")
                 .is_some_and(|v| v == "1"),
             handover_ignores_tenure: std::env::var_os("AUTHORITY_SIM_HANDOVER_IGNORES_TENURE")
@@ -6953,6 +6958,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         deposed_root_strands_own_stream: cfg.deposed_root_strands_own_stream,
         root_executes_under_own_grant: cfg.root_executes_under_own_grant,
         own_stream_honours_on_record: cfg.own_stream_honours_on_record,
+        echo_scope_before_adr88: cfg.echo_scope_before_adr88,
         handover_ends_sticky: cfg.handover_ends_sticky,
         handover_ignores_inflight: cfg.handover_ignores_inflight,
         fast_inflight_ms: cfg.fast_inflight_ms,
@@ -9533,6 +9539,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         .sum();
     report.positions_recorded = ackfix.positions_recorded;
     let outcome_conflicts = bucket.archive.conflicting_outcomes();
+    let mut o7_violations = cluster.env.bus.o7_violations();
+    o7_violations.extend(bucket.archive.skipped_journal_replays());
     let stream_holes = bucket.archive.stream_holes();
     // `AUTHORITY_SIM_ORACLE_DEBUG=1`: what the end of the run found (the
     // relays no judged answer backs, the unjournaled refusals that landed).
@@ -10060,6 +10068,13 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         (true, "nonholder_refused_a_designee_ran", &found.fence),
         (cfg.strict_settle, "I4", &found.i4),
         (cfg.strict_settle, "I4", &found.unjournaled_landed),
+        // ADR-88 O2 (strict on every configuration): a final refusal a
+        // requester is sent has the decider's row before it leaves.
+        (true, "O2", &found.o2),
+        // ADR-88 O7 (strict on every configuration): a journal replay of a
+        // row that executed is never fenced. (O6, a rid with both an executed
+        // and a refusal row, is `refused_and_completed` above.)
+        (true, "O7", &o7_violations),
         (true, "r2_dark_holder_unarmed", &r2_unarmed),
         // ADR-64 (RC-3): an unsettled EIO that rests on a stream whose release
         // waited on read recalls is a violation in every configuration: row

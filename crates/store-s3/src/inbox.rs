@@ -171,6 +171,13 @@ pub struct InboxOp {
     /// written by an older binary does not decode (operators drain inboxes
     /// before a rolling restart; its ops end at their requesters' deadlines).
     pub touched_gen: u64,
+    /// ADR-88: the op replays a journal row of its requester's
+    /// (`Origin::Replay`: a stranded row, a placeholder's or a dropped
+    /// entry's settle). Its row executed before and may have been
+    /// acknowledged, so no requester floor fences it: the drain runs it
+    /// (or dedups it) whatever the floor says. Appended last,
+    /// `INBOX_VERSION` unchanged (plan 30: no compatibility shim).
+    pub from_journal: bool,
 }
 
 /// One batch object. `epoch`, `node` and `n` are also the key; they are
@@ -1074,6 +1081,7 @@ mod tests {
             lock_tag: Vec::new(),
             settle: false,
             touched_gen: 0,
+            from_journal: false,
         }
     }
 
@@ -1182,6 +1190,7 @@ mod tests {
                     lock_tag: Vec::new(),
                     settle: false,
                     touched_gen: 0,
+                    from_journal: false,
                 })
                 .collect(),
             wants_lease: false,
@@ -1665,6 +1674,7 @@ mod tests {
                             lock_tag: Vec::new(),
                             settle: false,
                             touched_gen: 0,
+                            from_journal: false,
                         }],
                         1,
                     )
@@ -1691,6 +1701,7 @@ mod tests {
                             lock_tag: Vec::new(),
                             settle: false,
                             touched_gen: 0,
+                            from_journal: false,
                         }],
                         1,
                     )
@@ -1999,6 +2010,7 @@ mod tests {
                 lock_tag: Vec::new(),
                 settle: false,
                 touched_gen: 0,
+                from_journal: false,
             }],
         );
         s.put_batch(&b).await.unwrap();

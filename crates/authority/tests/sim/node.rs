@@ -670,6 +670,8 @@ pub struct NodeEnv {
     pub root_executes_under_own_grant: bool,
     /// See `SimConfig::own_stream_honours_on_record`.
     pub own_stream_honours_on_record: bool,
+    /// See `SimConfig::echo_scope_before_adr88`.
+    pub echo_scope_before_adr88: bool,
     /// See `SimConfig::handover_ends_sticky`.
     pub handover_ends_sticky: bool,
     /// See `SimConfig::handover_ignores_inflight`.
@@ -1070,6 +1072,7 @@ impl NodeHandle {
         cfg.deposed_root_strands_own_stream = env.deposed_root_strands_own_stream;
         cfg.root_executes_under_own_grant = env.root_executes_under_own_grant;
         cfg.own_stream_honours_on_record = env.own_stream_honours_on_record;
+        cfg.echo_scope_before_adr88 = env.echo_scope_before_adr88;
         cfg.handover_ends_sticky = env.handover_ends_sticky;
         cfg.handover_ignores_inflight = env.handover_ignores_inflight;
         cfg.emulated_inflight_ms = env.fast_inflight_ms;
@@ -5552,6 +5555,8 @@ impl Driver {
                         })
                         .collect();
                     world.upload_awaited(id, &meta, &inos, s3_up);
+                    // ADR-88 O7 (inbox): the journal replays it carries.
+                    bucket.archive.note_inbox_batch(&batch);
                     let inbox = InboxStore::new(store.clone());
                     S3Result::InboxPut(
                         match world.upload_before_inbox(id, &batch, !bucket.is_cut(id)) {

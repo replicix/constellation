@@ -18,9 +18,9 @@ use constellation_fs_core::Ino;
 use constellation_meta::delegation::{DelegationTable, Ownership};
 use constellation_meta::locks::LockTag;
 use constellation_meta::{
-    execute_tagged, BackupRole, BackupTx, CompletedOutcome, DelegateTx, FwdKind, HintInstall,
-    InboxAck, JournalBatch, JournalPos, KeySet, LogRecord, Meta, MetaError, MetaStore, MutateOp,
-    Position, ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp, TouchSet,
+    execute_tagged, BackupRole, BackupTx, CompletedOutcome, DelegateTx, FloorPins, FwdKind,
+    HintInstall, InboxAck, JournalBatch, JournalPos, KeySet, LogRecord, Meta, MetaError, MetaStore,
+    MutateOp, Position, ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp, TouchSet,
 };
 use constellation_types::Code;
 
@@ -97,7 +97,22 @@ pub trait Replica {
     /// held (`Meta::recent_outcome`).
     fn recent_outcome(&self, rid: Rid) -> Option<Vec<LogRecord>>;
     fn remember_outcome(&self, rid: Rid, records: &[LogRecord]);
-    fn forget_acked_through(&self, node: u64, incarnation: u32, through: u64);
+    /// ADR-88 (DF0): the floor and pins a forward of `(node, incarnation)`
+    /// carried (`Meta::note_requester_floor`): kept as the seen floor, and
+    /// the outcomes in `recent` of rids it kills are dropped.
+    fn note_requester_floor(&self, node: u64, incarnation: u32, fp: FloorPins);
+    /// ADR-88 (DF0): journals `RequesterFloor` for `(node, incarnation)`
+    /// (`Meta::journal_requester_floor`).
+    fn journal_requester_floor(
+        &self,
+        node: u64,
+        incarnation: u32,
+        fp: &FloorPins,
+    ) -> Result<(), MetaError>;
+    /// ADR-88 (DF0): whether `rid` is at or below its requester's floor
+    /// and not pinned (`Meta::rid_is_dead`): nothing of it can run. A read
+    /// error is no answer (the caller holds the copy).
+    fn rid_is_dead(&self, rid: Rid) -> Result<bool, MetaError>;
     /// The log position `rid` completed at, if this replica has applied
     /// (or journaled) its completion.
     fn completed_position(&self, rid: Rid) -> Result<Option<Seq>, MetaError>;
@@ -560,6 +575,9 @@ pub trait Replica {
     fn take_deleg_append_skipped(&self) -> u64;
     /// Appended delegate rows with a rid and no completion for it (must stay 0).
     fn take_deleg_append_uncompleted(&self) -> u64;
+    /// ADR-88 (DF0): outcomes kept past the per-requester cap in `recent`
+    /// for want of a dead one to evict, since the last call.
+    fn take_recent_over_cap(&self) -> u64;
     /// This node's unretired transactions of stream `gen` from `from_idx`.
     fn delegate_txs_from(&self, gen: u64, from_idx: u64, max_rows: usize) -> Vec<DelegateTx>;
     /// Plan 30 §M11: journal a delegate's refusal as the next transaction
@@ -1174,8 +1192,21 @@ impl Replica for Meta {
         Meta::remember_outcome(self, rid, records)
     }
 
-    fn forget_acked_through(&self, node: u64, incarnation: u32, through: u64) {
-        Meta::forget_acked_through(self, node, incarnation, through)
+    fn note_requester_floor(&self, node: u64, incarnation: u32, fp: FloorPins) {
+        Meta::note_requester_floor(self, node, incarnation, fp)
+    }
+
+    fn journal_requester_floor(
+        &self,
+        node: u64,
+        incarnation: u32,
+        fp: &FloorPins,
+    ) -> Result<(), MetaError> {
+        Meta::journal_requester_floor(self, node, incarnation, fp)
+    }
+
+    fn rid_is_dead(&self, rid: Rid) -> Result<bool, MetaError> {
+        Meta::rid_is_dead(self, rid)
     }
 
     fn completed_position(&self, rid: Rid) -> Result<Option<Seq>, MetaError> {
@@ -1832,6 +1863,10 @@ impl Replica for Meta {
 
     fn take_deleg_append_uncompleted(&self) -> u64 {
         Meta::take_deleg_append_uncompleted(self)
+    }
+
+    fn take_recent_over_cap(&self) -> u64 {
+        Meta::take_recent_over_cap(self)
     }
 
     fn delegate_txs_from(&self, gen: u64, from_idx: u64, max_rows: usize) -> Vec<DelegateTx> {

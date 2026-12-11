@@ -246,6 +246,10 @@ pub struct Config {
     /// `nonholder_refused_a_designee_ran` / `refused_and_completed` must
     /// then fail `sticky-ttl`.
     pub root_ignores_touched: bool,
+    /// ADR-88 (DF2): the S-check's two `debug_assert!`s are off. Tests of the
+    /// check itself hand it an answer that disagrees with its row on purpose;
+    /// the engine and the simulation never set it.
+    pub s_check_tolerant: bool,
     /// Fault injection for the simulation (never set by the engine): a
     /// requester puts an op in the inbox whatever its `touched_gen` (no
     /// `inbox_ok` hold). The drain alone must then carry safety: the sim
@@ -802,6 +806,14 @@ pub struct Config {
     /// (R-H without its second half). A deposition then rolls such a row
     /// back after the stream's rows: I5 / the per-key order must fail the run.
     pub own_stream_honours_on_record: bool,
+    /// Fault injection for the simulation's negative controls (never set by
+    /// the engine): the echo binds only what it bound before ADR-88 (DF4), a
+    /// peer's forward under this node's non-stealable designation while it
+    /// holds no unexpired lease. ADR-88 binds every executor, the root's
+    /// own sticky stream among them, which takes away the window the
+    /// ADR-55 controls (`deposed_root_strands_own_stream`,
+    /// `own_stream_honours_on_record`) need; they set this as well.
+    pub echo_scope_before_adr88: bool,
 }
 
 impl Config {
@@ -829,6 +841,7 @@ impl Config {
             fence_accepts_unrouted: false,
             holder_runs_inbox_ever: false,
             root_ignores_touched: false,
+            s_check_tolerant: false,
             inbox_ignores_touched: false,
             readopt_off: false,
             abandon_skips_read_recall: false,
@@ -987,6 +1000,7 @@ impl Config {
             deposed_root_strands_own_stream: false,
             root_executes_under_own_grant: false,
             own_stream_honours_on_record: false,
+            echo_scope_before_adr88: false,
         }
     }
 }
@@ -1349,6 +1363,63 @@ pub struct Stats {
     /// (`ClientOp::promised`), by policy: `Client` must stay 0.
     pub echo_promise_held: u64,
     pub echo_promise_held_system: u64,
+    /// ADR-88 (DF2): final refusals a root journaled (`Refused { rid, code }`)
+    /// before answering them, a forward's designation refusal included.
+    pub final_refusals_journaled: u64,
+    /// ADR-88 (DF2): a final refusal answer that reached the funnel with no
+    /// row of its rid (the S-check answered `Held` instead; it journals
+    /// nothing, the decider's own path does). Ceiling 0: every path
+    /// journals first.
+    pub unjournaled_final_refusals: u64,
+    /// ADR-88 (DF2): an answer whose kind or code disagreed with its rid's
+    /// row (answered `Held` instead). Ceiling 0.
+    pub answer_row_mismatch: u64,
+    /// ADR-88 (DF2): an errno answer for a rid whose applied log row says
+    /// it executed, held back at this node's own client: two deciders.
+    /// Ceiling 0.
+    pub requester_answer_mismatch_log: u64,
+    /// ADR-88 (DF2): an errno answer for a rid this node's own unshipped
+    /// journal ran while it holds the lease, withheld until the recovery of
+    /// a deposition it has not learned yet rolls the row back. A wait, not
+    /// a violation (no ceiling).
+    pub requester_answer_withheld_own_row: u64,
+    /// ADR-88 (DF2): a re-tag the store failed answered a non-final `Held`
+    /// (the old `EIO`), at a peer's forward or this node's own op.
+    pub held_unrecorded: u64,
+    /// ADR-88 (DF2): a shadow install that failed after the sequencer
+    /// accepted the op: the op waits for its row in the log.
+    pub shadow_install_waits: u64,
+    /// ADR-88 (DF4): a peer's forward the root (or a stealable delegate)
+    /// judged by its echo, as a non-stealable holder always did:
+    /// bound (run, with a `run_by`), and exempt (best-effort atime batches,
+    /// journal replays, decided rids).
+    pub echo_bound_root: u64,
+    pub echo_exempt_best_effort: u64,
+    pub echo_exempt_journal_replay: u64,
+    /// ADR-88 (DF0): a copy at or below its requester's floor and not
+    /// pinned, discarded without running or journaling: a forward answered
+    /// `Fenced`, a batch op skipped (a park released later is judged at its re-entry,
+    /// as a forward).
+    pub below_floor_fenced: u64,
+    pub below_floor_batch_ops_skipped: u64,
+    /// ADR-88 (DF0): a replay entry's settle for a rid below its requester's
+    /// floor with no row found: the entry is retired, never executed.
+    pub replay_retired_below_floor: u64,
+    /// ADR-88 (DF0): a copy held (a forward answered `Held`, a replay entry
+    /// not retired) because its requester's logged floor could not be read.
+    pub floor_read_held: u64,
+    /// ADR-88 (DF0): a client settle for a rid below the floor with no row
+    /// found (answered `Held`, an `error!`). Ceiling 0.
+    pub settle_below_floor: u64,
+    /// ADR-88 (DF0): `RequesterFloor` rows journaled, and floors published
+    /// on a forward (a gauge of the last one: the seqs allocated above the
+    /// floor, and the pins).
+    pub requester_floors_journaled: u64,
+    pub floor_lag: u64,
+    /// ADR-88 (DF0): outcomes kept in `recent` past its per-requester cap,
+    /// for want of a dead one to evict (bounded by in-flight work and pins).
+    pub recent_over_cap: u64,
+    pub floor_pins: u64,
     pub deleg_forwarded: u64,
     pub deleg_deps_waits: u64,
     pub deleg_parked_expired: u64,
@@ -3652,6 +3723,11 @@ pub struct Core {
     /// and this node's WAIT reading when it was handled. In memory only: a
     /// restart holds none and every first forward is challenged.
     echo_stamps: std::collections::BTreeMap<NodeId, (crate::event::Stamp, WaitMs)>,
+    /// ADR-88 (DF0): the floor of each requester incarnation as this node
+    /// last journaled it as `RequesterFloor`, and when (this node's wait
+    /// clock): at most once per settle window per requester, when it changed.
+    floor_journaled:
+        std::collections::BTreeMap<(NodeId, u32), (constellation_meta::FloorPins, WaitMs)>,
     /// ADR-47: the highest own rid evicted from `in_doubt_rids`; an own rid
     /// at or below it is submitted with an unknown send history.
     in_doubt_evicted_max: Option<Rid>,
@@ -3880,6 +3956,7 @@ impl Core {
             nonstealable_executions: Vec::new(),
             in_doubt_touched: std::collections::BTreeMap::new(),
             echo_stamps: std::collections::BTreeMap::new(),
+            floor_journaled: std::collections::BTreeMap::new(),
             in_doubt_evicted_max: None,
             in_doubt_batches: std::collections::BTreeMap::new(),
             shipped_touches: std::collections::VecDeque::new(),
@@ -4215,6 +4292,7 @@ impl Core {
         let from_session = replica.class_from_session();
         let mut out = self.handle_event(now, event, replica);
         self.stamp_replies(now, &mut out);
+        self.stats.recent_over_cap += replica.take_recent_over_cap();
         self.stats.deps_capped += self
             .deps_capped
             .swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -4450,6 +4528,7 @@ impl Core {
                 for seq in acked_seqs {
                     self.acked.mark_done(seq);
                 }
+                self.journal_own_floor(now, replica);
             }
             Event::SubscriberGone { node, req } => self.on_subscriber_gone(node, req),
             Event::HolderAlive {
@@ -4669,26 +4748,44 @@ impl Core {
                 touched_gen,
                 inbox_ever,
                 echo,
-            } => self.on_mutate_request(
-                now,
-                from,
-                req,
-                rid,
-                op,
-                acked_through,
-                (deps, applied),
-                tag,
-                settle,
-                holder::Fence {
-                    routed_gen,
-                    touched_gen,
-                    inbox_ever,
-                    echo,
-                    run_by: None,
-                },
-                replica,
-                out,
-            ),
+                df,
+            } => {
+                // ADR-88 (DF0): the floor and pins the forward carries are
+                // noted on arrival, before anything decides about the rid,
+                // under the rid's requester incarnation: a requester sends
+                // its floor only with its own current incarnation's rids
+                // (`Core::forward_floor`), and none (`0`, no pins) with any
+                // other, which is not recorded.
+                let fp = constellation_meta::FloorPins {
+                    floor: acked_through,
+                    pins: df.pins,
+                };
+                if fp != constellation_meta::FloorPins::default() {
+                    replica.note_requester_floor(rid.node, rid.incarnation, fp.clone());
+                    self.journal_floor(now, rid.node, rid.incarnation, fp, replica);
+                }
+                self.on_mutate_request(
+                    now,
+                    from,
+                    req,
+                    rid,
+                    op,
+                    acked_through,
+                    (deps, applied),
+                    tag,
+                    settle,
+                    holder::Fence {
+                        routed_gen,
+                        touched_gen,
+                        inbox_ever,
+                        echo,
+                        run_by: None,
+                        from_journal: df.from_journal,
+                    },
+                    replica,
+                    out,
+                )
+            }
             PeerMsg::MutateReply {
                 req,
                 outcome,

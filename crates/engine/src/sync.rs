@@ -362,6 +362,8 @@ pub enum SyncRequest {
         inbox_ever: bool,
         /// ADR-76: `PeerMsg::MutateRequest::echo`.
         echo: Option<constellation_authority::Echo>,
+        /// ADR-88: `PeerMsg::MutateRequest::df`.
+        df: constellation_authority::DoubtFence,
         reply: tokio::sync::oneshot::Sender<crate::authority_driver::MutateReplyParts>,
     },
     /// `from` reports chunks it forwarded as pending durable in S3: ack

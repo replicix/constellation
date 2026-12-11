@@ -458,6 +458,21 @@ pub enum LogRecord {
     /// the enum, as the postcard ordering comment on it says. Touches no
     /// inode or dentry.
     NodeLeaving { node: u64, req: u64, leaving: bool },
+    /// ADR-88 (DF0): the floor and pins of requester `node`'s incarnation
+    /// `incarnation`, as its forwards last carried them
+    /// ([`crate::floor::FloorPins`]; `pins` are inclusive `(first, last)`
+    /// ranges). Journaled by the lease holder when either changed, at most
+    /// once per settle window per requester, so every replica learns which
+    /// rids of that incarnation are dead (at or below the floor, not
+    /// pinned): only those may have their outcome rows aged out. Applied as
+    /// node-local state like [`LogRecord::InboxAck`]. Appended at the end of
+    /// the enum (postcard order). Touches no inode or dentry.
+    RequesterFloor {
+        node: u64,
+        incarnation: u32,
+        floor: u64,
+        pins: Vec<(u64, u64)>,
+    },
 }
 
 /// What a granted subtree is (§5.2): `Placed` is the placement policy's

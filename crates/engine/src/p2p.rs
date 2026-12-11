@@ -597,6 +597,7 @@ impl constellation_net::PeerService for P2pBridge {
         touched_gen: u64,
         inbox_ever: bool,
         echo: Option<constellation_net::WireEcho>,
+        df: constellation_net::WireDoubtFence,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>>
     {
         Box::pin(async move {
@@ -642,6 +643,7 @@ impl constellation_net::PeerService for P2pBridge {
                     touched_gen,
                     inbox_ever,
                     echo: echo.map(crate::echo_wire::echo_from_wire),
+                    df: crate::echo_wire::df_from_wire(df),
                     reply,
                 })
                 .is_ok()

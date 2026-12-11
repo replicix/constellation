@@ -603,8 +603,20 @@ mod tests {
             matches!(rows[0].1, LogRecord::Refused { rid: r, code } if r == rid(5) && code == EEXIST)
         );
         assert!(matches!(rows[1].1, LogRecord::InboxAck { n: 1, i: 0, .. }));
-        // Retention treats it like any other row (same first 16 bytes).
+        // Retention treats it like any other row (same first 16 bytes), once
+        // its rid is dead by the requester's floor and its row has shipped
+        // (ADR-88).
         let now = constellation_fs_core::types::now_ns() / 1_000_000;
+        m.journal_requester_floor(
+            rid(5).node,
+            rid(5).incarnation,
+            &crate::floor::FloorPins {
+                floor: u64::MAX / 2,
+                pins: Vec::new(),
+            },
+        )
+        .unwrap();
+        m.ack_journal_rows_at(&[1, 2], 0).unwrap();
         assert_eq!(m.prune_completed(now + 10, 1).unwrap(), 1);
         assert_eq!(m.refused_code(rid(5)).unwrap(), None);
     }

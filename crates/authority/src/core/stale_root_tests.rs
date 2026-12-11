@@ -835,6 +835,7 @@ fn sr16_a_lone_roots_dedup_answers_another_node_by_the_remote_rule() {
             touched_gen: 0,
             inbox_ever: false,
             echo: None,
+            df: Default::default(),
         },
     });
     let o = outcome_to(&out, 2);

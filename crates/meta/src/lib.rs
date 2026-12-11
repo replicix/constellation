@@ -3,6 +3,7 @@
 
 pub mod delegation;
 pub mod error;
+pub mod floor;
 pub mod hlc;
 pub mod locks;
 pub mod mutate;
@@ -41,6 +42,7 @@ pub fn journal_rows_walked_for_tests() -> u64 {
 pub fn reset_journal_rows_walked_for_tests() {
     store::journal::ROWS_COUNTED.with(|c| c.set(0));
 }
+pub use floor::{FloorPins, MAX_PINS, MAX_PIN_RANGES};
 #[cfg(any(test, feature = "test-util"))]
 pub use readdeleg::fail_horizon_writes_on_this_thread_for_tests;
 pub use readdeleg::{
@@ -101,6 +103,7 @@ pub use store::spec::{
     fail_next_reship_sync_on_this_thread_for_tests,
     fail_next_strand_after_commit_on_this_thread_for_tests,
     fail_next_strand_appended_on_this_thread_for_tests,
+    fail_shadow_installs_on_this_thread_for_tests,
 };
 pub use store::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,

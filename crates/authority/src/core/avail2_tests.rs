@@ -225,6 +225,7 @@ fn avail2_a3_a_row_behind_a_lost_chunk_gets_no_outwait() {
                 touched_gen: 0,
                 inbox_ever: false,
                 echo: None,
+                df: Default::default(),
             },
         });
         let _ = h.meta.take_journal_grouped(usize::MAX).unwrap();

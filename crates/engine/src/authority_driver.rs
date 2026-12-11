@@ -4041,6 +4041,7 @@ impl Driver {
                 touched_gen,
                 inbox_ever,
                 echo,
+                df,
                 reply,
             } => {
                 let deps = Position::from_postcard(&deps);
@@ -4113,6 +4114,7 @@ impl Driver {
                         touched_gen,
                         inbox_ever,
                         echo,
+                        df,
                     },
                 }))
             }
@@ -6191,6 +6193,7 @@ impl Driver {
                 touched_gen,
                 inbox_ever,
                 echo,
+                df,
             } => {
                 // A manifest naming chunks still uploading here (a `back`
                 // close) says so; the recipient awaits them, and this
@@ -6237,6 +6240,7 @@ impl Driver {
                     }
                 };
                 let echo = echo.map(crate::echo_wire::echo_to_wire);
+                let df = crate::echo_wire::df_to_wire(df);
                 tokio::spawn(async move {
                     let payload = Payload::MutateRequest {
                         part: PARTITION.to_string(),
@@ -6255,6 +6259,7 @@ impl Driver {
                         touched_gen,
                         inbox_ever,
                         echo,
+                        df,
                     };
                     let started = std::time::Instant::now();
                     if denied {

@@ -25,7 +25,7 @@ use constellation_meta::{
     OwnChunks, Position, Rid, ShadowInstall, Streams, TouchSet, WideDeps, WideStep,
 };
 use constellation_types::Code;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How many `InDoubt` rids the core remembers for their resubmission. A rid
 /// evicted past this bound is resubmitted with an unknown send history
@@ -702,24 +702,79 @@ impl super::Core {
 }
 
 /// `forward::AckTracker`: the contiguous prefix of this incarnation's rid
-/// seqs whose outcome the client has seen, sent as `acked_through` so the
-/// holder can drop its `recent` entries.
+/// seqs the requester has decided (or never sent, or ran locally), sent as
+/// `acked_through`, with the pins ADR-88 (DF0) holds back: decided rids a
+/// copy of which may still run. Together they say which rids are dead
+/// (`constellation_meta::FloorPins`).
 #[derive(Debug, Default)]
 pub(crate) struct AckTracker {
     floor: u64,
+    /// The highest seq reported so far.
+    high: u64,
     done: BTreeSet<u64>,
+    pins: BTreeMap<u64, Pin>,
+}
+
+/// Why a decided rid is still pinned: a copy of it may run until its last
+/// forward's echo budget has passed (`until`, on this node's wait clock),
+/// and while a batch of it may still be in the inbox (`inbox`: until its
+/// outcome is in the log).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pin {
+    pub until: Option<WaitMs>,
+    pub inbox: bool,
+}
+
+impl Pin {
+    /// A pin that holds nothing back.
+    fn is_empty(self) -> bool {
+        self.until.is_none() && !self.inbox
+    }
 }
 
 impl AckTracker {
     pub fn mark_done(&mut self, seq: u64) {
+        self.high = self.high.max(seq);
         self.done.insert(seq);
         while self.done.remove(&(self.floor + 1)) {
             self.floor += 1;
         }
     }
 
+    /// [`Self::mark_done`] for a rid decided while a copy of it may run.
+    pub fn mark_done_pinned(&mut self, seq: u64, pin: Pin) {
+        if !pin.is_empty() {
+            self.pins.insert(seq, pin);
+        }
+        self.mark_done(seq);
+    }
+
     pub fn floor(&self) -> u64 {
         self.floor
+    }
+
+    pub fn high(&self) -> u64 {
+        self.high
+    }
+
+    /// The floor with its pins at `now`: the decided pins still holding,
+    /// and `in_flight`, the seqs at or below the floor the core still has
+    /// an op for (reported early by the engine, a cancelled caller's).
+    /// `resolved(seq)`: the rid's outcome is in the log. A pin that has
+    /// ended never comes back, so it is dropped here for good.
+    pub fn publish(
+        &mut self,
+        now: WaitMs,
+        in_flight: impl IntoIterator<Item = u64>,
+        resolved: impl Fn(u64) -> bool,
+    ) -> constellation_meta::FloorPins {
+        self.pins.retain(|&seq, p| {
+            p.until.is_some_and(|until| now < until) || (p.inbox && !resolved(seq))
+        });
+        constellation_meta::FloorPins::from_seqs(
+            self.floor,
+            self.pins.keys().copied().chain(in_flight),
+        )
     }
 }
 
@@ -2355,7 +2410,12 @@ impl Core {
             Timer::ForwardTimeout(rid),
             out,
         );
-        let acked_through = self.acked.floor();
+        let floor = self.publish_floor(now, replica);
+        let acked_through = floor.floor;
+        let from_journal = self
+            .clients
+            .get(&rid)
+            .is_some_and(|c| matches!(c.origin, Origin::Replay { .. }));
         let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
@@ -2437,6 +2497,10 @@ impl Core {
                 touched_gen: c.touched_gen,
                 inbox_ever: c.inbox_ever,
                 echo,
+                df: crate::event::DoubtFence {
+                    pins: floor.pins,
+                    from_journal,
+                },
             },
         });
         // The delegate parks this op until this root's log brings the
@@ -5043,6 +5107,7 @@ impl Core {
                     // This node's own op: the holder's rule never reads it.
                     echo: None,
                     run_by: None,
+                    from_journal: matches!(c.origin, Origin::Replay { .. }),
                 },
             )
         }) else {
@@ -7983,7 +8048,12 @@ impl Core {
     ) {
         let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let req = self.op_id();
-        let acked_through = self.acked.floor();
+        let floor = self.publish_floor(now, replica);
+        let acked_through = floor.floor;
+        let from_journal = self
+            .clients
+            .get(&rid)
+            .is_some_and(|c| matches!(c.origin, Origin::Replay { .. }));
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -8017,6 +8087,10 @@ impl Core {
                 touched_gen,
                 inbox_ever,
                 echo,
+                df: crate::event::DoubtFence {
+                    pins: floor.pins,
+                    from_journal,
+                },
             },
         });
     }
@@ -8792,9 +8866,7 @@ impl Core {
         self.inbox_forget(rid);
         match c.origin {
             Origin::Client => {
-                if rid.node == self.cfg.node_id && rid.incarnation == self.cfg.incarnation {
-                    self.acked.mark_done(rid.seq);
-                }
+                self.mark_decided(now, rid, &c, replica);
                 if c.forwarded() || c.attempts > 0 {
                     self.in_doubt_rids.insert(rid);
                     if c.touched_gen != 0 {
@@ -8835,6 +8907,148 @@ impl Core {
             }
         }
         self.release_gated(now, replica, out);
+    }
+
+    /// ADR-88 (DF2): whether a row of `rid` that says it executed stands for
+    /// this node: one the applied log carries, or one of this node's own
+    /// journal (or its `recent` outcomes) while it holds the lease.
+    fn executed_row_stands(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        let own_journal_counts = self.lease.held.is_some() && !self.lease.lost;
+        (own_journal_counts && replica.recent_outcome(rid).is_some())
+            || matches!(
+                replica.completed_outcome(rid),
+                Ok(Some(CompletedOutcome::Executed { .. }))
+            ) && (own_journal_counts || replica.outcome_from_log(rid))
+    }
+
+    /// ADR-88 (DF0): this node's own rid `rid` was decided (answered, or
+    /// ended in doubt) and its op `c` leaves. A rid of another incarnation
+    /// (a replay's) has no floor here. A copy of the rid may still run
+    /// until the echo budget of its last forward has passed
+    /// (`ClientOp::promised`, on this node's wait clock: it never
+    /// over-counts), and while a batch of it may be in the inbox, so it is
+    /// pinned for that long; a rid that was never sent anywhere has no copy.
+    fn mark_decided(&mut self, now: Now, rid: Rid, c: &ClientOp, replica: &dyn Replica) {
+        if rid.node != self.cfg.node_id || rid.incarnation != self.cfg.incarnation {
+            return;
+        }
+        let pin = Pin {
+            until: c.promised.filter(|until| now.wait < *until),
+            inbox: !c.inbox_keys.is_empty(),
+        };
+        self.acked.mark_done_pinned(rid.seq, pin);
+        self.journal_own_floor(now, replica);
+    }
+
+    /// ADR-88 (DF0): this node's own floor, journaled as any requester's
+    /// when it is the lease holder (its own forwards reach no one).
+    pub(crate) fn journal_own_floor(&mut self, now: Now, replica: &dyn Replica) {
+        let (node, incarnation) = (self.cfg.node_id, self.cfg.incarnation);
+        // (Cheap checks first: this runs at every decided op.)
+        if self.lease.new_mutation_epoch(now, &self.cfg).is_none()
+            || self
+                .floor_journaled
+                .get(&(node, incarnation))
+                .is_some_and(|(_, at)| now.wait.since(*at) < self.settle_window_ms())
+        {
+            return;
+        }
+        let fp = self.publish_floor(now, replica);
+        self.journal_floor(now, node, incarnation, fp, replica);
+    }
+
+    /// The settle window in wait-clock milliseconds (saturating).
+    fn settle_window_ms(&self) -> i64 {
+        i64::try_from(self.dl_t().settle_window).unwrap_or(i64::MAX)
+    }
+
+    /// ADR-88 (DF0): the lease holder journals `RequesterFloor` for
+    /// `(node, incarnation)` when its floor or pins changed since it last
+    /// did, at most once per settle window per requester, so every replica
+    /// learns which rids of that incarnation are dead. Only the holder
+    /// journals; a failed journal write is counted and retried at the next
+    /// forward (nothing waits on the row).
+    pub(crate) fn journal_floor(
+        &mut self,
+        now: Now,
+        node: NodeId,
+        incarnation: u32,
+        fp: constellation_meta::FloorPins,
+        replica: &dyn Replica,
+    ) {
+        // (A floor of 0 with no pins says nothing a replica lacks.)
+        // (As the inbox ack: a row journaled while the tenure is being released,
+        // after its drain, is a `Group{Root}` row nothing ships, kept as a
+        // member copy for ever; hence the gate of a new mutation, not the
+        // ship gate.)
+        if fp.floor == 0 || self.lease.new_mutation_epoch(now, &self.cfg).is_none() {
+            return;
+        }
+        let key = (node, incarnation);
+        // The first sight of a requester only starts its window (nothing is
+        // recorded as journaled): a floor journaled as soon as it is first
+        // seen would be a row per requester for a state that has barely
+        // changed.
+        let Some((last, at)) = self.floor_journaled.get(&key) else {
+            self.floor_journaled
+                .insert(key, (constellation_meta::FloorPins::default(), now.wait));
+            return;
+        };
+        if *last == fp || now.wait.since(*at) < self.settle_window_ms() {
+            return;
+        }
+        let _class = self.journal_class_for(super::Asker::Remote);
+        match replica.journal_requester_floor(node, incarnation, &fp) {
+            Ok(()) => {
+                self.stats.requester_floors_journaled += 1;
+                self.floor_journaled.insert(key, (fp, now.wait));
+            }
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, node_of = node, %error, "could not journal a requester floor");
+            }
+        }
+    }
+
+    /// ADR-88 (DF0): the floor this node publishes now, with its pins.
+    pub(crate) fn publish_floor(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+    ) -> constellation_meta::FloorPins {
+        let (node, incarnation) = (self.cfg.node_id, self.cfg.incarnation);
+        let floor = self.acked.floor();
+        let lo = Rid {
+            node,
+            incarnation,
+            seq: 0,
+        };
+        let hi = Rid {
+            node,
+            incarnation,
+            seq: floor,
+        };
+        let in_flight: Vec<u64> = self.clients.range(lo..=hi).map(|(r, _)| r.seq).collect();
+        let top = Rid {
+            node,
+            incarnation,
+            seq: u64::MAX,
+        };
+        let highest = self
+            .clients
+            .range(lo..=top)
+            .next_back()
+            .map_or(0, |(r, _)| r.seq)
+            .max(self.acked.high());
+        let fp = self.acked.publish(now.wait, in_flight, |seq| {
+            replica.outcome_from_log(Rid {
+                node,
+                incarnation,
+                seq,
+            })
+        });
+        self.stats.floor_lag = highest.saturating_sub(fp.floor);
+        self.stats.floor_pins = fp.pinned_count();
+        fp
     }
 
     /// [`Self::finish`] an outcome whose source is `source` (plan 43 C2a:
@@ -9056,9 +9270,7 @@ impl Core {
             Origin::Client => {
                 // Plan 30 §M2 GC: every completion path marks the rid
                 // acked, not just the forward reply.
-                if rid.node == self.cfg.node_id && rid.incarnation == self.cfg.incarnation {
-                    self.acked.mark_done(rid.seq);
-                }
+                self.mark_decided(now, rid, &c, replica);
                 let source = self.answer_source(c.answered_by, &outcome);
                 out.push(Action::Reply {
                     rid,
@@ -9075,9 +9287,7 @@ impl Core {
                 let client_waits = !c.also_client && self.in_doubt_rids.contains(&rid);
                 self.repark_replay(rid, &c, client_waits);
                 if c.also_client {
-                    if rid.node == self.cfg.node_id && rid.incarnation == self.cfg.incarnation {
-                        self.acked.mark_done(rid.seq);
-                    }
+                    self.mark_decided(now, rid, &c, replica);
                     let source = self.answer_source(c.answered_by, &outcome);
                     out.push(Action::Reply {
                         rid,
@@ -9095,6 +9305,49 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-88 (DF0): the floor pins what a copy may still run: a decided rid
+    /// until its echo budget has passed, one with an unresolved inbox batch
+    /// until its outcome is in the log, and an op the core still has; the
+    /// floor itself is the contiguous prefix of what was reported.
+    #[test]
+    fn the_published_floor_pins_what_may_still_run() {
+        let mut t = AckTracker::default();
+        for seq in 1..=5 {
+            t.mark_done(seq);
+        }
+        t.mark_done_pinned(
+            6,
+            Pin {
+                until: Some(WaitMs(100)),
+                inbox: false,
+            },
+        );
+        t.mark_done_pinned(
+            7,
+            Pin {
+                until: None,
+                inbox: true,
+            },
+        );
+        t.mark_done(9);
+        let fp = t.publish(WaitMs(50), [3], |_| false);
+        assert_eq!(
+            (fp.floor, fp.pins.clone()),
+            (7, vec![(3, 3), (6, 7)]),
+            "{fp:?}"
+        );
+        // Past the budget: only the unresolved inbox pin is left.
+        let fp = t.publish(WaitMs(150), [], |_| false);
+        assert_eq!(fp.pins, vec![(7, 7)]);
+        // Its outcome is in the log: nothing is pinned, and never again.
+        let fp = t.publish(WaitMs(150), [], |seq| seq == 7);
+        assert!(fp.pins.is_empty());
+        let fp = t.publish(WaitMs(0), [], |_| false);
+        assert!(fp.pins.is_empty(), "an ended pin does not come back");
+        t.mark_done(8);
+        assert_eq!(t.floor(), 9);
+    }
 
     #[test]
     fn ack_tracker_advances_a_contiguous_floor() {
