@@ -101,7 +101,12 @@ pub const DEFAULT_LOG_RETENTION_SEGMENTS: u64 = 128;
 /// in-doubt op's coverage rule needs every log segment younger than
 /// this window to still exist, whatever the head commit's own
 /// `retention_segments` floor would otherwise allow deleting — the FUSE
-/// deadline (2×lease TTL) keeps any real retry far inside it.
+/// deadline (2×lease TTL) keeps any real retry far inside it. The age is
+/// only half of the rule for a node-local `completed` row (ADR-88, DF0): the
+/// store drops it past this window only once its rid is also dead (at or
+/// below its requester's published floor and not pinned), because a copy of
+/// the rid (a forward in a queue, an inbox batch, a settle at a dark holder)
+/// can outlive any wall-clock window and must still find the row to dedup to.
 pub const DEFAULT_COMPLETION_RETENTION_S: u64 = 900;
 
 #[derive(Debug, Clone)]

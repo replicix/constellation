@@ -330,26 +330,20 @@ impl Core {
         code == Code::ReadOnly && touched_gen != 0 && !self.cfg.root_ignores_touched
     }
 
-    /// ADR-47 rule 2 for a rid that was ever in an inbox (rule 3: the root
-    /// decides it): every final refusal of it under a designation, `EROFS`
-    /// under an unreachable holder and `EXDEV` across a boundary alike, is
-    /// journaled (`Refused { rid, code }`, as the drain's own refusal of it
-    /// is) and answered once committed. Its batch may still be in the
-    /// bucket, and a drain runs it once the generation ends or the range
-    /// shrinks (the holder tick's leftover run, a later poll, a successor's
-    /// gate): the batch's run must find the refusal by dedup. Before, the
-    /// refusal was unjournaled and final, and the batch later executed the
-    /// rid the client had been told was refused
-    /// (`far-root-writes-shared+lost-chunk` seeds 617, 1477: a real-time order
-    /// violation). A touched rid's `EROFS` is held instead
-    /// (`root_holds_touched`).
-    pub(crate) fn root_journals_inbox_ever(
-        &self,
-        code: Code,
-        touched_gen: u64,
-        inbox_ever: bool,
-    ) -> bool {
-        inbox_ever && !self.root_holds_touched(code, touched_gen)
+    /// ADR-47 rule 2, ADR-88 (DF2): every final refusal of a forward under
+    /// a designation, `EROFS` under an unreachable holder and `EXDEV` across
+    /// a boundary alike, is journaled (`Refused { rid, code }`, as the
+    /// drain's own refusal of it is) and answered once committed: the
+    /// refusal is the rid's outcome, and every other copy of the op (a
+    /// resend, a delayed forward, a batch still in the bucket that a drain
+    /// runs once the generation ends) dedups to it. Unjournaled, it was
+    /// final for its requester while a later copy of the same rid executed
+    /// (`sticky-leave+settle` seed 438: `EXDEV` answered, then the log
+    /// completes the rid; `far-root-writes-shared+lost-chunk` seeds 617,
+    /// 1477 for an inbox rid, which main journaled). A touched rid's `EROFS`
+    /// is held instead (`root_holds_touched`).
+    pub(crate) fn root_journals_refusal(&self, code: Code, touched_gen: u64) -> bool {
+        !self.root_holds_touched(code, touched_gen)
     }
 
     /// A generation `gen` held by `node` that a redirect may go to: not
@@ -401,7 +395,7 @@ impl Core {
         .then_some((d.node, d.gen))
     }
 
-    /// [`Self::root_journals_inbox_ever`]'s row, journaled: the designation's
+    /// [`Self::root_journals_refusal`]'s row, journaled: the designation's
     /// refusal of `rid`, observing no keys (it is decided by who owns them,
     /// not by their state, as ADR-58 C1's `ABANDONED`: the ship plan never
     /// holds it behind a held row on them, seed 1051's shape), never `Lone`.
@@ -529,7 +523,105 @@ impl Core {
         // Plan 30 §M8: a retry of an op whose reply waits for recalls
         // re-attaches to that wait (its outcome is final; only the
         // acknowledgement is held).
-        if req != OpId(0) && self.reattach_parked(now, from, req, rid, out) {
+        let retry_run_by = (!settle && from != self.cfg.node_id)
+            .then(|| self.echo_run_by(now, fence.echo).ok())
+            .flatten();
+        if req != OpId(0) && self.reattach_parked(now, from, req, rid, retry_run_by, out) {
+            return;
+        }
+        // ADR-88 (DF0): a copy of a rid at or below its requester's floor
+        // and not pinned is dead: the requester decided it and no copy of it
+        // can still run, so the row it would dedup to may have aged out. It
+        // is discarded, nothing run or journaled (a refusal here could
+        // contradict the execution that took place). After the dedup: a rid
+        // with a row is answered from it as ever. Not a journal replay (its
+        // row executed before and may have been acknowledged), and not a
+        // best-effort atime batch (a max-merge no client hears).
+        let below_floor = if from != self.cfg.node_id
+            && from != 0
+            && !fence.from_journal
+            && !matches!(op, MutateOp::AtimeBatch { .. })
+            && !Self::decided_here(rid, replica)
+        {
+            match replica.rid_is_dead(rid) {
+                Ok(dead) => dead,
+                Err(error) => {
+                    // A read error is no answer: the logged floor may be what
+                    // killed this rid after a prune took its row, and "live"
+                    // would run it a second time. Held (the requester asks
+                    // again), nothing run or journaled.
+                    self.stats.floor_read_held += 1;
+                    tracing::warn!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        from,
+                        %error,
+                        "the requester's logged floor could not be read: the copy is held, not run"
+                    );
+                    if req != OpId(0) {
+                        out.push(Action::Send {
+                            to: from,
+                            msg: PeerMsg::MutateReply {
+                                req,
+                                outcome: MutateOutcome::held(self.cfg.recall_hold_ms.max(50)),
+                                base: None,
+                                position: Position::ZERO,
+                                gen: 0,
+                                own_chunks: OwnChunks::None,
+                                own_rows: None,
+                                committed: false,
+                                non_stealable: false,
+                                stamp: None,
+                            },
+                        });
+                    }
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        if below_floor {
+            if settle {
+                // A copy of a client's settle that the network delayed past
+                // the op's decision (the requester told it `EIO`, its floor
+                // then passed it, and the pins' echo budget ran out): the
+                // very copy the floor exists to discard, since run here it
+                // would execute a rid its requester has decided (sticky-s4-
+                // merge lr seed 948: the ask arrived 2.3 s after the
+                // decision). Answered `Held`, never journaled; counted
+                // (not an error).
+                self.stats.settle_below_floor += 1;
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    from,
+                    "a delayed settle for a rid its requester has decided (below its floor): discarded"
+                );
+            } else {
+                self.stats.below_floor_fenced += 1;
+            }
+            if req != OpId(0) {
+                out.push(Action::Send {
+                    to: from,
+                    msg: PeerMsg::MutateReply {
+                        req,
+                        outcome: if settle {
+                            MutateOutcome::held(self.cfg.recall_hold_ms.max(50))
+                        } else {
+                            MutateOutcome::Fenced { gen: 0 }
+                        },
+                        base: None,
+                        position: Position::ZERO,
+                        gen: 0,
+                        own_chunks: OwnChunks::None,
+                        own_rows: None,
+                        committed: false,
+                        non_stealable: false,
+                        stamp: None,
+                    },
+                });
+            }
             return;
         }
         // W2 C4: a settle the root sent into a generation that has ended
@@ -818,8 +910,25 @@ impl Core {
             // Deliberately `ship_epoch`, not `new_mutation_epoch`: the
             // handoff pause closes this node's *own* new writes so a
             // waiter can claim, not a peer's forwarded ones.
+            //
+            // ADR-88 (DF4): the root runs, or refuses and journals, a peer's
+            // forward only before the instant its requester's echo allows,
+            // as a non-stealable holder always did: a copy delayed past the
+            // budget its requester promised is `Stale` here, so no later
+            // copy of a rid the requester may have answered in doubt runs or
+            // is refused. A settle, a decided rid, a journal replay and a
+            // best-effort atime batch are not judged (`echo_gate`).
+            let mut fence = fence;
+            if !settle && from != self.cfg.node_id {
+                let reply_to = (req != OpId(0)).then_some(req);
+                match self.echo_gate(now, from, reply_to, (rid, &op), 0, &fence, replica, out) {
+                    super::delegate::EchoGate::Refused => return,
+                    super::delegate::EchoGate::Bound(run_by) => fence.run_by = Some(run_by),
+                    super::delegate::EchoGate::Free => {}
+                }
+            }
             self.deleg_root_sync_due(now, replica, out);
-            // The rid's refusal was journaled just now (`root_journals_inbox_ever`):
+            // The rid's refusal was journaled just now (`root_journals_refusal`):
             // its answer orders nothing, so it waits for neither `deps` nor the
             // replay queue.
             let mut refused_now = false;
@@ -1026,17 +1135,12 @@ impl Core {
                 } else {
                     self.deleg_recall_plan(now, false, &keys, replica, out)
                 };
-                // An untouched inbox-ever rid's refusal is journaled first
-                // (`root_journals_inbox_ever`), then answered from it below
+                // A designation's final refusal is journaled first
+                // (`root_journals_refusal`), then answered from it below
                 // like a drain's. A journal that fails answers `Busy`.
                 let has_outcome = match plan {
                     super::delegate::RecallPlan::Refuse(code)
-                        if !has_outcome
-                            && self.root_journals_inbox_ever(
-                                code,
-                                fence.touched_gen,
-                                fence.inbox_ever,
-                            ) =>
+                        if !has_outcome && self.root_journals_refusal(code, fence.touched_gen) =>
                     {
                         if !self.journal_inbox_ever_refusal(now, rid, code, replica, out) {
                             if req != OpId(0) {
@@ -1145,24 +1249,25 @@ impl Core {
                         }
                         return;
                     }
-                    super::delegate::RecallPlan::Refuse(code) => {
-                        // (Row 8: final, the rid never touched a generation
-                        // by its requester's own send history.)
-                        self.note_final_nonholder_refusal(rid, code, false);
+                    // ADR-88 (DF2): every other final refusal was journaled
+                    // above (`root_journals_refusal`) and is answered from its
+                    // row; nothing reaches here. Never an unjournaled final
+                    // answer (the old row 8): it would be a refusal no later
+                    // copy of the rid can dedup to.
+                    // (`root_journals_refusal` is `!root_holds_touched`, so
+                    // this arm is unreachable; it stays a non-final `Held`,
+                    // a debug assertion in tests, not a panic of a running
+                    // node.)
+                    super::delegate::RecallPlan::Refuse(_) => {
+                        debug_assert!(false, "a designation refusal reached the root unjournaled");
                         if req != OpId(0) {
-                            // Plan 43 C2f review: nothing is journaled for
-                            // this refusal; it is the designation's (a
-                            // designee holds the keys, non-stealable), not an
-                            // answer the archive carries.
-                            let class = constellation_meta::RowCommit::FINAL;
-                            self.send_answer(
-                                now,
-                                rid,
-                                super::backup::EmissionPath::Designation,
-                                from,
-                                PeerMsg::MutateReply {
+                            out.push(Action::Send {
+                                to: from,
+                                msg: PeerMsg::MutateReply {
                                     req,
-                                    outcome: MutateOutcome::Errno(code),
+                                    outcome: MutateOutcome::held(
+                                        self.cfg.delegation_stream_tick_ms.max(10),
+                                    ),
                                     base: None,
                                     position: Position::ZERO,
                                     gen: 0,
@@ -1172,10 +1277,7 @@ impl Core {
                                     non_stealable: false,
                                     stamp: None,
                                 },
-                                class,
-                                replica,
-                                out,
-                            );
+                            });
                         }
                         return;
                     }
@@ -1281,6 +1383,25 @@ impl Core {
                     // (A parked execution whose requester was answered
                     // `Held` that must wait again: its retry re-runs it.)
                     return;
+                }
+            }
+            // ADR-76 (review M7), at the root: judged again on a reading
+            // taken now, right before the run (the step's `now` can be
+            // seconds behind after a long step or a park).
+            if let Some(run_by) = fence.run_by {
+                if !settle && from != self.cfg.node_id && !Self::decided_here(rid, replica) {
+                    if self.fresh_now().honour >= run_by {
+                        self.stats.echo_expired += 1;
+                        self.send_stale(
+                            from,
+                            (req != OpId(0)).then_some(req),
+                            0,
+                            constellation_meta::StaleWhy::Expired,
+                            out,
+                        );
+                        return;
+                    }
+                    self.stats.echo_bound_root += 1;
                 }
             }
             base = self.reply_base(&op, replica);
@@ -1414,10 +1535,15 @@ impl Core {
         let (outcome, class) = if executed {
             (outcome, self.root_commit(asker))
         } else {
-            Self::eio_unless_recorded(
+            let class = self.journaled_answer_class_for(replica, rid, asker);
+            if class.is_err() {
+                self.stats.held_unrecorded += 1;
+            }
+            Self::held_unless_recorded(
                 outcome,
-                self.journaled_answer_class_for(replica, rid, asker),
+                class,
                 constellation_meta::RowCommit::LONE,
+                self.cfg.recall_hold_ms.max(50),
             )
         };
         let shipped = replica.journal_acked_seq().unwrap_or(0);
@@ -1862,7 +1988,15 @@ impl Core {
                         manifest: replica.manifest(*ino),
                     }
                 }
-                _ => MutateOutcome::Errno(Code::Again),
+                // ADR-88 (DF2): journaled like every final refusal, so a
+                // later copy of the rid dedups to `EAGAIN` instead of
+                // running over the newer state that caused it (the
+                // requester never sends the rid again: it reissues under a
+                // fresh one).
+                _ => {
+                    self.record_refusal(rid, Code::Again, Some(op), asker, replica);
+                    MutateOutcome::Errno(Code::Again)
+                }
             },
             // Plan 30 §M14 phase 2, the fencing token: a grant the op was
             // issued under is no longer live here. Never executed; the

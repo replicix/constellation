@@ -243,6 +243,19 @@
           "minimum": 0,
           "type": "integer"
         },
+        "floor_lag": {
+          "default": 0,
+          "description": "ADR-88 (DF0): the floor this node last published on a forward: the\nseqs it has allocated above it (`floor_lag`), and the seqs its pins\ncover (`floor_pins`: decided rids a copy of which may still run).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "floor_pins": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "gated": {
           "description": "The fast path is closed (local writes go through the core).",
           "type": "boolean"

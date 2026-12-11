@@ -168,29 +168,6 @@ impl FloorPins {
         }
     }
 
-    /// Whether `self` tells no less than `old` about which rids are dead:
-    /// a higher floor, or the same floor with no more pins. Out-of-order
-    /// publications (a reordered forward, a re-tailed segment) then never
-    /// make a replica forget what it knew. A decided rid is pinned again
-    /// only by a journal replay of its row (a node deposed in a live
-    /// process replays its own stranded rows under the incarnation that
-    /// decided them) or by a client's retry by rid (a resubmission of a rid
-    /// it heard in doubt, a retry of an answered one); every other published
-    /// value stays true, so keeping the more informative one is safe:
-    /// - no floor fences a journal replay (the forward's and the inbox
-    ///   op's `from_journal`): it runs, or dedups to its row;
-    /// - a retry dedups to the rid's row first (every final answer has
-    ///   one); with no row (the rid ended in doubt) a copy discarded as
-    ///   dead runs nothing, and the retry ends in doubt again;
-    /// - the retention of their rows is the age rule's at least (a row is
-    ///   dropped only past the retention *and* dead), never shorter than
-    ///   before ADR-88, and a copy that outlives its row is discarded, not
-    ///   run.
-    pub fn supersedes(&self, old: &Self) -> bool {
-        self.floor > old.floor
-            || (self.floor == old.floor && self.pinned_count() <= old.pinned_count())
-    }
-
     /// Whether `rid` is dead under this floor.
     pub fn kills_rid(&self, rid: Rid) -> bool {
         self.kills(rid.seq)
@@ -251,15 +228,6 @@ mod tests {
         // Contiguous seqs make one range, however many (within MAX_PINS).
         let run = FloorPins::from_seqs(10_000, 100..=3_000);
         assert_eq!((run.floor, run.pins), (10_000, vec![(100, 3_000)]));
-    }
-
-    #[test]
-    fn the_more_informative_value_wins() {
-        let a = FloorPins::from_seqs(10, [4]);
-        let b = FloorPins::from_seqs(10, []);
-        let c = FloorPins::from_seqs(8, []);
-        assert!(b.supersedes(&a) && !a.supersedes(&b));
-        assert!(a.supersedes(&c) && !c.supersedes(&a));
     }
 
     /// Deadness is monotone and order-free (ADR-88 review MUST-2, SHOULD-1):

@@ -1720,7 +1720,7 @@ pub struct Stats {
     /// revisit rule counts them outside partitions).
     pub holder_inbox_refusals_own_root: u64,
     /// ADR-47 rule 2: the root's refusals under an unreachable designation
-    /// of an untouched inbox-ever rid, journaled (`root_journals_inbox_ever`)
+    /// of a rid sent before, journaled (`root_journals_refusal`)
     /// so that the rid's batch, drained later, dedups to them.
     pub inbox_ever_refusals_journaled: u64,
     /// Fence C9.3 on the root's own path: this node's touched inbox-ever ops

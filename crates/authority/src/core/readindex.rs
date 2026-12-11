@@ -2295,6 +2295,7 @@ impl Core {
         from: NodeId,
         req: OpId,
         rid: Rid,
+        retry_run_by: Option<HonourMs>,
         out: &mut Vec<Action>,
     ) -> bool {
         let Some(&id) = self.rd.parked_rids.get(&rid) else {
@@ -2320,12 +2321,20 @@ impl Core {
                         req: r,
                         held_timer,
                         arrived,
+                        fence,
                         ..
                     },
                 ..
             }) => {
                 // (The retry is a fresh arrival of the rid's latest message.)
                 *arrived = now.wait;
+                // ADR-88 (DF4): and its echo, if valid, is a later bound for
+                // the run than the park arrived with (a requester asks again
+                // at its backoff with the stamp it has just heard); never an
+                // earlier one.
+                if let Some(run_by) = retry_run_by {
+                    fence.run_by = Some(fence.run_by.map_or(run_by, |old| old.max(run_by)));
+                }
                 (from, r, held_timer)
             }
             _ => return false,
@@ -3137,16 +3146,19 @@ impl Core {
                 p.stale_lease && p.durable.is_some_and(|j| self.archive_covers(j, shipped));
             // A re-tag the store fails leaves the row gated-class: the
             // answer can claim neither that class (nothing committed the
-            // row) nor `Lone` (not recorded), so the op is answered `EIO`
-            // (the C1-2/C1-3 review).
+            // row) nor `Lone` (not recorded), so the op is answered a
+            // non-final `Held` (the C1-2/C1-3 review; ADR-88 DF2: it was
+            // `EIO`, for a row that stands). A peer asks again; this node's
+            // own op asks again at its backoff.
             if held_for_remote {
                 if let Some(j) = row {
                     if let Err(error) =
                         replica.reclass_journal_tx(j, constellation_meta::RowCommit::FINAL)
                     {
-                        tracing::warn!(node = self.cfg.node_id, %error, "could not re-tag a row answered in a hold: EIO");
+                        tracing::warn!(node = self.cfg.node_id, %error, "could not re-tag a row answered in a hold: held");
+                        self.stats.held_unrecorded += 1;
                         if let ParkedWhat::Reply { outcome, .. } = &mut p.what {
-                            *outcome = MutateOutcome::Errno(Code::Io);
+                            *outcome = MutateOutcome::held(self.cfg.recall_hold_ms.max(50));
                         }
                     }
                 }
@@ -3187,12 +3199,13 @@ impl Core {
                         // The store failed the re-tag: the row keeps its
                         // old tag, so the answer claims no group (the
                         // parked class's claim is the K bug), and no
-                        // record of it either. `EIO`, sourced as this
-                        // node's uncommitted answer as
-                        // `eio_unless_recorded` does; the requester's retry
+                        // record of it either. A non-final `Held`, sourced as
+                        // this node's uncommitted answer as
+                        // `held_unless_recorded` does; the requester's retry
                         // by rid re-tags and answers.
                         Err(_) => {
-                            *outcome = MutateOutcome::Errno(Code::Io);
+                            self.stats.held_unrecorded += 1;
+                            *outcome = MutateOutcome::held(self.cfg.recall_hold_ms.max(50));
                             constellation_meta::RowCommit::LONE
                         }
                     });
@@ -3206,11 +3219,12 @@ impl Core {
                             config_version: self.root_config_version(),
                         },
                     ) {
-                        tracing::warn!(node = self.cfg.node_id, %error, "could not re-tag a row answered with the gate off: EIO");
+                        tracing::warn!(node = self.cfg.node_id, %error, "could not re-tag a row answered with the gate off: held");
+                        self.stats.held_unrecorded += 1;
                         if let ParkedWhat::Reply { outcome, .. }
                         | ParkedWhat::Finish { outcome, .. } = &mut p.what
                         {
-                            *outcome = MutateOutcome::Errno(Code::Io);
+                            *outcome = MutateOutcome::held(self.cfg.recall_hold_ms.max(50));
                         }
                     } else {
                         self.stats.acks_downgraded_lone += 1;
@@ -3296,6 +3310,11 @@ impl Core {
                     }
                     // Answered `Held` already: the retry is answered from
                     // the holder's dedup.
+                }
+                ParkedWhat::Finish { rid, outcome, .. } if !super::backup::is_answer(&outcome) => {
+                    // The store failed a re-tag (above): this node's own op
+                    // asks again at its backoff instead of hearing `EIO`.
+                    let _ = self.own_answer_unrecorded(now, rid, out);
                 }
                 ParkedWhat::Finish {
                     rid,
@@ -3389,14 +3408,16 @@ impl Core {
                         tag,
                         settle,
                         // ADR-76 (review M3): the echo is not kept across the
-                        // park, so a forward re-entering here under a
-                        // non-stealable generation (this node lost the lease
-                        // meanwhile) is challenged, never run unbound. Its
-                        // requester's timer sends it again with a fresh one
-                        // (when `req` is `None`, nothing is answered).
+                        // park, so a forward that no gate judged before it
+                        // parked, and re-enters here under a generation (this
+                        // node lost the lease meanwhile), is challenged,
+                        // never run unbound. Its requester's timer sends it
+                        // again with a fresh one (when `req` is `None`,
+                        // nothing is answered). ADR-88: the instant a gate
+                        // allowed it (`run_by`) is kept, and judged again at
+                        // the release (`echo_gate`).
                         super::holder::Fence {
                             echo: None,
-                            run_by: None,
                             ..fence
                         },
                         replica,

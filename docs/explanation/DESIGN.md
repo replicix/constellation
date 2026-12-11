@@ -871,7 +871,14 @@ once more ([ADR-78](DECISIONS.md#adr-78-a-client-settle-on-the-lease-path-keeps-
 A settle that still holds inbox batches is probed so only after the inbox reroute sent it to the
 holder and it then reached the lease path (not from an inbox wait) ([ADR-84](DECISIONS.md#adr-84-a-settle-the-inbox-reroute-sent-to-the-lease-path-keeps-probing)). Log GC
 keeps every segment younger than `CONSTELLATION_COMPLETION_RETENTION_S`
-(900 s), so the check always covers the op's whole window. An op still
+(900 s), so the check always covers the op's whole window. The `completed`
+rows and the holder's `recent` outcomes that dedup a copy of the rid outlive
+that window while a copy can still run: a row is dropped only once its
+requester has published a floor that kills the rid (at or below it, not
+pinned: decided, and one echo budget past its last forward, and with no inbox
+batch of it unresolved), and a copy of such a rid is discarded
+([ADR-88](DECISIONS.md#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)).
+An op still
 unanswered when its own attempts end (1.5 lease TTLs) is *settled* before
 its client hears anything: under the same rid, from the same client entry,
 a settle goes the op's own route (this node as the sequencer, a delegate, a
@@ -1633,7 +1640,9 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   `stamp + elapsed + budget - m` on its own clock, and otherwise answers
   `Stale` (nothing parked or journaled), which costs one round trip when the
   requester has no stamp yet. Settles, the designee's own ops and rids it has
-  already decided are exempt. No cross-node clock is read, and a designee cut
+  already decided are exempt. Since ADR-88 every executor is bound alike (the
+  root and every generation of the node, with journal replays and best-effort
+  atime batches exempt), and a root judges a park again when it releases it. No cross-node clock is read, and a designee cut
   from the root serves its peers as before. Not closed: a row executed in time
   whose reply is lost and which lands after the in-doubt answer (a holder
   outage longer than the remaining budget); the renewal window

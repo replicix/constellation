@@ -4232,6 +4232,15 @@ See: `crates/authority/src/deadlines.rs`,
 
 ## ADR-49: A late landing is bounded by what the executor itself can see
 
+> **Amended by [ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)
+> (phase 1)**: the bound on late runs is no longer the executors' freshness
+> rules alone. Every executor judges a forward by its echo (U2/U3's accepted
+> residual of a delayed forward: the root, stealable delegates and the lease
+> holder included), a copy of a rid its requester decided is discarded once the
+> rid is below the requester's published floor, and the outcome row a settle or
+> a late copy dedups to is kept while the rid is not dead (U1's "the settle
+> finds no row" at 900 s). The rest of U1-U3 (the unsettled `EIO` itself) stands
+> until the doubt wait (phase 3).
 **Status**: decided by the maintainer on 2026-11-10 and 2026-11-11 (late-landing
 analysis; decisions U1 to U6 below). Landed as the inbox freshness rule, the
 settle-only replay, the stale-park drop and the concurrent tombstones; the
@@ -7697,6 +7706,12 @@ freshness test is one function (`ns_fresh`), which the echo replaces.
 
 ## ADR-75: An EIO from a forwarded write may still land: a holder dark from its commit past the requester's deadline
 
+> **Amended by [ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)
+> (phase 1)**: the guidance "treat `EIO` on a write as unknown" stands in
+> phase 1 (the unsettled `EIO` is unchanged); phase 1 removes the `EIO`s the
+> core made up for rows that stand (`eio_unless_recorded`, the shadow install),
+> and journals every final refusal, so an `EIO` that remains is the unsettled
+> one. ADR-88 supersedes this record when the doubt wait lands.
 **Status**: decided on 2026-12-03. Amends invariant I4 for one case, as
 [ADR-45](#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)
 did. No product change; the simulation counts the case apart. `ack=local`
@@ -7797,6 +7812,12 @@ until they land and needs provisional rows and their rollback.
 
 ## ADR-76: A non-stealable holder runs a peer's forward only inside its requester's echoed budget
 
+> **Amended by [ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)
+> (phase 1)**: the scope is every executor, not a non-stealable holder: the
+> root and every generation of the node are bound by the echo, the lease-holder
+> exemption and the "root is exempt" limit below are gone, and the root judges
+> a park again at its release (a retry that re-attaches refreshes the bound).
+> Journal replays and best-effort atime batches are exempt.
 **Status**: decided on 2026-12-03 (D2 of [ADR-74](#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)).
 
 **Context**: ADR-74 asked the root's word ("a renewal was answered within
@@ -7872,9 +7893,9 @@ holder's reading. No clock offset is compared and no skew bound is needed.
 - A holder cut from the root now accepts peers' final rows without the bound
   ADR-74 gave (`w - m` since a renewal): more unlanded rows of peers on one
   disk, and more of R2's exposure.
-- The root (the lease holder) is exempt as before: a root stalled longer than a
-  requester's budget still runs queued forwards. It needs its own bound
-  where its parks are judged.
+- ~~The root (the lease holder) is exempt~~: closed by
+  [ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)
+  (the root judges a forward by its echo, and a park again at its release).
 
 **Cost**: one challenge round trip per requester and holder process, and per
 stamp older than about `(b - m) / (2 rho)` (rate bounds only); none in steady
@@ -9009,6 +9030,204 @@ See: `crates/meta/src/locks.rs` (`register_op`, `rotate_doubted`,
 (`submit_as`, `finish_in_doubt`, `holds_lock_op`),
 `crates/authority/src/core/lockspan_tests.rs`.
 
+## ADR-88: No error is told while a copy of the write may still take effect (phase 1: core fences and journaled refusals)
+
+**Status**: decided by the maintainer on 2026-12-09. Phase 1 of 4 of the
+"doubtfence" fix: the core-side fences and the journaled refusals, which
+change no caller-visible wait. The later phases are the caller side (async
+FUSE and the transport), the doubt wait (no unsettled `EIO` for a client or
+system op) and per-mount incarnations; this record grows with each. Amends
+[ADR-49](#adr-49-a-late-landing-is-bounded-by-what-the-executor-itself-can-see),
+[ADR-75](#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline)
+and
+[ADR-76](#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)
+as far as phase 1 goes, and plan 30 M2's age-only retention.
+
+**Rule** (the whole fix; phase 1 delivers its first half): no caller is told
+that a write failed while any copy of it, or its data, may still take effect.
+Before an error answers, the rid's decider has journaled the refusal, and the
+refusal is kept while any copy can still run. A copy that never executed
+anywhere may be fenced; a journal replay of an executed or acknowledged row is
+never fenced.
+
+**Context** (phase 1's part):
+
+- Seed 438 of `sticky-leave+settle`: the root answered a forward's cross-subtree
+  `EXDEV` with no row of the rid in any journal (ADR-47 rule 2 journaled only a
+  rid that had been in an inbox). The requester relayed the final answer, the
+  designation ended, and a delayed copy of the same rid then ran. The same
+  held for `EROFS` of an untouched rid, for `EAGAIN` of a stale base, and for
+  the answers `eio_unless_recorded` and the shadow install made up (`EIO` for a
+  row that stands and may land).
+- `completed` rows and `recent` outcomes were dropped by age (900 s) and at the
+  requester's `acked_through`, while a copy of the rid could still arrive
+  (a forward delayed in a queue, a batch in an inbox, a settle at a dark
+  holder): the dedup that makes a refusal final then found nothing, and the
+  copy ran or was refused anew beside an executed row.
+- ADR-76's echo bound a non-stealable delegate only. The root and the stealable
+  delegates ran a forward whatever the requester had promised, so a copy delayed
+  past its budget could run after its requester had answered the rid in doubt.
+
+**Decision** (phase 1):
+
+- **DF2, the answer equals the decider's row.**
+  - Every final refusal of a forward is journaled before it is answered
+    (`root_journals_refusal = !root_holds_touched`): the root's row 8 is gone,
+    the designation's `EXDEV` and an untouched `EROFS` are `Refused` rows, the
+    answer waits for their commit as any refusal's does, and a later copy of
+    the rid dedups to them. A root's own op journals its refusal when it was
+    ever sent anywhere. `EAGAIN` of a stale base is journaled too.
+  - `held_unless_recorded` (was `eio_unless_recorded`): a class the store
+    cannot record (the `Lone` re-tag failed) answers a non-final `Held`, not
+    `EIO`. A peer asks again, spending no attempt. This node's own op stays
+    registered, marked as one that may have run, and asks again at its backoff;
+    at its deadline it ends in doubt as on main, until the doubt wait (phase 3).
+    The same at the parked replies' re-tag sites in `readindex.rs`.
+  - A shadow install that fails after the sequencer accepted the op no longer
+    answers `EIO`: the op waits for its row in the log and answers `Accepted`
+    from it (`AwaitingLog`), in doubt at its deadline as on main.
+  - **The S-check**, at both ends. At the executor's answer funnel
+    (`send_answer_committed`): a final answer with no row of its rid is
+    `Held` (a refusal's row is journaled then, `unjournaled_final_refusals`), and
+    one whose kind or code disagrees with the row is `Held`
+    (`answer_row_mismatch`, an `error!`, asserted in debug). At the requester's
+    funnel (`finish`): a refusal is not delivered for a rid that executed by a
+    row that stands for this node: the applied log's row
+    (`requester_answer_mismatch_log`: two deciders, an `error!`, ceiling 0), or
+    one of this node's own unshipped journal (or `recent`) while it holds the
+    lease (`requester_answer_withheld_own_row`: a holder cut off from the lease
+    object that has not learned of its deposition yet; the answer is delivered
+    once the recovery rolls the row back; a wait, no ceiling). Narrower than
+    "own journal, shadow or applied log": a deposed holder's rows, a
+    delegate's own stream rows and shadows are what a deposition or a
+    generation's end rolls back, so they do not count.
+- **DF0, refusals outlive copies.**
+  - The requester publishes a floor and pins. The floor of `(node,
+    incarnation)` is the highest seq with every seq at or below it reported
+    (decided, never sent, or run locally); a pin is a seq at or below it that a
+    copy of may still run: an op the core still has (reported early by the
+    engine, a cancelled caller's), a decided rid until its last forward's echo
+    budget has passed (`ClientOp::promised`, on the requester's wait clock, which
+    never over-counts), and a rid whose inbox batch is not known to be
+    resolved (until its outcome is in the log). At most 4,096 seqs are pinned;
+    past that the floor is held back instead of listing more.
+  - Forwards carry the floor (`acked_through`) and the pins as ranges
+    (`DoubtFence`, at most 256 ranges: past that the floor is held back too,
+    so a forward's pins stay under an eighth of a frame). A receiver files them
+    under the rid's requester incarnation, so a requester sends them only with
+    its own current incarnation's rids: a forward of another node's rid (a
+    settle of a stranded row, a placeholder or a dropped entry) or of an
+    earlier incarnation's (a restarted node's replay) carries none (`0`, no
+    pins), which is not recorded. The lease holder journals `RequesterFloor` when either
+    changed, at most once per settle window per requester (its own included),
+    so every replica learns them from the log. The row is journaled only while
+    the tenure takes new mutations (as an inbox ack): one journaled after a
+    release's drain would ship nowhere. A deposed holder's floor row kept as a
+    member copy is dropped when a newer epoch names its tail, like an undecided
+    `DropHeld`: the next forward publishes the floor again, and a floor a
+    replica lacks keeps rows, it never drops one.
+  - A replica merges the floors it hears (`FloorPins::merge`): a seq any of
+    them killed is dead for good (the higher floor, with the pins the lower one
+    did not kill), whatever order they arrive in. A decided rid is pinned again
+    only by a journal replay, which no floor fences, or by a client's retry by
+    rid, which dedups to the rid's row (every final answer has one) or, with
+    none (the rid ended in doubt), is discarded as dead and ends in doubt
+    again: the retry's pin at the requester does not revive it where a floor
+    killed it (a double apply of a pruned rid otherwise). A floor only seen
+    on a forward is not durable: a restart forgets it, and only a logged one
+    is remembered. A logged floor that cannot be read is no answer: the
+    executor holds the copy (a forward `Held`, a batch halted for its next
+    drain, a replay entry not retired; `floor_read_held`), never takes it for
+    live. A deposed holder's tail drop removes the member copy of the floor
+    row only: the floor is applied to the node-local `req_floor:*` keys when
+    it is journaled, and nothing but the monotone merge writes them. A
+    namespace rebuild merges the rebuilt replica's floors into the store's
+    (the rows below its adopted position are not applied again).
+  - A store drops an outcome row (`completed`, `recent`) only if the rid is dead
+    (at or below the floor and not pinned) and the retention has passed. A
+    requester with no published floor keeps its rows; so do rows of this node's
+    own unshipped journal. `recent`'s per-requester cap evicts only dead
+    outcomes and otherwise grows (`recent_over_cap`).
+  - An executor that meets a copy of a dead rid with no row discards it
+    without running or journaling it: a forward is answered `Fenced`, a batch
+    op is skipped (its position acknowledged), a park is dropped on release. A
+    client settle for a dead rid with no row is `Held` and nothing is
+    journaled (`settle_below_floor`): settles carry no echo, so no pin covers a
+    settle copy sent after the op's last forward, and the network can deliver
+    one after the floor passed it; its requester has decided, so the discard
+    is safe and the count is not a violation (its sweep ceiling stays 0, see
+    TESTING.md). A foreign or unacknowledged replay entry of a dead rid is
+    retired (`replay_retired_below_floor`) and the queue head moves on; its
+    requester makes no conflict copy of it, as main does for an `Abandoned`
+    entry, and placeholder and drop-held settles are journal replays, settled
+    as on main.
+  - **A journal replay is never fenced** (`DoubtFence::from_journal`, on every
+    forward of a replayed row): it is the replay of a row that executed and may
+    have been acknowledged. A batch op carries the flag too
+    (`InboxOp::from_journal`, set by its requester, an op's or a settle's): a
+    node deposed in a live process replays its own stranded rows under the
+    incarnation that decided them, so the batch's incarnation tells nothing. A
+    client's own settle of a dead rid in a batch is skipped, as the forward
+    path answers it `Held`. Best-effort atime batches are exempt from the
+    floor as from the echo.
+- **DF4, the echo at every executor.** `echo_governs` covers the root and every
+  generation of the node, stealable or not, with no lease-holder exemption.
+  The root judges a peer's forward at arrival and again, on a fresh reading,
+  right before it runs it; a forward it parks keeps the instant its first
+  judgement allowed (`run_by`) and is judged again at the release, and a retry
+  that re-attaches to the park refreshes it. Exempt: settles, decided rids,
+  journal replays, best-effort atime batches (budget 0, max-merge), and the
+  restart quarantine's `Held`.
+- **Oracles.** O2 (a final refusal a requester is sent has the decider's row
+  before it leaves), O6 (a rid with both an executed and a refusal row in the
+  log: the existing `refused_and_completed`), O7 (a journal replay is never
+  `Fenced`, and never skipped by a drain: no batch position of one is
+  acknowledged without an outcome of its rid in the log), all strict on every
+  configuration; `SWEEP-DOUBT` per seed through a locked file
+  (`AUTHORITY_SIM_DOUBT_FILE`). The floor a node last published is in
+  `status.ack` (`floor_lag`, `floor_pins`).
+
+**Rejected**: a tombstone that refuses a row a holder already ran; a wall-clock
+TTL; keeping `eio_unless_recorded`'s `EIO` "because the requester retries" (it
+finishes on any `Errno`); dropping rows of a requester with no floor by age (no
+fact says its rids are dead); delta-encoded pins (ranges are as small for a
+steady stream and need no per-peer state).
+
+**Cost**: one `RequesterFloor` row per requester per settle window when its
+floor moved; outcome rows of rids above their floor, pinned ones and those of
+requesters that publish none are kept past the 900 s retention (150 B per row
+per replica; the rows of a crashed incarnation above its last published floor
+stay until a later phase ends the incarnation in the log); a designation's
+refusal waits one commit before it is answered; a peer's first forward to a
+root (or to a stealable delegate) is challenged once (the reply brings the
+stamp), which is one round trip more at every first contact, so after every
+takeover and every new delegate too: about 5% of the root-bound forwards in
+the sweeps (2.9 a seed, against 55 the root judged); a forward a root parks
+past its requester's budget is `Stale` and sent again.
+
+**Accepted cost, deferred to phase 4** (review SHOULD-5): the per-incarnation
+state is never pruned: `Core::floor_journaled`, `Meta::floors` and the `local`
+keys `req_floor:*` grow by one entry per `(node, incarnation)` that ever
+published (the incarnation is bumped at every mount), and the in-memory
+outcomes of a crashed incarnation above its last floor live until the holder
+restarts (counted by `recent_over_cap`). A later incarnation of the same node
+implies every rid of an earlier one above its floor is dead, which bounds all
+three; phase 4 (dead requesters and incarnations) does it, with the log row
+that ends an incarnation.
+
+**Not yet closed** (later phases): the unsettled `EIO` itself (P1, P4, P5, P9,
+P10), a pending caller's interrupt and the FUSE worker waits, `ENOTCONN` after a
+departure, dead requesters and incarnations. An op in `Err(Intr)` is not
+reported decided early: the core pins any op it still has.
+
+See: `crates/authority/src/core/holder.rs` (`root_journals_refusal`, the root's
+echo gate and the below-floor discard), `crates/authority/src/core/backup.rs`
+(`held_unless_recorded`, `s_check_answer`), `crates/authority/src/core/delegate.rs`
+(`echo_governs`, `echo_exempt`, `echo_gate`), `crates/authority/src/core/client.rs`
+(`AckTracker`, `publish_floor`, `journal_floor`, `mark_decided`),
+`crates/meta/src/floor.rs`, `crates/meta/src/store/floor.rs`,
+`crates/authority/src/core/doubtfence_tests.rs`.
+
 ## ADR-89: A commit refused under a held grant is renewed through, not kept aside
 
 **Context**: an owner replaces a node's record on an inode whenever it
@@ -9141,7 +9360,15 @@ were done were lost with it. Then:
 - ADR-74's renewal window and ADR-77's hold apply in both modes. The
   renewal window does not apply to the root's own generation: the root
   renews nothing to itself, so inside an epoch hold it would refuse every
-  peer for the hold's length.
+  peer for the hold's length. The window is judged before the kept echo
+  bound (`run_by`) at every gate, a park's release included (`echo_gate`):
+  the bound limits the time to the run, not to the answer. A journal replay
+  of an executed or acknowledged row is exempt from it on purpose, as from
+  the echo ([ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals),
+  DF4): it runs what the log already holds, and refusing it would leave a
+  row in doubt that no later copy resolves. Nothing reads `run_by` to run
+  without `echo_gate` (the root's re-judgement before a run and a stale
+  park's check only refuse).
 - A holder that cannot reach its root, and a root in a one-member epoch
   asked for a new op by another node, answer `AwaitingArchive` and run
   nothing. The requester keeps asking that holder, probes the root, and

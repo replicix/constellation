@@ -701,6 +701,17 @@ impl super::Core {
     }
 }
 
+/// ADR-88 (DF2): where the requester's S-check found that a rid executed
+/// (`Core::executed_row_stands`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecutedRow {
+    /// The applied log's row.
+    Log,
+    /// This node's own unshipped journal (or `recent`) while it holds the
+    /// lease.
+    OwnJournal,
+}
+
 /// `forward::AckTracker`: the contiguous prefix of this incarnation's rid
 /// seqs the requester has decided (or never sent, or ran locally), sent as
 /// `acked_through`, with the pins ADR-88 (DF0) holds back: decided rids a
@@ -713,6 +724,11 @@ pub(crate) struct AckTracker {
     high: u64,
     done: BTreeSet<u64>,
     pins: BTreeMap<u64, Pin>,
+    /// The applied log position at which the inbox pins were last read
+    /// against the log ([`Self::publish`]), and the inbox pins added since,
+    /// not read yet.
+    inbox_checked_at: Option<u64>,
+    inbox_unread: BTreeSet<u64>,
 }
 
 /// Why a decided rid is still pinned: a copy of it may run until its last
@@ -746,6 +762,9 @@ impl AckTracker {
         if !pin.is_empty() {
             self.pins.insert(seq, pin);
         }
+        if pin.inbox {
+            self.inbox_unread.insert(seq);
+        }
         self.mark_done(seq);
     }
 
@@ -760,17 +779,25 @@ impl AckTracker {
     /// The floor with its pins at `now`: the decided pins still holding,
     /// and `in_flight`, the seqs at or below the floor the core still has
     /// an op for (reported early by the engine, a cancelled caller's).
-    /// `resolved(seq)`: the rid's outcome is in the log. A pin that has
-    /// ended never comes back, so it is dropped here for good.
+    /// `resolved(seq)`: the rid's outcome is in the log, which only an
+    /// applied segment changes: an inbox pin is read against it when it is
+    /// new, and again only when the applied position (`applied`, `None`:
+    /// unknown) moved since the last read, not at every forward. A pin that
+    /// has ended never comes back, so it is dropped here for good.
     pub fn publish(
         &mut self,
         now: WaitMs,
         in_flight: impl IntoIterator<Item = u64>,
+        applied: Option<u64>,
         resolved: impl Fn(u64) -> bool,
     ) -> constellation_meta::FloorPins {
+        let moved = applied.is_none() || applied != self.inbox_checked_at;
+        let unread = std::mem::take(&mut self.inbox_unread);
         self.pins.retain(|&seq, p| {
-            p.until.is_some_and(|until| now < until) || (p.inbox && !resolved(seq))
+            let read = moved || unread.contains(&seq);
+            p.until.is_some_and(|until| now < until) || (p.inbox && !(read && resolved(seq)))
         });
+        self.inbox_checked_at = applied;
         constellation_meta::FloorPins::from_seqs(
             self.floor,
             self.pins.keys().copied().chain(in_flight),
@@ -2410,7 +2437,7 @@ impl Core {
             Timer::ForwardTimeout(rid),
             out,
         );
-        let floor = self.publish_floor(now, replica);
+        let floor = self.forward_floor(now, rid, replica);
         let acked_through = floor.floor;
         let from_journal = self
             .clients
@@ -3097,13 +3124,19 @@ impl Core {
                     }
                     Err(error) => {
                         tracing::warn!(%error, node = self.cfg.node_id, ?rid, "failed to install shadow");
-                        // This node's own error, not an answer of the
-                        // sequencer's.
-                        self.finish_as(
+                        // ADR-88 (DF2): the sequencer accepted the op, so an
+                        // `EIO` here tells the caller an executed write
+                        // failed. The op waits for its row in the log, as a
+                        // reply on an unapplied base does, and is answered
+                        // `Accepted` from it (in doubt at its deadline as on
+                        // main until the doubt wait). If this replica cannot
+                        // apply the log, its fail-stop applies.
+                        self.stats.shadow_install_waits += 1;
+                        self.accepted_awaits_log(
                             now,
                             rid,
-                            MutateOutcome::Errno(Code::Io),
-                            AnswerSource::None,
+                            (from, epoch, records, position),
+                            own_chunks,
                             replica,
                             out,
                         );
@@ -4597,15 +4630,18 @@ impl Core {
             return;
         }
         if let Some(outcome) = self.settled_outcome(rid, replica) {
-            self.stats.forward_indoubt_resolved += 1;
-            let (outcome, source) = Self::eio_unless_recorded(
-                outcome,
-                self.completed_source(replica, rid),
-                AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
-            );
-            self.park_settled_acceptance(now, rid, &outcome, replica, out);
-            self.finish_as(now, rid, outcome, source, replica, out);
-            return;
+            // ADR-88 (DF2): a class the store cannot record is no `EIO`: the
+            // op goes on as one with no outcome found (asked again, and in
+            // doubt at its deadline as on main).
+            match self.completed_source(replica, rid) {
+                Ok(source) => {
+                    self.stats.forward_indoubt_resolved += 1;
+                    self.park_settled_acceptance(now, rid, &outcome, replica, out);
+                    self.finish_as(now, rid, outcome, source, replica, out);
+                    return;
+                }
+                Err(_) => self.stats.held_unrecorded += 1,
+            }
         }
         // (A settle whose tombstones have not stood a window yet is not
         // refused again here: that would only send it round its route and
@@ -4981,7 +5017,6 @@ impl Core {
             // is answered once committed, as when it was journaled — never
             // re-tagged `Lone` for this node's own client
             // (`Core::settle_refusal`).
-            self.stats.forward_indoubt_resolved += 1;
             let position = Position {
                 seq: self.ship.head_seq,
                 pending: replica.journal_position(epoch),
@@ -4992,8 +5027,13 @@ impl Core {
             } else {
                 self.journaled_answer_class_for(replica, rid, super::Asker::Remote)
             };
-            let (outcome, class) =
-                Self::eio_unless_recorded(outcome, class, constellation_meta::RowCommit::LONE);
+            // ADR-88 (DF2): a class the store cannot record is not `EIO` for a
+            // row that stands: it asks again at the backoff.
+            let Ok(class) = class else {
+                self.stats.held_unrecorded += 1;
+                return Some(self.own_answer_unrecorded(now, rid, out));
+            };
+            self.stats.forward_indoubt_resolved += 1;
             if !replica.outcome_from_log(rid) {
                 let shipped = replica.journal_acked_seq().unwrap_or(0);
                 if let Some(need) =
@@ -5010,7 +5050,6 @@ impl Core {
             return Some(outcome);
         }
         if let Some(outcome) = completed_as_outcome(replica, rid, epoch) {
-            self.stats.forward_indoubt_resolved += 1;
             // Plan 30 §M9: a completion found in this node's own
             // unshipped journal is not durable yet under a
             // `Backup`/`S3` policy; the answer waits like a fresh
@@ -5021,6 +5060,14 @@ impl Core {
                 streams: Default::default(),
             };
             let durable = self.answer_need_of(rid, &position, replica);
+            // (The class first: a row whose class the store cannot record
+            // is answered by asking again, and parks nothing, counts
+            // nothing and starts no wait.)
+            let Ok(source) = self.completed_source(replica, rid) else {
+                self.stats.held_unrecorded += 1;
+                return Some(self.own_answer_unrecorded(now, rid, out));
+            };
+            self.stats.forward_indoubt_resolved += 1;
             // Plan 41 P41-01: an acceptance found completed waits for the
             // read-delegation quarantine as a fresh execution's does
             // (`dedup_acceptance_wait`).
@@ -5032,11 +5079,6 @@ impl Core {
                     .parked_local
                     .insert(rid, (wait.unwrap_or_default(), durable));
             }
-            let (outcome, source) = Self::eio_unless_recorded(
-                outcome,
-                self.completed_source(replica, rid),
-                AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
-            );
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.answered_by = Some(source);
             }
@@ -5058,11 +5100,10 @@ impl Core {
     ) -> MutateOutcome {
         constellation_meta::clear_last_journaled();
         let outcome = self.execute_local_outcome(now, rid, epoch, replica, out);
-        let (outcome, class) = Self::eio_unless_recorded(
-            outcome,
-            self.executed_answer_class(replica, rid),
-            constellation_meta::RowCommit::LONE,
-        );
+        let Ok(class) = self.executed_answer_class(replica, rid) else {
+            self.stats.held_unrecorded += 1;
+            return self.own_answer_unrecorded(now, rid, out);
+        };
         // ADR-55 (plan §5.4): the root path's answer that waits for the
         // archive while the root holds a sticky grant of its own (an op in `/`
         // or in another node's subtree).
@@ -5133,9 +5174,9 @@ impl Core {
             self.park_exec_local(now, Default::default(), None, rid, true);
             return MutateOutcome::Busy;
         }
-        // ADR-47 rule 2 for an untouched inbox-ever op of this node's under an
-        // unreachable designation: its refusal is journaled and answered like
-        // a settle's (`root_journals_inbox_ever`).
+        // ADR-47 rule 2, ADR-88 (DF2), for an op of this node's that was
+        // sent before, under an unreachable designation: its refusal is
+        // journaled and answered like a settle's (`root_journals_refusal`).
         let mut refused_here: Option<Code> = None;
         // Plan 30 §M11: as the root, recall the write delegations the
         // op's keys fall under first, and wait for its `deps`; `finish`
@@ -5229,11 +5270,15 @@ impl Core {
                                 return MutateOutcome::Busy;
                             }
                         }
-                        // (ADR-47 rule 2 for an untouched inbox-ever op of
-                        // this node's: journaled, `root_journals_inbox_ever`;
-                        // the answer waits for the row like any refusal's.)
-                        if self.root_journals_inbox_ever(code, fence.touched_gen, fence.inbox_ever)
-                        {
+                        // (ADR-88 (DF2): a refusal of an op that was ever
+                        // sent anywhere is journaled, `root_journals_refusal`;
+                        // the answer waits for the row like any refusal's. An
+                        // op never sent has no other copy to contradict, and
+                        // its refusal stays this node's own.)
+                        let ever_sent = self.clients.get(&rid).is_some_and(|c| {
+                            c.forwarded() || c.attempts > 0 || c.touched_gen != 0 || c.inbox_ever
+                        });
+                        if ever_sent && self.root_journals_refusal(code, fence.touched_gen) {
                             refused_here = Some(code);
                             Default::default()
                         } else {
@@ -6640,20 +6685,23 @@ impl Core {
             self.cancel_timer(t, out);
         }
         if let Some(outcome) = self.settled_outcome(rid, replica) {
-            self.stats.forward_indoubt_resolved += 1;
-            tracing::debug!(
-                node = self.cfg.node_id,
-                ?rid,
-                "deadline: the log answered the op; not in doubt"
-            );
-            let (outcome, source) = Self::eio_unless_recorded(
-                outcome,
-                self.completed_source(replica, rid),
-                AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
-            );
-            self.park_settled_acceptance(now, rid, &outcome, replica, out);
-            self.finish_as(now, rid, outcome, source, replica, out);
-            return;
+            // ADR-88 (DF2): a class the store cannot record is no `EIO` for
+            // an op whose row stands; until the doubt wait (phase 3) the op
+            // goes on to its in-doubt end below, as on main.
+            match self.completed_source(replica, rid) {
+                Ok(source) => {
+                    self.stats.forward_indoubt_resolved += 1;
+                    tracing::debug!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        "deadline: the log answered the op; not in doubt"
+                    );
+                    self.park_settled_acceptance(now, rid, &outcome, replica, out);
+                    self.finish_as(now, rid, outcome, source, replica, out);
+                    return;
+                }
+                Err(_) => self.stats.held_unrecorded += 1,
+            }
         }
         let c = self.clients.get(&rid).expect("present");
         if second || !Self::settles(c.origin, c.policy) {
@@ -8048,7 +8096,7 @@ impl Core {
     ) {
         let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let req = self.op_id();
-        let floor = self.publish_floor(now, replica);
+        let floor = self.forward_floor(now, rid, replica);
         let acked_through = floor.floor;
         let from_journal = self
             .clients
@@ -8909,16 +8957,48 @@ impl Core {
         self.release_gated(now, replica, out);
     }
 
-    /// ADR-88 (DF2): whether a row of `rid` that says it executed stands for
-    /// this node: one the applied log carries, or one of this node's own
-    /// journal (or its `recent` outcomes) while it holds the lease.
-    fn executed_row_stands(&self, rid: Rid, replica: &dyn Replica) -> bool {
+    /// ADR-88 (DF2): the row of `rid` that says it executed and stands for
+    /// this node, if any: one the applied log carries, or one of this
+    /// node's own journal (or its `recent` outcomes) while it holds the
+    /// lease. The log's row is named first: it is the one no recovery
+    /// rolls back.
+    fn executed_row_stands(&self, rid: Rid, replica: &dyn Replica) -> Option<ExecutedRow> {
+        let executed = matches!(
+            replica.completed_outcome(rid),
+            Ok(Some(CompletedOutcome::Executed { .. }))
+        );
+        if executed && replica.outcome_from_log(rid) {
+            return Some(ExecutedRow::Log);
+        }
         let own_journal_counts = self.lease.held.is_some() && !self.lease.lost;
-        (own_journal_counts && replica.recent_outcome(rid).is_some())
-            || matches!(
-                replica.completed_outcome(rid),
-                Ok(Some(CompletedOutcome::Executed { .. }))
-            ) && (own_journal_counts || replica.outcome_from_log(rid))
+        (own_journal_counts && (executed || replica.recent_outcome(rid).is_some()))
+            .then_some(ExecutedRow::OwnJournal)
+    }
+
+    /// ADR-88 (DF2): this node's own op ran (or its row stands) here but
+    /// the store could not record the class its answer claims
+    /// ([`Self::held_unless_recorded`]). The op stays registered as one that
+    /// may have run, so its next dispatch finds the row instead of running
+    /// again, and asks again at the backoff; its deadline ends it in doubt
+    /// as on main. Never `EIO` for a row that stands.
+    pub(crate) fn own_answer_unrecorded(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        out: &mut Vec<Action>,
+    ) -> MutateOutcome {
+        let delay = self.cfg.forward_backoff_ms.max(1);
+        let timer = self.set_timer_wait(now.wait.plus(delay), Timer::ForwardBackoff(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.mark_sent();
+            c.phase = Phase::Backoff;
+            if let Some(t) = c.timer.replace(timer) {
+                self.cancel_timer(t, out);
+            }
+        } else {
+            self.cancel_timer(timer, out);
+        }
+        MutateOutcome::held(0)
     }
 
     /// ADR-88 (DF0): this node's own rid `rid` was decided (answered, or
@@ -9009,6 +9089,29 @@ impl Core {
         }
     }
 
+    /// ADR-88 (DF0): the floor and pins a forward of `rid` carries. Its
+    /// receiver files them under the rid's requester incarnation
+    /// (`rid.node`, `rid.incarnation`), and this node knows the floor of
+    /// its own current incarnation only: a forward of any other rid (a
+    /// settle of another node's rid, a replay of an earlier incarnation's
+    /// row) carries none, `0` with no pins, which kills nothing and which
+    /// the receiver does not record. (The other choice, naming the
+    /// publisher in `DoubtFence`, would change the wire to carry a floor
+    /// that no receiver of a foreign rid needs: this node's own forwards
+    /// carry it.)
+    fn forward_floor(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> constellation_meta::FloorPins {
+        if rid.node == self.cfg.node_id && rid.incarnation == self.cfg.incarnation {
+            self.publish_floor(now, replica)
+        } else {
+            constellation_meta::FloorPins::default()
+        }
+    }
+
     /// ADR-88 (DF0): the floor this node publishes now, with its pins.
     pub(crate) fn publish_floor(
         &mut self,
@@ -9039,7 +9142,8 @@ impl Core {
             .next_back()
             .map_or(0, |(r, _)| r.seq)
             .max(self.acked.high());
-        let fp = self.acked.publish(now.wait, in_flight, |seq| {
+        let applied = replica.applied_seq().ok();
+        let fp = self.acked.publish(now.wait, in_flight, applied, |seq| {
             replica.outcome_from_log(Rid {
                 node,
                 incarnation,
@@ -9102,6 +9206,58 @@ impl Core {
         // Plan 30 §M11: the execution itself is parked (a recall, `deps`);
         // the parked continuation finishes it.
         if self.dl.pending_exec.contains(&rid) {
+            return;
+        }
+        // ADR-88 (DF2), the S-check at the requester's funnel: a refusal is
+        // never delivered to a caller for a rid whose own journal or log
+        // shows it executed. The op waits (asks again at its backoff, finds
+        // the row, answers `Accepted`); counted, never expected. This node's
+        // own unshipped row counts only while it holds the lease: a deposed
+        // holder's rows are the ones its recovery rolls back, and the refusal
+        // is then the new sequencer's journaled row (`LEASE LOST`, seed 3096
+        // of `locks-late-stale-mirror+unsettled`: held until the recovery).
+        let row = if is_answer(&outcome)
+            && !matches!(outcome, MutateOutcome::Accepted { .. })
+            && self
+                .clients
+                .get(&rid)
+                .is_some_and(|c| matches!(c.origin, Origin::Client) || c.also_client)
+        {
+            self.executed_row_stands(rid, replica)
+        } else {
+            None
+        };
+        if let Some(row) = row {
+            match row {
+                // Two deciders: the applied log says the rid executed and a
+                // sequencer refused it. Ceiling 0.
+                ExecutedRow::Log => {
+                    self.stats.requester_answer_mismatch_log += 1;
+                    tracing::error!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        ?outcome,
+                        "a refusal for a rid the log says executed: not delivered"
+                    );
+                }
+                // A wait, not an error: a holder cut off from the lease
+                // object does not know yet that a successor deposed it and
+                // journaled its own refusal; its row is then the one the
+                // recovery rolls back, and the answer is delivered once it
+                // has (`forget_recent`). Seen as `Abandoned` for 150 to 500
+                // ms in the sim's `locks-late-stale-mirror+unsettled` seeds
+                // 339, 777, 815, 1533 and 1703.
+                ExecutedRow::OwnJournal => {
+                    self.stats.requester_answer_withheld_own_row += 1;
+                    tracing::warn!(
+                        node = self.cfg.node_id,
+                        ?rid,
+                        ?outcome,
+                        "a refusal for a rid this holder's own journal ran: withheld"
+                    );
+                }
+            }
+            let _ = self.own_answer_unrecorded(now, rid, out);
             return;
         }
         // ADR-58 follow-up: the latency of a frozen-epoch settle's answer.
@@ -9331,22 +9487,61 @@ mod tests {
             },
         );
         t.mark_done(9);
-        let fp = t.publish(WaitMs(50), [3], |_| false);
+        let fp = t.publish(WaitMs(50), [3], None, |_| false);
         assert_eq!(
             (fp.floor, fp.pins.clone()),
             (7, vec![(3, 3), (6, 7)]),
             "{fp:?}"
         );
         // Past the budget: only the unresolved inbox pin is left.
-        let fp = t.publish(WaitMs(150), [], |_| false);
+        let fp = t.publish(WaitMs(150), [], None, |_| false);
         assert_eq!(fp.pins, vec![(7, 7)]);
         // Its outcome is in the log: nothing is pinned, and never again.
-        let fp = t.publish(WaitMs(150), [], |seq| seq == 7);
+        let fp = t.publish(WaitMs(150), [], None, |seq| seq == 7);
         assert!(fp.pins.is_empty());
-        let fp = t.publish(WaitMs(0), [], |_| false);
+        let fp = t.publish(WaitMs(0), [], None, |_| false);
         assert!(fp.pins.is_empty(), "an ended pin does not come back");
         t.mark_done(8);
         assert_eq!(t.floor(), 9);
+    }
+
+    /// S2 of the ADR-88 code review (mutation m54): an inbox pin is read
+    /// against the log once per applied position, not at every forward; a
+    /// moved position reads it again and ends it once its outcome is there.
+    #[test]
+    fn an_inbox_pin_is_read_once_per_applied_position() {
+        let mut t = AckTracker::default();
+        t.mark_done_pinned(
+            1,
+            Pin {
+                until: None,
+                inbox: true,
+            },
+        );
+        let reads = std::cell::Cell::new(0u32);
+        let unresolved = |_: u64| {
+            reads.set(reads.get() + 1);
+            false
+        };
+        for _ in 0..3 {
+            let fp = t.publish(WaitMs(0), [], Some(5), unresolved);
+            assert_eq!(fp.pins, vec![(1, 1)]);
+        }
+        assert_eq!(reads.get(), 1, "read once at position 5");
+        let fp = t.publish(WaitMs(0), [], Some(5), |_| true);
+        assert_eq!(fp.pins, vec![(1, 1)], "not read again at position 5");
+        // A new inbox pin is read at once, the old one is not.
+        t.mark_done_pinned(
+            2,
+            Pin {
+                until: None,
+                inbox: true,
+            },
+        );
+        let fp = t.publish(WaitMs(0), [], Some(5), |_| true);
+        assert_eq!(fp.pins, vec![(1, 1)], "the new pin read, and resolved");
+        let fp = t.publish(WaitMs(0), [], Some(6), |seq| seq == 1);
+        assert!(fp.pins.is_empty(), "the log moved: read, and resolved");
     }
 
     #[test]

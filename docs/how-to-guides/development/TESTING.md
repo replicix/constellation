@@ -6254,3 +6254,65 @@ versitygw binary it fails, naming the install script.
   artifact: `linux-csi` is required when `CONSTELLATION_FUSE_RUNNER` is
   `true` and declared `--absent-lane` otherwise. The harness steps use `set -o pipefail` so the
   run's exit status survives `tee`.
+
+## doubtfence phase 1 (ADR-88): journaled refusals, floors and the echo at every executor
+
+Directed tests, `crates/authority/src/core/doubtfence_tests.rs` (and their
+neighbours in `tests.rs` and `crates/meta/src/store/floor.rs`). Each fails on
+the tree before the fix for the behaviour it names; the ones marked guard pass
+on both and pin a rule the fix must keep.
+
+| Test | What it pins |
+|---|---|
+| D7 | every final refusal of a forward is journaled before it is answered (an untouched `EROFS`, a cross-subtree `EXDEV`), a rid never in an inbox included |
+| D7b | seed 438's client-visible order: the current request is answered `EXDEV`, the designation ends, the delayed first copy dedups to the journaled refusal instead of running |
+| D7d | a re-tag the store fails answers a non-final `Held` (a peer's forward, a parked reply, this node's own op), never `EIO` for a row that stands |
+| D13 | a shadow install that fails after the sequencer accepted the op waits for the log and is answered `Accepted` |
+| D2c | the root refuses a forward past its echo budget (`Stale { Expired }`), challenges one with no echo, answers a decided rid from its row; the same at a park's release |
+| D10b | guard: a best-effort atime batch is exempt from the echo |
+| D11 (meta) | `prune_completed` drops a row only if the retention passed and its rid is dead by the requester's logged floor; a row above the floor, a pinned one, one of a requester with no floor and one of this node's own unshipped journal stay |
+| D11b | a row outlives the age-based prune while its rid is live; a late copy dedups |
+| D11c | a copy of a rid below its requester's floor, not pinned, is not run or journaled |
+| D11d | a client settle below the floor with no row is `Held` (`settle_below_floor`), nothing journaled |
+| D11e | guard: reported seqs advance the published floor |
+| D11f (meta) | `recent`'s cap evicts only dead outcomes; pinned ones survive and the overflow is counted |
+| D9k A | guard: a journal replay below the floor runs |
+| D11b3 | guard: a journal replay in an inbox batch (`InboxOp::from_journal`, of an earlier incarnation) and a best-effort atime batch are not skipped as dead |
+| D11b4 | an own replay of the batch's own incarnation (a node deposed in a live process) is flagged by its requester and runs below the floor at the drain; the replay pins its decided rid again, which the executor's kept floor does not learn |
+| D11j | a settle of another node's rid carries no floor: the executor keeps the quiet requester's seen and logged floor, and its next op runs |
+| D11k | a restarted node's replay of an earlier incarnation's row carries no floor: that incarnation's rows outlive the retention |
+| floor range cap (meta) | past 256 pin ranges the floor is held back; every seq it covers is dead or listed; the most pins fit an eighth of a frame (engine `echo_wire`) |
+
+Oracles (strict on every configuration): **O2** a final refusal a requester is
+sent has the decider's row before it leaves (`unjournaled_refusals`, the
+forward-reply subset, except a frozen epoch's `EROFS`, which its requester
+holds back); **O6** a rid with both an executed and a refusal row in the log
+(`refused_and_completed`); **O7** a journal replay (`DoubtFence::from_journal`)
+is never answered `Fenced { gen: 0 }`, the below-floor discard, and an inbox
+batch position of one (`InboxOp::from_journal`) is never acknowledged in the
+log without an outcome of its rid (the drain skipped it). Sim pins:
+`sticky-leave+settle` and `sticky-s4-leave+settle` seed 438 (`I4
+unjournaled_then_landed` on main).
+
+Counters (`Stats`): `final_refusals_journaled`, `unjournaled_final_refusals`,
+`answer_row_mismatch` and `requester_answer_mismatch_log` (ceiling 0 each),
+`requester_answer_withheld_own_row` (no ceiling: a deposed holder that has not
+learned of its deposition withholds a refusal for its own row until the
+recovery rolls it back), `held_unrecorded`, `shadow_install_waits`,
+`echo_bound_root`, `echo_exempt_best_effort`, `echo_exempt_journal_replay`,
+`below_floor_fenced`, `below_floor_batch_ops_skipped`,
+`replay_retired_below_floor`, `settle_below_floor` (ceiling 0; a nonzero count
+is a client settle copy delayed past its op's decision, discarded without a
+row, see ADR-88), `requester_floors_journaled`, `recent_over_cap`, and the
+gauges `floor_lag` and `floor_pins` (also in `status.ack`). Per seed,
+`SWEEP-DOUBT` prints their sums (the gauges' maxima) to the file named by
+`AUTHORITY_SIM_DOUBT_FILE`, one line written whole under one lock (stderr can
+splice lines under threads).
+
+Control arm knob: `Config::echo_scope_before_adr88` (test-only; the sim's
+`AUTHORITY_SIM_ECHO_SCOPE_BEFORE_ADR88`; the engine never sets it) makes the
+echo bind only what it bound before DF4. The ADR-55 controls
+(`the_root_own_controls_fail_the_oracles`' deposed-root and own-stream arms,
+`the_own_stream_observer_oracle_fails_the_control_seeds`) set it: DF4's echo
+masks the fault they inject, and the control arm exists to prove the oracle
+still detects that fault.

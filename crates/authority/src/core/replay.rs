@@ -402,6 +402,48 @@ impl Core {
             // not stuck: it asks for no lease, whose gate would run it.) An
             // acknowledged own row is executed below, as ever (I5).
             if head.foreign || self.replay.unacked.contains(&head.rid) {
+                // ADR-88 (DF0, rule 6): the rid is at or below its
+                // requester's floor, not pinned, and has no outcome: the
+                // requester decided it and no copy can run, so the entry
+                // never executes and its settle would find nothing to
+                // refuse. It is retired here with no conflict copy (as main
+                // retires an `Abandoned` entry), and the queue head moves on
+                // instead of sticking on a settle no sequencer will answer.
+                // Counted once the entry is gone; a failed forget is retried
+                // at the next tick.
+                // A read error of the logged floor is no answer: the entry is
+                // neither retired nor settled (a settle of a dead rid could
+                // journal a refusal against an execution that took place),
+                // and it holds its keys behind it until the next tick reads
+                // the floor again.
+                let dead = match replica.rid_is_dead(head.rid) {
+                    Ok(dead) => dead,
+                    Err(error) => {
+                        self.stats.floor_read_held += 1;
+                        tracing::warn!(
+                            node = self.cfg.node_id,
+                            rid = ?head.rid,
+                            %error,
+                            "the requester's logged floor could not be read; the entry waits"
+                        );
+                        absorb_keys(&mut behind, &entry_keys(head, replica));
+                        continue;
+                    }
+                };
+                if dead {
+                    self.note_unacked_refused(head);
+                    match replica.forget_replay(head.queue_seq) {
+                        Ok(()) => self.stats.replay_retired_below_floor += 1,
+                        Err(error) => tracing::warn!(
+                            node = self.cfg.node_id,
+                            rid = ?head.rid,
+                            %error,
+                            "could not retire a dead replay entry; retried at the next tick"
+                        ),
+                    }
+                    self.replay.stuck_since = None;
+                    continue;
+                }
                 self.settle_unexecuted_entry(now, head, replica, out);
                 absorb_keys(&mut behind, &entry_keys(head, replica));
                 continue;

@@ -2643,6 +2643,13 @@ pub struct AckStatus {
     /// behind it in the batch wait with it: a batch runs in order).
     #[serde(default)]
     pub inbox_halted: u64,
+    /// ADR-88 (DF0): the floor this node last published on a forward: the
+    /// seqs it has allocated above it (`floor_lag`), and the seqs its pins
+    /// cover (`floor_pins`: decided rids a copy of which may still run).
+    #[serde(default)]
+    pub floor_lag: u64,
+    #[serde(default)]
+    pub floor_pins: u64,
     /// The latest seal this node made, as its watch measured the holder's
     /// silence.
     #[serde(default)]

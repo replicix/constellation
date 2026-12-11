@@ -2279,6 +2279,49 @@ pub(crate) fn member_rules_tx(
                 out.dropped += 1;
                 continue;
             }
+            // 5b. A deposed holder's `RequesterFloor` row (ADR-88), once a
+            // newer epoch names this epoch's tail: the new holder ships what
+            // its gate carries and never the floor, which the requester's
+            // next forward publishes again (a floor a replica lacks keeps
+            // rows, it never drops one), so no segment will cover the row and
+            // it would outlive the archive (`member_copies_drained`, flex-
+            // backup seeds 351, 716, 772, 1464). Not removed outright: a
+            // record-less span takes its place until nothing with records
+            // stays above it, as for a covered row, or the copy's contiguous
+            // hold would stop below the gap and drop the answered rows past
+            // it (`tail_answer_gaps`, flex-tight-late-applied seed 1956).
+            if f.first_of_epoch
+                && f.epoch > e
+                && follows.contains(&e)
+                && !row.tx.records.is_empty()
+                && row
+                    .tx
+                    .records
+                    .iter()
+                    .all(|r| matches!(r, LogRecord::RequesterFloor { .. }))
+            {
+                meta.release_row_tx(tx, member_epoch(e), first);
+                let hole = MemberTx {
+                    tx: crate::BackupTx {
+                        first,
+                        last,
+                        records: Vec::new(),
+                        origin: row.tx.origin,
+                    },
+                    class: row.class,
+                    rid: None,
+                    op: None,
+                    lock_tag: LockTag::NONE,
+                };
+                tx.insert(
+                    &meta.backup_tail,
+                    key.clone(),
+                    postcard::to_allocvec(&hole)?,
+                );
+                covered_holes.push((key, first));
+                out.dropped += 1;
+                continue;
+            }
             if !row.tx.records.is_empty() {
                 live_above = live_above.max(Some(first));
             }

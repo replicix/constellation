@@ -746,13 +746,16 @@ impl Core {
                     && !super::client::own_unshipped_root_row(replica, rid)
             })
         {
-            let (outcome, source) = Self::eio_unless_recorded(
-                outcome,
-                self.completed_source(replica, rid),
-                crate::action::AnswerSource::Sequenced(constellation_meta::RowCommit::LONE),
-            );
-            self.finish_as(now, rid, outcome, source, replica, out);
-            return;
+            // ADR-88 (DF2): a class the store cannot record leaves the op
+            // registered and queued as it would be if no row were found
+            // (the drain answers it from the row), never `EIO`.
+            match self.completed_source(replica, rid) {
+                Ok(source) => {
+                    self.finish_as(now, rid, outcome, source, replica, out);
+                    return;
+                }
+                Err(_) => self.stats.held_unrecorded += 1,
+            }
         }
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
@@ -2564,6 +2567,33 @@ impl Core {
             if replica.recent_outcome(rid).is_some() || replica.completed_outcome(rid)?.is_some() {
                 replica.journal_inbox_ack(ack)?;
                 self.stats.inbox_deduped_ops += 1;
+                continue;
+            }
+            // ADR-88 (DF0): after the dedup, an op of a rid at or below its
+            // requester's floor and not pinned is dead: the requester decided
+            // it, and no copy of it can run any more. It is skipped, its
+            // position acknowledged so the batch is drained, and nothing is
+            // run or journaled for it. Not a journal replay (`from_journal`,
+            // set by its requester, its op or its settle: a stranded row of
+            // a node deposed in a live process is replayed under its own
+            // current incarnation, so the batch's incarnation tells nothing;
+            // its row executed before and may have been acknowledged), and
+            // not a best-effort atime batch. A client's own settle of a dead
+            // rid is skipped as the forward path answers it `Held`: its
+            // requester has decided, and a refusal journaled here could
+            // contradict a row that aged out.
+            // (A read error of the logged floor halts the batch like the
+            // dedup reads above: the op stays for the next drain, never run
+            // on a floor that could not be read.)
+            if !op.from_journal
+                && !matches!(
+                    MutateOp::from_postcard(&op.op),
+                    Ok(MutateOp::AtimeBatch { .. })
+                )
+                && replica.rid_is_dead(rid)?
+            {
+                replica.journal_inbox_ack(ack)?;
+                self.stats.below_floor_batch_ops_skipped += 1;
                 continue;
             }
             tracing::debug!(

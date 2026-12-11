@@ -278,6 +278,20 @@ node that re-bootstraps across a gap wider than that window cannot
 resolve an op stranded in it; such an op fails with `EIO`, never with a
 re-execution.
 
+The age is not the whole rule (ADR-88). A `completed` row, and a `recent`
+outcome the holder keeps, is dropped only when its rid is *dead* as well: at or
+below the floor its requester published and not pinned. The requester's floor
+is the highest seq with every seq at or below it decided; a decided rid stays
+pinned for one echo budget past its last forward, and for as long as a batch of
+it may be in the inbox. Forwards of a requester's own current-incarnation rids
+carry the floor and the pins (others carry none), and the lease holder
+journals them (`RequesterFloor`) so that every replica knows; `status.ack`
+shows the floor a node last published (`floor_lag`, `floor_pins`). A copy of a
+dead rid that has no row is discarded, not run or refused; a journal replay of
+an acknowledged row is never discarded, by a forward or an inbox batch (both
+say so: `from_journal`). A requester that publishes no floor keeps its rows
+(storage only).
+
 ## Acknowledgement and durability
 
 What `Accepted` (and a refusal) means depends on the lease's

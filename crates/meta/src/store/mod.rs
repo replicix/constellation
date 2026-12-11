@@ -636,9 +636,8 @@ pub struct Meta {
     /// load, which is exactly where the plan's own "forwarded latency
     /// within ±10%" measurement caught it (a flat `Vec` regressed
     /// several `meta-bench` 3-node configs by 20-45%). The inner
-    /// `BTreeMap` also makes `forget_acked_through`'s "drop everything
-    /// at or below this seq" a single `split_off`, not a linear
-    /// `retain`.
+    /// `BTreeMap` also makes `forget_dead_recent`'s walk of the rids at
+    /// or below a floor a range, not a scan of the bucket.
     pub(crate) recent: std::sync::Mutex<RecentOutcomes>,
     /// ADR-88 (DF0): the latest floor and pins a forward of each requester
     /// incarnation carried here (`store::floor`). Volatile like `recent`:
@@ -2219,9 +2218,10 @@ impl Meta {
     }
 
     /// The holder's in-memory answer for `rid`, if it executed it as
-    /// holder and has not yet dropped it from `recent` (shipped-and-
-    /// acked, or aged out — see `forget_acked_through`). Kept separate
-    /// from `completed_position` because `recent` also carries *which*
+    /// holder and has not yet dropped it from `recent` (dead by its
+    /// requester's floor, or aged out and dead: `forget_dead_recent`,
+    /// `prune_recent_older_than`). Kept separate from
+    /// `completed_position` because `recent` also carries *which*
     /// records the reply must repeat verbatim, not just "did this
     /// happen".
     pub fn recent_outcome(&self, rid: crate::rid::Rid) -> Option<Vec<crate::record::LogRecord>> {
@@ -2254,8 +2254,34 @@ impl Meta {
             .entry(rid.seq)
             .or_insert_with(|| (now_ms, Vec::new()));
         entry.1.extend(records.iter().cloned());
-        while bucket.len() > MAX_RECENT_PER_INCARNATION {
-            bucket.pop_first();
+        // ADR-88 (DF0): the cap evicts only outcomes whose rid is dead (at
+        // or below its requester's floor and not pinned, as seen on its
+        // forwards): an outcome a copy of the rid may still dedup to is
+        // never evicted for room. With none to evict the bucket grows past
+        // the cap (bounded by the requester's work in flight and its pins),
+        // counted.
+        if bucket.len() > MAX_RECENT_PER_INCARNATION {
+            let fp = self
+                .floors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(rid.node, rid.incarnation))
+                .cloned();
+            if let Some(fp) = fp {
+                let excess = bucket.len() - MAX_RECENT_PER_INCARNATION;
+                let evict: Vec<u64> = bucket
+                    .range(..=fp.floor)
+                    .map(|(seq, _)| *seq)
+                    .filter(|seq| fp.kills(*seq))
+                    .take(excess)
+                    .collect();
+                for seq in evict {
+                    bucket.remove(&seq);
+                }
+            }
+            if bucket.len() > MAX_RECENT_PER_INCARNATION {
+                self.recent_over_cap.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -2291,32 +2317,53 @@ impl Meta {
     /// sends another op (so `acked_through` never arrives) or crashes
     /// outright. Meant to run on a periodic timer (like
     /// [`Self::prune_completed`]), not per request: it walks every
-    /// bucket, which `forget_acked_through`'s per-request, single-bucket
-    /// `split_off` deliberately does not.
+    /// bucket, which `forget_dead_recent`'s per-request, single-bucket
+    /// range deliberately does not.
     pub fn prune_recent_older_than(&self, now_ms: i64, retention_ms: i64) -> u64 {
+        // ADR-88 (DF0): only an outcome whose rid is dead is dropped; with
+        // no floor seen for the requester none is.
+        let floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut recent = self.recent.lock().unwrap();
         let mut pruned = 0u64;
-        recent.retain(|_, bucket| {
+        recent.retain(|key, bucket| {
             let before = bucket.len();
-            bucket
-                .retain(|_, (recorded_at, _)| now_ms.saturating_sub(*recorded_at) <= retention_ms);
+            if let Some(fp) = floors.get(key) {
+                bucket.retain(|seq, (recorded_at, _)| {
+                    now_ms.saturating_sub(*recorded_at) <= retention_ms || !fp.kills(*seq)
+                });
+            }
             pruned += (before - bucket.len()) as u64;
             !bucket.is_empty()
         });
         pruned
     }
 
-    /// Drop every `recent` entry for `node`'s incarnation at or below
-    /// `acked_through` (plan 30 §M2 GC: a request's `acked_through` is
-    /// the highest contiguous seq of its own incarnation whose reply the
-    /// requester has already received, so the holder no longer needs to
-    /// keep those outcomes around for a retry).
-    pub fn forget_acked_through(&self, node: u64, incarnation: u32, acked_through: u64) {
+    /// ADR-88 (DF0): drops the `recent` outcomes of `node`'s incarnation
+    /// whose rid `fp` kills: at or below the requester's floor and not
+    /// pinned. (Main dropped everything at or below the floor, and a decided
+    /// rid's copies could still dedup to it.)
+    pub(crate) fn forget_dead_recent(
+        &self,
+        node: u64,
+        incarnation: u32,
+        fp: &crate::floor::FloorPins,
+    ) {
         let mut recent = self.recent.lock().unwrap();
         let key = (node, incarnation);
-        let now_empty = if let Some(inner) = recent.get_mut(&key) {
-            *inner = inner.split_off(&(acked_through + 1));
-            inner.is_empty()
+        let now_empty = if let Some(bucket) = recent.get_mut(&key) {
+            let dead: Vec<u64> = bucket
+                .range(..=fp.floor)
+                .map(|(seq, _)| *seq)
+                .filter(|seq| fp.kills(*seq))
+                .collect();
+            for seq in dead {
+                bucket.remove(&seq);
+            }
+            bucket.is_empty()
         } else {
             false
         };
@@ -2349,18 +2396,27 @@ impl Meta {
     /// them is wrong. A row too short to carry a time is never removed, as
     /// before.
     pub fn prune_completed(&self, now_ms: i64, retention_ms: i64) -> Result<u64, MetaError> {
-        let stale = |v: &[u8]| {
-            v.get(8..16)
-                .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map(i64::from_be_bytes)
-                .is_some_and(|recorded_at| now_ms.saturating_sub(recorded_at) > retention_ms)
-        };
+        // ADR-88 (DF0): a row is dropped only when the retention has passed
+        // *and* its rid is dead (at or below its requester's floor and not
+        // pinned: nothing of it can still run, so nothing can need the row
+        // to dedup to). A rid whose requester published no floor is kept (no
+        // fact says it is dead), and so is a row of this node's own
+        // unshipped journal (a nonzero position past what the log holds).
+        let shipped = self.journal_acked_seq()?;
         let candidates: Vec<Vec<u8>> = {
             let r = self.db.read_tx();
+            let mut floors = floor::FloorCache::default();
             let mut out = Vec::new();
             for guard in r.iter(&self.completed) {
                 let (k, v) = guard.into_inner()?;
-                if stale(&v) {
+                if row_droppable(
+                    &r,
+                    &self.local,
+                    &mut floors,
+                    (now_ms, retention_ms, shipped),
+                    &k,
+                    &v,
+                )? {
                     out.push(k.to_vec());
                 }
             }
@@ -2373,11 +2429,19 @@ impl Meta {
             let mut tx = self.db.write_tx();
             let held_since = std::time::Instant::now();
             let mut removed = 0u64;
+            let mut floors = floor::FloorCache::default();
             for k in batch {
-                if tx
-                    .get(&self.completed, k.clone())?
-                    .is_some_and(|v| stale(&v))
-                {
+                let Some(v) = tx.get(&self.completed, k.clone())? else {
+                    continue;
+                };
+                if row_droppable(
+                    &tx,
+                    &self.local,
+                    &mut floors,
+                    (now_ms, retention_ms, shipped),
+                    k,
+                    &v,
+                )? {
                     tx.remove(&self.completed, k.clone());
                     removed += 1;
                 }
@@ -2628,6 +2692,46 @@ pub(crate) fn next_dirty_seq_tx(
 }
 
 // ---------------------------------------------------------- free helpers
+
+/// [`Meta::prune_completed`]'s rule for one `completed` row `(k, v)`, read
+/// through `r`: past the retention, its rid dead by the requester's logged
+/// floor, and not this node's own unshipped journal row. `(now_ms,
+/// retention_ms, shipped)`: the caller's clock, the retention and the
+/// journal's acknowledged watermark.
+fn row_droppable(
+    r: &impl Readable,
+    local: &SingleWriterTxKeyspace,
+    floors: &mut floor::FloorCache,
+    (now_ms, retention_ms, shipped): (i64, i64, u64),
+    k: &[u8],
+    v: &[u8],
+) -> Result<bool, MetaError> {
+    let Some(recorded_at) = v
+        .get(8..16)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(i64::from_be_bytes)
+    else {
+        // (A row too short to carry a time is never removed.)
+        return Ok(false);
+    };
+    if now_ms.saturating_sub(recorded_at) <= retention_ms {
+        return Ok(false);
+    }
+    let position = v
+        .get(0..8)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_be_bytes)
+        .ok_or_else(|| MetaError::Invalid("completed row".into()))?;
+    if position != 0 && position > shipped {
+        return Ok(false);
+    }
+    let Some(rid) = crate::rid::Rid::from_key(k) else {
+        return Ok(false);
+    };
+    Ok(floors
+        .get(r, local, rid.node, rid.incarnation)?
+        .is_some_and(|fp| fp.kills(rid.seq)))
+}
 
 pub(crate) fn kv_get_tx(
     r: &impl Readable,

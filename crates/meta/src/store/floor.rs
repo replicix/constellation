@@ -9,10 +9,10 @@
 //!   carried here. The executor of a forward reads it to discard a dead
 //!   copy, and the holder's `recent` outcomes are dropped by it.
 //!
-//! A replica keeps whichever tells more ([`FloorPins::supersedes`]): a
-//! decided rid is pinned again only by a journal replay, which no floor
-//! fences, or by a client's retry by rid, which dedups to the rid's row or
-//! ends in doubt again (see there).
+//! A replica merges what it hears ([`FloorPins::merge`]): a rid some floor
+//! killed is never live again here, so a client's retry by rid (which pins
+//! the rid again at its requester) dedups to the rid's row or is discarded
+//! and ends in doubt again; a journal replay is fenced by no floor.
 
 use crate::error::MetaError;
 use crate::floor::FloorPins;
@@ -21,12 +21,42 @@ use crate::rid::Rid;
 use crate::store::{journal, kv_get_tx, kv_set_tx, Meta};
 use fjall::{Readable, SingleWriterWriteTx};
 
+const PREFIX: &str = "req_floor:";
+
 fn key(node: u64, incarnation: u32) -> String {
-    format!("req_floor:{node:016x}:{incarnation:08x}")
+    format!("{PREFIX}{node:016x}:{incarnation:08x}")
 }
 
-/// Keeps `fp` as the logged floor of `(node, incarnation)` unless the row
-/// already there tells more.
+/// A namespace rebuild adopts the rebuilt log's applied position
+/// (`Meta::replace_ns_from_rebuilt`), so the `RequesterFloor` rows below it
+/// are never applied here: the floors the rebuilt replica holds (applied from
+/// those rows) are merged into this store's. A floor missing here would let a
+/// rid this node's prune dropped, by a floor of the log, be run again.
+pub(crate) fn carry_floors_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    side_snap: &impl Readable,
+    side: &Meta,
+) -> Result<(), MetaError> {
+    for guard in side_snap.prefix(&side.local, PREFIX.as_bytes()) {
+        let (k, v) = guard.into_inner()?;
+        let k = std::str::from_utf8(&k)
+            .map_err(|_| MetaError::Invalid("requester floor key".into()))?;
+        let fp = std::str::from_utf8(&v)
+            .ok()
+            .and_then(FloorPins::decode)
+            .ok_or_else(|| MetaError::Invalid("requester floor row".into()))?;
+        let merged = match get_tx(&*tx, &meta.local, k)? {
+            Some(old) => old.merge(&fp),
+            None => fp,
+        };
+        kv_set_tx(tx, &meta.local, k, &merged.encode());
+    }
+    Ok(())
+}
+
+/// Merges `fp` into the logged floor of `(node, incarnation)`: what either
+/// killed stays dead ([`FloorPins::merge`]).
 pub(crate) fn set_requester_floor_tx(
     tx: &mut SingleWriterWriteTx,
     local: &fjall::SingleWriterTxKeyspace,
@@ -35,12 +65,17 @@ pub(crate) fn set_requester_floor_tx(
     fp: &FloorPins,
 ) -> Result<(), MetaError> {
     let k = key(node, incarnation);
-    if let Some(old) = get_tx(&*tx, local, &k)? {
-        if !fp.supersedes(&old) {
-            return Ok(());
+    let merged = match get_tx(&*tx, local, &k)? {
+        Some(old) => {
+            let merged = old.merge(fp);
+            if merged == old {
+                return Ok(());
+            }
+            merged
         }
-    }
-    kv_set_tx(tx, local, &k, &fp.encode());
+        None => fp.clone(),
+    };
+    kv_set_tx(tx, local, &k, &merged.encode());
     Ok(())
 }
 
@@ -55,6 +90,28 @@ pub(crate) fn get_tx(
     FloorPins::decode(&v)
         .map(Some)
         .ok_or_else(|| MetaError::Invalid("requester floor row".into()))
+}
+
+/// The logged floors one pass over `completed` has read, by requester
+/// incarnation (a prune looks at many rows of few requesters).
+#[derive(Default)]
+pub(crate) struct FloorCache(std::collections::HashMap<(u64, u32), Option<FloorPins>>);
+
+impl FloorCache {
+    pub(crate) fn get(
+        &mut self,
+        r: &impl Readable,
+        local: &fjall::SingleWriterTxKeyspace,
+        node: u64,
+        incarnation: u32,
+    ) -> Result<Option<&FloorPins>, MetaError> {
+        use std::collections::hash_map::Entry;
+        let slot = match self.0.entry((node, incarnation)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(get_tx(r, local, &key(node, incarnation))?),
+        };
+        Ok(slot.as_ref())
+    }
 }
 
 impl Meta {
@@ -99,21 +156,21 @@ impl Meta {
         Ok(())
     }
 
-    /// Notes the floor a forward of `(node, incarnation)` carried: kept as
-    /// the seen floor, and the holder's `recent` outcomes at or below it are
-    /// dropped (a requester that has decided a rid retries it no more).
+    /// Notes the floor a forward of `(node, incarnation)` carried: merged
+    /// into the seen floor, and the holder's `recent` outcomes it kills are
+    /// dropped (a requester that has decided a rid retries it no more; a
+    /// retry that pins it again does not make it live).
     pub fn note_requester_floor(&self, node: u64, incarnation: u32, fp: FloorPins) {
         let known = {
             let mut seen = self.floors.lock().unwrap_or_else(|e| e.into_inner());
-            match seen.get(&(node, incarnation)) {
-                Some(old) if !fp.supersedes(old) => old.clone(),
-                _ => {
-                    seen.insert((node, incarnation), fp.clone());
-                    fp
-                }
-            }
+            let merged = match seen.get(&(node, incarnation)) {
+                Some(old) => old.merge(&fp),
+                None => fp,
+            };
+            seen.insert((node, incarnation), merged.clone());
+            merged
         };
-        self.forget_acked_through(node, incarnation, known.floor);
+        self.forget_dead_recent(node, incarnation, &known);
     }
 
     /// The floor of `(node, incarnation)` as last seen on a forward here.
@@ -237,8 +294,8 @@ mod tests {
     }
 
     /// The floor row is monotone: a re-tailed older segment never lowers
-    /// what a replica knows, and the more informative of two floors of one
-    /// height (fewer pins) wins.
+    /// what a replica knows, and two floors of one height keep the pins
+    /// both have.
     #[test]
     fn a_floor_row_never_goes_back() {
         let meta = Meta::open_in_memory().unwrap();

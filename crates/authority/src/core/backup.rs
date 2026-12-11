@@ -1398,6 +1398,13 @@ pub(crate) enum EmissionPath {
     Finish,
     DelegExec,
     HolderReply,
+    /// The root's unjournaled designation answer (the old row 8). ADR-88
+    /// (DF2) journals every such refusal, so no answer takes this path; the
+    /// sim's held-emission columns keep it (at 0).
+    #[allow(
+        dead_code,
+        reason = "kept for the sim's held-emission columns, always 0"
+    )]
     Designation,
     Release,
 }
@@ -2577,7 +2584,7 @@ impl Core {
     ///
     /// `Err`: the row had to be re-tagged `Lone` and the store failed the
     /// write; the answer may claim neither class, and the caller answers
-    /// `EIO` ([`Self::eio_unless_recorded`]; the C1-2/C1-3 review).
+    /// `EIO` ([`Self::held_unless_recorded`]; the C1-2/C1-3 review).
     pub(crate) fn journaled_answer_class(
         &self,
         replica: &dyn Replica,
@@ -2752,7 +2759,7 @@ impl Core {
     /// copy, not a replay). A row of this node's own op answered to another
     /// node (a relay) keeps its `Lone` tag: its own client was answered on
     /// it.
-    /// `Err`: the store failed the re-tag ([`Self::eio_unless_recorded`]).
+    /// `Err`: the store failed the re-tag ([`Self::held_unless_recorded`]).
     pub(crate) fn journaled_answer_class_for(
         &self,
         replica: &dyn Replica,
@@ -2870,19 +2877,23 @@ impl Core {
     }
 
     /// The answer to give when its class is `class`: `outcome` under it,
-    /// or — the store failed the `Lone` re-tag ([`Self::journaled_answer_class`])
-    /// — `EIO`, sourced as this node's uncommitted answer.
-    pub(crate) fn eio_unless_recorded<T>(
+    /// or, when the store failed the `Lone` re-tag
+    /// ([`Self::journaled_answer_class`]), a non-final `Held` sourced as
+    /// this node's uncommitted answer. ADR-88 (DF2): the row stands and may
+    /// land, so no `Errno(Io)` answers it (the old `held_unless_recorded`):
+    /// the requester asks again, and the next ask answers from the row once
+    /// its class can be recorded or the row is committed. A peer's forward
+    /// spends no attempt on a `Held`; this node's own op asks again at its
+    /// backoff ([`Core::own_answer_unrecorded`]).
+    pub(crate) fn held_unless_recorded<T>(
         outcome: MutateOutcome,
         class: Result<T, constellation_meta::MetaError>,
         uncommitted: T,
+        retry_ms: u64,
     ) -> (MutateOutcome, T) {
         match class {
             Ok(class) => (outcome, class),
-            Err(_) => (
-                MutateOutcome::Errno(constellation_types::Code::Io),
-                uncommitted,
-            ),
+            Err(_) => (MutateOutcome::held(retry_ms), uncommitted),
         }
     }
 
@@ -3286,6 +3297,7 @@ impl Core {
             ..
         } = &mut msg
         {
+            self.s_check_answer(rid, outcome, replica);
             if is_answer(outcome) {
                 let hold = self.emission_hold_of(rid, class, true, replica);
                 if let Some(EmissionHold::RootRow { tenure: false, .. }) = hold {
@@ -3394,16 +3406,90 @@ impl Core {
         out.push(Action::Send { to, msg });
     }
 
-    /// ADR-88 (DF2): the S-check at the executor's answer funnel. Not wired
-    /// on this tree (main's behaviour): the tests of the check call it, and it
-    /// does nothing.
-    #[cfg(test)]
+    /// ADR-88 (DF2), the S-check at the executor funnel: a final answer is
+    /// the decider's row, never anything else. It looks the rid's row up
+    /// (this node's journal and `recent`, the stream's rows and the applied
+    /// log all end in `completed`) before the answer leaves:
+    /// - the row agrees (an executed row for `Accepted`; a refusal of the
+    ///   same code for an errno, `Exists`, `Conflict`, `LockLapsed` or
+    ///   `Abandoned`): the answer leaves as it is;
+    /// - a refusal with no row: a non-final `Held`, and nothing journaled
+    ///   here (the caller may be a delegate, or a deposed holder whose strand
+    ///   rolled the row back: neither decides the rid at the root's journal;
+    ///   the next ask reaches the decider, which journals its own). Counted
+    ///   `unjournaled_final_refusals`: every path journals first, so it is
+    ///   0;
+    /// - an `Accepted` with no row, or any answer whose kind or code
+    ///   disagrees with the row: `Held`, counted `answer_row_mismatch` and
+    ///   logged `error!` (asserted in debug), never a final answer that a
+    ///   copy of the rid can contradict;
+    /// - a store read that fails: `Held` too (a read error never decides an
+    ///   answer).
     pub(crate) fn s_check_answer(
         &mut self,
-        _rid: Rid,
-        _outcome: &mut MutateOutcome,
-        _replica: &dyn Replica,
+        rid: Rid,
+        outcome: &mut MutateOutcome,
+        replica: &dyn Replica,
     ) {
+        if !is_answer(outcome) {
+            return;
+        }
+        // The code of the refusal row the answer stands for (and the other
+        // code a settled `Abandoned` may carry); `None`: an executed row.
+        let want: Option<(constellation_types::Code, Option<constellation_types::Code>)> =
+            match outcome {
+                MutateOutcome::Accepted { .. } => None,
+                MutateOutcome::Exists { .. } => Some((constellation_types::Code::Exists, None)),
+                MutateOutcome::Conflict { .. } => Some((constellation_types::Code::Stale, None)),
+                MutateOutcome::LockLapsed => Some((super::client::LAPSED_CODE, None)),
+                MutateOutcome::Abandoned => Some((
+                    super::client::ABANDONED_CODE,
+                    Some(constellation_meta::DROPPED_CODE),
+                )),
+                MutateOutcome::Errno(code) => Some((*code, None)),
+                // (`is_answer` holds only for the kinds above.)
+                _ => return,
+            };
+        let held = MutateOutcome::held(self.cfg.recall_hold_ms.max(50));
+        let row = match replica.completed_outcome(rid) {
+            Ok(row) => row.or_else(|| {
+                replica
+                    .recent_outcome(rid)
+                    .map(|_| constellation_meta::CompletedOutcome::Executed { position: 0 })
+            }),
+            Err(error) => {
+                tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not read a rid's row before answering it: held");
+                self.stats.held_unrecorded += 1;
+                *outcome = held;
+                return;
+            }
+        };
+        use constellation_meta::CompletedOutcome as Row;
+        match (want, row) {
+            (None, Some(Row::Executed { .. })) => {}
+            (Some((code, other)), Some(Row::Refused { code: found }))
+                if found == code || Some(found) == other => {}
+            (Some(_), None) => {
+                self.stats.unjournaled_final_refusals += 1;
+                let answered = outcome.clone();
+                tracing::error!(node = self.cfg.node_id, ?rid, outcome = ?answered, "a final refusal with no row of its rid: held, not delivered (a decider journals before it answers)");
+                debug_assert!(
+                    self.cfg.s_check_tolerant,
+                    "an unjournaled final refusal reached the answer funnel"
+                );
+                *outcome = held;
+            }
+            (want, row) => {
+                self.stats.answer_row_mismatch += 1;
+                let answered = outcome.clone();
+                tracing::error!(node = self.cfg.node_id, ?rid, outcome = ?answered, ?want, ?row, "an answer that disagrees with its rid's row: held");
+                debug_assert!(
+                    self.cfg.s_check_tolerant,
+                    "an answer disagrees with its rid's row"
+                );
+                *outcome = held;
+            }
+        }
     }
 
     /// `ship_landed`: journal rows `seqs` are in the log, shipped through

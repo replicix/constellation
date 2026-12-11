@@ -725,9 +725,9 @@ enum StalePark {
 
 /// What the echo gate decided of a peer's forward ([`Core::echo_gate`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EchoGate {
-    /// The rule does not apply (an exemption, or no non-stealable
-    /// generation): the forward goes on as before.
+pub(crate) enum EchoGate {
+    /// The rule does not apply (an exemption): the forward goes on as
+    /// before.
     Free,
     /// It may run until this instant of this node's HONOUR clock.
     Bound(HonourMs),
@@ -735,9 +735,16 @@ enum EchoGate {
     Refused,
 }
 
+/// Why [`Core::echo_exempt`] lets a forward through unjudged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EchoExempt {
+    JournalReplay,
+    BestEffort,
+}
+
 /// Why an echo gives no `run_by` ([`Core::echo_run_by`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EchoFault {
+pub(crate) enum EchoFault {
     Absent,
     Invalid,
     Impossible,
@@ -4885,7 +4892,7 @@ impl Core {
         // quarantine's `Held`, which costs the requester no attempt).
         let mut fence = fence;
         if !settle_like {
-            match self.echo_gate(now, from, req, rid, gen, &fence, replica, out) {
+            match self.echo_gate(now, from, req, (rid, op), gen, &fence, replica, out) {
                 EchoGate::Refused => return true,
                 EchoGate::Bound(run_by) => fence.run_by = Some(run_by),
                 EchoGate::Free => {}
@@ -5059,6 +5066,7 @@ impl Core {
             || p.settle
             || self.refuses_in_stream(p.from, gen, p.fence, p.settle)
             || Self::decided_here(p.rid, replica)
+            || Self::echo_exempt(&p.op, &p.fence).is_some()
         {
             return None;
         }
@@ -5069,7 +5077,7 @@ impl Core {
         if !self.echo_governs(now, p.from, gen) {
             return None;
         }
-        if self.ns_peer_stale(now, p.from, gen) {
+        if self.ns_unrenewed(now, p.from, gen) {
             return Some(StalePark::Unrenewed);
         }
         match p.fence.run_by {
@@ -5085,7 +5093,7 @@ impl Core {
     /// holder does with a decided rid is answer its outcome, never `Fenced` or
     /// `Held` (a final answer turned non-final would end the requester in
     /// doubt over a row that ships later).
-    fn decided_here(rid: Rid, replica: &dyn Replica) -> bool {
+    pub(crate) fn decided_here(rid: Rid, replica: &dyn Replica) -> bool {
         replica.recent_outcome(rid).is_some() || !matches!(replica.completed_outcome(rid), Ok(None))
     }
 
@@ -5099,12 +5107,21 @@ impl Core {
             && now.honour < d.answered_sent.plus(self.dl_t().ns_forward_fresh)
     }
 
-    /// ADR-76: whether a peer's (non-settle) forward under `gen` is bound by
-    /// the echo here and now: `gen` is this node's and non-stealable, and
-    /// this node is not the lease holder (which decides its own settles).
-    /// This node's own ops are exempt: the designee writes while isolated
-    /// (DESIGN.md 5.2). The caller exempts settles and decided rids.
-    fn echo_governs(&self, now: Now, from: NodeId, gen: u64) -> bool {
+    /// ADR-76, ADR-88 (DF4): whether a peer's (non-settle) forward under
+    /// `gen` is bound by the echo here and now: every executor of a
+    /// forward is, the root (`gen` 0) and every generation of this node
+    /// (stealable or not), with no exemption for a lease holder. This node's
+    /// own ops are exempt: the designee writes while isolated (DESIGN.md
+    /// 5.2). The caller exempts settles, decided rids and the ops
+    /// [`Self::echo_exempt`] names.
+    pub(crate) fn echo_governs(&self, now: Now, from: NodeId, gen: u64) -> bool {
+        if self.cfg.echo_scope_before_adr88 {
+            return !self.cfg.fence_accepts_unrouted
+                && from != 0
+                && from != self.cfg.node_id
+                && self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable)
+                && !self.lease.holds_unexpired(now, &self.cfg);
+        }
         // (The negative control `fence_accepts_unrouted` models a designee
         // that runs a forward routed by the lease holder. With the echo in
         // force that forward is challenged first and its resend is routed by
@@ -5113,8 +5130,22 @@ impl Core {
         !self.cfg.fence_accepts_unrouted
             && from != 0
             && from != self.cfg.node_id
-            && self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable)
-            && !self.lease.holds_unexpired(now, &self.cfg)
+            && (gen == 0 || self.dl.mine.contains_key(&gen))
+    }
+
+    /// ADR-88 (DF4): the forwards no echo bounds. A journal replay
+    /// (`Fence::from_journal`) is the replay of a row that executed before
+    /// and may have been acknowledged: it is not a requester's fresh
+    /// attempt, and refusing it past a budget would strand it. A best-effort
+    /// atime batch (budget 0, a max-merge no client hears) would be `Expired`
+    /// at once at every executor, and atime propagation would stop; any
+    /// other op with budget 0 is judged.
+    pub(crate) fn echo_exempt(op: &MutateOp, fence: &super::holder::Fence) -> Option<EchoExempt> {
+        if fence.from_journal {
+            return Some(EchoExempt::JournalReplay);
+        }
+        (matches!(op, MutateOp::AtimeBatch { .. }) && fence.echo.is_none_or(|e| e.budget_ms == 0))
+            .then_some(EchoExempt::BestEffort)
     }
 
     /// ADR-76 (review M2): whether a non-stealable holder's answer to a peer
@@ -5139,6 +5170,14 @@ impl Core {
         self.cfg.ack_s3 || (asker == Asker::Remote && !self.cfg.ns_remote_final)
     }
 
+    /// ADR-87 (M2): [`Self::ns_peer_stale`] for a node that is not the lease
+    /// holder. The renewal window is about the root's renewals; the lease
+    /// holder is the root and is renewed by no one (ADR-88 (DF4) removed its
+    /// exemption from the echo, not from this window).
+    fn ns_unrenewed(&self, now: Now, from: NodeId, gen: u64) -> bool {
+        !self.lease.holds_unexpired(now, &self.cfg) && self.ns_peer_stale(now, from, gen)
+    }
+
     /// s4fence (ADR-76, review M2, ADR-87): whether a bound peer
     /// forward under `gen` has no renewal answered inside the window.
     pub(crate) fn ns_peer_stale(&self, now: Now, from: NodeId, gen: u64) -> bool {
@@ -5161,7 +5200,7 @@ impl Core {
                 .dl
                 .mine
                 .get(&gen)
-                .is_some_and(|d| !self.ns_fresh(d, now))
+                .is_some_and(|d| d.non_stealable && !self.ns_fresh(d, now))
     }
 
     /// ADR-76: the last instant of this node's HONOUR clock at which the
@@ -5171,7 +5210,7 @@ impl Core {
     /// counts only on the clock that minted it (a restart is a new clock
     /// id). Every duration is a rate-bounded reading of one clock; nothing
     /// is compared across nodes.
-    fn echo_run_by(&self, now: Now, echo: Option<Echo>) -> Result<HonourMs, EchoFault> {
+    pub(crate) fn echo_run_by(&self, now: Now, echo: Option<Echo>) -> Result<HonourMs, EchoFault> {
         let echo = echo.ok_or(EchoFault::Absent)?;
         let stamp = echo.stamp;
         if stamp.node != self.cfg.node_id
@@ -5203,7 +5242,7 @@ impl Core {
 
     /// ADR-76: answers `Stale` to a peer's forward this node does not run;
     /// parks and journals nothing.
-    fn send_stale(
+    pub(crate) fn send_stale(
         &mut self,
         to: NodeId,
         req: Option<OpId>,
@@ -5279,12 +5318,12 @@ impl Core {
         clippy::too_many_arguments,
         reason = "the context of one forward: node, clocks, ids and the output"
     )]
-    fn echo_gate(
+    pub(crate) fn echo_gate(
         &mut self,
         now: Now,
         from: NodeId,
         req: Option<OpId>,
-        rid: Rid,
+        (rid, op): (Rid, &MutateOp),
         gen: u64,
         fence: &super::holder::Fence,
         replica: &dyn Replica,
@@ -5293,10 +5332,38 @@ impl Core {
         if !self.echo_governs(now, from, gen) || Self::decided_here(rid, replica) {
             return EchoGate::Free;
         }
-        if self.ns_peer_stale(now, from, gen) {
+        match Self::echo_exempt(op, fence) {
+            Some(EchoExempt::JournalReplay) => {
+                self.stats.echo_exempt_journal_replay += 1;
+                return EchoGate::Free;
+            }
+            Some(EchoExempt::BestEffort) => {
+                self.stats.echo_exempt_best_effort += 1;
+                return EchoGate::Free;
+            }
+            None => {}
+        }
+        // The renewal window (ADR-87 M2) is a second condition beside the
+        // echo, judged first at a release too: the echo bounds the time to
+        // the run, not to the answer or its landing.
+        if self.ns_unrenewed(now, from, gen) {
             self.stats.ns_stale_forwards_fenced += 1;
             self.send_ns_awaiting_archive(from, req, gen, out);
             return EchoGate::Refused;
+        }
+        // A forward parked and released (`ParkedWhat::ExecuteReply`) comes
+        // back without its echo but with the instant its first judgement
+        // allowed: judged again, on a reading taken now (ADR-88: at a park's
+        // release).
+        if fence.echo.is_none() {
+            if let Some(run_by) = fence.run_by {
+                if self.fresh_now().honour >= run_by {
+                    self.stats.echo_expired += 1;
+                    self.send_stale(from, req, gen, StaleWhy::Expired, out);
+                    return EchoGate::Refused;
+                }
+                return EchoGate::Bound(run_by);
+            }
         }
         let why = match self.echo_run_by(now, fence.echo) {
             Ok(run_by) if now.honour < run_by => return EchoGate::Bound(run_by),
@@ -5441,8 +5508,10 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         let settle_like = settle || self.refuses_in_stream(from, gen, fence, settle);
-        let bound =
-            !settle_like && self.echo_governs(now, from, gen) && !Self::decided_here(rid, replica);
+        let bound = !settle_like
+            && self.echo_governs(now, from, gen)
+            && !Self::decided_here(rid, replica)
+            && Self::echo_exempt(op, &fence).is_none();
         if !bound {
             self.delegate_execute_inner(
                 now,
@@ -5742,7 +5811,13 @@ impl Core {
                             manifest: replica.manifest(*ino),
                         }
                     }
-                    _ => MutateOutcome::Errno(Code::Again),
+                    // ADR-88 (DF2): journaled in the stream like every final
+                    // refusal (see `holder_execute`).
+                    _ => {
+                        self.record_delegate_refusal(rid, Code::Again, gen, deps, replica);
+                        exec_idx = Some(replica.delegate_idx(gen));
+                        MutateOutcome::Errno(Code::Again)
+                    }
                 },
                 // Plan 30 §M14 phase 2: a grant the op was issued under
                 // ended. Nothing ran; the refusal is the rid's outcome.
@@ -12281,7 +12356,7 @@ impl Core {
     }
 
     /// Whether the root's own path journals `op`'s designation refusal
-    /// (`root_journals_inbox_ever`): such an op orders nothing, so it does
+    /// (`root_journals_refusal`): such an op orders nothing, so it does
     /// not wait behind the replay queue.
     pub(crate) fn refusal_journaled_for(
         &self,
@@ -12289,12 +12364,8 @@ impl Core {
         fence: super::holder::Fence,
         replica: &dyn Replica,
     ) -> bool {
-        fence.inbox_ever
-            && self
-                .designation_refusal_of(&super::holder::keys_of_op_in(op, replica), replica)
-                .is_some_and(|code| {
-                    self.root_journals_inbox_ever(code, fence.touched_gen, fence.inbox_ever)
-                })
+        self.designation_refusal_of(&super::holder::keys_of_op_in(op, replica), replica)
+            .is_some_and(|code| self.root_journals_refusal(code, fence.touched_gen))
     }
 
     /// The generations `keys` fall under that this root must end before

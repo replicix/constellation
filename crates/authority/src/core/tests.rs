@@ -41006,8 +41006,27 @@ fn a_forward_refused_by_a_journaled_designation_refusal_waits_for_its_row() {
             _ => None,
         })
     };
-    // A fresh rid: refused at once, nothing journaled (the designation's).
+    // A fresh rid: refused, ADR-88 (DF2): the refusal is journaled first and
+    // answered once its row is committed (it was answered at once, nothing
+    // journaled).
     let out = forward(&mut h, 1, 1);
+    assert_eq!(
+        reply(&out, 1),
+        None,
+        "answered before its row commits: {out:?}"
+    );
+    assert!(
+        h.meta
+            .completed_outcome(Rid {
+                node: 3,
+                incarnation: 1,
+                seq: 1
+            })
+            .unwrap()
+            .is_some(),
+        "the refusal is journaled"
+    );
+    let out = h.archive_lands();
     assert_eq!(
         reply(&out, 1),
         Some(MutateOutcome::Errno(Code::CrossDevice)),
@@ -65607,45 +65626,6 @@ mod c1_class {
         assert_eq!(classes_of(&h, rid), vec![RowCommit::LONE]);
     }
 
-    /// D4, the C1-2/C1-3 review: the gate goes off while an answer is
-    /// parked, and the store fails the `Lone` re-tag. The row keeps its
-    /// gated class, so the answer can claim neither it nor `Lone`: `EIO`.
-    /// Fails on the parent: the error was logged and the op answered
-    /// `Accepted` as `Lone`.
-    #[test]
-    fn a_failed_retag_at_the_gate_off_answers_eio() {
-        let (mut h, _) = listed_holder();
-        let rid = h.rid(2);
-        let out = h.step(Event::Submit {
-            policy: Policy::Client,
-            rid,
-            op: h.create("r"),
-            tag: Default::default(),
-        });
-        assert!(sources(&out).is_empty(), "parked for the backup: {out:?}");
-        gate_goes_off(&mut h);
-        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
-        let mut out = Vec::new();
-        h.core.complete_ready(h.clk(), &h.meta, &mut out);
-        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
-        let replies: Vec<_> = out
-            .iter()
-            .filter_map(|a| match a {
-                Action::Reply { rid: r, reply, .. } if *r == rid => Some(reply.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            matches!(
-                replies.as_slice(),
-                [ClientReply::Outcome(MutateOutcome::Errno(Code::Io))]
-            ),
-            "{out:?}"
-        );
-        assert_eq!(classes_of(&h, rid), vec![RowCommit::ROOT_GROUP]);
-        assert_eq!(h.core.stats.acks_downgraded_lone, 0);
-    }
-
     /// D4, the C1-2/C1-3 review, amended by ADR-88 (DF2): the gate goes off
     /// while an answer is parked, and the store fails the `Lone` re-tag. The
     /// row keeps its gated class, so the answer can claim neither it nor
@@ -65706,7 +65686,7 @@ mod c1_class {
     /// alone, so nothing is re-tagged (a re-tag the store would fail is
     /// never attempted: no `EIO`) and the retry waits for the archive with
     /// the parked answer. (C1-2's case — the store failing the `Lone`
-    /// re-tag — is now this node's own client's: `a_failed_retag_at_the_gate_off_answers_eio`.)
+    /// re-tag — is now this node's own client's: `a_failed_retag_at_the_gate_off_keeps_the_op_asking`.)
     #[test]
     fn a_forwards_retry_with_the_gate_off_waits_for_the_archive() {
         let request = |h: &Harness, req: u64| Event::Peer {
@@ -78176,39 +78156,6 @@ mod hold_ack {
         assert_eq!(tag_of(h, rid), Some(tag));
     }
 
-    /// FX-1 round 2, MUST 1, the release path: an own answer parked under
-    /// a root group and released by a member's copy in the hold whose
-    /// re-tag the store fails is `EIO`, sourced as this node's uncommitted
-    /// answer (`Lone`), never the parked root group's claim for a row the
-    /// store still tags so. The retry by rid re-tags and answers.
-    #[test]
-    fn a_failed_retag_at_the_holds_release_answers_eio_as_uncommitted() {
-        use constellation_meta::{GroupOn, RowCommit};
-        let mut h = pre_epoch(replicix_objcas::AckPolicy::Backup, vec![2]);
-        let (rid, out) = create_nowait(&mut h, 1, "parked");
-        assert!(!accepted_to_client(&out, rid), "waits for the group");
-        form_epoch(&mut h, 1);
-        let tip = tip(&h);
-        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
-        let out = ack(&mut h, 2, 1, tip);
-        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
-        assert_eq!(
-            own_outcomes(&out, rid),
-            vec![MutateOutcome::Errno(Code::Io)],
-            "{out:?}"
-        );
-        assert_eq!(
-            own_sources(&out, rid),
-            vec![crate::AnswerSource::Sequenced(RowCommit::LONE)],
-            "uncommitted, not the root group's: {out:?}"
-        );
-        assert_eq!(
-            tag_of(&h, rid),
-            Some(RowCommit::group(3, GroupOn::Root)),
-            "the failed re-tag changed nothing"
-        );
-    }
-
     /// FX-1 round 2, MUST 1, the release path, amended by ADR-88 (DF2): an
     /// own answer parked under a root group and released by a member's copy
     /// in the hold whose re-tag the store fails is not `EIO` (the row stands
@@ -78241,34 +78188,6 @@ mod hold_ack {
             Some(RowCommit::group(3, GroupOn::Root)),
             "the failed re-tag changed nothing"
         );
-    }
-
-    /// The same for a remote requester (the `Reply` arm): `EIO`, not
-    /// committed, counted as the uncommitted answer it is.
-    #[test]
-    fn a_failed_retag_at_the_holds_release_answers_a_remote_requester_eio_uncommitted() {
-        use constellation_meta::{GroupOn, RowCommit};
-        let mut h = pre_epoch(replicix_objcas::AckPolicy::Backup, vec![2]);
-        let (rid, out) = remote_create(&mut h, 3, 1, "parked");
-        assert!(peer_replies(&out, 3).is_empty(), "waits for the group");
-        form_epoch(&mut h, 1);
-        let tip = tip(&h);
-        let before = h.core.stats.ack_classes;
-        constellation_meta::fail_reclass_on_this_thread_for_tests(1);
-        let out = ack(&mut h, 2, 1, tip);
-        constellation_meta::fail_reclass_on_this_thread_for_tests(0);
-        assert_eq!(
-            peer_replies(&out, 3),
-            vec![(MutateOutcome::Errno(Code::Io), false)],
-            "{out:?}"
-        );
-        let after = h.core.stats.ack_classes;
-        assert_eq!(
-            (after[0] - before[0], after[2] - before[2]),
-            (0, 1),
-            "counted as an uncommitted (lone) answer"
-        );
-        assert_eq!(tag_of(&h, rid), Some(RowCommit::group(3, GroupOn::Root)));
     }
 
     /// Review SHOULD-4: an in-doubt op whose completed row's class the store
@@ -78359,9 +78278,10 @@ mod hold_ack {
     }
 
     /// The own path (`journaled_answer_class`): the store failing the
-    /// re-tag is an `Err` the caller answers `EIO` for (sourced
-    /// uncommitted by `eio_unless_recorded`), the row left as it was; the
-    /// retry then re-tags and answers the hold's class.
+    /// re-tag is an `Err` the caller answers a non-final `Held` for
+    /// (sourced uncommitted by `held_unless_recorded`; ADR-88 DF2, it was
+    /// `EIO` for a row that stands), the row left as it was; the retry then
+    /// re-tags and answers the hold's class.
     #[test]
     fn a_failed_retag_in_a_hold_is_an_error_and_the_retry_answers() {
         use constellation_meta::{GroupOn, RowCommit};
@@ -78377,8 +78297,8 @@ mod hold_ack {
             Some(RowCommit::Singleton { config_version: 3 })
         );
         let (outcome, source) =
-            Core::eio_unless_recorded(MutateOutcome::Abandoned, failed, RowCommit::LONE);
-        assert_eq!(outcome, MutateOutcome::Errno(Code::Io));
+            Core::held_unless_recorded(MutateOutcome::Abandoned, failed, RowCommit::LONE, 50);
+        assert_eq!(outcome, MutateOutcome::held(50));
         assert_eq!(source, RowCommit::LONE);
         let want = RowCommit::group(1, GroupOn::Hold);
         assert_eq!(h.core.journaled_answer_class(&h.meta, rid).unwrap(), want);
@@ -96194,42 +96114,6 @@ mod route_fence_executor {
         assert_eq!(h.core.stats.echo_parks_expired, 0);
     }
 
-    /// s4fence: a node that holds the lease (and is also the designee of the
-    /// generation) is never "stale": it decides its own settles and the root
-    /// does not renew to itself. A forward of a peer routed by the generation
-    /// is run by the lease holder's own path (the holder path calls only the
-    /// route fence, `fenced_at_delegate`), so the predicate that guards the
-    /// delegate path and the park release is asserted directly: stale without
-    /// a renewal, not stale while the lease is held; the forward runs.
-    #[test]
-    fn the_unexpired_lease_holder_is_never_stale_for_a_peers_forward() {
-        let (mut h, d1) = designee();
-        h.core.cfg.ack_s3 = true;
-        let now = h.clk();
-        assert!(h.core.dl.mine[&7].answered_sent < h.core.dl.mine[&7].installed);
-        assert!(
-            h.core.ns_peer_stale(now, 2, 7),
-            "an unrenewed designee is stale"
-        );
-        h.hold(5, None);
-        let now = h.clk();
-        assert!(
-            !h.core.ns_peer_stale(now, 2, 7),
-            "the lease holder is stale"
-        );
-        let out = forward(&mut h, d1, 2, 1, (1, false), (7, 7), Position::ZERO);
-        assert_ne!(
-            outcome_to(&out, 2),
-            Some(MutateOutcome::Stale {
-                gen: 7,
-                why: constellation_meta::StaleWhy::Expired
-            }),
-            "{out:?}"
-        );
-        assert_eq!(h.core.stats.ns_stale_forwards_fenced, 0);
-        assert!(ran(&h, 2, 1), "the lease holder did not run the forward");
-    }
-
     /// s4fence, amended by ADR-88 (DF4): a node that holds the lease (and is
     /// also the designee of the generation) was never "stale"; the lease-holder
     /// exemption is gone, the echo and the renewal window bind every executor.
@@ -98059,7 +97943,10 @@ mod route_fence_root {
             {
                 let seq = i as u64 + 1;
                 let op = create_in(&h, d1, &format!("f{seq}"));
-                let out = forward(&mut h, 2, seq, seq, op, settle, (0, touched));
+                let mut out = forward(&mut h, 2, seq, seq, op, settle, (0, touched));
+                // (ADR-88: an untouched rid's refusal is journaled, answered
+                // once committed.)
+                out.extend(h.archive_lands());
                 let got = outcome_to(&out, 2);
                 if held {
                     assert!(
@@ -98073,7 +97960,11 @@ mod route_fence_root {
                         "touched {touched}, settle {settle}"
                     );
                 }
-                assert!(!has_outcome(&h, 2, seq), "the root journaled a refusal");
+                assert_eq!(
+                    has_outcome(&h, 2, seq),
+                    !held,
+                    "an untouched rid's refusal is journaled, a held one nothing (touched {touched})"
+                );
             }
             assert_eq!(h.core.stats.root_touched_holds, 2);
             let refused = h.core.take_final_nonholder_refusals();
@@ -98400,7 +98291,9 @@ mod route_fence_root {
         let (mut h, d1, gen) = sticky_root();
         h.core.cfg.root_ignores_touched = true;
         let op = create_in(&h, d1, "f");
-        let out = forward(&mut h, 2, 1, 1, op, false, (0, gen));
+        let mut out = forward(&mut h, 2, 1, 1, op, false, (0, gen));
+        // (ADR-88: the refusal is journaled, answered once committed.)
+        out.extend(h.archive_lands());
         assert_eq!(
             outcome_to(&out, 2),
             Some(MutateOutcome::Errno(Code::ReadOnly))
@@ -98415,7 +98308,9 @@ mod route_fence_root {
         let (mut h, d1, gen) = sticky_root();
         for (seq, touched) in [(1, 0), (2, gen), (3, TOUCHED_UNKNOWN)] {
             let op = cross_op(&h, d1);
-            let out = forward(&mut h, 2, seq, seq, op, false, (0, touched));
+            let mut out = forward(&mut h, 2, seq, seq, op, false, (0, touched));
+            // (ADR-88: journaled first, answered once committed.)
+            out.extend(h.archive_lands());
             assert_eq!(
                 outcome_to(&out, 2),
                 Some(MutateOutcome::Errno(Code::CrossDevice)),
@@ -98700,11 +98595,25 @@ mod route_fence_root {
                 assert!(replies(&out).is_empty(), "touched {touched}: {out:?}");
                 assert!(h.core.clients[&rid].designation_held);
             } else {
+                // (ADR-88: an op sent before has its refusal journaled and is
+                // answered once it is committed.)
+                let mut out = out;
+                out.extend(h.archive_lands());
                 let told = replies(&out);
                 assert!(
                     told.iter()
                         .any(|(r, reply)| *r == rid && format!("{reply:?}").contains("ReadOnly")),
                     "touched {touched}, in doubt {in_doubt}: {out:?}"
+                );
+                // The refusal of an op sent before is journaled; one never sent
+                // has no other copy and stays this node's own.
+                assert_eq!(
+                    matches!(
+                        h.meta.completed_outcome(rid),
+                        Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }))
+                    ),
+                    in_doubt,
+                    "touched {touched}, in doubt {in_doubt}"
                 );
             }
         }
@@ -111572,55 +111481,6 @@ mod echo_holder {
         assert_eq!(h.core.stats.echo_parks_unbound, 1);
         // (The release judged it, not the run's own check behind it.)
         assert_eq!(h.core.stats.echo_exec_unbound, 0);
-    }
-
-    /// M3, the root's park: a forward the root parked for a recall re-enters
-    /// `on_mutate_request` when it wakes, with the echo stripped (it is not
-    /// kept across the park). At a non-stealable holder that is no longer the
-    /// lease holder it is challenged, never run on the echo it arrived with.
-    /// Fails if the stored fence is passed back as it is.
-    #[test]
-    fn a_forward_parked_at_the_root_re_enters_without_its_echo() {
-        let (mut h, d1) = holder();
-        let echo = h.echo_now(budget(&h));
-        let Event::Peer {
-            msg: PeerMsg::MutateRequest { rid, op, .. },
-            ..
-        } = request(&mut h, d1, (2, 5, 5), false, None, Position::ZERO)
-        else {
-            unreachable!()
-        };
-        let mut out = Vec::new();
-        let now = h.clk();
-        h.core.park_exec_reply(
-            now,
-            (std::collections::BTreeSet::new(), None),
-            None,
-            2,
-            (
-                OpId(5),
-                rid,
-                op,
-                0,
-                Default::default(),
-                false,
-                crate::core::holder::Fence {
-                    routed_gen: 7,
-                    touched_gen: 7,
-                    inbox_ever: false,
-                    echo: Some(echo),
-                    run_by: Some(echo.stamp.honour.plus(echo.budget_ms)),
-                    from_journal: false,
-                },
-            ),
-            false,
-            &mut out,
-        );
-        let mut out = Vec::new();
-        h.core.complete_ready(h.clk(), &h.meta, &mut out);
-        assert_eq!(outcome_to_2(&out), stale(7, StaleWhy::Challenge), "{out:?}");
-        assert!(!ran(&h, 5), "the re-entered forward ran");
-        assert_eq!(h.core.stats.echo_challenged, 1);
     }
 
     /// M3, the root's park, amended by ADR-88 (DF4): a forward the root
