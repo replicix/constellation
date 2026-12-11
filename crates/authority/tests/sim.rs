@@ -12443,7 +12443,9 @@ impl OracleTotals {
             "SWEEP-ECHO {label} seed {seed}: ran {} ran-unrenewed {} expired {} challenged {} invalid {} \
              impossible {} budget-invalid {} parks-expired {} parks-unbound {} exec-unbound {} ran-late {} \
              no-stamp {} stale-resends {} stale-bounce-limit {} stale-expired {} stamps-ignored {} \
-             promise-held {} promise-held-system {}",
+             promise-held {} promise-held-system {} frames-stamps {} relayed-in {} relayed-out {} \
+             relay-other-clock {} relay-kept-direct {} relay-aged {} relay-over-cap {} expired-relayed {} \
+             bounds-checked {} bounds-unmatched {} min-slack-ms {}",
             r.stats.values().map(|s| s.echo_ran).sum::<u64>(),
             r.stats.values().map(|s| s.echo_ran_unrenewed).sum::<u64>(),
             r.stats.values().map(|s| s.echo_expired).sum::<u64>(),
@@ -12461,7 +12463,18 @@ impl OracleTotals {
             r.stats.values().map(|s| s.echo_stale_expired).sum::<u64>(),
             r.stats.values().map(|s| s.echo_stamps_ignored).sum::<u64>(),
             r.stats.values().map(|s| s.echo_promise_held).sum::<u64>(),
-            r.stats.values().map(|s| s.echo_promise_held_system).sum::<u64>()
+            r.stats.values().map(|s| s.echo_promise_held_system).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stamps_from_frames).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stamps_relayed_in).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_stamps_relayed_out).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_relay_other_clock).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_relay_kept_direct).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_relay_aged).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_relay_over_cap).sum::<u64>(),
+            r.stats.values().map(|s| s.echo_expired_relayed).sum::<u64>(),
+            r.echo_bounds_checked,
+            r.echo_bounds_unmatched,
+            r.echo_min_slack_ms
         );
         eprintln!(
             "SWEEP-TP {label} seed {seed}: sim_ms {} returned {}",
@@ -21925,6 +21938,51 @@ fn locks_on_files_unlinked_in_a_delegated_subtree() {
     );
     assert_eq!(t.clients.stale_turn_reads, 0, "{t:?}");
     assert_eq!(t.clients.late_unacked_turns, 0, "{t:?}");
+}
+
+/// ADR-88 (stamps before the first forward), the system-level check no unit
+/// test gives: in a delegated, crashing, backed-up cluster a requester
+/// receives stamps by frames and relays, the root relays what it heard from
+/// its delegates and backups, and the audit judged bound forwards in true
+/// time (`echo_bound_true_time` fails the run otherwise) with the margin
+/// left. A run in which the stamps never arrive (a driver that drops the
+/// fields, a root that relays nothing) has all of these at 0.
+#[test]
+fn stamps_reach_requesters_before_their_first_forward_and_the_bound_is_audited() {
+    let (mut frames, mut relayed_in, mut relayed_out, mut carriers) = (0, 0, 0, 0);
+    let (mut checked, mut least_slack) = (0, i64::MAX);
+    for seed in 0..6 {
+        let r = run_seed(seed, locks_unlinked_hcrash_config(true))
+            .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        frames += r
+            .stats
+            .values()
+            .map(|s| s.echo_stamps_from_frames)
+            .sum::<u64>();
+        carriers += r
+            .stats
+            .values()
+            .map(|s| s.echo_stamps_from_carriers)
+            .sum::<u64>();
+        relayed_in += r
+            .stats
+            .values()
+            .map(|s| s.echo_stamps_relayed_in)
+            .sum::<u64>();
+        relayed_out += r
+            .stats
+            .values()
+            .map(|s| s.echo_stamps_relayed_out)
+            .sum::<u64>();
+        checked += r.echo_bounds_checked;
+        least_slack = least_slack.min(r.echo_min_slack_ms);
+    }
+    assert!(frames > 0, "no frame gave a stamp");
+    assert!(carriers > 0, "no carrier gave the root a stamp");
+    assert!(relayed_out > 0, "the root relayed no stamp");
+    assert!(relayed_in > 0, "no relayed stamp was taken");
+    assert!(checked > 0, "no bound forward was audited");
+    assert!(least_slack > 0, "slack {least_slack} ms");
 }
 
 /// `locks-unlinked-delegated-hcrash-backup` seed 41 (this chunk's

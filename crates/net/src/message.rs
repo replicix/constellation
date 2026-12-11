@@ -81,6 +81,10 @@ pub const GOSSIP_CONTENT_LIMIT: usize = GOSSIP_MAX_MESSAGE_SIZE - 1024;
 /// Largest log segment a stream frame may carry (plan 30 §M7). A shipped
 /// segment is capped at 4 MiB of records; this leaves room for the
 /// envelope and stops a peer from making us allocate.
+/// ADR-88: the most stamps one log frame relays
+/// (`constellation_authority::MAX_RELAYED_STAMPS`, which the engine checks it
+/// equals); 64 of them are far inside [`MAX_FRAME`].
+pub const MAX_RELAYED_STAMPS: usize = 64;
 pub const MAX_LOG_SEGMENT: u64 = 64 * 1024 * 1024;
 /// Conservative delta batch under [`GOSSIP_CONTENT_LIMIT`]. Raw hashes
 /// cost 32 bytes each; the remaining headroom covers payload/envelope
@@ -132,6 +136,8 @@ pub enum Payload {
         requester: u64,
         req_id: u64,
         from: u64,
+        /// ADR-88: the subscriber's stamp (`PeerMsg::LogSubscribe::stamp`).
+        stamp: Option<WireStamp>,
     },
     /// Plan 30 §M7: frame `n` of subscription `req_id`. `segment` names
     /// the log sequence whose S3 object bytes (`len` of them, `blake3`
@@ -144,6 +150,10 @@ pub enum Payload {
         epoch: u64,
         head: u64,
         segment: Option<(u64, u64, [u8; 32])>,
+        /// ADR-88: `PeerMsg::LogStream::stamp`.
+        stamp: Option<WireStamp>,
+        /// ADR-88: `PeerMsg::LogStream::relayed`, at most `MAX_RELAYED_STAMPS`.
+        relayed: Vec<WireStamp>,
     },
     /// Plan 30 §M7: the holder ends subscription `req_id` (it stopped
     /// holding, or `refused`: it never held).
@@ -485,6 +495,8 @@ pub enum Payload {
         /// Plan 46 M1.2 step 10: postcard of the delegate's
         /// `constellation_meta::locks::ReleaseNote` (empty: none).
         released: Vec<u8>,
+        /// ADR-88: `PeerMsg::DelegateStream::stamp`.
+        stamp: Option<WireStamp>,
     },
     /// Plan 30 §M11, one way: the root holds `gen`'s stream through
     /// `through` (cumulative), or `refused` the batch `req_id`.
@@ -520,6 +532,8 @@ pub enum Payload {
         stream_head_at: i64,
         /// No renewal of `gen` was granted to the delegate yet.
         first: bool,
+        /// ADR-88: `PeerMsg::DelegRenew::stamp`.
+        stamp: Option<WireStamp>,
     },
     /// Plan 30 §M11, one way: the root's answer to the renewal `req_id`.
     DelegRenewed {
@@ -660,6 +674,8 @@ pub enum Payload {
         /// Plan 43 C1-1: this append created the backup's hold (see
         /// `PeerMsg::BackupAck::fresh`).
         fresh: bool,
+        /// ADR-88: `PeerMsg::BackupAck::stamp`.
+        stamp: Option<WireStamp>,
     },
     /// Plan 30 §M9: pre-S3 streaming — backup-acked transactions
     /// (postcard of `Vec<BackupTx>`) evaluated against the log through

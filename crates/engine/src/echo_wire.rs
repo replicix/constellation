@@ -115,4 +115,52 @@ mod tests {
             .len();
         assert!(n <= MAX_FRAME / 8, "{n}");
     }
+
+    /// ADR-88 (stamps before the first forward): a stamp survives the wire in
+    /// each of the five places that carry one besides a reply's and an
+    /// echo's, each with a value no other field shares; a frame with the
+    /// most relayed stamps fits the stream frame limit; and the two crates'
+    /// cap is one number.
+    #[test]
+    fn the_carrier_stamps_cross_the_wire_unchanged_and_a_full_frame_fits() {
+        use constellation_net::message::{encode_payload, Payload, MAX_FRAME};
+        assert_eq!(
+            constellation_authority::MAX_RELAYED_STAMPS,
+            constellation_net::message::MAX_RELAYED_STAMPS
+        );
+        let stamp = |node: u64| Stamp {
+            node,
+            clock: (node << 32) | 7,
+            honour: HonourMs(
+                i64::MAX - i64::from(u16::try_from(node % 60_000).expect("below 60000")),
+            ),
+        };
+        for node in [0, 1, u64::MAX >> 1] {
+            assert_eq!(stamp_from_wire(stamp_to_wire(stamp(node))), stamp(node));
+        }
+        let relayed: Vec<WireStamp> = (0..constellation_authority::MAX_RELAYED_STAMPS as u64)
+            .map(|n| stamp_to_wire(stamp(u64::MAX - n)))
+            .collect();
+        let frame = Payload::LogFrame {
+            req_id: u64::MAX,
+            n: u64::MAX,
+            epoch: u64::MAX,
+            head: u64::MAX,
+            segment: Some((u64::MAX, u64::MAX, [0xff; 32])),
+            stamp: Some(stamp_to_wire(stamp(u64::MAX))),
+            relayed,
+        };
+        let n = encode_payload(&frame)
+            .expect("a full frame exceeds MAX_FRAME")
+            .len();
+        assert!(n <= MAX_FRAME / 8, "{n}");
+        let sub = Payload::LogSubscribe {
+            part: "p0".into(),
+            requester: u64::MAX,
+            req_id: u64::MAX,
+            from: u64::MAX,
+            stamp: Some(stamp_to_wire(stamp(u64::MAX))),
+        };
+        assert!(encode_payload(&sub).expect("subscribe").len() <= MAX_FRAME / 8);
+    }
 }

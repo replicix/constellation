@@ -5240,6 +5240,18 @@ impl Core {
             .minus(self.dl_t().base.margin))
     }
 
+    /// The simulation's audit of a bound forward (`Core::track_echo_bounds`).
+    fn note_echo_bound(&mut self, rid: Rid, from: NodeId, run_by: HonourMs, now: Now) {
+        if self.track_echo_bounds {
+            self.echo_bounds.push(super::EchoBound {
+                rid,
+                from,
+                run_by,
+                at: now.honour,
+            });
+        }
+    }
+
     /// ADR-76: answers `Stale` to a peer's forward this node does not run;
     /// parks and journals nothing.
     pub(crate) fn send_stale(
@@ -5362,11 +5374,15 @@ impl Core {
                     self.send_stale(from, req, gen, StaleWhy::Expired, out);
                     return EchoGate::Refused;
                 }
+                self.note_echo_bound(rid, from, run_by, now);
                 return EchoGate::Bound(run_by);
             }
         }
         let why = match self.echo_run_by(now, fence.echo) {
-            Ok(run_by) if now.honour < run_by => return EchoGate::Bound(run_by),
+            Ok(run_by) if now.honour < run_by => {
+                self.note_echo_bound(rid, from, run_by, now);
+                return EchoGate::Bound(run_by);
+            }
             Ok(_) => {
                 self.stats.echo_expired += 1;
                 StaleWhy::Expired
@@ -8564,6 +8580,7 @@ impl Core {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
     }
@@ -8782,6 +8799,7 @@ impl Core {
                     leaving,
                     leaving_barriers,
                     released,
+                    stamp: None,
                 },
             });
         }
@@ -9325,6 +9343,7 @@ impl Core {
                         .map_or(i64::MIN, |(_, at)| at)
                 },
                 first: ungranted,
+                stamp: None,
             },
         });
         // The stream step that sends the early resend (`deleg_expire_inflight`)
@@ -11802,6 +11821,7 @@ impl Core {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: Some(note),
+                stamp: None,
             },
         });
     }
@@ -18521,6 +18541,7 @@ impl Core {
                     leaving,
                     ..Default::default()
                 }),
+                stamp: None,
             },
         });
     }

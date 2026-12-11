@@ -6426,6 +6426,7 @@ impl Core {
                     acked,
                     sealed,
                     fresh,
+                    stamp: None,
                 },
             });
         };

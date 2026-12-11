@@ -1284,7 +1284,7 @@ pub struct Driver {
     lease_probe_replies: HashMap<OpId, oneshot::Sender<constellation_authority::ProbedLease>>,
     /// Plan 30 §M9: the holder's `BackupAppend` requests this node is
     /// answering, by the core's op id.
-    backup_replies: HashMap<OpId, oneshot::Sender<(u64, bool, bool)>>,
+    backup_replies: HashMap<OpId, oneshot::Sender<crate::sync::BackupAppendReply>>,
     controls: HashMap<OpId, ControlReply>,
     /// ADR-87: the barriers whose callers may stop waiting: the core's
     /// `BarrierWait`s are dropped when their reply is closed
@@ -4128,6 +4128,7 @@ impl Driver {
                 leaving,
                 leaving_barriers,
                 released,
+                stamp,
             } => Some(Internal::Event(Event::Peer {
                 from,
                 msg: PeerMsg::DelegateStream {
@@ -4138,6 +4139,7 @@ impl Driver {
                     leaving,
                     leaving_barriers,
                     released,
+                    stamp,
                 },
             })),
             SyncRequest::PeerDelegateStreamAck {
@@ -4185,6 +4187,7 @@ impl Driver {
                 stream_head,
                 stream_head_at,
                 first,
+                stamp,
             } => Some(Internal::Event(Event::Peer {
                 from,
                 msg: PeerMsg::DelegRenew {
@@ -4195,6 +4198,7 @@ impl Driver {
                     stream_head,
                     stream_head_at,
                     first,
+                    stamp,
                 },
             })),
             SyncRequest::PeerDelegRenewOffCore {
@@ -4679,6 +4683,7 @@ impl Driver {
                 from,
                 sink,
                 queued_bytes,
+                stamp,
             } => {
                 let req = OpId(req);
                 // A newer subscription from the same node replaces the
@@ -4693,7 +4698,7 @@ impl Driver {
                 );
                 Some(Internal::Event(Event::Peer {
                     from: requester,
-                    msg: PeerMsg::LogSubscribe { req, from },
+                    msg: PeerMsg::LogSubscribe { req, from, stamp },
                 }))
             }
             SyncRequest::ClaimOffer { epoch } => {
@@ -5905,6 +5910,7 @@ impl Driver {
                 leaving,
                 leaving_barriers,
                 released,
+                stamp,
             } => {
                 let payload = Payload::DelegateStream {
                     from: self.node_id,
@@ -5917,6 +5923,7 @@ impl Driver {
                     released: released
                         .map(|n| postcard::to_allocvec(&n).unwrap_or_default())
                         .unwrap_or_default(),
+                    stamp: stamp.map(crate::echo_wire::stamp_to_wire),
                 };
                 self.one_way_reported(to, req, payload);
             }
@@ -5928,6 +5935,7 @@ impl Driver {
                 stream_head,
                 stream_head_at,
                 first,
+                stamp,
             } => {
                 // Dispatched: the lane's next renewal is a period from
                 // here, not from when the core decided on this one (a
@@ -5946,6 +5954,7 @@ impl Driver {
                     stream_head,
                     stream_head_at,
                     first,
+                    stamp: stamp.map(crate::echo_wire::stamp_to_wire),
                 };
                 self.one_way_reported(to, req, payload);
             }
@@ -6488,6 +6497,8 @@ impl Driver {
                 epoch,
                 head,
                 segment,
+                stamp,
+                relayed,
             } => {
                 let seq = segment.as_ref().map(|(seq, _)| *seq);
                 let bytes = segment.as_ref().map(|(_, p)| p.len() as u64).unwrap_or(0);
@@ -6499,6 +6510,11 @@ impl Driver {
                         epoch,
                         head,
                         segment,
+                        stamp: stamp.map(crate::echo_wire::stamp_to_wire),
+                        relayed: relayed
+                            .into_iter()
+                            .map(crate::echo_wire::stamp_to_wire)
+                            .collect(),
                     },
                     bytes,
                     seq,
@@ -6519,11 +6535,12 @@ impl Driver {
                 acked,
                 sealed,
                 fresh,
+                stamp,
             } => {
                 let _ = epoch;
                 tracing::trace!(target: "constellation::fwd", req = req.0, "append reply sent");
                 if let Some(tx) = self.backup_replies.remove(&req) {
-                    let _ = tx.send((acked, sealed, fresh));
+                    let _ = tx.send((acked, sealed, fresh, stamp));
                 }
             }
             PeerMsg::BackupAppend {
@@ -6604,6 +6621,7 @@ impl Driver {
                             acked,
                             sealed,
                             fresh,
+                            stamp,
                         })) if req_id == req.0 => {
                             let _ = tx.send(Internal::Event(Event::Peer {
                                 from: to,
@@ -6613,6 +6631,7 @@ impl Driver {
                                     acked,
                                     sealed,
                                     fresh,
+                                    stamp: stamp.map(crate::echo_wire::stamp_from_wire),
                                 },
                             }));
                         }
@@ -6842,7 +6861,9 @@ impl Driver {
                     }
                 });
             }
-            PeerMsg::LogSubscribe { req, from } => self.spawn_subscription(to, req, from),
+            PeerMsg::LogSubscribe { req, from, stamp } => {
+                self.spawn_subscription(to, req, from, stamp)
+            }
             PeerMsg::LogUnsubscribe { req } => {
                 // Dropping our end of the stream is the unsubscription:
                 // the holder's writer fails and its driver drops us.
@@ -7054,13 +7075,20 @@ impl Driver {
     /// Plan 30 §M7, subscriber side: open the stream and turn what it
     /// carries into core events; its end (without the holder's `End`) is
     /// the subscription's `PeerFailed`.
-    fn spawn_subscription(&mut self, to: NodeId, req: OpId, from: u64) {
+    fn spawn_subscription(
+        &mut self,
+        to: NodeId,
+        req: OpId,
+        from: u64,
+        stamp: Option<constellation_authority::Stamp>,
+    ) {
         self.subscriptions.retain(|_, h| !h.is_finished());
         let tx = self.int_tx.clone();
         let permits = self.log_permits.clone();
         let peers = self.deps.peers.clone();
+        let stamp = stamp.map(crate::echo_wire::stamp_to_wire);
         let handle = tokio::spawn(async move {
-            let mut rx = match peers.subscribe_log(to, req.0, from).await {
+            let mut rx = match peers.subscribe_log(to, req.0, from, stamp).await {
                 Ok(rx) => rx,
                 Err(error) => {
                     tracing::debug!(
@@ -7092,6 +7120,8 @@ impl Driver {
                         epoch,
                         head,
                         segment,
+                        stamp,
+                        relayed,
                     } => {
                         if let Some((seq, bytes)) = &segment {
                             tracing::debug!(
@@ -7109,6 +7139,11 @@ impl Driver {
                             epoch,
                             head,
                             segment,
+                            stamp: stamp.map(crate::echo_wire::stamp_from_wire),
+                            relayed: relayed
+                                .into_iter()
+                                .map(crate::echo_wire::stamp_from_wire)
+                                .collect(),
                         }
                     }
                     LogEvent::End { refused } => {

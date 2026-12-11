@@ -245,6 +245,29 @@ impl Core {
         }
     }
 
+    /// ADR-88 (stamps before the first forward): how long after it heard a
+    /// stamp from another node this node still relays it in a frame. A
+    /// relayed stamp reaches the requester later than it was minted, by the
+    /// time the root held it, and that time is budget the forward loses
+    /// (its `run_by` is earlier by it); a stamp held longer is left out.
+    ///
+    /// - at least one heartbeat and a quarter more (the frame timer's own
+    ///   slack): a stamp heard just after a frame is in the next one, so a
+    ///   subscriber that stays subscribed gets every stamp once, however
+    ///   idle the root is;
+    /// - at most half a settle window: the loss must leave the forward part
+    ///   of its window (`w - m` less the loss) to be judged and run in.
+    ///
+    /// A delegate renews every `ttl/2` (`ttl/4` with lock grants), so a
+    /// subscriber that joins between two renewals waits for the next one
+    /// (residual, counted as a challenge).
+    pub(crate) fn relay_cap_ms(&self) -> i64 {
+        let every = i64::try_from(self.stream_heartbeat_every()).unwrap_or(i64::MAX);
+        let slack = every / 4;
+        let window_half = self.settle_window_ms() / 2;
+        every.saturating_add(slack).min(window_half)
+    }
+
     // ---- holder side ----
 
     /// The holder's cursor passed `seq` (shipped it, landed its marker,
@@ -310,6 +333,8 @@ impl Core {
                 epoch,
                 head,
                 segment,
+                stamp: None,
+                relayed: Vec::new(),
             },
         });
     }
@@ -484,7 +509,11 @@ impl Core {
         );
         out.push(Action::Send {
             to: holder,
-            msg: PeerMsg::LogSubscribe { req, from },
+            msg: PeerMsg::LogSubscribe {
+                req,
+                from,
+                stamp: None,
+            },
         });
         if self.stream.watchdog_timer.is_none() {
             let id = self.set_timer_wait(

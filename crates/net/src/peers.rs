@@ -770,6 +770,7 @@ impl Peers {
         node_id: u64,
         req_id: u64,
         from: u64,
+        stamp: Option<crate::message::WireStamp>,
     ) -> Result<tokio::sync::mpsc::Receiver<crate::endpoint::LogEvent>> {
         let inner = self
             .inner
@@ -787,6 +788,7 @@ impl Peers {
             requester: inner.node_id,
             req_id,
             from,
+            stamp,
         };
         let id = addr.id;
         let result = inner.p2p.open_log_stream(addr, &payload).await;
@@ -2089,9 +2091,18 @@ async fn handle_stream<S: PeerService>(
                 requester,
                 req_id,
                 from,
+                stamp,
                 ..
             } => {
-                serve_log_stream(inner, service, hex, requester, req_id, from, &mut send).await?;
+                serve_log_stream(
+                    inner,
+                    service,
+                    hex,
+                    (requester, req_id, from),
+                    stamp,
+                    &mut send,
+                )
+                .await?;
                 let _ = send.finish();
                 return Ok(None);
             }
@@ -2193,6 +2204,7 @@ async fn handle_stream<S: PeerService>(
                 leaving,
                 leaving_barriers,
                 released,
+                stamp,
             } => {
                 service.delegate_stream(
                     from,
@@ -2203,6 +2215,7 @@ async fn handle_stream<S: PeerService>(
                     leaving,
                     leaving_barriers,
                     released,
+                    stamp,
                 );
                 Some(Payload::Ok { req_id })
             }
@@ -2243,6 +2256,7 @@ async fn handle_stream<S: PeerService>(
                 stream_head,
                 stream_head_at,
                 first,
+                stamp,
             } => Some(
                 service
                     .deleg_renew(
@@ -2254,6 +2268,7 @@ async fn handle_stream<S: PeerService>(
                         stream_head,
                         stream_head_at,
                         first,
+                        stamp,
                     )
                     .await
                     .unwrap_or(Payload::Ok { req_id }),
@@ -2764,14 +2779,13 @@ async fn serve_log_stream<S: PeerService>(
     inner: &Inner,
     service: &S,
     hex: &str,
-    requester: u64,
-    req_id: u64,
-    from: u64,
+    (requester, req_id, from): (u64, u64, u64),
+    stamp: Option<crate::message::WireStamp>,
     send: &mut iroh::endpoint::SendStream,
 ) -> Result<()> {
     use crate::endpoint::{LogEvent, LOG_FRAME_WRITE_TIMEOUT};
     use tokio::io::AsyncWriteExt;
-    let Some(mut rx) = service.log_subscribe(requester, req_id, from) else {
+    let Some(mut rx) = service.log_subscribe(requester, req_id, from, stamp) else {
         write_payload(
             send,
             &Payload::LogEnd {
@@ -2789,6 +2803,8 @@ async fn serve_log_stream<S: PeerService>(
                 epoch,
                 head,
                 segment,
+                stamp,
+                relayed,
             } => {
                 let (meta, body) = match segment {
                     Some((seq, bytes)) => {
@@ -2804,6 +2820,8 @@ async fn serve_log_stream<S: PeerService>(
                         epoch,
                         head,
                         segment: meta,
+                        stamp,
+                        relayed,
                     },
                     body,
                 )
@@ -2913,6 +2931,7 @@ mod tests {
             requester: u64,
             req_id: u64,
             from: u64,
+            _stamp: Option<crate::message::WireStamp>,
         ) -> Option<tokio::sync::mpsc::Receiver<crate::endpoint::LogEvent>> {
             use crate::endpoint::LogEvent;
             self.log_subs
@@ -2935,12 +2954,16 @@ mod tests {
                         epoch: 4,
                         head: 9,
                         segment: None,
+                        stamp: None,
+                        relayed: Vec::new(),
                     },
                     LogEvent::Frame {
                         n: 1,
                         epoch: 4,
                         head: 10,
                         segment: Some((10, big)),
+                        stamp: None,
+                        relayed: Vec::new(),
                     },
                     LogEvent::End { refused: false },
                 ] {
@@ -3157,7 +3180,7 @@ mod tests {
     async fn a_log_stream_crosses_quic_in_order() {
         use crate::endpoint::LogEvent;
         let (_holder, asker, service) = pair(true).await;
-        let mut rx = asker.subscribe_log(1, 42, 9).await.unwrap();
+        let mut rx = asker.subscribe_log(1, 42, 9, None).await.unwrap();
         let mut got = Vec::new();
         while let Some(event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -3192,7 +3215,7 @@ mod tests {
     async fn a_refused_log_stream_says_so() {
         use crate::endpoint::LogEvent;
         let (_holder, asker, _service) = pair(false).await;
-        let mut rx = asker.subscribe_log(1, 1, 1).await.unwrap();
+        let mut rx = asker.subscribe_log(1, 1, 1, None).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("no answer");
@@ -3749,12 +3772,14 @@ mod tests {
         service
             .live_log
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut log = asker.subscribe_log(1, 77, 0).await.unwrap();
+        let mut log = asker.subscribe_log(1, 77, 0, None).await.unwrap();
         let frame = |n| crate::endpoint::LogEvent::Frame {
             n,
             epoch: 4,
             head: n,
             segment: None,
+            stamp: None,
+            relayed: Vec::new(),
         };
         let feed = loop {
             if let Some(tx) = service.log_feed.lock().unwrap().clone() {
@@ -4503,6 +4528,11 @@ mod tests {
                 requester: 2,
                 req_id: 1,
                 from: 0,
+                stamp: Some(crate::message::WireStamp {
+                    node: 2,
+                    clock: 3,
+                    honour: 4,
+                }),
             },
             Payload::BackupAppend {
                 holder: 2,

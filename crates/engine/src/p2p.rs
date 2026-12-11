@@ -128,6 +128,7 @@ impl constellation_net::PeerService for P2pBridge {
         requester: u64,
         req_id: u64,
         from: u64,
+        stamp: Option<constellation_net::WireStamp>,
     ) -> Option<tokio::sync::mpsc::Receiver<constellation_net::LogEvent>> {
         // The driver queues into `sink` (bounded in frames and in bytes)
         // and never waits; this relay hands frames to the stream writer
@@ -143,6 +144,7 @@ impl constellation_net::PeerService for P2pBridge {
                 from,
                 sink,
                 queued_bytes: queued_bytes.clone(),
+                stamp: stamp.map(crate::echo_wire::stamp_from_wire),
             })
             .ok()?;
         tokio::spawn(async move {
@@ -736,6 +738,7 @@ impl constellation_net::PeerService for P2pBridge {
         leaving: Vec<u8>,
         leaving_barriers: Vec<u8>,
         released: Vec<u8>,
+        stamp: Option<constellation_net::WireStamp>,
     ) {
         if crate::fault::p2p_denied(from) {
             return;
@@ -772,6 +775,7 @@ impl constellation_net::PeerService for P2pBridge {
             leaving,
             leaving_barriers,
             released,
+            stamp: stamp.map(crate::echo_wire::stamp_from_wire),
         });
     }
 
@@ -813,6 +817,7 @@ impl constellation_net::PeerService for P2pBridge {
         stream_head: u64,
         stream_head_at: i64,
         first: bool,
+        stamp: Option<constellation_net::WireStamp>,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Option<constellation_net::Payload>> + Send + '_>,
     > {
@@ -828,6 +833,7 @@ impl constellation_net::PeerService for P2pBridge {
             stream_head,
             stream_head_at,
             first,
+            stamp: stamp.map(crate::echo_wire::stamp_from_wire),
         });
         Box::pin(self.root_answer_off_core(from, req_id, gen, round))
     }
@@ -1046,6 +1052,7 @@ impl constellation_net::PeerService for P2pBridge {
                 acked: 0,
                 sealed: true,
                 fresh: false,
+                stamp: None,
             };
             if crate::fault::p2p_denied(holder) {
                 // Fault injection: the link is cut; no answer.
@@ -1085,12 +1092,13 @@ impl constellation_net::PeerService for P2pBridge {
                 return refuse;
             }
             let out = match receive.await {
-                Ok((acked, sealed, fresh)) => constellation_net::Payload::BackupAck {
+                Ok((acked, sealed, fresh, stamp)) => constellation_net::Payload::BackupAck {
                     req_id,
                     epoch,
                     acked,
                     sealed,
                     fresh,
+                    stamp: stamp.map(crate::echo_wire::stamp_to_wire),
                 },
                 Err(_) => refuse,
             };

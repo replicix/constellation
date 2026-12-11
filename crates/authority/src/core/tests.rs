@@ -676,6 +676,7 @@ fn deliver_stream(
             leaving: Vec::new(),
             leaving_barriers: Vec::new(),
             released,
+            stamp: None,
         },
     })
 }
@@ -10336,14 +10337,18 @@ fn stream_pair() -> (Harness, Harness, OpId) {
         lapses: 0,
     });
     let sent = sends(&out);
-    let [(1, PeerMsg::LogSubscribe { req, from })] = sent.as_slice() else {
+    let [(1, PeerMsg::LogSubscribe { req, from, .. })] = sent.as_slice() else {
         panic!("expected one subscription to node 1: {sent:?}")
     };
     assert_eq!(*from, 1, "subscribes from its next sequence");
     let req = *req;
     let served = holder.step(Event::Peer {
         from: 2,
-        msg: PeerMsg::LogSubscribe { req, from: 1 },
+        msg: PeerMsg::LogSubscribe {
+            req,
+            from: 1,
+            stamp: None,
+        },
     });
     let frames = sends(&served);
     let [(
@@ -10445,6 +10450,8 @@ fn a_streamed_segment_is_applied_through_the_tail_path() {
         epoch: 1,
         head: 1,
         segment: Some((1, payload)),
+        stamp: None,
+        relayed: Vec::new(),
     };
     sub.step(Event::Peer {
         from: 1,
@@ -10511,6 +10518,8 @@ fn segment_frame(req: OpId, n: u64, seq: Seq, payload: Vec<u8>) -> PeerMsg {
         epoch: 1,
         head: seq,
         segment: Some((seq, payload)),
+        stamp: None,
+        relayed: Vec::new(),
     }
 }
 
@@ -10723,6 +10732,8 @@ fn a_settle_is_woken_at_the_cut_while_its_node_reads_the_lease() {
             epoch: 1,
             head: 1,
             segment: None,
+            stamp: None,
+            relayed: Vec::new(),
         },
     });
     // The acquisition's lease read is out.
@@ -11034,6 +11045,7 @@ fn stream_ahead_gives_a_pending_manifest_only_to_its_forwarder() {
         msg: PeerMsg::LogSubscribe {
             req: OpId(77),
             from: 1,
+            stamp: None,
         },
     });
     assert!(!sends(&served).is_empty());
@@ -11107,6 +11119,8 @@ fn a_frame_gap_breaks_the_stream() {
             epoch: 1,
             head: 3,
             segment: None,
+            stamp: None,
+            relayed: Vec::new(),
         },
     });
     assert_eq!(sub.core.stats.stream_gaps, 1);
@@ -11133,6 +11147,8 @@ fn a_segment_ahead_of_the_cursor_waits_for_it() {
             epoch: 1,
             head: 2,
             segment: Some((2, p2)),
+            stamp: None,
+            relayed: Vec::new(),
         },
     });
     assert_eq!(Replica::applied_seq(&sub.meta).unwrap(), 0);
@@ -11149,6 +11165,8 @@ fn a_segment_ahead_of_the_cursor_waits_for_it() {
             epoch: 1,
             head: 2,
             segment: Some((1, p1)),
+            stamp: None,
+            relayed: Vec::new(),
         },
     });
     assert_eq!(Replica::applied_seq(&sub.meta).unwrap(), 2);
@@ -11214,6 +11232,8 @@ fn a_caught_up_stream_skips_the_tail_until_the_backstop() {
             epoch: 1,
             head: 0,
             segment: None,
+            stamp: None,
+            relayed: Vec::new(),
         },
     });
     let out = run_round(&mut sub);
@@ -11480,6 +11500,7 @@ fn serving_follows_the_lease() {
         msg: PeerMsg::LogSubscribe {
             req: OpId(9),
             from: 1,
+            stamp: None,
         },
     });
     assert!(sends(&out)
@@ -13837,6 +13858,7 @@ mod cto {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert_eq!(
@@ -13879,6 +13901,7 @@ mod cto {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert!(
@@ -13913,6 +13936,7 @@ mod cto {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert_eq!(deleg_renewed_ttl(&out, 3, gen), None, "{out:?}");
@@ -14269,6 +14293,7 @@ mod cto {
                 stream_head: 0,
                 stream_head_at: 0,
                 first,
+                stamp: None,
             },
         }
     }
@@ -16641,6 +16666,7 @@ mod pipelined_appends {
                 acked,
                 sealed: false,
                 fresh: false,
+                stamp: None,
             },
         })
     }
@@ -23336,6 +23362,7 @@ mod locks {
                     stream_head: 0,
                     stream_head_at: 0,
                     first: false,
+                    stamp: None,
                 },
             });
             (h, dir, f)
@@ -23373,6 +23400,7 @@ mod locks {
                     leaving,
                     leaving_barriers: Vec::new(),
                     released: None,
+                    stamp: None,
                 },
             });
             assert!(
@@ -23747,6 +23775,7 @@ mod locks {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         // The delegate's unlink row is applied (from its backup, say),
@@ -23770,6 +23799,7 @@ mod locks {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
         h.core.lock_on_generation_outwaited(h.clk(), dir);
@@ -27243,6 +27273,7 @@ mod locks {
                 stream_head: head,
                 stream_head_at: at,
                 first: false,
+                stamp: None,
             },
         })
     }
@@ -28398,6 +28429,7 @@ mod locks {
                 leaving: Vec::new(),
                 leaving_barriers: vec![(f, at)],
                 released: None,
+                stamp: None,
             },
         });
         let out = request(&mut r, 4, 9, f, X, false);
@@ -44634,6 +44666,7 @@ fn a_candidate_that_sealed_the_epoch_is_not_reinvited() {
                         acked: 0,
                         sealed: true,
                         fresh: false,
+                        stamp: None,
                     },
                 });
             }
@@ -46022,6 +46055,7 @@ fn deleg_renew_from(from: NodeId, req: u64) -> Event {
             stream_head: 0,
             stream_head_at: 0,
             first: false,
+            stamp: None,
         },
     }
 }
@@ -46084,6 +46118,7 @@ fn a_delegate_stream_to_a_restarted_root_readopts_its_own_lease() {
             leaving: Vec::new(),
             leaving_barriers: Vec::new(),
             released: None,
+            stamp: None,
         },
     };
     let refused = |out: &[Action]| {
@@ -50429,6 +50464,7 @@ fn a_root_seals_a_delegate_only_on_real_silence() {
             stream_head: 0,
             stream_head_at: 0,
             first: false,
+            stamp: None,
         },
     });
     let sub = h.meta.allocate_ino(dir).unwrap();
@@ -50455,6 +50491,7 @@ fn a_root_seals_a_delegate_only_on_real_silence() {
             leaving: Vec::new(),
             leaving_barriers: Vec::new(),
             released: None,
+            stamp: None,
         },
     };
     // Fire every delegation expiry that is due; whether one sealed.
@@ -51340,6 +51377,7 @@ fn root_with_delegate_backed_by(backup: NodeId) -> Harness {
             stream_head: 0,
             stream_head_at: 0,
             first: false,
+            stamp: None,
         },
     });
     h
@@ -51382,6 +51420,7 @@ fn an_off_core_renewal_never_changes_the_roots_backup_of_a_delegate() {
             stream_head: 0,
             stream_head_at: 0,
             first: false,
+            stamp: None,
         },
     });
     assert_eq!(h.core.dl.gens[&7].group.backup(), None);
@@ -55714,6 +55753,7 @@ mod stream_end {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
         assert_eq!(
@@ -55794,6 +55834,7 @@ mod stream_end {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
         assert_eq!(
@@ -58043,6 +58084,7 @@ mod deleg_group {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         // The root's own client op, in flight to the delegate: its outcome
@@ -58097,6 +58139,7 @@ mod deleg_group {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
         assert!(
@@ -58189,6 +58232,7 @@ mod deleg_group {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         let rid = h.rid(1);
@@ -58243,6 +58287,7 @@ mod deleg_group {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
         assert!(h.core.holder_append_uncommitted(7, 1, &h.meta));
@@ -58264,6 +58309,7 @@ mod deleg_group {
                 acked: tip,
                 sealed: false,
                 fresh: false,
+                stamp: None,
             },
         });
         assert!(!h.core.holder_append_uncommitted(7, 1, &h.meta));
@@ -58344,6 +58390,7 @@ mod deleg_group {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         let rid = rid_of(3, 1);
@@ -58374,6 +58421,7 @@ mod deleg_group {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         })
     }
@@ -58437,6 +58485,7 @@ mod deleg_group {
                 acked: tip,
                 sealed: false,
                 fresh: false,
+                stamp: None,
             },
         });
         assert_eq!(
@@ -58533,6 +58582,7 @@ mod deleg_group {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         })
     }
@@ -58597,6 +58647,7 @@ mod deleg_group {
                     acked: tip,
                     sealed: false,
                     fresh: false,
+                    stamp: None,
                 },
             });
             record_sent(h, &out, sent);
@@ -58938,6 +58989,7 @@ mod deleg_group {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         let out = forward_create(&mut d, dir, 1, 500);
@@ -58988,6 +59040,7 @@ mod deleg_group {
                 acked: tip,
                 sealed: false,
                 fresh: false,
+                stamp: None,
             },
         })
     }
@@ -59217,6 +59270,7 @@ mod deleg_group {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         let out = forward_create(&mut d, dir, 1, 500);
@@ -59868,6 +59922,7 @@ mod deleg_group {
                     stream_head: 0,
                     stream_head_at: 0,
                     first: false,
+                    stamp: None,
                 },
             });
         };
@@ -60176,6 +60231,7 @@ mod c1_counted {
                 acked,
                 sealed: false,
                 fresh,
+                stamp: None,
             },
         })
     }
@@ -60857,6 +60913,7 @@ mod deleg_windows_tests {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         })
     }
@@ -61258,6 +61315,7 @@ mod deleg_windows_tests {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert_eq!(h.core.dl.gens[&8].group.backup(), Some(5));
@@ -61336,6 +61394,7 @@ mod deleg_windows_tests {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert!(h.core.take_drained_rows().is_empty());
@@ -61622,6 +61681,7 @@ mod deleg_windows_tests {
                     stream_head: head,
                     stream_head_at: 0,
                     first: false,
+                    stamp: None,
                 },
             })
         };
@@ -62219,6 +62279,7 @@ mod deleg_windows_tests {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert_eq!(h.core.dl.gens[&7].group.backup(), Some(5));
@@ -69602,6 +69663,7 @@ mod c2g_settle {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         });
         assert_eq!(h.core.dl.gens[&7].cursor, 1, "appended");
@@ -70400,6 +70462,7 @@ mod c2g_settle {
                 leaving: Vec::new(),
                 leaving_barriers: Vec::new(),
                 released: None,
+                stamp: None,
             },
         }
     }
@@ -70433,6 +70496,7 @@ mod c2g_settle {
                 stream_head: 0,
                 stream_head_at: 0,
                 first,
+                stamp: None,
             },
         }
     }
@@ -77734,6 +77798,7 @@ mod hold_ack {
             msg: PeerMsg::LogSubscribe {
                 req: OpId(77),
                 from: 1,
+                stamp: None,
             },
         });
         assert!(!sends(&served).is_empty(), "node 3 subscribed");
@@ -77775,6 +77840,7 @@ mod hold_ack {
             msg: PeerMsg::LogSubscribe {
                 req: OpId(77),
                 from: 1,
+                stamp: None,
             },
         });
         assert!(!sends(&served).is_empty(), "node 3 subscribed");
@@ -83919,6 +83985,7 @@ mod step9_one_stream_per_node {
                     stream_head: 0,
                     stream_head_at: 0,
                     first: false,
+                    stamp: None,
                 },
             })
         };
@@ -85376,6 +85443,7 @@ mod step9_one_stream_per_node {
                     leaving,
                     ..Default::default()
                 }),
+                stamp: None,
             },
         }
     }
@@ -89011,6 +89079,7 @@ mod step4_sticky {
                     stream_head: 0,
                     stream_head_at: 0,
                     first: false,
+                    stamp: None,
                 },
             })
         };
@@ -92395,6 +92464,7 @@ mod step5_sticky_release {
                 stream_head: 0,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         let refusal = sends(&out).into_iter().find_map(|(to, m)| match m {
@@ -94680,6 +94750,7 @@ mod step14_release_seal {
                 stream_head: 5,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         for k in h.core.dl.gens.get_mut(&7).unwrap().dirs.values_mut() {
@@ -94760,6 +94831,7 @@ mod step14_release_seal {
                 stream_head: 5,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         for k in h.core.dl.gens.get_mut(&7).unwrap().dirs.values_mut() {
@@ -94816,6 +94888,7 @@ mod step14_release_seal {
                 stream_head: 2,
                 stream_head_at: 0,
                 first: false,
+                stamp: None,
             },
         });
         assert_eq!(h.core.dl.gens[&7].recall, RecallPhase::Sealing);
@@ -108609,6 +108682,7 @@ mod released_stream_end {
                     leaving: true,
                     ..Default::default()
                 }),
+                stamp: None,
             },
         };
         let refused = |out: &[Action]| {
@@ -112005,7 +112079,7 @@ mod echo_requester {
     fn only_a_stamp_the_sender_minted_replaces_the_stamp_held() {
         let (_h, d1) = designee();
         let mut r = requester(d1);
-        let held = |r: &Harness| r.core.echo_stamps.get(&3).map(|(s, at)| (*s, *at));
+        let held = |r: &Harness| r.core.echo_stamps.get(&3).map(|h| (h.stamp, h.heard));
         let s1 = stamp_of(3, 1, 5_000_000);
         r.step(reply_from(3, OpId(900), MutateOutcome::Busy, Some(s1)));
         let at1 = r.clk().wait;
@@ -112106,7 +112180,7 @@ mod echo_requester {
             Some(newest),
         ));
         assert!(requests_to(&out, 3).is_empty());
-        assert_eq!(r.core.echo_stamps[&3].0, newest);
+        assert_eq!(r.core.echo_stamps[&3].stamp, newest);
         assert_eq!(r.core.clients[&rid].attempts, 1);
     }
 
@@ -112135,5 +112209,806 @@ mod echo_requester {
         assert_eq!(r.core.clients[&rid].attempts, 1);
         assert_eq!(r.core.stats.echo_stale_expired, 1);
         assert_eq!(r.core.stats.echo_stale_resends, 0);
+    }
+
+    // ---- ADR-88: stamps before the first forward (a frame's own stamp, the
+    // stamps a root relays, the carriers a root hears) ----
+
+    fn frame_from(from: NodeId, n: u64, stamp: Option<Stamp>, relayed: Vec<Stamp>) -> Event {
+        frame_of(OpId(77), from, n, stamp, relayed)
+    }
+
+    fn frame_of(
+        req: OpId,
+        from: NodeId,
+        n: u64,
+        stamp: Option<Stamp>,
+        relayed: Vec<Stamp>,
+    ) -> Event {
+        Event::Peer {
+            from,
+            msg: PeerMsg::LogStream {
+                req,
+                n,
+                epoch: 1,
+                head: 0,
+                segment: None,
+                stamp,
+                relayed,
+            },
+        }
+    }
+
+    /// The peer directory of `sub` lists node 1, so its forwards go there
+    /// at once.
+    fn knows_node_1(sub: &mut Harness) {
+        sub.step(Event::Peers {
+            registry_complete: true,
+            links: vec![crate::event::PeerLink {
+                node: 1,
+                connected: true,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            }],
+            lapses: 0,
+        });
+    }
+
+    fn held(r: &Harness, node: NodeId) -> Option<(Stamp, WaitMs, StampOrigin)> {
+        r.core
+            .echo_stamps
+            .get(&node)
+            .map(|h| (h.stamp, h.heard, h.origin))
+    }
+
+    /// The `relayed` list of the frame `out` sends to `to`.
+    fn relayed_to(out: &[Action], to: NodeId) -> Vec<Stamp> {
+        sends(out)
+            .into_iter()
+            .find_map(|(t, m)| match m {
+                PeerMsg::LogStream { relayed, .. } if t == to => Some(relayed.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no frame to node {to}: {out:?}"))
+    }
+
+    fn carrier_renew(stamp: Option<Stamp>) -> PeerMsg {
+        PeerMsg::DelegRenew {
+            req: OpId(41),
+            gen: 7,
+            round: 0,
+            backup: None,
+            stream_head: 0,
+            stream_head_at: 0,
+            first: true,
+            stamp,
+        }
+    }
+
+    /// A holder root, node 1, serving node 3's subscription; returns it with
+    /// its heartbeat timer.
+    fn root_serving_3() -> (Harness, TimerId) {
+        let mut root = Harness::with(1, true);
+        root.hold(1, None);
+        let served = root.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LogSubscribe {
+                req: OpId(31),
+                from: 1,
+                stamp: None,
+            },
+        });
+        let hb = timers(&served, TimerKind::StreamHeartbeat)[0];
+        (root, hb)
+    }
+
+    /// T1: the holder puts its own stamp, read at the step, on every frame it
+    /// sends, and a subscriber that has heard a frame sends its first
+    /// forward to the holder with an echo of it (the wait since the frame
+    /// was handled): the holder binds it and challenges nothing. Fails if a
+    /// frame carries no stamp (every first forward is challenged).
+    #[test]
+    fn a_stream_frame_gives_the_root_stamp_before_the_first_forward() {
+        let (mut holder, mut sub, _req) = stream_pair();
+        knows_node_1(&mut sub);
+        let s = Stamp {
+            node: 1,
+            clock: holder.core.cfg.clock_id,
+            honour: holder.honour(),
+        };
+        let got = held(&sub, 1).expect("the opening frame's stamp was not kept");
+        assert_eq!(got.0, s, "the holder's own reading, at its step");
+        assert_eq!(got.1, sub.clk().wait);
+        assert_eq!(got.2, StampOrigin::Frame);
+        assert_eq!(sub.core.stats.echo_stamps_from_frames, 1);
+        sub.advance(40);
+        let rid = sub.rid(1);
+        let op = sub.create("f1");
+        let out = sub.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let w = sub.core.dl_t().settle_window;
+        let sent = requests_to(&out, 1);
+        assert_eq!(sent.len(), 1, "{out:?}");
+        assert_eq!(
+            sent[0].1,
+            Some(Echo {
+                stamp: s,
+                elapsed_ms: 40,
+                budget_ms: w
+            })
+        );
+        assert_eq!(sub.core.stats.echo_sent_without_stamp, 0);
+        // The holder binds it: nothing is challenged.
+        holder.echo_off();
+        holder.advance(40);
+        let forward = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| {
+                (to == 1 && matches!(m, PeerMsg::MutateRequest { settle: false, .. }))
+                    .then(|| m.clone())
+            })
+            .expect("the forward");
+        let answered = holder.step(Event::Peer {
+            from: 2,
+            msg: forward,
+        });
+        let faults = (
+            holder.core.stats.echo_challenged,
+            holder.core.stats.echo_stamp_invalid,
+            holder.core.stats.echo_elapsed_impossible,
+            holder.core.stats.echo_expired,
+        );
+        assert_eq!(faults, (0, 0, 0, 0), "{sent:?} {answered:?}");
+        assert!(
+            !sends(&answered).into_iter().any(|(_, m)| matches!(
+                m,
+                PeerMsg::MutateReply {
+                    outcome: MutateOutcome::Stale { .. },
+                    ..
+                }
+            )),
+            "{answered:?}"
+        );
+    }
+
+    /// A later frame's stamp is kept with its own receipt, never the first's
+    /// (the elapsed time counts from the frame that carried the reading);
+    /// the frame's own stamp follows the same-clock rule of replies: an
+    /// earlier reading does not replace a later one. Fails if the receipt
+    /// is an earlier frame's.
+    #[test]
+    fn a_later_frame_stamp_is_kept_with_its_own_receipt() {
+        let (_holder, mut sub, _req) = stream_pair();
+        knows_node_1(&mut sub);
+        let first = held(&sub, 1).expect("first").0;
+        sub.advance(400);
+        let s2 = Stamp {
+            honour: HonourMs(first.honour.0 + 400),
+            ..first
+        };
+        sub.step(frame_from(1, 1, Some(s2), Vec::new()));
+        assert_eq!(
+            held(&sub, 1).map(|h| (h.0, h.1)),
+            Some((s2, sub.clk().wait))
+        );
+        sub.advance(30);
+        let (rid, out) = {
+            let rid = sub.rid(1);
+            let op = sub.create("f1");
+            let out = sub.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            (rid, out)
+        };
+        let sent = requests_to(&out, 1);
+        assert_eq!(
+            sent.first()
+                .and_then(|s| s.1)
+                .map(|e| (e.stamp, e.elapsed_ms)),
+            Some((s2, 30)),
+            "{rid:?} {out:?}"
+        );
+        // A reordered, earlier reading of the same clock is not kept.
+        sub.step(frame_from(
+            1,
+            2,
+            Some(Stamp {
+                honour: HonourMs(first.honour.0 + 10),
+                ..first
+            }),
+            Vec::new(),
+        ));
+        assert_eq!(held(&sub, 1).map(|h| h.0), Some(s2));
+    }
+
+    /// The stamp of a frame dropped for its order (a gap breaks the stream),
+    /// or for a subscription this node does not have, was really received
+    /// and is kept. Fails if the stamp is noted after the frame is judged.
+    #[test]
+    fn a_frame_dropped_for_order_or_subscription_still_gives_its_stamp() {
+        let (_holder, mut sub, req) = stream_pair();
+        let first = held(&sub, 1).expect("first").0;
+        let late = Stamp {
+            honour: HonourMs(first.honour.0 + 900),
+            ..first
+        };
+        sub.advance(900);
+        sub.step(frame_of(req, 1, 9, Some(late), Vec::new()));
+        assert_eq!(sub.core.stats.stream_gaps, 1, "the frame was out of order");
+        assert_eq!(held(&sub, 1).map(|h| h.0), Some(late));
+        // No subscription any more (the gap dropped it): a frame of another
+        // request is judged by nothing, and still gives its stamp.
+        let later = Stamp {
+            honour: HonourMs(first.honour.0 + 1_000),
+            ..first
+        };
+        sub.advance(100);
+        sub.step(frame_from(1, 0, Some(later), Vec::new()));
+        assert_eq!(
+            held(&sub, 1).map(|h| (h.0, h.1)),
+            Some((later, sub.clk().wait))
+        );
+    }
+
+    /// A subscriber's `LogSubscribe` carries its own stamp (the root relays
+    /// it before the node is a delegate or a backup). Fails if it carries
+    /// none.
+    #[test]
+    fn a_subscription_carries_the_subscribers_stamp() {
+        let mut sub = Harness::with(2, true);
+        sub.core.lease.cached_holder = Some(1);
+        let out = sub.step(Event::Peers {
+            registry_complete: true,
+            links: Vec::new(),
+            lapses: 0,
+        });
+        let sent = sends(&out);
+        let [(1, PeerMsg::LogSubscribe { stamp, .. })] = sent.as_slice() else {
+            panic!("expected one subscription to node 1: {sent:?}")
+        };
+        assert_eq!(
+            *stamp,
+            Some(Stamp {
+                node: 2,
+                clock: sub.core.cfg.clock_id,
+                honour: sub.honour(),
+            })
+        );
+    }
+
+    /// T2: the delegate's stamp, relayed by the root in a frame, is kept and
+    /// binds the first forward to the delegate: the delegate runs it
+    /// without a challenge. The relaying node is not the minter. Fails if a
+    /// relayed stamp is not kept.
+    #[test]
+    fn a_delegate_stamp_relayed_by_the_root_binds_the_first_forward_to_it() {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        super::route_fence_executor::root_renews(&mut h);
+        let mut r = requester(d1);
+        let s3 = Stamp {
+            node: 3,
+            clock: h.core.cfg.clock_id,
+            honour: h.honour(),
+        };
+        r.advance(60);
+        r.step(frame_from(1, 0, None, vec![s3]));
+        assert_eq!(
+            held(&r, 3),
+            Some((s3, r.clk().wait, StampOrigin::Relayed { via: 1 }))
+        );
+        assert_eq!(r.core.stats.echo_stamps_relayed_in, 1);
+        r.advance(25);
+        h.advance(85);
+        let (rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let sent = requests_to(&out, 3);
+        assert_eq!(
+            sent.first()
+                .and_then(|s| s.1)
+                .map(|e| (e.stamp, e.elapsed_ms)),
+            Some((s3, 25)),
+            "{rid:?} {out:?}"
+        );
+        assert_eq!(r.core.stats.echo_sent_without_stamp, 0);
+        let forward = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| (to == 3).then(|| m.clone()))
+            .expect("the forward");
+        let answered = h.step(Event::Peer {
+            from: 2,
+            msg: forward,
+        });
+        assert_eq!(h.core.stats.echo_challenged, 0, "{answered:?}");
+        assert_eq!(h.core.stats.echo_stamp_invalid, 0);
+        assert_eq!(h.core.stats.echo_expired, 0);
+        assert!(
+            !sends(&answered).into_iter().any(|(_, m)| matches!(
+                m,
+                PeerMsg::MutateReply {
+                    outcome: MutateOutcome::Stale { .. },
+                    ..
+                }
+            )),
+            "{answered:?}"
+        );
+    }
+
+    /// T3: the stamp of a node relayed before a takeover (a backup, a
+    /// subscriber) binds the first forward to it once it is the root: the
+    /// stamp names the node, not the role.
+    #[test]
+    fn a_stamp_relayed_before_a_takeover_binds_the_first_forward_to_the_new_root() {
+        let mut h4 = Harness::new(4);
+        h4.echo_off();
+        h4.hold(2, None);
+        let mut r = Harness::new(2);
+        r.core.lease.cached_holder = Some(1);
+        let s4 = Stamp {
+            node: 4,
+            clock: h4.core.cfg.clock_id,
+            honour: h4.honour(),
+        };
+        r.advance(10);
+        r.step(frame_from(1, 0, None, vec![s4]));
+        // Node 1 is gone; node 4 took the lease.
+        r.core.lease.cached_holder = Some(4);
+        r.advance(20);
+        h4.advance(30);
+        let rid = r.rid(1);
+        let op = r.create("f1");
+        let out = r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let sent = requests_to(&out, 4);
+        assert_eq!(
+            sent.first()
+                .and_then(|s| s.1)
+                .map(|e| (e.stamp, e.elapsed_ms)),
+            Some((s4, 20)),
+            "{out:?}"
+        );
+        let forward = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| (to == 4).then(|| m.clone()))
+            .expect("the forward");
+        let answered = h4.step(Event::Peer {
+            from: 2,
+            msg: forward,
+        });
+        assert_eq!(h4.core.stats.echo_challenged, 0, "{answered:?}");
+        assert_eq!(h4.core.stats.echo_stamp_invalid, 0);
+    }
+
+    /// T4: a frame relays the stamps its sender received directly from other
+    /// nodes within the relay window: never the destination's own, never the
+    /// sender's, never one this node itself got by relay, each stamp once to
+    /// a subscriber until it changes, and none heard longer ago than the
+    /// window. Fails if any of those is relayed.
+    #[test]
+    fn the_root_relays_only_direct_stamps_heard_within_the_cap() {
+        let (mut root, hb) = root_serving_3();
+        let cap = root.core.relay_cap_ms();
+        assert!(cap >= root.core.stream_heartbeat_every() as i64, "{cap}");
+        let s4 = stamp_of(4, 6, 8_000_000);
+        let s3 = stamp_of(3, 7, 9_000_000);
+        // Heard late in the heartbeat period, so that the stamps are still
+        // within the window at the second heartbeat after it.
+        let every = root.core.stream_heartbeat_every();
+        root.advance(every - 100);
+        // Node 3's own stamp comes with its subscription's carriers.
+        root.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::BackupAck {
+                req: OpId(42),
+                epoch: 1,
+                acked: 0,
+                sealed: false,
+                fresh: false,
+                stamp: Some(s4),
+            },
+        });
+        root.step(Event::Peer {
+            from: 3,
+            msg: carrier_renew(Some(s3)),
+        });
+        // A stamp this root itself got relayed (it follows another root
+        // when it is not the holder): never relayed on.
+        let wait = root.clk().wait;
+        root.core.echo_stamps.insert(
+            5,
+            HeldStamp {
+                stamp: stamp_of(5, 1, 1),
+                heard: wait,
+                origin: StampOrigin::Relayed { via: 9 },
+            },
+        );
+        root.advance(100);
+        let out = root.step(Event::Timer { id: hb });
+        assert_eq!(relayed_to(&out, 3), vec![s4], "{out:?}");
+        assert_eq!(root.core.stats.echo_stamps_relayed_out, 1);
+        // Unchanged (and still within the window): not sent again to the
+        // same subscriber.
+        root.advance(root.core.stream_heartbeat_every());
+        let hb2 = timers(&out, TimerKind::StreamHeartbeat)[0];
+        let out = root.step(Event::Timer { id: hb2 });
+        assert_eq!(relayed_to(&out, 3), Vec::<Stamp>::new(), "{out:?}");
+        // A new stamp is, a newer reading of the same node too.
+        let s2 = stamp_of(2, 5, 7_000_000);
+        root.step(Event::Peer {
+            from: 2,
+            msg: carrier_renew(Some(s2)),
+        });
+        root.advance(root.core.stream_heartbeat_every());
+        let hb3 = timers(&out, TimerKind::StreamHeartbeat)[0];
+        let out = root.step(Event::Timer { id: hb3 });
+        assert_eq!(relayed_to(&out, 3), vec![s2], "{out:?}");
+        // Heard longer ago than the window: not relayed (counted).
+        let s6 = stamp_of(6, 8, 6_000_000);
+        root.step(Event::Peer {
+            from: 6,
+            msg: carrier_renew(Some(s6)),
+        });
+        root.advance(cap as u64 + 1);
+        let hb4 = timers(&out, TimerKind::StreamHeartbeat)[0];
+        let out = root.step(Event::Timer { id: hb4 });
+        assert_eq!(relayed_to(&out, 3), Vec::<Stamp>::new(), "{out:?}");
+        assert!(root.core.stats.echo_relay_aged >= 1);
+    }
+
+    /// A frame lists at most `MAX_RELAYED_STAMPS`, the freshest first
+    /// choice; the rest are counted. Fails if the cap is not applied.
+    #[test]
+    fn a_frame_relays_at_most_the_cap_and_keeps_the_freshest() {
+        let (mut root, hb) = root_serving_3();
+        let wait = root.clk().wait;
+        let extra = 6usize;
+        for i in 0..(MAX_RELAYED_STAMPS + extra) {
+            let node = 100 + i as u64;
+            // Node 100 is the oldest heard, and so on up.
+            root.core.echo_stamps.insert(
+                node,
+                HeldStamp {
+                    stamp: stamp_of(node, 1, 1_000 + i as i64),
+                    heard: wait.plus(i as u64),
+                    origin: StampOrigin::Direct,
+                },
+            );
+        }
+        root.advance(root.core.stream_heartbeat_every());
+        let out = root.step(Event::Timer { id: hb });
+        let relayed = relayed_to(&out, 3);
+        assert_eq!(relayed.len(), MAX_RELAYED_STAMPS);
+        assert!(
+            relayed.iter().all(|s| s.node >= 100 + extra as u64),
+            "an older stamp was kept over a fresher one: {relayed:?}"
+        );
+        assert!(
+            relayed.windows(2).all(|w| w[0].node < w[1].node),
+            "sorted by node"
+        );
+        assert_eq!(root.core.stats.echo_relay_over_cap, extra as u64);
+    }
+
+    /// T5, MUST-1: a relayed stamp fills an absent entry or replaces a
+    /// relayed one of the same clock with a larger reading; it never
+    /// replaces a stamp received directly, and never one of another clock
+    /// unless the same node relays the newer; a direct stamp always replaces
+    /// a relayed one. Fails if a relayed stamp displaces a direct one.
+    #[test]
+    fn a_relayed_stamp_never_replaces_a_direct_one_or_another_clock() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        let direct = stamp_of(3, 1, 5_000_000);
+        r.step(reply_from(3, OpId(900), MutateOutcome::Busy, Some(direct)));
+        let at = r.clk().wait;
+        r.advance(50);
+        // A later reading of the same clock, relayed: the direct one stays.
+        r.step(frame_from(1, 0, None, vec![stamp_of(3, 1, 5_000_900)]));
+        assert_eq!(held(&r, 3), Some((direct, at, StampOrigin::Direct)));
+        assert_eq!(r.core.stats.echo_relay_kept_direct, 1);
+        // Another clock, relayed: kept out too.
+        r.step(frame_from(1, 1, None, vec![stamp_of(3, 2, 10)]));
+        assert_eq!(held(&r, 3), Some((direct, at, StampOrigin::Direct)));
+        // A relayed stamp of a node nothing is held of fills it ...
+        let s4 = stamp_of(4, 1, 100);
+        r.step(frame_from(1, 2, None, vec![s4]));
+        let at4 = r.clk().wait;
+        assert_eq!(
+            held(&r, 4),
+            Some((s4, at4, StampOrigin::Relayed { via: 1 }))
+        );
+        // ... a larger reading of its clock replaces it (with this
+        // receipt), a smaller one does not ...
+        r.advance(10);
+        r.step(frame_from(1, 3, None, vec![stamp_of(4, 1, 90)]));
+        assert_eq!(held(&r, 4).map(|h| h.0), Some(s4));
+        let s4b = stamp_of(4, 1, 200);
+        r.step(frame_from(1, 4, None, vec![s4b]));
+        assert_eq!(held(&r, 4).map(|h| (h.0, h.1)), Some((s4b, r.clk().wait)));
+        // ... another clock replaces a relayed entry only from the node that
+        // relayed it (frames of one subscription are ordered), and is
+        // counted otherwise.
+        r.step(frame_from(5, 0, None, vec![stamp_of(4, 2, 1)]));
+        assert_eq!(held(&r, 4).map(|h| h.0), Some(s4b));
+        assert_eq!(r.core.stats.echo_relay_other_clock, 2);
+        let s4c = stamp_of(4, 2, 1);
+        r.step(frame_from(1, 5, None, vec![s4c]));
+        assert_eq!(held(&r, 4).map(|h| h.0), Some(s4c));
+        // A direct stamp replaces a relayed one, whatever its reading.
+        let d4 = stamp_of(4, 2, 0);
+        r.step(reply_from(4, OpId(901), MutateOutcome::Busy, Some(d4)));
+        assert_eq!(
+            held(&r, 4).map(|h| (h.0, h.2)),
+            Some((d4, StampOrigin::Direct))
+        );
+    }
+
+    /// MUST-1: a direct stamp with a later reading replaces the held one even
+    /// when its offset (reading less the wait elapsed since the earlier one
+    /// was heard) is smaller: no pair is kept for being the most optimistic.
+    /// Guards the rule against a max-offset choice.
+    #[test]
+    fn a_later_direct_reading_wins_whatever_its_offset() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.step(reply_from(
+            3,
+            OpId(900),
+            MutateOutcome::Busy,
+            Some(stamp_of(3, 1, 5_000_000)),
+        ));
+        r.advance(1_000);
+        let later = stamp_of(3, 1, 5_000_300);
+        r.step(reply_from(3, OpId(901), MutateOutcome::Busy, Some(later)));
+        assert_eq!(held(&r, 3).map(|h| (h.0, h.1)), Some((later, r.clk().wait)));
+    }
+
+    /// Far-apart clocks: a relayed stamp's elapsed time is this node's WAIT
+    /// since its own receipt, whatever its HONOUR reads (here billions of ms
+    /// from the minter's reading, and moved by a suspend WAIT did not
+    /// count). Fails if the elapsed time or the receipt is read off any
+    /// clock but WAIT.
+    #[test]
+    fn a_relayed_stamps_elapsed_time_is_this_nodes_wait_whatever_honour_reads() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.honour_off = 9_000_000_000;
+        r.wait_off = -4_000;
+        let s3 = stamp_of(3, 1, 12);
+        r.step(frame_from(1, 0, None, vec![s3]));
+        let at = r.clk().wait;
+        assert_eq!(held(&r, 3), Some((s3, at, StampOrigin::Relayed { via: 1 })));
+        r.advance(25);
+        // A suspend: HONOUR and the wall move, WAIT does not.
+        r.step_wall(5_000);
+        assert_eq!(r.clk().wait, at.plus(25));
+        let (_rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let sent = requests_to(&out, 3);
+        assert_eq!(
+            sent.first()
+                .and_then(|s| s.1)
+                .map(|e| (e.stamp, e.elapsed_ms)),
+            Some((s3, 25)),
+            "{out:?}"
+        );
+    }
+
+    /// SHOULD-7: an expiry of an echo built from a relayed (or frame) stamp is
+    /// sent again at once, like a challenge (the pair lost the time its stamp
+    /// travelled; nothing ran); the resend carries the reply's stamp, so its
+    /// expiry spends an attempt as before. Fails if the first expiry spends
+    /// the attempt, or if the second is sent again.
+    #[test]
+    fn an_expiry_of_a_relayed_pair_is_sent_again_at_once_and_a_replys_is_not() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.step(frame_from(1, 0, None, vec![stamp_of(3, 1, 5_000_000)]));
+        let (rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let (req, echo, ..) = requests_to(&out, 3).remove(0);
+        assert!(echo.is_some(), "the relayed stamp bound no echo");
+        let expired = |req, honour| {
+            reply_from(
+                3,
+                req,
+                MutateOutcome::Stale {
+                    gen: 7,
+                    why: StaleWhy::Expired,
+                },
+                Some(stamp_of(3, 1, honour)),
+            )
+        };
+        let out = r.step(expired(req, 5_000_100));
+        let again = requests_to(&out, 3);
+        assert_eq!(again.len(), 1, "{out:?}");
+        assert!(again[0].1.is_some());
+        assert_eq!(r.core.clients[&rid].attempts, 0);
+        assert_eq!(r.core.stats.echo_stale_resends, 1);
+        assert_eq!(r.core.stats.echo_expired_relayed, 1);
+        assert_eq!(r.core.stats.echo_stale_expired, 0);
+        let out = r.step(expired(again[0].0, 5_000_200));
+        assert!(requests_to(&out, 3).is_empty(), "{out:?}");
+        assert_eq!(r.core.clients[&rid].attempts, 1);
+        assert_eq!(r.core.stats.echo_stale_expired, 1);
+        assert_eq!(r.core.stats.echo_expired_relayed, 1);
+    }
+
+    /// A relayed stamp that names this node, or the relaying node (which
+    /// mints its own for itself), is ignored. Fails if either is kept.
+    #[test]
+    fn a_relayed_stamp_of_this_node_or_of_the_relayer_is_ignored() {
+        let (_h, d1) = designee();
+        let mut r = requester(d1);
+        r.step(frame_from(
+            1,
+            0,
+            None,
+            vec![stamp_of(2, 1, 1), stamp_of(1, 1, 1)],
+        ));
+        assert_eq!(held(&r, 2), None);
+        assert_eq!(held(&r, 1), None);
+        assert_eq!(r.core.stats.echo_stamps_relayed_in, 0);
+    }
+
+    /// Two stamps of one node in one frame: the larger reading stands, in
+    /// either order.
+    #[test]
+    fn two_relayed_stamps_of_one_node_in_a_frame_keep_the_larger_reading() {
+        let (_h, d1) = designee();
+        for order in [[100, 200], [200, 100]] {
+            let mut r = requester(d1);
+            r.step(frame_from(
+                1,
+                0,
+                None,
+                order.iter().map(|h| stamp_of(3, 1, *h)).collect(),
+            ));
+            assert_eq!(held(&r, 3).map(|h| h.0), Some(stamp_of(3, 1, 200)));
+        }
+    }
+
+    /// The root keeps the stamp of every carrier before it judges the
+    /// message (a refused or stale one is still a stamp really received),
+    /// and ignores one that names another node than the sender. Fails if a
+    /// carrier's stamp is noted after validation, or not at all.
+    #[test]
+    fn a_carriers_stamp_is_kept_before_the_message_is_judged() {
+        let carriers: Vec<(NodeId, PeerMsg)> = vec![
+            (2, carrier_renew(Some(stamp_of(2, 5, 7_000_000)))),
+            (
+                2,
+                PeerMsg::DelegateStream {
+                    req: OpId(43),
+                    gen: 7,
+                    round: 0,
+                    txs: Vec::new(),
+                    leaving: Vec::new(),
+                    leaving_barriers: Vec::new(),
+                    released: None,
+                    stamp: Some(stamp_of(2, 5, 7_000_000)),
+                },
+            ),
+            (
+                2,
+                PeerMsg::BackupAck {
+                    req: OpId(44),
+                    epoch: 9,
+                    acked: 0,
+                    sealed: true,
+                    fresh: false,
+                    stamp: Some(stamp_of(2, 5, 7_000_000)),
+                },
+            ),
+            (
+                2,
+                PeerMsg::LogSubscribe {
+                    req: OpId(45),
+                    from: 1,
+                    stamp: Some(stamp_of(2, 5, 7_000_000)),
+                },
+            ),
+        ];
+        for (from, msg) in carriers {
+            let name = msg.kind();
+            let mut root = Harness::with(1, true);
+            root.hold(1, None);
+            root.advance(5);
+            root.step(Event::Peer { from, msg });
+            assert_eq!(
+                held(&root, 2).map(|h| (h.0, h.1, h.2)),
+                Some((
+                    stamp_of(2, 5, 7_000_000),
+                    root.clk().wait,
+                    StampOrigin::Direct
+                )),
+                "{name}"
+            );
+        }
+        // A stamp that names another node than the sender's is not kept.
+        let mut root = Harness::with(1, true);
+        root.hold(1, None);
+        root.step(Event::Peer {
+            from: 2,
+            msg: carrier_renew(Some(stamp_of(4, 5, 7_000_000))),
+        });
+        assert_eq!(held(&root, 4), None);
+        assert_eq!(held(&root, 2), None);
+        assert_eq!(root.core.stats.echo_stamps_ignored, 1);
+    }
+
+    /// Every carrier a core sends carries its own stamp, set where the step
+    /// returns: a renewal, a stream batch, an append's acknowledgement.
+    /// Fails if a carrier goes out with no stamp.
+    #[test]
+    fn a_delegates_renewal_carries_its_stamp() {
+        let (mut h, _d1) = designee();
+        h.echo_off();
+        super::route_fence_executor::root_renews(&mut h);
+        let period = h.core.dl.mine[&7].renew_period_ms;
+        h.advance(period);
+        let id = h.core.dl.mine[&7].renew_timer.expect("no renewal timer");
+        let out = h.step(Event::Timer { id });
+        let sent = sends(&out);
+        let stamp = sent.iter().find_map(|(to, m)| match m {
+            PeerMsg::DelegRenew { stamp, .. } if *to == 1 => Some(*stamp),
+            _ => None,
+        });
+        assert_eq!(
+            stamp,
+            Some(Some(Stamp {
+                node: 3,
+                clock: h.core.cfg.clock_id,
+                honour: h.honour(),
+            })),
+            "{sent:?}"
+        );
+    }
+
+    /// T6: the stamp of a minter that restarted, relayed from before, is on
+    /// another clock: the forward it binds is challenged as invalid (the
+    /// gate is unchanged), and the reply's stamp then binds the resend.
+    #[test]
+    fn a_relayed_stamp_of_a_restarted_minter_is_challenged() {
+        let (mut h, d1) = designee();
+        h.echo_off();
+        super::route_fence_executor::root_renews(&mut h);
+        let mut r = requester(d1);
+        // The relayed stamp names a clock the minter no longer has.
+        let old = Stamp {
+            node: 3,
+            clock: h.core.cfg.clock_id + 1,
+            honour: h.honour(),
+        };
+        r.step(frame_from(1, 0, None, vec![old]));
+        let (_rid, out) = submit_to_holder(&mut r, d1, 1, Policy::Client);
+        let forward = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| (to == 3).then(|| m.clone()))
+            .expect("the forward");
+        let answered = h.step(Event::Peer {
+            from: 2,
+            msg: forward,
+        });
+        assert_eq!(h.core.stats.echo_stamp_invalid, 1, "{answered:?}");
+        assert!(sends(&answered).into_iter().any(|(_, m)| matches!(
+            m,
+            PeerMsg::MutateReply {
+                outcome: MutateOutcome::Stale {
+                    why: StaleWhy::Challenge,
+                    ..
+                },
+                ..
+            }
+        )));
     }
 }

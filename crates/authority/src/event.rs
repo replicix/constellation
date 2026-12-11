@@ -855,6 +855,11 @@ pub enum PeerMsg {
     LogSubscribe {
         req: OpId,
         from: Seq,
+        /// ADR-88 (stamps before the first forward): the sender's stamp,
+        /// set only by `Core::stamp_sends` (every construction site builds
+        /// `None`). The holder keeps it and relays it, so the node's first
+        /// forward as a delegate or a backup carries an echo.
+        stamp: Option<Stamp>,
     },
     /// M7: the subscriber lets subscription `req` go (it switched holders,
     /// took the lease itself, or found a gap).
@@ -876,6 +881,16 @@ pub enum PeerMsg {
         epoch: Epoch,
         head: Seq,
         segment: Option<(Seq, Vec<u8>)>,
+        /// ADR-88 (stamps before the first forward): the sender's own
+        /// stamp, set only by `Core::stamp_sends` (every construction site
+        /// builds `None`): the subscriber's first forward to the sender
+        /// carries an echo.
+        stamp: Option<Stamp>,
+        /// The stamps the sender received directly, recently, from other
+        /// nodes (its delegates, its backups, its subscribers), each still
+        /// the minter's own reading: set only by `Core::stamp_sends`
+        /// (`vec![]` at every construction site).
+        relayed: Vec<Stamp>,
     },
     /// M7: the holder ends subscription `req`: it stopped holding
     /// (`refused: false`), or was never the holder (`refused: true`).
@@ -968,6 +983,8 @@ pub enum PeerMsg {
         /// discarded or never held): `acked` is all it has, whatever the
         /// holder counted before. The holder restarts its count from it.
         fresh: bool,
+        /// ADR-88: the sender's stamp (`Core::stamp_sends` only).
+        stamp: Option<Stamp>,
     },
     /// Plan 30 §M9: pre-S3 streaming. The holder's backups hold `txs`
     /// (journal transactions of its tenure at `epoch`), evaluated against
@@ -1055,6 +1072,8 @@ pub enum PeerMsg {
         /// at), carried by every batch until the root has acknowledged the
         /// release row.
         released: Option<constellation_meta::locks::ReleaseNote>,
+        /// ADR-88: the sender's stamp (`Core::stamp_sends` only).
+        stamp: Option<Stamp>,
     },
     /// Plan 30 §M11: the root appended the stream through `through`
     /// (cumulative: the delegate re-sends from there, whichever batch
@@ -1129,6 +1148,8 @@ pub enum PeerMsg {
         /// that predecessor's read delegations under the subtree, answers
         /// it only once those are outwaited (`Core::on_deleg_renew`).
         first: bool,
+        /// ADR-88: the sender's stamp (`Core::stamp_sends` only).
+        stamp: Option<Stamp>,
     },
     /// A delegate's off-core lane renews its grant on `gen` while its
     /// core is stuck in a step (`crate::deleg_lane`). The root answers with

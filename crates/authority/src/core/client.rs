@@ -2362,7 +2362,7 @@ impl Core {
     /// A settle carries none: the holder runs nothing for it.
     fn forward_echo(
         c: &mut ClientOp,
-        stamps: &std::collections::BTreeMap<NodeId, (crate::event::Stamp, WaitMs)>,
+        stamps: &std::collections::BTreeMap<NodeId, super::HeldStamp>,
         stats: &mut super::Stats,
         wait: WaitMs,
         to: NodeId,
@@ -2371,7 +2371,7 @@ impl Core {
         if c.settle {
             return None;
         }
-        let Some(&(stamp, heard)) = stamps.get(&to) else {
+        let Some(&super::HeldStamp { stamp, heard, .. }) = stamps.get(&to) else {
             stats.echo_sent_without_stamp += 1;
             return None;
         };
@@ -2411,11 +2411,18 @@ impl Core {
         if self
             .echo_stamps
             .get(&from)
-            .is_some_and(|(old, _)| old.clock == stamp.clock && old.honour >= stamp.honour)
+            .is_some_and(|h| h.stamp.clock == stamp.clock && h.stamp.honour >= stamp.honour)
         {
             return;
         }
-        self.echo_stamps.insert(from, (stamp, now.wait));
+        self.echo_stamps.insert(
+            from,
+            super::HeldStamp {
+                stamp,
+                heard: now.wait,
+                origin: super::StampOrigin::Direct,
+            },
+        );
     }
 
     pub(crate) fn send_forward(
@@ -8649,6 +8656,28 @@ impl Core {
         self.track_fence_audit = true;
     }
 
+    /// ADR-88 (the simulation driver): starts recording the forwards an echo
+    /// bound here ([`Self::take_echo_bounds`]).
+    pub fn track_echo_bounds(&mut self) {
+        self.track_echo_bounds = true;
+    }
+
+    /// The forwards an echo bound at this node since the last call.
+    pub fn take_echo_bounds(&mut self) -> Vec<super::EchoBound> {
+        std::mem::take(&mut self.echo_bounds)
+    }
+
+    /// The promise of each own op in flight: the earliest instant (this
+    /// node's WAIT) it may answer the rid in doubt (`ClientOp::promised`).
+    /// The simulation's audit reads it after every step.
+    pub fn echo_promises(&self) -> Vec<(Rid, WaitMs)> {
+        self.clients
+            .iter()
+            .filter(|(_, c)| matches!(c.origin, Origin::Client))
+            .filter_map(|(rid, c)| c.promised.map(|p| (*rid, p)))
+            .collect()
+    }
+
     /// The refusals decided since the last call: `(rid, code, drain)`, the
     /// last flag set for the inbox drain's journaled `Refused`.
     pub fn take_final_nonholder_refusals(&mut self) -> Vec<(Rid, Code, bool)> {
@@ -9038,7 +9067,7 @@ impl Core {
     }
 
     /// The settle window in wait-clock milliseconds (saturating).
-    fn settle_window_ms(&self) -> i64 {
+    pub(crate) fn settle_window_ms(&self) -> i64 {
         i64::try_from(self.dl_t().settle_window).unwrap_or(i64::MAX)
     }
 

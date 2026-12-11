@@ -1359,6 +1359,30 @@ pub struct Stats {
     /// ADR-76: replies whose stamp named another node than the sender, or
     /// that were older than the one held: not taken.
     pub echo_stamps_ignored: u64,
+    /// ADR-88 (stamps before the first forward), requester: stamps kept
+    /// from a log frame's own stamp (the sender's, as the frame carries it).
+    pub echo_stamps_from_frames: u64,
+    /// The same, received directly, from the other carriers: a `LogSubscribe`
+    /// (a subscription), a delegate's renewal and stream batch, a backup's
+    /// acknowledgement.
+    pub echo_stamps_from_carriers: u64,
+    /// Stamps this node took from a frame's `relayed` list: a stamp of a
+    /// node it had none of, or a newer one of a relayed one.
+    pub echo_stamps_relayed_in: u64,
+    /// Relayed stamps not taken: the minter's other clock (a restart this
+    /// node cannot order), or a direct stamp is held.
+    pub echo_relay_other_clock: u64,
+    pub echo_relay_kept_direct: u64,
+    /// Root side: stamps put in a frame's `relayed` list.
+    pub echo_stamps_relayed_out: u64,
+    /// Root side: stamps held but not relayed because they were heard more
+    /// than the relay window ago.
+    pub echo_relay_aged: u64,
+    /// Root side: stamps left out of a frame because it was full.
+    pub echo_relay_over_cap: u64,
+    /// Requester: `Stale { Expired }` answers to an echo built from a pair
+    /// that came by a frame or a relay.
+    pub echo_expired_relayed: u64,
     /// ADR-76: an in-doubt answer held back to the promise a forward made
     /// (`ClientOp::promised`), by policy: `Client` must stay 0.
     pub echo_promise_held: u64,
@@ -3666,6 +3690,51 @@ struct DepsCapOps {
     done: Vec<(u64, u8)>,
 }
 
+/// ADR-88 (stamps before the first forward): the most stamps one log frame
+/// relays (`constellation_net::MAX_RELAYED_STAMPS` is the same number).
+pub const MAX_RELAYED_STAMPS: usize = 64;
+
+/// Where a held stamp came from. A stamp received directly from its minter
+/// (`Direct`: a reply, or a carrier sent to this node; `Frame`: a log
+/// frame's own stamp) is the only kind this node relays; one that came in a
+/// frame's `relayed` list names the relaying node, and never displaces a
+/// direct one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StampOrigin {
+    Direct,
+    Frame,
+    Relayed { via: NodeId },
+}
+
+impl StampOrigin {
+    /// Received from its minter itself.
+    pub(crate) fn is_direct(self) -> bool {
+        !matches!(self, StampOrigin::Relayed { .. })
+    }
+}
+
+/// ADR-76: the latest stamp this node holds from a node, this node's WAIT
+/// reading when it was handled (never earlier than its arrival: the safe
+/// side of `elapsed`), and how it came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeldStamp {
+    pub stamp: crate::event::Stamp,
+    pub heard: WaitMs,
+    pub origin: StampOrigin,
+}
+
+/// The simulation's audit of one forward the echo bound at this node
+/// (`Core::track_echo_bounds`): the requester's promise in true time must
+/// not end before this node's HONOUR reaches `run_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EchoBound {
+    pub rid: Rid,
+    pub from: NodeId,
+    pub run_by: HonourMs,
+    /// The step's reading when the forward was bound.
+    pub at: HonourMs,
+}
+
 pub struct Core {
     cfg: Config,
     next_op: u64,
@@ -3722,7 +3791,11 @@ pub struct Core {
     /// ADR-76: the latest stamp this node holds from each node (by receipt),
     /// and this node's WAIT reading when it was handled. In memory only: a
     /// restart holds none and every first forward is challenged.
-    echo_stamps: std::collections::BTreeMap<NodeId, (crate::event::Stamp, WaitMs)>,
+    echo_stamps: std::collections::BTreeMap<NodeId, HeldStamp>,
+    /// The sim driver's audit (`Core::track_echo_bounds`): every forward an
+    /// echo bound here, and the promises this node's own ops made.
+    track_echo_bounds: bool,
+    echo_bounds: Vec<EchoBound>,
     /// ADR-88 (DF0): the floor of each requester incarnation as this node
     /// last journaled it as `RequesterFloor`, and when (this node's wait
     /// clock): at most once per settle window per requester, when it changed.
@@ -3956,6 +4029,8 @@ impl Core {
             nonstealable_executions: Vec::new(),
             in_doubt_touched: std::collections::BTreeMap::new(),
             echo_stamps: std::collections::BTreeMap::new(),
+            track_echo_bounds: false,
+            echo_bounds: Vec::new(),
             floor_journaled: std::collections::BTreeMap::new(),
             in_doubt_evicted_max: None,
             in_doubt_batches: std::collections::BTreeMap::new(),
@@ -4830,7 +4905,7 @@ impl Core {
             PeerMsg::SegmentPublished { seq, epoch } => {
                 self.on_segment_pushed(now, from, seq, epoch, out)
             }
-            PeerMsg::LogSubscribe { req, from: seq } => {
+            PeerMsg::LogSubscribe { req, from: seq, .. } => {
                 self.on_log_subscribe(now, from, req, seq, out)
             }
             PeerMsg::LogUnsubscribe { req } => self.on_log_unsubscribe(from, req, out),
@@ -4840,6 +4915,7 @@ impl Core {
                 epoch,
                 head,
                 segment,
+                ..
             } => self.on_log_stream(now, from, req, n, epoch, head, segment, replica, out),
             PeerMsg::LogStreamEnd { req, refused } => {
                 self.on_log_stream_end(now, from, req, refused, out)
@@ -4892,6 +4968,7 @@ impl Core {
                 acked,
                 sealed,
                 fresh,
+                ..
             } => self.on_backup_ack(now, from, req, epoch, acked, sealed, fresh, replica, out),
             PeerMsg::StreamAhead {
                 epoch,
@@ -4926,6 +5003,7 @@ impl Core {
                 leaving,
                 leaving_barriers,
                 released,
+                ..
             } => self.on_delegate_stream(
                 now,
                 from,
@@ -4973,6 +5051,7 @@ impl Core {
                 stream_head,
                 stream_head_at,
                 first,
+                ..
             } => {
                 self.lock_note_delegate_head(now, from, gen, stream_head, stream_head_at);
                 self.deleg_prev_roots_renewed(now, from, gen, stream_head, replica, out);

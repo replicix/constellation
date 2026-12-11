@@ -1137,6 +1137,7 @@ impl NodeHandle {
                 core.set_lane_cell(lane_cell.clone());
                 core.track_unsettled_designation();
                 core.track_fence_audit();
+                core.track_echo_bounds();
                 core
             },
             store: env.bucket.handle(id),
@@ -2387,6 +2388,10 @@ fn spawn_root_probe(
 /// `holder_stall_ms()`'s default in the daemon: a driver stuck longer is
 /// hung, not slow (`CONSTELLATION_HOLDER_STALL_MS`).
 const SIM_HOLDER_STALL_MS: i64 = 15_000;
+
+/// `Node::audit_echo_bounds`: what the readings' rounding and the rate
+/// budget may take of the margin, ms.
+const ECHO_AUDIT_ROUNDING_MS: i64 = 20;
 
 /// Whether the node's last pause (`from`, `to` in simulated ms) excuses a
 /// forced commit processed later than it landed: only when it landed inside
@@ -4946,7 +4951,67 @@ impl Driver {
         }
     }
 
+    /// ADR-88 `echo_bound_true_time`: publishes this node's own ops'
+    /// promises, then judges every forward an echo bound here against its
+    /// requester's, in true time (both nodes' clocks are known to the
+    /// simulation). The proof: this node's HONOUR reaches `run_by + m`
+    /// before the requester may answer the rid in doubt, and HONOUR never
+    /// runs slower than true time, so true time at `run_by` is at most
+    /// `run_by - now` ahead and the requester's promise must still be a
+    /// margin (less the readings' rounding) beyond it.
+    fn audit_echo_bounds(&mut self) {
+        {
+            let mut promises = self.oracles.echo_promises.lock().unwrap();
+            for (rid, until) in self.core.echo_promises() {
+                if rid.node != self.id {
+                    continue;
+                }
+                if promises.get(&rid).is_none_or(|(_, held)| *held < until) {
+                    promises.insert(rid, (self.clock.clone(), until));
+                }
+            }
+        }
+        let bounds = self.core.take_echo_bounds();
+        if bounds.is_empty() {
+            return;
+        }
+        let margin = i64::try_from(self.core.config().expiry_margin_ms).unwrap_or(i64::MAX);
+        let tokio_now = tokio::time::Instant::now();
+        let promises = self.oracles.echo_promises.lock().unwrap();
+        let mut audit = self.oracles.echo_audit.lock().unwrap();
+        for b in bounds {
+            let Some((rclock, until)) = promises.get(&b.rid) else {
+                audit.unmatched += 1;
+                continue;
+            };
+            let at = rclock.instant_at_wait(*until);
+            let promise_left_ms = if at >= tokio_now {
+                i64::try_from((at - tokio_now).as_millis()).unwrap_or(i64::MAX)
+            } else {
+                -i64::try_from((tokio_now - at).as_millis()).unwrap_or(i64::MAX)
+            };
+            // The reading at this dispatch, not the step's: a stalled step
+            // (`StallStep`) decides with the `now` it took before the
+            // stall, and a forward bound then is judged again on a fresh
+            // reading right before it runs (`echo_gate`), so what the proof
+            // must cover is the time left now.
+            let exec_left_ms = b.run_by.0 - self.clock.peek_honour().0;
+            let slack = promise_left_ms - exec_left_ms;
+            audit.checked += 1;
+            audit.min_slack_ms = audit.min_slack_ms.min(slack);
+            // (The readings are whole ms and the rates within the budget:
+            // a few ms of the margin.)
+            if slack < margin - ECHO_AUDIT_ROUNDING_MS {
+                audit.violations.push(format!(
+                    "echo_bound_true_time: rid {:?} forwarded by node {} was bound at node {} to run                      before run_by {:?} (now {:?}, {exec_left_ms} ms), while its requester may answer                      in doubt in {promise_left_ms} ms: slack {slack} ms, margin {margin} ms",
+                    b.rid, b.from, self.id, b.run_by, b.at
+                ));
+            }
+        }
+    }
+
     fn dispatch(&mut self, actions: Vec<Action>) {
+        self.audit_echo_bounds();
         // ADR-87 (`LoseAfterPeerExec`): the step that ran the peer's forward
         // sends all it sends but its streams' frames, then the node is lost.
         let lost_rid = self.lose_pending.take();

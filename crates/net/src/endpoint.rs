@@ -1450,6 +1450,7 @@ pub trait PeerService: Send + Sync + 'static {
         _requester: u64,
         _req_id: u64,
         _from: u64,
+        _stamp: Option<crate::message::WireStamp>,
     ) -> Option<tokio::sync::mpsc::Receiver<LogEvent>> {
         None
     }
@@ -1677,6 +1678,7 @@ pub trait PeerService: Send + Sync + 'static {
         _leaving: Vec<u8>,
         _leaving_barriers: Vec<u8>,
         _released: Vec<u8>,
+        _stamp: Option<crate::message::WireStamp>,
     ) {
     }
     /// Plan 30 §M11, one way: the root's acknowledgement of a delegate's
@@ -1778,6 +1780,7 @@ pub trait PeerService: Send + Sync + 'static {
         _stream_head: u64,
         _stream_head_at: i64,
         _first: bool,
+        _stamp: Option<crate::message::WireStamp>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Payload>> + Send + '_>> {
         Box::pin(async { None })
     }
@@ -1891,6 +1894,7 @@ pub trait PeerService: Send + Sync + 'static {
                 acked: 0,
                 sealed: true,
                 fresh: false,
+                stamp: None,
             }
         })
     }
@@ -2045,6 +2049,9 @@ pub enum LogEvent {
         epoch: u64,
         head: u64,
         segment: Option<(u64, Vec<u8>)>,
+        /// ADR-88: the holder's own stamp and the stamps it relays.
+        stamp: Option<crate::message::WireStamp>,
+        relayed: Vec<crate::message::WireStamp>,
     },
     /// The holder ended the subscription (`refused`: it never held).
     End { refused: bool },
@@ -2710,6 +2717,8 @@ impl P2p {
                         epoch,
                         head,
                         segment,
+                        stamp,
+                        relayed,
                         ..
                     } => {
                         let segment = match segment {
@@ -2737,6 +2746,8 @@ impl P2p {
                             epoch,
                             head,
                             segment,
+                            stamp,
+                            relayed,
                         }
                     }
                     Payload::LogEnd { refused, .. } => {

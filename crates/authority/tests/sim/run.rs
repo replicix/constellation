@@ -1787,6 +1787,11 @@ pub struct Report {
     /// honoured it (seals of a live holder), and all permitted claims.
     pub lease_ttl_claims: u64,
     pub lease_live_claims: u64,
+    /// ADR-88 `echo_bound_true_time`: forwards audited, bound forwards with
+    /// no promise to judge, and the least slack (ms; `i64::MAX`: none).
+    pub echo_bounds_checked: u64,
+    pub echo_bounds_unmatched: u64,
+    pub echo_min_slack_ms: i64,
     pub seals_of_a_live_holder: u64,
     pub permitted_claims: u64,
     /// The generic tester ran too (few tentative ops).
@@ -9954,6 +9959,12 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         let ord = std::sync::atomic::Ordering::Relaxed;
         report.lease_ttl_claims = oracles.leases.ttl_claims.load(ord);
         report.lease_live_claims = oracles.leases.live_claims.load(ord);
+        {
+            let audit = oracles.echo_audit.lock().unwrap();
+            report.echo_bounds_checked = audit.checked;
+            report.echo_bounds_unmatched = audit.unmatched;
+            report.echo_min_slack_ms = audit.min_slack_ms;
+        }
         report.seals_of_a_live_holder = oracles.leases.seals_of_a_live_holder.load(ord);
         report.permitted_claims = oracles.leases.permitted_claims.load(ord);
     }
@@ -10095,6 +10106,10 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         // the failing seeds without the oracle are the ones it does not
         // head.
         (cfg.strict_lease_claims, "I6", &found.i6),
+        // ADR-88 (stamps before the first forward), strict everywhere: no
+        // bound forward may run, in true time, past its requester's promise
+        // less the margin.
+        (true, "echo_bound_true_time", &found.echo_bound),
     ] {
         if strict {
             if let Some(first) = list.first() {

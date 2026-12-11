@@ -134,6 +134,10 @@ pub struct SealTailAnswer {
 
 /// A delegation backup's answer to a seal: `(sealed, tail, previous roots still
 /// owed)`.
+/// What a backup's core answers to an append: `(acked, sealed, fresh, the
+/// backup's stamp)`.
+pub type BackupAppendReply = (u64, bool, bool, Option<constellation_authority::Stamp>);
+
 pub type DelegSealAnswer = (bool, Vec<constellation_meta::DelegateTx>, Vec<u64>);
 
 /// What the driver stamps on a registry read before it LISTs the registry
@@ -423,6 +427,8 @@ pub enum SyncRequest {
         leaving: Vec<constellation_meta::locks::GrantWire>,
         leaving_barriers: Vec<(Ino, i64)>,
         released: Option<constellation_meta::locks::ReleaseNote>,
+        /// ADR-88: `PeerMsg::DelegateStream::stamp`.
+        stamp: Option<constellation_authority::Stamp>,
     },
     /// Plan 30 §M11, one way: the root's acknowledgement of this
     /// delegate's stream.
@@ -461,6 +467,8 @@ pub enum SyncRequest {
         stream_head_at: i64,
         /// No renewal was granted to the delegate yet.
         first: bool,
+        /// ADR-88: `PeerMsg::DelegRenew::stamp`.
+        stamp: Option<constellation_authority::Stamp>,
     },
     /// One way: a delegate's off-core renewal (no backup, no head:
     /// `PeerMsg::DelegRenewOffCore`). The core answers with its own
@@ -660,7 +668,8 @@ pub enum SyncRequest {
         /// `(sent_ms, expires_ms, clock)` of the holder's wait clock when it
         /// built the append (what a beat carries).
         stamp: (i64, i64, u64),
-        reply: tokio::sync::oneshot::Sender<(u64, bool, bool)>,
+        /// `(acked, sealed, fresh, the backup's stamp)`.
+        reply: tokio::sync::oneshot::Sender<BackupAppendReply>,
     },
     /// Plan 37 §8: the holder this node backs is being replaced on its
     /// own state dir (`Payload::BackupHold`).
@@ -747,6 +756,8 @@ pub enum SyncRequest {
         /// Segment bytes queued in `sink` and not yet taken by the stream
         /// writer (the driver adds, the writer's relay subtracts).
         queued_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        /// ADR-88: `PeerMsg::LogSubscribe::stamp`.
+        stamp: Option<constellation_authority::Stamp>,
     },
     ClaimOffer {
         epoch: u64,

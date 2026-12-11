@@ -151,6 +151,30 @@ type TableAt = (
 /// `Oracles::own_stream_rows`'s value: `(epoch, node, journal seq)`.
 pub type OwnStreamRow = (u64, NodeId, u64);
 
+/// ADR-88: what the echo audit saw in a run (`Node::audit_echo_bounds`).
+#[derive(Debug)]
+pub struct EchoAudit {
+    /// Forwards bound at an executor whose requester's promise is known.
+    pub checked: u64,
+    /// Bound forwards with no own-client promise (replays, best effort).
+    pub unmatched: u64,
+    /// The least slack seen: the requester's promise in true time less the
+    /// executor's `run_by` in true time, ms (the margin when exact).
+    pub min_slack_ms: i64,
+    pub violations: Vec<String>,
+}
+
+impl Default for EchoAudit {
+    fn default() -> Self {
+        EchoAudit {
+            checked: 0,
+            unmatched: 0,
+            min_slack_ms: i64::MAX,
+            violations: Vec::new(),
+        }
+    }
+}
+
 pub struct Oracles {
     pub bucket: Arc<Bucket>,
     /// Node id -> the node's current `Meta`, updated by every
@@ -288,6 +312,12 @@ pub struct Oracles {
     /// was applied there: such an end may be a cut the delegate reported
     /// (`LockGhost::check_landings`).
     pub released_before_end: Mutex<BTreeSet<u64>>,
+    /// ADR-88 (stamps before the first forward): the promise of each own
+    /// client op (its node's clock and the WAIT instant it may answer in
+    /// doubt from), and the audit of every forward an echo bound
+    /// (`echo_bound_true_time`).
+    pub echo_promises: Mutex<BTreeMap<Rid, (Clock, constellation_authority::WaitMs)>>,
+    pub echo_audit: Mutex<EchoAudit>,
     /// Plan 46 M1.3 step 15a (S4): the spans in which a holder's release
     /// waited on read-delegation recalls, per `(node, gen)`. Diagnostic only
     /// (`Unsettled::release_read_recall`).
@@ -995,6 +1025,8 @@ impl Oracles {
             causal_cut: Mutex::new(Vec::new()),
             sticky_released: Mutex::new(BTreeMap::new()),
             released_before_end: Mutex::new(BTreeSet::new()),
+            echo_promises: Mutex::new(BTreeMap::new()),
+            echo_audit: Mutex::new(EchoAudit::default()),
             held_releases: Mutex::new(HeldReleases::default()),
             cut_releases: Mutex::new(HeldReleases::default()),
             gate: Default::default(),
@@ -4089,6 +4121,9 @@ pub struct Findings {
     pub i5_drop_named: BTreeSet<Rid>,
     /// I6 (plan 43 C7b): TTL claims of a live lease.
     pub i6: Vec<String>,
+    /// ADR-88 `echo_bound_true_time`: a bound forward that could run, in true
+    /// time, after its requester may answer the rid in doubt, less the margin.
+    pub echo_bound: Vec<String>,
     /// Plan 46 M1.2 step 3, `acked_at_or_below_cut` (`cut.rs`): answers for a
     /// row past its stream's cut; the rows judged and the abandon-excused.
     pub cut: Vec<String>,
@@ -4117,6 +4152,7 @@ impl Findings {
             &self.o2,
             &self.i5,
             &self.i6,
+            &self.echo_bound,
             &self.cut,
             &self.sticky,
         ]
@@ -4489,6 +4525,7 @@ pub fn end_of_run(
         class_claim: o.claim_violations.lock().unwrap().clone(),
         row_version: o.row_versions.lock().unwrap().violations.clone(),
         i6: o.leases.violations.lock().unwrap().clone(),
+        echo_bound: o.echo_audit.lock().unwrap().violations.clone(),
         ..Findings::default()
     };
     {

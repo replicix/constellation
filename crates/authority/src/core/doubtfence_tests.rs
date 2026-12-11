@@ -876,7 +876,14 @@ fn doubtfence_d11g_a_requester_pins_what_may_still_run_and_flags_replays() {
         honour: HonourMs(1),
     };
     let heard = r.clk().wait;
-    r.core.echo_stamps.insert(1, (stamp, heard));
+    r.core.echo_stamps.insert(
+        1,
+        super::HeldStamp {
+            stamp,
+            heard,
+            origin: super::StampOrigin::Direct,
+        },
+    );
     let rid2 = r.rid(2);
     let op = r.create("two");
     let out = r.step(Event::Submit {
