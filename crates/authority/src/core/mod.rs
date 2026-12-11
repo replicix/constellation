@@ -1324,6 +1324,10 @@ pub struct Stats {
     /// ADR-76: `Stale { Expired }` answers: the forward outlived its
     /// budget (a holder with no renewal answers `AwaitingArchive`, ADR-87).
     pub echo_stale_expired: u64,
+    /// Q-STALE-ROOT-ANSWER, requester: `Stale { NoTenure }` answers (a node
+    /// with no tenure holding an unshipped root row of the rid): the node is
+    /// no longer asked, the lease or the new root is.
+    pub echo_stale_no_tenure: u64,
     /// ADR-76: replies whose stamp named another node than the sender, or
     /// that were older than the one held: not taken.
     pub echo_stamps_ignored: u64,

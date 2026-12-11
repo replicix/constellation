@@ -380,6 +380,12 @@ pub enum StaleWhy {
     /// would be refused again; the requester spends an attempt and backs
     /// off.
     Expired,
+    /// The node answering holds no tenure and has an unshipped root row of
+    /// the rid in its own journal (Q-STALE-ROOT-ANSWER): it can decide
+    /// nothing until its recovery, and a root that lost the lease is not the
+    /// node to ask again. The requester drops it as the holder it asks and
+    /// reads the lease (or hears the new root) at the backoff.
+    NoTenure,
 }
 
 /// What a forwarded op's transaction waits for from the node that

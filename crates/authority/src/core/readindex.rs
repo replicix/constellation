@@ -1098,6 +1098,32 @@ impl Core {
             .filter_map(|p| p.stream_need.map(|(g, i)| (g, i, p.since)))
     }
 
+    /// Tests: the parked reply of `rid`, if any: its reply generation, its
+    /// position's pending journal position, whether it kept the rid's
+    /// `completed` snapshot, and the journal seq it waits on.
+    #[cfg(test)]
+    pub(crate) fn parked_reply_of(
+        &self,
+        rid: Rid,
+    ) -> Option<(
+        u64,
+        Option<constellation_meta::JournalPos>,
+        bool,
+        Option<u64>,
+    )> {
+        let id = self.rd.parked_rids.get(&rid)?;
+        let p = self.rd.parked.get(id)?;
+        match &p.what {
+            ParkedWhat::Reply {
+                gen,
+                position,
+                completed,
+                ..
+            } => Some((*gen, position.pending, completed.is_some(), p.durable)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_stream_parks(&self) -> bool {
         self.rd.parked.values().any(|p| p.stream_need.is_some())
     }

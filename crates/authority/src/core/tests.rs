@@ -109651,6 +109651,8 @@ mod ackfix_mut;
 mod ackfix_req;
 #[path = "lockspan_model_tests.rs"]
 mod lockspan_model;
+#[path = "stale_root_tests.rs"]
+mod stale_root;
 
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's

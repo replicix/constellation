@@ -263,6 +263,21 @@ pub enum FaultKind {
         within_ms: u64,
         restart_ms: Option<u64>,
     },
+    /// Q-STALE-ROOT-ANSWER (directed): once `node` holds the lease and its
+    /// takeover gate has settled a peer's rid as the root
+    /// (`Stats::gate_settles_answered`: a root row of its unshipped journal),
+    /// waiting up to `within_ms`: cut it from S3 for `s3_cut_ms` (nothing
+    /// ships, its lease lapses, a peer claims by TTL) and lose every
+    /// `SealedTail` it sends meanwhile (it seals for the claimant and is
+    /// deposed, but its rows never reach the claim, which completes without
+    /// them: ADR-51 R2). Its peers' retries routed by its own stream then
+    /// reach a node with no tenure and the row still in its journal; its
+    /// recovery strands the row once S3 is back.
+    CutWhenGateSettled {
+        node: NodeId,
+        within_ms: u64,
+        s3_cut_ms: u64,
+    },
     /// Plan 46 M1.3 step 15b (ADR-64, S4): once a release of `node` is held
     /// on read recalls or cut and waiting for them (`NodeShared::release_open`),
     /// `after_ms` later (the cut row has left: at least twice the peers'
@@ -5926,6 +5941,48 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 log.clone(),
             ))
             .await;
+        }
+        FaultKind::CutWhenGateSettled {
+            node,
+            within_ms,
+            s3_cut_ms,
+        } => {
+            let mut waited = 0;
+            let found = loop {
+                let n = cluster.get(node);
+                let v = n.view();
+                if n.alive()
+                    && v.held_epoch.is_some()
+                    && v.stats.gate_settles_answered > 0
+                    && v.journal_len > 0
+                {
+                    break true;
+                }
+                if waited >= within_ms {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                waited += 1;
+            };
+            if !found {
+                note(format!(
+                    "t={} cut-when-gate-settled: node {node} never settled a rid in its gate",
+                    fault.at_ms
+                ));
+                return;
+            }
+            let at = cluster.env.clock.elapsed_ms();
+            note(format!(
+                "t={at} node {node} settled a rid in its takeover gate, the row unshipped: S3 cut and its sealed tails lost for {s3_cut_ms}ms"
+            ));
+            let now = cluster.env.clock.wall().0;
+            cluster.note_s3_cut(node, now + s3_cut_ms as i64, at).await;
+            cluster.env.bus.set_sealed_tail_lost_from(Some(node));
+            cluster.env.bucket.set_cut(node, true);
+            tokio::time::sleep(Duration::from_millis(s3_cut_ms)).await;
+            cluster.env.bucket.set_cut(node, false);
+            cluster.env.bus.set_sealed_tail_lost_from(None);
+            cluster.note_s3_healed(node);
         }
         FaultKind::CrashLocker { restart_ms } => {
             let Some(node) = wait_for_locker(&cluster).await else {

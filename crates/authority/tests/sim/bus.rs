@@ -73,6 +73,10 @@ pub struct Bus {
     deleg_answer_delay: Mutex<(u64, u64)>,
     /// `SimConfig::seal_after_read_ms`.
     seal_tail_delay_ms: Mutex<u64>,
+    /// Q-STALE-ROOT-ANSWER (`FaultKind::CutWhenGateSettled`): every
+    /// `SealedTail` this node sends is lost (it sealed; its rows never reach
+    /// the claimant).
+    sealed_tail_lost_from: Mutex<Option<NodeId>>,
     /// `SimConfig::request_delay_to`.
     request_delay_to: Mutex<Option<(NodeId, (u64, u64))>>,
     /// Plan 43 C7b: when each `(from, to)` pair last had a message
@@ -192,6 +196,7 @@ impl Bus {
             reply_delay: Mutex::new(HashMap::new()),
             deleg_answer_delay: Mutex::new((0, 0)),
             seal_tail_delay_ms: Mutex::new(0),
+            sealed_tail_lost_from: Mutex::new(None),
             request_delay_to: Mutex::new(None),
             last_delivered: Mutex::new(HashMap::new()),
             sent: Mutex::new(0),
@@ -338,6 +343,11 @@ impl Bus {
         }
     }
 
+    /// Lose every `SealedTail` `node` sends (`None`: none).
+    pub fn set_sealed_tail_lost_from(&self, node: Option<NodeId>) {
+        *self.sealed_tail_lost_from.lock().unwrap() = node;
+    }
+
     pub fn set_seal_tail_delay_ms(&self, ms: u64) {
         *self.seal_tail_delay_ms.lock().unwrap() = ms;
     }
@@ -441,6 +451,12 @@ impl Bus {
         }
         if matches!(msg, PeerMsg::SealTail { .. }) {
             delay += Duration::from_millis(*self.seal_tail_delay_ms.lock().unwrap());
+        }
+        if matches!(msg, PeerMsg::SealedTail { .. })
+            && *self.sealed_tail_lost_from.lock().unwrap() == Some(from)
+        {
+            *self.dropped.lock().unwrap() += 1;
+            return;
         }
         if matches!(
             msg,

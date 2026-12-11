@@ -2441,6 +2441,35 @@ fn sticky_holder_returns_config() -> SimConfig {
 /// holder (node 2 or 3) takes the lease meanwhile, so the holder's claim ends
 /// its sticky stream. The claim must journal the release (the sim no longer
 /// excuses the end), and the stream must not be grown or written after it.
+/// Q-STALE-ROOT-ANSWER (ADR-87 amendment A), the directed loss chain (run
+/// under `+s3ack`): node 2, the holder of the sticky grant on `d2`, claims the
+/// lease when node 1 dies (ADR-60) and is the root of its own stream. Once its
+/// takeover gate has settled a peer's rid as the root (a root row of its
+/// unshipped journal), it is cut from S3 for 12 s: nothing ships, its lease
+/// lapses and a peer claims it by TTL. Node 2 seals for the claimant, but
+/// every `SealedTail` it sends is lost, so the claim completes without its
+/// rows (ADR-51 R2) and node 2 is deposed with the row still in its journal.
+/// The peer's settle retries, routed by node 2's stream, then reach it.
+/// Before the fix it answered `Abandoned` from that row (I1, I1r), and its
+/// recovery stranded the row once S3 came back: the tombstone the requester
+/// was told about was in no log.
+fn stale_root_gate_crash_config() -> SimConfig {
+    let mut c = sticky_claim_config();
+    // Every op in node 2's own stream (`d2`): the gate's settles are of its
+    // keys.
+    c.dirs = vec!["d2".into()];
+    c.cross_ratio = 0.0;
+    c.faults.push(ScheduledFault {
+        at_ms: 2_600,
+        kind: FaultKind::CutWhenGateSettled {
+            node: 2,
+            within_ms: 40_000,
+            s3_cut_ms: 12_000,
+        },
+    });
+    c
+}
+
 fn sticky_claim_config() -> SimConfig {
     SimConfig {
         nodes: 3,
@@ -8984,6 +9013,7 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-holder-restarts-cut" => sticky_holder_restarts_cut_config(),
         "sticky-ttl" => sticky_ttl_config(),
         "sticky-claim" => sticky_claim_config(),
+        "stale-root-gate-crash" => stale_root_gate_crash_config(),
         "sticky-leave" => sticky_leave_config(),
         "sticky-leave-admin" => sticky_leave_admin_config(),
         "sticky-leave-root" => sticky_leave_root_config(),
@@ -29813,3 +29843,39 @@ fn an_op_is_not_ended_while_its_holder_answers_in_the_requester_too_cell() {
         );
     }
 }
+
+/// `sticky-claim+s3ack` seed 1618 under slow lease reads (Q-STALE-ROOT-ANSWER,
+/// ADR-87 amendment A). Node 2, the root of epoch 2 and the holder of its own
+/// sticky stream, had settled node 3's rid as the root in its takeover gate
+/// (a root row of its unshipped journal); deposed at t=25838, it answered
+/// node 3's retry routed by its stream `Abandoned` at t=25936 from that row
+/// (I1, I1r). It now holds the retry (`Held`) until the log carries the row
+/// or its recovery strands it, and the seed passes every oracle. (It
+/// replaces the expected-red pin of the item.)
+#[test]
+fn a_deposed_root_does_not_answer_from_its_unshipped_root_row_seed_1618() {
+    let mut config = label_config("sticky-claim+s3ack");
+    config.lease_reads = SLOW_LEASE_READS;
+    if let Err(e) = run_seed(1618, config) {
+        panic!("seed 1618: {e}");
+    }
+}
+
+/// Q-STALE-ROOT-ANSWER, the directed loss chain
+/// (`stale-root-gate-crash+s3ack`): the seeds of the first 500 where, before
+/// the fix, the deposed root answered the retry from its unshipped root row
+/// (I1r). Each passes the strict oracles now (I1, I1r, I4, `acked_in_log`,
+/// `acked_never_replayed`).
+#[test]
+fn the_directed_stale_root_chain_passes_the_strict_oracles() {
+    for seed in STALE_ROOT_DIRECTED_SEEDS {
+        if let Err(e) = run_seed(seed, label_config(STALE_ROOT_DIRECTED_LABEL)) {
+            panic!("{STALE_ROOT_DIRECTED_LABEL} seed {seed}: {e}");
+        }
+    }
+}
+
+const STALE_ROOT_DIRECTED_LABEL: &str = "stale-root-gate-crash+s3ack";
+
+/// The directed seeds that reached the answer before the fix.
+const STALE_ROOT_DIRECTED_SEEDS: [u64; 5] = [17, 128, 167, 225, 468];
