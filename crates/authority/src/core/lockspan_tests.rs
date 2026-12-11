@@ -297,6 +297,13 @@ fn doubted_full(
             let _ = fire_all(&mut r);
         }
         assert!(r.core.clients.contains_key(&rid), "finished too early");
+        if drop_token_grant {
+            // (Nothing held here any more: file 7's grant goes too.)
+            sync(&cell, &r);
+            let _woke = r.meta.locks().local_unlock(7, 5, 0, 9, r.clk());
+            let _woke = r.meta.locks().local_unlock(7, 6, 20, 29, r.clk());
+            assert!(r.meta.locks().drop_unreleased(7, gx));
+        }
         let rid2 = r.rid(2);
         sync(&cell, &r);
         r.step(Event::Submit {
@@ -820,6 +827,28 @@ fn lockspan_r1_a_restart_sends_the_old_ops_rotations() {
     assert!(
         until_rotation(&mut d.r, &d.cell, 2_000).is_some(),
         "the restart's rotation never left"
+    );
+}
+
+/// Review 7 S1: the rotations-out set lives in the lock table, which
+/// outlives an in-process restart; the restarted core (its flag fresh: it
+/// has set nothing) has none of the earlier core's requests out, so the
+/// set starts empty (`restart_ops`). Left over, an id would stay
+/// unconfirmed until some rotation went out again (confirm pins, held
+/// writes waiting to their deadline).
+#[test]
+fn lockspan_s1_a_restart_clears_the_earlier_cores_rotations_out() {
+    let mut d = doubted(7, 7, true);
+    sync(&d.cell, &d.r);
+    d.r.meta
+        .locks()
+        .set_rotations_out([d.gx].into_iter().collect());
+    assert!(!d.r.meta.locks().rotations_out().is_empty());
+    let _ = restart_core(&mut d.r);
+    assert!(
+        d.r.meta.locks().rotations_out().is_empty(),
+        "the earlier core's set stayed: {}",
+        d.r.meta.locks().rotation_state_debug()
     );
 }
 
@@ -2386,4 +2415,443 @@ fn lockspan_i2_owners_follow_a_recall_adopting_a_newer_id() {
     assert!(r.meta.locks().recall_held(7, gx2).is_some());
     assert_eq!(r.meta.locks().held(7).map(|h| h.id), Some(gx2));
     owners_still_held(r, cell, tag);
+}
+
+/// Q-UPGRADE-DROP setup: node 2 holds file 7 shared (`gs`, minted by node 1)
+/// under owner 5's read lock, and asks to upgrade it (exclusive). The request
+/// `r1` leaves; returned with node 2's harness and the request.
+fn upgrade_asked() -> (Harness, Harness, Cell, Cell, GrantId, PeerMsg) {
+    let (mut holder, mut r) = pair();
+    holder
+        .core
+        .locks_start(holder.clk(), &holder.meta, &mut Vec::new());
+    r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
+    let hcell = clocked(&holder);
+    let cell = clocked(&r);
+    let until = holder.clk().wait.plus(10_000_000);
+    let gs = holder
+        .meta
+        .locks()
+        .grant(1, 2, 7, LockMode::Shared, until, 0);
+    r.meta.locks().install_held(
+        7,
+        HeldGrant {
+            mode: LockMode::Shared,
+            ..held_of(&r, gs)
+        },
+    );
+    assert_eq!(lock_rw(&r, &cell, 7, 5, (0, 9), false), LocalOutcome::Done);
+    sync(&cell, &r);
+    let out = r.step(Event::Control {
+        op: OpId(5),
+        req: Control::Lock {
+            ino: 7,
+            mode: LockMode::Exclusive,
+            blocking: false,
+            waited_ms: 0,
+        },
+    });
+    let r1 = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| {
+            (to == 1 && matches!(m, PeerMsg::LockRequest { .. })).then(|| m.clone())
+        })
+        .unwrap_or_else(|| panic!("no upgrade request: {out:?}"));
+    (holder, r, hcell, cell, gs, r1)
+}
+
+/// Node 1 serves `req` (from node 2): its answer to node 2.
+fn owner_serves(holder: &mut Harness, hcell: &Cell, req: PeerMsg) -> PeerMsg {
+    sync(hcell, holder);
+    let mut out = holder.step(Event::Peer { from: 2, msg: req });
+    // (A reply the holder holds a moment comes with its timer.)
+    for _ in 0..100 {
+        if sends(&out).iter().any(|(to, _)| *to == 2) {
+            break;
+        }
+        holder.advance(10);
+        sync(hcell, holder);
+        out.extend(fire_all(holder));
+    }
+    sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| {
+            (to == 2
+                && matches!(
+                    m,
+                    PeerMsg::LockReply { .. }
+                        | PeerMsg::LockRenewed { .. }
+                        | PeerMsg::MutateReply { .. }
+                ))
+            .then(|| m.clone())
+        })
+        .unwrap_or_else(|| panic!("node 1 did not answer: {out:?}"))
+}
+
+/// Q1 (Q-UPGRADE-DROP, model test seed 7): the upgrade request times out at
+/// node 2 and is re-sent; node 1 serves the first one late (an exclusive
+/// grant replacing node 2's shared record). Its answer, though superseded
+/// by the re-send, is installed over the grant held here: node 2 writes
+/// under the owner's id. Red before the fix: dropped as superseded, node 2
+/// went on honouring the replaced id, its commits were refused and a
+/// release flush became a conflict copy.
+#[test]
+fn lockspan_q1_a_superseded_upgrade_answer_is_installed() {
+    let (mut holder, mut r, hcell, cell, gs, r1) = upgrade_asked();
+    let f = r.core.config().forward_timeout_ms;
+    for _ in 0..(f / 10 + 5) {
+        r.advance(10);
+        sync(&cell, &r);
+        let _ = fire_all(&mut r);
+    }
+    let reply = owner_serves(&mut holder, &hcell, r1);
+    let PeerMsg::LockReply {
+        outcome: crate::event::LockOutcome::Granted { id: gx, .. },
+        ..
+    } = reply.clone()
+    else {
+        panic!("not granted: {reply:?}");
+    };
+    assert!(
+        holder.meta.locks().get(gs).is_none(),
+        "the shared record stays"
+    );
+    sync(&cell, &r);
+    r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    });
+    assert_eq!(
+        r.meta.locks().held(7).map(|h| (h.id, h.mode)),
+        Some((gx, LockMode::Exclusive)),
+        "the superseded answer was dropped: node 2 still honours the replaced id"
+    );
+}
+
+/// Q6 (ADR-89, review 7 M1, model test seed 6375): as Q1, but the grant
+/// held here names another owner than the node that answers (a grant a
+/// takeover's successor renamed in place keeps the earlier owner in its
+/// record): the late answer is the same minter's newer id and is installed
+/// all the same. Red when the late answer must come from the record's
+/// owner.
+#[test]
+fn lockspan_q6_a_late_answer_is_matched_by_minter_not_by_the_records_owner() {
+    let (mut holder, mut r, hcell, cell, gs, r1) = upgrade_asked();
+    let mut h = r.meta.locks().held(7).expect("held");
+    assert_eq!(h.id, gs);
+    h.owner = 3;
+    r.meta.locks().install_held(7, h);
+    assert_eq!(r.meta.locks().held(7).map(|h| h.owner), Some(3));
+    let f = r.core.config().forward_timeout_ms;
+    for _ in 0..(f / 10 + 5) {
+        r.advance(10);
+        sync(&cell, &r);
+        let _ = fire_all(&mut r);
+    }
+    let reply = owner_serves(&mut holder, &hcell, r1);
+    let PeerMsg::LockReply {
+        outcome: crate::event::LockOutcome::Granted { id: gx, .. },
+        ..
+    } = reply.clone()
+    else {
+        panic!("not granted: {reply:?}");
+    };
+    sync(&cell, &r);
+    r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    });
+    assert_eq!(
+        r.meta.locks().held(7).map(|h| (h.id, h.mode)),
+        Some((gx, LockMode::Exclusive)),
+        "the late answer was dropped for the record's owner"
+    );
+}
+
+/// Q4 (ADR-89, review 7 M3): the upgrade request fails at the transport
+/// (delivery unknown) and the op asks again; node 1 had received it and
+/// serves it. Its answer, though its request was given up, is installed over
+/// the grant held here. Red without the request kept: dropped, node 2 went
+/// on honouring the replaced id.
+#[test]
+fn lockspan_q4_an_answer_to_a_request_failed_at_the_transport_is_installed() {
+    let (mut holder, mut r, hcell, cell, _gs, r1) = upgrade_asked();
+    let PeerMsg::LockRequest { req, .. } = r1.clone() else {
+        panic!("{r1:?}");
+    };
+    sync(&cell, &r);
+    let _ = r.step(Event::PeerFailed {
+        req,
+        to: 1,
+        outage: false,
+    });
+    let reply = owner_serves(&mut holder, &hcell, r1);
+    let PeerMsg::LockReply {
+        outcome: crate::event::LockOutcome::Granted { id: gx, .. },
+        ..
+    } = reply.clone()
+    else {
+        panic!("not granted: {reply:?}");
+    };
+    sync(&cell, &r);
+    r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    });
+    assert_eq!(
+        r.meta.locks().held(7).map(|h| (h.id, h.mode)),
+        Some((gx, LockMode::Exclusive)),
+        "the answer to the failed request was dropped"
+    );
+}
+
+/// Q5 (ADR-89, model test seed 9): the upgrade request is delivered twice
+/// and served twice, the second time minting over the first. The first
+/// answer is installed in time; the second, to a request already answered,
+/// is installed late over it: node 2 holds the owner's live id. Red without
+/// the answered request kept: the second answer was dropped and node 2
+/// went on honouring the replaced id.
+#[test]
+fn lockspan_q5_a_twice_served_requests_later_answer_is_installed() {
+    let (mut holder, mut r, hcell, cell, _gs, r1) = upgrade_asked();
+    let a1 = owner_serves(&mut holder, &hcell, r1.clone());
+    let a2 = owner_serves(&mut holder, &hcell, r1);
+    let id_of = |m: &PeerMsg| match m {
+        PeerMsg::LockReply {
+            outcome: crate::event::LockOutcome::Granted { id, .. },
+            ..
+        } => *id,
+        other => panic!("not granted: {other:?}"),
+    };
+    let (first, second) = (id_of(&a1), id_of(&a2));
+    assert!(second.seq > first.seq, "{first:?} {second:?}");
+    assert!(holder.meta.locks().get(second).is_some());
+    for m in [a1, a2] {
+        sync(&cell, &r);
+        r.step(Event::Peer { from: 1, msg: m });
+    }
+    assert_eq!(
+        r.meta.locks().held(7).map(|h| h.id),
+        Some(second),
+        "the later answer was dropped: node 2 honours a replaced id"
+    );
+}
+
+/// Q2 (Q-UPGRADE-DROP, the answer lost): node 1 serves the upgrade and its
+/// answer never comes. A commit of node 2 under the replaced shared id is
+/// refused at node 1; the refusal renews that grant at once, and the
+/// answer renames it to the owner's id, under which the engine sends the
+/// commit again (`reissue_after_lapse`) instead of keeping it as a conflict
+/// copy. Red before the fix: no renewal until the grant's renewal point.
+#[test]
+fn lockspan_q2_a_commit_refused_under_a_replaced_id_renews_it_at_once() {
+    let (mut holder, mut r, hcell, cell, gs, r1) = upgrade_asked();
+    let _lost = owner_serves(&mut holder, &hcell, r1);
+    let tag = LockTag(vec![LockToken::window(gs, 1_000_000)]);
+    let rid = r.rid(20);
+    sync(&cell, &r);
+    r.meta.locks().tag_begin(&tag, r.clk());
+    let out = r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(7),
+        tag: tag.clone(),
+    });
+    let fwd = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| {
+            (to == 1 && matches!(m, PeerMsg::MutateRequest { .. })).then(|| m.clone())
+        })
+        .unwrap_or_else(|| panic!("no forward: {out:?}"));
+    // Node 1's answer to the forward, as a refusal for its token (the
+    // executor's verdict once the replaced id's window is over or it is
+    // ended there: `LockLapsed`).
+    let mut refusal = owner_serves(&mut holder, &hcell, fwd);
+    let PeerMsg::MutateReply { outcome, .. } = &mut refusal else {
+        panic!("{refusal:?}");
+    };
+    *outcome = MutateOutcome::LockLapsed;
+    sync(&cell, &r);
+    let mut all = r.step(Event::Peer {
+        from: 1,
+        msg: refusal,
+    });
+    let poll = r.core.dl_t().lock_poll.clamp(1, 1_000);
+    for _ in 0..(poll / 10 + 5) {
+        if sends(&all)
+            .iter()
+            .any(|(to, m)| *to == 1 && matches!(m, PeerMsg::LockRenew { .. }))
+        {
+            break;
+        }
+        r.advance(10);
+        sync(&cell, &r);
+        all.extend(fire_all(&mut r));
+    }
+    let renew = sends(&all)
+        .into_iter()
+        .find_map(|(to, m)| (to == 1 && matches!(m, PeerMsg::LockRenew { .. })).then(|| m.clone()))
+        .unwrap_or_else(|| panic!("the refused grant was not renewed at once"));
+    let answer = owner_serves(&mut holder, &hcell, renew);
+    sync(&cell, &r);
+    r.step(Event::Peer {
+        from: 1,
+        msg: answer,
+    });
+    let now_id = r.meta.locks().held(7).map(|h| h.id).expect("held");
+    assert_ne!(now_id, gs, "not renamed to the owner's id");
+    assert!(holder.meta.locks().get(now_id).is_some());
+    // The engine's re-send takes its token afresh: under the owner's id.
+    let fresh = r.meta.locks().refresh_tag(&tag, r.clk());
+    assert_eq!(fresh.0.first().map(|t| t.grant), Some(now_id));
+}
+
+/// L2h (review 6 S-M): the doubted op's token grant (file 8's) left the node
+/// unrotated before the in-doubt end, and so did file 7's: nothing is held.
+/// A second write under the same token, at the core's gate behind the
+/// doubted op since before its end, waits for the gate (L2g), and leaves
+/// once the gate ends: the tick polls while a gate stands, though nothing is
+/// held. Red without the gates kept in `rotation_any` (never sent).
+#[test]
+fn lockspan_l2h_a_gated_write_leaves_when_the_gate_ends_with_nothing_held() {
+    let (mut d, rid2, end) = doubted_full(7, 8, false, true, true);
+    let rid2 = rid2.expect("submitted");
+    assert_eq!(d.r.meta.locks().held_count(), 0);
+    assert!(
+        !sends(&end)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid, .. } if *rid == rid2)),
+        "the gated write left under the doubted id at the in-doubt end"
+    );
+    assert!(d.r.core.clients.contains_key(&rid2), "not held at the gate");
+    let keep =
+        u64::try_from(d.r.core.lock_ttl_ms() + 2 * d.r.core.lock_margin_ms()).expect("positive");
+    let poll = d.r.core.dl_t().lock_poll.clamp(1, 1_000);
+    let mut sent = false;
+    for _ in 0..((keep + 2 * poll + 200) / 10) {
+        d.r.advance(10);
+        sync(&d.cell, &d.r);
+        let out = fire_all(&mut d.r);
+        if sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid, .. } if *rid == rid2))
+        {
+            sent = true;
+            break;
+        }
+    }
+    assert!(sent, "the gated write never left after its gate ended");
+}
+
+/// Q3 (ADR-89, model test seed 11): the upgrade request times out and is
+/// re-sent; node 1 serves the re-send first, then the first request, so
+/// the first request's grant is the newer one there. Its answer (installed
+/// late, Q1) comes first; the re-send's answer, older, comes last and is
+/// not installed over it: node 2 holds the owner's live id. Red before the
+/// fix: the older answer put node 2 back on a replaced id.
+#[test]
+fn lockspan_q3_a_reordered_older_grant_answer_is_not_installed() {
+    let (mut holder, mut r, hcell, cell, _gs, r1) = upgrade_asked();
+    let f = r.core.config().forward_timeout_ms;
+    let mut r2 = None;
+    for _ in 0..(3 * f / 10) {
+        r.advance(10);
+        sync(&cell, &r);
+        let out = fire_all(&mut r);
+        if let Some(m) = sends(&out).into_iter().find_map(|(to, m)| {
+            (to == 1 && matches!(m, PeerMsg::LockRequest { .. })).then(|| m.clone())
+        }) {
+            r2 = Some(m);
+            break;
+        }
+    }
+    let r2 = r2.expect("the upgrade request was not sent again");
+    let a2 = owner_serves(&mut holder, &hcell, r2);
+    let a1 = owner_serves(&mut holder, &hcell, r1);
+    let id_of = |m: &PeerMsg| match m {
+        PeerMsg::LockReply {
+            outcome: crate::event::LockOutcome::Granted { id, .. },
+            ..
+        } => *id,
+        other => panic!("not granted: {other:?}"),
+    };
+    let (older, newer) = (id_of(&a2), id_of(&a1));
+    assert!(newer.seq > older.seq);
+    assert!(holder.meta.locks().get(newer).is_some());
+    for m in [a1, a2] {
+        sync(&cell, &r);
+        r.step(Event::Peer { from: 1, msg: m });
+    }
+    assert_eq!(
+        r.meta.locks().held(7).map(|h| h.id),
+        Some(newer),
+        "an older answer was installed over the owner's live id"
+    );
+}
+
+/// L2i (model test seed 93): the doubted op wrote file 8 under file 7's
+/// token (`gx`). File 8's own grant (`gy`) is recalled and its owner
+/// unlocks: its release waits while the doubt's gate stands on file 8 (a
+/// copy of the op could still land on it under `gx`, live at the owner,
+/// over the next holder's writes), and `gy` stays renewed meanwhile. Once
+/// `gx` is rotated (the gate goes), the release goes. Red before the fix:
+/// released at once.
+#[test]
+fn lockspan_l2i_a_release_waits_for_a_cross_file_doubt_gate() {
+    let mut d = doubted(8, 7, false);
+    let (gx, gy) = (d.gx, d.gy);
+    recall_both(&mut d, 8, gy);
+    sync(&d.cell, &d.r);
+    let _woke = d.r.meta.locks().local_unlock(8, 5, 0, 9, d.r.clk());
+    assert!(d.r.meta.locks().begin_release(8).is_some());
+    let released = |out: &[Action]| {
+        sends(out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LockReleased { ino: 8, grant, .. } if *grant == gy))
+    };
+    let out = d.r.step(Event::LockFlushed {
+        ino: 8,
+        grant: gy,
+        ok: true,
+    });
+    assert!(
+        !released(&out),
+        "released while the doubt's gate stands on file 8"
+    );
+    let bound = 3 * d.r.core.config().forward_timeout_ms;
+    let mut all = Vec::new();
+    for _ in 0..bound / 10 {
+        d.r.advance(10);
+        sync(&d.cell, &d.r);
+        let out = fire_all(&mut d.r);
+        let renews: Vec<(OpId, Vec<crate::event::LockRenewEntry>)> = sends(&out)
+            .into_iter()
+            .filter_map(|(to, m)| match m {
+                PeerMsg::LockRenew { req, entries, .. } if to == 1 => Some((*req, entries.clone())),
+                _ => None,
+            })
+            .collect();
+        all.extend(out);
+        for (req, entries) in renews {
+            for e in entries {
+                let reply = owner_answers(&mut d.holder, &d.hcell, req, e, d.r.clk().honour);
+                sync(&d.cell, &d.r);
+                all.extend(d.r.step(Event::Peer {
+                    from: 1,
+                    msg: reply,
+                }));
+            }
+        }
+        if released(&all) {
+            break;
+        }
+    }
+    assert!(
+        rotations(&all).iter().any(|(_, _, e)| e.grant == gx),
+        "file 7's grant was not rotated"
+    );
+    assert!(
+        released(&all),
+        "the release never went once the gate was gone"
+    );
 }

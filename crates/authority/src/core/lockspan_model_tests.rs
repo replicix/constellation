@@ -26,7 +26,8 @@
 //!   and the window open), (a) no other write leaves (its first send)
 //!   tagged with an id of that lineage, and (b) no new range is granted
 //!   locally on any inode
-//!   registered for it (except under an id a renewal kept live after a
+//!   registered for it, and (c) the owner grants another node (4) no lock
+//!   on such an inode (except under an id a renewal kept live after a
 //!   transit longer than the attempts: ADR-49's accepted residual, counted);
 //! - I3: once the queue stops dropping messages and no new op comes, every
 //!   held write leaves, every rotation and confirmation ends, every release
@@ -173,6 +174,17 @@ struct World {
     /// owner's unlock waits for them, as the engine's does (its writes are
     /// flushed first).
     waiting: BTreeMap<Rid, u64>,
+    /// Node 4's lock requests (their inodes), for I4 (c).
+    node4_reqs: BTreeMap<OpId, u64>,
+    /// Grant ids the owner answered node 2 with that reached it within
+    /// their window (a lock reply or push): I1 exempts a replaced id only
+    /// when the replacing grant's answer never came in time
+    /// (Q-UPGRADE-DROP: one that came is installed, even superseded; a lost
+    /// or too late one is renewed through by the engine's re-send, which the
+    /// model does not run).
+    granted_seen: BTreeSet<GrantId>,
+    /// Node 2's lock requests, by req: when each was sent (honour clock).
+    req_sent: BTreeMap<OpId, (HonourMs, u64)>,
     /// Ids the owner rotated (answered a rotation request with another).
     rotated_at_owner: BTreeSet<GrantId>,
     /// Ids a renewal kept live at the owner after a transit longer than the
@@ -255,6 +267,9 @@ impl World {
             lane,
             lane_reqs: BTreeSet::new(),
             waiting: BTreeMap::new(),
+            node4_reqs: BTreeMap::new(),
+            granted_seen: BTreeSet::new(),
+            req_sent: BTreeMap::new(),
             rotated_at_owner: BTreeSet::new(),
             revived: BTreeSet::new(),
             faults: BTreeMap::new(),
@@ -289,6 +304,11 @@ impl World {
         // is recorded before a write the same step lets go after it, a gated
         // one behind it, and after one it sent before.)
         let mut failed = Vec::new();
+        for (_, m) in sends(&out) {
+            if let PeerMsg::LockRequest { req, sent, ino, .. } = m {
+                self.req_sent.insert(*req, (*sent, *ino));
+            }
+        }
         for a in &out {
             // A flush answered without leaving (refused here) is done too.
             if let Action::Reply { rid, .. } = a {
@@ -414,9 +434,10 @@ impl World {
                 .get(t.grant)
                 .is_some_and(|g| g.until > now.wait && g.confirms(t));
             exact
-                || t.recv.is_some_and(|r| {
-                    now.wall.0 < t.until_ms && now.honour.0 < r.saturating_add(t.remaining_ms)
-                })
+                || !locks.was_ended(t.grant)
+                    && t.recv.is_some_and(|r| {
+                        now.wall.0 < t.until_ms && now.honour.0 < r.saturating_add(t.remaining_ms)
+                    })
         };
         d.copies
             .iter()
@@ -464,13 +485,12 @@ impl World {
             // request path, not ADR-86's. Counted, reported, not checked.
             let replaced = ino.is_some_and(|ino| {
                 !self.live(t.grant)
-                    && self
-                        .holder
-                        .meta
-                        .locks()
-                        .grants_snapshot()
-                        .iter()
-                        .any(|g| g.node == 2 && g.ino == ino && g.id != t.grant)
+                    && self.holder.meta.locks().grants_snapshot().iter().any(|g| {
+                        g.node == 2
+                            && g.ino == ino
+                            && g.id != t.grant
+                            && !self.granted_seen.contains(&g.id)
+                    })
                     && !self.rotated_at_owner.contains(&t.grant)
             });
             if first && replaced {
@@ -592,6 +612,41 @@ impl World {
 
     fn take_holder(&mut self, out: Vec<Action>) {
         let from = self.owner;
+        // I4 (c): the owner grants node 4 no lock on a doubted op's inode
+        // while a copy of it can still land.
+        for (to, m) in sends(&out) {
+            let ino = match m {
+                PeerMsg::LockReply {
+                    req,
+                    outcome: crate::event::LockOutcome::Granted { .. },
+                } if to == 4 => self.node4_reqs.get(req).copied(),
+                PeerMsg::LockGranted {
+                    ino,
+                    outcome: crate::event::LockOutcome::Granted { .. },
+                    ..
+                } if to == 4 => Some(*ino),
+                _ => None,
+            };
+            let Some(ino) = ino else {
+                continue;
+            };
+            self.fault("node4_granted");
+            for d in &self.doubted {
+                if !d.inos.contains(&ino) {
+                    continue;
+                }
+                if let Some(id) = self.can_land(d) {
+                    panic!(
+                        "seed {} step {}: I4(c): node 4 granted {ino} while {:?}'s copy may \
+                         still land under {id:?}\n{}",
+                        self.seed,
+                        self.steps,
+                        d.rid,
+                        self.dump()
+                    );
+                }
+            }
+        }
         for (to, m) in sends(&out) {
             if to == 2 {
                 self.note(format!("send to 2 {m:?}"));
@@ -711,6 +766,40 @@ impl World {
             return;
         }
         sync(&self.cell, &self.r);
+        // (A grant answer delivered within its window: the node must learn
+        // its id, installed even when its request was given up meanwhile.
+        // One delivered past it, or lost, is not learned: the engine's
+        // renewal through a refused commit covers it.)
+        let margin = self.r.core.lock_margin_ms();
+        let in_time = |sent: HonourMs, ttl: u64, now: HonourMs| {
+            sent.0 + i64::try_from(ttl).unwrap_or(i64::MAX) - margin > now.0
+        };
+        let now_h = self.r.clk().honour;
+        // (Learned when it replaces a grant held here from the same minter:
+        // an answer that finds none here is not installed late, ADR-89.)
+        let holds_from = |ino: u64, id: GrantId| {
+            self.r
+                .meta
+                .locks()
+                .held(ino)
+                .is_some_and(|h| h.id.node == id.node && h.id.seq < id.seq)
+        };
+        let granted = match &m.msg {
+            PeerMsg::LockReply {
+                req,
+                outcome: crate::event::LockOutcome::Granted { id, ttl_ms, .. },
+            } => self
+                .req_sent
+                .get(req)
+                .filter(|(sent, ino)| in_time(*sent, *ttl_ms, now_h) && holds_from(*ino, *id))
+                .map(|_| *id),
+            PeerMsg::LockGranted {
+                ino,
+                sent,
+                outcome: crate::event::LockOutcome::Granted { id, ttl_ms, .. },
+            } => (in_time(*sent, *ttl_ms, now_h) && holds_from(*ino, *id)).then_some(*id),
+            _ => None,
+        };
         if let PeerMsg::LockRenewed { req, results } = &m.msg {
             if self.lane_reqs.remove(&req.0) {
                 let acts = self.lane.handle(
@@ -730,6 +819,9 @@ impl World {
             from: m.from,
             msg: m.msg,
         });
+        if let Some(id) = granted {
+            self.granted_seen.insert(id);
+        }
         self.take_r(out);
     }
 
@@ -1064,6 +1156,9 @@ impl World {
                 self.flushes.clear();
                 self.flushed.clear();
                 self.waiting.clear();
+                // (The earlier core's requests: their answers come to no one
+                // here, as a lost answer; the engine renews through.)
+                self.req_sent.clear();
                 self.lane_reqs.clear();
                 self.lane = RenewLane::new(i64::MAX / 4);
                 // An in-process restart of node 2's core (its table stays).
@@ -1114,6 +1209,7 @@ impl World {
                 self.note(format!("node 4 asks for {ino}"));
                 sync(&self.hcell, &self.holder);
                 let sent = self.holder.clk().honour;
+                self.node4_reqs.insert(OpId(4_000_000 + self.steps), ino);
                 let out = self.holder.step(Event::Peer {
                     from: 4,
                     msg: PeerMsg::LockRequest {

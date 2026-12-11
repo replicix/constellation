@@ -3218,6 +3218,12 @@ impl LockTables {
         marked
     }
 
+    /// ADR-86: the rotation requests the core last said it has out.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn rotations_out(&self) -> BTreeSet<GrantId> {
+        self.lock().rotations_out.clone()
+    }
+
     /// ADR-86: the rotation state, for a test's failure message.
     #[cfg(any(test, feature = "test-util"))]
     pub fn rotation_state_debug(&self) -> String {
@@ -8057,6 +8063,118 @@ mod token_tests {
         t.restart_ops(2, Now::same(30));
         assert!(t.take_rotations_due(Now::same(30), &none).contains(&g));
         assert!(t.lock().rotate_resent.contains(&g), "not marked re-sent");
+    }
+
+    /// ADR-86 (review 6 S-M): a doubted grant that left the node unrotated,
+    /// nothing else held: its gate keeps `rotation_any` (the core's tick
+    /// polls on it) until the gate ends, a token memory after the grant was
+    /// seen gone, and no longer.
+    #[test]
+    fn lockspan_a_gate_alone_keeps_rotation_any_until_it_ends() {
+        let t = LockTables::default();
+        t.set_token_memory_ms(1_000);
+        let g = GrantId { node: 1, seq: 1 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        t.rotate_doubted(
+            &LockTag(vec![LockToken::window(g, 50)]),
+            lockspan_rid(1),
+            &[7],
+            Now::same(0),
+        );
+        assert!(t.lost(7, g, Now::same(5)));
+        assert_eq!(t.held_count(), 0);
+        assert!(t.rotation_any(Now::same(10)), "the gate stands");
+        assert!(t.rotation_any(Now::same(900)), "the gate stands");
+        assert!(
+            !t.rotation_any(Now::same(1_100)),
+            "the gate outlived its end"
+        );
+    }
+
+    /// ADR-86 (model test seed 93): a recalled grant with no local lock left,
+    /// whose file a doubt's gate stands on (its op wrote it under another
+    /// file's grant), stays renewed: its release waits for the gate, and a
+    /// lapse would let the owner grant the file elsewhere meanwhile.
+    #[test]
+    fn lockspan_a_gated_recalled_grant_stays_renewed() {
+        let t = LockTables::default();
+        let gx = GrantId { node: 1, seq: 1 };
+        let gy = GrantId { node: 1, seq: 2 };
+        t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
+        t.install_held(
+            8,
+            HeldGrant {
+                id: gy,
+                recalled: true,
+                renew_at: HonourMs(0),
+                ..held(LockMode::Exclusive, i64::MAX / 4)
+            },
+        );
+        let _ = t.abandon_first_use(8, Now::same(0));
+        t.rotate_doubted(
+            &LockTag(vec![LockToken::window(gx, 50)]),
+            lockspan_rid(1),
+            &[8],
+            Now::same(0),
+        );
+        let due: Vec<u64> = t
+            .due_renewals(Now::same(10))
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            due.contains(&8),
+            "a gated recalled grant was not renewed: {due:?}"
+        );
+    }
+
+    /// ADR-89, review 7 M1: a takeover's successor renamed a grant in place
+    /// (its record keeps the earlier owner, the id is the successor's), and
+    /// the successor's late answer names its newer id of that grant, owner
+    /// itself: the same minter's newer id continues the grant (the op in
+    /// flight under the old id still holds the release, the old id is in the
+    /// lineage, the flags are kept), whatever the held record names as its
+    /// owner. Before, the owner field had to match: a fresh grant replaced
+    /// it, and the release went out with the old id's op unanswered.
+    #[test]
+    fn lockspan_a_successors_newer_id_continues_a_grant_renamed_in_place() {
+        let t = LockTables::default();
+        let old = GrantId { node: 2, seq: 5 };
+        let new = GrantId { node: 2, seq: 6 };
+        t.install_held(
+            7,
+            HeldGrant {
+                id: old,
+                owner: 1,
+                recalled: true,
+                written: true,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        let h = t.held(7).unwrap();
+        assert!(h.recalled && h.written, "{h:?}");
+        let sent = LockTag(vec![LockToken::window(old, 50)]);
+        t.tag_begin(&sent, Now::same(0));
+        t.install_held(
+            7,
+            HeldGrant {
+                id: new,
+                owner: 2,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        let now = t.held(7).unwrap();
+        assert_eq!(now.id, new);
+        assert!(now.recalled && now.written, "flags dropped: {now:?}");
+        assert!(
+            t.release_blocked(new, Now::same(1)).is_some(),
+            "the op in flight under the old id no longer holds the release"
+        );
+        assert_eq!(
+            t.refresh_tag(&sent, Now::same(1)).0[0].grant,
+            new,
+            "the old id is not in the lineage"
+        );
     }
 
     /// ADR-86 (m3): a rid the core finished, retried by rid, is held again.
