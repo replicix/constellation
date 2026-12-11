@@ -208,6 +208,26 @@ pub(crate) fn outcome_row_tx(
 }
 
 impl Meta {
+    /// [`Self::completed_outcome`] with the row's position, read in one
+    /// transaction: 0 means the outcome came from an applied segment, any
+    /// other value is this node's own journal seq (or a delegate's batch
+    /// it appended as the root), which says nothing of the log until that
+    /// seq has shipped (ADR-87, 2.4.3).
+    pub fn completed_entry(&self, rid: Rid) -> Result<Option<(CompletedOutcome, u64)>, MetaError> {
+        let r = self.db.read_tx();
+        match r.get(&self.completed, rid.to_key())? {
+            Some(v) => {
+                let position = u64::from_be_bytes(
+                    v.get(0..8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| MetaError::Invalid("completed row".into()))?,
+                );
+                Ok(Some((decode_outcome(&v)?, position)))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Everything the log (or this holder's own unshipped journal) says
     /// about `rid`: executed, refused, or nothing yet.
     pub fn completed_outcome(&self, rid: Rid) -> Result<Option<CompletedOutcome>, MetaError> {

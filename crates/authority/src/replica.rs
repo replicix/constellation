@@ -18,9 +18,9 @@ use constellation_fs_core::Ino;
 use constellation_meta::delegation::{DelegationTable, Ownership};
 use constellation_meta::locks::LockTag;
 use constellation_meta::{
-    execute_tagged, BackupRole, BackupTx, CompletedOutcome, DelegateTx, HintInstall, InboxAck,
-    JournalBatch, JournalPos, KeySet, LogRecord, Meta, MetaError, MetaStore, MutateOp, Position,
-    ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp, TouchSet,
+    execute_tagged, BackupRole, BackupTx, CompletedOutcome, DelegateTx, FwdKind, HintInstall,
+    InboxAck, JournalBatch, JournalPos, KeySet, LogRecord, Meta, MetaError, MetaStore, MutateOp,
+    Position, ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp, TouchSet,
 };
 use constellation_types::Code;
 
@@ -104,6 +104,19 @@ pub trait Replica {
     /// M13: what the log says about `rid` — executed, or refused with an
     /// code (an inbox refusal is an outcome too).
     fn completed_outcome(&self, rid: Rid) -> Result<Option<CompletedOutcome>, MetaError>;
+    /// ADR-87: [`Self::completed_outcome`] with the row's position, in one
+    /// read (`Meta::completed_entry`): 0 is the log's, anything else a
+    /// journal seq of this node's own.
+    fn completed_entry(&self, rid: Rid) -> Result<Option<(CompletedOutcome, u64)>, MetaError>;
+    /// ADR-87: the writes other sequencers answered this node for whose
+    /// outcome the log does not carry yet (`Meta::forwarded_awaiting_log`).
+    fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError>;
+    /// ADR-87: a replay of an acknowledged write settled refused or as a
+    /// conflict copy (`Meta::note_fwd_diverged`).
+    fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError>;
+    /// ADR-87: take the first unreported divergence naming `ino` or one of
+    /// `rids` (`Meta::take_fwd_diverged`).
+    fn take_fwd_diverged(&self, ino: Option<Ino>, rids: &[Rid]) -> Result<Option<Rid>, MetaError>;
     /// Whether `rid`'s outcome row came from an applied segment, not this
     /// node's journal (`Meta::outcome_from_log`).
     fn outcome_from_log(&self, rid: Rid) -> bool;
@@ -668,6 +681,9 @@ pub trait Replica {
     /// [`Self::holder_appends`] from stream index `from` on
     /// (`Meta::holder_appends_from`).
     fn holder_appends_from(&self, gen: u64, from: u64) -> Result<Vec<(u64, u64)>, MetaError>;
+    /// ADR-87: [`Self::holder_appends_from`] for every unshipped row of
+    /// the generation, appended or not (the root's own stream's rows).
+    fn stream_rows_from(&self, gen: u64, from: u64) -> Result<Vec<(u64, u64)>, MetaError>;
     /// Phase 2b: a delegate's backup persists its transactions; returns
     /// the highest index through which every transaction is in the log
     /// as this replica holds it or held here, contiguously above that
@@ -1168,6 +1184,22 @@ impl Replica for Meta {
 
     fn completed_outcome(&self, rid: Rid) -> Result<Option<CompletedOutcome>, MetaError> {
         Meta::completed_outcome(self, rid)
+    }
+
+    fn completed_entry(&self, rid: Rid) -> Result<Option<(CompletedOutcome, u64)>, MetaError> {
+        Meta::completed_entry(self, rid)
+    }
+
+    fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError> {
+        Meta::forwarded_awaiting_log(self)
+    }
+
+    fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError> {
+        Meta::note_fwd_diverged(self, rid, inos)
+    }
+
+    fn take_fwd_diverged(&self, ino: Option<Ino>, rids: &[Rid]) -> Result<Option<Rid>, MetaError> {
+        Meta::take_fwd_diverged(self, ino, rids)
     }
 
     fn outcome_from_log(&self, rid: Rid) -> bool {
@@ -1881,6 +1913,9 @@ impl Replica for Meta {
     }
     fn holder_appends_from(&self, gen: u64, from: u64) -> Result<Vec<(u64, u64)>, MetaError> {
         Meta::holder_appends_from(self, gen, from)
+    }
+    fn stream_rows_from(&self, gen: u64, from: u64) -> Result<Vec<(u64, u64)>, MetaError> {
+        Meta::stream_rows_from(self, gen, from)
     }
 
     fn deleg_backup_append(&self, gen: u64, txs: &[DelegateTx], in_log_cap: u64) -> Option<u64> {

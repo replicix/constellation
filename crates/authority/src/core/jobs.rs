@@ -74,7 +74,7 @@ const CLAIM_LOST_FAST_RETRIES: u32 = 3;
 /// bound counts rounds that *end*: under a writer that never lets the
 /// round end, a barrier behind a held-back row never reaches it and waits
 /// for its caller's own timeout instead.
-const BARRIER_ROUNDS: u32 = 3;
+pub(super) const BARRIER_ROUNDS: u32 = 3;
 
 /// How often the ERROR of a diverged sealed tail repeats while the takeover
 /// gate stays closed (`Core::reship_failed`).

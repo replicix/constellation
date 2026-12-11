@@ -249,6 +249,9 @@ pub enum SyncRequest {
     /// journal, which a busy holder never has.
     Barrier {
         ino: Ino,
+        /// ADR-87: also wait for the writes other sequencers answered this
+        /// node for (`Control::Barrier::forwarded`).
+        forwarded: bool,
         reply: tokio::sync::oneshot::Sender<Result<(), SyncFailure>>,
     },
     /// Upload `ino`'s pending chunks (all of them for `ino == 0`). EC2
@@ -412,6 +415,7 @@ pub enum SyncRequest {
         committed: u64,
         refused: bool,
         archive_bound: bool,
+        committed_on_group: u64,
     },
     /// The off-core lane sent a delegation renewal (urgent lane, ahead of
     /// its answer: [`Event::DelegRenewSentOffCore`]).

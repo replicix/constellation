@@ -4545,7 +4545,10 @@ fn a_release_decision_read_error_does_not_fail_the_rounds_waiters() {
     let waiter = OpId(1 << 51);
     let out = h.step(Event::Control {
         op: barrier,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     assert!(
         !out.iter()
@@ -23459,6 +23462,7 @@ mod locks {
                     committed: last,
                     refused: false,
                     archive_bound: false,
+                    committed_on_group: 0,
                 },
             });
         }
@@ -23492,6 +23496,7 @@ mod locks {
                 committed: last,
                 refused: false,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         });
         assert!(
@@ -46429,7 +46434,10 @@ fn a_barrier_inside_a_delegated_subtree_does_not_reach_the_delegate() {
     let barrier = OpId(1 << 50);
     let mut queue: std::collections::VecDeque<Event> = [Event::Control {
         op: barrier,
-        req: Control::Barrier { ino: Some(dir) },
+        req: Control::Barrier {
+            ino: Some(dir),
+            forwarded: false,
+        },
     }]
     .into();
     let mut to_delegate = Vec::new();
@@ -46572,7 +46580,10 @@ fn a_barrier_on_a_busy_holder_answers_once_its_own_position_ships() {
     let barrier = OpId(1 << 50);
     let first = h.step(Event::Control {
         op: barrier,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     let mut next = 2;
     let (done, puts) = drive_until_answered(&mut h, first, barrier, 2_000, |h| {
@@ -46634,7 +46645,10 @@ fn a_barrier_behind_a_held_back_row_fails_after_bounded_rounds() {
     let barrier = OpId(1 << 50);
     let first = h.step(Event::Control {
         op: barrier,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     let (done, _) = drive_until_answered(&mut h, first, barrier, 2_000, |_| {});
     let Some(Err(error)) = done else {
@@ -46661,7 +46675,10 @@ fn a_barrier_on_a_non_holder_with_a_journal_says_it_does_not_hold() {
     let barrier = OpId(1 << 50);
     let first = h.step(Event::Control {
         op: barrier,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     let (done, _) = drive_until_answered(&mut h, first, barrier, 200, |_| {});
     let Some(Err(error)) = done else {
@@ -46703,7 +46720,10 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     let waiting = OpId(1 << 50);
     let out = h.step(Event::Control {
         op: waiting,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     assert_eq!(answer(&out, waiting), None);
     // The round renews past half-TTL and loses the CAS to a takeover.
@@ -46769,7 +46789,10 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     let while_lost = OpId((1 << 50) + 1);
     let out = h.step(Event::Control {
         op: while_lost,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     let Some(Err(error)) = answer(&out, while_lost) else {
         panic!("a barrier asked while deposed was not refused");
@@ -46796,7 +46819,10 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     let mut first = out;
     first.extend(h.step(Event::Control {
         op: after,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     }));
     let (done, _) = drive_until_answered(&mut h, first, after, 200, |_| {});
     assert!(
@@ -46813,7 +46839,10 @@ fn a_barrier_around_a_deposition_waits_for_the_replay_not_the_strand() {
     let settled = OpId((1 << 50) + 3);
     let first = h.step(Event::Control {
         op: settled,
-        req: Control::Barrier { ino: None },
+        req: Control::Barrier {
+            ino: None,
+            forwarded: false,
+        },
     });
     let (done, _) = drive_until_answered(&mut h, first, settled, 200, |_| {});
     assert_eq!(done, Some(Ok(ControlOk::Done)));
@@ -47169,6 +47198,7 @@ fn a_delegates_late_answers_still_count() {
             committed: last,
             refused: false,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     assert_eq!(
@@ -47277,6 +47307,7 @@ fn a_late_stream_ack_from_an_earlier_tenure_of_the_same_root_is_not_credited() {
             committed: last,
             refused: false,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     assert_eq!(
@@ -47294,6 +47325,7 @@ fn a_late_stream_ack_from_an_earlier_tenure_of_the_same_root_is_not_credited() {
             committed: last,
             refused: false,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     assert_eq!(h.core.dl.mine[&7].streamed_through, last);
@@ -47355,6 +47387,7 @@ fn a_root_found_after_none_gets_every_unretired_row_again() {
             committed: 0,
             refused: false,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     assert_eq!(h.core.dl.mine[&7].streamed_through, first);
@@ -47434,6 +47467,7 @@ fn a_granted_renewal_ends_the_streams_refusal_backoff() {
             committed: 0,
             refused: true,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     assert!(batch(&out).is_none(), "re-sent at once: {out:?}");
@@ -47507,6 +47541,7 @@ fn a_refusal_backs_off_from_a_few_ticks_not_from_what_the_roots_absence_raised()
             committed: 0,
             refused: true,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     let tick = h.core.cfg.delegation_stream_tick_ms.max(1) as i64;
@@ -48373,6 +48408,7 @@ fn a_resume_from_the_root_streams_the_rows_at_once_through_a_refusal_backoff() {
             committed: 0,
             refused: true,
             archive_bound: false,
+            committed_on_group: 0,
         },
     });
     assert!(h.core.dl.mine[&7].refusal_backoff_ms > 0);
@@ -48427,6 +48463,7 @@ fn refused_ack(from: NodeId, req: OpId, round: u64) -> Event {
             committed: 0,
             refused: true,
             archive_bound: false,
+            committed_on_group: 0,
         },
     }
 }
@@ -49069,6 +49106,7 @@ fn stream_ack_committed(
             committed,
             refused: false,
             archive_bound: false,
+            committed_on_group: 0,
         },
     }
 }
@@ -55392,6 +55430,7 @@ mod stream_end {
                 committed: 0,
                 refused: false,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         });
         let resent = sends(&out)
@@ -55432,6 +55471,7 @@ mod stream_end {
                 committed: 0,
                 refused: false,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         });
         assert_eq!(
@@ -58093,7 +58133,7 @@ mod deleg_group {
     /// A root's lease with node 2 as its one backup, held at epoch 1: its
     /// acknowledgements rest on node 2's append of the journal
     /// (`durable_jseq`), and the backup has acknowledged nothing yet.
-    fn root_backed_by_node_2() -> Harness {
+    pub(super) fn root_backed_by_node_2() -> Harness {
         let mut h = Harness::new(1);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
@@ -58148,7 +58188,7 @@ mod deleg_group {
 
     /// The root `h` (node 1) holds generation 7 of `/d` delegated to node 3,
     /// renewed once; node 3's batch of one create (stream index 1) goes in.
-    fn root_takes_a_delegates_batch(h: &mut Harness) -> Vec<Action> {
+    pub(super) fn root_takes_a_delegates_batch(h: &mut Harness) -> Vec<Action> {
         let dir = delegated_to_me(&h.meta, 3);
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
@@ -58316,7 +58356,7 @@ mod deleg_group {
 
     /// Node 3's batch of one create at stream index `idx` of generation 7,
     /// taken by the root `h` after [`root_takes_a_delegates_batch`] (index 1).
-    fn root_takes_batch_at(h: &mut Harness, idx: u64) -> Vec<Action> {
+    pub(super) fn root_takes_batch_at(h: &mut Harness, idx: u64) -> Vec<Action> {
         root_takes_batch_of_round(h, idx, 1)
     }
 
@@ -58868,6 +58908,7 @@ mod deleg_group {
                 committed: 0,
                 refused: true,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         }
     }
@@ -59200,6 +59241,7 @@ mod deleg_group {
                 committed: last,
                 refused: false,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         };
         let dout = d.step(rout);
@@ -85020,6 +85062,7 @@ mod step9_one_stream_per_node {
                 committed: 0,
                 refused,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         }
     }
@@ -87498,7 +87541,7 @@ mod step4_sticky {
         )
     }
 
-    fn control_delegate(
+    pub(super) fn control_delegate(
         h: &mut Harness,
         op: u64,
         dir: constellation_fs_core::Ino,
@@ -87517,7 +87560,7 @@ mod step4_sticky {
 
     /// The root with `d1` and `d2`, a placement that would take a grant
     /// back, and node 2's link up.
-    fn root_with_two_dirs() -> (
+    pub(super) fn root_with_two_dirs() -> (
         Harness,
         constellation_fs_core::Ino,
         constellation_fs_core::Ino,
@@ -87528,7 +87571,7 @@ mod step4_sticky {
         (h, d1, d2)
     }
 
-    fn sticky_gen_of(h: &Harness, dir: constellation_fs_core::Ino) -> u64 {
+    pub(super) fn sticky_gen_of(h: &Harness, dir: constellation_fs_core::Ino) -> u64 {
         let d = h.meta.delegation_table().get(dir).expect("granted");
         assert_eq!(d.kind, SubtreeKind::Sticky, "{d:?}");
         d.gen
@@ -87970,7 +88013,7 @@ mod step4_sticky {
 
     // ---- plan 46 M1.3 step 13: `repair abandon` ----
 
-    fn abandon_node(
+    pub(super) fn abandon_node(
         h: &mut Harness,
         op: u64,
         node: NodeId,
@@ -87986,14 +88029,14 @@ mod step4_sticky {
         })
     }
 
-    fn answer_of(out: &[Action], op: u64) -> Option<Result<ControlOk, String>> {
+    pub(super) fn answer_of(out: &[Action], op: u64) -> Option<Result<ControlOk, String>> {
         out.iter().find_map(|a| match a {
             Action::ControlDone { op: o, result } if *o == OpId(op) => Some(result.clone()),
             _ => None,
         })
     }
 
-    fn void_reqs(out: &[Action]) -> Vec<(NodeId, OpId, u64)> {
+    pub(super) fn void_reqs(out: &[Action]) -> Vec<(NodeId, OpId, u64)> {
         sends(out)
             .into_iter()
             .filter_map(|(to, m)| match m {
@@ -88017,7 +88060,7 @@ mod step4_sticky {
     /// The root with a sticky grant of `d1` to node 3, nodes 2 and 3 on the
     /// roster and node 2's link up (a reader), the holder silent past
     /// `delegation_ttl_ms`.
-    fn root_with_a_silent_sticky_holder() -> (Harness, u64) {
+    pub(super) fn root_with_a_silent_sticky_holder() -> (Harness, u64) {
         let (mut h, d1, _d2) = root_with_two_dirs();
         h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
         h.step(Event::Peers {
@@ -90555,6 +90598,7 @@ mod step5_sticky_release {
                 committed: 0,
                 refused: false,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         });
         // The root's segment appends the row and ends the stream.
@@ -93777,6 +93821,7 @@ mod step5_sticky_release {
                         committed: 0,
                         refused: false,
                         archive_bound: false,
+                        committed_on_group: 0,
                     },
                 }));
             }
@@ -95243,7 +95288,7 @@ mod route_fence_executor {
     }
 
     /// A create in `dir` from `from`, forwarded as request `req`.
-    fn forward(
+    pub(super) fn forward(
         h: &mut Harness,
         dir: constellation_fs_core::Ino,
         from: NodeId,
@@ -95309,14 +95354,14 @@ mod route_fence_executor {
         out
     }
 
-    fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
+    pub(super) fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
         sends(out).into_iter().find_map(|(t, m)| match m {
             PeerMsg::MutateReply { outcome, .. } if t == to => Some(outcome.clone()),
             _ => None,
         })
     }
 
-    fn ran(h: &Harness, from: NodeId, seq: u64) -> bool {
+    pub(super) fn ran(h: &Harness, from: NodeId, seq: u64) -> bool {
         let rid = Rid {
             node: from,
             incarnation: 1,
@@ -95644,7 +95689,7 @@ mod route_fence_executor {
     /// An attempt whose dependencies this node has not reached, routed by
     /// generation 7, parks; the dependency is then reached (`deps` lowered:
     /// the log applying what it waited for).
-    fn park_a_forward(h: &mut Harness, d1: constellation_fs_core::Ino) {
+    pub(super) fn park_a_forward(h: &mut Harness, d1: constellation_fs_core::Ino) {
         let ahead = Position {
             seq: 99,
             ..Position::ZERO
@@ -95658,7 +95703,7 @@ mod route_fence_executor {
         );
     }
 
-    fn reach_deps(h: &mut Harness) {
+    pub(super) fn reach_deps(h: &mut Harness) {
         for p in &mut h.core.dl.mine.get_mut(&7).unwrap().parked {
             p.deps = Position::ZERO;
         }
@@ -101233,7 +101278,7 @@ mod root_own_sticky {
 
     /// The root (node 1, the lease held, epoch 1) with a peer (node 2) at
     /// `rtt_ms` on its roster, and two directories `w1`, `w2`.
-    fn root_with_peer(rtt_ms: Option<u64>) -> (Harness, Vec<Ino>) {
+    pub(super) fn root_with_peer(rtt_ms: Option<u64>) -> (Harness, Vec<Ino>) {
         let mut h = Harness::new(1);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
@@ -101282,21 +101327,24 @@ mod root_own_sticky {
     }
 
     /// The root writes `dir` (40 ops) and the placement runs once.
-    fn root_dominates(h: &mut Harness, dir: Ino) {
+    pub(super) fn root_dominates(h: &mut Harness, dir: Ino) {
         for _ in 0..40 {
             h.core.place_note(1, [dir]);
         }
         tick(h);
     }
 
-    fn own_grant_of(h: &Harness, dir: Ino) -> Option<constellation_meta::delegation::Delegation> {
+    pub(super) fn own_grant_of(
+        h: &Harness,
+        dir: Ino,
+    ) -> Option<constellation_meta::delegation::Delegation> {
         h.meta
             .delegation_table()
             .get(dir)
             .filter(|d| d.node == 1 && d.kind == SubtreeKind::Sticky)
     }
 
-    fn create_in(h: &Harness, dir: Ino, name: &str) -> MutateOp {
+    pub(super) fn create_in(h: &Harness, dir: Ino, name: &str) -> MutateOp {
         MutateOp::Create {
             parent: dir,
             name: name.into(),
@@ -101307,7 +101355,7 @@ mod root_own_sticky {
         }
     }
 
-    fn submit_in(h: &mut Harness, seq: u64, dir: Ino, name: &str) -> (Rid, Vec<Action>) {
+    pub(super) fn submit_in(h: &mut Harness, seq: u64, dir: Ino, name: &str) -> (Rid, Vec<Action>) {
         let rid = h.rid(seq);
         let op = create_in(h, dir, name);
         let out = h.step(Event::Submit {
@@ -101326,7 +101374,7 @@ mod root_own_sticky {
     }
 
     /// The archive carries what the root journaled; the root takes a step.
-    fn archive_and_step(h: &mut Harness) -> Vec<Action> {
+    pub(super) fn archive_and_step(h: &mut Harness) -> Vec<Action> {
         let mut out = h.archive_lands();
         out.extend(h.step(Event::Activity {
             last_write: WaitMs(0),
@@ -102166,6 +102214,7 @@ mod root_own_sticky {
                 committed: 0,
                 refused: false,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         });
         assert_eq!(h.core.dl.mine[&d.gen].streamed_through, 2);
@@ -102305,7 +102354,7 @@ mod root_own_sticky {
     }
 
     /// A forward into the subtree from node 2, routed by `routed_gen`.
-    fn forward_into(
+    pub(super) fn forward_into(
         h: &mut Harness,
         dir: Ino,
         seq: u64,
@@ -102367,7 +102416,7 @@ mod root_own_sticky {
         })
     }
 
-    fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
+    pub(super) fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
         sends(out).into_iter().find_map(|(t, m)| match m {
             PeerMsg::MutateReply { outcome, .. } if t == to => Some(outcome.clone()),
             _ => None,
@@ -109489,6 +109538,14 @@ mod relunr;
 #[path = "lockspan_tests.rs"]
 mod lockspan;
 
+#[path = "ackfix_tests.rs"]
+mod ackfix;
+#[path = "ackfix_barrier_tests.rs"]
+mod ackfix_barrier;
+#[path = "ackfix_mut_tests.rs"]
+mod ackfix_mut;
+#[path = "ackfix_req_tests.rs"]
+mod ackfix_req;
 #[path = "lockspan_model_tests.rs"]
 mod lockspan_model;
 

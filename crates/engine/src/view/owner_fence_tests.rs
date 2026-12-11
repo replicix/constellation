@@ -4237,3 +4237,32 @@ fn a_deferred_close_with_a_stale_token_is_refused_and_not_retried() {
     );
     assert_eq!(seen.commit_tags[0].0.len(), 1, "{:?}", seen.commit_tags);
 }
+
+/// E1 (ADR-87): an `fsync` that waits for the log (`Durable`) asks its
+/// barrier to wait for the writes other sequencers answered this node for.
+#[test]
+fn e1_a_durable_fsync_barrier_asks_for_the_forwarded_writes() {
+    let mut f = fenced_fs();
+    let mut core = std::mem::replace(&mut f._core, tokio::sync::mpsc::unbounded_channel().1);
+    let (flags, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(req) = core.blocking_recv() {
+            if let SyncRequest::Barrier {
+                forwarded, reply, ..
+            } = req
+            {
+                let _ = flags.send(forwarded);
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    f.fs.sync_barrier_at(ROOT_INO, constellation_vfs::Durability::Durable)
+        .expect("the barrier is answered");
+    let forwarded = seen
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a barrier was sent");
+    assert!(
+        forwarded,
+        "the barrier did not ask for the forwarded writes"
+    );
+}

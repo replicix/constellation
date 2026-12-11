@@ -100,7 +100,11 @@ impl EngineControl {
         self.acquire_write_lease()?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.sync_tx
-            .send(sync::SyncRequest::Barrier { ino, reply })
+            .send(sync::SyncRequest::Barrier {
+                ino,
+                forwarded: false,
+                reply,
+            })
             .map_err(|_| "sync task is not running".to_string())?;
         tokio::task::block_in_place(|| self.rt.block_on(receive))
             .map_err(|_| "snapshot barrier stopped".to_string())?

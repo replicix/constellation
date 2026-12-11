@@ -9,6 +9,7 @@
 //! `AUTHORITY_SIM_SEED=<seed> cargo test -p constellation-authority --test sim replay_seed -- --nocapture --exact`.
 
 mod sim {
+    pub mod ackfix;
     pub mod bus;
     pub mod check;
     pub mod chunks;
@@ -319,6 +320,22 @@ fn replay_seed() {
         Ok("acks3") => ack_s3_config(),
         Ok("backup-far") | Ok("far") => far_config(),
         Ok("far-root-writes") => far_root_writes_config(),
+        // ADR-87 (ackfix), spec 4.3.
+        Ok("sticky-peer-lost") => sticky_peer_lost_config(),
+        Ok("designated-peer-lost") => designated_peer_lost_config(),
+        Ok("far-root-peer-lost") => far_root_peer_lost_config(),
+        Ok("sticky-index-reuse") => sticky_index_reuse_config(),
+        Ok("epoch-one-peer-lost") => epoch_one_peer_lost_config(),
+        Ok("epoch-one-peer-waits") => epoch_one_peer_waits_config(),
+        Ok("sticky-holder-root-cut") => sticky_holder_root_cut_config(),
+        Ok("sticky-root-failover-slow") => sticky_root_failover_slow_config(),
+        Ok("sticky-holder-abandoned") => sticky_holder_abandoned_config(),
+        Ok("sticky-holder-abandoned-s3less") => sticky_holder_abandoned_s3less_config(),
+        Ok("sticky-holder-root-cut-requester-too") => sticky_holder_root_cut_requester_too_config(),
+        Ok("sticky-backed-root-latency") => sticky_backed_root_latency_config(),
+        Ok("barrier-forwarded") => barrier_forwarded_config(),
+        Ok("barrier-forwarded-b") => barrier_forwarded_b_config(),
+        Ok("barrier-forwarded-c") => barrier_forwarded_c_config(),
         Ok("far-root-writes-paused") => far_root_writes_paused_config(),
         Ok("far-root-writes-shared") => far_root_writes_shared_config(),
         Ok("far-root-writes-shared-designee-runs") => far_root_writes_shared_designee_runs_config(),
@@ -2390,6 +2407,7 @@ fn sticky_holder_dies_config() -> SimConfig {
                     node: 2,
                     force: true,
                     within_ms: 10_000,
+                    live: false,
                 },
             },
         ],
@@ -2606,6 +2624,410 @@ fn sticky_holder_restarts_config() -> SimConfig {
         ],
         ..delegated_config()
     }
+}
+
+// ---------------------------------------------------------------------------
+// ADR-87 (ackfix): the cells of spec 4.3. Each is red on main for the reason
+// the spec names (a behaviour oracle of `sim/ackfix.rs`), green with the fix,
+// and registered as a sweep label (`AUTHORITY_SIM_CONFIG=<label>[+s3ack]`).
+// `w` is the settle window (3 s here), `m` the expiry margin (0.5 s), `F` the
+// forward timeout (0.4 s) of `sim_core_config`.
+// ---------------------------------------------------------------------------
+
+/// Three nodes on the default (no backup) core: node 2 holds a sticky grant on
+/// `a`; node 3's first client writes `a` (a peer into the holder's stream),
+/// node 2's second client writes it too (the holder's own rows), and every
+/// other client writes `b` or the root.
+fn ackfix_sticky_base() -> SimConfig {
+    SimConfig {
+        nodes: 3,
+        clients_per_node: 2,
+        ops_per_client: 14,
+        names: 4,
+        random_faults: 0,
+        strict: true,
+        read_ratio: 0.3,
+        dirs: vec!["b".into(), "a".into()],
+        delegations: Vec::new(),
+        sticky_delegations: vec![("a".into(), 2)],
+        cross_ratio: 0.0,
+        ..delegated_config()
+    }
+}
+
+/// `sticky-peer-lost`: node 2 runs a forward of node 3 in `a` and is lost for
+/// good (machine loss: a fresh store, no restart) before its row reaches the
+/// root; the operator abandons it, `--force`. What node 3 was told must be in
+/// the bucket's log (I1r, `acked_in_log`), and its create ends.
+fn sticky_peer_lost_config() -> SimConfig {
+    SimConfig {
+        faults: vec![
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::LoseAfterPeerExec {
+                    node: 2,
+                    peer: 3,
+                    restart_ms: None,
+                    keep: sim::run::Keep::Nothing,
+                },
+            },
+            ScheduledFault {
+                at_ms: 4_500,
+                kind: FaultKind::AbandonAfterLoss {
+                    node: 2,
+                    within_ms: 40_000,
+                },
+            },
+        ],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// `designated-peer-lost`: the same with `a` an offline designation of node 2
+/// (`DelegateDir`, not sticky).
+fn designated_peer_lost_config() -> SimConfig {
+    SimConfig {
+        sticky_delegations: Vec::new(),
+        designations: vec![("a".into(), 2)],
+        ..sticky_peer_lost_config()
+    }
+}
+
+/// `far-root-peer-lost`: `far-root-writes` (the root's own sticky stream on
+/// `d1`, every pair far) with node 2 writing `d1`; the root is lost after it
+/// runs a forward of node 2 (S2), and a new root takes over.
+fn far_root_peer_lost_config() -> SimConfig {
+    SimConfig {
+        faults: vec![
+            ScheduledFault {
+                at_ms: 2_500,
+                kind: FaultKind::LoseAfterPeerExec {
+                    node: 1,
+                    peer: 2,
+                    restart_ms: None,
+                    keep: sim::run::Keep::Nothing,
+                },
+            },
+            ScheduledFault {
+                at_ms: 4_500,
+                kind: FaultKind::AbandonAfterLoss {
+                    node: 1,
+                    within_ms: 40_000,
+                },
+            },
+        ],
+        ..far_root_writes_config()
+    }
+}
+
+/// `sticky-index-reuse`: lost answers of node 2 to node 3 make it retry by
+/// rid (a dedup answer), then node 2 loses its power after running a forward
+/// of node 3: the journal is cut back to its last sync, and the restart
+/// journals on over the lost indices. A position that named a lost index must
+/// not name another rid's row (`positions_name_log_rows`).
+fn sticky_index_reuse_config() -> SimConfig {
+    let mut faults: Vec<ScheduledFault> = [600, 1_300]
+        .into_iter()
+        .map(|at_ms| ScheduledFault {
+            at_ms,
+            kind: FaultKind::CutOnAnswer {
+                node: 2,
+                peer: 3,
+                for_ms: 600,
+                inbox_ever_only: false,
+            },
+        })
+        .collect();
+    faults.push(ScheduledFault {
+        at_ms: 2_500,
+        kind: FaultKind::LoseAfterPeerExec {
+            node: 2,
+            peer: 3,
+            restart_ms: Some(3_000),
+            keep: sim::run::Keep::Synced,
+        },
+    });
+    SimConfig {
+        // (Node 2's own clients write on after the restart, over the indices
+        // the power loss gave back.)
+        ops_per_client: 40,
+        faults,
+        ..ackfix_sticky_base()
+    }
+}
+
+/// Two nodes with `epoch_slack` 1: the root alone loses S3 (P2P stays up) and
+/// takes a continuation epoch of one member, the peer being no member.
+fn ackfix_epoch_one_base() -> SimConfig {
+    SimConfig {
+        nodes: 2,
+        clients_per_node: 2,
+        ops_per_client: 16,
+        names: 4,
+        random_faults: 0,
+        read_ratio: 0.3,
+        epoch_slack: 1,
+        core: std::sync::Arc::new(sim::run::flex_core_config),
+        faults: vec![ScheduledFault {
+            at_ms: 1_500,
+            kind: FaultKind::HolderCutEpoch {
+                for_ms: 8_000,
+                decline: true,
+            },
+        }],
+        ..SimConfig::default()
+    }
+}
+
+/// `epoch-one-peer-lost`: the root, in its epoch of one, is lost after it
+/// runs a forward of the peer. What the peer was told must be in the log.
+fn epoch_one_peer_lost_config() -> SimConfig {
+    let mut cfg = ackfix_epoch_one_base();
+    cfg.faults.push(ScheduledFault {
+        at_ms: 2_500,
+        kind: FaultKind::LoseAfterPeerExec {
+            node: 1,
+            peer: 2,
+            restart_ms: None,
+            keep: sim::run::Keep::Nothing,
+        },
+    });
+    cfg
+}
+
+/// `epoch-one-peer-waits`: no loss; the hold outlasts the settle cap
+/// (14.9 s), and the peer's ops, refused or held, end `Accepted` after it.
+fn epoch_one_peer_waits_config() -> SimConfig {
+    let mut cfg = ackfix_epoch_one_base();
+    cfg.faults = vec![ScheduledFault {
+        at_ms: 1_500,
+        kind: FaultKind::HolderCutEpoch {
+            for_ms: 18_000,
+            decline: true,
+        },
+    }];
+    cfg
+}
+
+/// `sticky-holder-root-cut` (M1 A): the holder is cut from the root (only) for
+/// `2 (w - m)`; node 3 reaches both and writes into `a` throughout.
+fn sticky_holder_root_cut_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 40,
+        faults: vec![ScheduledFault {
+            at_ms: 2_000,
+            kind: FaultKind::CutHolderFromRoot {
+                holder: 2,
+                for_ms: 5_000,
+            },
+        }],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// `sticky-root-failover-slow` (M1 B): the root crashes and the takeover
+/// outlasts `w - m`; node 3 writes into `a`.
+fn sticky_root_failover_slow_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 40,
+        faults: vec![ScheduledFault {
+            at_ms: 2_000,
+            kind: FaultKind::CrashHolder {
+                restart_ms: Some(8_000),
+                keep_journal: true,
+            },
+        }],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// `sticky-holder-abandoned` (M1 C): the holder is cut from the root for good
+/// and abandoned after `2 w`; node 3's ops must end.
+fn sticky_holder_abandoned_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 40,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::CutHolderFromRoot {
+                    holder: 2,
+                    for_ms: 60_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 8_000,
+                kind: FaultKind::AbandonNode {
+                    node: 2,
+                    force: true,
+                    within_ms: 30_000,
+                    live: false,
+                },
+            },
+        ],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// `sticky-holder-abandoned-s3less` (M25c): `sticky-holder-abandoned` with the
+/// requester's own S3 down for the whole run, so it applies no segment and
+/// learns of nothing from the log, and the holder cut from S3 as well, so it
+/// does not learn of the abandon from the log either; the operator forces the
+/// abandon of the holder (which it took for down: it only reached it cut off)
+/// while the holder still answers node 3. Neither the log nor the holder
+/// ends node 3's waits: the probe of the lease holder is the only exit.
+fn sticky_holder_abandoned_s3less_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 40,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 500,
+                kind: FaultKind::CutS3 {
+                    node: 3,
+                    for_ms: 70_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 500,
+                kind: FaultKind::CutS3 {
+                    node: 2,
+                    for_ms: 70_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::CutHolderFromRoot {
+                    holder: 2,
+                    for_ms: 60_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 8_000,
+                kind: FaultKind::AbandonNode {
+                    node: 2,
+                    force: true,
+                    within_ms: 30_000,
+                    live: true,
+                },
+            },
+        ],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// `sticky-holder-root-cut-requester-too` (M24): the holder and the
+/// requester are both cut from the root, for longer than a client op's whole
+/// deadline (12 s), and linked to each other. Once the holder's renewal window has lapsed it cannot
+/// renew, so it answers `AwaitingArchive`; the root is out of the requester's
+/// reach, so only the resends to the holder keep the requester's waits fresh.
+/// Not one op the holder answered `AwaitingArchive` ends in an `EIO`. (An op
+/// sent inside the holder's window runs at the holder, which parks the answer
+/// silently: the requester hears nothing of it and may end it in doubt by
+/// ADR-77's silence, which is not this cell's check.)
+fn sticky_holder_root_cut_requester_too_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 40,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::CutHolderFromRoot {
+                    holder: 2,
+                    for_ms: 20_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::Partition {
+                    a: 3,
+                    b: 1,
+                    for_ms: 20_000,
+                },
+            },
+        ],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// `sticky-backed-root-latency`: `ack=local`, node 3 within the backup budget
+/// of the root, the sticky holder (node 2) far from both; peer writes into
+/// `a`. No fault: it reports `SWEEP-PARKED-WAIT`.
+fn sticky_backed_root_latency_config() -> SimConfig {
+    SimConfig {
+        core: std::sync::Arc::new(sim::run::backup_core_config),
+        rtts: vec![((1, 2), 120), ((2, 3), 120)],
+        ..ackfix_sticky_base()
+    }
+}
+
+/// Node 3's forwarded barrier, asked at the times a few of its writes have
+/// been answered by another sequencer.
+fn barrier_faults() -> Vec<ScheduledFault> {
+    [2_500, 4_000, 5_500, 7_000]
+        .into_iter()
+        .map(|at_ms| ScheduledFault {
+            at_ms,
+            kind: FaultKind::BarrierForwarded { node: 3 },
+        })
+        .collect()
+}
+
+/// `barrier-forwarded`: node 3 forwards writes into a placed delegate's subtree
+/// (with a backup), then asks the `--fsync-mode s3` barrier: at its answer the
+/// bucket's log must carry them.
+fn barrier_forwarded_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 20,
+        faults: barrier_faults(),
+        ..delegated_backup_config()
+    }
+}
+
+/// Variant B: a sticky holder under the negative control `ns_remote_final`
+/// (it answers node 3 from its journal, as before ADR-87): the barrier alone
+/// must still wait for the log. The peer-answer oracles only count here.
+fn barrier_forwarded_b_config() -> SimConfig {
+    ns_remote_final(SimConfig {
+        ops_per_client: 20,
+        faults: barrier_faults(),
+        peer_answer_oracles_report_only: true,
+        ..ackfix_sticky_base()
+    })
+}
+
+/// Variant C: a backed root (the backup configuration), node 3 a subscriber of
+/// its pre-S3 log stream: its own forwarded writes come back to it as
+/// `StreamedOwn`, answered before the log has them.
+fn barrier_forwarded_c_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 20,
+        faults: barrier_faults(),
+        ..backup_config()
+    }
+}
+
+/// ADR-87's negative control (`AUTHORITY_SIM_NS_REMOTE_FINAL=1`): a
+/// non-stealable holder and a root in an epoch of one answer another node from
+/// their journal, as before. Never the engine's, never `meta.json`'s.
+fn ns_remote_final(mut c: SimConfig) -> SimConfig {
+    let inner = c.core.clone();
+    c.core = std::sync::Arc::new(move |id, inc| {
+        let mut core = inner(id, inc);
+        core.ns_remote_final = true;
+        core
+    });
+    c
+}
+
+/// `cfg` with main's answers to another node ([`ns_remote_final`]) for a
+/// negative control or pin of a hazard that ADR-87 removes (an `EIO` told
+/// while a holder or a root in an epoch of one has the row only in its
+/// journal). The peer-answer oracles only count there: they judge exactly the
+/// answers the control restores, and the oracle the control demonstrates must
+/// be the one that speaks.
+fn main_answers(c: SimConfig) -> SimConfig {
+    ns_remote_final(SimConfig {
+        peer_answer_oracles_report_only: true,
+        ..c
+    })
 }
 
 /// The faults of the S4 hazard configurations: a few answers of the holder
@@ -8477,6 +8899,22 @@ fn base_config(label: &str) -> SimConfig {
     match label {
         "delegated-holder-cut" => delegated_holder_cut_config(),
         "delegated-designated" => delegated_designated_config(),
+        // ADR-87 (ackfix), spec 4.3.
+        "sticky-peer-lost" => sticky_peer_lost_config(),
+        "designated-peer-lost" => designated_peer_lost_config(),
+        "far-root-peer-lost" => far_root_peer_lost_config(),
+        "sticky-index-reuse" => sticky_index_reuse_config(),
+        "epoch-one-peer-lost" => epoch_one_peer_lost_config(),
+        "epoch-one-peer-waits" => epoch_one_peer_waits_config(),
+        "sticky-holder-root-cut" => sticky_holder_root_cut_config(),
+        "sticky-root-failover-slow" => sticky_root_failover_slow_config(),
+        "sticky-holder-abandoned" => sticky_holder_abandoned_config(),
+        "sticky-holder-abandoned-s3less" => sticky_holder_abandoned_s3less_config(),
+        "sticky-holder-root-cut-requester-too" => sticky_holder_root_cut_requester_too_config(),
+        "sticky-backed-root-latency" => sticky_backed_root_latency_config(),
+        "barrier-forwarded" => barrier_forwarded_config(),
+        "barrier-forwarded-b" => barrier_forwarded_b_config(),
+        "barrier-forwarded-c" => barrier_forwarded_c_config(),
         // (Replayable before, but not sweepable: a sweep of them panicked
         // here, "NO RESULT" in every sweep table.)
         "delegated-faults" => delegated_faults_config(),
@@ -9115,6 +9553,15 @@ fn sweep_config() {
                 }
                 core
             });
+        }
+        // ADR-87: `AUTHORITY_SIM_NS_REMOTE_FINAL=1` is the negative control of
+        // the rule (`Config::ns_remote_final`): a non-stealable holder, and a
+        // root in a continuation epoch of one, answer another node `Final` from
+        // their journal. The loss cells must fail with it (I1r,
+        // `acked_in_log`). Only here and in the directed tests: never the
+        // engine's, the CLI's or `meta.json`'s.
+        if std::env::var("AUTHORITY_SIM_NS_REMOTE_FINAL").is_ok_and(|v| v == "1") {
+            c = ns_remote_final(c);
         }
         if std::env::var("AUTHORITY_SIM_HOLD_ANSWERS_UNCOMMITTED").is_ok_and(|v| v == "1") {
             let inner = c.core.clone();
@@ -11305,6 +11752,15 @@ struct OracleTotals {
     /// R2X (ADR-75): landings classified `r2-dark-holder`, of them the F
     /// tail, and the seeds with one.
     r2_dark: [usize; 3],
+    /// ADR-87 (`SWEEP-ACKFIX`): [final answers to another node judged (the
+    /// floor), positions recorded (the floor), `epoch_hold_remote_awaiting`,
+    /// `epoch_hold_adopted_under_s3`, `epoch_hold_refused_under_s3`,
+    /// `ns_stale_forwards_fenced`, `barriers_forwarded_waited`,
+    /// `unsettled_held_for_holder_commit`, indexes a power loss gave back and
+    /// the restart reused, the oracles' violations (the passing seeds' are 0)].
+    ackfix: [u64; 10],
+    /// ADR-87 (S-5): the sums the label's floors and ceilings judge.
+    floors: FloorSums,
     i5: usize,
     /// Plan 46 M1.3 step 0: acknowledged rids rolled back (`acked_rolled_back`), of them
     /// the `Lone` ones, and the seeds with a `Lone` one.
@@ -11459,6 +11915,227 @@ struct OracleTotals {
     unsettled_silence: std::collections::BTreeMap<String, u64>,
 }
 
+/// ADR-87's floor of I1r (`peer_answers_checked >= 1`): the labels of the
+/// sticky, designated, far-root and continuation-epoch families, whose
+/// writes by another node into a non-stealable stream or an epoch hold the
+/// oracle judges.
+fn ackfix_floor_label(label: &str) -> bool {
+    let base = label.split('+').next().unwrap_or(label);
+    // (The holder-only labels have no peer writer: the holder's own clients
+    // write, so there is no answer to another node for I1r to judge on either
+    // tree, 0 of 2,000 seeds on the base too, and the floor would be vacuous
+    // by construction, not by a miss.)
+    const HOLDER_ONLY: [&str; 5] = [
+        "sticky-holder-dies",
+        "sticky-holder-fresh",
+        "sticky-holder-restarts",
+        "sticky-holder-restarts-cut",
+        "sticky-holder-returns",
+    ];
+    if HOLDER_ONLY.contains(&base) {
+        return false;
+    }
+    base.starts_with("sticky-")
+        || base.starts_with("delegated-designated")
+        || base.starts_with("designated-")
+        || base.starts_with("far-root-")
+        // (An epoch of one refuses every peer op: nothing is answered while
+        // it holds, and the cell's positive check is the refusals counted.)
+        || (base.starts_with("epoch-") && !base.starts_with("epoch-one-"))
+        || base.starts_with("flex")
+        || base.starts_with("continuation-epoch")
+}
+
+/// ADR-87 (review S-5): what a label's seeds add up to for the floors and
+/// ceilings that keep the hazard ADR-87 removed in reach (`+main` arm) and
+/// show what it does instead (default arm).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FloorSums {
+    /// Seeds whose `DarkOnAnswer` fired and whose requester then answered the
+    /// rid in doubt (the R2 `EIO` told).
+    r2_told: u64,
+    /// Landings classified `r2-dark-holder`.
+    r2_dark: u64,
+    /// Unsettled `EIO`s of ops a non-stealable holder may have run.
+    unsettled_nonstealable: u64,
+    /// ADR-77 holds of an unsettled end for the holder's commit.
+    held_for_holder_commit: u64,
+    /// Forwards a non-stealable holder or an epoch-of-one root refused
+    /// `AwaitingArchive`/`Stale` (`ns_stale_forwards_fenced` and
+    /// `epoch_hold_remote_awaiting`).
+    refused_awaiting: u64,
+    /// Archive waits heard and asked again (`archive_wait_resends` and
+    /// `archive_wait_probes`).
+    archive_waits: u64,
+    /// The probes and the resends of the archive-wait alternation, apart
+    /// (the per-cell floors of `sticky-holder-abandoned-s3less` and
+    /// `sticky-holder-root-cut-requester-too`).
+    archive_probes: u64,
+    archive_resends: u64,
+    /// Ops that ended in doubt (`EIO`) after a node had answered them
+    /// `AwaitingArchive`.
+    eio_after_awaiting: u64,
+    /// Unsettled `EIO`s whose row landed in the final log (reported).
+    unsettled_eio_landed: u64,
+    /// Own-client writes a power loss took (excused, reported).
+    power_loss_excused: u64,
+    /// Every unsettled `EIO` told, excused ones included.
+    unsettled_eio: u64,
+    /// `no_eio_ran_nowhere` violations.
+    no_eio_ran_nowhere: u64,
+    /// I4's late landings and the strict unsettled violations.
+    late_landings: u64,
+    unsettled_violations: u64,
+}
+
+impl FloorSums {
+    fn add(&mut self, r: &Report) {
+        self.r2_told += u64::from(r.r2.eio_at_ms.is_some());
+        self.r2_dark += r.landings_r2_dark_holder as u64;
+        self.unsettled_nonstealable += r.unsettled_nonstealable_holder as u64;
+        for st in r.stats.values() {
+            self.held_for_holder_commit += st.unsettled_held_for_holder_commit;
+            self.refused_awaiting += st.ns_stale_forwards_fenced + st.epoch_hold_remote_awaiting;
+            self.archive_waits += st.archive_wait_resends + st.archive_wait_probes;
+            self.archive_probes += st.archive_wait_probes;
+            self.archive_resends += st.archive_wait_resends;
+        }
+        self.eio_after_awaiting += r.eio_after_awaiting as u64;
+        self.unsettled_eio_landed += r.unsettled_eio_landed as u64;
+        self.power_loss_excused += r.power_loss_excused as u64;
+        self.unsettled_eio += r.unsettled_rids.len() as u64;
+        self.no_eio_ran_nowhere += r.ackfix_violations[3] as u64;
+        self.late_landings += r.late_landings as u64;
+        self.unsettled_violations += r.unsettled_violations as u64;
+    }
+}
+
+/// A floor (at least) or a ceiling (at most) on one of the sums.
+#[derive(Debug, Clone, Copy)]
+enum Bound {
+    Floor(u64),
+    Ceiling(u64),
+}
+
+/// The labels whose sticky holder a peer's `Accepted` answer can be lost
+/// from: the R2 hazard (ADR-47 rule 2, ADR-75) and the S4 suspend.
+fn floor_label_family(label: &str) -> Option<bool> {
+    let base = label.split('+').next().unwrap_or(label);
+    match base {
+        "sticky-r2-directed" | "sticky-r2-directed-susp" | "sticky-r2-part" | "sticky-r2-susp" => {
+            Some(true)
+        }
+        "sticky-s4-suspend" => Some(false),
+        _ => None,
+    }
+}
+
+/// The floors and ceilings of `label` (S-5), by name. `None`: no floors.
+/// - `+main` arm (main's answers): the old floors, R2 told, `r2-dark-holder`
+///   classified and unsettled `EIO`s of the non-stealable-holder class all
+///   above 0 (the classifier and the hazard's reach stay proven), with the
+///   ceilings main had: no I4 late landing, no unsettled violation.
+/// - default arm: what the fix does instead, ADR-77 holds, refused forwards
+///   and archive waits heard above 0, with R2 told and
+///   `no_eio_ran_nowhere` at the ceiling 0.
+///
+/// (`+s3ack` and every other variant of the base keep the default arm's:
+/// the rule is the same there.) The R2 floors are for the labels that fire
+/// the R2 fault; `sticky-s4-suspend` has the class's `EIO`s only.
+fn floor_bounds(label: &str) -> Vec<(&'static str, Bound)> {
+    // The cells of the archive-wait alternation: the path each one is for
+    // runs (the probe is the only exit of the first; the resends keep the
+    // second's waits fresh, and none of its waiting ops ends in an `EIO`).
+    match label.split('+').next().unwrap_or(label) {
+        "sticky-holder-abandoned-s3less" => {
+            return vec![
+                ("archive_resends", Bound::Floor(1)),
+                ("archive_probes", Bound::Floor(1)),
+            ]
+        }
+        "sticky-holder-root-cut-requester-too" => {
+            return vec![
+                ("archive_resends", Bound::Floor(1)),
+                ("eio_after_awaiting", Bound::Ceiling(0)),
+            ]
+        }
+        // A stealable sequencer, which the fix leaves alone (S-5 (c)): the
+        // delegate and its backup die, the root decides, and unsettled `EIO`s
+        // are still told under `ack=local`. (No placed label reaches the R2
+        // `EIO` itself: with `DarkOnAnswer` on a placed delegate the root
+        // steals the generation and decides the rid, 0 of 200 seeds, main's
+        // answers or the fix's.)
+        "delegated-backup-and-delegate-die" => return vec![("unsettled_eio", Bound::Floor(1))],
+        _ => {}
+    }
+    let Some(r2_label) = floor_label_family(label) else {
+        return Vec::new();
+    };
+    let main_arm = label.split('+').skip(1).any(|v| v == "main");
+    let mut bounds = Vec::new();
+    if main_arm {
+        if r2_label {
+            bounds.push(("r2_told", Bound::Floor(1)));
+            bounds.push(("r2_dark", Bound::Floor(1)));
+        }
+        bounds.push(("unsettled_nonstealable", Bound::Floor(1)));
+        bounds.push(("late_landings", Bound::Ceiling(0)));
+        bounds.push(("unsettled_violations", Bound::Ceiling(0)));
+    } else {
+        bounds.push(("held_for_holder_commit", Bound::Floor(1)));
+        // (`sticky-r2-directed` cuts the holder from every node for 15 s: no
+        // peer is answered `AwaitingArchive` by it, so only the hold shows.)
+        if !label.starts_with("sticky-r2-directed+") && label != "sticky-r2-directed" {
+            bounds.push(("refused_awaiting", Bound::Floor(1)));
+            bounds.push(("archive_waits", Bound::Floor(1)));
+        }
+        bounds.push(("r2_told", Bound::Ceiling(0)));
+        bounds.push(("no_eio_ran_nowhere", Bound::Ceiling(0)));
+    }
+    bounds
+}
+
+impl FloorSums {
+    fn value(&self, name: &str) -> u64 {
+        match name {
+            "r2_told" => self.r2_told,
+            "r2_dark" => self.r2_dark,
+            "unsettled_nonstealable" => self.unsettled_nonstealable,
+            "held_for_holder_commit" => self.held_for_holder_commit,
+            "refused_awaiting" => self.refused_awaiting,
+            "archive_waits" => self.archive_waits,
+            "archive_probes" => self.archive_probes,
+            "archive_resends" => self.archive_resends,
+            "eio_after_awaiting" => self.eio_after_awaiting,
+            "unsettled_eio" => self.unsettled_eio,
+            "no_eio_ran_nowhere" => self.no_eio_ran_nowhere,
+            "late_landings" => self.late_landings,
+            "unsettled_violations" => self.unsettled_violations,
+            other => panic!("unknown floor {other}"),
+        }
+    }
+
+    /// The bounds of `label` these sums miss, as sweep lines
+    /// (`SWEEP-FLOOR-MISSED`, `SWEEP-CEILING-EXCEEDED`).
+    fn misses(&self, label: &str, seeds: u64) -> Vec<String> {
+        floor_bounds(label)
+            .into_iter()
+            .filter_map(|(name, bound)| {
+                let v = self.value(name);
+                match bound {
+                    Bound::Floor(min) if v < min => Some(format!(
+                        "SWEEP-FLOOR-MISSED {label}: {name} {v} over {seeds} seeds (floor {min})"
+                    )),
+                    Bound::Ceiling(max) if v > max => Some(format!(
+                        "SWEEP-CEILING-EXCEEDED {label}: {name} {v} over {seeds} seeds (ceiling {max})"
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
 impl OracleTotals {
     fn add(&mut self, label: &str, seed: u64, r: &Report) {
         self.seeds += 1;
@@ -11491,6 +12168,19 @@ impl OracleTotals {
         self.row_version_retags += r.row_versions_retags;
         if r.row_version_mismatch > 0 && self.row_version_seeds.len() < 30 {
             self.row_version_seeds.push(seed);
+        }
+        self.floors.add(r);
+        self.ackfix[0] += r.peer_answers_checked;
+        self.ackfix[1] += r.positions_recorded;
+        self.ackfix[8] += r.indexes_reused;
+        self.ackfix[9] += r.ackfix_violations.iter().map(|n| *n as u64).sum::<u64>();
+        for st in r.stats.values() {
+            self.ackfix[2] += st.epoch_hold_remote_awaiting;
+            self.ackfix[3] += st.epoch_hold_adopted_under_s3;
+            self.ackfix[4] += st.epoch_hold_refused_under_s3;
+            self.ackfix[5] += st.ns_stale_forwards_fenced;
+            self.ackfix[6] += st.barriers_forwarded_waited;
+            self.ackfix[7] += st.unsettled_held_for_holder_commit;
         }
         for st in r.stats.values() {
             self.stream[0] += st.deleg_stream_acks_released;
@@ -12120,6 +12810,42 @@ impl OracleTotals {
             self.r2_dark[1],
             constellation_authority::core::ACK_COUNTERS.iter().zip(self.claimed).collect::<Vec<_>>()
         );
+        eprintln!(
+            "SWEEP-ACKFIX {label} seeds {}/{seeds}: peer_answers_checked {} positions_recorded {} \
+             epoch_hold_remote_awaiting {} epoch_hold_adopted_under_s3 {} \
+             epoch_hold_refused_under_s3 {} ns_stale_forwards_fenced {} \
+             barriers_forwarded_waited {} unsettled_held_for_holder_commit {} indexes_reused {} \
+             oracle_violations_in_passing_seeds {} unsettled_eio_landed {} power_loss_excused {}",
+            self.seeds,
+            self.ackfix[0],
+            self.ackfix[1],
+            self.ackfix[2],
+            self.ackfix[3],
+            self.ackfix[4],
+            self.ackfix[5],
+            self.ackfix[6],
+            self.ackfix[7],
+            self.ackfix[8],
+            self.ackfix[9],
+            self.floors.unsettled_eio_landed,
+            self.floors.power_loss_excused
+        );
+        if self.seeds > 0 && self.ackfix[0] == 0 && ackfix_floor_label(label) {
+            eprintln!(
+                "SWEEP-FLOOR-MISSED {label}: peer_answers_checked 0 over {} seeds: I1r judged no \
+                 final answer to another node, so a ceiling of 0 here is vacuous",
+                self.seeds
+            );
+        }
+        for miss in self.floors.misses(label, self.seeds) {
+            eprintln!("{miss}");
+        }
+        if !floor_bounds(label).is_empty() {
+            eprintln!(
+                "SWEEP-FLOORS-ACKFIX {label} seeds {}/{seeds}: {:?}",
+                self.seeds, self.floors
+            );
+        }
         eprintln!(
             "SWEEP-I4-COPY {label} seeds {}/{seeds}: [runs after an unsettled EIO excused only by a copy of an earlier run, seeds with one] {:?}",
             self.seeds, self.behind_copy
@@ -17230,6 +17956,14 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
             faults.push(fault);
             SimConfig { faults, ..cfg }
         }
+        // ADR-87: `main`: main's answers to another node (`main_answers`): the
+        // arm of a sweep that keeps the old hazard (an `EIO` told while a
+        // non-stealable holder has the row only in its journal) in reach, with
+        // the peer-answer oracles reporting only. The sweep label is
+        // `<label>+main` (the plain arm of `cst-sweep`); `--arm
+        // main=AUTHORITY_SIM_NS_REMOTE_FINAL=1` is the negative control with
+        // those oracles strict.
+        "main" => main_answers(cfg),
         // ADR-76: `s3ack`: the configuration under `ack=s3` (the answer of a
         // non-stealable holder waits for the archive, so the echo's bound on
         // the run is not the whole of it: the renewal window stays).
@@ -25986,6 +26720,13 @@ fn a_follower_does_not_retire_a_dead_root_from_its_own_table() {
 /// Plan 46 M1.3 step 14's negative control: with the knob `leave_keeps_grants`
 /// (`AUTHORITY_SIM_LEAVE_KEEPS_GRANTS=1`) the operator's leave retires the node
 /// without ending its grants, and the run fails `no_live_grant_off_roster`.
+/// (ADR-87: a retired holder whose grants stay alive is a dead sequencer, and
+/// a peer's op under it waits for the archive of its row instead of ending in
+/// doubt, so with the fix a seed such as sticky-leave 3 ends by the client cap
+/// (6 settle windows of simulated time) and not by the leave oracle. The run
+/// carries what the oracle recorded at the retirement into the cap's failure,
+/// so the control fails by the oracle's text, in bounded time, on the
+/// default config.)
 #[test]
 fn a_leave_that_keeps_the_grants_fails_the_run() {
     for (label, config) in [
@@ -28486,5 +29227,524 @@ fn member_copies_drain_when_the_log_carries_their_rows() {
         ("locks-late-stale-mirror", 607),
     ] {
         run_seed(seed, label_config(label)).unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADR-87 (ackfix): the cells of spec 4.3 as tests. Every seed of a cell passes
+// every oracle (I1r, `acked_in_log`, `acked_never_replayed`,
+// `no_eio_ran_nowhere`, `positions_name_log_rows`, the barrier's), and the
+// positive checks hold over the seeds: the cell is not vacuous.
+// ---------------------------------------------------------------------------
+
+/// What a cell's seeds added up to.
+#[derive(Debug, Default)]
+struct CellTotals {
+    seeds: u64,
+    /// Seeds whose `LoseAfterPeerExec` fired.
+    fired: u64,
+    peer_answers: u64,
+    positions: u64,
+    indexes_reused: u64,
+    remote_awaiting: u64,
+    stale_forwards_fenced: u64,
+    barriers_waited: u64,
+    /// Forwarded barriers answered (`barrier-forwarded*`).
+    barriers_passed: u64,
+    held_archive: u64,
+    /// `archive_wait_probes` and `archive_wait_resends` over the nodes.
+    probes: u64,
+    resends: u64,
+    /// Seeds in which the operator's forced abandon took effect.
+    abandoned: u64,
+    /// The sums the label's floors and ceilings judge (`floor_bounds`).
+    floors: FloorSums,
+}
+
+/// The seeds of `label` (a sweep label, variants included), each of which
+/// must pass; their positive checks summed.
+fn run_cell(label: &str, seeds: std::ops::Range<u64>) -> CellTotals {
+    let mut t = CellTotals::default();
+    for seed in seeds {
+        let report = run_seed(seed, label_config(label)).unwrap_or_else(|e| {
+            panic!("{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
+        });
+        t.seeds += 1;
+        t.fired += u64::from(report.faults.iter().any(|f| f.contains("and is lost")));
+        t.peer_answers += report.peer_answers_checked;
+        t.positions += report.positions_recorded;
+        t.indexes_reused += report.indexes_reused;
+        t.held_archive += report.held_archive_answers;
+        t.floors.add(&report);
+        t.abandoned += u64::from(
+            report
+                .faults
+                .iter()
+                .any(|f| f.contains("repair abandon --node") && f.contains("--force on")),
+        );
+        t.barriers_passed += report
+            .faults
+            .iter()
+            .filter(|f| f.contains("forwarded barrier passed"))
+            .count() as u64;
+        for s in report.stats.values() {
+            t.remote_awaiting += s.epoch_hold_remote_awaiting;
+            t.stale_forwards_fenced += s.ns_stale_forwards_fenced;
+            t.barriers_waited += s.barriers_forwarded_waited;
+            t.probes += s.archive_wait_probes;
+            t.resends += s.archive_wait_resends;
+        }
+    }
+    t
+}
+
+/// Seeds per cell in the suite (the sweeps run thousands).
+const CELL_SEEDS: u64 = 20;
+
+fn loss_cell(label: &str) -> CellTotals {
+    let t = run_cell(label, 0..CELL_SEEDS);
+    assert!(t.fired > 0, "{label}: the loss never fired: {t:?}");
+    assert!(t.peer_answers > 0, "{label}: I1r judged no answer: {t:?}");
+    t
+}
+
+/// `sticky-peer-lost` (M1, M3): the holder is lost after it ran the peer's
+/// forward. On main the peer is told `Final` from a row that never reaches
+/// the log (I1r, `acked_in_log`).
+#[test]
+fn ackfix_cell_sticky_peer_lost() {
+    loss_cell("sticky-peer-lost");
+}
+
+/// `designated-peer-lost`: the same under a designation.
+#[test]
+fn ackfix_cell_designated_peer_lost() {
+    loss_cell("designated-peer-lost");
+}
+
+/// `far-root-peer-lost` (S2): the root's own sticky stream.
+#[test]
+fn ackfix_cell_far_root_peer_lost() {
+    loss_cell("far-root-peer-lost");
+}
+
+/// `sticky-index-reuse` (M15): a power loss gives indices back and the
+/// restart journals over them.
+#[test]
+fn ackfix_cell_sticky_index_reuse() {
+    let t = loss_cell("sticky-index-reuse");
+    assert!(t.positions > 0, "no position recorded: {t:?}");
+    assert!(t.indexes_reused > 0, "no lost index was reused: {t:?}");
+}
+
+/// `epoch-one-peer-lost` (M10, M7): a root in an epoch of one, lost after a
+/// peer's forward.
+#[test]
+fn ackfix_cell_epoch_one_peer_lost() {
+    let t = run_cell("epoch-one-peer-lost", 0..CELL_SEEDS);
+    assert!(t.remote_awaiting > 0, "no peer op was refused: {t:?}");
+}
+
+/// `epoch-one-peer-waits` (M19): the hold outlasts the settle cap; the peer's
+/// ops end `Accepted` after it, and answers `Held { Archive }` were sent.
+#[test]
+fn ackfix_cell_epoch_one_peer_waits() {
+    let t = run_cell("epoch-one-peer-waits", 0..CELL_SEEDS);
+    assert!(t.remote_awaiting > 0, "no peer op was refused: {t:?}");
+    assert!(t.held_archive > 0, "no Held {{ Archive }} answer: {t:?}");
+}
+
+/// `sticky-holder-root-cut` (M24, M25): a regression cell. The holder cut from
+/// its root for `2 (w - m)` is waited for, not answered `Final`.
+#[test]
+fn ackfix_cell_sticky_holder_root_cut() {
+    let t = run_cell("sticky-holder-root-cut", 0..CELL_SEEDS);
+    assert!(t.stale_forwards_fenced > 0, "no forward was refused: {t:?}");
+}
+
+/// `sticky-root-failover-slow` (M1 B): the root's takeover outlasts `w - m`.
+#[test]
+fn ackfix_cell_sticky_root_failover_slow() {
+    let t = run_cell("sticky-root-failover-slow", 0..CELL_SEEDS);
+    assert!(t.stale_forwards_fenced > 0, "no forward was refused: {t:?}");
+}
+
+/// `sticky-holder-abandoned` (M25c): a holder cut off for good and abandoned
+/// does not wedge its peers.
+#[test]
+fn ackfix_cell_sticky_holder_abandoned() {
+    run_cell("sticky-holder-abandoned", 0..CELL_SEEDS);
+}
+
+/// `sticky-holder-abandoned-s3less` (M25c): the requester applies no segment
+/// and the holder never learns of the abandon, so the probe of the lease
+/// holder is the only exit of the waits. The operator's abandon took effect;
+/// `abandon_ends_waits` (strict) bounds every wait it outlasted by a settle
+/// window plus `F`; the floors (`archive_resends`, `archive_probes`) show the
+/// alternation ran.
+#[test]
+fn ackfix_cell_sticky_holder_abandoned_s3less() {
+    let label = "sticky-holder-abandoned-s3less";
+    let t = run_cell(label, 0..CELL_SEEDS);
+    assert!(
+        t.abandoned > 0,
+        "the forced abandon never took effect: {t:?}"
+    );
+    let misses = t.floors.misses(label, t.seeds);
+    assert!(misses.is_empty(), "{misses:?}: {t:?}");
+}
+
+/// `sticky-holder-root-cut-requester-too` (M24): the requester is cut from
+/// the root as well, linked to the holder only, for longer than a settle
+/// window; its resends to the holder are all that keeps its waits fresh: not
+/// one op the holder answered `AwaitingArchive` ends in an `EIO`.
+#[test]
+fn ackfix_cell_sticky_holder_root_cut_requester_too() {
+    let label = "sticky-holder-root-cut-requester-too";
+    let t = run_cell(label, 0..CELL_SEEDS);
+    let misses = t.floors.misses(label, t.seeds);
+    assert!(misses.is_empty(), "{misses:?}: {t:?}");
+}
+
+/// `sticky-backed-root-latency`: a latency cell. Its parked waits are
+/// reported (`SWEEP-PARKED-WAIT`); here the answers are judged.
+#[test]
+fn ackfix_cell_sticky_backed_root_latency() {
+    let t = run_cell("sticky-backed-root-latency", 0..CELL_SEEDS);
+    assert!(t.peer_answers > 0, "I1r judged no answer: {t:?}");
+}
+
+/// `barrier-forwarded` (M12) and its variants B (a sticky holder under the
+/// negative control) and C (`ack=s3`, a subscriber): every forwarded barrier
+/// that passes leaves the writes its node was answered for in the log.
+#[test]
+fn ackfix_cell_barrier_forwarded() {
+    for label in [
+        "barrier-forwarded",
+        "barrier-forwarded-b",
+        "barrier-forwarded-c",
+    ] {
+        let t = run_cell(label, 0..CELL_SEEDS);
+        assert!(t.barriers_passed > 0, "{label}: no barrier passed: {t:?}");
+        assert!(
+            t.barriers_waited > 0,
+            "{label}: no barrier waited for the log: {t:?}"
+        );
+    }
+}
+
+/// M18: with the negative control (`AUTHORITY_SIM_NS_REMOTE_FINAL=1`) the loss
+/// cells fire as they did on main: some seed fails I1r or `acked_in_log`.
+#[test]
+fn ackfix_loss_cells_fire_under_the_negative_control() {
+    for label in [
+        "sticky-peer-lost",
+        "designated-peer-lost",
+        "far-root-peer-lost",
+        "sticky-index-reuse",
+        "epoch-one-peer-lost",
+    ] {
+        let fired = (0..CELL_SEEDS).any(|seed| {
+            run_seed(seed, ns_remote_final(label_config(label)))
+                .err()
+                .is_some_and(|e| e.contains("I1r") || e.contains("acked_in_log"))
+        });
+        assert!(
+            fired,
+            "{label}: the negative control never failed an oracle"
+        );
+    }
+}
+
+/// ADR-87 (review S-4): the controls whose arm above runs `main_answers` fire
+/// on the DEFAULT config too, on other seeds: the injected bug is not hidden
+/// by the fix's answers. Pinned from the finder over seeds 0..2000 with the
+/// knob and no `main_answers` (hits out of 2,000, each seed failing the
+/// oracle named and passing without the knob):
+/// - `handover_grants_before_release`: 3 (864, 1917, 1997; none of the seeds
+///   0..120 the control's own test runs),
+/// - `deposed_root_strands_own_stream`: 4 (1043, 1289, 1656, 1979),
+/// - `own_stream_honours_on_record`: 9 of the first 12 failing seeds
+///   (95, 223, 594, 997, ...),
+/// - `root_ignores_touched` (`sticky-ttl`): 1,111.
+///
+/// A control that fires on no seed of 2,000 under the fix would be recorded as
+/// "masked by ADR-87, count N/2000" and not weakened; none is.
+#[test]
+fn the_controls_also_fire_under_the_fixes_answers() {
+    type Pin = (
+        &'static str,
+        SimConfig,
+        SimConfig,
+        &'static [u64],
+        &'static [&'static str],
+    );
+    let pins: [Pin; 4] = [
+        (
+            "handover_grants_before_release",
+            SimConfig {
+                handover_grants_before_release: true,
+                ..sticky_handover_ping_pong_config()
+            },
+            sticky_handover_ping_pong_config(),
+            &[864, 1997],
+            &["I2c unjustified_ships", "did not reach quiescence"],
+        ),
+        (
+            "deposed_root_strands_own_stream",
+            SimConfig {
+                deposed_root_strands_own_stream: true,
+                ..far_root_writes_paused_config()
+            },
+            far_root_writes_paused_config(),
+            &[1043, 1289],
+            &["deposed_root_strands_own_stream"],
+        ),
+        (
+            "own_stream_honours_on_record",
+            SimConfig {
+                own_stream_honours_on_record: true,
+                ..far_root_writes_held_own_config()
+            },
+            far_root_writes_held_own_config(),
+            &[95, 223],
+            &["took effect in the log but the spec refuses it"],
+        ),
+        (
+            "root_ignores_touched",
+            SimConfig {
+                root_ignores_touched: true,
+                ..sticky_ttl_config()
+            },
+            sticky_ttl_config(),
+            &[1, 3, 4],
+            &[
+                "nonholder_refused_a_designee_ran",
+                "refused_and_completed",
+                "was refused (Erofs) but completed",
+                "acked_implies_committed",
+            ],
+        ),
+    ];
+    for (name, knob, clean, seeds, expect) in pins {
+        for &seed in seeds {
+            let e = run_seed(seed, knob.clone()).err().unwrap_or_else(|| {
+                panic!("{name} seed {seed}: no oracle fired under the fix's answers")
+            });
+            assert!(
+                expect.iter().any(|x| e.contains(x)),
+                "{name} seed {seed} failed something else: {e}"
+            );
+            run_seed(seed, clean.clone())
+                .unwrap_or_else(|e| panic!("{name} seed {seed} fails without the knob: {e}"));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADR-87 (review S-5): floors and ceilings that keep the hazard in reach on
+// the `+main` arm and show what the fix does instead on the default arm.
+// ---------------------------------------------------------------------------
+
+/// `seeds` of `label` run and summed, every one passing its oracles.
+fn floor_run(label: &str, seeds: &[u64]) -> FloorSums {
+    let mut sums = FloorSums::default();
+    for &seed in seeds {
+        let report = run_seed(seed, label_config(label)).unwrap_or_else(|e| {
+            panic!("{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
+        });
+        sums.add(&report);
+    }
+    sums
+}
+
+fn assert_floors(label: &str, seeds: &[u64]) {
+    let sums = floor_run(label, seeds);
+    let bounds = floor_bounds(label);
+    assert!(!bounds.is_empty(), "{label}: no floors");
+    let misses = sums.misses(label, seeds.len() as u64);
+    assert!(misses.is_empty(), "{misses:?}: {sums:?}");
+}
+
+/// The default arm (the fix): R2 told and `no_eio_ran_nowhere` at the ceiling 0,
+/// and the paths that replace the hazard run: ADR-77 holds, forwards refused
+/// `AwaitingArchive`/`Stale`, archive waits heard. The seeds are ones whose
+/// sums reach each floor (found over 0..60).
+#[test]
+fn ackfix_floors_default_arm_shows_what_the_fix_does_instead() {
+    for (label, seeds) in [
+        ("sticky-r2-directed", &[1u64][..]),
+        ("sticky-r2-directed-susp", &[9]),
+        ("sticky-r2-part", &[0, 6]),
+        ("sticky-r2-susp", &[15, 18]),
+        ("sticky-s4-suspend+unsettled", &[19]),
+    ] {
+        assert_floors(label, seeds);
+    }
+}
+
+/// The `+main` arm (main's answers, `config_variant`): the old floors, so
+/// the classifier and the hazard's reach stay proven: R2 told, `r2-dark-holder`
+/// classified and unsettled `EIO`s of the non-stealable-holder class above 0,
+/// with I4 late landings and strict unsettled violations at the ceiling 0.
+#[test]
+fn ackfix_floors_main_arm_keeps_the_hazard_in_reach() {
+    for (label, seeds) in [
+        ("sticky-r2-directed+main", &[1u64][..]),
+        ("sticky-r2-directed-susp+main", &[1]),
+        ("sticky-r2-part+main", &[1]),
+        ("sticky-r2-susp+main", &[1]),
+        ("sticky-s4-suspend+unsettled+main", &[0]),
+    ] {
+        assert_floors(label, seeds);
+    }
+}
+
+/// S-5 (c): a stealable sequencer, which the fix leaves alone, keeps an
+/// unsettled `EIO` floor under `ack=local`.
+#[test]
+fn ackfix_floors_a_placed_label_keeps_its_unsettled_eio() {
+    assert_floors("delegated-backup-and-delegate-die+unsettled", &[4, 9]);
+}
+
+/// The bounds judge what they say: a ceiling is exceeded, a floor missed, and
+/// each message names the label and the sum.
+#[test]
+fn ackfix_floor_bounds_report_what_is_missed() {
+    let empty = FloorSums::default();
+    let misses = empty.misses("sticky-r2-part+main", 7);
+    assert_eq!(misses.len(), 3, "{misses:?}");
+    assert!(misses
+        .iter()
+        .all(|m| m.starts_with("SWEEP-FLOOR-MISSED sticky-r2-part+main: ")));
+    let told = FloorSums {
+        r2_told: 2,
+        held_for_holder_commit: 1,
+        refused_awaiting: 1,
+        archive_waits: 1,
+        ..FloorSums::default()
+    };
+    assert_eq!(
+        told.misses("sticky-r2-part", 7),
+        ["SWEEP-CEILING-EXCEEDED sticky-r2-part: r2_told 2 over 7 seeds (ceiling 0)"]
+    );
+    assert!(told.misses("flex", 7).is_empty(), "a label without floors");
+    // The directed label has no refused-forward or wait floors.
+    let held = FloorSums {
+        held_for_holder_commit: 1,
+        ..FloorSums::default()
+    };
+    assert!(held.misses("sticky-r2-directed", 7).is_empty());
+    assert_eq!(held.misses("sticky-r2-directed-susp", 7).len(), 2);
+}
+
+/// `far-root-peer-lost` seeds 1399 and 1429 (the O1 decision of the sweep
+/// round): the root is lost for good, the sticky holder cannot renew and
+/// answers a peer's write `AwaitingArchive` for ever, and the requester's
+/// probe went to the dead root and got only silence, so nobody claimed the
+/// lease and the op was never answered ("a client op was never answered
+/// within 540s"). The probe now takes the lease path when the cached lease
+/// holder is unreachable. Both arms (plain and slow lease reads).
+#[test]
+fn a_probe_to_a_root_lost_for_good_takes_the_lease_in_the_sim() {
+    for seed in [1399u64, 1429] {
+        for slow_reads in [false, true] {
+            let mut config = label_config("far-root-peer-lost");
+            if slow_reads {
+                config.lease_reads = SLOW_LEASE_READS;
+            }
+            run_seed(seed, config).unwrap_or_else(|e| {
+                panic!(
+                    "far-root-peer-lost seed {seed} (slow lease reads {slow_reads}): {e}\n  \
+                     replay with AUTHORITY_SIM_CONFIG=far-root-peer-lost{}",
+                    if slow_reads {
+                        " AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+                    } else {
+                        ""
+                    }
+                )
+            });
+        }
+    }
+}
+
+/// `sticky-holder-abandoned-s3less` seed 498 under slow lease reads: an
+/// EXPECTED-RED pin of a hazard that exists on main and is not ackfix's (the
+/// "freshreads" item). The operator abandons a live holder that is cut from
+/// S3; until it applies the abandon from the log its grant is honoured with no
+/// time bound, so a strict read at it is answered from its own replica and
+/// misses a create the root already completed (close-to-open). Base fails the
+/// same seed earlier, on I1r. The test asserts that the failure is this one,
+/// so it turns red the day a holder whose renewals are silent stops serving
+/// reads under an unbounded grant: then it is deleted, not weakened.
+#[test]
+fn an_abandoned_holder_still_serves_a_stale_strict_read_until_it_applies_the_abandon() {
+    let mut config = label_config("sticky-holder-abandoned-s3less");
+    config.lease_reads = SLOW_LEASE_READS;
+    let e = run_seed(498, config)
+        .expect_err("the stale read at the abandoned holder is a known hazard (freshreads)");
+    assert!(
+        e.contains("close-to-open violated"),
+        "seed 498 failed by something else: {e}"
+    );
+}
+
+/// `handover_grants_before_release` on the default config: 8 of 2,000 seeds
+/// (172, 382, 388, 475, 511, 901, 1286, 1858) end by the client cap, not by an
+/// oracle. The injected bug (a grant before its release) makes the archive wait
+/// of a peer's write under that generation never end under ADR-87, and no
+/// oracle has anything recorded at the cap (I2c counts 0); the cap itself
+/// is the failure, bounded at 6 settle windows of simulated time. Pinned so the
+/// control is known to fail on these seeds too, and by what.
+#[test]
+fn the_handover_control_ends_by_the_client_cap_on_the_seeds_no_oracle_reaches() {
+    let config = SimConfig {
+        handover_grants_before_release: true,
+        ..sticky_handover_ping_pong_config()
+    };
+    let e = run_seed(172, config).expect_err("the control must fail on seed 172");
+    assert!(
+        e.contains("never answered within 540s"),
+        "seed 172 failed by something else: {e}"
+    );
+    run_seed(172, sticky_handover_ping_pong_config())
+        .expect("seed 172 passes without the injected bug");
+}
+
+/// `sticky-holder-root-cut-requester-too` seed 113 (sweep round): the
+/// requester, cut from the root and linked to the holder, started a lease
+/// acquisition from its probe on the op's own phase, which stopped the resends
+/// to the holder and let the wait go stale: the op ended in doubt (an unsettled
+/// `EIO`) while the holder kept answering `AwaitingArchive`. The acquisition
+/// now runs beside the wait.
+#[test]
+fn a_probe_that_starts_an_acquisition_keeps_asking_the_holder_in_the_sim() {
+    let report = run_seed(113, label_config("sticky-holder-root-cut-requester-too"))
+        .unwrap_or_else(|e| panic!("seed 113: {e}"));
+    assert_eq!(
+        report.eio_after_awaiting, 0,
+        "an op that heard AwaitingArchive ended in doubt while the holder answered"
+    );
+}
+
+/// `sticky-holder-root-cut-requester-too` seeds 113, 160 and 218 (sweep round,
+/// the `eio_after_awaiting` ceiling of 0): an op that heard `AwaitingArchive`
+/// from its holder was ended in doubt although the holder answered.
+/// 113: a probe that took the lease path left the resends (fixed with the
+/// acquisition's retry asking the holder again). 160: the holder was suspended
+/// for about 3 s, the wait went stale and was dropped by a deadline that fell 1 ms
+/// after the window, so the holder's late `Held` could refresh nothing (a stale
+/// wait is now kept, and a late `Held` or `AwaitingArchive` of the node waited
+/// for refreshes it). 218: the ledger counted an answer the core had dropped as
+/// late (a reply to a forward it had timed out), so no wait existed.
+#[test]
+fn an_op_is_not_ended_while_its_holder_answers_in_the_requester_too_cell() {
+    let config = label_config("sticky-holder-root-cut-requester-too");
+    for seed in [113u64, 160, 218] {
+        let report = run_seed(seed, config.clone()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(
+            report.eio_after_awaiting, 0,
+            "seed {seed}: an op that heard AwaitingArchive ended in doubt while the holder answered"
+        );
     }
 }

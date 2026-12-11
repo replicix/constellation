@@ -349,7 +349,7 @@ impl Core {
         // holder may have run goes to that holder too, inbox or not: its
         // stream decides the rid (the outcome, or a refusal journaled in it
         // that every later run dedups to), and nothing else would ever ask it.
-        let held_settle = settle && self.ns_rows_wait_for_root();
+        let held_settle = settle && self.ns_rows_wait_for_root(super::Asker::Remote);
         if (settle && !held_settle)
             || (!held_settle && !fence.inbox_ever)
             || !self.root_holds_touched(code, fence.touched_gen)

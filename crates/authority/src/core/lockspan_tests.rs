@@ -2855,3 +2855,85 @@ fn lockspan_l2i_a_release_waits_for_a_cross_file_doubt_gate() {
         "the release never went once the gate was gone"
     );
 }
+
+/// ADR-87 U12g (review S-7, M35): a tagged op in a fresh archive wait (a node
+/// that is alive answered it `AwaitingArchive`) that reaches
+/// `finish_in_doubt` is not ended in doubt: no rotation is wanted, the op
+/// stays registered in the core, and its lock hold stays. Rotating for an op
+/// still in flight would gate new owners on the wrong premise. Fails when the
+/// archive-wait check sits after `lock_rotate_doubted`, and on the plumbing
+/// commit (the answer is heard as an expiry there: no wait starts).
+#[test]
+fn ackfix_u12g_an_op_in_an_archive_wait_pins_no_doubt_and_wants_no_rotation() {
+    let (mut holder, mut r) = pair();
+    holder
+        .core
+        .locks_start(holder.clk(), &holder.meta, &mut Vec::new());
+    r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
+    let cell = clocked(&r);
+    let g = holder.meta.locks().grant(
+        1,
+        2,
+        7,
+        LockMode::Exclusive,
+        holder.clk().wait.plus(10_000_000),
+        0,
+    );
+    r.meta.locks().install_held(7, held_of(&r, g));
+    let tag = LockTag(vec![LockToken::window(g, 1_000_000)]);
+    let rid = r.rid(1);
+    let op = r.create("x");
+    sync(&cell, &r);
+    let out = r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag,
+    });
+    let req = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| match m {
+            PeerMsg::MutateRequest { req, .. } if to == 1 => Some(*req),
+            _ => None,
+        })
+        .expect("forwarded to node 1");
+    assert!(r.meta.locks().has_op(rid), "the tagged op is registered");
+    sync(&cell, &r);
+    r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::MutateReply {
+            req,
+            outcome: MutateOutcome::AwaitingArchive {
+                gen: 0,
+                retry_ms: 50,
+            },
+            base: None,
+            position: constellation_meta::Position::ZERO,
+            gen: 0,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: false,
+            non_stealable: false,
+            stamp: None,
+        },
+    });
+    assert!(
+        r.core
+            .clients
+            .get(&rid)
+            .is_some_and(|c| c.archive_wait.is_some()),
+        "the wait did not start"
+    );
+    let mut out = Vec::new();
+    let now = r.clk();
+    r.core.finish_in_doubt(now, rid, &r.meta, &mut out);
+    assert!(
+        r.core.clients.contains_key(&rid),
+        "the op was ended in doubt while a node that is alive holds it"
+    );
+    assert!(r.meta.locks().has_op(rid), "the registration was dropped");
+    assert!(
+        !r.meta.locks().rotation_wanted(g),
+        "a rotation is wanted for an op still in flight"
+    );
+}

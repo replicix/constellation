@@ -2210,6 +2210,7 @@ async fn handle_stream<S: PeerService>(
                 committed,
                 refused,
                 archive_bound,
+                committed_on_group,
             } => {
                 service.delegate_stream_acked(
                     from,
@@ -2220,6 +2221,7 @@ async fn handle_stream<S: PeerService>(
                     committed,
                     refused,
                     archive_bound,
+                    committed_on_group,
                 );
                 Some(Payload::Ok { req_id })
             }

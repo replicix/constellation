@@ -2279,6 +2279,9 @@ impl MetaStore for Meta {
             tx.remove(&self.orphans, ino.to_be_bytes());
             ns::clear_orphan_xattrs(&mut tx, &self.orphans, ino)?;
             atime::remove_atime_tx(&mut tx, &self.atime, ino);
+            // ADR-87: an unreported divergence of a write to an inode that
+            // is gone for good has nobody left to report to.
+            tx.remove(&self.local, crate::store::spec::fwd_diverged_key(ino));
         }
         tx.commit()?;
         Ok(())

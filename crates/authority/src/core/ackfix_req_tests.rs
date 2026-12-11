@@ -1,0 +1,1845 @@
+//! ackfix (ADR-87), the requester side and the continuation epoch of one.
+//!
+//! The requester waits for an op a holder or an epoch owner has not run
+//! (`MutateOutcome::AwaitingArchive`) or has decided but cannot answer before
+//! the archive (`HoldKind::Archive`), without a cap while it keeps hearing
+//! that node (tests U12*, U5e); the root of a continuation epoch of one
+//! member runs no op of another node and answers none from its own disk
+//! (tests U5*, U6). A child of `tests`: it uses its `Harness`, the requester
+//! of `echo_holes`, the designee of `route_fence_executor` and the fixtures
+//! of `await_retry`.
+//!
+//! The tests are written against the fixed behaviour. Where one cannot run
+//! the real path it says so.
+
+use super::await_retry::{drain, exec_as, rid_of};
+use super::echo_holes::requester;
+use super::route_fence_executor::designee;
+use super::*;
+use crate::core::client::Phase;
+use crate::replica::Replica;
+use constellation_fs_core::Ino;
+use constellation_meta::{GroupOn, HoldKind, Position, RowCommit};
+use constellation_types::Code;
+use std::collections::{BTreeMap, VecDeque};
+
+// ---- a scripted requester ----
+
+/// One request the requester sent, as the script sees it.
+#[derive(Debug, Clone)]
+struct Sent {
+    /// Ms since the start, on the wait clock.
+    at: u64,
+    to: NodeId,
+    routed_gen: u64,
+}
+
+/// What a node answers to a request: the outcome and the generation the
+/// reply carries; `None`: no answer (a cut, a parked answer).
+type Answer = Option<(MutateOutcome, u64)>;
+type Script<'a> = &'a mut dyn FnMut(&Sent) -> Answer;
+
+/// A requester's op driven against a scripted cluster: every timer fires at
+/// its time, every request is answered by the script at once.
+struct Sim {
+    rid: Rid,
+    start: u64,
+    pending: BTreeMap<TimerId, u64>,
+    queue: VecDeque<Vec<Action>>,
+    sent: Vec<Sent>,
+    /// What the application was told, and when (ms since the start).
+    told: Option<(ClientReply, u64)>,
+}
+
+fn answer_event(from: NodeId, req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
+    Event::Peer {
+        from,
+        msg: PeerMsg::MutateReply {
+            req,
+            outcome,
+            base: None,
+            position: Position::ZERO,
+            gen,
+            own_chunks: OwnChunks::None,
+            own_rows: None,
+            committed: false,
+            non_stealable: false,
+            stamp: None,
+        },
+    }
+}
+
+fn create_in(h: &Harness, dir: Ino, name: &str) -> MutateOp {
+    MutateOp::Create {
+        parent: dir,
+        name: name.into(),
+        ino: h.meta.allocate_ino(dir).unwrap(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    }
+}
+
+impl Sim {
+    /// Submits `op` as the requester's op `seq`.
+    fn submit(r: &mut Harness, op: MutateOp, seq: u64, policy: Policy) -> Sim {
+        let rid = r.rid(seq);
+        let start = r.now.0 as u64;
+        let out = r.step(Event::Submit {
+            policy,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let mut sim = Sim {
+            rid,
+            start,
+            pending: BTreeMap::new(),
+            queue: VecDeque::new(),
+            sent: Vec::new(),
+            told: None,
+        };
+        sim.queue.push_back(out);
+        sim
+    }
+
+    fn elapsed(&self, r: &Harness) -> u64 {
+        (r.now.0 as u64).saturating_sub(self.start)
+    }
+
+    /// Hands the actions of a step the test took itself to the driver.
+    fn feed(&mut self, out: Vec<Action>) {
+        self.queue.push_back(out);
+    }
+
+    /// Runs until the application is told or `until` ms have passed since
+    /// the start (the clock is then at `until`).
+    fn run(&mut self, r: &mut Harness, until: u64, script: Script<'_>) {
+        for _ in 0..200_000 {
+            while let Some(out) = self.queue.pop_front() {
+                for a in &out {
+                    match a {
+                        Action::SetTimer { id, after_ms, .. } => {
+                            self.pending.insert(*id, r.now.0 as u64 + after_ms);
+                        }
+                        Action::CancelTimer { id } => {
+                            self.pending.remove(id);
+                        }
+                        Action::Reply { rid, reply, .. } if *rid == self.rid => {
+                            let at = self.elapsed(r);
+                            self.told.get_or_insert((reply.clone(), at));
+                        }
+                        _ => {}
+                    }
+                }
+                for (to, m) in sends(&out) {
+                    let PeerMsg::MutateRequest {
+                        req,
+                        routed_gen,
+                        rid,
+                        ..
+                    } = m
+                    else {
+                        continue;
+                    };
+                    if *rid != self.rid {
+                        continue;
+                    }
+                    let sent = Sent {
+                        at: self.elapsed(r),
+                        to,
+                        routed_gen: *routed_gen,
+                    };
+                    self.sent.push(sent.clone());
+                    if let Some((outcome, gen)) = script(&sent) {
+                        self.queue
+                            .push_back(r.step(answer_event(to, *req, outcome, gen)));
+                    }
+                }
+            }
+            if self.told.is_some() {
+                return;
+            }
+            let Some((&id, &due)) = self.pending.iter().min_by_key(|(_, due)| **due) else {
+                return;
+            };
+            let now = r.now.0 as u64;
+            if due.saturating_sub(self.start) > until {
+                r.advance((self.start + until).saturating_sub(now));
+                return;
+            }
+            self.pending.remove(&id);
+            r.advance(due.saturating_sub(now));
+            self.queue.push_back(r.step(Event::Timer { id }));
+        }
+        panic!("the driver did not settle in 200,000 rounds");
+    }
+
+    /// The requests sent since index `from`, as `(node, routed generation)`.
+    fn targets_since(&self, from: usize) -> Vec<(NodeId, u64)> {
+        self.sent[from..]
+            .iter()
+            .map(|s| (s.to, s.routed_gen))
+            .collect()
+    }
+
+    fn op<'a>(&self, r: &'a Harness) -> &'a crate::core::client::ClientOp {
+        r.core
+            .clients
+            .get(&self.rid)
+            .unwrap_or_else(|| panic!("the op ended: {:?}", self.told))
+    }
+}
+
+/// The requester (node 2) whose table names node 3 the sticky holder of
+/// `/d1` (generation 7); the lease holder it has cached is node 1.
+fn world() -> (Harness, Ino) {
+    let (h, d1) = designee();
+    drop(h);
+    (requester(d1), d1)
+}
+
+/// A requester (node 2) that knows no delegation: its links to nodes 1 and 3
+/// are as the directory has them (never talked to: reachable), the lease
+/// holder it has cached is node 1.
+fn plain_requester() -> Harness {
+    let mut r = Harness::new(2);
+    r.core.cfg.delegation = true;
+    r.core.cfg.p2p = true;
+    r.core.lease.cached_holder = Some(1);
+    r.step(Event::Peers {
+        registry_complete: true,
+        links: [1, 3]
+            .into_iter()
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: false,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            })
+            .collect(),
+        lapses: 0,
+    });
+    r
+}
+
+fn awaiting(r: &Harness, gen: u64) -> MutateOutcome {
+    MutateOutcome::AwaitingArchive {
+        gen,
+        retry_ms: r.core.cfg.delegation_stream_tick_ms.max(10),
+    }
+}
+
+fn unreachable_root(retry_ms: u64) -> MutateOutcome {
+    MutateOutcome::HolderUnreachable { gen: 7, retry_ms }
+}
+
+fn final_outcome() -> MutateOutcome {
+    MutateOutcome::Errno(Code::Exists)
+}
+
+fn archive_held(retry_ms: u64) -> MutateOutcome {
+    MutateOutcome::Held {
+        retry_ms,
+        outwait_ms: None,
+        lost_chunk: false,
+        releasing: false,
+        yours: false,
+        kind: HoldKind::Archive,
+    }
+}
+
+/// The client deadline (the end of a settle), the settle window and the
+/// settle cap's span; the op's own attempts end a window before the deadline.
+fn windows(r: &Harness) -> (u64, u64, u64) {
+    let t = r.core.dl_t();
+    (t.client_deadline, t.settle_window, t.settle_cap_span)
+}
+
+fn deadline_at(r: &Harness, rid: Rid) -> i64 {
+    let id = r.core.clients[&rid].deadline;
+    match r.core.timer_at(id) {
+        Some(TimerAt::Wait(at)) => at.0,
+        other => panic!("no deadline timer: {other:?}"),
+    }
+}
+
+fn is_in_doubt(told: &Option<(ClientReply, u64)>) -> bool {
+    matches!(told, Some((ClientReply::InDoubt, _)))
+}
+
+/// The root (node 1) of a world whose first send it redirects to the holder:
+/// `NotHolder { 3 }` with generation 7, then `after`.
+fn redirect_first<'a>(
+    mut after: impl FnMut(&Sent) -> Answer + 'a,
+) -> impl FnMut(&Sent) -> Answer + 'a {
+    let mut first = true;
+    move |s: &Sent| {
+        if s.to == 1 && std::mem::take(&mut first) {
+            return Some((MutateOutcome::NotHolder { holder: 3 }, 7));
+        }
+        after(s)
+    }
+}
+
+// ---- the requester: AwaitingArchive ----
+
+/// U12 (M6, M6b): `AwaitingArchive` spends no attempt, closes the send,
+/// moves every deadline to one settle window after it was heard (the first
+/// deadline, past the settle cap, the S3-less deadline), and one silent
+/// window later returns the op to today's path. Fails on main: an attempt
+/// is spent, as for `Stale`.
+#[test]
+fn u12_awaiting_archive_spends_no_attempt_and_moves_every_deadline() {
+    let (mut r, d1) = world();
+    let (a, w, cap) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let quiet_at = std::cell::Cell::new(u64::MAX);
+    let last_heard = std::cell::Cell::new(0);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 if s.at < quiet_at.get() => {
+            last_heard.set(s.at);
+            Some((hold.clone(), 7))
+        }
+        1 if s.at < quiet_at.get() => Some((unreachable_root(100), 0)),
+        _ => None,
+    });
+    // The first send is counted (ADR-77); the answer closes it.
+    sim.run(&mut r, 1_000, &mut script);
+    let c = sim.op(&r);
+    let aw = c
+        .archive_wait
+        .expect("no archive wait after AwaitingArchive");
+    assert_eq!((aw.node, aw.gen, aw.decided), (3, 7, false));
+    assert_eq!(c.attempts, 0, "an attempt was spent");
+    assert_eq!(c.ns_open_sends, 0, "the send stayed open");
+    assert_eq!(c.stale_bounces, 0);
+    // Past the first deadline (the end of the op's own attempts, a window
+    // before the client's): the op is not a settle, and its deadline was
+    // moved to a window after the last answer.
+    sim.run(&mut r, a - w + 1, &mut script);
+    let c = sim.op(&r);
+    assert!(!c.settle, "the first deadline settled the op");
+    assert!(c.archive_wait.is_some(), "the wait ended at the deadline");
+    // (Moved when it fired, to a window past what the holder had said by
+    // then: its answers come every backoff.)
+    let retry = i64::try_from(r.core.cfg.delegation_stream_tick_ms.max(10)).unwrap();
+    assert!(
+        deadline_at(&r, sim.rid) > i64::try_from(a).unwrap() - retry * 3,
+        "the deadline was not moved to a window past the holder's answers"
+    );
+    // The S3-less deadline: this node's own S3 is stalled and no peer reaches
+    // it either way; the early deadline fires for an op this old.
+    r.core.cfg.s3_less_deadline_ms = 1_000;
+    let out = r.step(Event::OwnS3 {
+        stalled: true,
+        peers_reach_s3: Some(true),
+    });
+    sim.feed(out);
+    sim.run(&mut r, a - w + 2, &mut script);
+    assert!(
+        sim.told.is_none(),
+        "the S3-less deadline ended the op: {:?}",
+        sim.told
+    );
+    assert!(!sim.op(&r).settle, "the S3-less deadline settled the op");
+    // Far past any settle cap: still waiting, no attempt spent.
+    sim.run(&mut r, a + cap + 2 * w, &mut script);
+    assert!(sim.told.is_none(), "told {:?}", sim.told);
+    assert_eq!(sim.op(&r).attempts, 0);
+    // The holder goes quiet: one silent window later the op is on today's
+    // path, which ends it in doubt; not before.
+    quiet_at.set(sim.elapsed(&r) + 1);
+    let silent_from = last_heard.get().max(sim.elapsed(&r));
+    sim.run(&mut r, silent_from + 6 * w, &mut script);
+    let Some((ClientReply::InDoubt, at)) = sim.told.clone() else {
+        panic!(
+            "the op did not end in doubt after a silent holder: {:?}",
+            sim.told
+        );
+    };
+    assert!(
+        at >= last_heard.get() + w,
+        "told at {at}, the last answer at {}, window {w}",
+        last_heard.get()
+    );
+}
+
+/// U12a (M1 A, M24, M25b): the root is cached and cannot reach the holder
+/// H. After `AwaitingArchive` from H the next send goes to H routed by its
+/// generation, the one after to the root routed 0, and so on. The root's
+/// `HolderUnreachable` leaves `held_by` and the wait alone; H's answer
+/// refreshes it; no `EIO` across three settle windows. Fails on main: the
+/// resend goes to the root.
+#[test]
+fn u12a_the_resend_alternates_between_the_holder_and_the_root() {
+    let (mut r, d1) = world();
+    let (a, w, _) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 => Some((unreachable_root(100), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, 4_000, &mut script);
+    // The op goes to the holder its table names first; every send after the
+    // first alternates: H, the probe, H, the probe.
+    let targets = sim.targets_since(0);
+    assert!(targets.len() >= 8, "too few sends: {targets:?}");
+    assert_eq!(targets[0], (3, 7), "{targets:?}");
+    for (i, t) in targets[1..].iter().enumerate() {
+        let want = if i % 2 == 0 { (3, 7) } else { (1, 0) };
+        assert_eq!(*t, want, "send {}: {targets:?}", i + 1);
+    }
+    let c = sim.op(&r);
+    assert!(
+        c.held_by.is_none(),
+        "the root's HolderUnreachable replaced held_by: {:?}",
+        c.held_by
+    );
+    assert_eq!(c.attempts, 0);
+    // The wait stays while H answers: three windows past the deadline.
+    sim.run(&mut r, a + 3 * w, &mut script);
+    assert!(
+        sim.told.is_none(),
+        "the op ended while a reachable holder kept answering: {:?}",
+        sim.told
+    );
+    let aw = sim.op(&r).archive_wait.expect("the wait ended");
+    assert_eq!(aw.node, 3, "the root's answer took the wait");
+    let age = r.clk().wait.0 - aw.heard.0;
+    assert!(
+        age <= 1_000,
+        "H's answers do not refresh the wait: {aw:?} ({age} ms old)"
+    );
+}
+
+/// U12j (the sticky-holder-abandoned-s3less cell, seeds 335, 482, 1995): a
+/// requester with no lease holder cached (a node that restarted without S3)
+/// still alternates: the probe asks a reachable peer, never the lease read,
+/// which would take the op out of the backoff and leave the node it waits
+/// for unasked until the wait went stale. The op ends within a probe interval
+/// of the abandon. Fails on main: the first probe is a lease read (an S3
+/// request nobody answers here), the op sends nothing more, and it ends
+/// only at its S3-less deadline, long after the abandon.
+#[test]
+fn u12j_a_probe_without_a_cached_lease_holder_asks_a_peer_not_s3() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let abandon_at = 3_000;
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 if s.at < abandon_at => Some((unreachable_root(100), 0)),
+        1 => Some((final_outcome(), 0)),
+        _ => None,
+    });
+    // The restarted requester has heard of the holder, and knows no lease
+    // holder.
+    sim.run(&mut r, 120, &mut script);
+    assert!(
+        sim.op(&r).archive_wait.is_some_and(|aw| aw.node == 3),
+        "the wait did not start: {:?}",
+        sim.op(&r).archive_wait
+    );
+    r.core.lease.cached_holder = None;
+    let after = sim.sent.len();
+    sim.run(&mut r, abandon_at + 5_000, &mut script);
+    let targets = sim.targets_since(after);
+    assert!(targets.len() >= 8, "too few sends: {targets:?}");
+    let probes = sim.sent[after..]
+        .iter()
+        .filter(|s| s.to == 1 && s.routed_gen == 0 && s.at < abandon_at)
+        .count();
+    assert!(
+        probes >= 4,
+        "{probes} probes before the abandon: {targets:?}"
+    );
+    for pair in targets.windows(2) {
+        assert!(
+            pair[0] == (3, 7) || pair[1] == (3, 7),
+            "two probes in a row: {targets:?}"
+        );
+    }
+    let Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) = sim.told.clone() else {
+        panic!("the op did not end with the root's answer: {:?}", sim.told);
+    };
+    let retry = r.core.cfg.delegation_stream_tick_ms.max(10);
+    assert!(
+        (abandon_at..=abandon_at + 4 * retry).contains(&at),
+        "ended at {at}, the abandon at {abandon_at}: more than one probe interval"
+    );
+}
+
+/// U12k (spec 2.2.3, the O1 decision): the lease holder this requester has
+/// cached is lost for good while the sticky holder keeps answering
+/// `AwaitingArchive` (it cannot renew). The probe must not go to the dead
+/// root for ever: once the root is unreachable the probe takes the lease
+/// path, so the normal acquisition claims the expired lease. Fails on c1 and
+/// c2: no lease path is ever taken (the sweep wedge of far-root-peer-lost
+/// seeds 1399 and 1429).
+#[test]
+fn u12k_a_probe_to_an_unreachable_root_takes_the_lease_path() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, 120, &mut script);
+    assert!(
+        sim.op(&r).archive_wait.is_some_and(|aw| aw.node == 3),
+        "the wait did not start: {:?}",
+        sim.op(&r).archive_wait
+    );
+    let paths = r.core.stats.lease_path_taken;
+    r.core.note_p2p_result(r.clk(), 1, false);
+    let grace = r.core.cfg.inbox_p2p_grace_ms;
+    sim.run(&mut r, 120 + grace + 5_000, &mut script);
+    assert!(
+        r.core.stats.lease_path_taken > paths,
+        "the probe to the unreachable root never took the lease path ({} resends, {} probes)",
+        r.core.stats.archive_wait_resends,
+        r.core.stats.archive_wait_probes
+    );
+}
+
+/// U12n (sweep `sticky-holder-root-cut-requester-too`): after the probe took
+/// the lease path and the acquisition failed (the root is cut off but alive),
+/// the acquisition's retry asks the holder again: the op is never ended in
+/// doubt over several settle windows while the holder answers. Fails on the
+/// committed pair: the retry routes the op to the unreachable root's inbox, no
+/// send reaches the holder, and the wait goes stale.
+#[test]
+fn u12n_a_failed_acquisition_beside_the_wait_goes_on_asking_the_holder() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, 120, &mut script);
+    r.core.note_p2p_result(r.clk(), 1, false);
+    let (_, w, _) = windows(&r);
+    let grace = r.core.cfg.inbox_p2p_grace_ms;
+    let mut at = 120 + grace + 200;
+    let until = 120 + grace + 4 * w;
+    while at < until {
+        sim.run(&mut r, at, &mut script);
+        // Each acquisition the probe started fails (the root is alive).
+        if r.core
+            .clients
+            .get(&sim.rid)
+            .is_some_and(|c| matches!(c.phase, Phase::WaitingLease))
+        {
+            let now = r.clk();
+            let mut out = Vec::new();
+            r.core.on_acquire_finished(now, false, &r.meta, &mut out);
+            sim.feed(out);
+        }
+        at += 100;
+    }
+    sim.run(&mut r, until, &mut script);
+    assert!(
+        sim.told.is_none(),
+        "the op ended while the holder answered: {:?}",
+        sim.told
+    );
+    let late = sim
+        .sent
+        .iter()
+        .filter(|s| s.to == 3 && s.at + w > until)
+        .count();
+    assert!(
+        late >= 2,
+        "the holder was asked {late} times in the last window"
+    );
+}
+
+/// U12m (N-2 amended, sweep seed 113): the node waited for answers `Held` of
+/// kind `Plain` for every resend after one `AwaitingArchive` (it ran the op and
+/// holds the answer): the wait is refreshed by it, so the op is not ended in
+/// doubt over several settle windows while it answers. Fails on the committed
+/// pair: the `Held` does not refresh the wait, which goes stale (an unsettled
+/// `EIO` with the node alive).
+#[test]
+fn u12m_a_plain_held_from_the_node_waited_for_refreshes_the_wait() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let first = std::cell::Cell::new(true);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some(if first.replace(false) {
+            (hold.clone(), 7)
+        } else {
+            (
+                MutateOutcome::Held {
+                    retry_ms: 400,
+                    outwait_ms: None,
+                    lost_chunk: false,
+                    releasing: false,
+                    yours: false,
+                    kind: HoldKind::Plain,
+                },
+                7,
+            )
+        }),
+        _ => None,
+    });
+    let (_, w, _) = windows(&r);
+    sim.run(&mut r, 120 + 4 * w, &mut script);
+    assert!(
+        sim.told.is_none(),
+        "the op ended while the node waited for answered Held: {:?}",
+        sim.told
+    );
+    // (The wait itself is refreshed by each `Held`, not kept alive by another
+    // hold: its last hearing is within one window of now.)
+    let aw = sim.op(&r).archive_wait.expect("the wait stays");
+    let age = r.clk().wait.since(aw.heard);
+    assert!(
+        age >= 0 && (age as u64) < w,
+        "the wait was last refreshed {age} ms ago (window {w} ms)"
+    );
+}
+
+/// U12o (spec 3.1 amended, sweep seed 160): a late `AwaitingArchive` or `Held`
+/// (of any kind) from the node waited for, answering a settle forward that
+/// timed out, is not adopted but revives the archive wait, which had gone stale
+/// and is kept stale (not cleared). One rule with the in-time answer: a `Held`
+/// of any kind refreshes the wait, for a settle as for any op. Approximation,
+/// stated:
+/// the late request is built by hand (`settle` set, a `LateReq` pushed,
+/// `by_req` mapped) instead of through a forward that timed out. Fails on the
+/// committed pair: the late answer is dropped without touching the wait.
+#[test]
+fn u12o_a_late_awaiting_archive_to_a_timed_out_settle_forward_revives_the_wait() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, 200, &mut script);
+    let rid = sim.rid;
+    let (_, w, _) = windows(&r);
+    let before = sim.op(&r).archive_wait.expect("the wait started").heard;
+    // The op is now a settle whose forward to node 3 timed out, and the wait
+    // has gone stale (a settle window with no answer).
+    let late = OpId(9_999);
+    {
+        let c = r.core.clients.get_mut(&rid).expect("op");
+        c.settle = true;
+        c.late_reqs
+            .push(crate::core::client::LateReq { req: late, to: 3 });
+    }
+    r.core.by_req.insert(late, rid);
+    r.advance(w + 500);
+    let stale = sim.op(&r).archive_wait.expect("a stale wait is kept");
+    assert!(
+        r.clk().wait >= stale.heard.plus(w),
+        "the wait is not stale yet: {stale:?}"
+    );
+    r.step(answer_event(3, late, hold.clone(), 7));
+    let after = sim.op(&r).archive_wait.expect("the wait stays").heard;
+    assert!(
+        after > before && r.clk().wait < after.plus(w),
+        "the wait was not revived: {before:?} -> {after:?}"
+    );
+}
+
+/// U12q (review MUST-1): an op with a fresh archive wait, behind one of its
+/// own node's stranded replays, is not forwarded by the acquisition's retry:
+/// the lost-deps hold comes first, as in `on_forward_backoff` (a later write
+/// must not overtake the node's own replays). Fails on the commit that puts
+/// the resend before the hold (Mn8).
+#[test]
+fn u12q_an_acquisition_retry_does_not_resend_ahead_of_an_own_replay() {
+    let _lone = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+    let (mut h, [(_ry, _y), (rx, x)]) = super::deposed_with_stranded_rows(["y", "x"]);
+    let out = super::resubmit_in_doubt(&mut h, rx, &x);
+    assert!(
+        !super::forwards_of(&out, rx),
+        "held, not forwarded: {out:?}"
+    );
+    {
+        let now = h.clk().wait;
+        let c = h.core.clients.get_mut(&rx).expect("op");
+        c.archive_wait = Some(crate::core::client::ArchiveWait {
+            node: 2,
+            gen: 7,
+            heard: now,
+            decided: false,
+            sends: 0,
+        });
+        c.phase = Phase::AcquireRetry;
+    }
+    let mut out = Vec::new();
+    h.core.on_acquire_retry(h.clk(), rx, &h.meta, &mut out);
+    assert!(
+        !super::forwards_of(&out, rx),
+        "the retry forwarded the op ahead of the replay: {out:?}"
+    );
+}
+
+/// U12b (M1 B, M25): the root answers `NotHolder { H }` again and again
+/// during the wait (a slow failover: H is unrenewed): none of them counts
+/// against `redirected`, and no lease path is taken. Fails on main: the lease
+/// path after two.
+#[test]
+fn u12b_a_not_holder_from_the_root_during_the_wait_is_not_a_redirect() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let root_answers = std::cell::Cell::new(0u32);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 => {
+            root_answers.set(root_answers.get() + 1);
+            Some((MutateOutcome::NotHolder { holder: 3 }, 7))
+        }
+        _ => None,
+    });
+    sim.run(&mut r, 1_000, &mut script);
+    let redirected = sim.op(&r).redirected;
+    let paths = r.core.stats.lease_path_taken;
+    root_answers.set(0);
+    sim.run(&mut r, 6_000, &mut script);
+    assert!(
+        root_answers.get() >= 5,
+        "the root was probed only {} times",
+        root_answers.get()
+    );
+    let c = sim.op(&r);
+    assert_eq!(c.redirected, redirected, "NotHolder counted as a redirect");
+    assert_eq!(
+        r.core.stats.lease_path_taken, paths,
+        "the lease path was taken"
+    );
+    assert!(c.archive_wait.is_some_and(|aw| aw.node == 3));
+    assert!(sim.told.is_none(), "told {:?}", sim.told);
+}
+
+/// U12c (i) (M1 C, M25c): H is cut from the root for good and the operator
+/// abandons it with `--force`. The next probe gets the root's final answer
+/// and the op ends within one probe interval of the abandon. Fails on main:
+/// the op ended in doubt long before.
+#[test]
+fn u12c_i_a_probe_ends_the_wait_after_an_abandon() {
+    let (mut r, d1) = world();
+    let (a, w, _) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let abandon_at = a + w + 1_000;
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 if s.at < abandon_at => Some((unreachable_root(100), 0)),
+        1 => Some((final_outcome(), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, abandon_at + 5_000, &mut script);
+    let Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) = sim.told.clone() else {
+        panic!("the op did not end with the root's answer: {:?}", sim.told);
+    };
+    assert!(at >= abandon_at, "ended at {at} before the abandon");
+    let retry = r.core.cfg.delegation_stream_tick_ms.max(10);
+    assert!(
+        at <= abandon_at + 4 * retry,
+        "ended at {at}, the abandon at {abandon_at}: more than one probe interval"
+    );
+}
+
+/// U12c (ii) (M25d): the root cannot be probed, but this node applies the
+/// segment carrying `DelegateNodeEnded` of the generation: the wait clears
+/// and the next send is routed afresh (to the root, routed 0), not to the
+/// ended generation's holder. (The void is set as the apply does,
+/// `Replica::void_stream`.) Fails on main: no wait to clear, the resend goes
+/// to the root already, so the test also asserts the wait existed.
+#[test]
+fn u12c_ii_a_generation_the_table_shows_ended_clears_the_wait() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let ended = std::cell::Cell::new(false);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 if ended.get() => Some((final_outcome(), 0)),
+        1 => Some((unreachable_root(100), 0)),
+        _ => None,
+    });
+    // Until the next send would go to H (an even send count, in backoff).
+    for t in (200..5_000).step_by(10) {
+        sim.run(&mut r, t, &mut script);
+        let c = sim.op(&r);
+        if c.phase == Phase::Backoff && c.archive_wait.is_some_and(|aw| aw.sends % 2 == 0) {
+            break;
+        }
+    }
+    let c = sim.op(&r);
+    assert!(
+        c.archive_wait.is_some_and(|aw| aw.sends % 2 == 0),
+        "no archive wait with an even send count"
+    );
+    Replica::void_stream(&r.meta, 7, 0);
+    ended.set(true);
+    let after = sim.sent.len();
+    let until = sim.elapsed(&r) + 1_000;
+    sim.run(&mut r, until, &mut script);
+    let next = sim.targets_since(after);
+    assert_eq!(next.first(), Some(&(1, 0)), "next sends: {next:?}");
+    assert!(
+        matches!(sim.told, Some((ClientReply::Outcome(_), _))),
+        "told {:?}",
+        sim.told
+    );
+}
+
+/// U12c (iii): H learns of the abandon (its renewal is refused) and answers
+/// `NotHolder`: the wait clears and the op goes where it is told.
+#[test]
+fn u12c_iii_a_not_holder_from_the_holder_itself_clears_the_wait() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let refused = std::cell::Cell::new(false);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 if refused.get() => Some((MutateOutcome::NotHolder { holder: 1 }, 0)),
+        3 => Some((hold.clone(), 7)),
+        1 if refused.get() => Some((final_outcome(), 0)),
+        1 => Some((unreachable_root(100), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, 2_000, &mut script);
+    assert!(
+        sim.op(&r).archive_wait.is_some_and(|aw| aw.node == 3),
+        "no wait on H before the refusal"
+    );
+    refused.set(true);
+    sim.run(&mut r, 6_000, &mut script);
+    assert!(
+        matches!(
+            sim.told,
+            Some((ClientReply::Outcome(MutateOutcome::Errno(_)), _))
+        ),
+        "the op did not end with the root's answer: {:?}",
+        sim.told
+    );
+}
+
+/// U12d (M29): the reply of a request that is no longer the op's current
+/// one is dropped; the reply of a settle's current request closes its send
+/// and nothing else: its phase and timer are unchanged (a settle is exempt
+/// from `AwaitingArchive`, a late one must not reset it). Fails on main: the
+/// settle's phase is reset to a backoff.
+#[test]
+fn u12d_a_superseded_or_a_settles_awaiting_archive_changes_nothing() {
+    let (mut r, d1) = world();
+    let (a, w, _) = windows(&r);
+    let first = a - w;
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    // H never answers: the op settles at the end of its own attempts.
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        1 => Some((unreachable_root(1_000), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, first + 200, &mut script);
+    let c = sim.op(&r);
+    assert!(c.settle, "the op did not settle at its first deadline");
+    // A request of the settle in flight: its phase names it.
+    let mut guard = 0;
+    while !matches!(sim.op(&r).phase, Phase::Forwarded { .. }) {
+        guard += 1;
+        assert!(guard < 200, "the settle never had a forward in flight");
+        sim.run(&mut r, first + 200 + guard * 10, &mut script);
+    }
+    let Phase::Forwarded { req, holder } = sim.op(&r).phase else {
+        unreachable!("checked above");
+    };
+    let timer = sim.op(&r).timer;
+    assert!(timer.is_some(), "the settle's forward has no timer");
+    let attempts = sim.op(&r).attempts;
+    let out = r.step(answer_event(holder, req, awaiting(&r, 7), 7));
+    assert!(sends(&out).is_empty(), "{out:?}");
+    let c = sim.op(&r);
+    assert_eq!(c.phase, Phase::Forwarded { req, holder }, "the phase moved");
+    assert_eq!(c.timer, timer, "the timer moved");
+    assert_eq!(c.attempts, attempts);
+    assert!(c.archive_wait.is_none(), "a settle took a wait");
+    // A reply to a request that was replaced: dropped as ever.
+    let stale = OpId(req.0 + 9_999);
+    let out = r.step(answer_event(holder, stale, awaiting(&r, 7), 7));
+    assert!(sends(&out).is_empty(), "{out:?}");
+    let c = sim.op(&r);
+    assert_eq!(c.phase, Phase::Forwarded { req, holder });
+    assert_eq!(c.timer, timer);
+}
+
+/// U12e (M30): a replay's op hearing `AwaitingArchive` clears
+/// `replay.stuck_since`, as `Held` does, so `replay_lease_fallback_ms` does
+/// not fire while the holder is alive. Fails on main: not cleared.
+#[test]
+fn u12e_a_replay_hearing_awaiting_archive_is_not_stuck() {
+    let (_holder, mut requester) = pair();
+    let rid = requester.rid(5);
+    let ino = requester.meta.allocate_ino(ROOT_INO).unwrap();
+    requester
+        .meta
+        .queue_replay(
+            rid,
+            &super::await_retry::create_in(ROOT_INO, "r", ino),
+            &Default::default(),
+        )
+        .unwrap();
+    let out = drain(&mut requester);
+    let req = sends(&out)
+        .into_iter()
+        .find_map(|(_, m)| match m {
+            PeerMsg::MutateRequest { req, rid: r, .. } if *r == rid => Some(*req),
+            _ => None,
+        })
+        .expect("the replay was forwarded");
+    requester.core.replay.stuck_since = Some(WaitMs(1));
+    let hold = awaiting(&requester, 0);
+    requester.step(answer_event(1, req, hold, 0));
+    assert!(
+        requester.core.replay.stuck_since.is_none(),
+        "a live holder's answer left the replay counted as stuck"
+    );
+    let c = requester.core.clients.get(&rid).expect("the replay runs");
+    assert!(c.archive_wait.is_some(), "the replay took no wait");
+    assert_eq!(c.attempts, 0);
+}
+
+/// U12f (guard): a best-effort op has no budget and is no application
+/// write: `AwaitingArchive` is heard as `Stale { Expired }`, which ends it in
+/// doubt at once.
+#[test]
+fn u12f_a_best_effort_op_hears_awaiting_archive_as_an_expiry() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::BestEffort);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, 2_000, &mut script);
+    assert!(is_in_doubt(&sim.told), "told {:?}", sim.told);
+    assert!(!r.core.clients.contains_key(&sim.rid));
+}
+
+/// U12h (S-1, M25e): `AwaitingArchive` from H for a generation the table
+/// does not list yet (a fresh grant, this node's table lags): no evidence
+/// that it ended, so the wait stays and every resend goes to `(H, gen)`, and
+/// the void cut of the generation, once applied, clears it. Fails on main:
+/// the resend goes to the root.
+#[test]
+fn u12h_a_table_that_lags_a_fresh_grant_is_no_evidence() {
+    // The requester knows no delegation: node 3's generation 7 is news.
+    let mut r = plain_requester();
+    let op = create_in(&r, ROOT_INO, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let void = std::cell::Cell::new(false);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 if void.get() => Some((final_outcome(), 0)),
+        1 => Some((unreachable_root(100), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, 1_500, &mut script);
+    let after = sim.sent.len();
+    sim.run(&mut r, 3_000, &mut script);
+    assert!(sim.told.is_none(), "the op ended: {:?}", sim.told);
+    let targets = sim.targets_since(after);
+    assert!(targets.len() >= 6, "too few sends: {targets:?}");
+    assert!(
+        targets.iter().all(|t| *t == (3, 7)),
+        "a send left the holder: {targets:?}"
+    );
+    assert!(sim.op(&r).archive_wait.is_some_and(|aw| aw.node == 3));
+    // The log brings the end of the generation: positive evidence.
+    Replica::void_stream(&r.meta, 7, 0);
+    void.set(true);
+    let after = sim.sent.len();
+    sim.run(&mut r, 3_000 + 1_000, &mut script);
+    let next = sim.targets_since(after);
+    assert_eq!(next.first(), Some(&(1, 0)), "next sends: {next:?}");
+    assert!(
+        matches!(sim.told, Some((ClientReply::Outcome(_), _))),
+        "told {:?}",
+        sim.told
+    );
+}
+
+/// U12i (S-2, M25f): two stale lease claimants name each other during the
+/// wait: each `NotHolder` is backed off by the hold interval, never sent on
+/// at once. Fails on main: immediate resends (the same instant).
+#[test]
+fn u12i_not_holder_ping_pong_during_the_wait_backs_off() {
+    let (mut r, d1) = world();
+    // The two claimants are nodes of the directory, linked and reachable.
+    r.step(Event::Peers {
+        registry_complete: true,
+        links: [1, 3, 4]
+            .into_iter()
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: false,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            })
+            .collect(),
+        lapses: 0,
+    });
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 => Some((MutateOutcome::NotHolder { holder: 4 }, 0)),
+        4 => Some((MutateOutcome::NotHolder { holder: 1 }, 0)),
+        _ => None,
+    });
+    sim.run(&mut r, 5_000, &mut script);
+    assert!(sim.told.is_none(), "told {:?}", sim.told);
+    assert!(
+        sim.sent.iter().any(|s| s.to == 4),
+        "the claimants never named each other: {:?}",
+        sim.sent
+    );
+    let retry = r.core.cfg.delegation_stream_tick_ms.max(10);
+    // (The first pair is the root's redirect, before the wait.)
+    for pair in sim.sent[1..].windows(2) {
+        assert!(
+            pair[1].at >= pair[0].at + retry,
+            "an immediate resend after an answer: {pair:?}"
+        );
+    }
+}
+
+/// N7: `ns_open_sends` counts every send routed by a generation that no
+/// reply closed, and is not capped at 255: more than 255 lost replies leave
+/// the true count. (Green on both commits: the widening is in plumbing 0.)
+#[test]
+fn n7_ns_open_sends_past_255_lost_replies_stays_above_zero() {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let rid = r.rid(1);
+    r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let mut out = Vec::new();
+    let now = r.clk();
+    let before = r.core.clients[&rid].ns_open_sends;
+    for _ in 0..300 {
+        r.core.send_forward(now, rid, 3, 7, &r.meta, &mut out);
+    }
+    let counted = r.core.clients[&rid].ns_open_sends;
+    assert_eq!(counted, before + 300, "the count was capped");
+    // The reply to the latest one lowers it by one.
+    let Phase::Forwarded { req, .. } = r.core.clients[&rid].phase else {
+        panic!("no forward in flight");
+    };
+    r.step(answer_event(
+        3,
+        req,
+        MutateOutcome::Stale {
+            gen: 7,
+            why: constellation_meta::StaleWhy::Expired,
+        },
+        7,
+    ));
+    assert_eq!(r.core.clients[&rid].ns_open_sends, counted - 1);
+}
+
+// ---- the requester: Held { Archive } ----
+
+/// U5e (M19): the owner of a continuation epoch of one answers `Held
+/// { Archive }` every retry for longer than the settle cap: the op stays
+/// alive, a non-settle and a settle alike, with no `ns_open_sends` (a
+/// generation 0 send is never counted). One silent window after the last
+/// answer the op is on today's path. Fails on main: it ends at `settle_cap`.
+#[test]
+fn u5e_a_held_archive_outlasts_the_settle_cap() {
+    for settle in [false, true] {
+        let mut r = plain_requester();
+        let (a, w, cap) = windows(&r);
+        let op = create_in(&r, ROOT_INO, "f");
+        let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+        let retry = r.core.cfg.recall_hold_ms.max(50);
+        // A settle: the owner is silent past the first deadline, so the op
+        // settles; then the hold starts.
+        let hold_from = if settle { a - w + 300 } else { 0 };
+        let end = a + cap + 3 * w;
+        let last = std::cell::Cell::new(0);
+        let mut script = |s: &Sent| -> Answer {
+            (s.to == 1 && s.at >= hold_from && s.at < end).then(|| {
+                last.set(s.at);
+                (archive_held(retry), 0)
+            })
+        };
+        sim.run(&mut r, end - 1_000, &mut script);
+        assert!(
+            sim.told.is_none(),
+            "settle {settle}: ended at {:?} before the owner's hold did",
+            sim.told
+        );
+        let c = sim.op(&r);
+        assert_eq!(c.settle, settle, "settle {settle}");
+        assert_eq!(c.ns_open_sends, 0);
+        let aw = c.archive_wait.expect("no wait on a Held{Archive}");
+        assert!(aw.decided, "the op ran there");
+        assert_eq!((aw.node, aw.gen), (1, 0));
+        // The owner goes silent: today's path, one window later.
+        sim.run(&mut r, end + 6 * w, &mut script);
+        let Some((ClientReply::InDoubt, at)) = sim.told.clone() else {
+            panic!("settle {settle}: told {:?}", sim.told);
+        };
+        assert!(
+            at >= last.get() + w,
+            "settle {settle}: told at {at}, the last answer at {}, window {w}",
+            last.get()
+        );
+    }
+}
+
+// ---- ack=local: the requester side of ADR-77 ----
+
+/// U11a (M4a), `ack=local`: the root's own settle of an op a non-stealable
+/// holder may have run goes to that holder (the call site of
+/// `local_redirect_to_live_holder`), as under `ack=s3`. An execution, with no
+/// inbox history, is not. Fails on main: nothing to ask.
+#[test]
+fn u11a_the_roots_settle_is_asked_of_the_live_holder_under_ack_local() {
+    let (mut h, d1, gen) = sticky_root();
+    peers(&mut h, Some(true));
+    h.advance(5);
+    assert!(!h.core.cfg.ack_s3);
+    let keys = super::holder::keys_of_op_in(&create_in(&h, d1, "f"), &h.meta);
+    let touched = super::holder::Fence {
+        touched_gen: gen,
+        ..Default::default()
+    };
+    let got = h.core.local_redirect_to_live_holder(
+        h.clk(),
+        Code::ReadOnly,
+        touched,
+        false,
+        &keys,
+        &h.meta,
+    );
+    assert_eq!(got, None, "an execution of no inbox history is held");
+    let got = h.core.local_redirect_to_live_holder(
+        h.clk(),
+        Code::ReadOnly,
+        touched,
+        true,
+        &keys,
+        &h.meta,
+    );
+    assert_eq!(got, Some((3, gen)));
+}
+
+/// U11b (M4b), `ack=local`: the root's own op parked under the sticky
+/// generation of a holder, its history unknown: once its settle runs the root
+/// asks the live holder at every route and spends no attempt; the holder's
+/// `Held` holds the op past its deadlines, and its outcome ends it, as under
+/// `ack=s3` (`route_fence_root`'s test of the same name). Fails on main: told
+/// `InDoubt` at the deadline.
+#[test]
+fn u11b_the_root_asks_its_live_holder_and_holds_on_its_held_under_ack_local() {
+    let (mut h, d1, gen) = sticky_root();
+    assert!(!h.core.cfg.ack_s3);
+    peers(&mut h, Some(true));
+    h.core.dw.set_until_for_tests(gen, WaitMs(i64::MAX / 4));
+    let mut rig = super::echo_holes::Rig::start(&mut h, d1, 1, true);
+    {
+        let c = h.core.clients.get_mut(&rig.rid).expect("the op is parked");
+        c.touched_gen = gen;
+        c.ns_open_sends = 1;
+    }
+    let mut asks = 0;
+    let mut holder = |at: u64| {
+        asks += 1;
+        Some(if at < 60_000 {
+            (MutateOutcome::held(1_000), gen)
+        } else {
+            (MutateOutcome::Errno(Code::Exists), gen)
+        })
+    };
+    for step in 1..=150u64 {
+        h.hold(2, None);
+        rig.run(&mut h, step * 4_000, &mut |_| None, &mut holder);
+        if rig.told.is_some() {
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            rig.told,
+            Some((ClientReply::Outcome(MutateOutcome::Errno(_)), at)) if at >= 60_000
+        ),
+        "the application was told {:?}",
+        rig.told
+    );
+    assert!(asks > 5, "the holder was asked {asks} times");
+    assert_eq!(h.core.stats.unsettled_held_for_holder_commit, 1);
+}
+
+/// The requester's settle under way: its op ran at the holder H (node 3,
+/// silent) as far as it can tell, and the root answers `HolderUnreachable`.
+fn settling_requester() -> (Harness, Sim) {
+    let (mut r, d1) = world();
+    assert!(!r.core.cfg.ack_s3);
+    let (a, w, _) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        1 => Some((unreachable_root(1_000), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, a - w + 1_500, &mut script);
+    let c = sim.op(&r);
+    assert!(c.settle, "the op did not settle");
+    assert!(c.ns_open_sends > 0, "no send of the op ran at the holder");
+    (r, sim)
+}
+
+/// U11c (M4c), `ack=local`: a non-final answer of a node that is not the
+/// touched generation's holder says a sequencer is alive and has not decided
+/// the settle (`undecided_at`), as under `ack=s3`. Fails on main: not noted.
+#[test]
+fn u11c_a_roots_non_final_answer_is_noted_under_ack_local() {
+    let (r, sim) = settling_requester();
+    assert!(
+        sim.op(&r).undecided_at.is_some(),
+        "the root's HolderUnreachable was not heard as alive and undecided"
+    );
+}
+
+/// U11d (M4d), `ack=local`: the unsettled end of a settle a holder may have
+/// run, which the log does not answer, may be held. Fails on main: it may not.
+#[test]
+fn u11d_the_unsettled_end_may_be_held_under_ack_local() {
+    let (r, sim) = settling_requester();
+    assert!(r.core.hold_applies(sim.rid, &r.meta));
+}
+
+// ---- the continuation epoch of one ----
+
+/// The owner (node 1) of a continuation epoch with no member besides
+/// itself, streaming.
+fn owner_of_one() -> Harness {
+    let mut h = Harness::with(1, true);
+    h.hold(1, None);
+    h.adopt_hold_at(h.clk(), 1);
+    h.core.pr.epoch_members = vec![1];
+    h.core.epoch = EpochState {
+        open: true,
+        active: true,
+        ..Default::default()
+    };
+    h
+}
+
+fn remote_create(h: &mut Harness, node: NodeId, seq: u64, name: &str) -> (Rid, Vec<Action>) {
+    let rid = rid_of(node, seq);
+    let op = h.create(name);
+    (rid, forward_event(h, node, 900 + seq, rid, op, false))
+}
+
+fn forward_event(
+    h: &mut Harness,
+    from: NodeId,
+    req: u64,
+    rid: Rid,
+    op: MutateOp,
+    settle: bool,
+) -> Vec<Action> {
+    h.step(Event::Peer {
+        from,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(req),
+            rid,
+            op,
+            acked_through: 0,
+            deps: Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle,
+            routed_gen: 0,
+            touched_gen: 0,
+            inbox_ever: false,
+            echo: None,
+        },
+    })
+}
+
+fn outcome_to(out: &[Action], to: NodeId) -> Option<MutateOutcome> {
+    sends(out).into_iter().find_map(|(t, m)| match m {
+        PeerMsg::MutateReply { outcome, .. } if t == to => Some(outcome.clone()),
+        _ => None,
+    })
+}
+
+fn tip(h: &Harness) -> u64 {
+    Replica::journal_tip(&h.meta)
+}
+
+fn accepted(o: &Option<MutateOutcome>) -> bool {
+    matches!(o, Some(MutateOutcome::Accepted { .. }))
+}
+
+/// U5 (M7, M9): in an epoch of one the commit rule for another node is the
+/// archive, and a peer's new forward on the root path is answered
+/// `AwaitingArchive`: nothing is journaled, nothing ran. The root's own
+/// client is answered at once as before. Fails on main: `Final`, journaled.
+#[test]
+fn u5_a_peers_new_op_in_an_epoch_of_one_is_not_run() {
+    let mut h = owner_of_one();
+    assert!(h.core.epoch_of_one());
+    assert!(
+        matches!(
+            h.core.root_rule(Asker::Remote),
+            CommitRule::Group {
+                on: GroupOn::Archive,
+                ..
+            }
+        ),
+        "the rule for another node: {:?}",
+        h.core.root_rule(Asker::Remote)
+    );
+    assert_eq!(h.core.root_rule(Asker::Own), CommitRule::Final);
+    let before = tip(&h);
+    let (rid, out) = remote_create(&mut h, 3, 1, "peer");
+    assert_eq!(
+        outcome_to(&out, 3),
+        Some(MutateOutcome::AwaitingArchive {
+            gen: 0,
+            retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
+        }),
+        "{out:?}"
+    );
+    assert_eq!(tip(&h), before, "something was journaled");
+    assert!(h.meta.completed_outcome(rid).unwrap().is_none());
+    assert_eq!(h.core.stats.epoch_hold_remote_awaiting, 1);
+    // The root's own client is answered from its disk.
+    let (own, out) = create_nowait(&mut h, 2, "own");
+    assert!(
+        replies(&out).iter().any(|(r, reply)| {
+            *r == own && matches!(reply, ClientReply::Outcome(MutateOutcome::Accepted { .. }))
+        }),
+        "{out:?}"
+    );
+}
+
+/// U5c (M10): in an epoch of one a peer's retry of a rid whose row was
+/// journaled before the hold and is not in the log parks: no `FINAL`
+/// re-tag, no answer; the owner's held timer answers `Held { Archive }` and
+/// the archive releases it. Fails on main: re-tagged `FINAL`, answered.
+#[test]
+fn u5c_a_pre_hold_row_answered_to_a_peer_waits_for_the_archive() {
+    let mut h = Harness::with(1, true);
+    h.hold(1, None);
+    let rid = rid_of(3, 1);
+    let op = h.create("pre");
+    exec_as(&h, RowCommit::ARCHIVE, rid, &op);
+    let row = tip(&h);
+    h.adopt_hold_at(h.clk(), 1);
+    h.core.pr.epoch_members = vec![1];
+    h.core.epoch = EpochState {
+        open: true,
+        active: true,
+        ..Default::default()
+    };
+    let out = forward_event(&mut h, 3, 701, rid, op.clone(), false);
+    assert_eq!(
+        outcome_to(&out, 3),
+        None,
+        "answered from the owner's disk: {out:?}"
+    );
+    assert_eq!(
+        Replica::journal_class_of_rid(&h.meta, rid).map(|(_, c)| c),
+        Some(RowCommit::ARCHIVE),
+        "the row was re-tagged"
+    );
+    let held = timers(&out, TimerKind::HeldReply);
+    assert_eq!(held.len(), 1, "no held timer: {out:?}");
+    h.advance(h.core.cfg.recall_hold_ms.max(h.core.cfg.held_retry_ms));
+    let out = h.step(Event::Timer { id: held[0] });
+    let got = outcome_to(&out, 3).expect("the held timer answered nothing");
+    assert!(
+        matches!(
+            got,
+            MutateOutcome::Held {
+                kind: HoldKind::Archive,
+                outwait_ms: None,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+    // The requester asks again: it re-attaches to the park. The archive
+    // carries the row: the answer leaves.
+    let out = forward_event(&mut h, 3, 702, rid, op.clone(), false);
+    assert_eq!(outcome_to(&out, 3), None, "{out:?}");
+    h.core.note_shipped(&[], row);
+    let mut out = Vec::new();
+    h.core.complete_ready(h.clk(), &h.meta, &mut out);
+    assert!(
+        accepted(&outcome_to(&out, 3)),
+        "the archive did not release the answer: {out:?}"
+    );
+}
+
+/// U5d (M9b): in an epoch of one a peer's forward routed by the root's own
+/// non-stealable stream (ADR-55) is answered `AwaitingArchive` with that
+/// generation, and the stream journals nothing. Fails on main: it runs.
+#[test]
+fn u5d_a_peers_forward_under_the_owners_own_stream_is_not_run() {
+    let (mut h, dirs) = root_with_peer(Some(500));
+    root_dominates(&mut h, dirs[0]);
+    let d = own_grant_of(&h, dirs[0]).expect("the root holds a sticky grant");
+    archive_and_step(&mut h);
+    assert!(h.core.dl.mine.contains_key(&d.gen), "not installed");
+    h.adopt_hold_at(h.clk(), 2);
+    h.core.pr.epoch_members = vec![1];
+    assert!(h.core.epoch_of_one());
+    let before = (tip(&h), h.meta.delegate_idx(d.gen).unwrap());
+    let out = forward_into(&mut h, dirs[0], 1, d.gen, false);
+    assert_eq!(
+        outcome_to(&out, 2),
+        Some(MutateOutcome::AwaitingArchive {
+            gen: d.gen,
+            retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
+        }),
+        "{out:?}"
+    );
+    assert_eq!(
+        (tip(&h), h.meta.delegate_idx(d.gen).unwrap()),
+        before,
+        "the stream journaled"
+    );
+    assert_eq!(h.core.stats.epoch_hold_remote_awaiting, 1);
+}
+
+/// U5f (guard for placement, M22): in an epoch of one a peer's write under
+/// another node's live generation, placed or sticky, is still redirected
+/// `NotHolder`, and completes there: the refusal sits after the redirect
+/// block.
+#[test]
+fn u5f_a_write_under_another_nodes_live_generation_is_still_redirected() {
+    for sticky in [false, true] {
+        let (mut h, d1, _) = delegated_root(sticky);
+        peers(&mut h, Some(true));
+        h.advance(5);
+        let op = create_in(&h, d1, "f1");
+        let before = tip(&h);
+        let out = forward(&mut h, 2, 1, 1, op.clone(), false, (0, 0));
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::NotHolder { holder: 3 }),
+            "sticky {sticky}: not redirected before the hold: {out:?}"
+        );
+        h.adopt_hold_at(h.clk(), 2);
+        h.core.pr.epoch_members = vec![1];
+        assert!(h.core.epoch_of_one());
+        let out = forward(&mut h, 2, 2, 2, op, false, (0, 0));
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(MutateOutcome::NotHolder { holder: 3 }),
+            "sticky {sticky}: {out:?}"
+        );
+        assert_eq!(tip(&h), before, "sticky {sticky}");
+        assert_eq!(h.core.stats.epoch_hold_remote_awaiting, 0);
+    }
+}
+
+/// U5g (M9c): in an epoch of one an inbox-ever non-settle from a peer under
+/// another node's designation, whose keys the root would refuse, is answered
+/// `AwaitingArchive` before the refusal row is journaled. Fails on main: the
+/// refusal is journaled in the hold.
+#[test]
+fn u5g_no_inbox_ever_refusal_is_journaled_in_the_hold() {
+    let (mut h, d1, _) = sticky_root();
+    h.adopt_hold_at(h.clk(), 2);
+    h.core.pr.epoch_members = vec![1];
+    assert!(h.core.epoch_of_one());
+    let before = tip(&h);
+    let op = create_in(&h, d1, "f1");
+    let out = forward_ever(&mut h, 2, 1, 1, op, false, (0, 0), true);
+    assert_eq!(
+        outcome_to(&out, 2),
+        Some(MutateOutcome::AwaitingArchive {
+            gen: 0,
+            retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
+        }),
+        "{out:?}"
+    );
+    assert_eq!(tip(&h), before, "a refusal row was journaled");
+    assert!(!h.core.rid_refused_here(rid_of(2, 1), &h.meta));
+    assert_eq!(h.core.stats.inbox_ever_refusals_journaled, 0);
+}
+
+/// U5h (guard for S7 and S-5, M23): the negative control
+/// `hold_answers_uncommitted` with two members is not an epoch of one: the
+/// rule and `park_durable` answer another node at once, as on main.
+#[test]
+fn u5h_the_knob_with_two_members_still_answers_a_peer_at_once() {
+    let mut h = owner_of_one();
+    h.core.cfg.hold_answers_uncommitted = true;
+    h.core.pr.epoch_members = vec![1, 2];
+    assert!(!h.core.epoch_of_one(), "two members are no epoch of one");
+    assert_eq!(h.core.root_rule(Asker::Remote), CommitRule::Final);
+    let (_, out) = create_nowait(&mut h, 1, "own");
+    let row = tip(&h);
+    assert!(
+        h.core.park_durable(row, true, 0),
+        "park_durable for a remote"
+    );
+    assert!(h.core.park_durable(row, false, 0));
+    let _ = out;
+    let (_, out) = remote_create(&mut h, 3, 1, "peer");
+    assert!(accepted(&outcome_to(&out, 3)), "{out:?}");
+    assert_eq!(h.core.stats.epoch_hold_remote_awaiting, 0);
+}
+
+/// U5j (guard): the negative control `ns_remote_final` (the simulation's
+/// `AUTHORITY_SIM_NS_REMOTE_FINAL`, never set in production) restores the
+/// answer of main in an epoch of one: another node is answered from the
+/// owner's disk.
+#[test]
+fn u5j_the_remote_final_control_answers_a_peer_from_the_owners_disk() {
+    let mut h = owner_of_one();
+    h.core.cfg.ns_remote_final = true;
+    assert!(h.core.epoch_of_one());
+    assert_eq!(h.core.root_rule(Asker::Remote), CommitRule::Final);
+    let (_, out) = remote_create(&mut h, 3, 1, "peer");
+    assert!(accepted(&outcome_to(&out, 3)), "{out:?}");
+    assert!(h.core.park_durable(tip(&h), true, 0));
+    assert_eq!(h.core.stats.epoch_hold_remote_awaiting, 0);
+}
+
+/// U5i (N-3, M37): a peer's park admitted before the hold and released
+/// during it (here, an op parked on the root's own stream until a root row
+/// ships) is answered `AwaitingArchive` when released, and journals nothing.
+/// Fails on main: the stream runs it.
+#[test]
+fn u5i_a_park_released_in_the_hold_is_not_run() {
+    let (mut h, dirs, d, _r_rid, _rows) = grant_over_an_unshipped_row();
+    let tip0 = h.meta.journal_tip().unwrap();
+    let mut deps = Position::ZERO;
+    deps.pending = Some(constellation_meta::JournalPos {
+        epoch: 1,
+        jseq: tip0,
+    });
+    let op = create_in(&h, dirs[0], "r");
+    let out = forward_op_after(&mut h, op, 2, d.gen, false, deps);
+    assert_eq!(outcome_to(&out, 2), None, "not parked: {out:?}");
+    assert!(
+        !h.core.dl.mine[&d.gen].parked.is_empty(),
+        "the peer's op did not park on the stream"
+    );
+    // The hold begins; the root row ships; the park is released.
+    h.adopt_hold_at(h.clk(), 2);
+    h.core.pr.epoch_members = vec![1];
+    assert!(h.core.epoch_of_one());
+    constellation_meta::MetaStore::ack_journal(&h.meta, tip0).unwrap();
+    let out = activity(&mut h);
+    assert_eq!(
+        outcome_to(&out, 2),
+        Some(MutateOutcome::AwaitingArchive {
+            gen: d.gen,
+            retry_ms: h.core.cfg.delegation_stream_tick_ms.max(10)
+        }),
+        "{out:?}"
+    );
+    assert_eq!(h.meta.delegate_idx(d.gen).unwrap(), 0, "the stream ran it");
+    assert!(h.core.dl.mine[&d.gen].parked.is_empty());
+}
+
+/// U6 (M8): `park_durable` for another node is false in an epoch of one
+/// before the archive carries the row, true once it does; for the owner's
+/// own client the shortcut stays. Fails on main: true.
+#[test]
+fn u6_park_durable_for_a_remote_waits_for_the_archive_in_an_epoch_of_one() {
+    let mut h = owner_of_one();
+    let (_, out) = create_nowait(&mut h, 1, "own");
+    let _ = out;
+    let row = tip(&h);
+    assert!(row > 0);
+    assert!(
+        h.core.park_durable(row, false, 0),
+        "the own client's shortcut"
+    );
+    assert!(
+        !h.core.park_durable(row, true, 0),
+        "a remote answer rests on the owner's disk"
+    );
+    h.core.note_shipped(&[], row);
+    assert!(h.core.park_durable(row, true, 0), "the archive carries it");
+}
+
+// ---- fixtures of the root's own sticky stream (`root_own_sticky`) ----
+
+fn activity(h: &mut Harness) -> Vec<Action> {
+    h.step(Event::Activity {
+        last_write: WaitMs(0),
+        acked_seqs: Vec::new(),
+    })
+}
+
+/// The root (node 1, the lease held, epoch 1) with a peer (node 2) at
+/// `rtt_ms` on its roster, and two directories `w1`, `w2`.
+fn root_with_peer(rtt_ms: Option<u64>) -> (Harness, Vec<Ino>) {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.cfg.placement = true;
+    h.core.cfg.placement_min_ops = 20;
+    h.hold(1, None);
+    let mut dirs = Vec::new();
+    for name in ["w1", "w2"] {
+        let ino = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let rec = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: name.into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        Replica::apply_segment(&h.meta, dirs.len() as u64 + 1, 1, 0, &[], &[], &[rec]).unwrap();
+        dirs.push(ino);
+    }
+    h.step(roster_ev(vec![1, 2], WaitMs(i64::MAX)));
+    h.step(Event::Peers {
+        registry_complete: true,
+        links: vec![crate::event::PeerLink {
+            node: 2,
+            connected: true,
+            last_seen: Some(w(h.now)),
+            rtt_ms,
+            since: Some(w(h.now)),
+        }],
+        lapses: 0,
+    });
+    (h, dirs)
+}
+
+/// The root writes `dir` (40 ops) and the placement runs once.
+fn root_dominates(h: &mut Harness, dir: Ino) {
+    for _ in 0..40 {
+        h.core.place_note(1, [dir]);
+    }
+    let (now, mut out) = (h.now, Vec::new());
+    h.core
+        .on_placement_timer(Now::same(now.0), &h.meta, &mut out);
+}
+
+fn own_grant_of(h: &Harness, dir: Ino) -> Option<constellation_meta::delegation::Delegation> {
+    h.meta
+        .delegation_table()
+        .get(dir)
+        .filter(|d| d.node == 1 && d.kind == constellation_meta::SubtreeKind::Sticky)
+}
+
+/// The archive carries what the root journaled; the root takes a step.
+fn archive_and_step(h: &mut Harness) -> Vec<Action> {
+    let mut out = h.archive_lands();
+    out.extend(activity(h));
+    out
+}
+
+/// A forward into the subtree from node 2, routed by `routed_gen`.
+fn forward_into(h: &mut Harness, dir: Ino, seq: u64, routed_gen: u64, settle: bool) -> Vec<Action> {
+    let op = create_in(h, dir, &format!("fw{seq}"));
+    forward_op_after(h, op, seq, routed_gen, settle, Position::ZERO)
+}
+
+fn forward_op_after(
+    h: &mut Harness,
+    op: MutateOp,
+    seq: u64,
+    routed_gen: u64,
+    settle: bool,
+    deps: Position,
+) -> Vec<Action> {
+    h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(500 + seq),
+            rid: rid_of(2, seq),
+            op,
+            acked_through: 0,
+            deps,
+            applied: 0,
+            tag: Default::default(),
+            settle,
+            routed_gen,
+            touched_gen: routed_gen,
+            inbox_ever: false,
+            echo: None,
+        },
+    })
+}
+
+/// The root has an unshipped row `r` of the subtree `dirs[0]`, journaled
+/// before it granted that subtree to itself, and then the grant, whose
+/// record alone is in the log.
+#[allow(
+    clippy::type_complexity,
+    reason = "a fixture's tuple, as in `root_own_sticky`"
+)]
+fn grant_over_an_unshipped_row() -> (
+    Harness,
+    Vec<Ino>,
+    constellation_meta::delegation::Delegation,
+    Rid,
+    std::ops::RangeInclusive<u64>,
+) {
+    let (mut h, dirs) = root_with_peer(Some(500));
+    let first = h.meta.journal_next_seq().unwrap();
+    let r_rid = h.rid(1);
+    let op = create_in(&h, dirs[0], "r");
+    let out = h.step(Event::Submit {
+        policy: Policy::Client,
+        rid: r_rid,
+        op,
+        tag: Default::default(),
+    });
+    assert!(
+        !replies(&out).iter().any(|(r, reply)| *r == r_rid
+            && matches!(reply, ClientReply::Outcome(MutateOutcome::Accepted { .. }))),
+        "{out:?}"
+    );
+    let r_rows = first..=h.meta.journal_tip().unwrap();
+    assert!(*r_rows.end() >= first, "the root row was not journaled");
+    root_dominates(&mut h, dirs[0]);
+    let d = own_grant_of(&h, dirs[0]).expect("granted");
+    let record = h.meta.journal_tip().unwrap();
+    assert!(record > *r_rows.end());
+    let record_rows: Vec<u64> = (*r_rows.end() + 1..=record).collect();
+    h.meta.ack_journal_rows_at(&record_rows, 3).unwrap();
+    h.core.note_shipped(&record_rows, 0);
+    activity(&mut h);
+    (h, dirs, d, r_rid, r_rows)
+}
+
+// ---- fixtures of a root with a sticky holder (`route_fence_root`) ----
+
+/// The root (node 1, epoch 2) with `/d1` granted sticky to node 3 (the
+/// generation is the third), node 3 not reached; node 2's link is down.
+fn sticky_root() -> (Harness, Ino, u64) {
+    delegated_root(true)
+}
+
+/// [`sticky_root`], the grant sticky (non-stealable) or placed.
+fn delegated_root(sticky: bool) -> (Harness, Ino, u64) {
+    let (mut h, d1) = root_with_dir();
+    h.core.cfg.inbox = true;
+    let out = h.step(Event::Control {
+        op: OpId(900),
+        req: Control::Delegate {
+            dir: d1,
+            node: 3,
+            sticky,
+        },
+    });
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::ControlDone { op, result: Ok(_) } if *op == OpId(900))),
+        "{out:?}"
+    );
+    let gen = h.meta.delegation_table().get(d1).expect("granted").gen;
+    h.core.note_demand(h.clk(), 2, true);
+    peers(&mut h, None);
+    (h, d1, gen)
+}
+
+/// Node 2's link down; node 3's up, down, or without an entry.
+fn peers(h: &mut Harness, node3: Option<bool>) -> Vec<Action> {
+    let link = |node, connected| crate::event::PeerLink {
+        node,
+        connected,
+        last_seen: connected.then(|| w(h.now)),
+        rtt_ms: connected.then_some(1),
+        since: connected.then(|| w(h.now)),
+    };
+    let mut links = vec![link(2, false)];
+    links.extend(node3.map(|up| link(3, up)));
+    h.step(Event::Peers {
+        registry_complete: true,
+        links,
+        lapses: 0,
+    })
+}
+
+fn forward(
+    h: &mut Harness,
+    from: NodeId,
+    req: u64,
+    seq: u64,
+    op: MutateOp,
+    settle: bool,
+    fence: (u64, u64),
+) -> Vec<Action> {
+    forward_ever(h, from, req, seq, op, settle, fence, false)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fields of one forward, as in `route_fence_root`"
+)]
+fn forward_ever(
+    h: &mut Harness,
+    from: NodeId,
+    req: u64,
+    seq: u64,
+    op: MutateOp,
+    settle: bool,
+    (routed_gen, touched_gen): (u64, u64),
+    inbox_ever: bool,
+) -> Vec<Action> {
+    h.step(Event::Peer {
+        from,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(req),
+            rid: rid_of(from, seq),
+            op,
+            acked_through: 0,
+            deps: Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle,
+            routed_gen,
+            touched_gen,
+            inbox_ever,
+            echo: None,
+        },
+    })
+}

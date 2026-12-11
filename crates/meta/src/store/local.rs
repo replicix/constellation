@@ -2039,6 +2039,27 @@ impl Meta {
         Ok(out)
     }
 
+    /// ADR-87: this node's unshipped transactions of delegation origin `gen`
+    /// from stream index `from` on, appended or not, as `(idx, last journal
+    /// seq)` in index order. [`Self::holder_appends_from`] lists only the
+    /// root's appends of a delegate's rows; a stream this node holds itself
+    /// (the root's own, ADR-55) journals its rows unappended, and the
+    /// epoch group's reach into it is read from these.
+    pub fn stream_rows_from(&self, gen: u64, from: u64) -> Result<Vec<(u64, u64)>, MetaError> {
+        if gen == 0 {
+            return Ok(Vec::new());
+        }
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        for found in journal_origins_from(&r, self, gen, from)? {
+            let (idx, first) = found?;
+            if let Some(head) = get_journal_tx_head(&r, self, first)? {
+                out.push((idx, head.last));
+            }
+        }
+        Ok(out)
+    }
+
     /// The tip, lowered to the unshipped journal's heads: after a strand took
     /// rows out, so a node whose appends are gone is on the one-load fast
     /// path again. Appends are journaled on the core's thread, which is also
@@ -4784,7 +4805,7 @@ mod root_substitution_tests {
 
 /// `local` kv: the next stream index a delegate assigns under a
 /// generation.
-fn deleg_idx_key(gen: u64) -> String {
+pub(crate) fn deleg_idx_key(gen: u64) -> String {
     format!("deleg_idx:{gen}")
 }
 

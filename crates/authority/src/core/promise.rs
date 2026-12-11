@@ -1388,7 +1388,7 @@ impl Core {
         now: Now,
         epoch: Epoch,
         replica: &dyn Replica,
-    ) {
+    ) -> bool {
         let carried = self
             .pr
             .carried
@@ -1415,6 +1415,7 @@ impl Core {
             }
         }
         replica.set_holder_epoch(self.lease.epoch_hold().unwrap_or(0));
+        true
     }
 
     /// The epoch of this node's own lease that an epoch hold being adopted

@@ -124,6 +124,7 @@ use crate::store::{
     KV_NODE_PREFIX, KV_PENDING_REPLAY_COUNT, KV_PENDING_REPLAY_GEN, KV_SPEC_FLOOR,
     KV_SPEC_LIVE_COUNT, KV_UNCAPTURED_TX_COUNT,
 };
+use constellation_fs_core::Ino;
 use constellation_mtree::keys;
 use constellation_mtree::record::{InodeRecord, Payload};
 use fjall::{Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
@@ -206,6 +207,21 @@ impl HintInstall {
     }
 }
 
+/// ADR-87: what stands behind a rid an `--fsync-mode s3` barrier waits for
+/// ([`Meta::forwarded_awaiting_log`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FwdKind {
+    /// A shadow of an accepted forward (`LiveEntry::Shadow`), or a pending
+    /// replay of an acknowledged write (`QueuedReplay::acked`).
+    Shadow,
+    /// This node's own op carried by a holder's stream and adopted as the
+    /// reply (`Streamed { own: Some(..) }`): acknowledged, not in this
+    /// node's journal.
+    StreamedOwn,
+    /// The entry behind an `Exists` refusal (`install_hint`).
+    Hint,
+}
+
 /// What [`Meta::install_speculative_tx`] does when the replay skips a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnSkip {
@@ -264,6 +280,10 @@ pub enum SpecKind {
         gen: u64,
         /// Plan 43 C1-4: see [`SpecKind::Shadow::gated`].
         gated: bool,
+        /// ADR-87: the rid whose `Exists` refusal the entry stands behind,
+        /// when the reply named it: what an `--fsync-mode s3` barrier
+        /// judges the hint by ([`FwdKind::Hint`]).
+        rid: Option<Rid>,
     },
     /// Plan 30 §M9: one of the holder's journal transactions (rows
     /// `first..=last` of its tenure at `epoch`), streamed to this
@@ -656,6 +676,11 @@ struct QueuedReplay {
     /// only if that journal shipped. Every other refusal here is a
     /// sequencer's answer, journaled where it was given.
     dropped: bool,
+    /// ADR-87: the op's client was answered by another sequencer (the entry
+    /// was a shadow, or this node's own op adopted from a holder's stream).
+    /// An `--fsync-mode s3` barrier waits for such an op's outcome in the
+    /// log, and fails if its replay settles differently.
+    acked: bool,
 }
 
 /// Plan 46 M0.2 (R1, the drop-held proposal's option B): what `repair
@@ -741,6 +766,7 @@ pub(crate) fn queue_abandoned_tx(
         0,
         Streams::NONE,
         &[],
+        false,
     )?;
     mark_queued_class_tx(tx, meta, key, row.class)?;
     Ok(true)
@@ -773,6 +799,8 @@ pub struct StrandedOp {
     pub await_retry: Option<AwaitRetry>,
     /// See `QueuedReplay::dropped`.
     pub dropped: bool,
+    /// See `QueuedReplay::acked`.
+    pub acked: bool,
 }
 
 impl StrandedOp {
@@ -828,6 +856,7 @@ fn reship_sync(meta: &Meta) -> Result<(), MetaError> {
 
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
+    static FAIL_FWD_READ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static FAIL_RESHIP_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_STRAND_APPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RESHIP_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -868,6 +897,13 @@ pub fn fail_next_strand_after_commit_on_this_thread_for_tests() {
 #[cfg(any(test, feature = "test-util"))]
 pub fn fail_next_reship_sync_on_this_thread_for_tests() {
     FAIL_RESHIP_SYNC.with(|c| c.set(true));
+}
+
+/// Test hook (ADR-87): the next `times` reads of [`Meta::forwarded_awaiting_log`]
+/// on this thread fail.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fail_forwarded_awaiting_log_on_this_thread_for_tests(times: u32) {
+    FAIL_FWD_READ.with(|c| c.set(times));
 }
 
 /// The strand half of [`Meta::reship_at_takeover`] (see
@@ -1421,6 +1457,14 @@ impl Capture {
 
 // ------------------------------------------------------------- key/rows
 
+/// `local` kv prefix of ADR-87's divergence records: `fwd_diverged/` ++ ino
+/// (16 hex digits) -> `Rid::to_key()`.
+const FWD_DIVERGED_PREFIX: &str = "fwd_diverged/";
+
+pub(crate) fn fwd_diverged_key(ino: Ino) -> Vec<u8> {
+    format!("{FWD_DIVERGED_PREFIX}{ino:016x}").into_bytes()
+}
+
 fn seq_key(seq: u64) -> Vec<u8> {
     seq.to_be_bytes().to_vec()
 }
@@ -1858,6 +1902,7 @@ fn record_tx(
             epoch,
             gen,
             gated,
+            ..
         } => Some(LiveEntry::Hint {
             at: *at,
             epoch: *epoch,
@@ -1930,11 +1975,25 @@ fn enqueue_replay_tx(
     op: MutateOp,
     tag: LockTag,
     before: &Before,
+    acked: bool,
 ) -> Result<(), MetaError> {
-    enqueue_replay_as_tx(tx, meta, key, rid, op, tag, None, 0, Streams::NONE, before)
+    enqueue_replay_as_tx(
+        tx,
+        meta,
+        key,
+        rid,
+        op,
+        tag,
+        None,
+        0,
+        Streams::NONE,
+        before,
+        acked,
+    )
 }
 
-/// [`enqueue_replay_tx`] for a shadow a delegate accepted under `gen`.
+/// [`enqueue_replay_tx`] for a shadow a delegate accepted under `gen`: its
+/// client was answered (`QueuedReplay::acked`).
 #[allow(clippy::too_many_arguments)]
 fn enqueue_replay_gen_tx(
     tx: &mut SingleWriterWriteTx,
@@ -1957,6 +2016,7 @@ fn enqueue_replay_gen_tx(
         gen,
         Streams::NONE,
         before,
+        true,
     )
 }
 
@@ -2001,6 +2061,7 @@ fn enqueue_replay_as_tx(
     gen: u64,
     deps: Streams,
     before: &Before,
+    acked: bool,
 ) -> Result<(), MetaError> {
     let truncate_base = truncate_pre_manifest(tx, meta, &op, before);
     let row = QueuedReplay {
@@ -2016,6 +2077,7 @@ fn enqueue_replay_as_tx(
         class: RowCommit::LONE,
         await_retry: None,
         dropped: false,
+        acked,
     };
     if tx.get(&meta.pending_replay, seq_key(key))?.is_none() {
         counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, 1)?;
@@ -2443,7 +2505,19 @@ fn strand_local_tx(
                     .load(std::sync::atomic::Ordering::SeqCst),
             "a root's append of a delegate's row is queued for replay"
         );
-        enqueue_replay_as_tx(tx, meta, key, rid, op, row.lock_tag, None, 0, deps, before)?;
+        enqueue_replay_as_tx(
+            tx,
+            meta,
+            key,
+            rid,
+            op,
+            row.lock_tag,
+            None,
+            0,
+            deps,
+            before,
+            false,
+        )?;
         mark_queued_class_tx(tx, meta, key, row.class)?;
     }
     Ok(if row.gen != 0 && row.appended {
@@ -2874,7 +2948,7 @@ fn redo_row_tx(
                 // node's own op (adopted by `install_shadow`) replays as
                 // a shadow's would.
                 if let Some((rid, op, tag)) = own {
-                    enqueue_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before)?;
+                    enqueue_replay_tx(tx, meta, row.origin, rid, op, tag, &row.before, true)?;
                     if gated {
                         mark_queued_class_tx(tx, meta, row.origin, RowCommit::ROOT_GROUP)?;
                     }
@@ -2899,6 +2973,7 @@ fn redo_row_tx(
                             0,
                             Streams::NONE,
                             &[],
+                            false,
                         )?;
                         if gated {
                             mark_queued_class_tx(tx, meta, row.origin, RowCommit::ROOT_GROUP)?;
@@ -4862,6 +4937,7 @@ pub(crate) fn refuse_queued_tx(
         class: RowCommit::LONE,
         await_retry: None,
         dropped,
+        acked: false,
     };
     tx.insert(
         &meta.pending_replay,
@@ -4934,6 +5010,7 @@ pub(crate) fn read_pending_replays(
             class: row.class,
             await_retry: row.await_retry,
             dropped: row.dropped,
+            acked: row.acked,
         });
     }
     Ok(out)
@@ -5066,6 +5143,116 @@ impl Meta {
         records: &[LogRecord],
     ) -> Result<ShadowInstall, MetaError> {
         self.install_shadow_from(rid, epoch, 0, op, &LockTag::NONE, records)
+    }
+
+    /// ADR-87 (2.4.2): the writes other sequencers answered this node for
+    /// whose outcome the log does not carry yet: the live shadows, the
+    /// adopted own ops of a holder's stream, the hints behind `Exists`
+    /// refusals, and the pending replays of acknowledged writes. One read
+    /// transaction; one counter read when nothing is outstanding.
+    pub fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        if FAIL_FWD_READ.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_sub(1));
+            n > 0
+        }) {
+            return Err(MetaError::Invalid("injected forwarded read failure".into()));
+        }
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        if counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT)? > 0 {
+            let floor = counter_get(&r, &self.local, KV_SPEC_FLOOR)?;
+            for guard in r.range(&self.spec_live, seq_key(floor)..) {
+                let (k, v) = guard.into_inner()?;
+                let entry: LiveEntry = crate::record::from_bytes_exact(&v)?;
+                match entry {
+                    LiveEntry::Shadow { rid, .. } => out.push((rid, FwdKind::Shadow)),
+                    // The rid of these two is in the spec row, not in the
+                    // live entry.
+                    LiveEntry::Streamed { .. } | LiveEntry::Hint { .. } => {
+                        let seq = decode_seq(&k)?;
+                        let Some(row) = r.get(&self.spec, seq_key(seq))? else {
+                            return Err(MetaError::Invalid(format!(
+                                "live speculation entry {seq} has no spec row"
+                            )));
+                        };
+                        let row: SpecRow = crate::record::from_bytes_exact(&row)?;
+                        match row.kind {
+                            SpecKind::Streamed {
+                                own: Some((rid, _, _)),
+                                ..
+                            } => out.push((rid, FwdKind::StreamedOwn)),
+                            SpecKind::Hint { rid: Some(rid), .. } => {
+                                out.push((rid, FwdKind::Hint));
+                            }
+                            SpecKind::Streamed { own: None, .. }
+                            | SpecKind::Hint { rid: None, .. }
+                            | SpecKind::Shadow { .. }
+                            | SpecKind::Foreign { .. }
+                            | SpecKind::Local { .. } => {}
+                        }
+                    }
+                    LiveEntry::Local { .. } => {}
+                }
+            }
+        }
+        for queued in read_pending_replays(&r, self)? {
+            if queued.acked {
+                out.push((queued.rid, FwdKind::Shadow));
+            }
+        }
+        Ok(out)
+    }
+
+    /// ADR-87 (2.4.2): a replay of an acknowledged write settled refused or
+    /// as a conflict copy: one record per inode the op mutates (at least
+    /// one: `inos` empty records it under inode 0), kept until a barrier
+    /// reports it ([`Self::take_fwd_diverged`]). Bounded by the inodes with
+    /// an unreported divergence.
+    pub fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let value = rid.to_key();
+        if inos.is_empty() {
+            tx.insert(&self.local, fwd_diverged_key(0), value.clone());
+        }
+        for ino in inos {
+            tx.insert(&self.local, fwd_diverged_key(*ino), value.clone());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// ADR-87 (2.4.2): the first unreported divergence that names `ino` or
+    /// one of `rids`, removed in the same step: the first `fsync` after a
+    /// divergence reports it, as a writeback error is reported once. `None`:
+    /// no record matches (nothing is written).
+    pub fn take_fwd_diverged(
+        &self,
+        ino: Option<Ino>,
+        rids: &[Rid],
+    ) -> Result<Option<Rid>, MetaError> {
+        let mut tx = self.db.write_tx();
+        let mut hit: Vec<Vec<u8>> = Vec::new();
+        let mut first = None;
+        for guard in tx.prefix(&self.local, FWD_DIVERGED_PREFIX.as_bytes()) {
+            let (k, v) = guard.into_inner()?;
+            let rid =
+                Rid::from_key(&v).ok_or_else(|| MetaError::Invalid("fwd_diverged row".into()))?;
+            let by_ino = ino.is_some_and(|ino| k.as_ref() == fwd_diverged_key(ino).as_slice());
+            if by_ino || rids.contains(&rid) {
+                first.get_or_insert(rid);
+                hit.push(k.to_vec());
+            }
+        }
+        if hit.is_empty() {
+            return Ok(None);
+        }
+        for key in hit {
+            tx.remove(&self.local, key);
+        }
+        tx.commit()?;
+        Ok(first)
     }
 
     /// Chunk metered-own-rows: which of `rids`' ops this replica carries
@@ -5378,6 +5565,7 @@ impl Meta {
                 epoch,
                 gen,
                 gated: committed,
+                rid,
             },
             records,
             OnSkip::Refuse,
@@ -8447,6 +8635,76 @@ impl Meta {
         Ok(stranded)
     }
 
+    /// Tests only (the simulation's power loss, `LoseAfterPeerExec` with
+    /// `Keep::Synced`): the journal as a power loss leaves it. A designee's
+    /// or sticky holder's commits reach the OS, not the disk, until a sync
+    /// (`Meta::sync`); `synced` is, per generation, the highest stream index
+    /// the node had on disk. Every own row of a generation above its entry
+    /// (none: 0) is rolled back from its before-images and leaves the
+    /// journal with its `completed` row, and the generation's index counter
+    /// goes back to the entry, so the node journals on from what its disk
+    /// kept and its next rows take the lost indices. Nothing is queued for
+    /// replay: the process that held the rows is gone, and so is its queue.
+    /// Returns the rows lost.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn truncate_unsynced_journal(
+        &self,
+        synced: &BTreeMap<u64, u64>,
+    ) -> Result<usize, MetaError> {
+        let doomed: HashSet<u64> = {
+            let r = self.db.read_tx();
+            local::read_journal_tx_heads(&r, self)?
+                .into_iter()
+                .filter(|(_, row)| {
+                    row.gen != 0
+                        && !row.appended
+                        && row.idx > synced.get(&row.gen).copied().unwrap_or(0)
+                })
+                .map(|(first, _)| first)
+                .collect()
+        };
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let gens: BTreeSet<u64> = {
+            let r = self.db.read_tx();
+            local::read_journal_tx_heads(&r, self)?
+                .into_iter()
+                .filter(|(first, _)| doomed.contains(first))
+                .map(|(_, row)| row.gen)
+                .collect()
+        };
+        let mut tx = self.db.write_tx();
+        let staged = UsageTracker::staging();
+        let lost = |entry: &LiveEntry| matches!(entry, LiveEntry::Local { first, .. } if doomed.contains(first));
+        // (Every stranded row is "quiet": dropped, not queued, as a row the
+        // log supersedes.)
+        let stranded = strand_tx(
+            &mut tx, self, &staged, lost, false, false, false, None, lost,
+        )?;
+        let from = journal_from(&tx, self)?;
+        compact_tx(&mut tx, self, from)?;
+        let (bytes, files) = staged.raw_delta();
+        adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
+        for gen in &gens {
+            let back = synced.get(gen).copied().unwrap_or(0);
+            kv_set_tx(
+                &mut tx,
+                &self.local,
+                &local::deleg_idx_key(*gen),
+                &back.to_string(),
+            );
+        }
+        tx.commit()?;
+        self.report_rolled_back();
+        staged.drain_into(self.usage_tracker());
+        for gen in &gens {
+            self.session
+                .lose_stream_rows(*gen, synced.get(gen).copied().unwrap_or(0));
+        }
+        Ok(stranded.deleg_dropped)
+    }
+
     /// Plan 45 §12 M2: the root appends a delegate's refusal of `rid`
     /// (`Meta::apply_delegate_tx`) over its own live shadow of that rid.
     /// The delegate had accepted the op, the root forwarded it and
@@ -8672,7 +8930,7 @@ impl Meta {
     pub fn queue_replay(&self, rid: Rid, op: &MutateOp, tag: &LockTag) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         let key = next_spec_seq_tx(&mut tx, &self.local)?;
-        enqueue_replay_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), &[])?;
+        enqueue_replay_tx(&mut tx, self, key, rid, op.clone(), tag.clone(), &[], false)?;
         tx.commit()?;
         Ok(())
     }

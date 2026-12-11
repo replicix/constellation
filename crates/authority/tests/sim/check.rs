@@ -290,13 +290,19 @@ pub fn check_commits(commits: &[CommitRecord], oracle: &Oracle) -> Result<(), St
 /// completed exactly once; an op refused with an errno never completed.
 /// Tentative ops are exempt from the "exactly" part (their replay may
 /// still be pending, or became a conflict copy) but never from "at most
-/// once".
+/// once". `lost_on_power_loss`: the rids of the crashed node's own clients
+/// whose rows a power loss took from its journal (`Keep::Synced`), answered
+/// from the OS buffers before it: ack=local's accepted loss (ADR-87: a node's
+/// own unshipped writes can be lost on power loss, another node's never).
+/// Such a rid may have returned success and completed nowhere.
 pub fn check_exactly_once(
     returned: &[(Rid, NsRet)],
     tentative: &std::collections::HashSet<Rid>,
+    lost_on_power_loss: &std::collections::HashSet<Rid>,
     oracle: &Oracle,
     converged: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
+    let mut excused = 0usize;
     // The lowest such rid, so the text does not depend on the map's hash
     // order.
     if let Some((rid, n)) = oracle
@@ -308,7 +314,7 @@ pub fn check_exactly_once(
         return Err(format!("rid {rid:?} completed {n} times in the log"));
     }
     if !converged {
-        return Ok(());
+        return Ok(excused);
     }
     for (rid, ret) in returned {
         let n = oracle.completed.get(rid).copied().unwrap_or(0);
@@ -322,6 +328,7 @@ pub fn check_exactly_once(
             continue;
         }
         match ret {
+            NsRet::Ok if n == 0 && lost_on_power_loss.contains(rid) => excused += 1,
             NsRet::Ok if n != 1 => {
                 return Err(format!(
                     "rid {rid:?} returned success but completed {n} times in the log"
@@ -340,7 +347,7 @@ pub fn check_exactly_once(
             _ => {}
         }
     }
-    Ok(())
+    Ok(excused)
 }
 
 /// No client is told "in doubt" (`EIO`) for a rid whose outcome the
@@ -1134,10 +1141,33 @@ mod exactly_once_erofs_tests {
     fn an_erofs_refusal_that_completed_in_the_log_fails() {
         let returned = [(rid(1), NsRet::Erofs)];
         let none = std::collections::HashSet::new();
-        assert!(check_exactly_once(&returned, &none, &oracle(&[]), true).is_ok());
-        let err = check_exactly_once(&returned, &none, &oracle(&[(rid(1), 1)]), true)
+        assert!(check_exactly_once(&returned, &none, &none, &oracle(&[]), true).is_ok());
+        let err = check_exactly_once(&returned, &none, &none, &oracle(&[(rid(1), 1)]), true)
             .expect_err("the refused rid ran");
         assert!(err.contains("Erofs") && err.contains("seq: 1"), "{err}");
+    }
+
+    /// A success whose row a power loss took (the node's own client, answered
+    /// from the OS buffers) may be absent from the log; the same success of a
+    /// rid the loss did not take, or one that completed twice, still fails.
+    #[test]
+    fn a_success_lost_on_a_power_loss_may_be_absent_from_the_log() {
+        let returned = [(rid(1), NsRet::Ok), (rid(2), NsRet::Ok)];
+        let none = std::collections::HashSet::new();
+        let lost: std::collections::HashSet<Rid> = [rid(1)].into_iter().collect();
+        let err = check_exactly_once(&returned, &none, &lost, &oracle(&[]), true)
+            .expect_err("rid 2 was not lost");
+        assert!(err.contains("seq: 2") && err.contains("0 times"), "{err}");
+        assert!(check_exactly_once(&returned, &none, &lost, &oracle(&[(rid(2), 1)]), true).is_ok());
+        let err = check_exactly_once(
+            &returned,
+            &none,
+            &lost,
+            &oracle(&[(rid(1), 2), (rid(2), 1)]),
+            true,
+        )
+        .expect_err("rid 1 ran twice");
+        assert!(err.contains("2 times"), "{err}");
     }
 }
 

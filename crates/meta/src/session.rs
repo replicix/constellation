@@ -1574,6 +1574,20 @@ impl SessionState {
         }
     }
 
+    /// Tests only (`Meta::truncate_unsynced_journal`, the simulation's power
+    /// loss): the node's own rows of stream `gen` above `to` are gone from its
+    /// disk, and a process that lost them remembers none of them: what this
+    /// replica holds of the stream, and what its clients have observed of it,
+    /// go back to `to`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn lose_stream_rows(&self, gen: u64, to: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(cur) = g.streams.get_mut(&gen) {
+            *cur = (*cur).min(to);
+        }
+        g.observed.streams.lower(gen, to);
+    }
+
     /// Plan 30 §M11: generation `gen` ended at `cut` (a `DelegateNodeEnded` record
     /// applied): every dependency on it past the cut is void. The
     /// watermark is lowered to the cut; from here on a wait on the stream

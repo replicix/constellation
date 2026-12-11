@@ -597,6 +597,9 @@ impl Core {
             self.stats.epoch_closed_leases_reheld += 1;
         }
         self.adopt_epoch_hold_in_memory(now, epoch, replica);
+        if self.cfg.ack_s3 {
+            self.stats.epoch_hold_adopted_under_s3 += 1;
+        }
         if via == Adopt::ClosedCarried && self.lease.gate.is_some_and(|g| g.fence_only) {
             self.stats.epoch_rehold_gate_carried += 1;
         }

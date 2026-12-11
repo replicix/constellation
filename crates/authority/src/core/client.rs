@@ -193,6 +193,27 @@ pub(crate) struct LateReq {
     pub to: NodeId,
 }
 
+/// ADR-87: where an op that heard "alive, nothing ran, ask again"
+/// (`MutateOutcome::AwaitingArchive`) or "decided, waits for the archive"
+/// (`HoldKind::Archive`) keeps asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "ADR-87 plumbing: read by the requester's archive wait in the next commit"
+)]
+pub(crate) struct ArchiveWait {
+    /// The node that said it.
+    pub(crate) node: NodeId,
+    /// The generation it routes the op's keys by (0: the root's epoch hold).
+    pub(crate) gen: u64,
+    /// When it was last heard (the wait clock).
+    pub(crate) heard: WaitMs,
+    /// `Held { Archive }`: the op ran there.
+    pub(crate) decided: bool,
+    /// The sends since: the probe alternation.
+    pub(crate) sends: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct ClientOp {
     pub op: MutateOp,
@@ -262,10 +283,18 @@ pub(crate) struct ClientOp {
     /// stealable delegate's too: any of them may have run it), or offered to
     /// one of this node's own, not yet answered `Stale` or `Fenced` (a refusal
     /// that ran nothing). Timeouts and late replies never lower it.
-    pub ns_open_sends: u8,
+    pub ns_open_sends: u32,
     /// ADR-77: the request of the forward in flight if it was counted in
     /// `ns_open_sends`: only its `Stale` or `Fenced` reply lowers the count.
     pub ns_counted_req: Option<OpId>,
+    /// ADR-87: the node that last told this op "alive, nothing ran, ask
+    /// again" or "decided, waits for the archive" (see [`ArchiveWait`]). Fresh
+    /// for one settle window after it was heard.
+    #[allow(
+        dead_code,
+        reason = "ADR-87 plumbing: read by the requester's archive wait in the next commit"
+    )]
+    pub archive_wait: Option<ArchiveWait>,
     /// ADR-77: the last silence-ended hold was given its final ask (a root
     /// still reached is asked once more and the end waits one forward
     /// timeout); an answer clears it.
@@ -1240,6 +1269,7 @@ impl Core {
                 designation_held: false,
                 ns_open_sends: 0,
                 ns_counted_req: None,
+                archive_wait: None,
                 hold_final_asked: false,
                 undecided_from: None,
                 hold_final_until: None,
@@ -2845,7 +2875,7 @@ impl Core {
         if !matches!(
             &outcome,
             MutateOutcome::Held {
-                kind: HoldKind::Plain | HoldKind::Gate,
+                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Archive,
                 ..
             }
         ) {
@@ -3062,7 +3092,14 @@ impl Core {
             // an expiry, which a resend would only repeat, an attempt is
             // spent and the op backs off, as `Fenced` does past its limit.
             // `BestEffort` has no budget to resend with.
-            MutateOutcome::Stale { gen: stale, why } => {
+            MutateOutcome::Stale { gen: stale, .. }
+            | MutateOutcome::AwaitingArchive { gen: stale, .. } => {
+                // (ADR-87 plumbing: an `AwaitingArchive` is heard as an
+                // expiry, as a `Stale` of that kind is.)
+                let why = match &outcome {
+                    MutateOutcome::Stale { why, .. } => *why,
+                    _ => constellation_meta::StaleWhy::Expired,
+                };
                 let bounced = self.clients.get_mut(&rid).map(|c| {
                     c.close_open_send(req);
                     c.stale_bounces += 1;
@@ -3133,7 +3170,7 @@ impl Core {
                 lost_chunk,
                 releasing,
                 yours,
-                kind: HoldKind::Plain | HoldKind::Gate,
+                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Archive,
             } => {
                 // The last `Held`'s word on whose the op is
                 // (`MutateOutcome::Held::yours`).
@@ -3396,6 +3433,14 @@ impl Core {
                 )
             }
         }
+    }
+
+    /// Whether request `req` is still mapped to an op of this node (an open
+    /// forward, a kept late settle forward or a probe): an answer to it is
+    /// heard, not dropped as late. Read-only; the simulation's oracles use it
+    /// to count only what the core heard (it errs towards counting more).
+    pub fn forward_open(&self, req: OpId) -> bool {
+        self.by_req.contains_key(&req)
     }
 
     pub(crate) fn on_forward_timeout(
@@ -4657,7 +4702,8 @@ impl Core {
                         // holder at every route and spends no attempt: its
                         // silent forwards spend none either, `retry_or_lease`
                         // keeps such a settle forwarding until its deadline.)
-                        let held_settle = settle && self.ns_rows_wait_for_root();
+                        let held_settle =
+                            settle && self.ns_rows_wait_for_root(super::Asker::Remote);
                         if let Some((holder, gen)) = self
                             .local_redirect_to_live_holder(now, code, fence, settle, &keys, replica)
                             .filter(|_| {
@@ -6735,6 +6781,7 @@ impl Core {
             | MutateOutcome::Fenced { .. }
             | MutateOutcome::HolderUnreachable { .. } => true,
             MutateOutcome::Stale { .. }
+            | MutateOutcome::AwaitingArchive { .. }
             | MutateOutcome::Accepted { .. }
             | MutateOutcome::Errno(_)
             | MutateOutcome::Conflict { .. }
@@ -6742,7 +6789,7 @@ impl Core {
             | MutateOutcome::LockLapsed
             | MutateOutcome::Abandoned => false,
         };
-        if !undecided || !self.ns_rows_wait_for_root() {
+        if !undecided || !self.ns_rows_wait_for_root(super::Asker::Remote) {
             return;
         }
         let Some(c) = self.clients.get(&rid) else {
@@ -6765,7 +6812,7 @@ impl Core {
             && !matches!(
                 outcome,
                 MutateOutcome::Held {
-                    kind: HoldKind::Plain | HoldKind::Gate,
+                    kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Archive,
                     ..
                 }
             )
@@ -6786,7 +6833,7 @@ impl Core {
     /// run (`ns_open_sends`, or a history it cannot tell) and that the log
     /// does not answer.
     pub(crate) fn hold_applies(&self, rid: Rid, replica: &dyn Replica) -> bool {
-        if !self.ns_rows_wait_for_root() {
+        if !self.ns_rows_wait_for_root(super::Asker::Remote) {
             return false;
         }
         let Some(c) = self.clients.get(&rid) else {

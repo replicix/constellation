@@ -490,6 +490,9 @@ pub enum Payload {
         committed: u64,
         refused: bool,
         archive_bound: bool,
+        /// ADR-87: the stream index the root's continuation epoch group of
+        /// two or more holds through (0: none).
+        committed_on_group: u64,
     },
     /// Plan 30 §M11, one way: a delegate renews its grant on `gen`; the
     /// root answers with its own [`Payload::DelegRenewed`] (`ttl_ms` 0
@@ -2169,6 +2172,7 @@ mod tests {
             committed: 4,
             refused: false,
             archive_bound: true,
+            committed_on_group: 3,
         };
         let frame = encode_payload(&payload).unwrap();
         assert_eq!(decode_payload(&frame[4..]).unwrap(), payload);

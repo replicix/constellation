@@ -626,6 +626,12 @@ pub struct Config {
     /// linked within the budget: the deleted lone delegate. The oracles
     /// (I1, I5) must fail with it.
     pub lone_delegate: bool,
+    /// ADR-87's negative control, never set in production (the simulation's
+    /// `AUTHORITY_SIM_NS_REMOTE_FINAL=1`): a non-stealable holder, and a
+    /// root in a continuation epoch of one, answer another node's op `Final`
+    /// from their journal, as before ADR-87. The new oracles (I1r,
+    /// `acked_in_log`) must fail with it. The engine never sets it.
+    pub ns_remote_final: bool,
     /// ADR-52's negative control, never set in production: the emission
     /// gate gives a singleton's answer without the fresh clock read (the
     /// hold off), as the parent did. A stalled lone root whose tenure was
@@ -930,6 +936,7 @@ impl Config {
             lock_cache_idle_ms: 30_000,
             delegation_stream_rows: 256,
             lone_delegate: false,
+            ns_remote_final: false,
             stale_lease_hold_off: false,
             deleg_append_replay: false,
             per_row_class: false,
@@ -978,6 +985,9 @@ pub struct Stats {
     pub rounds_completed: u64,
     pub segments_shipped: u64,
     pub segments_applied: u64,
+    /// ADR-87: `--fsync-mode s3` barriers that went on to wait for the log's
+    /// outcome of the writes other sequencers answered this node for.
+    pub barriers_forwarded_waited: u64,
     pub fenced: u64,
     /// Foreign records skipped because pending local ops won.
     pub conflicts: u64,
@@ -2802,6 +2812,23 @@ pub struct Stats {
     /// restart's restore) at or below this node's own seal, refused; the
     /// epoch's move is owed instead.
     pub epoch_hold_sealed_refused: u64,
+    /// ADR-87: a peer's new op refused `AwaitingArchive` by a root in a
+    /// continuation epoch of one member (nothing ran).
+    pub epoch_hold_remote_awaiting: u64,
+    /// ADR-87: an epoch hold refused because this node runs `ack=s3`
+    /// (ceiling 0 in every `+s3ack` label).
+    pub epoch_hold_refused_under_s3: u64,
+    /// ADR-87: an epoch hold adopted while this node runs `ack=s3`
+    /// (ceiling 0; the fix refuses it).
+    pub epoch_hold_adopted_under_s3: u64,
+    /// ADR-87 (2.2.3): resends of an op with a fresh archive wait to the node
+    /// that gave it, routed by its generation (the even sends of the
+    /// alternation, and every send of a decided op or of the epoch owner).
+    pub archive_wait_resends: u64,
+    /// ADR-87 (2.2.3): the probes of that alternation (the odd sends): a
+    /// forward to the lease holder, routed 0, the exit once the generation
+    /// is abandoned.
+    pub archive_wait_probes: u64,
     /// b677 tripwire: a holder was about to ship a segment of an epoch whose
     /// member copy this node holds (its tenure was ended by a deposition or
     /// a seal). It deposes itself instead. Must stay 0; the sim fails a seed
@@ -4777,6 +4804,7 @@ impl Core {
                 committed,
                 refused,
                 archive_bound,
+                committed_on_group,
             } => self.on_delegate_stream_ack(
                 now,
                 from,
@@ -4787,6 +4815,7 @@ impl Core {
                 committed,
                 refused,
                 archive_bound,
+                committed_on_group,
                 replica,
                 out,
             ),
@@ -5351,6 +5380,7 @@ impl Core {
                 self.barriers.push(jobs::BarrierWait::new(op, upto));
                 self.nudge(now, out);
             }
+            Control::BarrierCancel { .. } => {}
             Control::PublishNow => {
                 self.publish_forced = true;
                 self.round_waiters.push((op, req));

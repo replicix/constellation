@@ -3310,3 +3310,80 @@ fn a_fence_only_gate_fences_and_nothing_ships() {
     assert_eq!(h.core.lease.ship_epoch(now, &cfg), None);
     assert_eq!(h.core.lease.journal_ship_epoch(now, &cfg), None);
 }
+
+/// U7t (ADR-87): a transfer of the hold to a node that runs `ack=s3` is
+/// refused (T7) before any record is written: the node holds nothing and
+/// its acquisition ends. The setting is per mount, so a carried lease of
+/// another node's policy reaches it. The giver's record stays `Given`.
+#[test]
+fn a_transfer_is_not_taken_under_ack_s3() {
+    let mut c = Cluster::new(&[1, 2]);
+    c.node(2).core.cfg.ack_s3 = true;
+    let (to, req) = c.ask(2);
+    assert_eq!(to, 1);
+    let out = c.serve(1, 2, req);
+    let answer = answer_to(&out, 2).unwrap();
+    assert!(is_hold(&answer, 1, OfferKind::Transfer), "{answer:?}");
+    c.hear(2, 1, req, answer);
+    assert!(
+        !c.node(2).core.lease.epoch_held(),
+        "the hold was adopted under ack=s3"
+    );
+    assert_eq!(c.rec(2), None, "a record of a hold this node never took");
+    assert_eq!(c.node(2).core.stats.epoch_hold_refused_under_s3, 1);
+    assert_eq!(c.node(2).core.stats.epoch_hold_adopted_under_s3, 0);
+    assert_eq!(c.node(2).core.stats.epoch_hold_transfers_taken, 0);
+    assert!(c.node(2).core.job.is_none(), "the acquisition did not end");
+    assert_eq!(c.holders(), Vec::<NodeId>::new());
+    assert_eq!(c.rec(1), Some(c.given(1, 2)));
+    // The same offer without ack=s3 is taken (the test's premise).
+    let mut c = Cluster::new(&[1, 2]);
+    c.exchange(2, 1, false);
+    assert_eq!(c.holders(), vec![2]);
+    assert_eq!(c.node(2).core.stats.epoch_hold_refused_under_s3, 0);
+}
+
+/// U7p (ADR-87): a hold persisted under another `ack` setting is not
+/// restored at a restart under `ack=s3`: the node holds nothing and owes
+/// the epoch's move.
+#[test]
+fn a_persisted_hold_is_not_restored_under_ack_s3() {
+    let mut c = Cluster::new(&[1, 2]);
+    c.exchange(2, 1, false);
+    assert_eq!(c.rec(2), Some(c.held(1, 2)));
+    c.node(2).core.cfg.ack_s3 = true;
+    c.restart(2);
+    c.report(2, true, true, false);
+    assert!(!c.node(2).core.lease.epoch_held(), "restored under ack=s3");
+    assert_eq!(c.node(2).core.stats.epoch_hold_refused_under_s3, 1);
+    assert_eq!(c.node(2).core.stats.epoch_hold_adopted_under_s3, 0);
+    assert!(
+        c.node(2).core.pr.owes_move.is_some(),
+        "its move is owed instead"
+    );
+    assert_eq!(c.node(2).meta.holder_epoch(), 0, "captures under no hold");
+}
+
+/// U7n (ADR-87): a node under `ack=s3` ignores the giver's nudge: asking
+/// for a hold it would refuse only repeats the refusal at every round.
+#[test]
+fn a_nudge_is_ignored_under_ack_s3() {
+    let nudge = |c: &mut Cluster| {
+        let key = c.key;
+        c.node(2).step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::EpochHoldNudge { key, n: XferNo(1) },
+        })
+    };
+    let mut c = Cluster::new(&[1, 2]);
+    let out = nudge(&mut c);
+    assert!(
+        lease_request(&out).is_some(),
+        "premise: a node without ack=s3 asks: {out:?}"
+    );
+    let mut c = Cluster::new(&[1, 2]);
+    c.node(2).core.cfg.ack_s3 = true;
+    let out = nudge(&mut c);
+    assert!(lease_request(&out).is_none(), "{out:?}");
+    assert_eq!(c.node(2).core.stats.epoch_hold_nudges_ignored_unfit, 1);
+}

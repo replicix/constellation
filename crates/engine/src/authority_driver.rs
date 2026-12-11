@@ -46,7 +46,7 @@ use constellation_store_s3::{ChunkStore, LogStore, StoreError};
 use constellation_types::Code;
 use replicix_chunkfmt::CompressionSetting;
 use replicix_objcas::{LeaseMode, LeaseStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -400,6 +400,7 @@ fn event_kind(event: &Event) -> &'static str {
             Control::Journaled => "Control(Journaled)",
             Control::PublishNow => "Control(PublishNow)",
             Control::Barrier { .. } => "Control(Barrier)",
+            Control::BarrierCancel { .. } => "Control(BarrierCancel)",
             Control::TailToHead => "Control(TailToHead)",
             Control::Acquire => "Control(Acquire)",
             _ => "Control",
@@ -669,6 +670,13 @@ impl BulkPass {
             _ => Ok(()),
         }
     }
+}
+
+/// The failure a barrier's round text becomes for the `fsync` that waits for
+/// it (plan 39: an `fsync` retries a transient one and answers a permanent
+/// one with `EIO`).
+fn barrier_failure(text: String) -> crate::sync::SyncFailure {
+    crate::sync::SyncFailure::from_text(text)
 }
 
 /// What a control-plane request is waiting for.
@@ -1278,6 +1286,10 @@ pub struct Driver {
     /// answering, by the core's op id.
     backup_replies: HashMap<OpId, oneshot::Sender<(u64, bool, bool)>>,
     controls: HashMap<OpId, ControlReply>,
+    /// ADR-87: the barriers whose callers may stop waiting: the core's
+    /// `BarrierWait`s are dropped when their reply is closed
+    /// ([`Self::cancel_closed_barriers`]).
+    barrier_ops: HashSet<OpId>,
     next_control: u64,
     /// Whether this node holds (from the last refresh), for the tickers.
     last_epoch_reported: Option<EpochState>,
@@ -3085,6 +3097,7 @@ impl Driver {
             lease_probe_replies: HashMap::new(),
             backup_replies: HashMap::new(),
             controls: HashMap::new(),
+            barrier_ops: HashSet::new(),
             next_control: 1 << 48,
             last_epoch_reported: None,
             subscribers: HashMap::new(),
@@ -3257,6 +3270,7 @@ impl Driver {
                 },
             };
             self.deps.off_core.loop_woke(wait_now_ms());
+            self.cancel_closed_barriers();
             self.note_clock_steps();
             *self.loop_thread.lock().unwrap() =
                 constellation_platform::native().process.current_thread();
@@ -3434,6 +3448,9 @@ impl Driver {
             }
             Internal::Control { req, reply } => {
                 let op = self.control_id();
+                if matches!(req, Control::Barrier { .. }) {
+                    self.barrier_ops.insert(op);
+                }
                 self.controls.insert(op, reply);
                 Event::Control { op, req }
             }
@@ -3566,6 +3583,36 @@ impl Driver {
             );
         }
         self.step_end = std::time::Instant::now();
+    }
+
+    /// ADR-87: tell the core about each barrier whose caller stopped waiting
+    /// (`fsync_wait::recv` returns on a soft timeout, the kernel cap or an
+    /// interrupt and the engine drops its receiver; the barrier's task then
+    /// drops the round's receiver, which is what is seen closed here). The
+    /// core drops its `BarrierWait`, so the waiting barriers never exceed
+    /// the `fsync` callers still waiting.
+    fn cancel_closed_barriers(&mut self) {
+        if self.barrier_ops.is_empty() {
+            return;
+        }
+        let closed: Vec<OpId> = self
+            .barrier_ops
+            .iter()
+            .copied()
+            .filter(|op| match self.controls.get(op) {
+                Some(ControlReply::Done(tx)) => tx.is_closed(),
+                Some(_) | None => false,
+            })
+            .collect();
+        for op in closed {
+            self.barrier_ops.remove(&op);
+            self.controls.remove(&op);
+            let cancel = self.control_id();
+            self.step(Internal::Event(Event::Control {
+                op: cancel,
+                req: Control::BarrierCancel { op },
+            }));
+        }
     }
 
     fn control_id(&mut self) -> OpId {
@@ -3837,7 +3884,11 @@ impl Driver {
                 });
                 None
             }
-            SyncRequest::Barrier { ino, reply } => {
+            SyncRequest::Barrier {
+                ino,
+                forwarded,
+                reply,
+            } => {
                 // Upload the inode's chunks first; the round ships the
                 // journal.
                 let tx = self.int_tx.clone();
@@ -3847,14 +3898,26 @@ impl Driver {
                         Ok(_) => {
                             // The round's outcome crosses the core as
                             // text: classified from it (plan 39).
-                            let (round, outcome) = tokio::sync::oneshot::channel();
+                            let (round, mut outcome) = tokio::sync::oneshot::channel();
                             let _ = tx.send(Internal::Control {
-                                req: Control::Barrier { ino: Some(ino) },
+                                req: Control::Barrier {
+                                    ino: Some(ino),
+                                    forwarded,
+                                },
                                 reply: ControlReply::Done(round),
                             });
-                            let result = match outcome.await {
+                            let mut reply = reply;
+                            // The caller stopped waiting (an interrupt, a
+                            // soft timeout): dropping `outcome` is what the
+                            // driver sees closed and cancels the core's
+                            // barrier by (`cancel_closed_barriers`).
+                            let result = tokio::select! {
+                                result = &mut outcome => result,
+                                () = reply.closed() => return,
+                            };
+                            let result = match result {
                                 Ok(Ok(())) => Ok(()),
-                                Ok(Err(error)) => Err(crate::sync::SyncFailure::from_text(error)),
+                                Ok(Err(error)) => Err(barrier_failure(error)),
                                 Err(_) => Err(crate::sync::SyncFailure {
                                     class: crate::sync::ErrorClass::Permanent,
                                     message: "the sync task stopped".into(),
@@ -4084,6 +4147,7 @@ impl Driver {
                 committed,
                 refused,
                 archive_bound,
+                committed_on_group,
             } => Some(Internal::Event(Event::Peer {
                 from,
                 msg: PeerMsg::DelegateStreamAck {
@@ -4094,6 +4158,7 @@ impl Driver {
                     committed,
                     refused,
                     archive_bound,
+                    committed_on_group,
                 },
             })),
             SyncRequest::DelegRenewSentOffCore {
@@ -5400,6 +5465,7 @@ impl Driver {
                 committed,
                 refused,
                 archive_bound,
+                committed_on_group,
             } => {
                 let payload = Payload::DelegateStreamAck {
                     from: self.node_id,
@@ -5410,6 +5476,7 @@ impl Driver {
                     committed,
                     refused,
                     archive_bound,
+                    committed_on_group,
                 };
                 self.one_way(to, payload);
             }
@@ -7181,6 +7248,7 @@ impl Driver {
     }
 
     fn control_done(&mut self, op: OpId, result: std::result::Result<ControlOk, String>) {
+        self.barrier_ops.remove(&op);
         let Some(reply) = self.controls.remove(&op) else {
             return;
         };
@@ -8634,9 +8702,12 @@ impl Standalone {
 
     /// One round: tail, ship the journal (as the holder).
     pub async fn sync(&mut self) -> Result<()> {
-        self.control(Control::Barrier { ino: None })
-            .await
-            .map(|_| ())
+        self.control(Control::Barrier {
+            ino: None,
+            forwarded: false,
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Submit an op through the core (holder-local; no peers here).
@@ -8852,7 +8923,9 @@ impl Standalone {
 
 #[cfg(test)]
 mod tests {
-    use super::{forward_rpc, late_window, rpc_bound, rpc_with_late_window, RpcEnd};
+    use super::{
+        barrier_failure, forward_rpc, late_window, rpc_bound, rpc_with_late_window, RpcEnd,
+    };
     use constellation_net::Payload;
     use std::collections::HashMap;
 
@@ -11663,6 +11736,45 @@ mod tests {
             enforce_deadlines(&mut c).unwrap();
             assert_eq!(c.read_delegation_ttl_ms, r, "lease {lease}");
             assert!(!ids(&c).contains(&"D11b"), "lease {lease}");
+        }
+    }
+
+    /// E3 (ADR-87): the classes of the barrier's own failure texts. T1 (it
+    /// could not read the forwarded writes) is transient, P1 (one did not
+    /// reach the bucket as acknowledged) permanent, whatever its text looks
+    /// like to the generic classifier; the other round texts keep theirs.
+    #[test]
+    fn e3_barrier_failure_texts_have_their_class() {
+        use crate::sync::ErrorClass::{Permanent, Transient};
+        let t1 = "barrier: cannot read this node's forwarded writes yet:";
+        let p1 = "barrier: a forwarded write acknowledged to this node did not reach the bucket \
+                  as acknowledged";
+        let rows: Vec<(String, crate::sync::ErrorClass)> = vec![
+            (format!("{t1} injected forwarded read failure"), Transient),
+            (format!("{t1} HTTP 404 permission denied"), Transient),
+            (format!("{p1} (rid 1.2.3: refused)"), Permanent),
+            (format!("{p1} (rid 1.2.3: conflict copy)"), Permanent),
+            (format!("{p1} (rid 1.2.3: executed for a hint)"), Permanent),
+            // A rid that reads as an HTTP status to the generic classifier.
+            (format!("{p1} (rid 503: refused)"), Permanent),
+            (format!("{p1} (rid 404: conflict copy)"), Permanent),
+            (
+                "journal not shipped: this node was deposed and is recovering \
+                 (its unshipped rows are replayed to the new holder)"
+                    .to_string(),
+                Transient,
+            ),
+            (
+                "journal not shipped through position 7 after 3 sync rounds \
+                 (held back behind a chunk that cannot be uploaded)"
+                    .to_string(),
+                Transient,
+            ),
+        ];
+        for (text, class) in rows {
+            let failure = barrier_failure(text.clone());
+            assert_eq!(failure.class, class, "{text}");
+            assert_eq!(failure.message, text);
         }
     }
 }

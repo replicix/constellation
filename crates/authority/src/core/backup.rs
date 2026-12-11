@@ -1860,6 +1860,19 @@ impl Core {
             && self.pr.epoch_members.len() >= 2
     }
 
+    /// ADR-87: this node owns the hold of a continuation epoch with no member
+    /// besides itself: one disk, so no answer to another node rests on it.
+    /// Keyed on the member count, never on `epoch_held() && !hold_group()`:
+    /// the negative control `hold_answers_uncommitted` (two members or more)
+    /// stays exactly as before for every asker.
+    #[allow(
+        dead_code,
+        reason = "ADR-87 plumbing: used by the epoch rules in the next commit"
+    )]
+    pub(crate) fn epoch_of_one(&self) -> bool {
+        self.lease.epoch_held() && self.pr.epoch_members.len() < 2
+    }
+
     /// Plan 46 M1.4 step 4 (the sim's oracle): the members of the epoch this
     /// node holds now, with those that acknowledged part of its journal
     /// (`hold_acked`): `(epoch, members)`. `None` outside a hold.

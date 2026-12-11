@@ -406,7 +406,14 @@ pub enum Control {
     /// `backup_after_event`).
     Journaled,
     /// `--fsync-mode s3` barrier: ship this node's journal, then answer.
-    Barrier { ino: Option<Ino> },
+    /// `forwarded` (ADR-87): the caller wants the writes this node was
+    /// answered for by another sequencer in the log it applied as well
+    /// (`--fsync-mode s3` and every `Durable` fsync); snapshot drains and the
+    /// control service's namespace barrier do not.
+    Barrier { ino: Option<Ino>, forwarded: bool },
+    /// ADR-87: the caller of barrier `op` stopped waiting (its `fsync` was
+    /// interrupted or timed out): drop it, answer nothing.
+    BarrierCancel { op: OpId },
     /// Ship everything and publish a commit now (snapshots).
     PublishNow,
     /// Tail to head without touching the lease (in-daemon GC).
@@ -1048,6 +1055,12 @@ pub enum PeerMsg {
         committed: u64,
         refused: bool,
         archive_bound: bool,
+        /// ADR-87: the stream index the root's continuation epoch group of
+        /// two or more members holds, through this index of the
+        /// generation (0: none; the root is not in such an epoch). Like
+        /// `committed`, an index of the generation's stream, never a journal
+        /// seq.
+        committed_on_group: u64,
     },
     /// ReleaseCut round 8, one way, root to delegate: the root took
     /// generation `gen` on (it inherited it from a predecessor tenure) and

@@ -1691,6 +1691,7 @@ pub trait PeerService: Send + Sync + 'static {
         _committed: u64,
         _refused: bool,
         _archive_bound: bool,
+        _committed_on_group: u64,
     ) {
     }
     /// ReleaseCut round 8, one way: the root took generation `gen` on and

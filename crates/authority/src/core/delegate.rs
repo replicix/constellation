@@ -1004,6 +1004,11 @@ pub(crate) struct DelegateState {
     /// at most `streamed_through`): the root's copy a delegate without a
     /// recorded backup counts for its group (plan 43 Q16, ADR-41).
     pub root_committed: u64,
+    /// ADR-87: the root's word that its continuation epoch group of two or
+    /// more members holds this stream's appends through this index
+    /// (`DelegateStreamAck.committed_on_group`). Only raised; reset where
+    /// `root_committed` is.
+    pub root_group_committed: u64,
     /// The root's last word on this stream said its commit moves only at its
     /// next ship (`DelegateStreamAck.archive_bound`, plan 46 M1.2): the
     /// delegate waits for the root's push and asks only at the ship interval.
@@ -3681,6 +3686,7 @@ impl Core {
                     refused: false,
                     streamed_through: replica.log_stream_idx(d.gen),
                     root_committed: replica.log_stream_idx(d.gen),
+                    root_group_committed: 0,
                     archive_bound: false,
                     poke_after: None,
                     ask: None,
@@ -5111,7 +5117,7 @@ impl Core {
     /// row lands after its later ops. So the holder's reach to the root is
     /// asked as well, as in the interim fence.
     fn ns_answer_waits(&self, gen: u64) -> bool {
-        self.ns_rows_wait_for_root()
+        self.ns_rows_wait_for_root(Asker::Remote)
             || !matches!(self.deleg_rule(gen, Asker::Remote), CommitRule::Final)
     }
 
@@ -5121,7 +5127,7 @@ impl Core {
     /// (`deleg_rule`), the renewal window of its answers (`ns_answer_waits`)
     /// and the requester's hold of an unsettled end (`holder_commit_hold`),
     /// so they cannot drift.
-    pub(crate) fn ns_rows_wait_for_root(&self) -> bool {
+    pub(crate) fn ns_rows_wait_for_root(&self, _asker: Asker) -> bool {
         self.cfg.ack_s3
     }
 
@@ -5861,7 +5867,7 @@ impl Core {
             members: 0,
             on: GroupOn::Archive,
         };
-        if self.ns_rows_wait_for_root() {
+        if self.cfg.ack_s3 {
             return archive;
         }
         match self.dl.mine.get(&gen) {
@@ -6258,6 +6264,7 @@ impl Core {
                     committed,
                     refused: false,
                     archive_bound: archive_bound && committed < through,
+                    committed_on_group: 0,
                 },
             });
         }
@@ -7509,6 +7516,7 @@ impl Core {
                 {
                     d.streamed_through = replica.log_stream_idx(d.gen);
                     d.root_committed = d.streamed_through;
+                    d.root_group_committed = 0;
                     d.refused = false;
                     d.stream_after = None;
                     d.stream_backoff_ms = 0;
@@ -8428,6 +8436,7 @@ impl Core {
         committed: u64,
         refused: bool,
         archive_bound: bool,
+        committed_on_group: u64,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
@@ -8517,6 +8526,7 @@ impl Core {
         // one. Cumulative, and never past what the root appended.
         let committed = committed.min(through);
         let committed_rose = committed > d.root_committed;
+        d.root_group_committed = d.root_group_committed.max(committed_on_group.min(through));
         // The root's word on its commit's cadence (an answer older than what
         // the delegate already counted says nothing new).
         if committed >= d.root_committed {
@@ -14933,6 +14943,7 @@ impl Core {
                     committed: 0,
                     refused: true,
                     archive_bound: false,
+                    committed_on_group: 0,
                 },
             });
         };
@@ -15167,6 +15178,7 @@ impl Core {
                 committed,
                 refused: false,
                 archive_bound: self.config_archive_bound() && committed < cursor,
+                committed_on_group: 0,
             },
         });
         self.root_progress(now, replica, out);
@@ -18228,6 +18240,7 @@ impl Core {
                 committed: 0,
                 refused: !ok || held_back,
                 archive_bound: false,
+                committed_on_group: 0,
             },
         });
     }

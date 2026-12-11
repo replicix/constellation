@@ -989,6 +989,7 @@ impl View {
                 | constellation_meta::MutateOutcome::NotHolder { .. }
                 | constellation_meta::MutateOutcome::Fenced { .. }
                 | constellation_meta::MutateOutcome::Stale { .. }
+                | constellation_meta::MutateOutcome::AwaitingArchive { .. }
                 | constellation_meta::MutateOutcome::HolderUnreachable { .. } => {
                     crate::locks::note_tag_in_doubt(Some(rid));
                     crate::fsync_wait::note(crate::fsync_wait::Failure::Transient(
@@ -1046,6 +1047,7 @@ impl View {
         if h.tx
             .send(SyncRequest::Barrier {
                 ino,
+                forwarded: true,
                 reply: reply_tx,
             })
             .is_err()

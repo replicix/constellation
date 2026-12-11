@@ -197,6 +197,11 @@ pub enum HoldKind {
     /// (attempts spent, then the lease path, where a landed release is
     /// claimed).
     Releasing,
+    /// ADR-87: the answer is decided and journaled at a root in a
+    /// continuation epoch of one member, and waits for the archive (the hold's
+    /// end). The requester waits for it without a cap while it keeps hearing
+    /// it (one settle window after the last), whatever its deadlines.
+    Archive,
 }
 
 /// Holder's answer, before it is packed into a wire `Payload`.
@@ -342,6 +347,16 @@ pub enum MutateOutcome {
     Stale {
         gen: u64,
         why: StaleWhy,
+    },
+    /// ADR-87: the sender is alive and has run nothing for this rid; ask it
+    /// again after `retry_ms`. `gen` is the generation the sender runs the
+    /// keys under (0 for the root's epoch hold). Sent by a non-stealable
+    /// holder that cannot reach its root, and by a root in a continuation
+    /// epoch of one asked for a new op by another node. Never reaches a
+    /// client.
+    AwaitingArchive {
+        gen: u64,
+        retry_ms: u64,
     },
 }
 

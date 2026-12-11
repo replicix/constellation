@@ -73,10 +73,17 @@ pub enum FaultKind {
     /// [--force]` on the root, retried for `within_ms`. `force`: the
     /// operator has confirmed that `node` is down (the fault stops with a
     /// failure when it is not).
+    ///
+    /// ADR-87: `live`: the operator forces the abandon of a node that is
+    /// alive, cut from the root and still answering the nodes it reaches (it
+    /// has "confirmed" the node down by what it could reach, wrongly): the
+    /// generation ends at the root, and the holder learns of it only through
+    /// the log or a renewal.
     AbandonNode {
         node: NodeId,
         force: bool,
         within_ms: u64,
+        live: bool,
     },
     /// Plan 46 M1.3 step 14 ("Leave ends grants first"): the operator
     /// retires `node` from the roster, retried for `within_ms`. `admin`:
@@ -367,6 +374,44 @@ pub enum FaultKind {
     /// tail, the quarantine), and restart it after `restart_ms` with its
     /// disk, on the same boot.
     CrashSuccessorInFloor { restart_ms: u64, after_marker: bool },
+    /// ADR-87: from the fault's time, the first step of `node` that runs a
+    /// non-settle forward of `peer` (the op ran, its row journaled) is let
+    /// finish: its sends leave, except the frames of its delegation
+    /// streams (the row never reaches the root). Then `node` is lost. On
+    /// main the step's sends include the `Final` answer; on the fix it is
+    /// parked and nothing of the op leaves. `keep` is what the restart finds
+    /// (`restart_ms`: `None` leaves the node down for good).
+    LoseAfterPeerExec {
+        node: NodeId,
+        peer: NodeId,
+        restart_ms: Option<u64>,
+        keep: Keep,
+    },
+    /// ADR-87: P2P between `holder` and the lease holder only is cut for
+    /// `for_ms`: `Partition`, with the lease holder read at the fault's
+    /// time. S3 and every other link stay up.
+    CutHolderFromRoot { holder: NodeId, for_ms: u64 },
+    /// ADR-87: `node`'s `--fsync-mode s3` barrier (`Control::Barrier` with
+    /// `forwarded`), asked at the fault's time and waited for (up to 30 s).
+    /// At its `ControlDone` every write the node was answered for by another
+    /// sequencer before the ask must be in the bucket's applied log.
+    BarrierForwarded { node: NodeId },
+    /// ADR-87: the operator's forced `repair abandon --node` of `node` once the
+    /// node is down (a `LoseAfterPeerExec` of it has fired; up to `within_ms`
+    /// of the run's clock from the fault's time), retried for `within_ms`
+    /// after that as `AbandonNode` is. A node that never goes down is not
+    /// abandoned: the operator forces only a node it has confirmed down.
+    AbandonAfterLoss { node: NodeId, within_ms: u64 },
+}
+
+/// What [`FaultKind::LoseAfterPeerExec`]'s restart finds of the node's store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Machine loss: a fresh store.
+    Nothing,
+    /// Power loss: the journal as it was at the last sync of the node's own
+    /// streams (`Meta::truncate_unsynced_journal`).
+    Synced,
 }
 
 /// Whose wall clock a [`FaultKind::ClockStep`] steps, resolved at the
@@ -1162,6 +1207,12 @@ pub struct SimConfig {
     /// sim's fast path claims `RootGroup` for a row that waited for nothing
     /// (a lone one).
     pub plant_claim_root_group_on_lone: bool,
+    /// ADR-87: the oracles of what another node is told is final
+    /// (`I1r`, `acked_in_log`, `acked_never_replayed`, `positions_name_log_rows`)
+    /// are counted, not strict: the `barrier-forwarded` variant that runs a
+    /// sticky holder under the negative control `ns_remote_final` (which
+    /// answers a peer from its journal on purpose) judges the barrier alone.
+    pub peer_answer_oracles_report_only: bool,
 }
 
 /// See `SimConfig::fast_path`.
@@ -1616,6 +1667,7 @@ impl Default for SimConfig {
             deps_cap: constellation_meta::STREAMS_CAP,
             skip_deps_overflow_hold: false,
             plant_claim_root_group_on_lone: false,
+            peer_answer_oracles_report_only: false,
             abandon_after_ms: None,
             await_dead_delegates: false,
         }
@@ -2002,6 +2054,28 @@ pub struct Report {
     /// ask cycle before the `EIO`); and the miss of each unclassified rid
     /// whose `EIO` was the non-stealable-holder class.
     pub landings_r2_dark_holder: usize,
+    /// ADR-87: the oracles of what another node is told is final
+    /// (`sim/ackfix.rs`): the violations of `I1r peer_answer_in_bucket`,
+    /// `acked_in_log`, `acked_never_replayed`, `no_eio_ran_nowhere`,
+    /// `positions_name_log_rows`, the barrier's and `abandon_ends_waits`, and the floors: the final answers to
+    /// another node the first judged, the positions recorded.
+    pub ackfix_violations: [usize; 7],
+    /// Ops that ended in doubt after a node answered them `AwaitingArchive`.
+    pub eio_after_awaiting: usize,
+    /// ADR-87 (the first renewal window, handed to doubtfence): ops told an
+    /// unsettled `EIO` whose row did land in the final log (the C3 late
+    /// landing class), counted apart; no ceiling raised.
+    pub unsettled_eio_landed: usize,
+    /// ADR-87: acknowledged writes of a node's own clients that a `Keep::Synced`
+    /// power loss took from its journal (`ack=local`'s accepted loss),
+    /// excused by `check_exactly_once` and counted here.
+    pub power_loss_excused: usize,
+    pub peer_answers_checked: u64,
+    pub held_archive_answers: u64,
+    /// ADR-87: the stream indexes a power loss (`Keep::Synced`) gave back that
+    /// the restarted node journaled over.
+    pub indexes_reused: u64,
+    pub positions_recorded: u64,
     pub landings_r2_f_tail: usize,
     pub r2_misses: BTreeMap<Rid, String>,
     /// R2 (`FaultKind::DarkOnAnswer`): the probe's record.
@@ -2191,6 +2265,14 @@ pub struct Cluster {
     /// Plan 46 M1.3 step 13: when each generation's abandon was answered
     /// (true elapsed ms), by `FaultKind::AbandonNode`.
     pub abandoned_at: Mutex<BTreeMap<u64, u64>>,
+    /// ADR-87 (`Keep::Synced`): per power loss, `(node, gen, the index the disk
+    /// kept, the highest index the node had journaled)`: the indexes between
+    /// are the lost ones the restart may journal over.
+    pub power_losses: Mutex<Vec<(NodeId, u64, u64, u64)>>,
+    /// ADR-87 (`Keep::Synced`): the rids of the crashed node's own clients
+    /// whose rows the power loss took from its journal: answered from the OS
+    /// buffers, ack=local's accepted loss (`check_exactly_once`).
+    pub power_lost_rids: Mutex<HashSet<Rid>>,
     /// The operator's abandons that went wrong (a seed failure).
     pub operator_failures: Mutex<Vec<String>>,
     /// Plan 46 M1.3 step 14: the nodes the operator retired from the roster
@@ -4405,10 +4487,11 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             node,
             force,
             within_ms,
+            live,
         } => {
             let t0 = cluster.env.clock.elapsed_ms();
             let mut seen: BTreeSet<u64> = BTreeSet::new();
-            if force && cluster.get(node).alive() {
+            if force && !live && cluster.get(node).alive() {
                 // The precondition of a forced abandon (the operator has
                 // confirmed the node is down) does not hold: a random fault
                 // got in the way of the configuration's crash. Not an abandon.
@@ -4433,7 +4516,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                         .map(|g| g.2)
                         .collect();
                     seen.extend(gens.iter().copied());
-                    if force && cluster.get(node).alive() {
+                    if force && !live && cluster.get(node).alive() {
                         // The root could not act while the node was down (a
                         // restarted root is no usable root for a while): the
                         // node is back, and the operator, who forces only a
@@ -4816,6 +4899,201 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 tokio::time::sleep(Duration::from_millis(after)).await;
                 cluster.host_resumed(node).await;
                 cluster.restart(node, keep_journal.then_some(meta));
+            }
+        }
+        FaultKind::AbandonAfterLoss { node, within_ms } => {
+            let until = cluster.env.clock.elapsed_ms() + within_ms;
+            while cluster.ids().contains(&node)
+                && cluster.get(node).alive()
+                && cluster.env.clock.elapsed_ms() < until
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Box::pin(run_fault(
+                cluster.clone(),
+                ScheduledFault {
+                    at_ms: 0,
+                    kind: FaultKind::AbandonNode {
+                        node,
+                        force: true,
+                        within_ms,
+                        live: false,
+                    },
+                },
+                log.clone(),
+            ))
+            .await;
+        }
+        FaultKind::BarrierForwarded { node } => {
+            if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
+                return;
+            }
+            let oracles = cluster.env.oracles.clone();
+            // Asked at the moment the node holds an answer of another
+            // sequencer that the log lacks (up to 4 s on: else asked anyway),
+            // so the barrier has something to wait for.
+            let until = cluster.env.clock.elapsed_ms() + 4_000;
+            while !oracles.ackfix.forwarded_unlogged(&oracles, node)
+                && cluster.env.clock.elapsed_ms() < until
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if !cluster.get(node).alive() {
+                return;
+            }
+            let asked_tick = oracles.next_tick();
+            let handle = cluster.get(node);
+            let waited_before = handle.view().stats.barriers_forwarded_waited;
+            let rx = handle.control(constellation_authority::Control::Barrier {
+                ino: None,
+                forwarded: true,
+            });
+            let answer = tokio::time::timeout(Duration::from_secs(30), rx).await;
+            let done_at = cluster.env.clock.elapsed_ms();
+            match answer {
+                Ok(Ok(Ok(_))) => {
+                    let waited = cluster
+                        .get(node)
+                        .view()
+                        .stats
+                        .barriers_forwarded_waited
+                        .saturating_sub(waited_before);
+                    oracles
+                        .ackfix
+                        .check_barrier(&oracles, node, asked_tick, done_at, waited);
+                    note(format!(
+                        "t={} node {node}'s forwarded barrier passed (waited {waited})",
+                        fault.at_ms
+                    ));
+                }
+                other => note(format!(
+                    "t={} node {node}'s forwarded barrier did not pass: {}",
+                    fault.at_ms,
+                    match other {
+                        Ok(Ok(Err(e))) => e,
+                        Ok(Err(_)) => "its answer channel closed".to_string(),
+                        _ => "no answer in 30 s".to_string(),
+                    }
+                )),
+            }
+        }
+        FaultKind::CutHolderFromRoot { holder, for_ms } => {
+            let Some(lease) = read_lease(&cluster.env.bucket).await else {
+                note(format!(
+                    "t={} cut-holder-from-root: no lease yet",
+                    fault.at_ms
+                ));
+                return;
+            };
+            let root = lease.holder;
+            if root == 0 || root == holder || !cluster.ids().contains(&root) {
+                note(format!(
+                    "t={} cut-holder-from-root: the lease holder is {root}, nothing to cut from {holder}",
+                    fault.at_ms
+                ));
+                return;
+            }
+            note(format!(
+                "t={} cut node {holder} from the lease holder {root} for {for_ms}ms",
+                fault.at_ms
+            ));
+            cluster.env.bus.set_partition(holder, root, true);
+            tokio::time::sleep(Duration::from_millis(for_ms)).await;
+            cluster.env.bus.set_partition(holder, root, false);
+        }
+        FaultKind::LoseAfterPeerExec {
+            node,
+            peer,
+            restart_ms,
+            keep,
+        } => {
+            if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
+                return;
+            }
+            note(format!(
+                "t={} lose-after-peer-exec: node {node} is lost (restart {restart_ms:?}, {keep:?}) \
+                 after it runs a forward of {peer}",
+                fault.at_ms
+            ));
+            cluster
+                .get(node)
+                .lose_after_peer_exec(super::node::LoseArm { peer });
+            // (Up to 30 s of the run's clock for the forward: a fix that
+            // parks every one of the peer's ops fires nothing.)
+            let poll = Duration::from_millis(2);
+            let fire = loop {
+                let n = cluster.get(node);
+                let fired = *n.shared.lose_fired.lock().unwrap();
+                if let Some(f) = fired {
+                    break Some(f);
+                }
+                if !n.alive() || cluster.env.clock.elapsed_ms() > fault.at_ms + 30_000 {
+                    n.lose_after_peer_exec_off();
+                    break None;
+                }
+                tokio::time::sleep(poll).await;
+            };
+            let Some(fire) = fire else {
+                note(format!(
+                    "t={} lose-after-peer-exec: node {node} ran no forward of {peer}",
+                    fault.at_ms
+                ));
+                return;
+            };
+            note(format!(
+                "t={} lose-after-peer-exec: node {node} ran {:?} of {peer} and is lost",
+                fire.at_ms, fire.rid
+            ));
+            let synced = cluster
+                .get(node)
+                .shared
+                .designee_synced
+                .lock()
+                .unwrap()
+                .clone();
+            let now = cluster.env.clock.wall().0;
+            cluster
+                .note_takedown(node, restart_ms.map(|r| now + r as i64), fire.at_ms)
+                .await;
+            let meta = cluster.crash(node);
+            let kept = match keep {
+                Keep::Nothing => None,
+                Keep::Synced => {
+                    let mut before: BTreeMap<u64, u64> = BTreeMap::new();
+                    for row in meta.journal_rows_for_audit().unwrap_or_default() {
+                        if row.gen != 0 {
+                            let top = before.entry(row.gen).or_default();
+                            *top = (*top).max(row.idx);
+                        }
+                    }
+                    {
+                        let mut losses = cluster.power_losses.lock().unwrap();
+                        let mut lost_rids = cluster.power_lost_rids.lock().unwrap();
+                        for (gen, top) in before {
+                            let kept = synced.get(&gen).copied().unwrap_or(0);
+                            losses.push((node, gen, kept, top));
+                            for (idx, _, rid) in
+                                meta.delegate_rows_for_audit(gen).unwrap_or_default()
+                            {
+                                lost_rids.extend(rid.filter(|r| r.node == node && idx > kept));
+                            }
+                        }
+                    }
+                    let lost = meta
+                        .truncate_unsynced_journal(&synced)
+                        .expect("the power loss truncates the journal");
+                    note(format!(
+                        "t={} lose-after-peer-exec: node {node}'s journal lost {lost} unsynced row(s) \
+                         (synced {synced:?})",
+                        cluster.env.clock.elapsed_ms()
+                    ));
+                    Some(meta)
+                }
+            };
+            if let Some(after) = restart_ms {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                cluster.host_resumed(node).await;
+                cluster.restart(node, kept);
             }
         }
         FaultKind::Partition { a, b, for_ms } => {
@@ -6659,6 +6937,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         activity: Mutex::new(BTreeMap::new()),
         sticky_driver: Mutex::new([0; 4]),
         abandoned_at: Mutex::new(BTreeMap::new()),
+        power_losses: Mutex::new(Vec::new()),
+        power_lost_rids: Mutex::new(HashSet::new()),
         operator_failures: Mutex::new(Vec::new()),
         retired: Mutex::new(BTreeMap::new()),
         leave_violations: Mutex::new(Vec::new()),
@@ -9044,9 +9324,11 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             report.faults, oracle.describe, report.stats
         )
     })?;
-    check::check_exactly_once(
+    let power_lost = cluster.power_lost_rids.lock().unwrap().clone();
+    report.power_loss_excused = check::check_exactly_once(
         &history.returned(),
         &tentative,
+        &power_lost,
         &oracle,
         converged_checkable,
     )
@@ -9092,6 +9374,66 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         &cluster.abandoned_at.lock().unwrap().clone(),
         converged_checkable,
     );
+    let operator_gave_up: BTreeSet<Rid> = world
+        .dropped_head
+        .lock()
+        .unwrap()
+        .keys()
+        .copied()
+        .chain(operator_lost_rids.iter().copied())
+        .collect();
+    // One settle window and the classifier's root floor (`F`): what an op
+    // that waited on an abandoned generation may last after the abandon.
+    let (abandon_bound_ms, abandon_run_floor_ms) = {
+        let node = cluster.ids().into_iter().next().unwrap_or(1);
+        let dl = constellation_authority::deadlines::Deadlines::new(&(cluster.env.config)(node, 1));
+        // (The probe alternates the holder and the root: a send that nobody
+        // answers waits out the forward timeout and the back-off, and the
+        // root's `HolderUnreachable` backs the op off by the forward timeout.)
+        let cycle =
+            2 * (dl.base.forward_timeout + dl.base.forward_backoff) + 2 * oracles.reach.p2p_hi_ms();
+        (dl.settle_window + oracles.reach.root_floor_ms(), cycle)
+    };
+    let abandoned_gens = cluster.abandoned_at.lock().unwrap().clone();
+    let ackfix = oracles.ackfix.findings(
+        &oracles,
+        &super::ackfix::EndOfRun {
+            log: &oracle,
+            in_doubt: &in_doubt_answers,
+            operator_gave_up: &operator_gave_up,
+            converged: converged_checkable,
+            abandoned_at: &abandoned_gens,
+            abandon_bound_ms,
+            abandon_run_floor_ms,
+            alive: &|n| cluster.ids().contains(&n) && cluster.get(n).alive(),
+            linked: &|a, b| cluster.env.bus.linked(a, b),
+        },
+    );
+    report.ackfix_violations = [
+        ackfix.i1r.len(),
+        ackfix.acked_in_log.len(),
+        ackfix.acked_never_replayed.len(),
+        ackfix.no_eio_ran_nowhere.len(),
+        ackfix.positions.len(),
+        ackfix.barrier.len(),
+        ackfix.abandon_waits.len(),
+    ];
+    report.eio_after_awaiting = ackfix.eio_after_awaiting;
+    report.unsettled_eio_landed = ackfix.unsettled_eio_landed;
+    report.peer_answers_checked = ackfix.peer_answers_checked;
+    report.held_archive_answers = ackfix.held_archive_answers;
+    report.indexes_reused = cluster
+        .power_losses
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(node, ..)| cluster.ids().contains(node))
+        .map(|(node, gen, kept, top)| {
+            let now = cluster.get(*node).meta.delegate_idx(*gen).unwrap_or(0);
+            now.min(*top).saturating_sub(*kept)
+        })
+        .sum();
+    report.positions_recorded = ackfix.positions_recorded;
     let outcome_conflicts = bucket.archive.conflicting_outcomes();
     let stream_holes = bucket.archive.stream_holes();
     // `AUTHORITY_SIM_ORACLE_DEBUG=1`: what the end of the run found (the
@@ -9566,6 +9908,15 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         (true, "handover_tenure", &handover.tenure),
         (true, "one_off_no_handover", &handover.one_off),
         (true, "handover_inflight", &handover.inflight),
+        // ADR-87: strict on every configuration (they judge nothing without
+        // a non-stealable stream or an epoch hold).
+        (!cfg.peer_answer_oracles_report_only, "I1r", &ackfix.i1r),
+        (!cfg.peer_answer_oracles_report_only, "acked_in_log", &ackfix.acked_in_log),
+        (!cfg.peer_answer_oracles_report_only, "acked_never_replayed", &ackfix.acked_never_replayed),
+        (true, "no_eio_ran_nowhere", &ackfix.no_eio_ran_nowhere),
+        (true, "barrier_forwarded_in_log", &ackfix.barrier),
+        (true, "abandon_ends_waits", &ackfix.abandon_waits),
+        (!cfg.peer_answer_oracles_report_only, "positions_name_log_rows", &ackfix.positions),
         (cfg.strict_commit, "I1", &found.i1),
         // Plan 43 §4 (maintainer, 2026-11-14): an answer committed by its
         // epoch's group after the lease moved on reaches the archive, unless

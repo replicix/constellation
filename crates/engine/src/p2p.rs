@@ -783,6 +783,7 @@ impl constellation_net::PeerService for P2pBridge {
         committed: u64,
         refused: bool,
         archive_bound: bool,
+        committed_on_group: u64,
     ) {
         if crate::fault::p2p_denied(from) {
             return;
@@ -796,6 +797,7 @@ impl constellation_net::PeerService for P2pBridge {
             committed,
             refused,
             archive_bound,
+            committed_on_group,
         });
     }
 

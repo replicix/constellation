@@ -208,6 +208,23 @@ pub struct DarkFire {
     pub executed: bool,
 }
 
+/// ADR-87 (`FaultKind::LoseAfterPeerExec`): what an armed node waits for.
+/// The first step of the node that runs a non-settle forward of `peer` (the
+/// op ran) is let finish: its sends leave, except the frames of its
+/// delegation streams (the rows never reach the root). The node then stops
+/// handling events; the fault's task crashes it.
+#[derive(Debug, Clone, Copy)]
+pub struct LoseArm {
+    pub peer: NodeId,
+}
+
+/// ADR-87: the step a [`LoseArm`] took: the rid of the forward that ran.
+#[derive(Debug, Clone, Copy)]
+pub struct LoseFire {
+    pub rid: Rid,
+    pub at_ms: u64,
+}
+
 /// R2: a deterministic draw in `0..n` from the run's seed and a rid. Each
 /// input goes through its own round of splitmix64, so neighbouring seeds
 /// and rids draw apart (one XOR of seed and seq made `(972, 54)`, `(979,
@@ -392,6 +409,14 @@ pub struct Shared {
     /// took, once it fired.
     dark_on_answer: Mutex<Option<DarkArm>>,
     pub dark_fired: Mutex<Option<DarkFire>>,
+    /// ADR-87 (`FaultKind::LoseAfterPeerExec`): see [`LoseArm`], and the
+    /// step it took, once it fired.
+    lose_after_peer_exec: Mutex<Option<LoseArm>>,
+    pub lose_fired: Mutex<Option<LoseFire>>,
+    /// ADR-87 (`Keep::Synced`): per generation of this node's own streams,
+    /// the highest stream index its last `SyncDelegStream` made durable (a
+    /// designee's rows reach the OS at commit and the disk at that sync).
+    pub designee_synced: Mutex<BTreeMap<u64, u64>>,
     /// F1: every held write that landed (executed), with its simulated
     /// time and its stream row, for the ghost's check that none landed
     /// inside another node's critical section (`LockGhost::check_landings`).
@@ -886,6 +911,9 @@ impl NodeHandle {
             cut_on_answer: Mutex::new(None),
             dark_on_answer: Mutex::new(None),
             dark_fired: Mutex::new(None),
+            lose_after_peer_exec: Mutex::new(None),
+            lose_fired: Mutex::new(None),
+            designee_synced: Mutex::new(BTreeMap::new()),
             landed: Mutex::new(Vec::new()),
             busy_since: AtomicI64::new(0),
             swallow_lock_idle: env.swallow_lock_idle,
@@ -1169,6 +1197,8 @@ impl NodeHandle {
             oracles: env.oracles.clone(),
             forwards: HashMap::new(),
             pending_peer_fwd: HashMap::new(),
+            lose_pending: None,
+            lost: false,
             versions_seen_tip: 0,
             versions_seen_retags: 0,
             rebuild_stub: env.rebuild_stub,
@@ -1425,6 +1455,16 @@ impl NodeHandle {
         *self.shared.dark_on_answer.lock().unwrap() = None;
     }
 
+    /// ADR-87 (`FaultKind::LoseAfterPeerExec`): see [`LoseArm`].
+    pub fn lose_after_peer_exec(&self, arm: LoseArm) {
+        *self.shared.lose_after_peer_exec.lock().unwrap() = Some(arm);
+    }
+
+    /// ADR-87: disarm what [`Self::lose_after_peer_exec`] armed.
+    pub fn lose_after_peer_exec_off(&self) {
+        *self.shared.lose_after_peer_exec.lock().unwrap() = None;
+    }
+
     /// F1 (`DelegateWriteHold`): the next tagged write this delegate
     /// executes on its fast path is held inside its transaction for
     /// `write_ms` (unless a writer lets it commit first), and the node is
@@ -1597,6 +1637,12 @@ struct Driver {
     /// when the store holds the outcome by another way, or when this node
     /// answers the forward with anything but `Accepted`.
     pending_peer_fwd: HashMap<Rid, (NodeId, u64)>,
+    /// ADR-87 (`LoseAfterPeerExec`): the armed node ran a forward of its
+    /// peer in this step (the rid): `dispatch` drops its stream frames.
+    lose_pending: Option<Rid>,
+    /// ADR-87: the step ran, the node is lost: it handles nothing more
+    /// until the fault's task crashes it.
+    lost: bool,
     /// The journal tip the row-version oracle last judged (plan 46 M1.1
     /// step 3).
     versions_seen_tip: u64,
@@ -2497,6 +2543,9 @@ impl Driver {
         loop {
             // F1: a held fast-path write goes on at its time, between
             // events (`HeldWrite`; `Driver::next_event` wakes for it).
+            if self.lost {
+                std::future::pending::<()>().await;
+            }
             let Some(mut event) = self.next_event().await else {
                 break;
             };
@@ -2736,6 +2785,21 @@ impl Driver {
                 self.forwards.insert((*from, *req), *rid);
             }
             self.note_peer_forward(&event);
+            if let Event::Peer {
+                from,
+                msg: PeerMsg::MutateReply { req, outcome, .. },
+            } = &event
+            {
+                let open = self.core.forward_open(*req);
+                self.oracles.ackfix.note_reply(
+                    self.id,
+                    *from,
+                    *req,
+                    outcome,
+                    self.clock.elapsed_ms(),
+                    open,
+                );
+            }
             if let Some(actions) = self.fast_path(now, &event) {
                 self.dispatch(actions);
                 continue;
@@ -3741,6 +3805,7 @@ impl Driver {
         outcome: &MutateOutcome,
         source: Option<AnswerSource>,
         committed: Option<bool>,
+        reply_gen: u64,
     ) {
         use super::oracle::{committed_at_answer, outcome_kind, AckEntry, AnswererState, Expected};
         let Some(kind) = outcome_kind(outcome) else {
@@ -3770,6 +3835,24 @@ impl Driver {
                 }
             }
             let j = committed_at_answer(&self.oracles, self.id, &st, rid, outcome);
+            if reply {
+                // ADR-87 (I1r): what another node is told is final rests on
+                // the log.
+                let members = self.core.hold_roster().map(|(_, m)| m.len());
+                self.oracles.ackfix.judge_peer_answer(
+                    &self.oracles,
+                    &super::ackfix::Emitted {
+                        answerer: self.id,
+                        rid,
+                        outcome,
+                        gen: reply_gen,
+                        members,
+                        at_ms,
+                    },
+                    &j,
+                    &st,
+                );
+            }
             if j.class == Some(super::oracle::Judged::Singleton) {
                 self.oracles.note_singleton_answer(self.id, rid);
             }
@@ -3860,9 +3943,16 @@ impl Driver {
 
     /// A `MutateReply` to `to` for its request `req`: judged as the answer
     /// to the rid that request carried.
-    fn note_forward_answer(&self, to: NodeId, req: OpId, outcome: &MutateOutcome, committed: bool) {
+    fn note_forward_answer(
+        &self,
+        to: NodeId,
+        req: OpId,
+        outcome: &MutateOutcome,
+        committed: bool,
+        gen: u64,
+    ) {
         match self.forwards.get(&(to, req)).copied() {
-            Some(rid) => self.note_answer(rid, outcome, None, Some(committed)),
+            Some(rid) => self.note_answer(rid, outcome, None, Some(committed), gen),
             None => {
                 if super::oracle::outcome_kind(outcome).is_some() {
                     self.oracles.acks_unmapped.fetch_add(1, Ordering::Relaxed);
@@ -4163,6 +4253,11 @@ impl Driver {
         });
         for (rid, from, gen) in ran {
             self.oracles.note_peer_exec(self.id, from, rid, gen);
+            let mut armed = self.shared.lose_after_peer_exec.lock().unwrap();
+            if armed.is_some_and(|arm| arm.peer == from) && self.lose_pending.is_none() {
+                *armed = None;
+                self.lose_pending = Some(rid);
+            }
         }
     }
 
@@ -4849,6 +4944,25 @@ impl Driver {
     }
 
     fn dispatch(&mut self, actions: Vec<Action>) {
+        // ADR-87 (`LoseAfterPeerExec`): the step that ran the peer's forward
+        // sends all it sends but its streams' frames, then the node is lost.
+        let lost_rid = self.lose_pending.take();
+        let actions: Vec<Action> = if lost_rid.is_some() {
+            actions
+                .into_iter()
+                .filter(|a| {
+                    !matches!(
+                        a,
+                        Action::Send {
+                            msg: PeerMsg::DelegateStream { .. },
+                            ..
+                        }
+                    )
+                })
+                .collect()
+        } else {
+            actions
+        };
         self.lose_unpersisted_copies();
         self.lose_copies_after_judged();
         // ADR-55: a release the root's holder side sent to its root side is
@@ -4875,6 +4989,9 @@ impl Driver {
         for action in actions {
             match action {
                 Action::Reply { rid, reply, source } => {
+                    self.oracles
+                        .ackfix
+                        .note_end(self.id, rid, self.clock.elapsed_ms());
                     match &reply {
                         ClientReply::InDoubt => {
                             let applied = Replica::applied_seq(&*self.meta).unwrap_or(0);
@@ -4921,7 +5038,7 @@ impl Driver {
                             }
                         }
                         ClientReply::Outcome(outcome) => {
-                            self.note_answer(rid, outcome, Some(source), None)
+                            self.note_answer(rid, outcome, Some(source), None, 0)
                         }
                     }
                     if let Some(tx) = self.shared.replies.lock().unwrap().remove(&rid) {
@@ -4951,15 +5068,43 @@ impl Driver {
                     // `Held` reply was sent already; that reply matches no
                     // request at the requester, which gets its answer from
                     // the dedup when it retries: not an answer.)
+                    if let PeerMsg::MutateRequest { req, rid, .. } = &msg {
+                        if to != self.id {
+                            self.oracles.ackfix.note_send(self.id, *rid, *req);
+                        }
+                    }
                     if let PeerMsg::MutateReply {
                         req,
                         outcome,
                         committed,
+                        position,
+                        gen,
                         ..
                     } = &msg
                     {
                         if *req != OpId(0) {
-                            self.note_forward_answer(to, *req, outcome, *committed);
+                            self.oracles.ackfix.note_reply_sent(outcome);
+                            if super::oracle::outcome_kind(outcome).is_some()
+                                && !position.streams.is_empty()
+                            {
+                                let mut st = super::oracle::AnswererState::of(
+                                    &self.core, &self.meta, self.id,
+                                );
+                                for g in self.oracles.ever_non_stealable(self.id) {
+                                    if !st.non_stealable_gens.contains(&g) {
+                                        st.non_stealable_gens.push(g);
+                                    }
+                                }
+                                self.oracles.ackfix.note_position(
+                                    &self.oracles,
+                                    self.id,
+                                    &self.meta,
+                                    &st,
+                                    position,
+                                    self.clock.elapsed_ms(),
+                                );
+                            }
+                            self.note_forward_answer(to, *req, outcome, *committed, *gen);
                             // R2X (2.2): a forward answered with no run ends
                             // its wait (a resend arrives as a new one).
                             if !matches!(outcome, MutateOutcome::Accepted { .. }) {
@@ -5158,6 +5303,11 @@ impl Driver {
                     // Synced here, answered as an event: the rows it covers
                     // stream one event later.
                     let ok = self.meta.sync().is_ok();
+                    if ok {
+                        let mut synced = self.shared.designee_synced.lock().unwrap();
+                        let at = synced.entry(gen).or_default();
+                        *at = (*at).max(through);
+                    }
                     let _ = self.tx.send(Event::DelegStreamSynced { gen, through, ok });
                 }
                 Action::EpochClose | Action::EpochFlushed => {
@@ -5235,6 +5385,13 @@ impl Driver {
                     }
                 }
             }
+        }
+        if let Some(rid) = lost_rid {
+            *self.shared.lose_fired.lock().unwrap() = Some(LoseFire {
+                rid,
+                at_ms: self.clock.elapsed_ms(),
+            });
+            self.lost = true;
         }
     }
 

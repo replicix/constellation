@@ -339,6 +339,9 @@ pub struct Oracles {
     /// R2X (ADR-75, `check::r2_dark_holder`): every run of a peer's forward
     /// by its executor, by rid (`Driver::note_peer_runs`).
     pub peer_execs: Mutex<BTreeMap<Rid, Vec<PeerExec>>>,
+    /// ADR-87: the peer answers judged by I1r, the positions delivered and the
+    /// forwards' answers seen by their requesters (`ackfix.rs`).
+    pub ackfix: super::ackfix::Ledger,
     /// R2X (iv): when each node other than the executor first held a
     /// watched rid's outcome (reach ms).
     pub outcome_seen: Mutex<BTreeMap<Rid, BTreeMap<NodeId, u64>>>,
@@ -1035,6 +1038,7 @@ impl Oracles {
             acks_unsourced: AtomicU64::new(0),
             r2: Mutex::new(R2Probe::default()),
             peer_execs: Mutex::new(BTreeMap::new()),
+            ackfix: Default::default(),
             outcome_seen: Mutex::new(BTreeMap::new()),
             r2_watch: Mutex::new(BTreeMap::new()),
             eio_watch: Mutex::new(BTreeMap::new()),
@@ -2165,6 +2169,30 @@ impl ArchiveIndex {
         Some((seq, i, g.segments.get(&seq)?.clone()))
     }
 
+    /// ADR-87 (`positions_name_log_rows`): the rid whose outcome the applied
+    /// unfenced log carries as the row `(gen, idx)` of a delegation stream
+    /// (`None`: the log has no row of that origin, or none with an outcome).
+    pub fn rid_at_origin(&self, gen: u64, idx: u64) -> Option<Rid> {
+        let g = self.inner.lock().unwrap();
+        g.segments
+            .iter()
+            .filter(|(seq, _)| **seq <= g.prefix && !g.fenced.contains(seq))
+            .find_map(|(_, seg)| {
+                let mut row = 0;
+                seg.records
+                    .iter()
+                    .filter(|rec| !matches!(rec, LogRecord::Atime { .. }))
+                    .find_map(|rec| {
+                        let origin = seg.origins.get(row).copied();
+                        row += 1;
+                        if origin != Some((gen, idx)) {
+                            return None;
+                        }
+                        record_outcome(rec).map(|(rid, _)| rid)
+                    })
+            })
+    }
+
     /// When the segment carrying `rid`'s first outcome arrived in the
     /// bucket (`None`: no outcome of the rid is in the applied log).
     pub fn first_outcome_arrived(&self, rid: Rid) -> Option<tokio::time::Instant> {
@@ -2214,7 +2242,7 @@ fn carries_other(records: &[LogRecord], rid: Rid, want: Option<Code>) -> Option<
 }
 
 /// How an outcome in the log reads in a violation's text.
-fn describe_code(code: Option<Code>) -> String {
+pub(super) fn describe_code(code: Option<Code>) -> String {
     match code {
         None => "a completion".into(),
         Some(c) => format!("a refusal ({})", c.posix_name()),
@@ -2997,7 +3025,7 @@ fn epoch_group_unarchived(
 
 /// Whether any node's journal, backup tail (of any epoch a lease landed in)
 /// or member copy holds a transaction carrying `rid` as `want`.
-fn held_anywhere(o: &Oracles, rid: Rid, want: Option<Code>) -> bool {
+pub(super) fn held_anywhere(o: &Oracles, rid: Rid, want: Option<Code>) -> bool {
     let epochs: Vec<u64> = o.epoch_backups.lock().unwrap().keys().copied().collect();
     let stores: Vec<Arc<Meta>> = o.stores.lock().unwrap().values().cloned().collect();
     let carries = |txs: &[BackupTx]| txs.iter().any(|t| carries_as(&t.records, rid, want));

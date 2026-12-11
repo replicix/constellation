@@ -132,6 +132,7 @@ fn tells_outcome(o: &constellation_meta::MutateOutcome) -> Option<bool> {
         | M::Busy
         | M::Fenced { .. }
         | M::Stale { .. }
+        | M::AwaitingArchive { .. }
         | M::HolderUnreachable { .. } => None,
     }
 }

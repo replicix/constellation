@@ -1180,7 +1180,11 @@ impl BatchHost for EngineBatchHost {
     fn drain(&self, ino: Ino) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.ask("snapshot barrier", |reply| {
-                crate::sync::SyncRequest::Barrier { ino, reply }
+                crate::sync::SyncRequest::Barrier {
+                    ino,
+                    forwarded: false,
+                    reply,
+                }
             })
             .await?
             .map_err(|error| anyhow::anyhow!(error))
@@ -2342,6 +2346,43 @@ pub(crate) mod tests {
         host.handing_off.store(true, Ordering::SeqCst);
         assert!(!host.holds());
         assert!(host.admit().is_some());
+    }
+
+    /// E2 (ADR-87): a snapshot's drain is taken at the lease holder from its
+    /// journal; it does not wait for the writes other sequencers answered
+    /// this node for (`forwarded: false`).
+    #[tokio::test]
+    async fn e2_the_snapshot_drain_does_not_ask_for_forwarded_writes() {
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let host = Arc::new(EngineBatchHost {
+            node_id: 2,
+            lease: Arc::new(LeaseView::default()),
+            handing_off: Arc::new(AtomicBool::new(false)),
+            sync_tx,
+            store: Arc::new(InMemory::new()),
+            lease_mode: LeaseMode::Cas,
+            peers: constellation_net::Peers::disabled(),
+            next_req: AtomicU64::new(1),
+        });
+        let drain = {
+            let host = host.clone();
+            tokio::spawn(async move { host.drain(7).await })
+        };
+        let Some(crate::sync::SyncRequest::Barrier {
+            ino,
+            forwarded,
+            reply,
+        }) = sync_rx.recv().await
+        else {
+            panic!("the drain sent no barrier");
+        };
+        assert_eq!(ino, 7);
+        assert!(
+            !forwarded,
+            "a snapshot's barrier waits for forwarded writes"
+        );
+        reply.send(Ok(())).expect("the drain is waiting");
+        drain.await.unwrap().unwrap();
     }
 
     /// A forwarded batch reaching a holder that is handing off is
