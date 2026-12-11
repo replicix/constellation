@@ -3887,6 +3887,7 @@ impl Core {
             );
             results.push((e.ino, e.grant, r));
         }
+        self.lock_drop_crossed_waiters(now, from, sent.1, &results, out);
         self.lock_answer(now, from, PeerMsg::LockRenewed { req, results }, out);
         self.lock_flush_rotated_recalls(now, replica, out);
         self.lock_renew_authority(now, out);
@@ -3894,6 +3895,60 @@ impl Core {
 
     /// Renewals answered short of authority ask for more of it: a
     /// delegate's renewal of its delegation, the root's of its lease.
+    /// Q-LOCK-DUP-WAITER: a renewal that this owner honours proves `from`
+    /// holds the grant on each such inode as of `sent` (its own honour
+    /// reading). A request `from` parked here for that inode, in a mode the
+    /// grant covers and sent before then, crossed the grant on the wire: a
+    /// re-send of a request the grant already answered. Pushed later, its
+    /// grant reaches a node that no longer wants it, is not installed (the
+    /// ADR-89 rule), and is outwaited (`TTL + margin`, then the outwait's
+    /// barrier). It is dropped here. Liveness only: no grant, fence or
+    /// record changes, and a client of `from` that still needs the lock asks
+    /// again on its own retry (keeping its place, `waited_ms`); one parked in
+    /// a mode the grant does not cover (an upgrade), or sent after the
+    /// renewal, is kept.
+    fn lock_drop_crossed_waiters(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        sent: i64,
+        results: &[(Ino, GrantId, LockRenewResult)],
+        out: &mut Vec<Action>,
+    ) {
+        for (ino, _, r) in results {
+            let LockRenewResult::Ok { mode: held, .. } = r else {
+                continue;
+            };
+            let (ino, held) = (*ino, *held);
+            while let Some(i) = self.lk.waiters.iter().position(|w| {
+                w.node == from
+                    && w.ino == ino
+                    && w.op.is_none()
+                    && held.covers(w.mode)
+                    && w.sent.0 < sent
+            }) {
+                let w = self.lk.waiters.remove(i);
+                if let Some(t) = w.held_timer {
+                    self.cancel_timer(t, out);
+                }
+                if let Some(req) = w.req {
+                    let outcome = LockOutcome::Waiting {
+                        retry_ms: self.lock_resume_retry_ms(),
+                        grace: false,
+                    };
+                    self.lock_answer(now, from, PeerMsg::LockReply { req, outcome }, out);
+                }
+                self.stats.lock_crossed_waiters_dropped += 1;
+                tracing::debug!(
+                    node = self.cfg.node_id,
+                    from,
+                    ino,
+                    "dropped a parked lock request that crossed the grant it renews"
+                );
+            }
+        }
+    }
+
     fn lock_renew_authority(&mut self, now: Now, out: &mut Vec<Action>) {
         for gen in std::mem::take(&mut self.lk.deleg_renew_wanted) {
             self.deleg_renew_now(now, gen, out);

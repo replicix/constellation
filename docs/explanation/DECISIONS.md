@@ -9020,3 +9020,26 @@ another file's live token, not doubted, landing after that file's release;
 pre-existing, its own item): the wait keeps such an op in flight longer,
 up to the same bound, before its second send, so within that bound it
 widens the window that item describes; it does not add a new way in.
+
+**Amendment (Q-LOCK-DUP-WAITER, 2026-12-11)**: a re-send that crossed its
+grant is dropped at the holder's renewal. A requester re-sends a parked
+request on its retry timer; when the grant that answers the first send is
+on the wire at that moment (and is recalled for another waiter), the
+re-send parks behind that waiter. After the holder's release the owner
+pushed the re-send its own grant, which reached a node that no longer
+wanted it: not installed (the rule above), unreleased, outwaited (`TTL +
+margin`), and the outwait's barrier then held every other node until a cut
+past it (`capped_grants_hand_a_lock_over_within_a_round_trip`, seed 20 of
+its heavy delegated configuration on the ADR-88 tree: 7.5 s idle). Now a
+renewal the owner honours proves its node held the grant as of the
+renewal's send (the holder's own honour reading, the clock the parked
+requests carry): that node's requests parked on the inode, in a mode the
+grant covers (an exclusive grant covers both modes, a shared one only
+shared) and sent before that reading, are dropped, and a pending RPC among
+them is answered `Waiting`. Safety: liveness only. No grant, record, fence
+or barrier changes; a dropped request names no grant, so nothing executed
+under one is affected. A client of that node that still needs the lock is
+served by the held grant while it is honoured, and otherwise asks again on
+its own retry, keeping its place (`waited_ms`). A request the grant does not
+cover (an upgrade) or sent after the renewal is kept. Counted in
+`Stats::lock_crossed_waiters_dropped`.

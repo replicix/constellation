@@ -1262,6 +1262,16 @@ When a node asks for a grant that conflicts with grants held elsewhere:
    this). One that nothing conflicts with, but which the owner may not
    grant yet, waits (next section).
 
+A node's re-send can cross the grant that answers its first send (it
+retries on its timer while the grant is on the wire, and the grant is
+recalled for another waiter): the re-send would park, and after the
+node's release the owner would push it a grant the node no longer wants,
+left uninstalled and outwaited. When the node's renewal of the grant
+arrives, the owner drops that node's requests parked on the inode in a
+mode the grant covers and sent before the renewal (ADR-89's amendment,
+Q-LOCK-DUP-WAITER). This changes only who waits: a client that still
+needs the lock asks again and keeps its place.
+
 Each grace ends at a time the owner knows, and a timer at that time
 serves the parked waiters it held back (`grace_end_serves`): they used to
 be served only at their next re-send, up to `recall_hold_ms` plus a retry

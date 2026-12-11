@@ -2129,6 +2129,10 @@ pub struct Stats {
     /// Plan 30 §M14: remote waiters dropped after `4 × ttl` of silence
     /// (killed while parked; a live one re-sends every `ttl/2`).
     pub lock_waiters_dropped: u64,
+    /// Owner (Q-LOCK-DUP-WAITER): parked requests dropped because a
+    /// renewal proved their node held a grant covering them, sent after
+    /// them (a re-send that crossed the grant).
+    pub lock_crossed_waiters_dropped: u64,
     /// Owner: peers taken for unreachable (a recall undeliverable, or
     /// grants pushed to them unused twice in a row; `LockState::
     /// unreachable`), and waiters passed over meanwhile because only a
