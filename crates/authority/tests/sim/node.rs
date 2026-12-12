@@ -720,6 +720,8 @@ pub struct NodeEnv {
     pub partial_release_ends_stream: bool,
     /// See `SimConfig::abandon_skips_read_recall`.
     pub abandon_skips_read_recall: bool,
+    /// See `SimConfig::holder_reads_unbounded`.
+    pub holder_reads_unbounded: bool,
     /// See `SimConfig::roster_faults`.
     pub roster_faults: (u64, u64),
     /// See `SimConfig::plant_roster_shrink`.
@@ -1095,6 +1097,7 @@ impl NodeHandle {
         cfg.readopt_off = env.readopt_off;
         cfg.partial_release_ends_stream = env.partial_release_ends_stream;
         cfg.abandon_skips_read_recall = env.abandon_skips_read_recall;
+        cfg.holder_reads_unbounded = env.holder_reads_unbounded;
         cfg.roster_installs_partial = env.plant_roster_shrink;
         let mut cfg = driver_config(cfg);
         cfg.clock_id = clock.id();

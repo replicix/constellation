@@ -310,8 +310,13 @@ impl View {
             Some(constellation_authority::ReadAnswer::Position {
                 position,
                 delegated,
+                eio_on_timeout,
             }) => {
                 let waited = self.wait_for_op_at(keys, &position);
+                if position_wait_refused(&waited, eio_on_timeout) {
+                    deleg.count(|s| s.unserved += 1);
+                    return Err(Code::Io);
+                }
                 tracing::debug!(
                     target: "constellation::cto",
                     ino,
@@ -330,6 +335,10 @@ impl View {
                 tracing::debug!(target: "constellation::cto", ino, dir, name, "strict read: tailed S3");
                 deleg.count(|s| s.s3_tail += 1);
                 self.wait_for_op(keys)
+            }
+            Some(constellation_authority::ReadAnswer::Unserved) => {
+                deleg.count(|s| s.unserved += 1);
+                return Err(Code::Io);
             }
             Some(constellation_authority::ReadAnswer::Degraded) | None => {
                 deleg.count(|s| s.degraded += 1);
@@ -1074,6 +1083,15 @@ impl View {
 /// touched its keys after the read hold span) fails with `EIO`, one its caller
 /// interrupted while it waited for the row with `EINTR`; every other ending
 /// answers.
+/// Q-ABANDON-STALE-READ: a strict read the root answered with a position this
+/// replica did not reach inside the session wait ends `EIO`, not degraded,
+/// when the core said the keys are under a stream of this node's
+/// (`ReadAnswer::Position::eio_on_timeout`): its replica may hold rows the
+/// log voided, or miss what the root completed since.
+fn position_wait_refused(waited: &constellation_meta::SessionWait, eio_on_timeout: bool) -> bool {
+    eio_on_timeout && matches!(waited, constellation_meta::SessionWait::TimedOut(_))
+}
+
 pub(crate) fn served(waited: constellation_meta::SessionWait) -> Result<(), Code> {
     match waited {
         constellation_meta::SessionWait::Unserved(_) => Err(Code::Io),
@@ -1134,7 +1152,24 @@ impl View {
 
 #[cfg(test)]
 mod tests {
-    use super::jitter_fraction;
+    use super::{jitter_fraction, position_wait_refused};
+    use constellation_meta::SessionWait;
+    use std::time::Duration;
+
+    #[test]
+    fn a_position_wait_that_timed_out_is_refused_only_under_the_own_stream() {
+        let d = Duration::from_millis(1);
+        assert!(position_wait_refused(&SessionWait::TimedOut(d), true));
+        assert!(!position_wait_refused(&SessionWait::TimedOut(d), false));
+        for ok in [
+            SessionWait::Fast,
+            SessionWait::Covered,
+            SessionWait::Waited(d),
+            SessionWait::Disabled,
+        ] {
+            assert!(!position_wait_refused(&ok, true), "{ok:?}");
+        }
+    }
 
     #[test]
     fn jitter_fraction_stays_in_unit_range_and_varies() {

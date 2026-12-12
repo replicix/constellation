@@ -72,6 +72,7 @@
 //! blocks new grants on it until it has.
 
 use super::client::Phase as ClientPhase;
+use super::delegate::ReadRoute;
 use super::{Core, S3For, Timer};
 use crate::action::{Action, AnswerSource, ControlOk, ReadAnswer, S3Op};
 use crate::event::{PeerMsg, ReadAhead, ReadGrantMsg, ReadIndexOutcome, S3Result};
@@ -112,6 +113,12 @@ struct ReadReq {
     gen: u64,
     attempts: u32,
     redirected: bool,
+    /// Q-ABANDON-STALE-READ: the keys were under a non-stealable stream this
+    /// node holds when the read began: such a read that no answer reached
+    /// ends `EIO`, not degraded, even if the stream ended meanwhile.
+    own_stream: bool,
+    /// The read waited for a renewal of that stream (counted once).
+    parked: bool,
     deadline: TimerId,
 }
 
@@ -3669,6 +3676,7 @@ impl Core {
             Timer::ReadIndexDeadline(op),
             out,
         );
+        let own_stream = self.own_stream_refuses_stale(ino, name.as_deref(), replica);
         self.rd.reads.insert(
             op,
             ReadReq {
@@ -3682,6 +3690,8 @@ impl Core {
                 gen: 0,
                 attempts: 0,
                 redirected: false,
+                own_stream,
+                parked: false,
                 deadline,
             },
         );
@@ -3692,13 +3702,13 @@ impl Core {
         // Phase 2b (M8 under M11): a read under a delegated subtree asks
         // the delegate, not the holder; this node as that delegate reads
         // its own replica.
-        let owner = self
+        let route = self
             .rd
             .reads
             .get(&op)
-            .and_then(|r| self.deleg_read_owner(now, r.ino, r.name.as_deref(), replica));
-        match owner {
-            Some(n) if n == self.cfg.node_id => {
+            .map(|r| self.deleg_read_route(now, r.ino, r.name.as_deref(), replica));
+        match route {
+            Some(ReadRoute::Own { .. }) => {
                 if let Some(r) = self.rd.reads.remove(&op) {
                     self.cancel_timer(r.deadline, out);
                 }
@@ -3706,11 +3716,40 @@ impl Core {
                 self.read_answer(op, ReadAnswer::Holder, out);
                 return;
             }
-            Some(n) => {
-                self.send_read_index(now, op, n, replica, out);
+            // A reader that applied the root's abandon of the stream asks
+            // the root, not the holder the ended stream's table entry names.
+            Some(ReadRoute::Peer { node, gen })
+                if self.cfg.holder_reads_unbounded
+                    || !replica
+                        .read_delegations()
+                        .is_voided_epoch(super::DELEG_READ_EPOCH_BASE + gen) =>
+            {
+                self.send_read_index(now, op, node, replica, out);
                 return;
             }
-            None => {}
+            // This node's own stream, past its read window: no replica
+            // answers until a renewal is granted. The stream's own renewals
+            // (every half ttl, resent after a timeout) are what the read
+            // waits for; it looks again shortly (level-triggered, by the
+            // retry timer): a granted renewal answers it from the replica,
+            // the stream's end sends it to the root, and the read's own
+            // deadline ends it `EIO`. A renewal asked for by the read itself
+            // would move the stream's renewal timer and so the schedule of
+            // every other op of the holder. Where this node holds the lease
+            // the stream is the root's own and takes the root's ordinary
+            // route.
+            Some(ReadRoute::OwnUnfresh { .. }) if !self.lease.usable(now, &self.cfg) => {
+                if let Some(r) = self.rd.reads.get_mut(&op) {
+                    if !r.parked {
+                        r.parked = true;
+                        self.stats.deleg_own_reads_parked += 1;
+                    }
+                }
+                self.read_retry(now, op, out);
+                return;
+            }
+            Some(ReadRoute::Peer { .. } | ReadRoute::OwnUnfresh { .. } | ReadRoute::Root)
+            | None => {}
         }
         match self.lease.cached_holder.filter(|h| *h != self.cfg.node_id) {
             Some(holder) => self.send_read_index(now, op, holder, replica, out),
@@ -3848,6 +3887,18 @@ impl Core {
                     return;
                 };
                 self.cancel_timer(r.deadline, out);
+                // A read of keys under this node's own stream (live or ended
+                // with its rows still here) the replica may not reach the
+                // position of: the engine ends it `EIO` then, not degraded,
+                // and no read delegation is installed that a later read would
+                // serve from the same replica.
+                let eio_on_timeout = r.own_stream
+                    || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica);
+                let (grant, ahead) = if eio_on_timeout {
+                    (None, None)
+                } else {
+                    (grant, ahead)
+                };
                 let mut delegated = false;
                 if let Some(g) = grant {
                     let margin = self.cfg.expiry_margin_ms as i64;
@@ -3895,6 +3946,7 @@ impl Core {
                     ReadAnswer::Position {
                         position,
                         delegated,
+                        eio_on_timeout,
                     },
                     out,
                 );
@@ -3917,7 +3969,17 @@ impl Core {
                     }
                     self.send_read_index(now, op, holder, replica, out);
                 } else {
-                    self.lease.cached_holder = None;
+                    // The root names this node the holder of a non-stealable
+                    // stream this node cannot serve (stopped here, or its
+                    // renewals refused during an abandon): the root answered,
+                    // it is still the one to ask, and a node whose S3 is out
+                    // could not find it again.
+                    let named_me = holder == self.cfg.node_id
+                        && !self.cfg.holder_reads_unbounded
+                        && self.dl.mine.get(&gen).is_some_and(|d| d.non_stealable);
+                    if !named_me {
+                        self.lease.cached_holder = None;
+                    }
                     self.read_retry(now, op, out);
                 }
             }
@@ -4026,6 +4088,23 @@ impl Core {
             self.rd.by_req.remove(&req);
         }
         replica.read_delegations().renewal_done(r.ino);
+        // The keys are under a non-stealable stream this node holds (or held
+        // when the read began) and no answer reached the read (its read window
+        // ran out, its renewals are refused during an abandon, or the root and
+        // S3 are out of reach): the read ends `EIO`, never degraded. The
+        // replica it would read may be older than what the root has completed,
+        // or hold rows the log voided.
+        if r.own_stream || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica) {
+            self.stats.read_index_unserved += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                ino = r.ino,
+                "strict read under this node's own non-stealable stream: its read window has run out and \
+                 no renewal or root answer came within the budget; refused (EIO), not read from the replica"
+            );
+            self.read_answer(op, ReadAnswer::Unserved, out);
+            return;
+        }
         self.stats.read_index_degraded += 1;
         tracing::debug!(
             node = self.cfg.node_id,

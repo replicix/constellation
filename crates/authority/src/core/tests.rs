@@ -422,6 +422,41 @@ impl Harness {
         self.now = self.now.plus(ms);
     }
 
+    /// Q-ABANDON-STALE-READ: the root answered a renewal of `gen`, sent now,
+    /// with a grant of the delegation ttl: the renewal record and the read
+    /// window `deleg_granted` sets for it.
+    fn renewed_for_test(&mut self, gen: u64) {
+        let honour = self.honour();
+        let until = honour.plus(
+            self.core
+                .cfg
+                .delegation_ttl_ms
+                .saturating_sub(self.core.cfg.expiry_margin_ms),
+        );
+        let d = self
+            .core
+            .dl
+            .mine
+            .get_mut(&gen)
+            .expect("the holder's stream");
+        d.answered_sent = honour;
+        d.read_until = until;
+    }
+
+    /// Q-ABANDON-STALE-READ: the clock moves to the end of the holder's
+    /// last renewal's window, which an abandon of `gen` waits for.
+    fn advance_to_abandon_floor(&mut self, gen: u64) {
+        let floor = self
+            .core
+            .dw
+            .renewed_until(gen)
+            .expect("the generation's window");
+        let left = floor.0 - self.clk().wait.0;
+        if left > 0 {
+            self.advance(left as u64);
+        }
+    }
+
     /// What the driver does with the release-record writes in `out` (a
     /// step of the core that the test called directly, not through
     /// [`Self::step`]): each lands at once and its event follows, the
@@ -88512,6 +88547,7 @@ mod step4_sticky {
     #[test]
     fn an_abandon_with_a_live_read_grant_waits() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
+        h.advance_to_abandon_floor(gen);
         let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
         assert_eq!(voids.len(), 1, "{out:?}");
@@ -88564,6 +88600,7 @@ mod step4_sticky {
         );
         // The negative control: the code without the read recall.
         let (mut h, gen) = root_with_a_silent_sticky_holder();
+        h.advance_to_abandon_floor(gen);
         h.core.cfg.abandon_skips_read_recall = true;
         let out = abandon_node(&mut h, 910, 3, None, true);
         assert!(void_reqs(&out).is_empty(), "{out:?}");
@@ -88658,6 +88695,7 @@ mod step4_sticky {
         let started = abandon_node(&mut h, 911, 3, None, true);
         // It starts, and waits for the readers' answers.
         assert!(answer_of(&started, 911).is_none(), "{started:?}");
+        h.advance_to_abandon_floor(gen);
         let mut out = Vec::new();
         for (from, req, _) in void_reqs(&started) {
             out = h.step(Event::Peer {
@@ -89029,6 +89067,7 @@ mod step4_sticky {
     #[test]
     fn an_abandon_waits_out_a_root_that_is_not_usable_for_a_moment() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
+        h.advance_to_abandon_floor(gen);
         // The root is fenced when the reader's answer comes.
         let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
@@ -89109,6 +89148,7 @@ mod step4_sticky {
     #[test]
     fn a_repeated_abandon_takes_over_the_wait() {
         let (mut h, gen) = root_with_a_silent_sticky_holder();
+        h.advance_to_abandon_floor(gen);
         let out = abandon_node(&mut h, 910, 3, None, true);
         let voids = void_reqs(&out);
         assert!(answer_of(&out, 910).is_none());
@@ -89252,6 +89292,7 @@ mod step4_sticky {
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         assert!(h.core.dl.mine.contains_key(&7));
+        h.renewed_for_test(7);
         let ask = |h: &mut Harness| h.deleg_read_index(h.clk(), 2, dirs[0], Some("x"));
         assert!(ask(&mut h).is_some(), "served before the end");
         Replica::void_stream(&h.meta, 7, 0);
@@ -89274,7 +89315,7 @@ mod step4_sticky {
         h.advance(10);
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        h.renewed_for_test(7);
         // (`None`: not served by this stream at all, which grants nothing.)
         let ask = |h: &mut Harness, dir| match h.deleg_read_index(h.clk(), 2, dir, Some("x")) {
             Some(crate::event::ReadIndexOutcome::Ok { grant, .. }) => grant,
@@ -89318,6 +89359,7 @@ mod step4_sticky {
         h.advance(10);
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        h.renewed_for_test(7);
         assert!(
             h.deleg_read_index(h.clk(), 2, dirs[0], Some("x")).is_some(),
             "served before the release"
@@ -89352,7 +89394,7 @@ mod step4_sticky {
         h.advance(10);
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        h.renewed_for_test(7);
         let ask =
             |h: &mut Harness, from| match h.deleg_read_index(h.clk(), from, dirs[0], Some("x")) {
                 Some(crate::event::ReadIndexOutcome::Ok { grant, .. }) => grant,
@@ -89389,13 +89431,16 @@ mod step4_sticky {
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         assert!(h.core.dl.mine[&7].non_stealable);
+        // (`None`: no index either, an unrenewed holder has no read window:
+        // Q-ABANDON-STALE-READ.)
         let grant = |h: &mut Harness| match h.deleg_read_index(h.clk(), 2, dirs[0], Some("x")) {
             Some(crate::event::ReadIndexOutcome::Ok { grant, .. }) => grant,
+            None => None,
             other => panic!("{other:?}"),
         };
         assert!(grant(&mut h).is_none(), "granted before a renewal");
         // The root granted a renewal sent after the install.
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        h.renewed_for_test(7);
         assert!(grant(&mut h).is_some(), "no grant after a renewal");
     }
 }
@@ -89991,7 +90036,7 @@ mod step5_sticky_release {
     fn a_holder_grants_no_read_delegation_under_a_cut() {
         let (mut h, dirs) = sticky_holder(&["a", "b"]);
         h.core.cfg.read_delegations = true;
-        h.core.dl.mine.get_mut(&7).unwrap().answered_sent = h.clk().honour;
+        h.renewed_for_test(7);
         let until = h.clk().wait.plus(5_000);
         h.meta.read_delegations().grant(3, dirs[0], until);
         release(&mut h, 50, vec![dirs[0]], false);
@@ -93515,6 +93560,7 @@ mod step5_sticky_release {
         let mut granted = 0;
         for _ in 0..120 {
             h.advance(500);
+            h.renewed_for_test(7);
             let now = h.clk();
             let g = deleg_grant_of(h.deleg_read_index(now, 2, dirs[0], None))
                 .expect("a read of a warm lane was not granted");
@@ -93564,6 +93610,7 @@ mod step5_sticky_release {
         let until = r.core.dl.mine[&7].restart_q.as_ref().unwrap().until;
         r.advance(until.since(r.clk().wait) as u64);
         r.step(Event::Timer { id });
+        r.renewed_for_test(7);
         let now = r.clk();
         let outcome = r.deleg_read_index(now, 2, dirs[0], None);
         assert!(
@@ -106907,7 +106954,7 @@ mod step8_handover_root {
             unreachable!()
         };
         constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
-        h.core.dl.mine.get_mut(&gen).unwrap().answered_sent = h.clk().honour;
+        h.renewed_for_test(gen);
         let ask = |h: &mut Harness, req| {
             let out = h.step(Event::Peer {
                 from: 3,

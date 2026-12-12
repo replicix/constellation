@@ -69,6 +69,11 @@ pub struct EndOfRun<'a> {
     /// the bound on an op's end after it), and the settle window alone.
     pub abandoned_at: &'a BTreeMap<u64, u64>,
     pub abandon_bound_ms: u64,
+    /// ADR-90: how much longer the end of a non-stealable stream may wait (the
+    /// holder's last read window: the reclaim horizon and a takeover's slack),
+    /// and which of the abandoned generations were non-stealable.
+    pub abandon_read_window_ms: u64,
+    pub abandoned_non_stealable: &'a BTreeSet<u64>,
     /// The shortest run of a reachable root that must hold a probe: two sends,
     /// each of which may wait out a forward timeout and its back-off, and the
     /// round trips.
@@ -429,6 +434,8 @@ impl Ledger {
             converged,
             abandoned_at,
             abandon_bound_ms,
+            abandon_read_window_ms,
+            abandoned_non_stealable,
             abandon_run_floor_ms,
             alive,
             linked,
@@ -638,12 +645,18 @@ impl Ledger {
                     continue;
                 };
                 let from = from.max(root_from);
-                if end > from + abandon_bound_ms {
+                let bound = abandon_bound_ms
+                    + if abandoned_non_stealable.contains(&gen) {
+                        abandon_read_window_ms
+                    } else {
+                        0
+                    };
+                if end > from + bound {
                     f.abandon_waits.push(format!(
                         "abandon_ends_waits: node {node}'s op {rid:?} heard AwaitingArchive of \
                          generation {gen} (first at t={first_ms} ms), the operator abandoned it at \
                          t={abandoned} ms, and its wait ended at t={end} ms: {} ms after \
-                         max(first wait, abandon), more than a settle window plus F ({abandon_bound_ms} ms)",
+                         max(first wait, abandon), more than a settle window plus F (plus a non-stealable stream's read window) ({bound} ms)",
                         end - from
                     ));
                 }

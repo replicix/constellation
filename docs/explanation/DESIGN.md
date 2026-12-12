@@ -1628,6 +1628,19 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   the cut heals, the operator abandons the generation, or the root has been
   silent for a settle window ([ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)). A write is not freed by a FUSE
   interrupt meanwhile.
+- **Designee cut from the root → its strict reads wait for a renewal.** A
+  designee's writes are honoured without a time bound, but its strict reads
+  (`--cto strict`) are served from its own replica only inside the window of
+  the last renewal the root granted, `sent + ttl - m` on its own clock, the
+  bound of a stealable delegate. The root's `repair abandon` ends the stream
+  only after that window ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window)):
+  an abandoned designee that never saw the log's end therefore serves no read
+  that the root's later answers can contradict. Past the window its reads
+  wait for a renewal and then fail with `EIO`; they are never answered
+  degraded. Under `--cto strict` every path step is a strict lookup, so an
+  offline designee past its window also fails `open`, `create` and `mkdir`
+  by path under its subtree with `EIO`; only files it already has open still
+  write.
 - **Designee cut from the root → peers' writes run inside their requesters'
   budgets.** A non-stealable holder is honoured whatever the root says, so one
   that stalled (a suspend, a backlog) or read a forward held in the network

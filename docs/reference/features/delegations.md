@@ -1233,8 +1233,12 @@ it by rid (its own retry; nothing is replayed by a server).
   granted (plan 46 Q5, C11: no read is served under a stream's grant after
   its end): it tells every other node to drop them and ends the stream once
   they answered, or `read_delegation_ttl_ms` plus the expiry margin after the
-  command (6 s at the defaults), so the command answers after that at the
-  latest. The wait rests on the holder granting nothing after the command:
+  command (6 s at the defaults), and not before the end of the window of the
+  holder's last renewal (its strict reads are served from its own replica only
+  inside that window, [ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window):
+  at most `delegation_ttl_ms` after the stream's last renewal, plus the
+  takeover slack after a fast takeover), so the command answers after that at
+  the latest. The wait rests on the holder granting nothing after the command:
   the root refuses the stream's renewals meanwhile (a holder that comes back
   stops), and a returned sticky or designated holder grants no read
   delegation until the root has granted a renewal sent after its install.
@@ -1244,8 +1248,14 @@ it by rid (its own retry; nothing is replayed by a server).
   the cursor, are lost to the log; a holder that comes back replays them by
   rid, and the ones the log refuses (the name is someone else's now) become
   `.constellation-conflict/` copies. With `--force`, a holder that is alive
-  but cut off from the root may still answer readers that did not get the
-  request: confirm that it is down.
+  but cut off from the root may still answer its own strict reads (`--cto
+  strict`) until the end of its last renewal's window, which the command
+  waits for; after that they fail with `EIO` (`cto.unserved`) until the log's
+  end reaches it. It may still answer readers that did not get the void request
+  inside that window: confirm that it is down. Under `--cto strict` every path
+  step is a strict lookup, so a holder past its window also fails `open`,
+  `create` and `mkdir` by path under its subtree with `EIO`; only files it
+  already has open still write.
 - **A backup that says it holds nothing**: it is sealed, and the generation
   ends at the root's cursor, because with write-all a member that holds
   nothing proves nothing was acknowledged through the group. The exceptions

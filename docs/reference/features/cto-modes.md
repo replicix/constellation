@@ -46,7 +46,10 @@ with `--cto`.
 - **Recall**: the sequencer asking a delegation's holder to drop it
   before a mutation of that inode is acknowledged.
 - **Degraded read**: a read that gave up waiting and answered from the
-  local replica. It is counted, never an error.
+  local replica. It is counted, never an error. The one exception is a
+  strict read at the holder of a sticky or designated stream whose read
+  window has run out, which ends `EIO` instead (see
+  [Strict reads: ReadIndex](#strict-reads-readindex)).
 
 ## Modes
 
@@ -202,7 +205,24 @@ In strict mode, a node that is not the sequencer asks before it reads:
    wait).
 2. If it holds a valid read delegation on the inode, it reads locally,
    waiting only for the position the delegation came with.
-3. Otherwise it sends `ReadIndex { ino, dir, name }` to the sequencer
+3. If the inode is under a sticky or designated stream this node holds
+   (see [Delegations](delegations.md)) and this node is not the sequencer,
+   it reads its own replica only inside the window of the last renewal the
+   sequencer granted the stream: the renewal's send time plus its ttl,
+   less the expiry margin. The stream's writes are honoured without that
+   bound; its reads are not. Past the window the read waits for the
+   stream's next renewal (they go out every half ttl). A granted renewal answers the read
+   from the replica; the stream's end (the operator's abandon, once the
+   log carries it) sends the read to the sequencer. A read that gets
+   neither within `CONSTELLATION_READ_INDEX_BUDGET_MS` (2 s) fails with
+   `EIO`. It is never answered degraded: the replica of a holder the
+   sequencer may have abandoned can lack what the sequencer completed for
+   another node, and can hold rows the log voided. For the same reason a
+   read under such a stream that the sequencer answered with a position, or
+   that began after the stream's end reached this node, ends `EIO` too if the
+   replica does not reach the position in the session wait. The failures are
+   counted in `cto.unserved`.
+4. Otherwise it sends `ReadIndex { ino, dir, name }` to the sequencer
    and waits for the answer:
    - a **position**: wait until the replica reaches it, then read;
    - **tailed**: there is no live sequencer or no P2P path; the node
@@ -437,6 +457,17 @@ the margin (6 s at the defaults).
   `ls` after a refusal waits even when speculation covers the entry.
 - A degraded strict read can take the ReadIndex budget plus a session
   wait.
+- Under `--cto strict`, a node that holds a sticky or designated stream and
+  cannot reach its root for longer than the stream's last renewal's window
+  (the root's ttl less the margin, renewed every half ttl) can no longer
+  open, look up or list under the subtree: each such call waits the budget
+  and fails with `EIO`, until the root answers a renewal again. Under
+  `strict` every path step is a strict lookup, so the node also cannot
+  `open`, `create` or `mkdir` by path under the subtree (and cannot open an
+  existing file for write by path): only files already open still write. An
+  offline designee under `strict` behaves so; under `bounded` it reads its
+  replica and writes as before. The same refusal applies to the node's own
+  root stream when it has no usable lease.
 - `--write-mode back` on the writer: its `close()` returns before the
   file's chunks are in S3, and no node but the writer (and, waiting for
   them, the sequencer) can read them until they are. A strict `open`
@@ -472,7 +503,7 @@ The log-stream tuning knobs are in
   histogram), `wait_ms_total`, `raised`;
 - `cto`, reader side: `strict`, `grants_enabled`, `strict_reads`,
   `holder_local`, `delegation_local`, `read_index`, `s3_tail`,
-  `degraded`, `read_index_ms`, `renewals`, `delegations_installed`,
+  `degraded`, `unserved`, `read_index_ms`, `renewals`, `delegations_installed`,
   `delegations_raced`, `delegations_held`, `recalled`;
 - `cto`, sequencer side: `read_index_served`, `read_index_refused`,
   `grants`, `live_grants`, `recalls_sent`, `recalls_acked`,
@@ -511,6 +542,17 @@ delegation's TTL plus the margin.
 The sequencer did not answer within the budget: it is overloaded,
 unreachable, or in a takeover gate. Degraded reads are bounded-mode
 reads.
+
+### `cto.unserved` rises, strict reads fail with `EIO`
+
+This node holds a sticky or designated stream and its root has not
+granted it a renewal for longer than the renewal's window (the root is
+unreachable, down, in a takeover, or the operator is abandoning the
+stream). Reads under the stream's subtree fail rather than answer from a
+replica that may be older than what the root completed. They resume when
+a renewal is granted, or when the root ends the stream and the node's
+reads go to the root. Check the link to the root and `constellation
+status`'s `delegation` section.
 
 ## FAQ
 

@@ -269,6 +269,13 @@ pub struct Config {
     /// `abandon_skips_read_recall`). The sim's `no_read_under_an_abandoned_stream`
     /// (and close-to-open) must then fail the run.
     pub abandon_skips_read_recall: bool,
+    /// Test only, the sim's negative control (Q-ABANDON-STALE-READ, ADR-90):
+    /// a non-stealable holder reads its replica whatever its last renewal's
+    /// window says, grants reads past it, and the abandon does not wait for
+    /// it: the code before the fix. The controls of the oracles that its
+    /// bound makes unreachable, and the seeds pinned before it moved every
+    /// sticky schedule, run with it.
+    pub holder_reads_unbounded: bool,
     /// Test only, the sim's negative control (ADR-50, the model's
     /// `roster_partial_shrinks`): a registry read that could not be
     /// completed replaces the roster like a complete one, so a record that
@@ -845,6 +852,7 @@ impl Config {
             inbox_ignores_touched: false,
             readopt_off: false,
             abandon_skips_read_recall: false,
+            holder_reads_unbounded: false,
             roster_installs_partial: false,
             ttl_ms,
             expiry_margin_ms: 1_000,
@@ -1284,6 +1292,14 @@ pub struct Stats {
     pub read_index_answered: u64,
     pub read_index_degraded: u64,
     pub read_index_tailed: u64,
+    /// Q-ABANDON-STALE-READ, reader at a non-stealable holder past its read
+    /// window: own strict reads parked for a renewal (once per read), and
+    /// those that ended `EIO` (`ReadAnswer::Unserved`) because none came in
+    /// the read's budget; peers' ReadIndex asks refused the holder's index
+    /// for the same reason.
+    pub deleg_own_reads_parked: u64,
+    pub read_index_unserved: u64,
+    pub deleg_read_index_unfresh: u64,
     // ---- M11: delegated sub-sequencers ----
     /// Delegate: ops executed here under a delegation, forwarded to a
     /// delegate, parked for `deps` / an unrenewed grant, and answered

@@ -135,7 +135,9 @@ fn doubtfence_d7b_438_reversed_order() {
         "the client hears EXDEV: {out:?}"
     );
     // The designation ends (the operator abandons the dark holder's stream;
-    // the readers it voids acknowledge).
+    // the readers it voids acknowledge) once the holder's last read window is
+    // over (Q-ABANDON-STALE-READ).
+    h.advance_to_abandon_floor(gen);
     let out = h.step(Event::Control {
         op: OpId(901),
         req: Control::Abandon {

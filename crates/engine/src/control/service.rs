@@ -683,6 +683,7 @@ impl EngineControl {
                     read_index: c.read_index,
                     s3_tail: c.s3_tail,
                     degraded: c.degraded,
+                    unserved: c.unserved,
                     read_index_ms_total: c.read_index_ms_total,
                     read_index_ms: c.read_index_ms.to_vec(),
                     renewals: c.renewals,

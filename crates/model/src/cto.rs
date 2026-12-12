@@ -76,6 +76,7 @@
 //! |---|---|
 //! | `ReadLocal` (bounded) | `engine/src/view/ops.rs` `lookup`/`open`/`readdir` → `View::strict_read`, bounded arm: M6's `session_wait` only |
 //! | `ReadLocal` (strict, the usable holder) | `strict_read` → `LeaseView::reads_locally` and `!Meta::read_delegated` (a key a live delegation owns goes to the core, which routes it to the delegate: `Core::deleg_read_owner`) |
+//! | `ReadLocal` (strict, the holder of a sticky or designated stream) | `Core::read_route` → `Core::deleg_read_route`: the own replica only while `now < DelegateState::read_until` (`sent + ttl − margin` of the last granted renewal, the stealable delegate's end), else the read waits for a renewal and ends `EIO` (`ReadAnswer::Unserved`). The root's `repair abandon` journals the end only after `Window::renewed_until` (`Core::abandon_floor`), which is later than every `read_until` of this or an earlier tenure |
 //! | `ReadLocal` (strict, no live holder) | `Core::on_read_holder_learned` (lease claimable) → `read_tail` → `JobReq::TailToHead` → `ReadAnswer::Tailed` |
 //! | `ReadUnderDelegation` / `FinishRead` | `strict_read` → `ReadDelegations::valid` → `Meta::session_wait_at(keys, grant position)` |
 //! | `SendReadIndex` / `ReadIndexTimeout` | `strict_read` → `SyncRequest::ReadIndex` → `Control::ReadIndex` → `Core::on_read_index_control` → `PeerMsg::ReadIndex`; `Timer::ReadIndexTimeout` / `ReadIndexDeadline` |

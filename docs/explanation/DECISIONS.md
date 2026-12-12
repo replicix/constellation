@@ -9497,7 +9497,8 @@ were done were lost with it. Then:
   (close-to-open). The hazard is on main and ackfix does not change it; the
   simulation pins it as an expected failure (sticky-holder-abandoned-s3less,
   seed 498, slow lease reads). It goes to the freshreads item: such a holder
-  waits instead of serving the read.
+  waits instead of serving the read. Closed by
+  [ADR-90](#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window).
 - The first renewal window after a cut: an op sent to the holder inside it
   runs there, the holder parks the answer without telling the requester, and
   the requester can end in doubt by ADR-77's silence, so the row can land after
@@ -9621,3 +9622,129 @@ See: `crates/authority/src/core/delegate.rs` (`answer_from_own_root_row`),
 `crates/authority/src/core/client.rs` (`own_completed_answer`),
 `crates/authority/src/core/backup.rs` (`root_row_hold`),
 `crates/authority/src/core/replay.rs` (the drain's forget).
+
+## ADR-90: A non-stealable holder reads only inside its last renewal's window
+
+**Context**: (closes the first "Not closed" bullet of
+[ADR-87](#adr-87-under-ackslocal-another-nodes-write-is-acknowledged-only-once-it-is-in-the-bucket-or-on-a-group))
+the holder of a sticky or designated stream honours it whatever
+the root says (DESIGN 5.2: a designee writes while isolated), so
+`DelegateState::until` is unbounded and no timer lapses it. Its own strict
+reads (`--cto strict`) were answered from its replica under that same grant.
+`repair abandon --force` is the first end of such a stream with no holder to
+agree to it: the root recalls the read grants the holder made to readers,
+refuses the stream's renewals and journals the end. A holder cut off from the
+root and from the log never learns of the end, and went on answering its own
+node's reads from a replica that missed what the root completed for a peer
+afterwards (close-to-open; `an_abandoned_holder_serves_no_strict_read_past_its_last_renewal`,
+10 of the first 150 seeds of the dense `sticky-holder-abandoned-s3less`
+cell). No earlier decision chose that the holder's own read path skips the
+log's end (`void_cut`): it was an omission, and `void_cut` alone would not
+close it, since a holder cut from the log never applies it.
+
+**Decision**:
+1. A holder's strict reads are honoured only while its honour clock is below
+   `read_until`, the end a stealable delegate's `until` has: `sent + ttl - m`
+   of the latest renewal the root granted (0 at the install and at a restart;
+   raised by every granted answer, in time, late, or off the core). `until`
+   stays unbounded for the stream's writes. The argument that a stealable
+   delegate stops before the root's window `receipt + ttl + extra` is reused;
+   no constant or knob is added. A holder that is the lease holder reads its
+   own stream as the root reads (usable lease, not fenced, fresh liveness).
+2. Past the window the read waits for the stream's next renewal (the read asks
+   for none: that would move the renewal timer, and with it the schedule of the
+   holder's other ops). A granted renewal answers it from the replica. A stopped
+   stream, a table that dropped it, or the log's end (`void_cut`) sends it to
+   the root. The read's own ReadIndex deadline ends it with `EIO`, never
+   degraded (see the user's decision below). The same holds for every read of
+   keys under a stream of this node's that the log has ended while the node
+   still holds the stream's rows (the strand has not run; the table already
+   resolves the keys to the root): it ends `EIO` at its deadline, and the
+   root's position answer to it carries `eio_on_timeout`: the engine ends the
+   read `EIO` when its wait for the position times out (the replica, cut from
+   the log, may never reach it), not degraded. No read delegation is installed
+   from such an answer. A read of the same keys after the strand is an ordinary
+   reader's.
+3. A peer's ReadIndex at a holder past its window gets no position and no
+   grant: the holder answers as a lapsed stealable delegate does, with the
+   root as the holder (`NotHolder`), which answers fresh once it ends the
+   stream. Not `Busy`: a peer whose table still names the holder would retry it
+   until its deadline and read degraded. A read grant the holder makes is
+   capped by `read_until`, so none outlives the root's window. A reader that
+   applied the abandon's void for a stream asks the root, not that stream's
+   holder.
+4. The root's abandon closes the stream's window slot (the answerer off the
+   core extends nothing) and journals the end only once its wait clock reaches
+   the window table's `renewed_until` for the stream: the end of the latest
+   window any renewal of this or an earlier tenure gave (it is seeded at an
+   inheritance with the reclaim horizon and the takeover slack, and only
+   raised). Not `until`, which seals and prev-root clears assign. The readers'
+   void wait and its deadline run as before; the end waits for the later.
+
+**User decision (2026-12-12)**: with `--cto strict`, a holder past its read
+window that cannot reach its root answers strict reads with `EIO`, never
+`Degraded`. A degraded strict read is answered from the replica with no error
+(`cto.degraded` rises only), which is the contract for an ordinary reader cut
+from the sequencer, but a holder's replica can also hold rows the log voided,
+so a degraded read there could show state that never existed in the log. No
+stale data is served on this path (user decision of 2026-12-13: a strict read
+at a holder that can show stale or voided state answers `EIO`, never stale
+data). The cost is availability: an offline designee under `strict` can read
+nothing under its subtree past the window, and since under `--cto strict`
+every path step is a strict `lookup` (the entry TTL is 0), it also cannot
+`open`, `create` or `mkdir` by path under it, nor open an existing file for
+write by path; only files already open still write. `bounded` mounts are
+unaffected. The root's own stream is read by the same rule when its node has no
+usable lease (a fenced or unusable lease: the safe direction): its reads end
+`EIO` as the holder's do, and a peer's ReadIndex at it is the root's.
+
+**Rejected**:
+- Answering degraded at the deadline (relabels the stale read: the oracles
+  exempt degraded reads).
+- `Busy` for a peer's ask at an unfresh holder (a fresh read becomes degraded
+  at the peer).
+- Ending the abandon at the root's own clock `until`: a seal or a prev-root
+  clear lowers it below the window of a renewal granted just before.
+
+**Consequences**: steady state costs one comparison on the route. A holder cut
+from its root, or a root failover longer than half a ttl less the margin past
+the last answer, fails its strict reads under the subtree after the ReadIndex
+budget (2 s) each, until a renewal is granted. The first own strict read after
+an install or a restart waits one renewal round trip. `repair abandon` of a
+stream renewed within the last `d + m` waits out the window (the control
+command is answered at the end; the CLI call waits for it, bounded by the
+window, and a repeated command for the same streams takes over the wait: the
+earlier command is answered with an error, "taken over by a repeated command for
+the same streams", and the repeat gets the answer; a command that names only part
+of a waiting stream set is refused, "an abandon of generation G is already
+waiting for its read delegations").
+If the root is deposed or fails over during the wait, the command is answered
+with an error ("this node is no longer the root; run the command again on the
+root") when the abandon's timer next fires, at the latest at the end of the
+window (the reclaim horizon plus a takeover's slack); a crashed root drops the
+CLI's connection, which errors.
+
+**Oracle bound (user decision of 2026-12-13)**: the simulation's
+`abandon_ends_waits` bound (one settle window plus the classifier's root floor
+`F`, counted from the abandon) is extended, for an abandoned NON-STEALABLE
+(sticky or designated) generation only, by the holder's read window: the
+reclaim horizon `d + m` plus the takeover slack `backup_takeover_ms` (the most
+`inherit_slack_ms` can be; the fallback floor of a stream with no window slot,
+`now + d + m + slack`, is within it), since the end now waits for it. A placed
+or manual generation keeps the old bound. Latency only: no integrity oracle is
+relaxed. The negative control `holder_reads_unbounded` keeps the old bound.
+`holder_reads_unbounded` is a test knob (`Config` is not deserialized: the
+production driver does not read it) that restores the bug in every read path:
+a core test asserts that no source outside the core mentions it.
+
+**Verification**: `crates/authority/src/core/abread_tests.rs`; the simulation's
+`an_abandoned_holder_serves_no_strict_read_past_its_last_renewal` (ten seeds of
+the dense cell, with the count of reads refused and none answered degraded at
+the holder), `an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded`
+and seed 498; the sweep of the sticky and designated cells, fix against the
+parent. Not covered: lock grants a cut-off non-stealable holder keeps making
+under `until` (the same window could cap them: a separate item).
+
+See: `crates/authority/src/core/delegate.rs` (`deleg_read_route`,
+`own_read_fresh`, `abandon_floor`), `crates/authority/src/core/readindex.rs`
+(`read_route`, `on_read_index_deadline`), `crates/model/src/cto.rs`.

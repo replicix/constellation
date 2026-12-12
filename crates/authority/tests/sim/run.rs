@@ -834,6 +834,11 @@ pub struct SimConfig {
     /// configuration; `no_read_under_an_abandoned_stream` must then fail the
     /// run.
     pub abandon_skips_read_recall: bool,
+    /// Negative control (`Config::holder_reads_unbounded`): the code before
+    /// ADR-90, a non-stealable holder's reads and the abandon's end are not
+    /// bounded by its last renewal's window. `AUTHORITY_SIM_HOLDER_READS_UNBOUNDED=1`
+    /// sets it on every configuration.
+    pub holder_reads_unbounded: bool,
     /// ADR-50: the registry reads the driver hands a core go wrong, in
     /// percent per read: `(partial, late)`. A partial read drops one member
     /// and says it is incomplete (a record that vanished or did not parse);
@@ -1609,6 +1614,8 @@ impl Default for SimConfig {
             joiner_client: None,
             abandon_skips_read_recall: std::env::var_os("AUTHORITY_SIM_ABANDON_SKIPS_READ_RECALL")
                 .is_some_and(|v| v == "1"),
+            holder_reads_unbounded: std::env::var_os("AUTHORITY_SIM_HOLDER_READS_UNBOUNDED")
+                .is_some_and(|v| v == "1"),
             roster_faults: std::env::var("AUTHORITY_SIM_ROSTER_FAULTS")
                 .ok()
                 .and_then(|v| {
@@ -2297,6 +2304,9 @@ pub struct Cluster {
     /// Plan 46 M1.3 step 13: when each generation's abandon was answered
     /// (true elapsed ms), by `FaultKind::AbandonNode`.
     pub abandoned_at: Mutex<BTreeMap<u64, u64>>,
+    /// The abandoned generations that were non-stealable (sticky or
+    /// designated) when the operator abandoned them (ADR-90).
+    pub abandoned_non_stealable: Mutex<BTreeSet<u64>>,
     /// ADR-87 (`Keep::Synced`): per power loss, `(node, gen, the index the disk
     /// kept, the highest index the node had journaled)`: the indexes between
     /// are the lost ones the restart may journal over.
@@ -4441,6 +4451,19 @@ pub fn gen_clock_mix(
     (rates, out)
 }
 
+/// ADR-90: remember which of the generations a root is about to abandon are
+/// non-stealable (sticky or designated), by the root's own kinds, before the
+/// command ends them.
+fn note_non_stealable(cluster: &Cluster, root: &NodeHandle, gens: &[u64]) {
+    let kinds = root.view().delegation.kinds;
+    let mut m = cluster.abandoned_non_stealable.lock().unwrap();
+    for (g, kind, _) in kinds {
+        if gens.contains(&g) && (kind == "Sticky" || kind == "Designated") {
+            m.insert(g);
+        }
+    }
+}
+
 async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<Vec<String>>>) {
     tokio::time::sleep(Duration::from_millis(fault.at_ms)).await;
     let note = |s: String| log.lock().unwrap().push(s);
@@ -4582,6 +4605,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                         .map(|g| g.2)
                         .collect();
                     seen.extend(gens.iter().copied());
+                    note_non_stealable(&cluster, &h, &gens);
                     if force && !live && cluster.get(node).alive() {
                         // The root could not act while the node was down (a
                         // restarted root is no usable root for a while): the
@@ -4871,6 +4895,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                                     .filter(|g| g.1 == node && !g.6)
                                     .map(|g| g.2)
                                     .collect();
+                                note_non_stealable(&cluster, &h, &gens);
                                 let r = tokio::time::timeout(
                                     Duration::from_secs(15),
                                     h.control(constellation_authority::Control::Abandon {
@@ -7029,6 +7054,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         readopt_off: cfg.readopt_off,
         partial_release_ends_stream: cfg.partial_release_ends_stream,
         abandon_skips_read_recall: cfg.abandon_skips_read_recall,
+        holder_reads_unbounded: cfg.holder_reads_unbounded,
         roster_faults: cfg.roster_faults,
         plant_roster_shrink: cfg.plant_roster_shrink,
         plant_claim_root_group_on_lone: cfg.plant_claim_root_group_on_lone,
@@ -7047,6 +7073,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         activity: Mutex::new(BTreeMap::new()),
         sticky_driver: Mutex::new([0; 4]),
         abandoned_at: Mutex::new(BTreeMap::new()),
+        abandoned_non_stealable: Mutex::new(BTreeSet::new()),
         power_losses: Mutex::new(Vec::new()),
         power_lost_rids: Mutex::new(HashSet::new()),
         operator_failures: Mutex::new(Vec::new()),
@@ -9533,18 +9560,35 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         .copied()
         .chain(operator_lost_rids.iter().copied())
         .collect();
-    // One settle window and the classifier's root floor (`F`): what an op
-    // that waited on an abandoned generation may last after the abandon.
-    let (abandon_bound_ms, abandon_run_floor_ms) = {
+    // One settle window and the classifier's root floor (`F`): what an op that
+    // waited on an abandoned generation may last after the abandon.
+    let (abandon_bound_ms, abandon_run_floor_ms, abandon_read_window_ms) = {
         let node = cluster.ids().into_iter().next().unwrap_or(1);
-        let dl = constellation_authority::deadlines::Deadlines::new(&(cluster.env.config)(node, 1));
+        let cfg = (cluster.env.config)(node, 1);
+        let dl = constellation_authority::deadlines::Deadlines::new(&cfg);
+        // ADR-90: the end of a non-stealable stream waits for the holder's last
+        // renewal's read window: up to the reclaim horizon (`d + m`) after the
+        // renewal, and a takeover's slack more (`inherit_slack_ms`, at most
+        // `backup_takeover_ms`; the fallback floor of a stream with no window
+        // slot, `now + H + slack`, is no more). It applies to a non-stealable
+        // stream only; a placed or manual one ends as it did.
+        let read_window = if cfg.holder_reads_unbounded {
+            0
+        } else {
+            dl.reclaim_horizon + cfg.backup_takeover_ms
+        };
         // (The probe alternates the holder and the root: a send that nobody
         // answers waits out the forward timeout and the back-off, and the
         // root's `HolderUnreachable` backs the op off by the forward timeout.)
         let cycle =
             2 * (dl.base.forward_timeout + dl.base.forward_backoff) + 2 * oracles.reach.p2p_hi_ms();
-        (dl.settle_window + oracles.reach.root_floor_ms(), cycle)
+        (
+            dl.settle_window + oracles.reach.root_floor_ms(),
+            cycle,
+            read_window,
+        )
     };
+    let abandoned_non_stealable = cluster.abandoned_non_stealable.lock().unwrap().clone();
     let abandoned_gens = cluster.abandoned_at.lock().unwrap().clone();
     let ackfix = oracles.ackfix.findings(
         &oracles,
@@ -9555,6 +9599,8 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
             converged: converged_checkable,
             abandoned_at: &abandoned_gens,
             abandon_bound_ms,
+            abandon_read_window_ms,
+            abandoned_non_stealable: &abandoned_non_stealable,
             abandon_run_floor_ms,
             alive: &|n| cluster.ids().contains(&n) && cluster.get(n).alive(),
             linked: &|a, b| cluster.env.bus.linked(a, b),

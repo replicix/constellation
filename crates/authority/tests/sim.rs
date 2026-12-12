@@ -21132,7 +21132,7 @@ fn slow_lease_reads_are_dated_as_served() {
 fn a_sticky_holder_refused_by_its_root_reads_the_lease() {
     let idle = |cfg: SimConfig| SimConfig {
         sticky_idle_ms: Some(1200),
-        ..cfg
+        ..old_holder_reads(cfg)
     };
     let mut reads = [0u64; 3];
     for (label, seed, cfg) in [
@@ -27270,9 +27270,12 @@ fn a_holder_that_returns_during_the_abandon_wait_grants_no_read_past_the_end() {
 /// not fail: 18 of 0 to 299 took its place.)
 #[test]
 fn the_read_oracle_catches_an_abandon_that_skips_the_read_recall() {
+    // (With the holder's reads bounded by its last renewal's window and the
+    // abandon waiting for it, skipping the recall is no longer a hazard: the
+    // control is the code without either.)
     let config = SimConfig {
         abandon_skips_read_recall: true,
-        ..sticky_holder_dies_config()
+        ..old_holder_reads(sticky_holder_dies_config())
     };
     // 36 of the first 100 seeds fail (pinned: 4, 8, 9; seed 0 stopped when a
     // read the root's grant horizon does not cover began to wait for the
@@ -27598,7 +27601,7 @@ fn s4_root_restart_the_cut_row_reaches_the_returned_root_in_time() {
     // by the tag, fix arm clean) gives 164, 328, 364 and more.)
     s4_pin_with(
         "sticky-s4-root-restart",
-        sticky_s4_root_restart_config,
+        || old_holder_reads(sticky_s4_root_restart_config()),
         475,
         false,
     );
@@ -27666,7 +27669,7 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     for seed in [772u64, 259, 1147] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
-            sticky_s4_root_restart_config,
+            || old_holder_reads(sticky_s4_root_restart_config()),
             seed,
             false,
         );
@@ -27718,7 +27721,11 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
 /// control (the held release outlasts the settle cap, tagged EIO).
 #[test]
 fn s4_suspend_settle_answered_at_the_cut() {
-    s4_pin("sticky-s4-suspend", sticky_s4_suspend_config, 3);
+    s4_pin(
+        "sticky-s4-suspend",
+        || old_holder_reads(sticky_s4_suspend_config()),
+        3,
+    );
 }
 
 /// s4fence: on `sticky-s4-suspend+unsettled` the requester sends an op to the
@@ -27902,7 +27909,9 @@ fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
 #[test]
 fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
-    for seed in [2, 212, 19, 305, 38] {
+    // (Seed 38 gave way to 71 under ADR-90, as avail2's pin: a settle probed
+    // beside the lease path, by the finder, of seeds 0..399.)
+    for seed in [2, 212, 19, 305, 71] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
@@ -28101,7 +28110,9 @@ fn avail2_a_commit_wait_holds_the_settle() {
 /// first, takes its place.)
 #[test]
 fn avail2_a_releasing_root_holds_the_settle() {
-    let (label, seed) = ("sticky-s4-idle+unsettled+part2-1_4000_12000", 38);
+    // (The ADR-90 bound moved seed 38's schedule: of seeds 0..399 the finder (no late
+    // landing, a releasing `Held`) gives 48, 71, 109 and more; 71 takes its place.)
+    let (label, seed) = ("sticky-s4-idle+unsettled+part2-1_4000_12000", 71);
     let config = SimConfig {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
@@ -28885,7 +28896,7 @@ fn the_s4_control_arm_reaches_a_held_release_and_the_sweep_line_says_so() {
                 // The instrument measures the held release; with the cut (the
                 // default) a row release holds nothing back.
                 no_release_cut: true,
-                ..config()
+                ..old_holder_reads(config())
             })
         };
         let mut totals = OracleTotals::default();
@@ -28979,7 +28990,7 @@ fn a_fresh_node_without_the_first_start_record_stays_correct_and_waits() {
 fn the_cto_oracle_catches_a_restart_that_skips_the_write_quarantine() {
     let config = SimConfig {
         restart_skips_write_quarantine: true,
-        ..sticky_holder_restarts_config()
+        ..old_holder_reads(sticky_holder_restarts_config())
     };
     // Of the first 800 seeds, 79, 156, 159, 277 and 391 fail (pinned: 156,
     // 159, 391). ADR-50 moved the schedules (159 stopped failing), and a
@@ -30048,7 +30059,7 @@ fn the_controls_also_fire_under_the_fixes_answers() {
 fn floor_run(label: &str, seeds: &[u64]) -> FloorSums {
     let mut sums = FloorSums::default();
     for &seed in seeds {
-        let report = run_seed(seed, label_config(label)).unwrap_or_else(|e| {
+        let report = run_seed(seed, old_holder_reads(label_config(label))).unwrap_or_else(|e| {
             panic!("{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
         });
         sums.add(&report);
@@ -30238,10 +30249,9 @@ fn an_abandoned_holder_serves_no_strict_read_past_its_last_renewal() {
 /// refuses its renewals during the abandon's wait and answers it afterwards.
 /// Nothing is answered degraded by the holder's replica (during the wait its
 /// reads end `EIO`, after it the root answers them with a position): none by the
-/// session wait, and no oracle fires. By the core's degraded answer one read
-/// (seed 65): it began 40 s after node 2's state of the stream was dropped (an
-/// ordinary reader's, node 2's S3 is out), as node 2's reads of `b/` do. (The
-/// counts are printed per seed.)
+/// session wait, and no oracle fires. By the core's degraded answer none (seed 65
+/// answered one read so before ADR-88 moved its schedule: an ordinary reader's,
+/// after the stream's state was dropped). (The counts are printed per seed.)
 #[test]
 fn an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded() {
     let mut answered = 0;
@@ -30262,8 +30272,7 @@ fn an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded() {
         );
         assert_eq!(c.degraded_by_session_wait, 0, "seed {seed}");
         assert_eq!(
-            c.degraded_by_core,
-            usize::from(seed == 65),
+            c.degraded_by_core, 0,
             "seed {seed}: node 2 answered a read of a/ degraded"
         );
         assert_eq!(report.sessions.degraded_violations, 0, "seed {seed}");
@@ -30330,6 +30339,18 @@ fn an_abandoned_holder_seed_498_reads_fresh() {
     let mut config = label_config("sticky-holder-abandoned-s3less");
     config.lease_reads = SLOW_LEASE_READS;
     run_seed(498, config).expect("seed 498");
+}
+
+/// `cfg` with a non-stealable holder's reads and the abandon's end not bounded
+/// by its last renewal's window (`Config::holder_reads_unbounded`, the code
+/// before ADR-90). The negative controls whose hazard that bound removes, and
+/// the pins of seeds that were found before it moved every sticky schedule,
+/// run so.
+fn old_holder_reads(cfg: SimConfig) -> SimConfig {
+    SimConfig {
+        holder_reads_unbounded: true,
+        ..cfg
+    }
 }
 
 /// The dense variant of `sticky-holder-abandoned-s3less` under slow lease reads.

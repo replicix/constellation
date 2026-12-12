@@ -656,6 +656,7 @@ fn u9b_a_forced_abandon_reinstates_no_handed_lock() {
         "the lock stayed in the root's table"
     );
     h.advance(h.core.cfg.delegation_ttl_ms + 1);
+    h.advance_to_abandon_floor(gen);
     let out = abandon_node(&mut h, 910, 3, None, true);
     let voids = void_reqs(&out);
     assert!(

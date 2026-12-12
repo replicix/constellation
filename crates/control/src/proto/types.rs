@@ -2022,6 +2022,10 @@ pub struct CtoStatus {
     pub read_index: u64,
     pub s3_tail: u64,
     pub degraded: u64,
+    /// Strict reads refused `EIO` (Q-ABANDON-STALE-READ): this node's own
+    /// non-stealable stream owns the keys, its read window ran out and the
+    /// root did not answer within the budget.
+    pub unserved: u64,
     /// ReadIndex round trip plus the wait for its position, total ms and
     /// log2 histogram (`[0]` < 1 ms, `[i]` < 2^i ms).
     pub read_index_ms_total: u64,

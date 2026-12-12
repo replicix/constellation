@@ -1598,6 +1598,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unserved": {
+          "description": "Strict reads refused `EIO` (Q-ABANDON-STALE-READ): this node's own\nnon-stealable stream owns the keys, its read window ran out and the\nroot did not answer within the budget.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -1609,6 +1615,7 @@
         "read_index",
         "s3_tail",
         "degraded",
+        "unserved",
         "read_index_ms_total",
         "read_index_ms",
         "renewals",

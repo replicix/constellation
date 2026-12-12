@@ -984,6 +984,14 @@ pub(crate) struct DelegateState {
     /// Honoured while this node's honour clock is below this (`HonourMs(0)`:
     /// not renewed yet; plan 43 C7-H1).
     pub until: HonourMs,
+    /// Q-ABANDON-STALE-READ: this holder's strict reads are served from its
+    /// own replica only while its honour clock is below this: the end a
+    /// stealable delegate's `until` has, `sent + ttl - margin` of the
+    /// latest granted renewal (`HonourMs(0)`: none since the install or the
+    /// restart). A non-stealable stream's `until` stays unbounded for its
+    /// writes; its reads get this bound, which the root's abandon outwaits
+    /// ([`Core::abandon_floor`]).
+    pub read_until: HonourMs,
     pub stopped: bool,
     /// Installed on a boot after the one that held the stream (it never
     /// re-streams): its rowless release may sit below rows the group
@@ -1507,6 +1515,29 @@ pub(crate) struct AbandonWait {
     /// The peers were not known when the void went out (no roster or no
     /// peer snapshot yet): nothing was asked, and the deadline decides.
     pub audience_unknown: bool,
+    /// Q-ABANDON-STALE-READ: the latest floor read per stream
+    /// ([`Core::abandon_floor`]); only ever raised.
+    pub floors: BTreeMap<u64, WaitMs>,
+    /// The streams whose stored floor is the fallback (no window slot when it
+    /// was read), not a slot's `renewed_until`: a slot that appears after it
+    /// may be lower, and only a slot-to-slot lowering is a bug.
+    pub fallback: BTreeSet<u64>,
+}
+
+/// Where a strict read of some keys is answered from (`Core::deleg_read_route`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadRoute {
+    /// The root's (the lease holder's) index.
+    Root,
+    /// Another node's delegation owns the keys: its index.
+    Peer { node: NodeId, gen: u64 },
+    /// This node's own stream owns them and its read authority holds: its
+    /// own replica answers.
+    Own { gen: u64 },
+    /// This node's own non-stealable stream owns them and its read window
+    /// has run out: no node's index answers until a renewal is granted (or
+    /// the stream ends, which sends the read to the root).
+    OwnUnfresh { gen: u64 },
 }
 
 /// How soon an abandon whose deadline passed looks again when the root is
@@ -3711,6 +3742,7 @@ impl Core {
                     renew_resend_next: false,
                     renew_timer: None,
                     installed: now.honour,
+                    read_until: HonourMs(0),
                     last_renew_sent: HonourMs(0),
                     answered_sent: HonourMs(0),
                     renew_period_ms: 0,
@@ -10545,6 +10577,7 @@ impl Core {
         if until > d.until {
             d.until = until;
         }
+        d.read_until = d.read_until.max(until);
         d.last_renew_sent = d.last_renew_sent.max(sent);
         d.answered_sent = d.answered_sent.max(sent);
         let d_non_stealable = d.non_stealable;
@@ -10766,6 +10799,17 @@ impl Core {
             return;
         }
         let until = sent.plus(ttl_ms.saturating_sub(margin));
+        // A non-stealable stream's `until` is unbounded, but its reads are
+        // bounded by this: raised, once the grant is recorded (as
+        // `deleg_granted` does), before the early return below.
+        if d.non_stealable && self.deleg_note_held_here(now, gen, replica) {
+            if let Some(d) = self.dl.mine.get_mut(&gen) {
+                d.read_until = d.read_until.max(until);
+            }
+        }
+        let Some(d) = self.dl.mine.get_mut(&gen) else {
+            return;
+        };
         // s4fence: a non-stealable generation is honoured until `MAX`, so a
         // late answer never extends it, but it is still a renewal the root
         // answered: it moves `answered_sent`, which a peer's forward is judged
@@ -12163,11 +12207,18 @@ impl Core {
         if now.honour >= d.until {
             return None;
         }
-        // Plan 46 M1.3 step 13 (C11): the log ended this stream (the
-        // root's abandon, say); `mine` still holds it until the table
-        // sync drops it. It answers no strict read, so grants no read
-        // delegation.
-        if replica.void_cut(gen).is_some() {
+        // Q-ABANDON-STALE-READ: a stream whose read window has run out (or
+        // the log ended: the root's abandon, say, whose `void_cut` `mine`
+        // keeps until the table sync drops the stream) answers no strict
+        // read and grants no read delegation. The requester is sent to the
+        // root (`NotHolder`), which answers it fresh once it has ended the
+        // stream, as it does for a stealable delegate that has lapsed.
+        // (Only a non-stealable stream has a read window apart from `until`:
+        // a stealable delegate's behaviour is the one it had.)
+        if (d.non_stealable && !self.own_read_fresh(now, d, gen, replica))
+            || replica.void_cut(gen).is_some()
+        {
+            self.stats.deleg_read_index_unfresh += 1;
             return None;
         }
         let epoch = super::DELEG_READ_EPOCH_BASE + gen;
@@ -12194,14 +12245,21 @@ impl Core {
             && self.void_audience().is_some_and(|a| a.contains(&from))
         {
             let margin = self.cfg.expiry_margin_ms as i64;
-            // A delegate's read grant is capped by its own honour end.
-            let ttl = self.dl_t().read_grant_ttl(d.until.since(now.honour));
-            // A non-stealable stream is honoured from its install (whatever
-            // the root says), so its read grants need the root's word: one
-            // renewal sent after the install was granted. A holder that came
-            // back with its journal during an operator's abandon is not
-            // renewed (the root refuses it), and grants no read meanwhile.
-            let renewed = !d.non_stealable || d.answered_sent >= d.installed;
+            // A delegate's read grant is capped by its own honour end, and
+            // by its read window (a non-stealable stream's `until` is
+            // unbounded: only its last renewal bounds what a reader may
+            // keep, and the root's abandon outwaits that window). A holder
+            // that came back with its journal during an operator's abandon
+            // is not renewed (the root refuses it): `read_until` is 0, and
+            // it grants no read meanwhile.
+            let ttl = self
+                .dl_t()
+                .read_grant_ttl(self.own_read_cap(now, d).since(now.honour));
+            // (The code before the fix: a non-stealable stream's read grants
+            // needed one renewal sent after the install.)
+            let renewed = !self.cfg.holder_reads_unbounded
+                || !d.non_stealable
+                || d.answered_sent >= d.installed;
             if ttl > 0
                 && renewed
                 // ADR-57: no grant over keys a pending acknowledged row touches.
@@ -12298,6 +12356,10 @@ impl Core {
         })
     }
 
+    /// [`Self::deleg_read_route`] as the grant sites and the redirect read
+    /// it: the node that owns the keys' index (`Some`), or the root (`None`).
+    /// An own stream whose read window has run out is still not the root's
+    /// to grant over, so it is `Some(me)`: no grant, no redirect.
     pub(crate) fn deleg_read_owner_gen(
         &self,
         now: Now,
@@ -12305,25 +12367,150 @@ impl Core {
         name: Option<&str>,
         replica: &dyn Replica,
     ) -> Option<(NodeId, u64)> {
+        match self.deleg_read_route(now, ino, name, replica) {
+            ReadRoute::Root => None,
+            ReadRoute::Peer { node, gen } => Some((node, gen)),
+            ReadRoute::Own { gen } | ReadRoute::OwnUnfresh { gen } => Some((self.cfg.node_id, gen)),
+        }
+    }
+
+    /// Where a strict read of the keys is answered from (phase 2b; plan 46
+    /// M1.3 step 13; Q-ABANDON-STALE-READ).
+    pub(crate) fn deleg_read_route(
+        &self,
+        now: Now,
+        ino: Ino,
+        name: Option<&str>,
+        replica: &dyn Replica,
+    ) -> ReadRoute {
         if !self.cfg.delegation || replica.delegation_table().is_empty() {
-            return None;
+            return ReadRoute::Root;
         }
         let keys = Self::read_keys(ino, name);
         match replica.resolve_ownership(&keys) {
+            Ownership::Delegated(d) if d.node != self.cfg.node_id => ReadRoute::Peer {
+                node: d.node,
+                gen: d.gen,
+            },
             Ownership::Delegated(d) => {
-                if d.node == self.cfg.node_id {
-                    let honoured = self
-                        .dl
-                        .mine
-                        .get(&d.gen)
-                        .is_some_and(|m| now.honour < m.until && !m.stopped);
-                    honoured.then_some((d.node, d.gen))
+                let Some(m) = self.dl.mine.get(&d.gen).filter(|m| !m.stopped) else {
+                    return ReadRoute::Root;
+                };
+                if !m.non_stealable {
+                    return if now.honour < m.until {
+                        ReadRoute::Own { gen: d.gen }
+                    } else {
+                        ReadRoute::Root
+                    };
+                }
+                if self.own_read_fresh(now, m, d.gen, replica) {
+                    ReadRoute::Own { gen: d.gen }
+                } else if replica.void_cut(d.gen).is_some() {
+                    // The log ended the stream: the root decides these keys.
+                    ReadRoute::Root
                 } else {
-                    Some((d.node, d.gen))
+                    ReadRoute::OwnUnfresh { gen: d.gen }
                 }
             }
-            _ => None,
+            Ownership::Root | Ownership::CrossSubtree { .. } => ReadRoute::Root,
         }
+    }
+
+    /// Whether the keys of a read are under a non-stealable stream this node
+    /// holds (stopped or not): a read of them that no answer reached is
+    /// refused, not degraded (`Core::on_read_index_deadline`).
+    pub(crate) fn own_non_stealable_covers(
+        &self,
+        ino: Ino,
+        name: Option<&str>,
+        replica: &dyn Replica,
+    ) -> bool {
+        if !self.cfg.delegation
+            || self.cfg.holder_reads_unbounded
+            || replica.delegation_table().is_empty()
+        {
+            return false;
+        }
+        matches!(
+            replica.resolve_ownership(&Self::read_keys(ino, name)),
+            Ownership::Delegated(d)
+                if d.node == self.cfg.node_id
+                    && self.dl.mine.get(&d.gen).is_some_and(|m| m.non_stealable)
+        )
+    }
+
+    /// Whether the keys of a read are under a stream of this node's that the
+    /// log ended (`void_cut` known) and whose state `mine` still holds: the
+    /// stream's rows are in this replica until the table sync drops the
+    /// state and its speculation is stranded, whatever the table says of the
+    /// keys now (it resolves them to the root). A read of them answered from
+    /// the replica could show rows the log voided, or miss what the root
+    /// completed after the end.
+    pub(crate) fn own_voided_unstranded_covers(&self, ino: Ino, replica: &dyn Replica) -> bool {
+        if !self.cfg.delegation || self.cfg.holder_reads_unbounded {
+            return false;
+        }
+        // (A dentry read is keyed by its parent directory's inode.)
+        self.dl.mine.iter().any(|(gen, m)| {
+            m.non_stealable
+                && replica.void_cut(*gen).is_some()
+                && m.dirs.iter().any(|dir| replica.is_under(ino, *dir))
+        })
+    }
+
+    /// A strict read of the keys that no answer reached must end `EIO`, and
+    /// one the root answered with a position this replica does not reach in
+    /// the session wait too (`ReadAnswer::Position::eio_on_timeout`): this
+    /// node holds a non-stealable stream over them, or an ended one whose
+    /// rows it still has.
+    pub(crate) fn own_stream_refuses_stale(
+        &self,
+        ino: Ino,
+        name: Option<&str>,
+        replica: &dyn Replica,
+    ) -> bool {
+        self.own_non_stealable_covers(ino, name, replica)
+            || self.own_voided_unstranded_covers(ino, replica)
+    }
+
+    /// The end of what this holder's read authority (and any read grant it
+    /// makes) runs to: its honour end, and, unless the stream is the root's
+    /// own (this node holds a usable lease), its read window.
+    fn own_read_cap(&self, now: Now, d: &DelegateState) -> HonourMs {
+        if self.cfg.holder_reads_unbounded || !d.non_stealable || self.lease.usable(now, &self.cfg)
+        {
+            d.until
+        } else {
+            d.until.min(d.read_until)
+        }
+    }
+
+    /// Whether this holder may answer a strict read of its own stream from
+    /// its own replica now (Q-ABANDON-STALE-READ). The stream is the root's
+    /// own while this node holds a usable lease: it reads as the root does
+    /// (the same rule as the root's strict read, without its probe: nobody
+    /// can abandon the stream before this tenure is over). Any other
+    /// holder's authority is its last granted renewal's window, `read_until`:
+    /// a stealable delegate's bound, which the root's abandon outwaits; a
+    /// stream the log has ended ([`Replica::void_cut`]) or this node stopped
+    /// has none.
+    pub(crate) fn own_read_fresh(
+        &self,
+        now: Now,
+        d: &DelegateState,
+        gen: u64,
+        replica: &dyn Replica,
+    ) -> bool {
+        if self.cfg.holder_reads_unbounded {
+            return !d.stopped;
+        }
+        if d.stopped || replica.void_cut(gen).is_some() {
+            return false;
+        }
+        if self.lease.usable(now, &self.cfg) {
+            return !self.lease.fenced() && self.renew_fresh(now.honour);
+        }
+        now.honour < d.read_until
     }
 
     // ----------------------------------------------------- the root
@@ -14572,7 +14759,23 @@ impl Core {
             lines,
             epoch: self.lease.epoch(),
             audience_unknown: false,
+            floors: BTreeMap::new(),
+            fallback: BTreeSet::new(),
         };
+        // The holder serves its strict reads inside its last renewal's
+        // window whatever the log says, so the end waits for the window
+        // (`abandon_floor`). From here no renewal extends it: the core
+        // refuses the stream's renewals while the wait lasts, and the
+        // shared table, which answers some off the core, is closed.
+        for gen in &plan.streams {
+            let floor = self.abandon_floor(now, *gen, &mut w.floors, &mut w.fallback);
+            tracing::debug!(
+                node = me,
+                gen = %constellation_meta::delegation::GenLabel::of(*gen),
+                floor = floor.0,
+                "abandon: the end waits for the holder's read window"
+            );
+        }
         let waits = self.cfg.read_delegations && !self.cfg.abandon_skips_read_recall;
         if waits {
             // This node's own copy of the grants, then every other node's.
@@ -14731,6 +14934,14 @@ impl Core {
                     );
                     break;
                 }
+                // Q-ABANDON-STALE-READ: the holder reads its replica until
+                // its last granted renewal's window is over, the log's end
+                // not applied yet; the end is journaled after that.
+                if !self.cfg.holder_reads_unbounded
+                    && now.wait < self.abandon_floor(now, gen, &mut w.floors, &mut w.fallback)
+                {
+                    continue;
+                }
                 if !self.root_ends_recall(now, gen) {
                     continue;
                 }
@@ -14790,9 +15001,74 @@ impl Core {
         self.abandon_arm(now, out);
     }
 
+    /// The root's wait-clock reading before which an abandon of `gen` may not
+    /// journal its end: the end of the latest window any renewal of this or an
+    /// earlier tenure gave the holder (`Window::renewed_until`, seeded at the
+    /// inheritance with the reclaim horizon and the takeover slack, and only
+    /// raised). The holder's read authority, `read_until = sent + ttl - m`,
+    /// ends before it. The slot is closed here (a no-op where it already is):
+    /// nothing but the core extends it from now on, and the core refuses the
+    /// stream's renewals while an abandon waits.
+    fn abandon_floor(
+        &self,
+        now: Now,
+        gen: u64,
+        seen: &mut BTreeMap<u64, WaitMs>,
+        fallback: &mut BTreeSet<u64>,
+    ) -> WaitMs {
+        self.dw.close(gen);
+        let before = seen.get(&gen).copied();
+        let slot = self.dw.renewed_until(gen);
+        // Whether `before` was a slot's reading (not the fallback).
+        let before_was_slot = before.is_some() && !fallback.contains(&gen);
+        let floor = match (slot, before) {
+            (Some(slot), _) => slot,
+            // The slot went after a floor was read: that floor stands.
+            (None, Some(b)) => b,
+            // Every live generation has a slot. Without one the holder may
+            // have been granted up to now (the original grant of the
+            // generation may be long past, renewed since): the floor is the
+            // longest a grant given by now can run, read once.
+            (None, None) => {
+                tracing::error!(
+                    node = self.me(),
+                    gen = %constellation_meta::delegation::GenLabel::of(gen),
+                    "an abandoned generation has no window slot: waiting out the longest grant from now"
+                );
+                fallback.insert(gen);
+                now.wait
+                    .plus(self.reclaim_horizon_ms() + self.dl.inherit_slack_ms)
+            }
+        };
+        // Only raised, in release builds too: a lowered slot (a bug) must not
+        // end the stream inside a window it had given.
+        // (A slot that appears after the fallback was read may be lower than
+        // it: that is no lowering; only a slot against a slot is checked, and
+        // a stream that used the fallback is not checked again.)
+        debug_assert!(
+            !(before_was_slot && slot.is_some()) || before.is_none_or(|b| b <= floor),
+            "the window of generation {gen} was lowered: {before:?} -> {floor:?}"
+        );
+        let floor = before.map_or(floor, |b| b.max(floor));
+        seen.insert(gen, floor);
+        floor
+    }
+
+    /// When a wait is next worth looking at: its read delegations' deadline,
+    /// or the end of the holders' read windows, whichever is later.
+    fn abandon_wake(&self, w: &AbandonWait) -> WaitMs {
+        if self.cfg.holder_reads_unbounded {
+            return w.deadline;
+        }
+        w.gens
+            .iter()
+            .filter_map(|g| w.floors.get(g).copied().max(self.dw.renewed_until(*g)))
+            .fold(w.deadline, WaitMs::max)
+    }
+
     /// The timer of the earliest deadline of a wait; none when no wait is left.
     fn abandon_arm(&mut self, now: Now, out: &mut Vec<Action>) {
-        let next = self.dl.abandons.iter().map(|w| w.deadline).min();
+        let next = self.dl.abandons.iter().map(|w| self.abandon_wake(w)).min();
         match (next, self.dl.abandon_timer) {
             (None, Some(t)) => {
                 self.cancel_timer(t, out);

@@ -173,6 +173,8 @@ pub struct CtoStats {
     pub renewals: u64,
     /// ReadIndex round trips that failed (answered from the replica).
     pub degraded: u64,
+    /// Strict reads refused `EIO` (`ReadAnswer::Unserved`).
+    pub unserved: u64,
     /// No P2P: the open tailed S3 to head instead.
     pub s3_tail: u64,
     /// Recalls this node received as a delegate.
@@ -585,6 +587,13 @@ impl ReadDelegations {
                 }
             }
         }
+    }
+
+    /// Whether the epoch of a stream the root abandoned was voided here
+    /// ([`Self::void_gen_epoch`]): a read of its keys is the root's to
+    /// answer, not that stream's holder's.
+    pub fn is_voided_epoch(&self, epoch: u64) -> bool {
+        self.inner.lock().unwrap().voided_set.contains(&epoch)
     }
 
     /// ADR-46: the holder of a stream restarted and voids the read

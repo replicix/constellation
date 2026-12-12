@@ -27,7 +27,19 @@ const GEN: u64 = 7;
 /// is node 1 and has answered no renewal yet. The directory, and the
 /// renewal the install sent.
 fn holder(kind: SubtreeKind) -> (Harness, Ino, OpId) {
+    holder_at(kind, 1)
+}
+
+/// `holder` for a process of node 3 whose incarnation is `incarnation` (the
+/// engine bumps it, durably, once per start, and builds the core's config with
+/// it).
+fn holder_at(kind: SubtreeKind, incarnation: u32) -> (Harness, Ino, OpId) {
     let mut h = Harness::new(3);
+    if incarnation != 1 {
+        let mut cfg = h.core.cfg.clone();
+        cfg.incarnation = incarnation;
+        h.core = Core::new(cfg);
+    }
     h.core.cfg.delegation = true;
     h.core.cfg.p2p = true;
     h.core.cfg.read_delegations = true;
@@ -1080,4 +1092,132 @@ fn a_lowered_window_slot_never_lowers_the_abandons_floor() {
     let out = tick_abandon(&mut h);
     assert!(answer_of(&out, 930).is_none(), "{out:?}");
     assert!(!h.core.dl.gens[&gen].ended, "ended inside the window");
+}
+
+/// MUST-A, exit 2, the order: the log's end of a stream is applied in one
+/// transaction (`Meta::apply_segment_rows`) that writes the table row, notes
+/// the void and strands the holder's rows past the cut; `mine` is dropped only
+/// by the table sync after it. So `mine` holding the stream while the rows are
+/// still here is not a state: the rows are gone when the state is, and the
+/// read refused in between (`own_voided_unstranded_covers`) sees none of them.
+#[test]
+fn the_ends_apply_strands_the_holders_rows_before_the_table_sync_drops_its_stream() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    let op = constellation_meta::MutateOp::Create {
+        parent: dir,
+        name: "f".into(),
+        ino: h.meta.allocate_ino(dir).unwrap(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    let rid = constellation_meta::Rid {
+        node: 3,
+        incarnation: 1,
+        seq: 1,
+    };
+    let tag = constellation_meta::locks::LockTag::NONE;
+    h.meta
+        .delegate_execute(&op, Some(rid), GEN, Default::default(), &tag, Now::same(0))
+        .expect("the holder's own row past the end's cut");
+    assert!(
+        Replica::lookup_ino(&h.meta, dir, "f").is_some(),
+        "the holder's row is not in its replica"
+    );
+    log_ended_the_stream_by_a_segment(&h, dir);
+    // The apply that made `void_cut` known has stranded the row.
+    assert!(
+        Replica::lookup_ino(&h.meta, dir, "f").is_none(),
+        "void_cut is known while the stream's row is still in the replica"
+    );
+    // `mine` outlives the strand, never the other way round.
+    assert!(
+        h.core.dl.mine.contains_key(&GEN),
+        "mine went before the sync"
+    );
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    assert!(
+        !h.core.dl.mine.contains_key(&GEN),
+        "the sync kept the state"
+    );
+    assert!(Replica::lookup_ino(&h.meta, dir, "f").is_none());
+}
+
+/// S2: a window slot that appears after the abandon read its fallback floor
+/// (no slot then) may be lower than it: no lowering, no assertion; the
+/// fallback stands.
+#[test]
+fn a_slot_inserted_after_the_fallback_floor_trips_nothing_and_the_fallback_stands() {
+    let (mut h, gen) = root_with_a_silent_sticky_holder();
+    h.core.dw.remove(gen);
+    let reach = h.clk().wait.0 + (h.core.reclaim_horizon_ms() + h.core.dl.inherit_slack_ms) as i64;
+    let out = abandon_answered(&mut h, 940);
+    assert!(answer_of(&out, 940).is_none(), "{out:?}");
+    let now = h.clk().wait;
+    h.core.dw.insert(gen, 3, now, now, false);
+    h.advance(1);
+    let out = tick_abandon(&mut h);
+    assert!(answer_of(&out, 940).is_none(), "{out:?}");
+    assert!(
+        !h.core.dl.gens[&gen].ended,
+        "ended inside the fallback window"
+    );
+    h.advance((reach - h.clk().wait.0) as u64);
+    let out = tick_abandon(&mut h);
+    assert!(matches!(answer_of(&out, 940), Some(Ok(_))), "{out:?}");
+}
+
+/// S5: request ids carry the incarnation in their high bits (`Core::new`:
+/// `incarnation << 40`), and the engine hands every start a bumped one
+/// (`Meta::bump_incarnation`, durable), so a restart's first renewal request
+/// differs from the previous process's in those bits.
+#[test]
+fn a_restarted_cores_first_renewal_request_differs_in_the_incarnation_bits() {
+    let (_h1, _dir1, first) = holder_at(SubtreeKind::Sticky, 1);
+    let (_h2, _dir2, second) = holder_at(SubtreeKind::Sticky, 2);
+    assert_eq!(first.0 >> 40, 1);
+    assert_eq!(second.0 >> 40, 2);
+    assert_ne!(first, second);
+}
+
+/// S9: a repeated `repair abandon` of a stream whose abandon waits for the
+/// holder's window takes over the wait (the code is `abandon` in the core's
+/// control handler): the earlier command is answered with an error at once,
+/// the repeat gets the answer at the end; one wait is kept.
+#[test]
+fn a_repeated_abandon_takes_over_the_wait_and_the_first_command_is_told() {
+    let (mut h, gen) = root_with_a_silent_sticky_holder();
+    let out = abandon_answered(&mut h, 950);
+    assert!(answer_of(&out, 950).is_none(), "{out:?}");
+    assert!(!h.core.dl.gens[&gen].ended);
+    let out = abandon_node(&mut h, 951, 3, None, true);
+    match answer_of(&out, 950) {
+        Some(Err(e)) => assert!(e.contains("taken over"), "{e}"),
+        other => panic!("{other:?}\n{out:?}"),
+    }
+    assert!(answer_of(&out, 951).is_none(), "{out:?}");
+    assert_eq!(h.core.dl.abandons.len(), 1, "one wait is kept");
+    assert_eq!(h.core.dl.abandons[0].op, OpId(951));
+}
+
+/// S9: the root is deposed while the abandon waits for the holder's window:
+/// the command is answered with an error at the abandon's next timer (at the
+/// latest at the window's end), not left waiting; nothing is journaled.
+#[test]
+fn an_abandon_waiting_for_a_window_when_the_root_is_deposed_ends_in_an_error() {
+    let (mut h, gen) = root_with_a_silent_sticky_holder();
+    let floor = h.core.dw.renewed_until(gen).expect("the generation's slot");
+    let out = abandon_answered(&mut h, 960);
+    assert!(answer_of(&out, 960).is_none(), "{out:?}");
+    h.core.lease.lost = true;
+    h.advance((floor.0 - h.clk().wait.0) as u64);
+    let out = tick_abandon(&mut h);
+    match answer_of(&out, 960) {
+        Some(Err(e)) => assert!(e.contains("no longer the root"), "{e}"),
+        other => panic!("{other:?}\n{out:?}"),
+    }
+    assert!(!h.core.dl.gens[&gen].ended);
+    assert!(h.core.dl.abandons.is_empty());
 }
