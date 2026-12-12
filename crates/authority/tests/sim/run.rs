@@ -2940,6 +2940,13 @@ async fn client_read(
     let (parent, leaf) = split_name(&handle.meta, &name);
     let keys = [constellation_meta::ReadKey::Dentry(parent, leaf.clone())];
     let mut timed_out = false;
+    // Q-ABANDON-STALE-READ: the core refused the read (`EIO`): it reads
+    // nothing and binds nothing, as a read the ADR-57 hold refused.
+    let mut refused = false;
+    // Q-ABANDON-STALE-READ: the root's position answer says the read ends
+    // `EIO` if the session wait for it times out (the keys are under this
+    // node's own stream).
+    let mut eio_if_wait_times_out = false;
     // Plan 30 §M8: a strict lookup — local under a delegation on the
     // directory, else a ReadIndex through the core (answered `Holder` on
     // the sequencer) — then the session wait at the answer's position.
@@ -2975,10 +2982,19 @@ async fn client_read(
             }
             None => match ask(handle).await {
                 Ok(Ok(constellation_authority::ControlOk::ReadIndex(
-                    constellation_authority::ReadAnswer::Position { position, .. },
+                    answer @ constellation_authority::ReadAnswer::Position { .. },
                 ))) => {
+                    let constellation_authority::ReadAnswer::Position { position, .. } = answer
+                    else {
+                        unreachable!("matched above")
+                    };
                     path = "ReadIndex position";
-                    floor = position
+                    floor = position;
+                    // The engine ends the read `EIO` when its wait for the
+                    // position times out (`position_wait_refused`). The flag
+                    // is read from the answer's `Debug` form, so that this
+                    // file also builds on the tree before the flag existed.
+                    eio_if_wait_times_out = format!("{answer:?}").contains("eio_on_timeout: true");
                 }
                 Ok(Ok(constellation_authority::ControlOk::ReadIndex(
                     constellation_authority::ReadAnswer::Degraded,
@@ -2987,6 +3003,15 @@ async fn client_read(
                 | Err(_) => {
                     path = "degraded ReadIndex";
                     timed_out = true
+                }
+                // Q-ABANDON-STALE-READ: `ReadAnswer::Unserved` (`EIO`), named by
+                // its `Debug` form so that this file also builds on the tree
+                // before the answer existed.
+                Ok(Ok(constellation_authority::ControlOk::ReadIndex(answer)))
+                    if format!("{answer:?}") == "Unserved" =>
+                {
+                    path = "unserved ReadIndex";
+                    refused = true
                 }
                 // The sequencer's own replica, or tailed to head.
                 Ok(Ok(_)) => path = "sequencer's own replica",
@@ -3000,7 +3025,7 @@ async fn client_read(
     let hold_epoch0 = handle.meta.hold_epoch();
     let span_ms = u64::try_from(handle.meta.read_hold_span().as_millis()).unwrap_or(u64::MAX);
     let mut held = false;
-    let mut unserved = false;
+    let mut unserved = refused;
     let mut hold_waited = 0u64;
     let hold_phase = async |held: &mut bool, unserved: &mut bool, waited: &mut u64| {
         while handle.meta.read_admission(&keys) == constellation_meta::Admission::Held {
@@ -3016,7 +3041,9 @@ async fn client_read(
             *waited += 5;
         }
     };
-    hold_phase(&mut held, &mut unserved, &mut hold_waited).await;
+    if !refused {
+        hold_phase(&mut held, &mut unserved, &mut hold_waited).await;
+    }
     if !unserved {
         if let Some(budget) = wait {
             let mut waited = 0;
@@ -3029,8 +3056,15 @@ async fn client_read(
                 waited += 5;
             }
         }
+        if timed_out && eio_if_wait_times_out {
+            timed_out = false;
+            unserved = true;
+            path = "unserved after position";
+        }
         // A hold set while the session wait ran.
-        hold_phase(&mut held, &mut unserved, &mut hold_waited).await;
+        if !unserved {
+            hold_phase(&mut held, &mut unserved, &mut hold_waited).await;
+        }
     }
     if !handle.alive() {
         return;

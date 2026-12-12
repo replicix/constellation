@@ -1,0 +1,1083 @@
+//! Q-ABANDON-STALE-READ: a holder of a non-stealable stream (sticky or
+//! designated) answers its own node's strict reads from its own replica only
+//! inside the window of its last granted renewal, and the root's abandon of
+//! the stream ends it only after that window. Before, the holder's read
+//! authority had no time bound (`DelegateState::until` is unbounded for the
+//! stream's writes), so a holder the root had abandoned went on reading its
+//! replica, past what the root completed for peers, until the log's end
+//! reached it.
+//!
+//! The tests drive the core by its events and read what it answers; a test
+//! compares the read's answer by the name of its `Debug` form (`Holder`,
+//! `Degraded`, `Unserved`), so that the file compiles on the parent, where
+//! `ReadAnswer::Unserved` does not exist yet, and fails there by the answer.
+//! Node 3 is the holder of sticky stream 7 over `/a`; node 1 is the root.
+
+use super::step4_sticky::{abandon_node, answer_of, root_with_a_silent_sticky_holder, void_reqs};
+use super::*;
+use crate::action::ControlOk;
+use crate::event::{Control, ReadAhead, ReadIndexOutcome};
+use constellation_fs_core::Ino;
+use constellation_meta::delegation::Ownership;
+use constellation_meta::{Position, SubtreeGrant, SubtreeKind};
+
+const GEN: u64 = 7;
+
+/// Node 3, holder of stream `GEN` over `/a` (of `kind`), installed; the root
+/// is node 1 and has answered no renewal yet. The directory, and the
+/// renewal the install sent.
+fn holder(kind: SubtreeKind) -> (Harness, Ino, OpId) {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.cfg.read_delegations = true;
+    h.core.roster.set_write_eligible_for_test(vec![1, 2, 3]);
+    h.core.roster.mark_seen_for_test(true);
+    h.core.lease.cached_holder = Some(1);
+    let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let records = vec![
+        LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "a".into(),
+            ino: dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        },
+        LogRecord::DelegateNode {
+            node: 3,
+            gen: GEN,
+            dirs: vec![SubtreeGrant { dir, kind }],
+        },
+    ];
+    Replica::install_streamed(&h.meta, 1, 1, 1, 2, &records, true, (0, 0)).unwrap();
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    assert!(
+        h.core.dl.mine[&GEN].non_stealable,
+        "not a non-stealable stream"
+    );
+    let renew = renew_req(&out, GEN).expect("the install asks for a renewal");
+    (h, dir, renew)
+}
+
+/// A strict lookup of `a/f` by this node's own client.
+fn read(h: &mut Harness, op: u64, dir: Ino) -> Vec<Action> {
+    h.step(Event::Control {
+        op: OpId(op),
+        req: Control::ReadIndex {
+            ino: dir,
+            dir: true,
+            name: Some("f".into()),
+            ahead: ReadAhead::None,
+        },
+    })
+}
+
+/// How read `op` was answered in `out`, by the name of the answer.
+fn answered(out: &[Action], op: u64) -> Option<String> {
+    out.iter().find_map(|a| match a {
+        Action::ControlDone {
+            op: o,
+            result: Ok(ControlOk::ReadIndex(answer)),
+        } if *o == OpId(op) => Some(format!("{answer:?}")),
+        _ => None,
+    })
+}
+
+fn is(out: &[Action], op: u64, answer: &str) -> bool {
+    answered(out, op).is_some_and(|a| a.starts_with(answer))
+}
+
+fn margin(h: &Harness) -> i64 {
+    h.core.cfg.expiry_margin_ms as i64
+}
+
+/// Moves the clock to honour reading `at`.
+fn advance_to(h: &mut Harness, at: i64) {
+    let left = at - h.honour().0;
+    assert!(left >= 0, "the clock is already past {at}");
+    h.advance(left as u64);
+}
+
+/// Where a ReadIndex of this node's was sent.
+fn read_index_sent_to(out: &[Action]) -> Vec<NodeId> {
+    sends(out)
+        .into_iter()
+        .filter(|(_, m)| matches!(m, PeerMsg::ReadIndex { .. }))
+        .map(|(to, _)| to)
+        .collect()
+}
+
+/// The deadline timer of the read `out` started, and the retry timer.
+fn read_timers(out: &[Action]) -> (TimerId, TimerId) {
+    let deadline = timers(out, TimerKind::ReadIndexDeadline);
+    let retry = timers(out, TimerKind::ReadIndexRetry);
+    assert_eq!((deadline.len(), retry.len()), (1, 1), "{out:?}");
+    (deadline[0], retry[0])
+}
+
+/// The stream's renewal timer fires: the renewal it sends.
+fn next_renewal(h: &mut Harness) -> OpId {
+    let mut out = Vec::new();
+    h.core.on_deleg_renew_timer(h.clk(), GEN, &mut out);
+    renew_req(&out, GEN).expect("the stream's renewal timer sent none")
+}
+
+/// The read's deadline fires.
+fn deadline_fires(h: &mut Harness, deadline: TimerId) -> Vec<Action> {
+    h.advance(h.core.cfg.read_index_deadline_ms);
+    h.step(Event::Timer { id: deadline })
+}
+
+/// U1: the holder has no read authority until the root granted a renewal:
+/// the own strict read waits for one (a granted renewal answers it from the
+/// replica). Fails on the parent: answered from the replica at once, under
+/// the stream's unbounded grant.
+#[test]
+fn an_own_strict_read_waits_for_a_renewal_the_root_granted() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let out = read(&mut h, 60, dir);
+    assert!(
+        answered(&out, 60).is_none(),
+        "answered with no renewal granted: {out:?}"
+    );
+    let (_, retry) = read_timers(&out);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    h.advance(h.core.dl_t().lock_poll);
+    let out = h.step(Event::Timer { id: retry });
+    assert!(is(&out, 60, "Holder"), "{out:?}");
+    assert_eq!(h.core.stats.read_index_degraded, 0);
+}
+
+/// U1 boundary: the window is `sent + ttl - margin`; a read at its last
+/// millisecond is answered, one at its end is not. Fails on the parent (the
+/// second), and on a window computed with the opposite sign.
+#[test]
+fn the_read_window_ends_at_the_renewals_send_plus_ttl_less_the_margin() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, 5_000));
+    let end = sent + 5_000 - margin(&h);
+    advance_to(&mut h, end - 1);
+    let out = read(&mut h, 61, dir);
+    assert!(is(&out, 61, "Holder"), "inside the window: {out:?}");
+    h.advance(1);
+    let out = read(&mut h, 62, dir);
+    assert!(
+        answered(&out, 62).is_none(),
+        "answered at the end of the window: {out:?}"
+    );
+}
+
+/// U2: no renewal comes: the read is refused (`EIO`) at its deadline, not
+/// answered from the replica as a degraded read (the user's decision of
+/// 2026-12-12 for `--cto strict`). Fails on the parent: answered `Holder`.
+#[test]
+fn a_parked_own_strict_read_ends_unserved_at_its_deadline() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    let out = read(&mut h, 63, dir);
+    assert!(answered(&out, 63).is_none(), "{out:?}");
+    let (deadline, _) = read_timers(&out);
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 63).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(h.core.stats.read_index_degraded, 0, "answered degraded");
+}
+
+/// The same for a designated stream (the other non-stealable kind).
+#[test]
+fn a_designated_holder_parks_its_own_strict_read_too() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Designated);
+    let out = read(&mut h, 64, dir);
+    assert!(answered(&out, 64).is_none(), "{out:?}");
+    let (deadline, _) = read_timers(&out);
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 64).as_deref(), Some("Unserved"), "{out:?}");
+}
+
+/// A holder past its window answers the read by the stream's own renewal
+/// (the read asks for none: that would move the renewal timer and the
+/// holder's other ops with it): the renewal comes at its period, its grant
+/// answers the read.
+#[test]
+fn a_read_past_the_window_is_answered_by_the_streams_next_renewal() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, 5_000));
+    advance_to(&mut h, sent + 5_000);
+    let out = read(&mut h, 65, dir);
+    assert!(answered(&out, 65).is_none(), "{out:?}");
+    assert!(
+        renew_req(&out, GEN).is_none(),
+        "the read asked for a renewal: {out:?}"
+    );
+    let (_, retry) = read_timers(&out);
+    let mut out = Vec::new();
+    h.core.on_deleg_renew_timer(h.clk(), GEN, &mut out);
+    let ask = renew_req(&out, GEN).expect("the stream's renewal timer sent none");
+    h.step(renewed(&h, ask, GEN, 5_000));
+    let out = h.step(Event::Timer { id: retry });
+    assert!(is(&out, 65, "Holder"), "{out:?}");
+}
+
+/// U4: the root refuses the renewals of an abandoned stream with the
+/// holder not told that it ends (`ends` false: the root only cannot grant);
+/// the holder never applies a cut. The own read stays parked and ends
+/// `EIO`. Fails on the parent: answered from the replica.
+#[test]
+fn a_read_at_an_abandon_pending_holder_ends_unserved() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, 5_000));
+    advance_to(&mut h, sent + 5_000);
+    let out = read(&mut h, 67, dir);
+    assert!(answered(&out, 67).is_none(), "{out:?}");
+    let (deadline, retry) = read_timers(&out);
+    let ask = next_renewal(&mut h);
+    let mut refusal = renewed(&h, ask, GEN, 0);
+    if let Event::Peer {
+        msg: PeerMsg::DelegRenewed { ends, .. },
+        ..
+    } = &mut refusal
+    {
+        *ends = false;
+    }
+    h.step(refusal);
+    h.advance(h.core.dl_t().lock_poll);
+    let out = h.step(Event::Timer { id: retry });
+    assert!(answered(&out, 67).is_none(), "{out:?}");
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 67).as_deref(), Some("Unserved"), "{out:?}");
+}
+
+/// U4: the root says the stream ends (its renewal answer `ends`): the
+/// holder stops it. The read goes to the root, which still names this node
+/// the holder (the end is not in the log yet): no answer is read from the
+/// replica, the read ends `EIO` (not degraded). Fails on the parent:
+/// degraded.
+#[test]
+fn a_read_at_a_stopped_holder_the_root_still_names_ends_unserved() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, 5_000));
+    advance_to(&mut h, sent + 5_000);
+    let out = read(&mut h, 68, dir);
+    let ask = next_renewal(&mut h);
+    let (deadline, retry) = read_timers(&out);
+    h.step(renewed(&h, ask, GEN, 0));
+    assert!(h.core.dl.mine[&GEN].stopped, "the refusal did not stop it");
+    h.advance(h.core.dl_t().lock_poll);
+    let out = h.step(Event::Timer { id: retry });
+    assert_eq!(read_index_sent_to(&out), vec![1], "{out:?}");
+    let Some(PeerMsg::ReadIndex { req, .. }) = sends(&out)
+        .into_iter()
+        .find_map(|(_, m)| matches!(m, PeerMsg::ReadIndex { .. }).then_some(m))
+    else {
+        panic!("no ReadIndex: {out:?}");
+    };
+    // The root names this node: the stream is live there until the abandon
+    // ends it.
+    h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::ReadIndexReply {
+            req: *req,
+            outcome: ReadIndexOutcome::NotHolder {
+                holder: 3,
+                gen: GEN,
+            },
+        },
+    });
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 68).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(h.core.stats.read_index_degraded, 0);
+}
+
+/// U4 (the cut applied): once the log's end of the stream reached the
+/// holder (`void_cut`), its read is the root's to answer, even inside the
+/// last window. Fails on the parent: answered from the replica.
+#[test]
+fn a_read_at_a_holder_whose_stream_the_log_ended_goes_to_the_root() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    let out = read(&mut h, 69, dir);
+    assert!(is(&out, 69, "Holder"), "inside the window: {out:?}");
+    Replica::void_stream(&h.meta, GEN, 0);
+    Replica::note_void_cut(&h.meta, GEN, 0);
+    let out = read(&mut h, 70, dir);
+    assert!(answered(&out, 70).is_none(), "{out:?}");
+    assert_eq!(read_index_sent_to(&out), vec![1], "{out:?}");
+}
+
+/// A reader of the keys at another node never sees this: the read of a
+/// subtree the table does not give this node is the root's, as before (a
+/// guard for the route's other arms).
+#[test]
+fn a_read_outside_the_holders_subtrees_is_the_roots() {
+    let (mut h, _dir, _renew) = holder(SubtreeKind::Sticky);
+    let other = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let out = h.step(Event::Control {
+        op: OpId(71),
+        req: Control::ReadIndex {
+            ino: other,
+            dir: true,
+            name: Some("f".into()),
+            ahead: ReadAhead::None,
+        },
+    });
+    assert_eq!(read_index_sent_to(&out), vec![1], "{out:?}");
+}
+
+/// SHOULD-2: an answer to a request of a previous incarnation of this node
+/// (its ids are reused) says nothing about this grant: it raises no read
+/// window.
+#[test]
+fn an_answer_to_no_request_of_this_incarnation_opens_no_read_window() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    assert_ne!(renew, OpId(9_999));
+    h.step(renewed(&h, OpId(9_999), GEN, 5_000));
+    let out = read(&mut h, 72, dir);
+    assert!(answered(&out, 72).is_none(), "{out:?}");
+}
+
+/// U7: a renewal whose answer came after its request timed out (a late
+/// answer) is a granted renewal sent when it was sent: it opens the window
+/// as an answer in time does (an availability guard: without it the holder
+/// would park every read until a renewal in time).
+#[test]
+fn a_late_granted_renewal_opens_the_read_window() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let timeout = h.core.deleg_request_timeout_ms();
+    h.advance(timeout + 1);
+    let mut out = Vec::new();
+    h.core.on_deleg_renew_timer(h.clk(), GEN, &mut out);
+    assert!(
+        renew_req(&out, GEN).is_some_and(|again| again != renew),
+        "the timed-out renewal was not sent again: {out:?}"
+    );
+    h.step(renewed(&h, renew, GEN, 5_000));
+    let out = read(&mut h, 73, dir);
+    assert!(is(&out, 73, "Holder"), "{out:?}");
+}
+
+/// U3: a read that began as a lease read, when the table did not give this
+/// node the keys, is re-routed once the table does: the holder's own read
+/// window decides, not the tail of the log in S3 and not the replica.
+/// Fails on the parent: answered from the replica.
+#[test]
+fn a_lease_read_re_routed_to_an_unrenewed_own_stream_parks() {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    let d = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let out = read(&mut h, 74, d);
+    let (get, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+    Replica::apply_segment(
+        &h.meta,
+        1,
+        1,
+        0,
+        &[],
+        &[],
+        &[
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: d,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, GEN, d, SubtreeKind::Sticky),
+        ],
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    assert!(h.core.dl.mine[&GEN].non_stealable);
+    let out = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(answered(&out, 74).is_none(), "{out:?}");
+    assert_eq!(h.core.stats.read_index_tailed, 0, "the read tailed S3");
+}
+
+/// U5 and the MUST-2 regression: a peer's ReadIndex at a holder past its
+/// window gets no index and no grant: it is sent to the root
+/// (`NotHolder`), which answers it fresh once it ends the stream, as for a
+/// stealable delegate that lapsed. Not `Busy`: that would have the peer ask
+/// the holder again until its deadline and read degraded. Fails on the
+/// parent: the holder answers with its position.
+#[test]
+fn a_peers_read_at_an_unrenewed_holder_is_sent_to_the_root() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    assert!(
+        h.deleg_read_index(h.clk(), 2, dir, Some("x")).is_none(),
+        "answered with no renewal granted"
+    );
+    let ask = |h: &mut Harness, req: u64| -> ReadIndexOutcome {
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::ReadIndex {
+                req: OpId(req),
+                ino: dir,
+                dir: true,
+                name: Some("x".into()),
+                ahead: ReadAhead::None,
+            },
+        });
+        match sends(&out).as_slice() {
+            [(2, PeerMsg::ReadIndexReply { outcome, .. })] => outcome.clone(),
+            other => panic!("expected one ReadIndexReply: {other:?}"),
+        }
+    };
+    assert!(
+        matches!(
+            ask(&mut h, 1),
+            ReadIndexOutcome::NotHolder { holder: 1, .. }
+        ),
+        "not sent to the root"
+    );
+    h.step(renewed(&h, renew, GEN, 5_000));
+    assert!(
+        matches!(ask(&mut h, 2), ReadIndexOutcome::Ok { .. }),
+        "not answered inside the window"
+    );
+    // The log's end reached the holder: the root's again, whatever the window.
+    Replica::void_stream(&h.meta, GEN, 0);
+    Replica::note_void_cut(&h.meta, GEN, 0);
+    assert!(
+        matches!(
+            ask(&mut h, 3),
+            ReadIndexOutcome::NotHolder { holder: 1, .. }
+        ),
+        "answered under an ended stream"
+    );
+}
+
+/// U6: a read delegation the holder grants runs no longer than its window:
+/// close to the window's end the grant is short. Fails on the parent: the
+/// full read ttl, which outlives the root's abandon of the stream.
+#[test]
+fn a_read_grant_never_outlives_the_holders_read_window() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, 5_000));
+    let m = margin(&h);
+    let end = sent + 5_000 - m;
+    let left = 2 * m;
+    assert!(
+        h.core.cfg.read_delegation_ttl_ms as i64 > left - m,
+        "the read ttl does not exceed what is left: nothing to cap"
+    );
+    advance_to(&mut h, end - left);
+    let Some(ReadIndexOutcome::Ok { grant, .. }) = h.deleg_read_index(h.clk(), 2, dir, Some("x"))
+    else {
+        panic!("no index inside the window");
+    };
+    let grant = grant.expect("no grant inside the window");
+    assert!(
+        grant.ttl_ms as i64 <= left - m,
+        "a grant of {} ms with {left} ms of window left",
+        grant.ttl_ms
+    );
+}
+
+/// U13: a reader that applied the root's abandon of a stream
+/// (`DelegReadVoid`, ended) asks the root for the keys of its subtrees,
+/// not the holder its table still names. Fails on the parent: asks the
+/// holder.
+#[test]
+fn a_reader_that_applied_the_abandon_asks_the_root() {
+    let mut r = Harness::new(2);
+    r.core.cfg.delegation = true;
+    r.core.cfg.p2p = true;
+    r.core.lease.cached_holder = Some(1);
+    let dir = r.meta.allocate_ino(ROOT_INO).unwrap();
+    delegated_dir_to(&r.meta, 3, dir);
+    let out = read(&mut r, 75, dir);
+    assert_eq!(read_index_sent_to(&out), vec![3], "{out:?}");
+    r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegReadVoid {
+            req: OpId(500),
+            gen: GEN,
+            scope: crate::event::VoidScope::Ended,
+        },
+    });
+    let out = read(&mut r, 76, dir);
+    assert_eq!(read_index_sent_to(&out), vec![1], "{out:?}");
+}
+
+/// Drives the abandon of node 3's stream (`gen`, no reader to void) from the
+/// moment the root accepts the command, answering the void requests; the
+/// command is answered once the stream ended.
+fn abandon_answered(h: &mut Harness, op: u64) -> Vec<Action> {
+    let started = abandon_node(h, op, 3, None, true);
+    let voids: Vec<(NodeId, OpId)> = void_reqs(&started)
+        .into_iter()
+        .map(|(to, req, _)| (to, req))
+        .collect();
+    let mut out = started;
+    for (from, req) in voids {
+        out = h.step(Event::Peer {
+            from,
+            msg: PeerMsg::DelegationRecalled { req },
+        });
+    }
+    out
+}
+
+fn tick_abandon(h: &mut Harness) -> Vec<Action> {
+    h.hold(2, None);
+    let mut out = Vec::new();
+    h.core.on_abandon_timer(h.clk(), &h.meta, &mut out);
+    out
+}
+
+/// U9 (and the review's MUST-1): the root journals the end of an abandoned
+/// stream only after the end of the holder's last renewal's window, though
+/// every reader answered its void at once, and though a seal or a release
+/// shortened the window table's `until` (the end of what the root outwaits,
+/// which a renewal's grant does not set again). Fails on the parent: ended
+/// at once.
+#[test]
+fn an_abandon_ends_a_stream_only_after_its_holders_last_window() {
+    let (mut h, gen) = root_with_a_silent_sticky_holder();
+    let floor = h.core.dw.renewed_until(gen).expect("the generation's slot");
+    // `until` shortened, as a prev-root clear or a seal does (on a closed slot).
+    h.core.dw.close(gen);
+    assert!(h.core.dw.set_until_closed(gen, h.clk().wait));
+    assert!(
+        h.clk().wait < floor,
+        "the window is over already: {floor:?}"
+    );
+    let out = abandon_answered(&mut h, 910);
+    assert!(
+        answer_of(&out, 910).is_none(),
+        "ended inside the window: {out:?}"
+    );
+    assert!(!h.core.dl.gens[&gen].ended);
+    h.advance((floor.0 - h.clk().wait.0 - 1) as u64);
+    let out = tick_abandon(&mut h);
+    assert!(answer_of(&out, 910).is_none(), "{out:?}");
+    assert!(!h.core.dl.gens[&gen].ended, "ended a millisecond early");
+    h.advance(1);
+    let out = tick_abandon(&mut h);
+    assert!(matches!(answer_of(&out, 910), Some(Ok(_))), "{out:?}");
+    assert!(h.core.dl.gens[&gen].ended);
+}
+
+/// U10: a stream the root inherited from its predecessor (the takeover
+/// seeds its window with the reclaim horizon and, after a fast takeover, the
+/// takeover slack: the predecessor may have granted up to then) is ended by
+/// an abandon right after the takeover only past that horizon. Fails on the
+/// parent: ended at once.
+fn abandon_after_a_takeover(slack_ms: u64) {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+    Replica::apply_segment(
+        &h.meta,
+        1,
+        1,
+        0,
+        &[],
+        &[],
+        &[
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, GEN, dir, SubtreeKind::Sticky),
+        ],
+    )
+    .unwrap();
+    h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+    h.hold(2, None);
+    let inherited_at = h.clk().wait;
+    h.core.dl.inherit_slack_ms = slack_ms;
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    assert!(
+        h.core.dl.gens[&GEN].inherited && !h.core.dl.gens[&GEN].ended,
+        "the stream was not inherited"
+    );
+    // What the takeover seeded the stream's window with.
+    let span = (h.core.reclaim_horizon_ms() + slack_ms) as i64;
+    h.advance(100);
+    let out = abandon_answered(&mut h, 911);
+    assert!(
+        answer_of(&out, 911).is_none(),
+        "ended right after the takeover: {out:?}"
+    );
+    // Every reader answered: only the window is waited for.
+    assert!(!h.core.dl.abandons[0].audience_unknown);
+    assert!(h.core.dl.abandons[0].asked.is_empty());
+    h.advance((inherited_at.0 + span - h.clk().wait.0 - 1) as u64);
+    let out = tick_abandon(&mut h);
+    assert!(answer_of(&out, 911).is_none(), "{out:?}");
+    assert!(!h.core.dl.gens[&GEN].ended, "ended a millisecond early");
+    h.advance(1);
+    let out = tick_abandon(&mut h);
+    assert!(matches!(answer_of(&out, 911), Some(Ok(_))), "{out:?}");
+}
+
+#[test]
+fn an_abandon_right_after_a_takeover_outwaits_the_predecessors_grants() {
+    abandon_after_a_takeover(0);
+}
+
+/// After a fast takeover the window also holds the takeover slack (the
+/// predecessor may have granted within it of a proof older than this
+/// tenure): the review's MUST-1.
+#[test]
+fn an_abandon_right_after_a_fast_takeover_outwaits_the_takeover_slack_too() {
+    abandon_after_a_takeover(750);
+}
+
+/// U8: the abandon closes the stream's window slot, so that the root's
+/// off-core answerer extends nothing while it waits (rule 2). The slot of a
+/// sticky stream is open only under the simulation's negative control
+/// `ttl_reclaims_sticky`, which the test sets; in the product it is closed
+/// from the start, and this is a guard. Fails on the parent: still open.
+#[test]
+fn an_abandon_closes_the_streams_window_slot() {
+    let (mut h, d1, _d2) = super::step4_sticky::root_with_two_dirs();
+    h.core.cfg.ttl_reclaims_sticky = true;
+    h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+    h.core.roster.rebuild_audience_for_test();
+    let (ok, out) = super::step4_sticky::control_delegate(&mut h, 900, d1, 3, true);
+    assert!(ok, "{out:?}");
+    let gen = super::step4_sticky::sticky_gen_of(&h, d1);
+    assert!(
+        h.core.dw.get(gen).is_some_and(|w| w.open),
+        "the slot is not open: the knob did not make it eligible"
+    );
+    h.advance(h.core.cfg.delegation_ttl_ms + 1);
+    let out = abandon_node(&mut h, 910, 3, None, true);
+    assert!(answer_of(&out, 910).is_none(), "{out:?}");
+    assert!(
+        h.core.dw.get(gen).is_some_and(|w| !w.open),
+        "the abandon left the slot open"
+    );
+}
+
+/// U11: the root's own sticky stream is read as the root reads: a fenced
+/// lease (a release in its last section) answers a peer's strict read at
+/// the stream with `Busy`, as at the root's own path; it is not served
+/// under the stream's unbounded grant. Fails on the parent: the stream
+/// answers with its position.
+#[test]
+fn a_peers_read_at_the_roots_own_stream_follows_the_roots_lease() {
+    use super::root_own_sticky::{archive_and_step, own_grant_of, root_dominates, root_with_peer};
+    let (mut h, dirs) = root_with_peer(Some(500));
+    h.core.cfg.read_delegations = true;
+    root_dominates(&mut h, dirs[0]);
+    let d = own_grant_of(&h, dirs[0]).expect("the root holds a sticky grant on /w1");
+    archive_and_step(&mut h);
+    assert!(h.core.dl.mine.contains_key(&d.gen), "not installed");
+    let ask = |h: &mut Harness, req: u64| -> ReadIndexOutcome {
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::ReadIndex {
+                req: OpId(req),
+                ino: dirs[0],
+                dir: true,
+                name: Some("f".into()),
+                ahead: ReadAhead::None,
+            },
+        });
+        sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| match m {
+                PeerMsg::ReadIndexReply { outcome, .. } if to == 2 => Some(outcome.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no reply: {out:?}"))
+    };
+    assert!(
+        matches!(ask(&mut h, 1), ReadIndexOutcome::Ok { .. }),
+        "not answered while the lease is open"
+    );
+    h.core.lease.releasing = true;
+    assert!(
+        matches!(ask(&mut h, 2), ReadIndexOutcome::Busy),
+        "answered under a fenced lease"
+    );
+}
+
+/// T4: several reads parked on one stream ask for one renewal, and one granted
+/// renewal answers them all.
+#[test]
+fn several_parked_reads_share_one_renewal() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let out = read(&mut h, 80, dir);
+    let (_, retry_a) = read_timers(&out);
+    let out = read(&mut h, 81, dir);
+    let (_, retry_b) = read_timers(&out);
+    assert!(
+        answered(&out, 80).is_none() && answered(&out, 81).is_none(),
+        "{out:?}"
+    );
+    assert!(renew_req(&out, GEN).is_none(), "a second renewal: {out:?}");
+    h.step(renewed(&h, renew, GEN, 5_000));
+    h.advance(h.core.dl_t().lock_poll);
+    let a = h.step(Event::Timer { id: retry_a });
+    let b = h.step(Event::Timer { id: retry_b });
+    assert!(is(&a, 80, "Holder") && is(&b, 81, "Holder"), "{a:?} {b:?}");
+}
+
+/// T4: once a read ended at its deadline nothing of it is left to answer
+/// it again (the retry timer that was pending finds no read).
+#[test]
+fn a_read_that_ended_at_its_deadline_is_not_answered_again() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let out = read(&mut h, 82, dir);
+    let (deadline, retry) = read_timers(&out);
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 82).as_deref(), Some("Unserved"), "{out:?}");
+    h.step(renewed(&h, renew, GEN, 5_000));
+    let out = h.step(Event::Timer { id: retry });
+    assert!(answered(&out, 82).is_none(), "answered twice: {out:?}");
+}
+
+/// A read that began under the stream ends `EIO` also if the stream is gone
+/// from this node's state by its deadline (the log's end applied, the table
+/// dropped it) and the root and S3 could not be reached: it is not then
+/// answered degraded, as an ordinary cut reader is.
+#[test]
+fn a_read_begun_under_the_stream_ends_unserved_though_the_stream_ended() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    let out = read(&mut h, 83, dir);
+    assert!(answered(&out, 83).is_none(), "{out:?}");
+    let (deadline, _) = read_timers(&out);
+    h.core.dl.mine.remove(&GEN);
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 83).as_deref(), Some("Unserved"), "{out:?}");
+}
+
+/// S1: `Config::holder_reads_unbounded` is the sim's negative control and
+/// restores the bug in every read path. No source of any crate but the core's
+/// own may mention it (the engine, CLI and harness build `Config` from their
+/// settings and the environment: none maps to it). The simulation under
+/// `tests/` is not product code.
+#[test]
+fn no_product_code_sets_the_unbounded_holder_reads_control() {
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a source directory") {
+            let path = entry.expect("read a directory entry").path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let own_core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/core")
+        .canonicalize()
+        .expect("the core's source directory");
+    let mut scanned = 0;
+    let mut found = Vec::new();
+    for krate in std::fs::read_dir(&crates).expect("read the crates directory") {
+        let src = krate.expect("read a crate entry").path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        for f in files {
+            scanned += 1;
+            let text = std::fs::read_to_string(&f).expect("read a source file");
+            let f = f.canonicalize().expect("a source path");
+            if text.contains("holder_reads_unbounded") && !f.starts_with(&own_core) {
+                found.push(f);
+            }
+        }
+    }
+    assert!(
+        scanned > 100,
+        "scanned only {scanned} sources: the walk is wrong"
+    );
+    assert!(
+        found.is_empty(),
+        "product code mentions the control: {found:?}"
+    );
+}
+
+// ---- the second round (review MUST-A, S2, S5, S7) ----
+
+/// The deadline timer of the read `out` started (no retry timer: the read
+/// went to the root).
+fn deadline_timer(out: &[Action]) -> TimerId {
+    let deadline = timers(out, TimerKind::ReadIndexDeadline);
+    assert_eq!(deadline.len(), 1, "{out:?}");
+    deadline[0]
+}
+
+/// The ReadIndex request `out` sent to the root (node 1): its id.
+fn read_index_req(out: &[Action]) -> OpId {
+    sends(out)
+        .into_iter()
+        .find_map(|(to, m)| match m {
+            PeerMsg::ReadIndex { req, .. } if to == 1 => Some(*req),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no ReadIndex to the root: {out:?}"))
+}
+
+/// The root's answer to ReadIndex `req`: a position, with a read grant.
+fn root_position(h: &mut Harness, req: OpId, grant: bool) -> Vec<Action> {
+    h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::ReadIndexReply {
+            req,
+            outcome: ReadIndexOutcome::Ok {
+                position: Position {
+                    seq: 3,
+                    pending: None,
+                    streams: Default::default(),
+                },
+                grant: grant.then_some(crate::event::ReadGrantMsg {
+                    id: 9,
+                    ttl_ms: 5_000,
+                    epoch: 1,
+                }),
+                ahead: None,
+            },
+        },
+    })
+}
+
+/// The log's end of the stream reached this node (the table still names it:
+/// the route goes to the root through `void_cut`, as after the sync).
+fn log_ended_the_stream(h: &Harness) {
+    Replica::void_stream(&h.meta, GEN, 0);
+    Replica::note_void_cut(&h.meta, GEN, 0);
+}
+
+/// The log's end of the stream is applied here as a segment: the table gives
+/// the keys to the root, `void_cut` is known, and `mine` still holds the
+/// stream (the table sync that drops it has not run).
+fn log_ended_the_stream_by_a_segment(h: &Harness, dir: Ino) {
+    Replica::apply_segment(
+        &h.meta,
+        2,
+        1,
+        0,
+        &[],
+        &[],
+        &[LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: GEN,
+            through: 0,
+        }],
+    )
+    .expect("the segment with the stream's end");
+    assert!(Replica::void_cut(&h.meta, GEN).is_some(), "no void cut");
+    assert!(
+        matches!(
+            Replica::resolve_ownership(&h.meta, &Core::read_keys(dir, Some("f"))),
+            Ownership::Root
+        ),
+        "the table still gives the keys to the stream"
+    );
+}
+
+/// MUST-A, exit 2: the log's end of the stream is applied here, the strand of
+/// its rows not yet run (`mine` holds the stream until the table sync). The
+/// root answers the read with a position; the replica, cut from the log, may
+/// never reach it: the engine ends the read `EIO` then, not degraded
+/// (`eio_on_timeout`). Fails on the parent: the answer has no such flag.
+#[test]
+fn a_position_for_a_read_under_the_ended_stream_ends_eio_if_the_wait_times_out() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    log_ended_the_stream_by_a_segment(&h, dir);
+    let out = read(&mut h, 90, dir);
+    assert_eq!(read_index_sent_to(&out), vec![1], "{out:?}");
+    let out = root_position(&mut h, read_index_req(&out), false);
+    let answer = answered(&out, 90).expect("answered");
+    assert!(
+        answer.starts_with("Position") && answer.contains("eio_on_timeout: true"),
+        "{answer}"
+    );
+}
+
+/// The flag is for keys under this node's own stream only: a read elsewhere
+/// is an ordinary reader's, whose wait that times out is degraded (M6's rule).
+#[test]
+fn a_position_for_a_read_outside_the_own_stream_is_an_ordinary_readers() {
+    let (mut h, _dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    log_ended_the_stream(&h);
+    let other = h.meta.allocate_ino(ROOT_INO).unwrap();
+    let out = read(&mut h, 91, other);
+    let out = root_position(&mut h, read_index_req(&out), false);
+    let answer = answered(&out, 91).expect("answered");
+    assert!(
+        answer.starts_with("Position") && answer.contains("eio_on_timeout: false"),
+        "{answer}"
+    );
+}
+
+/// A read that began under the live stream and was parked ends `EIO` on a
+/// position too, if the stream is gone from this node's state by then
+/// (the table sync dropped it): the read began as the holder's.
+#[test]
+fn a_position_for_a_read_that_began_under_the_stream_ends_eio_if_the_wait_times_out() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    let out = read(&mut h, 92, dir);
+    let (_, retry) = read_timers(&out);
+    assert!(answered(&out, 92).is_none(), "{out:?}");
+    h.core.dl.mine.remove(&GEN);
+    h.advance(h.core.dl_t().lock_poll);
+    let out = h.step(Event::Timer { id: retry });
+    let out = root_position(&mut h, read_index_req(&out), false);
+    let answer = answered(&out, 92).expect("answered");
+    assert!(
+        answer.starts_with("Position") && answer.contains("eio_on_timeout: true"),
+        "{answer}"
+    );
+}
+
+/// No read delegation is installed from such an answer: a later read of the
+/// inode would be served under it from the same replica, with only the
+/// position's session wait (which may time out) between it and the read.
+#[test]
+fn a_position_under_the_ended_stream_installs_no_read_delegation() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    log_ended_the_stream_by_a_segment(&h, dir);
+    let out = read(&mut h, 93, dir);
+    let out = root_position(&mut h, read_index_req(&out), true);
+    let answer = answered(&out, 93).expect("answered");
+    assert!(answer.contains("delegated: false"), "{answer}");
+    assert!(
+        h.meta.read_delegations().valid(dir, h.honour()).is_none(),
+        "a delegation was installed"
+    );
+}
+
+/// MUST-A, exit 2, the deadline: the log's end is applied here, the read began
+/// after it, and neither the root nor S3 answers: `EIO`, not degraded (the
+/// table resolves the keys to the root, and `mine` still holds the stream's
+/// unstranded rows). Fails on the parent: degraded.
+#[test]
+fn a_read_after_the_logs_end_reached_this_node_ends_unserved_without_an_answer() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    log_ended_the_stream_by_a_segment(&h, dir);
+    let out = read(&mut h, 94, dir);
+    assert!(answered(&out, 94).is_none(), "{out:?}");
+    let deadline = deadline_timer(&out);
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 94).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(h.core.stats.read_index_degraded, 0);
+}
+
+/// Once the strand ran and the state is gone, a read of the keys is an
+/// ordinary reader's: degraded at its deadline (the replica no longer holds
+/// the stream's rows).
+#[test]
+fn a_read_after_the_stream_was_dropped_is_an_ordinary_readers() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    h.step(renewed(&h, renew, GEN, 5_000));
+    log_ended_the_stream(&h);
+    h.core.dl.mine.remove(&GEN);
+    let out = read(&mut h, 95, dir);
+    let deadline = deadline_timer(&out);
+    let out = deadline_fires(&mut h, deadline);
+    assert_eq!(answered(&out, 95).as_deref(), Some("Degraded"), "{out:?}");
+}
+
+/// S5: request ids carry the incarnation in their high bits, so an answer to
+/// a request of this node's previous process (the same low bits) is no
+/// answer to any request of this one: it opens no read window.
+#[test]
+fn an_answer_to_a_previous_incarnations_request_with_the_same_sequence_opens_no_read_window() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let previous = OpId(renew.0 ^ (1 << 40));
+    assert_ne!(previous, renew);
+    h.step(renewed(&h, previous, GEN, 5_000));
+    let out = read(&mut h, 97, dir);
+    assert!(answered(&out, 97).is_none(), "{out:?}");
+}
+
+/// S2: the abandon's floor, where a generation has no window slot, is read
+/// from now (the longest a grant given by now can run), not from the
+/// generation's original grant, which may be long past: the end is not
+/// journaled while the holder may still be inside a window. Fails on the
+/// parent: ended at once (it has no floor).
+#[test]
+fn an_abandon_of_a_generation_with_no_window_slot_waits_from_now() {
+    let (mut h, gen) = root_with_a_silent_sticky_holder();
+    // The original grant is long past.
+    h.core
+        .dl
+        .gens
+        .get_mut(&gen)
+        .expect("the generation")
+        .granted = WaitMs(-1_000_000_000);
+    h.core.dw.remove(gen);
+    let reach = h.clk().wait.0 + (h.core.reclaim_horizon_ms() + h.core.dl.inherit_slack_ms) as i64;
+    let out = abandon_answered(&mut h, 920);
+    assert!(answer_of(&out, 920).is_none(), "ended at once: {out:?}");
+    h.advance((reach - h.clk().wait.0 - 1) as u64);
+    let out = tick_abandon(&mut h);
+    assert!(answer_of(&out, 920).is_none(), "{out:?}");
+    assert!(!h.core.dl.gens[&gen].ended, "ended a millisecond early");
+    h.advance(1);
+    let out = tick_abandon(&mut h);
+    assert!(matches!(answer_of(&out, 920), Some(Ok(_))), "{out:?}");
+}
+
+/// S7: a stealable delegate's read authority is its `until`, as it was: the
+/// window the non-stealable streams have is not required of it, so a stealable
+/// delegate that has had no renewal granted answers a peer's read while its
+/// `until` holds (a guard: green on the parent).
+#[test]
+fn a_stealable_delegate_without_a_read_window_still_answers_a_peers_read() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    h.core
+        .dl
+        .mine
+        .get_mut(&GEN)
+        .expect("the stream")
+        .non_stealable = false;
+    assert!(
+        h.deleg_read_index(h.clk(), 2, dir, Some("x")).is_some(),
+        "a stealable delegate refused a peer's read for want of a read window"
+    );
+}
+
+/// S2: the abandon's floor is only raised, in release builds too (a debug
+/// build asserts it): a window slot lowered by a bug elsewhere must not end
+/// the stream inside a window it had given. (Release only: the debug assertion
+/// is the check there.)
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_lowered_window_slot_never_lowers_the_abandons_floor() {
+    let (mut h, gen) = root_with_a_silent_sticky_holder();
+    let floor = h.core.dw.renewed_until(gen).expect("the generation's slot");
+    let out = abandon_answered(&mut h, 930);
+    assert!(answer_of(&out, 930).is_none(), "{out:?}");
+    let now = h.clk().wait;
+    assert!(now < floor, "the window is over already: {floor:?}");
+    h.core.dw.insert(gen, 3, now, now, false);
+    h.advance((floor.0 - now.0 - 1) as u64);
+    let out = tick_abandon(&mut h);
+    assert!(answer_of(&out, 930).is_none(), "{out:?}");
+    assert!(!h.core.dl.gens[&gen].ended, "ended inside the window");
+}

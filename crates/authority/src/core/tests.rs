@@ -110146,6 +110146,8 @@ mod relunr;
 #[path = "lockspan_tests.rs"]
 mod lockspan;
 
+#[path = "abread_tests.rs"]
+mod abread;
 #[path = "ackfix_tests.rs"]
 mod ackfix;
 #[path = "ackfix_barrier_tests.rs"]

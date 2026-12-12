@@ -331,6 +331,11 @@ fn replay_seed() {
         Ok("sticky-root-failover-slow") => sticky_root_failover_slow_config(),
         Ok("sticky-holder-abandoned") => sticky_holder_abandoned_config(),
         Ok("sticky-holder-abandoned-s3less") => sticky_holder_abandoned_s3less_config(),
+        Ok("sticky-abandon-root-failover-fast") => sticky_abandon_root_failover_config(800),
+        Ok("sticky-abandon-root-failover-slow") => sticky_abandon_root_failover_config(8_000),
+        Ok("sticky-abandon-holder-restart") => sticky_abandon_holder_restart_config(),
+        Ok("designated-holder-abandoned") => designated_holder_abandoned_config(),
+        Ok("designated-holder-abandoned-s3less") => designated_holder_abandoned_s3less_config(),
         Ok("sticky-holder-root-cut-requester-too") => sticky_holder_root_cut_requester_too_config(),
         Ok("sticky-backed-root-latency") => sticky_backed_root_latency_config(),
         Ok("barrier-forwarded") => barrier_forwarded_config(),
@@ -2943,6 +2948,60 @@ fn sticky_holder_abandoned_s3less_config() -> SimConfig {
             },
         ],
         ..ackfix_sticky_base()
+    }
+}
+
+/// Q-ABANDON-STALE-READ (review S8), `sticky-holder-abandoned` with the root
+/// failing over while the abandon's wait runs (the abandon is asked at 8 s and
+/// waits for the holder's last renewal's window): the root is killed 500 ms
+/// later and comes back with its journal after `restart_ms` (fast: inside the
+/// wait; slow: after it). The next root ends the stream, or the command is
+/// retried (`within_ms`); node 3's ops must end.
+fn sticky_abandon_root_failover_config(restart_ms: u64) -> SimConfig {
+    let mut config = sticky_holder_abandoned_config();
+    config.faults.push(ScheduledFault {
+        at_ms: 8_500,
+        kind: FaultKind::CrashHolder {
+            restart_ms: Some(restart_ms),
+            keep_journal: true,
+        },
+    });
+    config
+}
+
+/// `sticky-abandon-holder-restart`: the abandoned holder (cut from the root)
+/// restarts with its journal while the abandon's wait runs: its stream is
+/// installed again with no renewal granted (`read_until` 0).
+fn sticky_abandon_holder_restart_config() -> SimConfig {
+    let mut config = sticky_holder_abandoned_config();
+    config.faults.push(ScheduledFault {
+        at_ms: 8_500,
+        kind: FaultKind::CrashNode {
+            node: 2,
+            restart_ms: Some(3_000),
+            keep_journal: true,
+        },
+    });
+    config
+}
+
+/// `designated-holder-abandoned`: `sticky-holder-abandoned` with `a` an
+/// offline designation of node 2 (the other non-stealable kind).
+fn designated_holder_abandoned_config() -> SimConfig {
+    SimConfig {
+        sticky_delegations: Vec::new(),
+        designations: vec![("a".into(), 2)],
+        ..sticky_holder_abandoned_config()
+    }
+}
+
+/// `designated-holder-abandoned-s3less`: the same with the cuts of
+/// `sticky-holder-abandoned-s3less`.
+fn designated_holder_abandoned_s3less_config() -> SimConfig {
+    SimConfig {
+        sticky_delegations: Vec::new(),
+        designations: vec![("a".into(), 2)],
+        ..sticky_holder_abandoned_s3less_config()
     }
 }
 
@@ -8957,6 +9016,11 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-root-failover-slow" => sticky_root_failover_slow_config(),
         "sticky-holder-abandoned" => sticky_holder_abandoned_config(),
         "sticky-holder-abandoned-s3less" => sticky_holder_abandoned_s3less_config(),
+        "sticky-abandon-root-failover-fast" => sticky_abandon_root_failover_config(800),
+        "sticky-abandon-root-failover-slow" => sticky_abandon_root_failover_config(8_000),
+        "sticky-abandon-holder-restart" => sticky_abandon_holder_restart_config(),
+        "designated-holder-abandoned" => designated_holder_abandoned_config(),
+        "designated-holder-abandoned-s3less" => designated_holder_abandoned_s3less_config(),
         "sticky-holder-root-cut-requester-too" => sticky_holder_root_cut_requester_too_config(),
         "sticky-backed-root-latency" => sticky_backed_root_latency_config(),
         "barrier-forwarded" => barrier_forwarded_config(),
@@ -9507,6 +9571,15 @@ fn sweep_config() {
         {
             c.holder_beats = sim::run::HolderBeats::Thread;
         }
+        // Q-ABANDON-STALE-READ: `AUTHORITY_SIM_DENSE=1` makes any
+        // configuration's workload dense (30 names, 120 operations per client,
+        // 90% reads), which reaches an abandoned holder's stale read (the
+        // directed pin's workload).
+        if std::env::var("AUTHORITY_SIM_DENSE").as_deref() == Ok("1") {
+            c.names = 30;
+            c.ops_per_client = 120;
+            c.read_ratio = 0.9;
+        }
         // Plan 43 C7a: `AUTHORITY_SIM_RATES=1:-250000,2:250000` sets the
         // nodes' oscillator rates (ppm) of any configuration, and the
         // budget to the largest of them (`AUTHORITY_SIM_BUDGET=<ppm>`
@@ -9967,6 +10040,21 @@ fn sweep_config() {
                     if fz.iter().any(|n| *n > 0) {
                         eprintln!("SWEEP-FROZEN-SETTLE {label} seed {seed}: {fz:?}");
                     }
+                    // Q-ABANDON-STALE-READ: how strict reads ended, summed over
+                    // the nodes: degraded and answered by the core's ReadIndex,
+                    // refused by the core (`EIO`, path `unserved ReadIndex`),
+                    // refused by an ADR-57 hold, degraded by the session wait.
+                    eprintln!(
+                        "SWEEP-READS {label} seed {seed}: read_index_degraded {} read_index_answered {} \
+                         unserved_by_core {} unserved_after_position {} unserved {} degraded {} degraded_violations {}",
+                        report.stats.values().map(|s| s.read_index_degraded).sum::<u64>(),
+                        report.stats.values().map(|s| s.read_index_answered).sum::<u64>(),
+                        report.sessions.unserved_by_core.len(),
+                        report.sessions.unserved_after_position.len(),
+                        report.sessions.unserved,
+                        report.sessions.degraded,
+                        report.sessions.degraded_violations + report.cto.degraded_violations
+                    );
                     eprintln!(
                         "SWEEP-QSLA {label} seed {seed}: settles {} lease_asks {} final_asks {} \
                          lease_gets {} acquire_jobs {} by_req_at_quiesce {}",
@@ -30086,42 +30174,172 @@ fn a_probe_to_a_root_lost_for_good_takes_the_lease_in_the_sim() {
     }
 }
 
-/// Q-ABANDON-STALE-READ (the "freshreads" item), an EXPECTED-RED pin of a
-/// hazard that exists on main and is not ackfix's or doubtfence's. The operator
-/// abandons a live holder that is cut from S3 and from the root; a non-stealable
-/// holder honours its stream with no time bound (`DelegateState::until` is set
-/// to its maximum at the install, and it never lapses), so
-/// `Core::deleg_read_owner_gen` keeps answering its own strict reads from its own
-/// replica until it applies the abandon from the log (`void_cut`), and a read at
-/// it misses what the root completed for a peer after the abandon.
-/// Seed 498 under slow lease reads (the earlier pin) reached it on main only,
-/// and ADR-87/88 moved the schedule off it: 1 of 3000 seeds on main, 0 of
-/// 14000 on the doubtfence stack. This pin does not depend on the schedule: the
-/// cell's workload is made dense (30 names, 120 ops per client, 90% reads),
-/// which reaches the stale read at node 2 in 10 of the first 150 seeds on main
-/// and on the stack alike (1, 30, 51, 57, 65, 67, 79, 81, 86, 89), by the
-/// session checker (`causal_order`) that runs before the close-to-open check.
-/// Each seed must still fail, at node 2's read of `a/` (the holder's own
-/// directory). It turns red the day a holder whose renewals are silent stops
-/// serving reads under an unbounded grant: then it is deleted, not weakened.
+/// Q-ABANDON-STALE-READ (the "freshreads" item): an abandoned holder serves no
+/// strict read from its own replica past its last renewal. The operator abandons
+/// a live holder that is cut from S3 and from the root; a non-stealable holder
+/// honoured its stream without a time bound (`DelegateState::until`, set to its
+/// maximum at the install), so `Core::deleg_read_owner_gen` kept answering its
+/// own strict reads from its own replica until it applied the abandon from the
+/// log, and a read at it missed what the root completed for a peer after the
+/// abandon. Seed 498 of the plain cell under slow lease reads reached it on main
+/// only (the earlier pin); the cell's workload made dense (30 names, 120 ops per
+/// client, 90% reads) reaches it in 10 of the first 150 seeds on main and on the
+/// doubtfence stack alike (1, 30, 51, 57, 65, 67, 79, 81, 86, 89), by the session
+/// checker (`causal_order`), at node 2's read of `a/` (the holder's own
+/// directory). With the fix the holder's strict read waits for a renewal and ends
+/// `EIO` when none comes in its budget, never degraded. The oracles exempt a
+/// degraded read, so a green run proves nothing by itself: the reads are counted
+/// per seed. No read of node 2 under `a/` ends degraded by the core's answer
+/// (path `degraded ReadIndex`), and none by the session wait but the pinned
+/// post-strand ones; some are refused by the core. A read the root answered with a position that this node's replica, cut
+/// from S3, does not reach within the session wait ends `EIO` too (the answer's
+/// `eio_on_timeout`: the keys are under this node's own stream), and so does a
+/// read that began after the log's end reached node 2 while it still holds the
+/// stream's state. A read after the state was dropped is an ordinary reader's
+/// (`post_strand_slow_replica_reads`).
 #[test]
-fn an_abandoned_holder_still_serves_a_stale_strict_read_until_it_applies_the_abandon() {
-    for seed in [1u64, 30, 51, 57] {
-        let mut config = label_config("sticky-holder-abandoned-s3less");
-        config.lease_reads = SLOW_LEASE_READS;
-        config.names = 30;
-        config.ops_per_client = 120;
-        config.read_ratio = 0.9;
-        let e = run_seed(seed, config).expect_err(
-            "the stale read at the abandoned holder is a known hazard (Q-ABANDON-STALE-READ)",
+fn an_abandoned_holder_serves_no_strict_read_past_its_last_renewal() {
+    let mut refused = 0;
+    for seed in [1u64, 30, 51, 57, 65, 67, 79, 81, 86, 89] {
+        let report =
+            run_seed(seed, dense_abandoned_config()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = abandoned_read_counts(&report);
+        eprintln!(
+            "seed {seed}: node 2 under a/: {} refused by the core (EIO), {} degraded by the core, \
+             {} degraded by the session wait; degraded violations: session {} cto {}; \
+             node 2 read_index_degraded {}",
+            c.refused,
+            c.degraded_by_core,
+            c.degraded_by_session_wait,
+            report.sessions.degraded_violations,
+            report.cto.degraded_violations,
+            report.stats[&2].read_index_degraded
         );
-        assert!(
-            (e.contains("session guarantee violated") || e.contains("close-to-open violated"))
-                && e.contains("node 2")
-                && e.contains(" read a/"),
-            "seed {seed} failed by something else: {e}"
+        assert_eq!(
+            c.degraded_by_core, 0,
+            "seed {seed}: node 2 answered a read of a/ degraded"
         );
+        // The root's position that this S3-cut replica never reaches ends the
+        // read `EIO` as well (`ReadAnswer::Position::eio_on_timeout`).
+        assert_eq!(
+            c.degraded_by_session_wait,
+            post_strand_slow_replica_reads(seed),
+            "seed {seed}: node 2 answered a read of a/ degraded by the session wait"
+        );
+        refused += c.refused;
     }
+    assert!(
+        refused > 0,
+        "no read of node 2 was refused by the core: the holder's own reads never met the new path"
+    );
+}
+
+/// The pin's cell with the holder cut from S3 only: it reaches its root, which
+/// refuses its renewals during the abandon's wait and answers it afterwards.
+/// Nothing is answered degraded by the holder's replica (during the wait its
+/// reads end `EIO`, after it the root answers them with a position): none by the
+/// session wait, and no oracle fires. By the core's degraded answer one read
+/// (seed 65): it began 40 s after node 2's state of the stream was dropped (an
+/// ordinary reader's, node 2's S3 is out), as node 2's reads of `b/` do. (The
+/// counts are printed per seed.)
+#[test]
+fn an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded() {
+    let mut answered = 0;
+    for seed in [1u64, 30, 51, 57, 65, 67, 79, 81, 86, 89] {
+        let mut config = dense_abandoned_config();
+        config
+            .faults
+            .retain(|f| !matches!(f.kind, FaultKind::CutHolderFromRoot { .. }));
+        let report = run_seed(seed, config).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let c = abandoned_read_counts(&report);
+        eprintln!(
+            "seed {seed} (lag only): node 2 under a/: {} refused by the core, {} degraded by the \
+             core, {} degraded by the session wait; node 2 read_index_answered {}",
+            c.refused,
+            c.degraded_by_core,
+            c.degraded_by_session_wait,
+            report.stats[&2].read_index_answered
+        );
+        assert_eq!(c.degraded_by_session_wait, 0, "seed {seed}");
+        assert_eq!(
+            c.degraded_by_core,
+            usize::from(seed == 65),
+            "seed {seed}: node 2 answered a read of a/ degraded"
+        );
+        assert_eq!(report.sessions.degraded_violations, 0, "seed {seed}");
+        answered += report.stats[&2].read_index_answered;
+    }
+    assert!(answered > 0, "the root answered none of node 2's reads");
+}
+
+/// The reads of node 2 under `a/` that end degraded by the session wait on a
+/// dense seed, after the stream's state was dropped (the log's end applied, the
+/// strand run): an ordinary reader's, whose replica, cut from S3 until a few
+/// seconds before, has not caught up to the root's position inside the wait
+/// (seed 89: one, at t=76.9 s, the stream dropped at 72.9 s, six stranded ops
+/// still to replay). Not the holder's authority: no stream of node 2's covers
+/// the keys then, and every strict reader of a slow replica degrades so (a
+/// strict read whose wait for the position times out ends `EIO` for every node
+/// is a separate, product-wide decision). Pinned exactly: any other is red.
+fn post_strand_slow_replica_reads(seed: u64) -> usize {
+    usize::from(seed == 89)
+}
+
+/// What became of node 2's strict reads under `a/` (the holder's directory):
+/// refused by the core (`EIO`), answered by the core's degraded answer (the
+/// ReadIndex budget ran out), or answered a root's position that the replica
+/// did not reach within the session wait (degraded by the wait, a cause of its
+/// own: a replica that cannot catch up).
+struct AbandonedReads {
+    refused: usize,
+    degraded_by_core: usize,
+    degraded_by_session_wait: usize,
+}
+
+fn abandoned_read_counts(report: &Report) -> AbandonedReads {
+    let under_a = |name: &String| name.starts_with("a/");
+    AbandonedReads {
+        // (Refused by the core, and ended `EIO` by the engine's session wait on a
+        // flagged position: both are reads that ended `EIO`, never degraded.)
+        refused: report
+            .sessions
+            .unserved_by_core
+            .iter()
+            .chain(report.sessions.unserved_after_position.iter())
+            .filter(|(n, name)| *n == 2 && under_a(name))
+            .count(),
+        degraded_by_core: report
+            .sessions
+            .degraded_reads
+            .iter()
+            .filter(|(n, name, path)| *n == 2 && under_a(name) && *path == "degraded ReadIndex")
+            .count(),
+        degraded_by_session_wait: report
+            .sessions
+            .degraded_reads
+            .iter()
+            .filter(|(n, name, path)| *n == 2 && under_a(name) && *path != "degraded ReadIndex")
+            .count(),
+    }
+}
+
+/// Seed 498 of the plain cell under slow lease reads, the earlier pin of the
+/// hazard: green now.
+#[test]
+fn an_abandoned_holder_seed_498_reads_fresh() {
+    let mut config = label_config("sticky-holder-abandoned-s3less");
+    config.lease_reads = SLOW_LEASE_READS;
+    run_seed(498, config).expect("seed 498");
+}
+
+/// The dense variant of `sticky-holder-abandoned-s3less` under slow lease reads.
+fn dense_abandoned_config() -> SimConfig {
+    let mut config = label_config("sticky-holder-abandoned-s3less");
+    config.lease_reads = SLOW_LEASE_READS;
+    config.names = 30;
+    config.ops_per_client = 120;
+    config.read_ratio = 0.9;
+    config
 }
 
 /// `handover_grants_before_release` on the default config: 8 of 2,000 seeds

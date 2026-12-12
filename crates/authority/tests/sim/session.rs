@@ -94,6 +94,13 @@ pub struct SessionReport {
     /// ADR-57: reads refused (`EIO`) after the read hold span; left out of
     /// the checks, they answered nothing.
     pub unserved: usize,
+    /// Q-ABANDON-STALE-READ: reads the core refused (`EIO`, path
+    /// `unserved ReadIndex`), reads the engine ended `EIO` when the session
+    /// wait for the root's flagged position timed out (path `unserved after
+    /// position`), and reads answered degraded, by node and name.
+    pub unserved_by_core: Vec<(u64, String)>,
+    pub unserved_after_position: Vec<(u64, String)>,
+    pub degraded_reads: Vec<(u64, String, &'static str)>,
     /// Refusals placed at their own `Refused` row, and refusals with no
     /// row in an applied segment, placed by the scoped window.
     pub refusals_placed: usize,
@@ -192,6 +199,16 @@ pub fn check_sessions(
     scope: Scope,
 ) -> SessionReport {
     let unserved = reads.iter().filter(|r| r.unserved).count();
+    let unserved_by_core = reads
+        .iter()
+        .filter(|r| r.unserved && r.path == "unserved ReadIndex")
+        .map(|r| (r.node, r.name.clone()))
+        .collect();
+    let unserved_after_position = reads
+        .iter()
+        .filter(|r| r.unserved && r.path == "unserved after position")
+        .map(|r| (r.node, r.name.clone()))
+        .collect();
     let held_reads = reads.iter().filter(|r| r.held).count();
     let answered: Vec<ReadEvt> = reads.iter().filter(|r| !r.unserved).cloned().collect();
     let reads = answered.as_slice();
@@ -199,6 +216,13 @@ pub fn check_sessions(
         unserved,
         reads: reads.len(),
         degraded: reads.iter().filter(|r| r.timed_out).count(),
+        unserved_by_core,
+        unserved_after_position,
+        degraded_reads: reads
+            .iter()
+            .filter(|r| r.timed_out)
+            .map(|r| (r.node, r.name.clone(), r.path))
+            .collect(),
         held_reads,
         held_served: reads.iter().filter(|r| r.held_served).count(),
         ..Default::default()
