@@ -274,6 +274,65 @@ fn u2_a_peers_forward_at_a_sticky_holder_waits_for_the_log() {
     assert_eq!(h.core.stats.ack_classes[ARCHIVE], 1);
 }
 
+/// A settle's refusal at a sticky holder, another node's: the holder has no
+/// outcome for the rid, refuses it for good as a row of its stream, and the
+/// answer waits for the log like any peer's. Its requester must hear `Held`
+/// after the hold interval, as a retry's parked answer does: silent, a holder
+/// cut from its root looks dead to a settle that reached it once, so no
+/// ADR-77 hold begins (`sticky-holder-root-cut-requester-too` seed 160).
+#[test]
+fn u2h_a_settle_refused_for_the_log_tells_its_requester_held() {
+    let (mut h, dir) = holder(SubtreeKind::Sticky);
+    let ino = h.meta.allocate_ino(dir).unwrap();
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(500),
+            rid: Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 1,
+            },
+            op: MutateOp::Create {
+                parent: dir,
+                name: "f".into(),
+                ino,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            },
+            acked_through: 0,
+            deps: Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle: true,
+            routed_gen: 7,
+            touched_gen: 7,
+            inbox_ever: false,
+            echo: None,
+        },
+    });
+    assert_eq!(
+        h.core.stats.settles_refused, 1,
+        "the settle was not refused for good here: {out:?}"
+    );
+    assert!(
+        reply(&out, 2, 500).is_none(),
+        "answered before the log carries the refusal: {out:?}"
+    );
+    assert!(h.core.has_stream_parks(), "the refusal is not parked");
+    let [timer] = timers(&out, TimerKind::HeldReply)[..] else {
+        panic!("no single held-reply timer for the parked refusal: {out:?}");
+    };
+    h.advance(h.core.cfg.recall_hold_ms);
+    let out = h.step(Event::Timer { id: timer });
+    assert!(
+        matches!(reply(&out, 2, 500), Some((MutateOutcome::Held { .. }, _))),
+        "the requester was not told the refusal is held: {out:?}"
+    );
+    assert!(h.core.has_stream_parks(), "the hold released the refusal");
+}
+
 /// U2g, the holder's half: the root's word that its epoch group holds the
 /// row (`committed_on_group`) releases the answer; the root's `committed`
 /// alone (an epoch of one sends 0 there) does not. The acknowledgements are

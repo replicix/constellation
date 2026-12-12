@@ -49,6 +49,9 @@ struct Sim {
     sent: Vec<Sent>,
     /// What the application was told, and when (ms since the start).
     told: Option<(ClientReply, u64)>,
+    /// Nodes whose requests fail as an outage (`PeerFailed`) instead of going
+    /// unanswered: a node cut from this one.
+    cut: Vec<NodeId>,
 }
 
 fn answer_event(from: NodeId, req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
@@ -98,6 +101,7 @@ impl Sim {
             queue: VecDeque::new(),
             sent: Vec::new(),
             told: None,
+            cut: Vec::new(),
         };
         sim.queue.push_back(out);
         sim
@@ -154,6 +158,12 @@ impl Sim {
                     if let Some((outcome, gen)) = script(&sent) {
                         self.queue
                             .push_back(r.step(answer_event(to, *req, outcome, gen)));
+                    } else if self.cut.contains(&to) {
+                        self.queue.push_back(r.step(Event::PeerFailed {
+                            req: *req,
+                            to,
+                            outage: true,
+                        }));
                     }
                 }
             }
@@ -1246,6 +1256,107 @@ fn u11c_a_roots_non_final_answer_is_noted_under_ack_local() {
 fn u11d_the_unsettled_end_may_be_held_under_ack_local() {
     let (r, sim) = settling_requester();
     assert!(r.core.hold_applies(sim.rid, &r.meta));
+}
+
+/// U11e (openA), the requester side: the op is a settle that a sticky holder
+/// (node 3, generation 7) answers `Held`, its root (node 1) cut from this node,
+/// and the rid is inbox-ever, so no ordinary retry reaches the holder (ADR-47
+/// rule 3 sends a rid it knows was in an inbox to the lease holder). ADR-77's
+/// hold must go on asking while the holder, which is linked and answering,
+/// says it is alive: the final ask and the idle re-ask go to the holder of the
+/// generation the op touched, routed by it, when the root is not reached (a
+/// settle executes nothing there: the stream refuses or dedups it, rule 3).
+/// Asking only the unreached root let the hold run out one window after the
+/// holder's last `Held` (`sticky-holder-root-cut-requester-too` seed 160). The
+/// rid's inbox history is set on the op directly once it settles: the
+/// unit rig has no inbox; everything after it is the real path.
+#[test]
+fn u11e_a_held_settle_asks_the_touched_holder_when_the_root_is_not_reached() {
+    let (mut r, d1) = world();
+    assert!(!r.core.cfg.ack_s3);
+    let (a, w, _) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 if s.routed_gen == 7 => Some((MutateOutcome::held(1_000), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, a - w + 1_500, &mut script);
+    let c = sim.op(&r);
+    assert!(c.settle, "the op did not settle");
+    assert_eq!(
+        c.touched_gen, 7,
+        "the op never touched the holder's generation"
+    );
+    assert!(c.undecided_at.is_some(), "the holder's Held was not noted");
+    // From here the root is cut and the rid is known to have been in an inbox.
+    r.core.clients.get_mut(&sim.rid).unwrap().inbox_ever = true;
+    sim.cut.push(1);
+    let from = sim.sent.len();
+    sim.run(&mut r, a + 3 * w, &mut script);
+    assert!(
+        sim.told.is_none(),
+        "the hold ended at {:?} while the holder answered",
+        sim.told
+    );
+    let asked = sim.targets_since(from);
+    assert!(
+        asked.contains(&(3, 7)),
+        "the holder was never asked, routed by its generation: {asked:?}"
+    );
+}
+
+/// U11f (openA, a guard of the fix): the holder is cut from the start, so its
+/// outage began long before the end of the op; the root keeps saying
+/// `HolderUnreachable` (the hold is alive on its word) until it is cut too, and
+/// the rid is then known to have been in an inbox. The hold asks the holder no
+/// more once its outage has outlasted the grace (`reaches`), so with nobody
+/// refreshing it the hold ends in doubt as it did.
+#[test]
+fn u11f_a_held_settle_does_not_ask_a_holder_that_is_not_reached() {
+    let (mut r, d1) = world();
+    let (a, w, _) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    sim.cut.push(3);
+    let cut_at = std::cell::Cell::new(u64::MAX);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        1 if s.at < cut_at.get() => Some((unreachable_root(1_000), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, a - w + 1_200, &mut script);
+    let c = sim.op(&r);
+    assert!(c.settle, "the op did not settle");
+    assert!(
+        c.undecided_at.is_some(),
+        "the root's HolderUnreachable was not noted"
+    );
+    let began = sim
+        .sent
+        .iter()
+        .find(|s| s.to == 3)
+        .expect("no send to the cut holder")
+        .at;
+    cut_at.set(sim.elapsed(&r));
+    r.core.clients.get_mut(&sim.rid).unwrap().inbox_ever = true;
+    sim.cut.push(1);
+    sim.run(&mut r, a + 6 * w, &mut script);
+    assert!(
+        is_in_doubt(&sim.told),
+        "the op was told {:?}, not in doubt",
+        sim.told
+    );
+    let grace = r.core.cfg.inbox_p2p_grace_ms;
+    let late: Vec<(u64, u64)> = sim
+        .sent
+        .iter()
+        .filter(|s| s.to == 3 && s.at > began + grace + 200)
+        .map(|s| (s.at, s.routed_gen))
+        .collect();
+    assert!(
+        late.is_empty(),
+        "the holder was asked after its outage (from {began}) outlasted the grace: {late:?}"
+    );
 }
 
 // ---- the continuation epoch of one ----
