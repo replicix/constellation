@@ -2231,6 +2231,14 @@ impl Core {
             },
         );
         self.rd.parked_rids.insert(rid, id);
+        self.arm_held_reply(now, id, out);
+    }
+
+    /// Arms the hold interval of the parked peer answer `id`
+    /// ([`Self::on_held_reply_timer`]): its requester hears `Held` if the
+    /// answer still waits then, the first attempt as a retry does
+    /// ([`Self::reattach_parked`]).
+    pub(crate) fn arm_held_reply(&mut self, now: Now, id: u64, out: &mut Vec<Action>) {
         let timer = self.set_timer_wait(
             now.wait.plus(self.cfg.recall_hold_ms),
             Timer::HeldReply(id),

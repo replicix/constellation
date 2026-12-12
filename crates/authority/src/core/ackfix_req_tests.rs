@@ -1359,6 +1359,36 @@ fn u11f_a_held_settle_does_not_ask_a_holder_that_is_not_reached() {
     );
 }
 
+/// U11g (openA, review SHOULD-2): the hold's ask goes to the holder of the
+/// generation the op touched, routed by it, only for a settle (it executes
+/// nothing there, ADR-47 §4.2): `hold_ask_target` names it for the op of U11e
+/// with the root cut, and names nobody once the op is no settle, whatever
+/// its `touched_gen`. Fails on the parent, which did not check.
+#[test]
+fn u11g_only_a_settle_is_routed_to_the_touched_holder() {
+    let (mut r, d1) = world();
+    let (a, w, _) = windows(&r);
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 if s.routed_gen == 7 => Some((MutateOutcome::held(1_000), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, a - w + 1_500, &mut script);
+    let c = sim.op(&r);
+    assert!(c.settle && c.touched_gen == 7 && c.undecided_at.is_some());
+    r.core.clients.get_mut(&sim.rid).unwrap().inbox_ever = true;
+    sim.cut.push(1);
+    sim.run(&mut r, a + 3 * w, &mut script);
+    assert!(sim.told.is_none(), "the hold ended at {:?}", sim.told);
+    let now = r.clk();
+    let target = r.core.hold_ask_target(now, sim.rid, Some(1), &r.meta);
+    assert_eq!(target, Some((3, 7)), "a settle is asked at its holder");
+    r.core.clients.get_mut(&sim.rid).unwrap().settle = false;
+    let target = r.core.hold_ask_target(now, sim.rid, Some(1), &r.meta);
+    assert_eq!(target, None, "an op that is no settle is routed nowhere");
+}
+
 // ---- the continuation epoch of one ----
 
 /// The owner (node 1) of a continuation epoch with no member besides

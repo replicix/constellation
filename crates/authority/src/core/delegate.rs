@@ -5860,7 +5860,17 @@ impl Core {
                         class,
                     }
                 };
-                self.park_stream_need(now, wait_gen, idx, what);
+                let id = self.park_stream_need(now, wait_gen, idx, what);
+                // ADR-87: a settle's refusal to another node that waits for
+                // its group (the root's append, the backup, the log) says
+                // `Held` after the hold interval, as a retry's does. Silent, a
+                // holder cut from its root looked dead to a settle that
+                // reached it once: no ADR-77 hold began and the settle ended
+                // in doubt while the holder was alive and linked
+                // (`sticky-holder-root-cut-requester-too` seed 160).
+                if settle_like && from != 0 && req.is_some() {
+                    self.arm_held_reply(now, id, out);
+                }
                 if matches!(own_chunks, OwnChunks::Upload(_)) {
                     // Neither this delegate's backup nor its stream to
                     // the root carries the transaction before the

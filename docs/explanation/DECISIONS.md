@@ -7992,6 +7992,49 @@ outside an `fsync` scope, and a FUSE interrupt does not free a write there.
 - *The inbox hold* (`client.rs`, inbox-ever ops) is not changed.
 - Silence: handed to doubtfence.
 
+**Amended 2026-12-12 (`sticky-holder-root-cut-requester-too` seed 160;
+two gaps of this ADR, both older than ADR-88).** A holder cut from its root
+that is linked and answering could still lose the hold:
+
+- *F1n, the holder.* A settle's refusal to another node that waits for the
+  log (a non-stealable holder refuses a settle that has no outcome for good,
+  as a row of its stream) was parked with no hold-interval timer, so its
+  requester never heard `Held`: no hold began and the settle ended in doubt
+  while the holder was alive. The parked refusal now arms `HeldReply` at
+  `recall_hold_ms` as a retry's parked answer does (`arm_held_reply`). `Held`
+  is not an outcome: the answer still waits for the log row, nothing runs or
+  answers earlier (ADR-87).
+- *R, the requester.* The final ask and the idle re-ask asked only the root,
+  routed 0, reached or not. While the root is not reached they now ask the
+  holder of the generation the op touched, routed by it, if that holder is
+  reached (`hold_ask_target`); a reached root is asked as before. The holder's
+  `Held` refreshes the hold through `note_undecided`, which already counts it.
+  ADR-47 §4.2 (rule 3, inbox-ever rids): a rid ever in an inbox is not
+  retried at a delegate. R keeps it. Only the hold's asks use it, and the
+  hold exists only for a settle (`undecided_at` is set only for one); a
+  settle executes nothing, so what the holder does with the rid is its dedup
+  or its refusal as a row of its stream (`refuses_in_stream`, Fence C9.2,
+  rule 3's own path for an inbox-ever forward), never a run. The route is the
+  op's `touched_gen` (a rid that touched no generation is not asked: 0 is
+  never routed; `hold_ask_target` checks that the op is a settle, so an op
+  that is not one can never be routed to a delegate by it), so the ask is the
+  route rule ADR-47 already gives a settle
+  that touched a generation, and `routed_gen == g` passes the holder's
+  fence (rule 1). No second decider of the rid appears: the holder's row is
+  the stream's, the root learns it from the log (rule 3), and the batch's
+  drain halts while the generation lives (rule 4).
+
+- *Two notes on scope.* The idle re-ask (`rearm_hold_ask`) keeps its
+  fallback to the root, routed 0, when `hold_ask_target` names nobody (the
+  root and the holder both unreached): a send that costs no attempt, where
+  `hold_final_ask` now returns false and the hold's end is decided. And F1n's
+  condition (`settle_like && from != 0`) also arms `Held` for the in-stream
+  refusal of a non-settle inbox-ever forward (`refuses_in_stream`): benign,
+  `Held` is not an outcome, and wider than "a settle's refusal".
+
+Cost: latency only. A held settle waits at most as long as the holder keeps
+saying `Held`; no constant, timer or oracle changes.
+
 See: `crates/authority/src/core/client.rs` (`note_undecided`,
 `holder_commit_hold`, `hold_for_holder_commit`, `finish_in_doubt`,
 `client_deadline_until`), `crates/authority/src/core/delegate.rs`

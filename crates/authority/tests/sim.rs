@@ -27579,10 +27579,14 @@ fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
 /// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`); seeds 1543, 531, 57, 822 and 1967
 /// fail on the parent with that I4 violation (no row lands late and every
 /// forward was answered: an availability bug).
+/// (A settle's parked refusal says `Held`, and a held settle asks the touched
+/// holder when its root is not reached: ADR-77's amendment of 2026-12-12 moved
+/// seed 57 off the path (no settle probed beside the lease path); 2, the first
+/// of 0 to 400, takes its place.)
 #[test]
 fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
-    for seed in [1543, 531, 57, 822, 1967] {
+    for seed in [1543, 531, 2, 822, 1967] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")

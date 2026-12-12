@@ -7436,19 +7436,16 @@ impl Core {
         if c.undecided_at.is_none() || c.hold_final_asked {
             return false;
         }
-        let Some(root) = c
+        let root = c
             .held_by
             .filter(|(_, gen)| *gen == 0)
             .map(|(node, _)| node)
             .or(c.undecided_from)
             .or(self.lease.cached_holder)
-            .filter(|node| *node != 0 && *node != me)
-        else {
+            .filter(|node| *node != 0 && *node != me);
+        let Some((to, routed)) = self.hold_ask_target(now, rid, root, replica) else {
             return false;
         };
-        if !self.reaches(now, root) {
-            return false;
-        }
         let at = now.wait.plus(self.cfg.forward_timeout_ms);
         let Some(c) = self.clients.get_mut(&rid) else {
             return false;
@@ -7460,8 +7457,43 @@ impl Core {
         }
         self.extend_settle_deadline(rid, at, fired, out);
         self.stats.unsettled_hold_final_asks += 1;
-        self.send_forward(now, rid, root, 0, replica, out);
+        self.send_forward(now, rid, to, routed, replica, out);
         true
+    }
+
+    /// ADR-77: whom a held op asks: the root (`root`, routed 0) while it is
+    /// reached; else the holder of the generation the op touched, routed by
+    /// it, while that holder is reached. Its `Held` refreshes the hold as
+    /// the root's answers do (`note_undecided`), and its settle of the rid
+    /// is the stream's own refusal or dedup (a rid ever in an inbox is
+    /// refused there, Fence C9.2). Asking only an unreached root let the
+    /// hold run out one window after the holder's last `Held` while the
+    /// holder was linked and answering (`sticky-holder-root-cut-requester-too`
+    /// seed 160).
+    pub(crate) fn hold_ask_target(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        root: Option<NodeId>,
+        replica: &dyn Replica,
+    ) -> Option<(NodeId, u64)> {
+        if let Some(root) = root.filter(|r| self.reaches(now, *r)) {
+            return Some((root, 0));
+        }
+        // Only a settle is routed to a holder by its generation: it executes
+        // nothing there (the stream refuses or dedups it, ADR-47 §4.2). An
+        // op that is not one, were it ever held, must not reach a delegate
+        // by `touched_gen`.
+        let c = self.clients.get(&rid).filter(|c| c.settle)?;
+        let touched = c.touched_gen;
+        let me = self.cfg.node_id;
+        replica
+            .delegation_table()
+            .iter()
+            .find(|e| touched != 0 && e.gen == touched)
+            .map(|e| e.node)
+            .filter(|n| *n != 0 && *n != me && self.reaches(now, *n))
+            .map(|n| (n, touched))
     }
 
     /// ADR-77: a held op that waits with no timer armed (or on the lease
@@ -7489,10 +7521,17 @@ impl Core {
         else {
             return;
         };
+        // (Unlike `hold_final_ask`, which gives up when nobody is reached,
+        // the idle re-ask falls back to the root even unreached: a send the
+        // transport may fail, which costs no attempt, and the hold's own end
+        // is decided by the final ask.)
+        let (to, routed) = self
+            .hold_ask_target(now, rid, Some(root), replica)
+            .unwrap_or((root, 0));
         if let Some(t) = self.clients.get_mut(&rid).and_then(|c| c.timer.take()) {
             self.cancel_timer(t, out);
         }
-        self.send_forward(now, rid, root, 0, replica, out);
+        self.send_forward(now, rid, to, routed, replica, out);
     }
 
     /// When the root ends the lapsed generations of this node's that may
