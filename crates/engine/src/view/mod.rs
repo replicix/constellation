@@ -144,6 +144,8 @@ mod confine_tests;
 #[cfg(test)]
 mod durable_ack_tests;
 #[cfg(test)]
+mod flush_stamp_tests;
+#[cfg(test)]
 mod fsync_drain_tests;
 #[cfg(test)]
 mod kernel_cache_tests;

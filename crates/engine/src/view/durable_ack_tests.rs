@@ -1919,6 +1919,16 @@ fn xfile_x16_sync_view_discards_data_written_under_a_lapsed_grant() {
         0,
         "nothing written under the lapsed grant was published"
     );
+    // Discarded by the fence before any commit (ADR-91's stamp would also
+    // have the commit refused, and kept as a conflict copy: not this path).
+    assert!(
+        !meta
+            .pending_replays()
+            .unwrap()
+            .iter()
+            .any(|q| matches!(q.op, constellation_meta::MutateOp::Publish { .. })),
+        "the sync committed the data instead of discarding it at the fence"
+    );
 }
 
 /// Plan 39b, scripted: one `fsync` of `file` (already written as the
