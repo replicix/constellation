@@ -1093,6 +1093,7 @@ fn a_refused_op_under_a_recalled_unlocked_grant_has_its_renewal_sent() {
         "renewed though recalled and unpinned: the test checks nothing"
     );
     let meta = f.meta.clone();
+    let started = Instant::now();
     let decided = std::thread::scope(|s| {
         s.spawn(|| {
             until_seen(|| {
@@ -1106,6 +1107,13 @@ fn a_refused_op_under_a_recalled_unlocked_grant_has_its_renewal_sent() {
         crate::locks::reissue_after_refusal()
     });
     assert_eq!(decided, Reissue::Yes);
+    // Latency only without the urge (the lane would send the renewal when
+    // the window nears its end): the answer comes in far less than that.
+    assert!(
+        started.elapsed() < ANSWER,
+        "the urged renewal went out late: {:?}",
+        started.elapsed()
+    );
     assert_eq!(
         crate::locks::current_tag().unwrap().0[0].grant,
         GrantId { node: 9, seq: 2 }
@@ -1357,6 +1365,41 @@ fn a_refused_ops_wait_for_an_unanswered_renewal_ends_at_the_bound() {
     assert!(took >= bound, "ended before its bound: {took:?}");
     assert!(took < ANSWER, "waited {took:?}: the window, not the bound");
     assert!(f.meta.locks().held(ino).is_some());
+}
+
+/// Review 9 B1 (xfile X20): the whole refusal wait, one bound. The grant is
+/// honoured and not renewed for the first half second (the wait asks again
+/// and again, `Reissue::Wait`), then its window ends under a local lock and
+/// the grant lapses: the lapse wait inside each look then runs on. Both
+/// waits end at the one bound (`owner_wait_max` and its slack) counted from
+/// the refusal wait's start, not at the bound counted again from the
+/// moment the lapse wait began.
+#[test]
+fn xfile_x20_the_refusal_wait_and_the_lapse_wait_inside_it_end_at_one_bound() {
+    let f = fenced_fs_waiting(Duration::from_millis(100));
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.meta.locks().set_lapse_park_ms(60_000);
+    f.lock(ino, me, crate::locks::now().honour.plus(500));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    let started = Instant::now();
+    assert_eq!(crate::locks::reissue_after_refusal(), Reissue::No);
+    let took = started.elapsed();
+    let s = f.meta.locks().stats();
+    assert_eq!(
+        s.lapse_inline_waits, 1,
+        "the grant never lapsed under the wait: the test lost its premise ({s:?})"
+    );
+    let bound = Duration::from_millis(100) + crate::locks::PARK_BOUND_SLACK;
+    assert!(took >= bound, "ended before its bound: {took:?}");
+    assert!(
+        took < bound + Duration::from_millis(50),
+        "the lapse wait restarted the bound: {took:?}"
+    );
 }
 
 /// Review 7 M2 (d): its caller's signal ends the wait for the renewal's

@@ -24687,6 +24687,32 @@ mod locks {
         })
     }
 
+    /// [`request`] that left its sender at the reading `sent` of the clock
+    /// `clock` (a re-send delivered late carries an older reading than one
+    /// delivered before it).
+    fn request_sent(
+        h: &mut Harness,
+        from: NodeId,
+        req: u64,
+        ino: Ino,
+        mode: LockMode,
+        (clock, sent): (u64, HonourMs),
+    ) -> Vec<Action> {
+        h.step(Event::Peer {
+            from,
+            msg: PeerMsg::LockRequest {
+                req: OpId(req),
+                ino,
+                mode,
+                blocking: true,
+                sent,
+                clock,
+                incarnation: 1,
+                waited_ms: 0,
+            },
+        })
+    }
+
     /// [`request`] of an application that has waited `waited_ms` already.
     fn request_waited(
         h: &mut Harness,
@@ -24766,13 +24792,11 @@ mod locks {
             .unwrap_or_else(|| panic!("no lock answer for {op}: {out:?}"))
     }
 
-    /// EC2 campaign 8 (a committer waiting 16–28 s while the other took
-    /// turn after turn): the queue is served in the order the requests
-    /// arrived, whatever the list order, and a holder that releases and
-    /// asks again queues behind everyone parked meanwhile.
-    /// Q-LOCK-DUP-WAITER: node 2's request for `mode` that it re-sent at
-    /// `resent` while holding grant `g` (renewed with the holder's honour
-    /// reading `renew_sent`); whether it is still parked after the renewal.
+    /// Q-LOCK-DUP-WAITER: node 2 renews its grant `g` on `ino`, held in mode
+    /// `held`, with the reading `renew_sent` of the clock `renew_clock`
+    /// (the caller parked node 2's re-send before). Whether node 2 still has
+    /// a request parked there after the renewal, and the replies the owner
+    /// sent in that step (a dropped request's pending RPC is answered).
     fn parked_after_renewal(
         h: &mut Harness,
         ino: Ino,
@@ -24780,7 +24804,7 @@ mod locks {
         held: LockMode,
         renew_sent: HonourMs,
         renew_clock: u64,
-    ) -> bool {
+    ) -> (bool, Vec<(NodeId, OpId, LockOutcome)>) {
         let out = h.step(Event::Peer {
             from: 2,
             msg: PeerMsg::LockRenew {
@@ -24803,7 +24827,10 @@ mod locks {
             ),
             "the grant not renewed: {out:?}"
         );
-        !h.core.lock_parked_modes(2, ino).is_empty()
+        (
+            !h.core.lock_parked_modes(2, ino).is_empty(),
+            lock_replies(&out),
+        )
     }
 
     /// Q-LOCK-DUP-WAITER (capped_grants seed 20 on the ADR-88 tree): node 2
@@ -24831,9 +24858,17 @@ mod locks {
         );
         h.advance(10);
         let at = h.honour();
+        let (parked, replies) = parked_after_renewal(&mut h, ino, g2, X, at, 1);
         assert!(
-            !parked_after_renewal(&mut h, ino, g2, X, at, 1),
+            !parked,
             "the re-send that crossed its grant is still parked"
+        );
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [(2, OpId(17), LockOutcome::Waiting { .. })]
+            ),
+            "the dropped re-send's RPC was not answered Waiting: {replies:?}"
         );
         assert!(
             !h.core.lock_parked_modes(3, ino).is_empty(),
@@ -24862,7 +24897,7 @@ mod locks {
         h.advance(10);
         let at = h.honour();
         assert!(
-            parked_after_renewal(&mut h, ino, g2, S, at, 1),
+            parked_after_renewal(&mut h, ino, g2, S, at, 1).0,
             "an exclusive request was dropped by a shared grant's renewal"
         );
         // A request sent after the renewal (which arrives late).
@@ -24880,7 +24915,7 @@ mod locks {
         );
         h.advance(10);
         assert!(
-            parked_after_renewal(&mut h, ino, g2, X, renew_sent, 1),
+            parked_after_renewal(&mut h, ino, g2, X, renew_sent, 1).0,
             "a request sent after the renewal was dropped"
         );
     }
@@ -24908,11 +24943,84 @@ mod locks {
         h.advance(10);
         let at = h.honour();
         assert!(
-            parked_after_renewal(&mut h, ino, g2, X, at, 7),
+            parked_after_renewal(&mut h, ino, g2, X, at, 7).0,
             "a renewal of another clock id dropped a request of this one"
         );
     }
 
+    /// Q-LOCK-DUP-WAITER-FU S4: the positive half of "covers": an exclusive
+    /// grant covers a shared request, so node 2's shared re-send, parked
+    /// behind node 3's, is dropped by the renewal of its exclusive grant.
+    #[test]
+    fn a_shared_re_send_under_an_exclusive_grant_is_dropped_at_the_renewal() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "node 3 parked: {out:?}");
+        h.advance(10);
+        let _ = request(&mut h, 2, 17, ino, S, true);
+        assert!(
+            h.core.lock_parked_modes(2, ino).contains(&S),
+            "the shared re-send is not parked: the test lost its premise"
+        );
+        h.advance(10);
+        let at = h.honour();
+        let (parked, replies) = parked_after_renewal(&mut h, ino, g2, X, at, 1);
+        assert!(
+            !parked,
+            "an exclusive grant's renewal kept a shared re-send"
+        );
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [(2, OpId(17), LockOutcome::Waiting { .. })]
+            ),
+            "the dropped re-send's RPC was not answered Waiting: {replies:?}"
+        );
+        assert!(
+            !h.core.lock_parked_modes(3, ino).is_empty(),
+            "node 3's waiter was dropped"
+        );
+    }
+
+    /// Q-LOCK-DUP-WAITER-FU NIT-1: a re-send delivered after a newer one
+    /// (reordered) must not lower the parked request's `sent`: the request
+    /// was sent after the renewal, which it must not be dropped by.
+    #[test]
+    fn a_reordered_older_re_send_does_not_lower_the_parked_sent() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "node 3 parked: {out:?}");
+        let older = h.honour();
+        h.advance(20);
+        let newer = h.honour();
+        // The newer re-send arrives first and parks; the older one after it.
+        let _ = request_sent(&mut h, 2, 17, ino, X, (1, newer));
+        let _ = request_sent(&mut h, 2, 18, ino, X, (1, older));
+        assert_eq!(
+            h.core.lock_parked_modes(2, ino),
+            vec![X],
+            "one waiter of node 2: the test lost its premise"
+        );
+        h.advance(10);
+        // A renewal sent between the two readings.
+        let between = HonourMs(older.0 + 10);
+        assert!(
+            parked_after_renewal(&mut h, ino, g2, X, between, 1).0,
+            "a request sent after the renewal was dropped: a reordered older \
+             re-send lowered its sent"
+        );
+    }
+
+    /// EC2 campaign 8 (a committer waiting 16–28 s while the other took
+    /// turn after turn): the queue is served in the order the requests
+    /// arrived, whatever the list order, and a holder that releases and
+    /// asks again queues behind everyone parked meanwhile.
     #[test]
     fn waiters_are_served_in_arrival_order_and_a_re_request_queues_behind_them() {
         let (mut h, ino) = holder_with_file();
@@ -31091,6 +31199,57 @@ mod locks {
             lapses: 0,
         });
         r
+    }
+
+    /// Q-LOCK-DUP-WAITER-FU S1: a parked request holds the reading and the
+    /// clock id of its latest send. A re-send on another clock id replaces
+    /// both (its reading compares with nothing the earlier one read), so the
+    /// renewal of that clock id, sent after the re-send's reading, drops it.
+    #[test]
+    fn a_re_send_on_another_clock_id_replaces_the_parked_reading_and_clock() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "node 3 parked: {out:?}");
+        let low = h.honour();
+        h.advance(30);
+        let high = h.honour();
+        // On clock 1 the reading is high; the re-send on clock 9 reads low.
+        let _ = request_sent(&mut h, 2, 17, ino, X, (1, high));
+        let _ = request_sent(&mut h, 2, 18, ino, X, (9, low));
+        assert_eq!(
+            h.core.lock_parked_modes(2, ino),
+            vec![X],
+            "one waiter of node 2: the test lost its premise"
+        );
+        h.advance(10);
+        let between = HonourMs(low.0 + 10);
+        assert!(
+            !parked_after_renewal(&mut h, ino, g2, X, between, 9).0,
+            "the renewal of the re-send's clock id did not drop it"
+        );
+    }
+
+    /// Q-LOCK-DUP-WAITER-FU S1: a node's lock request names its own clock id.
+    #[test]
+    fn a_lock_request_names_the_requesters_clock_id() {
+        let mut r = requester();
+        r.core.cfg.clock_id = 77;
+        let out = r.step(Event::Control {
+            op: OpId(52),
+            req: Control::Lock {
+                ino: 44,
+                mode: X,
+                blocking: true,
+                waited_ms: 0,
+            },
+        });
+        match sends(&out).as_slice() {
+            [(1, PeerMsg::LockRequest { clock, .. })] => assert_eq!(*clock, 77),
+            other => panic!("expected a LockRequest to node 1: {other:?}"),
+        }
     }
 
     fn lock_control(r: &mut Harness, op: u64, ino: Ino, blocking: bool) -> OpId {

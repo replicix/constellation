@@ -8884,6 +8884,11 @@ mod token_tests {
         assert!(t
             .due_renewals_lane(Now::same(10), 1_000, false, none)
             .is_empty());
+        // Latency only: without the urge the renewal is not sent before the
+        // window's end (far off), with it, within 10 ms of the urge.
+        assert!(t
+            .due_renewals_lane(Now::same(90_000), 1_000, false, none)
+            .is_empty());
         assert!(t.urge_renewal(&tag, Now::same(10)));
         let due: Vec<u64> = t
             .due_renewals_lane(Now::same(20), 1_000, false, none)
@@ -8912,6 +8917,7 @@ mod token_tests {
         t.install_held(7, recalled());
         let _ = t.abandon_first_use(7, Now::same(0));
         assert!(t.due_renewals(Now::same(10)).is_empty());
+        assert!(t.due_renewals(Now::same(90_000)).is_empty());
         assert!(t.urge_renewal(&tag, Now::same(10)));
         assert_eq!(t.due_renewals(Now::same(20)).len(), 1);
     }
