@@ -8923,9 +8923,12 @@ the copy landed over the next turn's acknowledged write.
   may grant the file elsewhere, and its executor, which does not hold the
   other owner's record, judges the token by its window alone (up to a lock
   TTL from the send), so a copy can still land there within that window.
-  This is an open integrity item, not an accepted residual: open, tracked
-  by Q-LOCK-CROSSFILE-INFLIGHT. A grant being released holds its flush
-  for the rotation too, whether or not one left yet, and stays renewed
+  For a writer holding a lock on that file this is closed by
+  [ADR-91](#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)
+  (Q-LOCK-CROSSFILE-INFLIGHT): its write names the file's grant and is
+  refused once that grant lapsed; a writer holding no lock on the file makes
+  no exclusion claim (ADR-91's accepted case). A grant being released holds
+  its flush for the rotation too, whether or not one left yet, and stays renewed
   meanwhile, recalled or not, so the rotation goes out and is re-sent: a
   flush under the old id could land before a copy of the doubted op, which
   would then overwrite what the unlocking owners wrote (model seed 206). The
@@ -9325,10 +9328,11 @@ grant (its mirror record) or says it is lost.
 for its renewal's answer (one round trip; at most the lapse wait's bound)
 before it is sent again or kept aside. Renewal traffic rises only on
 refusals. Q-LOCK-CROSSFILE-INFLIGHT (an own op in flight on a file under
-another file's live token, not doubted, landing after that file's release;
-pre-existing, its own item): the wait keeps such an op in flight longer,
-up to the same bound, before its second send, so within that bound it
-widens the window that item describes; it does not add a new way in.
+another file's live token, not doubted, landing after that file's release)
+is closed by
+[ADR-91](#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant):
+the reissue names only the lineage its op captured, and the op holds its
+file's release while it waits.
 
 **Amendment (Q-LOCK-DUP-WAITER, 2026-12-11)**: a re-send that crossed its
 grant is dropped at the holder's renewal. A requester re-sends a parked
@@ -9748,3 +9752,95 @@ under `until` (the same window could cap them: a separate item).
 See: `crates/authority/src/core/delegate.rs` (`deleg_read_route`,
 `own_read_fresh`, `abandon_floor`), `crates/authority/src/core/readindex.rs`
 (`read_route`, `on_read_index_deadline`), `crates/model/src/cto.rs`.
+
+## ADR-91: An own write holds its files' releases, and a holder's write names its file's grant
+
+**Context**: a mutation's fencing token names, per minting sequencer, one
+grant: the one whose window ends first among those its caller's locks are
+under ([ADR-86](#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)).
+That grant may be another file's. Every per-grant safeguard (release
+ordering, pins, the doubt notes and their rotation, the replay pins, the
+seed-93 gate) is keyed on the token's grants, so an own write of file F
+tagged only with file A's grant was invisible to every check on F's grant.
+F's grant could be released (H1) or lapse and be outwaited (H2) while the
+write was in flight, F granted elsewhere, and the write then land under A's
+live grant, judged exactly at its owner, after the next holder's writes
+(Q-LOCK-CROSSFILE-INFLIGHT; ADR-86 and ADR-89 noted it open).
+
+**Decision**:
+- **R1, the release hold, per inode.** A node does not release, nor
+  downgrade in place, a grant held on inode F while: (a) a scope of one of
+  its own ops has counted a mutation of F (every scope, holder or not; a
+  scope exists only while the node holds a local lock, and counts only
+  once its tag is in hand, after any wait for a lapsing grant); (b) a scope
+  that ended in doubt before the core had its op left a pin on F (cleared
+  by the op's registration, its doubt's resolution, or its token's window
+  end, the doubt hold for an untagged op); (c) the core has an own client
+  op, tagged or not, that mutates F (`TouchSet::mutated`); (d) an own
+  queued tagged replay mutates F, up to its tokens' window, after which the
+  grant is dropped unreleased (outwaited), as a replay by grant already was
+  (an untagged replay can land at any time whatever the grant: it neither
+  holds the release nor makes it drop unreleased). The
+  release polls these (`RELEASE_WAIT_POLL_MS`) and each end wakes it.
+  While R1 holds, the grant stays renewed for at most ADR-86's settle bound
+  (`attempts + settle_cap_span`) from the hold's first poll; then renewal
+  stops, the grant lapses (`TTL + margin` for the next node) and R2 refuses
+  a late copy. A scope does not start counting F once F's release is under
+  way with no local lock left on it, and an op that reaches the core then is
+  registered but not counted toward the hold (a stream of unlocked writes
+  cannot hold a recall).
+- **R2, the file token.** A mutation's tag names, beside the one token per
+  minter, the grant held here on every inode it mutates on which one of its
+  caller's lock owners holds a lock (`current_tag_for`), captured at the
+  scope's first sight of the inode with its lineage. The core refuses
+  (`LockLapsed`, nothing sent, nothing registered) an own op whose tag lacks
+  a token of the current lineage of such a grant. The owners are those the
+  op was tagged for (each token carries the set it was minted for, a local
+  field, never on the wire); owners it cannot know count as any lock on the
+  inode (fail closed). A holder's untagged own op is not refused: the engine
+  always tags it (`current_tag_for`), the core cannot tell. A reissue names only the captured lineage: once
+  the file's held grant is another lineage (it lapsed and the file was
+  locked again), the reissue is refused. Every receiver checks every token;
+  a tag holds at most (minters) + (inodes mutated under a lock), 1 to 3 for
+  every op kind.
+- **The publication fence, existing.** Data written under F's grant is
+  published only through the plan 30 M14 discard check (`take_discard`), at
+  every gated publication; `syncfs` goes through it too (commit before this
+  one). A grant that ends without its release (`drop_held`, a lapse, a
+  loss) taints F; a release drops nothing dirty (its flush ran first), and
+  an end of a core hold is no grant end.
+- **Replays from before file tokens (M6).** The first incarnation of a node
+  whose ops carry file tokens is recorded at its first start
+  (`file_tokens_since`). An own tagged replay of an earlier incarnation is
+  held for a token memory (`TTL + 2 × margin`) from the core's start, at
+  the drain and at the takeover gate; by then its grants are dead at their
+  owners and it is refused as any replay whose grant died. The incarnation
+  is the rid's, so a replay re-persisted across further restarts stays
+  unmarked; no record format changes. A downgrade followed by an upgrade
+  keeps the recorded incarnation, so replays the older binary queued in
+  between count as marked: a rollback is outside what this covers.
+- **Accepted, no exclusion claim.** A write by a process holding no lock on
+  the file it writes (a non-holder) is held by R1 but carries no file
+  token: it may land after that file's grant lapsed. Locks order only their
+  holders. A victim of an unlink that the executor resolves differently
+  from the submitter is a namespace effect that advisory locks do not
+  order; it is not covered either.
+
+**Consequences**: a recall of F waits for this node's own ops on F, normally
+one round trip; during an ADR-77/87 hold up to the settle bound (about 90 s
+at the defaults), then the grant lapses. A holder's op in flight when its
+file's grant lapses is refused (`LockLapsed`) and goes through ADR-89's
+reissue or ends in `EIO`. On a doubt, the file's grant is rotated too. At
+the upgrade, own tagged replays queued before it are refused after a token
+memory instead of possibly landing. Counters: `file_token_refusals`,
+`ino_release_waits`, `replays_held_unmarked`.
+
+**Verification**: `crates/authority/src/core/lockspan_tests.rs`
+(`xfile_*`), `crates/engine/src/view/owner_fence_tests.rs`
+(`xfile_x7_*`); mutation rows in TESTING.md.
+
+See: `crates/meta/src/locks.rs` (`register_op`, `ino_begin`, `ino_end`,
+`release_held_by_ino`, `file_tokens`, `due_renewals`),
+`crates/engine/src/locks.rs` (`current_tag_for`, `reissue_look`),
+`crates/authority/src/core/locks.rs` (`on_lock_flushed`,
+`replay_unmarked_held`).

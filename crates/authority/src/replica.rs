@@ -857,6 +857,11 @@ pub trait Replica {
     /// the returned time (this node's wait clock, as above); no new lock
     /// grant until then.
     fn load_lock_quarantine(&self, now: Now, default_span_ms: i64) -> Option<WaitMs>;
+    /// ADR-91 (M6): the first incarnation of this node whose own ops carry
+    /// file tokens, recorded as `incarnation` at its first start
+    /// (`Meta::file_tokens_since`). `None`: it could not be read or recorded
+    /// (every own tagged replay is then treated as one without them).
+    fn file_tokens_since(&self, incarnation: u32) -> Option<u32>;
     /// Plan 43 C7a (commit 4): persist where this tenure's takeover floor
     /// ends (this node's wait clock; a boot stamp), so that a restart inside
     /// it is still inside it. `false`: it could not be persisted (the caller
@@ -2291,6 +2296,16 @@ impl Replica for Meta {
 
     fn load_lock_quarantine(&self, now: Now, default_span_ms: i64) -> Option<WaitMs> {
         Meta::load_lock_quarantine(self, now, default_span_ms)
+    }
+
+    fn file_tokens_since(&self, incarnation: u32) -> Option<u32> {
+        match Meta::file_tokens_since(self, incarnation) {
+            Ok(since) => Some(since),
+            Err(error) => {
+                tracing::warn!(%error, "reading the file-token mark failed");
+                None
+            }
+        }
     }
 
     fn load_promise_issued(&self, now: Now, default_span_ms: i64) -> Option<WaitMs> {

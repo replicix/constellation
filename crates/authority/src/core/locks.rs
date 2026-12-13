@@ -107,6 +107,7 @@ use constellation_meta::locks::{
 };
 use constellation_meta::Position;
 use constellation_meta::Rid;
+use constellation_meta::StrandedOp;
 use std::collections::BTreeMap;
 
 /// A client-side lock request in progress.
@@ -357,6 +358,12 @@ pub(crate) struct DeferredSubmit {
 pub(crate) struct LockState {
     /// ADR-86: own tagged ops waiting for a rotation's answer.
     pub(crate) rotation_deferred: Vec<DeferredSubmit>,
+    /// The replay queue as the release decision under way (`on_lock_flushed`)
+    /// read it: the decision's checks share one read (a poll of a blocked
+    /// release read it up to four times). Only that call's checks use it and
+    /// every call starts by clearing it, so nothing reads it after a change
+    /// of the queue (the call itself queues and resolves no replay).
+    replay_cache: Option<std::sync::Arc<Vec<StrandedOp>>>,
     /// ADR-86: grants rotated while recalled, whose recall is to be sent
     /// for the new id, and the old ids' recall timers to cancel.
     rotated_recalls: Vec<GrantId>,
@@ -442,6 +449,12 @@ pub(crate) struct LockState {
     /// token window of its own queued replays (by grant and wall end), for
     /// the release that waits for them (`replay_blocks_release`).
     replay_pins: BTreeMap<(GrantId, i64), WaitMs>,
+    /// ADR-91 (M6): own tagged replays of an incarnation before
+    /// `file_tokens_since` (one token per minter: maybe without their
+    /// file's grant) are held until this end, a token memory from this
+    /// core's start (their grants are dead at their owners by then; they are
+    /// then judged as any replay whose grant died). `None`: no hold armed.
+    pub(crate) unmarked_hold: Option<(Option<u32>, WaitMs)>,
     // ---- owner side ----
     waiters: Vec<Waiter>,
     next_waiter: u64,
@@ -6620,7 +6633,10 @@ impl Core {
         now: Now,
         replica: &dyn Replica,
     ) -> Option<WaitMs> {
-        self.lock_note_replay_pins(now, replica);
+        match self.queued_replays(replica) {
+            Some(queued) => self.note_replay_pins(now, &queued),
+            None => self.lk.replay_pins.clear(),
+        }
         // The grant's older ids too (it went on under a newer id).
         let ids = replica.locks().lineage(grant);
         self.lk
@@ -6641,6 +6657,21 @@ impl Core {
             self.lk.replay_pins.clear();
             return;
         };
+        self.note_replay_pins(now, &queued);
+    }
+
+    /// The replay queue, read once for the release decision under way
+    /// (`on_lock_flushed`); `None`: unreadable.
+    fn queued_replays(&mut self, replica: &dyn Replica) -> Option<std::sync::Arc<Vec<StrandedOp>>> {
+        if let Some(cached) = &self.lk.replay_cache {
+            return Some(cached.clone());
+        }
+        let queued = std::sync::Arc::new(replica.pending_replays().ok()?);
+        self.lk.replay_cache = Some(queued.clone());
+        Some(queued)
+    }
+
+    fn note_replay_pins(&mut self, now: Now, queued: &[StrandedOp]) {
         // Per token: its identity (grant, wall stamp) and where its window
         // ends on this node's wait clock. A token this process minted ends
         // by its honour end (plan 43 C7b, row 6: both readings of this
@@ -6690,14 +6721,86 @@ impl Core {
     /// still queued for its replay, unresolved, its token's window over (a
     /// release waited for that): it may be executing at its new sequencer
     /// already, as an op in doubt may.
-    fn replay_unresolved(grant: GrantId, replica: &dyn Replica) -> bool {
+    fn replay_unresolved(&mut self, grant: GrantId, replica: &dyn Replica) -> bool {
         let ids = replica.locks().lineage(grant);
-        replica.pending_replays().is_ok_and(|queued| {
+        self.queued_replays(replica).is_some_and(|queued| {
             queued
                 .iter()
                 .filter(|q| q.refused.is_none() && !q.foreign)
                 .any(|q| q.lock_tag.0.iter().any(|t| ids.contains(&t.grant)))
         })
+    }
+
+    /// ADR-91 (M6): whether the own replay `q` is to be held now: tagged,
+    /// of an incarnation before the first that minted file tokens (or that
+    /// first is unknown), and the hold armed at this core's start not over.
+    pub(crate) fn replay_unmarked_held(&self, q: &StrandedOp, now: Now) -> bool {
+        let Some((since, until)) = self.lk.unmarked_hold else {
+            return false;
+        };
+        now.wait < until
+            && !q.foreign
+            && q.rid.node == self.cfg.node_id
+            && !q.lock_tag.is_empty()
+            && since.is_none_or(|s| q.rid.incarnation < s)
+    }
+
+    /// ADR-91 R1(d): this node's own queued tagged replays (unresolved)
+    /// whose op mutates `ino` (`TouchSet::mutated`, as the core registers an
+    /// own op). An untagged one is left out (S-2): it can land at any time
+    /// whatever the grant (the accepted case), so waiting for it or dropping
+    /// the grant unreleased because of it buys nothing.
+    fn own_replays_of_ino(&mut self, ino: Ino, replica: &dyn Replica) -> Option<Vec<StrandedOp>> {
+        let queued = self.queued_replays(replica)?;
+        Some(
+            queued
+                .iter()
+                .filter(|q| q.refused.is_none() && !q.foreign && !q.is_await_retry())
+                .filter(|q| !q.lock_tag.is_empty())
+                .filter(|q| {
+                    super::client::conflict_keys(&q.op, replica)
+                        .inos
+                        .contains(&ino)
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// ADR-91 R1(d): the end, on this node's wait clock, of the latest token
+    /// window among this node's own queued replays whose op mutates `ino`,
+    /// whatever grants their tags name (`replay_blocks_release` by inode),
+    /// if one is open at `now`. An unreadable queue holds the release for a
+    /// poll (fail closed).
+    fn replay_blocks_release_ino(
+        &mut self,
+        ino: Ino,
+        now: Now,
+        replica: &dyn Replica,
+    ) -> Option<WaitMs> {
+        let Some(own) = self.own_replays_of_ino(ino, replica) else {
+            return Some(now.wait.plus(RELEASE_WAIT_POLL_MS as u64));
+        };
+        if own.is_empty() {
+            return None;
+        }
+        if let Some(queued) = self.queued_replays(replica) {
+            self.note_replay_pins(now, &queued);
+        }
+        own.iter()
+            .flat_map(|q| q.lock_tag.0.iter())
+            .filter_map(|t| self.lk.replay_pins.get(&(t.grant, t.until_ms)).copied())
+            .filter(|until| *until > now.wait)
+            .max()
+    }
+
+    /// ADR-91 R1(d): one of this node's own queued replays mutating `ino` is
+    /// unresolved (its windows over): it may be executing at its new
+    /// sequencer already, so the grant on `ino` is dropped unreleased. An
+    /// unreadable queue counts as one (fail closed).
+    fn replay_unresolved_ino(&mut self, ino: Ino, replica: &dyn Replica) -> bool {
+        self.own_replays_of_ino(ino, replica)
+            .is_none_or(|own| !own.is_empty())
     }
 
     /// Phase 2: the last tagged mutation in flight under `ino`'s recalled
@@ -6746,6 +6849,8 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // (A new decision reads the queue afresh; see `replay_cache`.)
+        self.lk.replay_cache = None;
         // The grant went on under the owner's newer id while its release
         // was under way (an upgrade's answer, a re-affirmation, installed
         // over it with the release): the release is the newer id's, or it
@@ -6798,6 +6903,22 @@ impl Core {
                         .locks()
                         .release_held_by_ops(ino, now)
                         .then(|| Some(now.wait.plus(RELEASE_WAIT_POLL_MS as u64)))
+                })
+                .or_else(|| {
+                    // ADR-91 R1: an own op mutating this file, whatever its
+                    // token names (holder or not): counted in a scope, pinned
+                    // by a doubt before the core had it, or registered here.
+                    // Polled (its end wakes the release too).
+                    replica
+                        .locks()
+                        .release_held_by_ino(ino, now)
+                        .then(|| Some(now.wait.plus(RELEASE_WAIT_POLL_MS as u64)))
+                })
+                .or_else(|| {
+                    // ADR-91 R1(d): an own queued replay mutating this file,
+                    // up to its tokens' window (then dropped unreleased).
+                    self.replay_blocks_release_ino(ino, now, replica)
+                        .map(|until| Some(until.min(now.wait.plus(RELEASE_WAIT_POLL_MS as u64))))
                 });
             if let Some(until) = blocked {
                 tracing::debug!(
@@ -6834,7 +6955,9 @@ impl Core {
         // every executor settles its tagged writes for (its own record,
         // when this node is the owner: `lock_own_outwait_barrier`).
         Self::lock_resolve_doubts(grant, replica);
-        let doubted = replica.locks().was_doubted(grant) || Self::replay_unresolved(grant, replica);
+        let doubted = replica.locks().was_doubted(grant)
+            || self.replay_unresolved(grant, replica)
+            || self.replay_unresolved_ino(ino, replica);
         let ended = if doubted {
             replica.locks().drop_unreleased(ino, grant)
         } else {
@@ -8520,6 +8643,16 @@ impl Core {
         replica
             .locks()
             .set_doubt_hold_ms((dl.attempts + dl.settle_cap_span) as i64);
+        // ADR-91 (M6): own tagged replays queued by an incarnation that
+        // tagged one token per minter are held for a token memory, read
+        // before any release or drop decision of this core (after a full
+        // restart no grant is held here, so none comes earlier).
+        self.lk.unmarked_hold = Some((
+            replica.file_tokens_since(self.cfg.incarnation),
+            now.wait
+                .plus((self.lock_ttl_ms() + 2 * self.lock_margin_ms()).max(0) as u64),
+        ));
+        self.lock_note_replay_pins(now, replica);
         for id in replica.locks().restart_ops(self.cfg.incarnation, now) {
             self.lk.rotation_since.entry(id).or_insert(now.wait);
             self.stats.lock_rotations_restart += 1;

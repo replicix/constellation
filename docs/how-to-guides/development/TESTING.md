@@ -3912,6 +3912,41 @@ skipped with a note without it) and writes `bench/commit-rule/RESULTS.md`:
 the median over the runs of p50 and p90, and the largest p99 (p50 and p90
 gate a milestone, p99 is reported).
 
+### Q-LOCK-CROSSFILE-INFLIGHT (ADR-91): mutation rows
+
+`cargo test -p constellation-authority --lib xfile` and
+`cargo test -p constellation-engine --lib xfile` hold the tests of
+[ADR-91](../../explanation/DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)
+(the `xfile_*` tests of `lockspan_tests.rs` and `owner_fence_tests.rs`).
+Each row below is one mutation of the fix, killed (its named test fails) in
+debug and in release, or reasoned equivalent:
+
+| row | mutation | killer |
+|---|---|---|
+| `x_ino_count_off` | a scope counts no inode (`ino_begin`) | X5, X7 |
+| `x_ino_pin_off` | a give-up before the core had the op pins nothing (`ino_end`) | X3 |
+| `x_core_mut_off` | the release hold ignores the core's registered ops (`mut_count`) | X1n, X4, X11 |
+| `x_core_mut_gate_set` | the gate set (the owners' inodes) registered as the mutated inodes | X4 |
+| `x_core_mut_gate_set_1163` | the same at the deferred submit | reasoned equivalent, valid only because `submit_as` has one registration site (the deferred path registers there and is submitted again through it); the deferred-submit path is pinned by `xfile_f1_a_held_write_refused_when_it_goes_out_ends_its_registration` |
+| `x_restart_not_cleared` | a restart keeps the old core's registered inodes | `xfile_a_restart_forgets_the_old_cores_registered_inodes` |
+| `x_end_hold_no_wake` | the core's finish wakes no release | X4 |
+| `x_tag_end_no_wake` | a scope's end wakes no release | X5 |
+| `x_replay_ino_off` | no hold for an own replay by inode | X6 |
+| `x_replay_unres_not_doubted` | an unresolved own replay by inode does not drop the grant unreleased | X6 |
+| `x_r1_off` | the release hold by inode off | X1n |
+| `x_r1_no_lapse_end` | a grant R1 holds is not dropped when its window ends (the hold outlives the lapse: a hang) | X11d |
+| `x_r1_bound_not_restarted` | the renewal bound not restarted for a new grant | reasoned: the bound is per inode and grant (`r1_since`); a missed restart only shortens renewal |
+| `x_r1_renew_unbounded` | no bound on renewal while held | X11b |
+| `x_file_token_off` | no file token (`file_tokens`) | X7, X9, X1f, X2df |
+| `x_file_token_all_owners` | a file token for owners with no lock on the file | X7 |
+| `x_file_token_not_pinned` | a file token left out of the doubt's pin | X2dp (the pin); X2df (the rotation) |
+| `x_guard_off` | no file-token guard at the core's submit | X9, M1, X10 |
+| `x_reissue_fresh_lineage` | the scope derives file tokens again at every mutation | X10e |
+| `x_tag_truncated_per_minter` | one token per minter kept at a replay's reload | `xfile_x_replay_two_tokens_reload` |
+| `x_count_before_token` | the count taken before the wait for a lapsing grant | `xfile_x7l_no_count_is_taken_while_a_lapsing_grant_is_waited_for`, `xfile_x7l_an_interrupted_wait_for_a_lapsing_grant_counts_nothing` (S4 was first reasoned latency-only, then reclassified: the count is a hold on the release, which the wait must not take) |
+| `x_m6_hold_off` | no hold for replays from before file tokens | X13 |
+| `x_s10_admit` | new counts admitted while the release is under way | `xfile_s10_no_new_count_once_the_release_is_under_way` |
+
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
 The requirement: under CPU starvation, scheduling delays, process pauses,

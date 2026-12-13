@@ -911,30 +911,61 @@ impl ClusterLocks {
         pid: Option<u32>,
         lock_owner: Option<u64>,
     ) -> Result<LockTag, OwnerFenced> {
-        let locks = self.meta.locks();
-        let lockers = locks.lockers();
-        if lockers.is_empty() {
+        let Some(owners) = self.caller_owners(pid, lock_owner) else {
             return Ok(LockTag::NONE);
+        };
+        self.meta.locks().owner_tag(
+            &owners,
+            now(),
+            constellation_platform::clock::protocol().id(),
+        )
+    }
+
+    /// ADR-91 R2: the file tokens of `inos` a mutation by `pid` /
+    /// `lock_owner` carries beside [`Self::caller_tag`] (the grant held here
+    /// on each inode one of its owners holds a lock on, with the inode:
+    /// `LockTables::file_tokens`). Empty when it holds no lock.
+    pub fn caller_file_tokens(
+        &self,
+        pid: Option<u32>,
+        lock_owner: Option<u64>,
+        inos: &[Ino],
+    ) -> Result<Vec<(Ino, constellation_meta::locks::LockToken)>, OwnerFenced> {
+        let Some(owners) = self.caller_owners(pid, lock_owner) else {
+            return Ok(Vec::new());
+        };
+        self.meta.locks().file_tokens(
+            &owners,
+            inos,
+            now(),
+            constellation_platform::clock::protocol().id(),
+        )
+    }
+
+    /// The lock owners an op by `pid` / `lock_owner` stands for (as the owner
+    /// fence matches them). `None` while no local lock exists (one relaxed
+    /// load).
+    fn caller_owners(&self, pid: Option<u32>, lock_owner: Option<u64>) -> Option<Vec<u64>> {
+        let lockers = self.meta.locks().lockers();
+        if lockers.is_empty() {
+            return None;
         }
         let mut procs: Vec<(u32, u64)> = lockers.iter().map(|l| (l.1, l.2)).collect();
         procs.sort_unstable();
         procs.dedup();
         let chain = pid.map(|pid| self.ancestry(pid, &procs));
-        let owners: Vec<u64> = lockers
-            .iter()
-            .filter(|(owner, lpid, lstart)| {
-                lock_owner == Some(*owner)
-                    || (*lpid > 1
-                        && chain
-                            .as_ref()
-                            .is_some_and(|c| c.iter().any(|p| same_process((*lpid, *lstart), *p))))
-            })
-            .map(|l| l.0)
-            .collect();
-        locks.owner_tag(
-            &owners,
-            now(),
-            constellation_platform::clock::protocol().id(),
+        Some(
+            lockers
+                .iter()
+                .filter(|(owner, lpid, lstart)| {
+                    lock_owner == Some(*owner)
+                        || (*lpid > 1
+                            && chain.as_ref().is_some_and(|c| {
+                                c.iter().any(|p| same_process((*lpid, *lstart), *p))
+                            }))
+                })
+                .map(|l| l.0)
+                .collect(),
         )
     }
 
@@ -2025,6 +2056,88 @@ struct ScopeState {
     /// ([`ClusterLocks::fixed_tag_scope`]). A mutation of it that ends in
     /// doubt pins that file's grant ([`note_tag_in_doubt`]).
     closes: Option<Ino>,
+    /// ADR-91 R2 (M3): every inode a mutation of the op was seen to mutate,
+    /// with the grant its file token named at that first sight (`None`: no
+    /// owner of the caller held a lock on it). A reissue names this lineage
+    /// only ([`reissue_look`]).
+    files: std::collections::BTreeMap<Ino, Option<GrantId>>,
+    /// ADR-91 R1(a): the inodes counted for this op
+    /// (`LockTables::ino_begin`), ended with the scope.
+    counted: Vec<Ino>,
+    /// ADR-91 R1(b): a mutation of the op ended in doubt (tagged or not),
+    /// and its rid when known: the counted inodes stay held until the core
+    /// has it ([`TagScope`]'s drop).
+    ino_doubt: Option<Option<constellation_meta::Rid>>,
+}
+
+impl ScopeState {
+    fn new(
+        locks: Arc<ClusterLocks>,
+        pid: Option<u32>,
+        lock_owner: Option<u64>,
+        cancel: Option<CancelToken>,
+        tag: Option<Result<LockTag, OwnerFenced>>,
+        closes: Option<Ino>,
+    ) -> ScopeState {
+        ScopeState {
+            locks,
+            pid,
+            lock_owner,
+            cancel,
+            interrupted: false,
+            tag,
+            sent: LockTag::NONE,
+            doubt: LockTag::NONE,
+            in_doubt: false,
+            closes,
+            files: std::collections::BTreeMap::new(),
+            counted: Vec::new(),
+            ino_doubt: None,
+        }
+    }
+
+    /// `look` again while it is `Err` and the caller's grant is lapsing
+    /// (plan 43 C7-F F-c: its owner's verdict on a late renewal is waited
+    /// for, here, at most `owner_wait_max` and its slack; the caller's
+    /// signal ends the wait, `interrupted`).
+    fn wait_lapsing<T>(
+        &mut self,
+        look: impl Fn(&ScopeState) -> Result<T, OwnerFenced>,
+    ) -> Result<T, OwnerFenced> {
+        let mut got = look(self);
+        if got.is_ok() {
+            return got;
+        }
+        let started = std::time::Instant::now();
+        let bound = self.locks.owner_wait_max + PARK_BOUND_SLACK;
+        let mut waited = false;
+        while got.is_err()
+            && started.elapsed() < bound
+            && self.locks.owner_fenced(self.pid, self.lock_owner) == Fence::Parked
+        {
+            if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                self.interrupted = true;
+                break;
+            }
+            if !std::mem::replace(&mut waited, true) {
+                self.locks
+                    .meta
+                    .locks()
+                    .with_stats(|s| s.lapse_inline_waits += 1);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            got = look(self);
+        }
+        if waited {
+            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let interrupted = self.interrupted;
+            self.locks.meta.locks().with_stats(|s| {
+                s.lapse_inline_wait_ms_total = s.lapse_inline_wait_ms_total.saturating_add(ms);
+                s.lapse_inline_interrupted += u64::from(interrupted);
+            });
+        }
+        got
+    }
 }
 
 thread_local! {
@@ -2055,24 +2168,33 @@ impl Drop for TagScope {
             return;
         };
         let ended = SCOPE.with(|s| std::mem::replace(&mut *s.borrow_mut(), prev));
-        if let Some(ScopeState {
-            locks,
-            tag: Some(Ok(tag)),
-            sent,
-            doubt,
-            in_doubt,
-            ..
-        }) = ended
-        {
-            let last = if in_doubt && !doubt.is_empty() {
-                doubt
-            } else if sent.is_empty() {
+        let Some(st) = ended else {
+            return;
+        };
+        let now = now();
+        let mut doubt_until = None;
+        if let Some(Ok(tag)) = st.tag {
+            let last = if st.in_doubt && !st.doubt.is_empty() {
+                st.doubt
+            } else if st.sent.is_empty() {
                 tag
             } else {
-                sent
+                st.sent
             };
-            locks.meta.locks().tag_end(&last, in_doubt, now());
+            doubt_until = last.0.iter().map(|t| t.until_h).max();
+            st.locks.meta.locks().tag_end(&last, st.in_doubt, now);
         }
+        // ADR-91 R1(a), R1(b): the op's inodes are no longer counted; one
+        // that ended in doubt before the core had it pins them until it does
+        // (or its window or the doubt hold ends).
+        let (in_doubt, rid) = match st.ino_doubt {
+            Some(rid) => (true, rid),
+            None => (false, None),
+        };
+        st.locks
+            .meta
+            .locks()
+            .ino_end(&st.counted, in_doubt, rid, doubt_until, now);
     }
 }
 
@@ -2105,18 +2227,14 @@ impl ClusterLocks {
         if self.meta.locks().lockers_none() {
             return TagScope::inert();
         }
-        TagScope::enter(ScopeState {
-            locks: self.clone(),
+        TagScope::enter(ScopeState::new(
+            self.clone(),
             pid,
             lock_owner,
-            cancel: cancel.cloned(),
-            interrupted: false,
-            tag: None,
-            sent: LockTag::NONE,
-            doubt: LockTag::NONE,
-            in_doubt: false,
-            closes: None,
-        })
+            cancel.cloned(),
+            None,
+            None,
+        ))
     }
 
     /// A scope whose mutations carry `tag` whoever runs them: a recalled
@@ -2128,18 +2246,14 @@ impl ClusterLocks {
             return TagScope::inert();
         }
         self.meta.locks().tag_begin(&tag, now());
-        TagScope::enter(ScopeState {
-            locks: self.clone(),
-            pid: None,
-            lock_owner: None,
-            cancel: None,
-            interrupted: false,
-            tag: Some(Ok(tag)),
-            sent: LockTag::NONE,
-            doubt: LockTag::NONE,
-            in_doubt: false,
-            closes: Some(ino),
-        })
+        let grant = tag.0.first().map(|t| t.grant);
+        let mut st = ScopeState::new(self.clone(), None, None, None, Some(Ok(tag)), Some(ino));
+        // ADR-91: the file it publishes, under the grant it is about to
+        // release (counted unless that release is under way already:
+        // `LockTables::ino_begin`).
+        st.files.insert(ino, grant);
+        st.counted = self.meta.locks().ino_begin(&[ino]);
+        TagScope::enter(st)
     }
 }
 
@@ -2183,65 +2297,63 @@ pub fn scope_caller() -> Option<ScopeCaller> {
 /// (the token of the mutation about to be sent: a renewal since the op
 /// began moved them on). `Err(EIO)`: the caller holds a lock under no
 /// honoured grant — it is fenced (counted as an owner-fenced op).
+/// [`current_tag_for`] with no inode (tests, and ops that mutate none).
 pub fn current_tag() -> Result<LockTag, Code> {
+    current_tag_for(Vec::new)
+}
+
+/// ADR-91: [`current_tag`] for a mutation of the inodes `inos` gives (asked
+/// only inside a scope: `TouchSet::mutated` of the op). Beside the token per
+/// minting sequencer, the tag names the grant held here on each of them one
+/// of the caller's lock owners holds a lock on (R2, the file token), as
+/// captured at the op's first sight of the inode (M3: its lineage); and
+/// each inode is counted for the op (R1(a): its grant is not released while
+/// the scope is open). Both after the wait for a lapsing grant (S4).
+pub fn current_tag_for(inos: impl FnOnce() -> Vec<Ino>) -> Result<LockTag, Code> {
     SCOPE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(st) = s.as_mut() else {
             return Ok(LockTag::NONE);
         };
-        let tag = st
-            .tag
-            .get_or_insert_with(|| {
-                let mut tag = st.locks.caller_tag(st.pid, st.lock_owner);
-                // Plan 43 C7-F F-c: a caller whose grant is lapsing (not
-                // fenced yet) waits, here, for its owner's verdict: an op
-                // the park gate could not hold (it passed the gate before
-                // the grant lapsed) is then neither refused nor lost.
-                if tag.is_err() {
-                    let started = std::time::Instant::now();
-                    let bound = st.locks.owner_wait_max + PARK_BOUND_SLACK;
-                    let mut waited = false;
-                    while tag.is_err()
-                        && started.elapsed() < bound
-                        && st.locks.owner_fenced(st.pid, st.lock_owner) == Fence::Parked
-                    {
-                        if st.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                            st.interrupted = true;
-                            break;
-                        }
-                        if !std::mem::replace(&mut waited, true) {
-                            st.locks
-                                .meta
-                                .locks()
-                                .with_stats(|s| s.lapse_inline_waits += 1);
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                        tag = st.locks.caller_tag(st.pid, st.lock_owner);
-                    }
-                    if waited {
-                        let ms = started.elapsed().as_millis() as u64;
-                        st.locks.meta.locks().with_stats(|s| {
-                            s.lapse_inline_wait_ms_total += ms;
-                            s.lapse_inline_interrupted += u64::from(st.interrupted);
-                        });
-                    }
-                }
-                if let Ok(t) = &tag {
-                    st.locks.meta.locks().tag_begin(t, now());
-                }
-                tag
-            })
-            .clone();
-        let tag = tag.map(|captured| {
-            let base = if st.sent.is_empty() {
-                &captured
+        if st.tag.is_none() {
+            // Plan 43 C7-F F-c: a caller whose grant is lapsing (not
+            // fenced yet) waits, here, for its owner's verdict: an op
+            // the park gate could not hold (it passed the gate before
+            // the grant lapsed) is then neither refused nor lost.
+            let tag = st.wait_lapsing(|st| st.locks.caller_tag(st.pid, st.lock_owner));
+            if let Ok(t) = &tag {
+                st.locks.meta.locks().tag_begin(t, now());
+            }
+            st.tag = Some(tag);
+        }
+        let files = if matches!(st.tag, Some(Ok(_))) {
+            let mut new: Vec<Ino> = inos();
+            new.sort_unstable();
+            new.dedup();
+            new.retain(|i| !st.files.contains_key(i));
+            if new.is_empty() {
+                Ok(())
             } else {
-                &st.sent
-            };
-            let fresh = st.locks.meta.locks().refresh_tag(base, now());
-            st.sent = fresh.clone();
-            fresh
-        });
+                st.wait_lapsing(|st| st.locks.caller_file_tokens(st.pid, st.lock_owner, &new))
+                    .map(|tokens| add_file_tokens(st, &new, tokens))
+            }
+        } else {
+            Ok(())
+        };
+        let tag = match (&st.tag, files) {
+            (Some(Ok(captured)), Ok(())) => {
+                let base = if st.sent.is_empty() {
+                    captured
+                } else {
+                    &st.sent
+                };
+                let fresh = st.locks.meta.locks().refresh_tag(base, now());
+                st.sent = fresh.clone();
+                Ok(fresh)
+            }
+            (Some(Err(OwnerFenced)), _) | (_, Err(OwnerFenced)) => Err(OwnerFenced),
+            (None, _) => Ok(LockTag::NONE),
+        };
         tag.map_err(|OwnerFenced| {
             // Its caller's signal ended the wait for a grant that is
             // lapsing: nothing is decided about the grant (the op ends
@@ -2263,11 +2375,35 @@ pub fn current_tag() -> Result<LockTag, Code> {
     })
 }
 
-/// ADR-91 (skeleton, inert until the fix): [`current_tag`] for a mutation
-/// of the inodes `inos` gives.
-pub fn current_tag_for(inos: impl FnOnce() -> Vec<Ino>) -> Result<LockTag, Code> {
-    let _ = inos;
-    current_tag()
+/// ADR-91: the inodes `new`, first seen by the scope `st`, with the file
+/// tokens found for them (`tokens`: those one of its owners holds a lock
+/// on). Their lineage is captured, the tokens not in the tag yet are added
+/// to it and counted in flight, and the inodes are counted for the op.
+fn add_file_tokens(
+    st: &mut ScopeState,
+    new: &[Ino],
+    tokens: Vec<(Ino, constellation_meta::locks::LockToken)>,
+) {
+    let mut added = Vec::new();
+    if let Some(Ok(tag)) = st.tag.as_mut() {
+        for (_, t) in &tokens {
+            if !tag.0.iter().any(|x| x.grant == t.grant) {
+                tag.0.push(*t);
+                if !st.sent.is_empty() {
+                    st.sent.0.push(*t);
+                }
+                added.push(*t);
+            }
+        }
+    }
+    for ino in new {
+        let grant = tokens.iter().find(|(i, _)| i == ino).map(|(_, t)| t.grant);
+        st.files.insert(*ino, grant);
+    }
+    let table = st.locks.meta.locks();
+    table.tag_begin(&LockTag(added), now());
+    let counted = table.ino_begin(new);
+    st.counted.extend(counted);
 }
 
 /// A mutation of this op was refused for a lapsed grant (`LockLapsed`):
@@ -2325,6 +2461,21 @@ fn reissue_look(started: std::time::Instant, counted: &mut bool) -> Reissue {
         }
         if interrupted {
             return Reissue::Interrupted;
+        }
+        // ADR-91 (M3): the reissue names the lineage the op captured, only
+        // (`refresh_tag` maps it; nothing is derived again). A file whose
+        // grant is no longer of that lineage here (it lapsed and the file
+        // was locked again under a new grant) stays refused: its writes
+        // belong to the lock turn that ended.
+        let moved = st.files.iter().any(|(ino, captured)| {
+            captured.is_some_and(|g| {
+                locks
+                    .held(*ino)
+                    .is_none_or(|h| !locks.lineage(h.id).contains(&g))
+            })
+        });
+        if moved {
+            return Reissue::No;
         }
         let now = now();
         let fresh = locks.refresh_tag(&st.sent, now);
@@ -2421,6 +2572,11 @@ pub enum Reissue {
 pub fn note_tag_in_doubt(rid: Option<constellation_meta::Rid>) {
     SCOPE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
+            // ADR-91 R1(b): the op's counted inodes, holder or not.
+            if !st.counted.is_empty() {
+                let known = st.ino_doubt.flatten();
+                st.ino_doubt = Some(rid.or(known));
+            }
             if st
                 .tag
                 .as_ref()
@@ -2475,7 +2631,7 @@ pub fn note_tag_in_doubt(rid: Option<constellation_meta::Rid>) {
 /// caller's `Err` is not lost: `current_tag` noted the lapse, and the
 /// close's publish gate discards what it wrote.
 pub fn begin_close(ino: Ino, ends_turn: bool) -> Publishing {
-    let _ = current_tag();
+    let _ = current_tag_for(|| vec![ino]);
     if !ends_turn {
         return Publishing { held: None };
     }

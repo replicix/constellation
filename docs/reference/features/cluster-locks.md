@@ -899,6 +899,29 @@ written under it. So the check also happens where the write is recorded
   renewal since the operation began counts (a slow close or a retry is
   not refused for the window it set out with). A recalled grant's own
   flush carries the grant it is about to release.
+- **The file's own grant.** Beside the token per minter, a mutation
+  names the grant held on every file it changes on which one of its
+  caller's lock owners holds a lock, as first seen by the operation; the
+  node's core refuses one that lacks it (answered as a lapsed grant,
+  nothing sent; the engine may re-send it under the renewed grant, and
+  the client sees `EIO` only if that fails too), and a re-send after the
+  file's grant lapsed and was taken again is refused too. The owners it
+  asks of are those the operation was tagged for. A write of a file by a process holding no
+  lock on it names no grant for that file and makes no exclusion claim;
+  the engine guarantees that a holder's own operation always carries the
+  token (the core cannot tell an untagged operation of a holder from a
+  non-holder's)
+  ([ADR-91](../../explanation/DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)).
+- **Release hold.** A grant on a file is not released while one of this
+  node's own writes of that file is in flight (its operation open, given
+  up before the core had it, in the core, or queued for replay up to its
+  token's window), whoever wrote it; the grant stays renewed meanwhile, up
+  to the settle bound (about 90 s at the defaults), and then lapses
+  (`locks.ino_release_waits`, `locks.file_token_refusals`). An operation
+  that reaches the core after the grant's release began, with no lock left
+  on the file, is registered but does not hold it (a stream of unlocked
+  writes cannot keep a recall waiting), and an untagged own replay of the
+  file neither holds it nor makes it drop unreleased.
 - **Check.** Whichever sequencer executes the operation checks each
   token. This includes the holder or delegate executing a forward, the
   requester's own lease path, the takeover gate's local replay, the

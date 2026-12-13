@@ -215,6 +215,9 @@ pub(crate) const KV_NEXT_SPEC_SEQ: &str = "next_spec_seq";
 /// does not need to, since the incarnation bump alone is what keeps a
 /// post-restart rid from ever colliding with a pre-crash one.
 pub(crate) const KV_INCARNATION: &str = "incarnation";
+/// ADR-91 (M6): the first incarnation of this node whose own ops carry
+/// file tokens ([`Meta::file_tokens_since`]).
+pub(crate) const KV_FILE_TOKENS_SINCE: &str = "file_tokens_since";
 pub(crate) const KV_USAGE_BYTES: &str = "usage_bytes";
 pub(crate) const KV_USAGE_FILES: &str = "usage_files";
 /// Plan 30 §M3b bookkeeping, raw big-endian `u64`s in `local`, each
@@ -2168,6 +2171,35 @@ impl Meta {
         kv_set_tx(&mut tx, &self.local, KV_INCARNATION, &next.to_string());
         tx.commit()?;
         Ok(next)
+    }
+
+    /// ADR-91 (M6): the first incarnation of this node whose own ops carry
+    /// a file token (R2), recorded at the first start of a binary that mints
+    /// them as `incarnation`, the one starting. An own queued replay whose
+    /// rid is of an earlier incarnation was tagged one token per minter and
+    /// may lack its file's grant. A value that cannot be read as an
+    /// incarnation is [`u32::MAX`]: every own replay counts as unmarked.
+    ///
+    /// The mark is the incarnation, not a field of the record: a downgrade to
+    /// a binary without file tokens followed by an upgrade keeps the old
+    /// value, so replays queued by the older binary in between (their tags
+    /// again one token per minter) count as marked. Not enforceable here (the
+    /// older binary does not know the mark), and a rollback is outside what
+    /// ADR-91 covers: the same replays are as exposed as on a tree without
+    /// ADR-91.
+    pub fn file_tokens_since(&self, incarnation: u32) -> Result<u32, MetaError> {
+        let mut tx = self.db.write_tx();
+        if let Some(v) = kv_get_u64(&tx, &self.local, KV_FILE_TOKENS_SINCE)? {
+            return Ok(u32::try_from(v).unwrap_or(u32::MAX));
+        }
+        kv_set_tx(
+            &mut tx,
+            &self.local,
+            KV_FILE_TOKENS_SINCE,
+            &incarnation.to_string(),
+        );
+        tx.commit()?;
+        Ok(incarnation)
     }
 
     // ---- completed (plan 30 §M2 exactly-once) ----

@@ -200,7 +200,7 @@ pub struct GrantId {
 /// after the holder's window ended. The minter (or the delegate a grant
 /// moved to) judges exactly: a grant live in its table passes whatever the
 /// window, one it ended or outwaited is rejected at once. See [`LockTag`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LockToken {
     pub grant: GrantId,
     pub until_ms: i64,
@@ -209,6 +209,73 @@ pub struct LockToken {
     pub remaining_ms: i64,
     #[serde(skip)]
     pub recv: Option<i64>,
+    /// The lock owners this node minted the token for ([`owners_key`]; `0`:
+    /// unknown). Local only, never on the wire or in a replay record: the
+    /// core's R2 guard asks for a file's token only of the owners the op was
+    /// tagged for (ADR-91 S-3), not of every owner that shares the grant.
+    #[serde(skip)]
+    pub owners: u64,
+}
+
+/// A token's identity is what it says of the window (`owners` is how this
+/// node came by it, not part of it: a token that went through the wire or a
+/// replay record is the same token without it).
+impl LockToken {
+    fn identity(&self) -> (GrantId, i64, i64, u64, i64, Option<i64>) {
+        (
+            self.grant,
+            self.until_ms,
+            self.until_h,
+            self.clock,
+            self.remaining_ms,
+            self.recv,
+        )
+    }
+}
+
+impl PartialEq for LockToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for LockToken {}
+
+impl std::hash::Hash for LockToken {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
+impl PartialOrd for LockToken {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LockToken {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.identity().cmp(&other.identity())
+    }
+}
+
+/// The key naming a set of lock owners in a [`LockToken`] (never `0`, which
+/// is "unknown"): a hash of the sorted owners. The set itself is kept by the
+/// table (`tag_owner_sets`); a clash of two sets is merged there (more owners
+/// asked, never fewer).
+pub fn owners_key(owners: &[u64]) -> u64 {
+    let mut sorted = owners.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    owners_key_sorted(&sorted)
+}
+
+/// [`owners_key`] of owners already sorted and deduplicated.
+fn owners_key_sorted(sorted: &[u64]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sorted.hash(&mut h);
+    h.finish().max(1)
 }
 
 impl LockToken {
@@ -223,6 +290,7 @@ impl LockToken {
             clock,
             remaining_ms: until.since(now.honour).max(0),
             recv: Some(now.honour.0),
+            owners: 0,
         }
     }
 }
@@ -239,6 +307,7 @@ impl LockToken {
             clock: 1,
             remaining_ms: until_ms,
             recv: Some(0),
+            owners: 0,
         }
     }
 }
@@ -353,6 +422,7 @@ impl LockTag {
                         clock,
                         remaining_ms,
                         recv: recv.map(|r| r.0),
+                        owners: 0,
                     },
                 )
                 .collect(),
@@ -957,6 +1027,15 @@ pub struct LockStats {
     /// Doubts evicted from the node's bounded doubt memory (`ENDED_KEPT`).
     #[serde(default)]
     pub doubts_evicted: u64,
+    /// ADR-91 R2: own ops refused at the core's submit (`LockLapsed`,
+    /// nothing sent) because their tag lacked the file token of a grant
+    /// held here on an inode they mutate under a lock of their owners.
+    #[serde(default)]
+    pub file_token_refusals: u64,
+    /// ADR-91 R1: releases that waited for an own op on their inode (counted,
+    /// pinned or registered), once per poll that found one.
+    #[serde(default)]
+    pub ino_release_waits: u64,
     // ---- plan 43 C7-F F-c ----
     /// Node side: grants whose window ended while they pinned something
     /// (they park the fenced I/O instead of fencing it), and how those
@@ -1114,12 +1193,37 @@ struct Inner {
     /// ADR-86: the grants each registered op's tag names (for a restarted
     /// core to rotate the ops its predecessor left: [`LockTables::restart_ops`]).
     core_op_grants: BTreeMap<crate::rid::Rid, Vec<GrantId>>,
+    /// ADR-91 R1(a): per inode, the scopes of this node's own ops that
+    /// counted a mutation of it ([`LockTables::ino_begin`]), holder or not.
+    /// The grant held on the inode is not released while one is open.
+    ino_active: BTreeMap<u64, u32>,
+    /// ADR-91 R1(b): per inode, the scopes that ended in doubt before the
+    /// core registered their op (by rid; `None`: unknown), each until the
+    /// wait-clock end of its token's window (the doubt hold when untagged).
+    /// Cleared by the rid's registration, its doubt's resolution, or that end.
+    ino_pins: BTreeMap<u64, BTreeMap<Option<crate::rid::Rid>, WaitMs>>,
+    /// ADR-91 R1(c): every own client op the core has, tagged or not, with
+    /// the inodes it mutates (`TouchSet::mutated`). Gone at the core's
+    /// finish ([`LockTables::end_mut`]), and with the core that registered it.
+    core_op_mut: BTreeMap<crate::rid::Rid, Vec<u64>>,
+    /// ADR-91 R1(c), S-1: the inodes of `core_op_mut` that count in `mut_count`.
+    mut_counted: BTreeMap<crate::rid::Rid, Vec<u64>>,
+    /// ADR-91 R1(c): `core_op_mut` by inode (how many registered ops mutate it).
+    mut_count: BTreeMap<u64, u32>,
+    /// ADR-91 S10: per inode, the grant whose release R1 held and since when
+    /// (honour clock): renewed while held, up to `doubt_hold_ms` from then.
+    r1_since: BTreeMap<u64, (GrantId, HonourMs)>,
     /// ADR-86: the lock owners each held grant was minted into a tag for
     /// ([`LockTables::owner_tag`]): an op tagged with it is registered with
     /// every inode those owners hold a lock on (the whole files the caller's
     /// process works on, whichever grant its token names). Pruned with the
     /// grant.
     tag_owners: BTreeMap<GrantId, BTreeSet<u64>>,
+    /// ADR-91 R2 (S-3): the lock owners of each set a token was minted for
+    /// ([`LockToken::owners`], keyed by [`owners_key`]): the guard asks for a
+    /// file's token only of the owners the op was tagged for. Owners with no
+    /// lock left here are dropped (a set left empty stands for no one).
+    tag_owner_sets: BTreeMap<u64, BTreeSet<u64>>,
     /// ADR-86: held grants to be re-affirmed by their owner under a new id
     /// (a tagged op under them ended in doubt), with the inode each is held
     /// on: kept while the grant is held there under that id
@@ -1598,6 +1702,172 @@ impl Inner {
     }
 
     /// ADR-86: `id` is held here on `ino` under exactly that id.
+    /// ADR-91 R1: an own op on `ino` holds its grant's release: counted in
+    /// a scope, pinned after a doubt before the core had it (until the
+    /// pin's end), or registered in the core.
+    fn ino_held(&self, ino: u64, now: WaitMs) -> bool {
+        self.ino_active.get(&ino).is_some_and(|n| *n > 0)
+            || self.mut_count.get(&ino).is_some_and(|n| *n > 0)
+            || self
+                .ino_pins
+                .get(&ino)
+                .is_some_and(|p| p.values().any(|end| *end > now))
+    }
+
+    /// ADR-91 R1(c): `rid` mutates `mutates` (added to what it had: never
+    /// narrowed while registered). Its R1(b) pins go: the core has it now.
+    ///
+    /// S-1 (S10): an inode whose held grant's release is under way with no
+    /// local lock left on it is registered but not counted toward the hold
+    /// ([`Inner::admits_count`]): a stream of unlocked own writes cannot keep
+    /// a recall waiting (such a writer holds no lock on it: the accepted
+    /// non-holder case).
+    fn add_mut(&mut self, rid: crate::rid::Rid, mutates: &[u64]) {
+        let pinned = self.unpin_rid(rid);
+        if mutates.is_empty() {
+            return;
+        }
+        let mut added = Vec::new();
+        for ino in mutates {
+            let counted = self.mut_counted.get(&rid).is_some_and(|c| c.contains(ino));
+            // (An inode its scope pinned was counted already: the core takes
+            // the hold over from the pin, whatever the release's state.)
+            if !counted && (pinned.contains(ino) || self.admits_count(*ino)) {
+                added.push(*ino);
+            }
+        }
+        let e = self.core_op_mut.entry(rid).or_default();
+        for ino in mutates {
+            if !e.contains(ino) {
+                e.push(*ino);
+            }
+        }
+        e.sort_unstable();
+        if !added.is_empty() {
+            let c = self.mut_counted.entry(rid).or_default();
+            for ino in added {
+                c.push(ino);
+                *self.mut_count.entry(ino).or_default() += 1;
+            }
+        }
+    }
+
+    /// ADR-91 S10: whether a new own op on `ino` counts toward R1's hold of
+    /// the grant held on it: not once that grant's release is under way with
+    /// no local lock left on it.
+    fn admits_count(&self, ino: u64) -> bool {
+        !(self.held.get(&ino).is_some_and(|h| h.releasing)
+            && self.local.get(&ino).is_none_or(|v| v.is_empty()))
+    }
+
+    /// ADR-91 R1(c): `rid` is gone from the core. Returns its inodes.
+    fn remove_mut(&mut self, rid: crate::rid::Rid) -> Vec<u64> {
+        let inos = self.core_op_mut.remove(&rid).unwrap_or_default();
+        let counted = self.mut_counted.remove(&rid).unwrap_or_default();
+        for ino in &counted {
+            if let Some(n) = self.mut_count.get_mut(ino) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.mut_count.remove(ino);
+                }
+            }
+        }
+        inos
+    }
+
+    /// ADR-91 R1(b): the pins `rid`'s scopes left go (registered, or its
+    /// doubt resolved).
+    fn unpin_rid(&mut self, rid: crate::rid::Rid) -> Vec<u64> {
+        if self.ino_pins.is_empty() {
+            return Vec::new();
+        }
+        let mut pinned = Vec::new();
+        for (ino, p) in self.ino_pins.iter_mut() {
+            if p.remove(&Some(rid)).is_some() {
+                pinned.push(*ino);
+            }
+        }
+        self.ino_pins.retain(|_, p| !p.is_empty());
+        pinned
+    }
+
+    /// ADR-91 R2 (S-3): the lock owners a token set `key` stands for.
+    fn note_owner_set(&mut self, key: u64, owners: &[u64]) {
+        let set = self.tag_owner_sets.entry(key).or_default();
+        if owners.iter().any(|o| !set.contains(o)) {
+            set.extend(owners.iter().copied());
+        }
+    }
+
+    /// ADR-91 R2, the core's guard (see [`LockTables::register_op`]).
+    fn file_token_guard(&self, mutates: &[u64], tag: &LockTag) -> Result<(), OwnerFenced> {
+        // The owners the op was tagged for: those each token was minted for
+        // (`LockToken::owners`; a set left with no lock here stands for no
+        // one). A token that carries none (`0`: one a replay or a flush's
+        // stamp built) stands for the owners its grant (any id of its
+        // lineage) was minted into a tag for. Owners unknown for every token
+        // (none minted here, or pruned since): any local lock on the file
+        // counts (fail closed).
+        let mut owners: BTreeSet<u64> = BTreeSet::new();
+        let mut known = false;
+        for t in &tag.0 {
+            if t.owners != 0 {
+                known = true;
+                if let Some(o) = self.tag_owner_sets.get(&t.owners) {
+                    owners.extend(o.iter().copied());
+                }
+                continue;
+            }
+            let id = self.current_id(t.grant);
+            for l in self.lineage(id) {
+                if let Some(o) = self.tag_owners.get(&l) {
+                    known = true;
+                    owners.extend(o.iter().copied());
+                }
+            }
+        }
+        for ino in mutates {
+            let locked = self
+                .local
+                .get(ino)
+                .is_some_and(|v| v.iter().any(|l| !known || owners.contains(&l.owner)));
+            if !locked {
+                continue;
+            }
+            let Some(h) = self.held.get(ino) else {
+                continue;
+            };
+            // The token must name the held grant's lineage (M3: a grant
+            // re-made on the inode since the op captured its token is
+            // another lineage, and the op is refused as lapsed).
+            let lineage = self.lineage(h.id);
+            if !tag
+                .0
+                .iter()
+                .any(|t| lineage.contains(&self.current_id(t.grant)))
+            {
+                return Err(OwnerFenced);
+            }
+        }
+        Ok(())
+    }
+
+    /// ADR-91 S10: the inodes whose held grant R1 holds back from its
+    /// release, within `doubt_hold_ms` (ADR-86's settle bound, `attempts +
+    /// settle_cap_span`) of the hold's first poll: renewed meanwhile. Past
+    /// the bound renewal stops, the grant lapses, and R2 refuses a late copy.
+    fn r1_renewed(&self, now: Now) -> BTreeSet<u64> {
+        self.r1_since
+            .iter()
+            .filter(|(ino, (id, since))| {
+                self.held.get(ino).is_some_and(|h| h.id == *id)
+                    && now.honour.0 < since.0.saturating_add(self.doubt_hold_ms)
+                    && self.ino_held(**ino, now.wait)
+            })
+            .map(|(ino, _)| *ino)
+            .collect()
+    }
+
     fn holds_id(&self, ino: u64, id: GrantId) -> bool {
         self.held.get(&ino).is_some_and(|h| h.id == id)
     }
@@ -1919,8 +2189,10 @@ pub struct LockTables {
     /// The sum of `Inner::pins`: [`LockTables::unsettled_writes`]'s fast
     /// path while no tagged write is in a transaction here.
     pinned: AtomicUsize,
-    /// ADR-86: `Inner::core_ops.len()`: [`LockTables::registered_ops`]'s
-    /// fast path (the core checks it at every step).
+    /// ADR-86, ADR-91: `Inner::core_ops.len() + Inner::core_op_mut.len()`
+    /// (the registered ops, tagged or not): [`LockTables::registered_ops`]'s
+    /// fast path (the core checks it at every step), its only reader. Not "a
+    /// tagged op exists".
     core_ops_n: AtomicUsize,
     /// Plan 43 C7-F F-c: how long a lapsing grant parks the I/O it fences
     /// before the lapse is handled as before (ms, wait clock; `lock_owner_wait_max_ms`,
@@ -3120,27 +3392,39 @@ impl LockTables {
         out
     }
 
-    /// ADR-86: the core has this node's own tagged client op `rid`, which
-    /// mutates `inos`: a doubt noted for it holds while the core has it
-    /// ([`Self::end_hold`] ends it). A rid finished earlier and submitted
-    /// again (a retry by rid) is held again: a registered rid's doubt is
-    /// held before `finished_rids` is looked at.
+    /// ADR-86: the core has this node's own tagged client op `rid`; `gate`
+    /// is what [`Self::rotate_doubted`] gates for it (widened here to the
+    /// whole files its process works on), `mutates` the inodes it mutates
+    /// (`TouchSet::mutated`, ADR-91 R1(c)): a doubt noted for it holds while
+    /// the core has it ([`Self::end_hold`] ends it). A rid finished earlier
+    /// and submitted again (a retry by rid) is held again: a registered
+    /// rid's doubt is held before `finished_rids` is looked at.
     ///
-    /// ADR-91 (skeleton): `mutates`, the inodes the op mutates, and the
-    /// `Err` of the file-token guard come with the fix; never `Err` yet.
+    /// ADR-91 R2 (the guard): `Err`, with nothing registered, when the tag
+    /// lacks the file token of a grant held here on an inode in `mutates`
+    /// that one of the tag's lock owners holds a local lock on (the token
+    /// must name that grant's current lineage). The owners are those the op's
+    /// tokens were minted for ([`LockToken::owners`]); a token with none
+    /// known leaves them unknown: any local lock on the inode counts (fail
+    /// closed). The caller answers `LockLapsed` and sends nothing.
     pub fn register_op(
         &self,
         rid: crate::rid::Rid,
-        inos: Vec<u64>,
+        gate: Vec<u64>,
         mutates: &[u64],
         tag: &LockTag,
     ) -> Result<(), OwnerFenced> {
-        let _ = mutates;
         let mut g = self.lock();
+        if !tag.is_empty() {
+            if let Err(e) = g.file_token_guard(mutates, tag) {
+                g.stats.file_token_refusals += 1;
+                return Err(e);
+            }
+        }
         // The whole files the op's process works on: every inode its lock
         // owners hold a lock on (those the tag's grants were minted for) and
         // each token grant's own inode, beside the op's own.
-        let mut inos = inos;
+        let mut inos = gate;
         let mut grants = Vec::new();
         if !tag.is_empty() {
             let held_ids: BTreeSet<GrantId> = g.held.values().map(|h| h.id).collect();
@@ -3181,9 +3465,10 @@ impl LockTables {
         e.extend(grants);
         e.sort_unstable();
         e.dedup();
+        g.add_mut(rid, mutates);
         // (Owners with no lock left here stop standing for a grant: a grant
         // held for long does not gather every owner that ever used it.)
-        if !g.tag_owners.is_empty() {
+        if !g.tag_owners.is_empty() || !g.tag_owner_sets.is_empty() {
             let live: BTreeSet<u64> = g
                 .local
                 .values()
@@ -3193,27 +3478,71 @@ impl LockTables {
                 o.retain(|x| live.contains(x));
             }
             g.tag_owners.retain(|_, o| !o.is_empty());
+            for o in g.tag_owner_sets.values_mut() {
+                o.retain(|x| live.contains(x));
+            }
+            g.tag_owner_sets.retain(|_, o| !o.is_empty());
         }
-        self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
+        self.core_ops_n
+            .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
         Ok(())
     }
 
-    /// ADR-91 R1(c) (skeleton, inert until the fix): the core has this
-    /// node's own untagged client op `rid`, which mutates `mutates`.
+    /// ADR-91 R1(c): the core has this node's own client op `rid`, untagged
+    /// (no lock of its caller), which mutates `mutates`: the grant held on
+    /// each is not released while the core has it ([`Self::end_mut`]). Not
+    /// an ADR-86 registration (`core_ops`): no doubt or gate follows from it.
     pub fn register_mut(&self, rid: crate::rid::Rid, mutates: &[u64]) {
-        let _ = (rid, mutates);
+        if mutates.is_empty() {
+            return;
+        }
+        let mut g = self.lock();
+        g.add_mut(rid, mutates);
+        self.core_ops_n
+            .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
     }
 
-    /// ADR-91 R1(a) (skeleton, inert until the fix): a scope of this node's
-    /// own op starts counting a mutation of each of `inos`; returns those
-    /// counted.
+    /// ADR-91 R1(c): the core finished its own op `rid` (any end): the
+    /// releases of the inodes it mutated no longer wait for it. A recalled
+    /// grant on an inode left with no hold has its release woken.
+    pub fn end_mut(&self, rid: crate::rid::Rid, now: Now) {
+        let mut g = self.lock();
+        let wake = g.remove_mut(rid);
+        self.core_ops_n
+            .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
+        self.wake_releases(g, wake, now.wait);
+    }
+
+    /// ADR-91 R1(a): a scope of this node's own op starts counting a
+    /// mutation of each of `inos` (holder or not). Returns those counted:
+    /// an inode whose held grant's release is already under way, with no
+    /// local lock left on it, is not counted (S10: a stream of unlocked own
+    /// writes cannot hold a recall; such a writer holds no lock on it, the
+    /// accepted non-holder case).
     pub fn ino_begin(&self, inos: &[u64]) -> Vec<u64> {
-        let _ = inos;
-        Vec::new()
+        if inos.is_empty() {
+            return Vec::new();
+        }
+        let mut g = self.lock();
+        let mut counted = Vec::with_capacity(inos.len());
+        for &ino in inos {
+            if !g.admits_count(ino) {
+                continue;
+            }
+            *g.ino_active.entry(ino).or_default() += 1;
+            counted.push(ino);
+        }
+        counted
     }
 
-    /// ADR-91 R1(a), R1(b) (skeleton, inert until the fix): the scope
-    /// [`Self::ino_begin`] counted `inos` for ended.
+    /// ADR-91 R1(a), R1(b): the scope [`Self::ino_begin`] counted `inos` for
+    /// ended. `in_doubt` with a rid the core has not registered (or none):
+    /// its op may still reach the core, so each inode stays held by a pin
+    /// until the rid is registered ([`Self::register_op`],
+    /// [`Self::register_mut`]), its doubt resolved ([`Self::resolve_doubt`]),
+    /// or `until_h` (its token's window end, honour clock) passes; `None`
+    /// (untagged): the doubt hold ([`Self::set_doubt_hold_ms`]) from now. A
+    /// recalled grant on an inode left with no hold has its release woken.
     pub fn ino_end(
         &self,
         inos: &[u64],
@@ -3222,19 +3551,78 @@ impl LockTables {
         until_h: Option<i64>,
         now: Now,
     ) {
-        let _ = (inos, in_doubt, rid, until_h, now);
+        if inos.is_empty() {
+            return;
+        }
+        let mut g = self.lock();
+        for ino in inos {
+            if let Some(n) = g.ino_active.get_mut(ino) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    g.ino_active.remove(ino);
+                }
+            }
+        }
+        let registered =
+            rid.is_some_and(|r| g.core_ops.contains_key(&r) || g.core_op_mut.contains_key(&r));
+        if in_doubt && !registered {
+            let end = match until_h {
+                Some(h) => now.wait_of_honour(HonourMs(h)),
+                None => WaitMs(now.wait.0.saturating_add(g.doubt_hold_ms)),
+            };
+            if end > now.wait {
+                for ino in inos {
+                    let e = g
+                        .ino_pins
+                        .entry(*ino)
+                        .or_default()
+                        .entry(rid)
+                        .or_insert(end);
+                    *e = (*e).max(end);
+                }
+            }
+        }
+        let wake = inos.to_vec();
+        self.wake_releases(g, wake, now.wait);
     }
 
-    /// ADR-91 R1 (skeleton, inert until the fix): whether the grant held
-    /// on `ino` must not be released yet for an own op on it.
+    /// ADR-91 R1: whether the grant held on `ino` must not be released
+    /// (nor downgraded in place) yet: an own op on it is counted in a scope,
+    /// pinned after a doubt before the core had it, or registered in the
+    /// core. Polled by the release (`RELEASE_WAIT_POLL_MS`); notes the
+    /// hold's first poll for the renewal bound (S10, [`Self::due_renewals`]).
     pub fn release_held_by_ino(&self, ino: u64, now: Now) -> bool {
-        let _ = (ino, now);
-        false
+        let mut g = self.lock();
+        // (Over pins and the bounds of grants no longer held go here.)
+        g.ino_pins.retain(|_, p| {
+            p.retain(|_, end| *end > now.wait);
+            !p.is_empty()
+        });
+        let Inner { r1_since, held, .. } = &mut *g;
+        r1_since.retain(|i, (id, _)| held.get(i).is_some_and(|h| h.id == *id));
+        let held = g.ino_held(ino, now.wait);
+        let grant = g.held.get(&ino).map(|h| h.id);
+        match (held, grant) {
+            (true, Some(id)) => {
+                if g.r1_since.get(&ino).is_none_or(|(gid, _)| *gid != id) {
+                    g.r1_since.insert(ino, (id, now.honour));
+                }
+                g.stats.ino_release_waits += 1;
+            }
+            _ => {
+                g.r1_since.remove(&ino);
+            }
+        }
+        held
     }
 
-    /// ADR-91 R2 (skeleton, inert until the fix): the file tokens a
-    /// mutation of `inos` by the lock owners `owners` carries beside its
-    /// per-minter tag, with their inodes.
+    /// ADR-91 R2: the file tokens a mutation of `inos` by the lock owners
+    /// `owners` carries beside its per-minter tag ([`Self::owner_tag`]): for
+    /// each inode one of them holds a local lock on, the inode and the grant
+    /// held here on it, minted as `owner_tag` mints. `Err` when such a lock is under no
+    /// honoured grant covering it (the owner is fenced, or the grant is
+    /// lapsing: the caller waits as for `owner_tag`). Records the owners the
+    /// grants stand for (`tag_owners`).
     pub fn file_tokens(
         &self,
         owners: &[u64],
@@ -3242,8 +3630,63 @@ impl LockTables {
         now: Now,
         clock: u64,
     ) -> Result<Vec<(u64, LockToken)>, OwnerFenced> {
-        let _ = (owners, inos, now, clock);
-        Ok(Vec::new())
+        if owners.is_empty() || inos.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = owners_key(owners);
+        let mut g = self.lock();
+        let mut out: Vec<(u64, LockToken)> = Vec::new();
+        for ino in inos {
+            let Some(v) = g.local.get(ino) else {
+                continue;
+            };
+            let mut mine = v.iter().filter(|l| owners.contains(&l.owner)).peekable();
+            if mine.peek().is_none() {
+                continue;
+            }
+            let h = g
+                .held
+                .get(ino)
+                .filter(|h| h.until > now.honour)
+                .ok_or(OwnerFenced)?;
+            if mine.any(|l| !h.mode.covers(l.mode())) {
+                return Err(OwnerFenced);
+            }
+            let mut t = LockToken::minted(h.id, h.until, now, clock);
+            t.owners = key;
+            out.push((*ino, t));
+        }
+        for (_, t) in &out {
+            let set = g.tag_owners.entry(t.grant).or_default();
+            if owners.iter().any(|o| !set.contains(o)) {
+                set.extend(owners.iter().copied());
+            }
+        }
+        if !out.is_empty() {
+            g.note_owner_set(key, owners);
+        }
+        Ok(out)
+    }
+
+    /// Call `release_wake` for each of `inos` whose held grant is recalled
+    /// and no longer held back by an own op on the inode or a tagged op in
+    /// flight under it (after dropping the table lock).
+    fn wake_releases(&self, g: Guard<'_>, inos: Vec<u64>, now: WaitMs) {
+        let wake: Vec<u64> = inos
+            .into_iter()
+            .filter(|ino| {
+                g.held.get(ino).is_some_and(|h| {
+                    h.recalled && !g.ino_held(*ino, now) && g.inflight_of(h.id).is_none()
+                })
+            })
+            .collect();
+        let hook = g.release_wake.clone();
+        drop(g);
+        if let Some(hook) = hook {
+            for ino in wake {
+                hook(ino);
+            }
+        }
     }
 
     /// ADR-86: a core of this node (re)started as `incarnation`: the ops an
@@ -3271,6 +3714,20 @@ impl LockTables {
         let sent: Vec<GrantId> = std::mem::take(&mut g.rotate_sent).into_keys().collect();
         g.rotate_resent.extend(sent);
         g.rotations_out.clear();
+        // ADR-91 R1(c): the ops an earlier core registered for their inodes
+        // went with it (an op whose copies may still execute is held by its
+        // gates and rotations, above and below, not by these counts).
+        let gone_mut: Vec<crate::rid::Rid> = g
+            .core_op_mut
+            .keys()
+            .filter(|r| r.incarnation != incarnation)
+            .copied()
+            .collect();
+        for r in gone_mut {
+            g.remove_mut(r);
+        }
+        self.core_ops_n
+            .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
         if gone.is_empty() {
             return marked;
         }
@@ -3288,7 +3745,8 @@ impl LockTables {
                 *e = end;
             }
         }
-        self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
+        self.core_ops_n
+            .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
         marked
     }
 
@@ -3325,12 +3783,18 @@ impl LockTables {
         self.lock().core_ops.contains_key(&rid)
     }
 
-    /// ADR-86: the registered rids (the core's end-of-step check).
+    /// ADR-86, ADR-91: the registered rids, tagged (`core_ops`) or for their
+    /// inodes (`core_op_mut`): the core's end-of-step check.
     pub fn registered_ops(&self) -> Vec<crate::rid::Rid> {
         if self.core_ops_n.load(Ordering::Relaxed) == 0 {
             return Vec::new();
         }
-        self.lock().core_ops.keys().copied().collect()
+        let g = self.lock();
+        let mut out: Vec<crate::rid::Rid> = g.core_ops.keys().copied().collect();
+        out.extend(g.core_op_mut.keys().copied());
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// ADR-86: the core ended this node's tagged op `rid` in doubt. Every
@@ -3521,27 +3985,32 @@ impl LockTables {
     /// `now` the core finished it (`None`: no hold, or none ended).
     pub fn end_hold_lapse(&self, rid: crate::rid::Rid, now: WaitMs) -> Option<u64> {
         let mut g = self.lock();
-        if g.core_ops.remove(&rid).is_some() {
-            self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
-        }
+        g.core_ops.remove(&rid);
         g.core_op_grants.remove(&rid);
-        if g.doubt_hold_ms == 0 {
-            return None;
-        }
-        let lapse = g
-            .holds
-            .iter()
-            .filter(|((r, _), end)| *r == rid && end.0 <= now.0)
-            .map(|(_, end)| u64::try_from(now.0.saturating_sub(end.0)).unwrap_or(0))
-            .max();
-        let before = g.holds.len();
-        g.holds.retain(|(r, _), _| *r != rid);
-        if g.holds.len() == before {
-            g.finished_rids.push_back(rid);
-            if g.finished_rids.len() > HOLDS_KEPT {
-                g.finished_rids.pop_front();
+        // ADR-91 R1(c): the releases of the inodes it mutated wait no more.
+        let wake = g.remove_mut(rid);
+        self.core_ops_n
+            .store(g.core_ops.len() + g.core_op_mut.len(), Ordering::Relaxed);
+        let lapse = if g.doubt_hold_ms == 0 {
+            None
+        } else {
+            let lapse = g
+                .holds
+                .iter()
+                .filter(|((r, _), end)| *r == rid && end.0 <= now.0)
+                .map(|(_, end)| u64::try_from(now.0.saturating_sub(end.0)).unwrap_or(0))
+                .max();
+            let before = g.holds.len();
+            g.holds.retain(|(r, _), _| *r != rid);
+            if g.holds.len() == before {
+                g.finished_rids.push_back(rid);
+                if g.finished_rids.len() > HOLDS_KEPT {
+                    g.finished_rids.pop_front();
+                }
             }
-        }
+            lapse
+        };
+        self.wake_releases(g, wake, now);
         lapse
     }
 
@@ -3550,6 +4019,8 @@ impl LockTables {
     /// doubt. The grant is released normally once none is left.
     pub fn resolve_doubt(&self, grant: GrantId, rid: crate::rid::Rid) {
         let mut g = self.lock();
+        // ADR-91 R1(b): its scope's inode pins go with the doubt.
+        g.unpin_rid(rid);
         for id in g.lineage(grant) {
             g.holds.remove(&(rid, id));
             if let Some(d) = g.doubted.get_mut(&id) {
@@ -4255,11 +4726,12 @@ impl LockTables {
 
     /// Grants to renew: honoured, past `renew_at`, no renewal in flight,
     /// [`Self::renewable`]. Marks them renewing at `now` (honour clock).
-    pub fn due_renewals(&self, now: Now) -> Vec<(u64, HeldGrant)> {
-        let now = now.honour;
+    pub fn due_renewals(&self, now_all: Now) -> Vec<(u64, HeldGrant)> {
+        let now = now_all.honour;
         let budget = self.first_use_budget_ms();
         let mut g = self.lock();
         let mut due = Vec::new();
+        let r1 = g.r1_renewed(now_all);
         let Inner {
             held,
             local,
@@ -4276,10 +4748,13 @@ impl LockTables {
             // meanwhile.
             // (A wanted rotation always gates its grant's own inode, so the
             // gate pins it: `gate_doubted`.)
+            // ADR-91 S10: a grant whose release R1 holds is renewed too,
+            // up to the bound (`Inner::r1_renewed`).
             let pinned = local.get(ino).is_some_and(|v| !v.is_empty())
                 || confirm.contains(&h.id)
                 || gates.contains_key(ino)
-                || urged.contains(&h.id);
+                || urged.contains(&h.id)
+                || r1.contains(ino);
             if h.until > now
                 && now >= h.renew_at
                 && h.renewing.is_none()
@@ -4312,10 +4787,12 @@ impl LockTables {
         core_stuck: bool,
         lane_marked: impl Fn(u64, GrantId) -> bool,
     ) -> Vec<(u64, HeldGrant)> {
+        let r1_now = now;
         let now = now.honour;
         let budget = self.first_use_budget_ms();
         let mut g = self.lock();
         let mut due = Vec::new();
+        let r1 = g.r1_renewed(r1_now);
         let Inner {
             held, local, urged, ..
         } = &mut *g;
@@ -4331,7 +4808,9 @@ impl LockTables {
             if marked {
                 continue;
             }
-            let pinned = local.get(ino).is_some_and(|v| !v.is_empty()) || urged.contains(&h.id);
+            let pinned = local.get(ino).is_some_and(|v| !v.is_empty())
+                || urged.contains(&h.id)
+                || r1.contains(ino);
             if Self::renewable(h, pinned, now, budget) {
                 h.renewing = Some(now);
                 due.push((*ino, *h));
@@ -4361,10 +4840,12 @@ impl LockTables {
         poll_ms: i64,
         lane_marked: impl Fn(u64, GrantId) -> bool,
     ) -> Option<HonourMs> {
+        let r1_now = now;
         let now = now.honour;
         let budget = self.first_use_budget_ms();
         let poll = now.plus(poll_ms.max(1) as u64);
         let g = self.lock();
+        let r1 = g.r1_renewed(r1_now);
         let mut next: Option<HonourMs> = None;
         for (ino, h) in g.held.iter() {
             if h.until <= now || h.lapsing.is_some() {
@@ -4381,8 +4862,9 @@ impl LockTables {
                 }
                 _ if h.renew_at > now => h.renew_at,
                 _ => {
-                    let pinned =
-                        g.local.get(ino).is_some_and(|v| !v.is_empty()) || g.urged.contains(&h.id);
+                    let pinned = g.local.get(ino).is_some_and(|v| !v.is_empty())
+                        || g.urged.contains(&h.id)
+                        || r1.contains(ino);
                     if Self::renewable(h, pinned, now, budget) {
                         now
                     } else {
@@ -4882,13 +5364,13 @@ impl LockTables {
         // renewal steps waited for it until the grants lapsed). Sorted
         // outside the mutex.
         let mut sorted;
-        let owners = if owners.len() > 8 {
+        let (owners, key) = if owners.len() > 8 {
             sorted = owners.to_vec();
             sorted.sort_unstable();
             sorted.dedup();
-            &sorted[..]
+            (&sorted[..], owners_key_sorted(&sorted))
         } else {
-            owners
+            (owners, owners_key(owners))
         };
         let mine = |o: &u64| {
             if owners.len() > 8 {
@@ -4909,7 +5391,8 @@ impl LockTables {
                 // Minted from the honour window, now (plan 43 C7-H1, R8; C7b:
                 // the wall stamp, the honour end with this node's clock id
                 // and the time left).
-                let t = LockToken::minted(h.id, h.until, now, clock);
+                let mut t = LockToken::minted(h.id, h.until, now, clock);
+                t.owners = key;
                 let e = per_minter.entry(h.id.node).or_insert(t);
                 if t.until_ms < e.until_ms {
                     *e = t;
@@ -4923,6 +5406,9 @@ impl LockTables {
             if owners.iter().any(|o| !set.contains(o)) {
                 set.extend(owners.iter().copied());
             }
+        }
+        if !per_minter.is_empty() {
+            g.note_owner_set(key, owners);
         }
         Ok(LockTag(per_minter.into_values().collect()))
     }
@@ -5118,9 +5604,10 @@ impl LockTables {
                     // renamed it since (the old one is dead there).
                     let id = g.current_id(t.grant);
                     match g.held.values().find(|h| h.id == id && h.until > now.honour) {
-                        Some(h) if h.until.0 >= t.until_h || id != t.grant => {
-                            LockToken::minted(id, h.until, now, t.clock)
-                        }
+                        Some(h) if h.until.0 >= t.until_h || id != t.grant => LockToken {
+                            owners: t.owners,
+                            ..LockToken::minted(id, h.until, now, t.clock)
+                        },
                         _ => LockToken {
                             remaining_ms: (t.until_h - now.honour.0).max(0),
                             recv: Some(now.honour.0),
@@ -7328,6 +7815,7 @@ mod token_tests {
             clock: 7,
             remaining_ms: until - 100,
             recv: Some(100),
+            owners: 0,
         };
         assert_eq!(
             tag.0,
@@ -7678,6 +8166,7 @@ mod token_tests {
             clock: 9,
             remaining_ms: 3_000,
             recv: Some(70_000),
+            owners: 0,
         }])
     }
 
@@ -7742,6 +8231,7 @@ mod token_tests {
                 clock,
                 remaining_ms: 0,
                 recv: Some(0),
+                owners: 0,
             }])
         };
         let now = readings(0, 1_000_000);
@@ -7788,6 +8278,7 @@ mod token_tests {
             clock,
             remaining_ms: 0,
             recv: None,
+            owners: 0,
         };
         assert!(!g.confirms(&token(i64::MAX, 9)), "no renewal yet");
         // A renewal stamped with no clock (an unset certificate) confirms
@@ -7845,6 +8336,7 @@ mod token_tests {
             clock: 9,
             remaining_ms: 2_000,
             recv: Some(3_000),
+            owners: 0,
         }]);
         assert_eq!(tag.to_wire(HonourMs(3_000))[0].5, 2_000);
         assert_eq!(tag.to_wire(HonourMs(4_500))[0].5, 500);
@@ -8574,6 +9066,7 @@ mod token_tests {
             clock: u64::MAX - 3,
             remaining_ms: 20_000,
             recv: Some(1_789_999_980_000),
+            owners: 0,
         }]);
         let bytes = postcard::to_allocvec(&one.to_wire(HonourMs(1_789_999_980_000))).unwrap();
         assert_eq!(bytes.len(), 1 + 10 + 4 + 6 + 6 + 10 + 3, "{bytes:?}");

@@ -815,13 +815,10 @@ impl AckTracker {
 /// locally is left out; the dentry and the shared parent hold still
 /// serialize two ops racing on an unresolved child).
 pub(crate) fn conflict_keys(op: &MutateOp, replica: &dyn Replica) -> TouchSet {
-    let mut set = super::holder::keys_of_op_in(op, replica);
-    if let MutateOp::Unlink { parent, name } = op {
-        if let Some(i) = replica.lookup_ino(*parent, name) {
-            set.inos.insert(i);
-        }
-    }
-    set
+    // ADR-91 (M5): one function, the engine's scope and flush use it too.
+    TouchSet::mutated(op, &|p, n| replica.lookup_ino(p, n), &|i, limit| {
+        replica.names_of_ino(i, limit)
+    })
 }
 
 /// `forward::named_child`.
@@ -1143,47 +1140,72 @@ impl Core {
         }
         // ADR-86: an own tagged op is tagged with the current id of each grant
         // (a grant re-affirmed under a newer id since the engine built the
-        // tag: the old id is dead at its owner). One whose grant awaits its
-        // rotation is held here, nothing sent, until the rotation is done or
-        // the grant is gone (`lock_release_deferred`): an op that left under
-        // the old id would be refused once the owner mints, and the ops in
-        // flight under the grant must end before the rotation goes out.
+        // tag: the old id is dead at its owner).
         let mut tag = tag;
         if origin == Origin::Client && !settle && !tag.is_empty() {
             for t in &mut tag.0 {
                 t.grant = replica.locks().current_id_of(t.grant);
             }
-            if tag.0.iter().any(|t| {
-                replica.locks().rotation_pending(t.grant) || replica.locks().doubt_gated(t.grant)
-            }) {
-                // Registered now (`end_lock_hold` ends it once it has been
-                // submitted and finished): a caller that gives up on it while
-                // it waits here leaves a doubt that holds as long.
-                if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
-                    // (ADR-91 skeleton: the mutated inodes and the guard's
-                    // refusal come with the fix.)
-                    let registered = replica.locks().register_op(
-                        rid,
-                        conflict_keys(&op, replica).inos.iter().copied().collect(),
-                        &[],
-                        &tag,
-                    );
-                    debug_assert!(registered.is_ok());
-                }
-                self.stats.lock_rotation_deferred_ops += 1;
-                self.lk
-                    .rotation_deferred
-                    .push(super::locks::DeferredSubmit {
-                        rid,
-                        op,
-                        policy,
-                        tag,
-                    });
-                // (The tick polls while it is held: its release does not
-                // always follow a renewal answer, e.g. a gate's end.)
-                self.lock_arm_renew_tick(now, replica, out);
+        }
+        // ADR-91: the lock table learns at once, before anything is sent or
+        // armed, that the core has this own op, with the inodes it mutates
+        // (R1(c): their grants are not released while it has it). An own
+        // tagged op is registered (ADR-86) only if its tag names the grant
+        // held here on every inode it mutates under a lock of its owners
+        // (R2, the guard): refused otherwise, as lapsed, nothing sent. (The
+        // same predicate as `end_lock_hold`, which unregisters it.)
+        let keys = conflict_keys(&op, replica);
+        if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
+            let mutates: Vec<Ino> = keys.inos.iter().copied().collect();
+            if replica
+                .locks()
+                .register_op(rid, mutates.clone(), &mutates, &tag)
+                .is_err()
+            {
+                tracing::debug!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    "ADR-91: refused an own op whose tag lacks the file token of a held grant \
+                     it writes under (LockLapsed, nothing sent)"
+                );
+                out.push(Action::Reply {
+                    rid,
+                    reply: ClientReply::Outcome(MutateOutcome::LockLapsed),
+                    source: AnswerSource::None,
+                });
                 return;
             }
+        } else if origin == Origin::Client && rid.node == self.cfg.node_id {
+            let mutates: Vec<Ino> = keys.inos.iter().copied().collect();
+            replica.locks().register_mut(rid, &mutates);
+        }
+        // ADR-86: one whose grant awaits its rotation is held here, nothing
+        // sent, until the rotation is done or the grant is gone
+        // (`lock_release_deferred`): an op that left under the old id would
+        // be refused once the owner mints, and the ops in flight under the
+        // grant must end before the rotation goes out.
+        if origin == Origin::Client
+            && !settle
+            && tag.0.iter().any(|t| {
+                replica.locks().rotation_pending(t.grant) || replica.locks().doubt_gated(t.grant)
+            })
+        {
+            // Registered above (`end_lock_hold` ends it once it has been
+            // submitted and finished): a caller that gives up on it while
+            // it waits here leaves a doubt that holds as long.
+            self.stats.lock_rotation_deferred_ops += 1;
+            self.lk
+                .rotation_deferred
+                .push(super::locks::DeferredSubmit {
+                    rid,
+                    op,
+                    policy,
+                    tag,
+                });
+            // (The tick polls while it is held: its release does not
+            // always follow a renewal answer, e.g. a gate's end.)
+            self.lock_arm_renew_tick(now, replica, out);
+            return;
         }
         // Plan 43 C2 (§5.3 item 5, Q9): a client op's own attempts end a
         // settle window before its deadline; the settle has the rest.
@@ -1198,7 +1220,6 @@ impl Core {
         };
         let deadline =
             self.set_timer_wait(now.wait.plus(tries_for), Timer::ClientDeadline(rid), out);
-        let keys = conflict_keys(&op, replica);
         let (mut deps, mut wide) = self.fresh_deps(now, replica);
         // Plan 30 §M11: a replay is ordered after this node's session
         // and after the delegate-stream rows its first execution was
@@ -1267,16 +1288,6 @@ impl Core {
         // an older incarnation, an evicted rid, a fast-path in-doubt op):
         // the fail-safe reading is "was in an inbox".
         let inbox_ever = was_in_inbox || !inbox_keys.is_empty() || touched_gen == TOUCHED_UNKNOWN;
-        // ADR-86: the lock table learns that the core has this own tagged op
-        // (the same predicate as `end_lock_hold`, which unregisters it): a
-        // doubt noted for it holds new owners back until the core is done.
-        if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
-            let registered =
-                replica
-                    .locks()
-                    .register_op(rid, keys.inos.iter().copied().collect(), &[], &tag);
-            debug_assert!(registered.is_ok());
-        }
         self.next_client_order += 1;
         self.clients.insert(
             rid,
@@ -8870,6 +8881,9 @@ impl Core {
             if c.settle_withdraw_failed {
                 self.stats.lock_settle_withdraw_failed += 1;
             }
+        } else if c.origin == Origin::Client && rid.node == self.cfg.node_id {
+            // ADR-91 R1(c): an untagged own op (`register_mut`).
+            replica.locks().end_mut(rid, now);
         }
     }
 

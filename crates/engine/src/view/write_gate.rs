@@ -499,7 +499,20 @@ impl View {
         // An owner fenced here (its lock under no honoured grant) is
         // refused as a lapsed grant is: `EIO`, and a close's content kept
         // aside (`flush_inode`).
-        let tag = crate::locks::current_tag().map_err(|code| match code {
+        // ADR-91: with the file token of each inode the op mutates that the
+        // caller holds a lock on, and those inodes counted for the op
+        // (`TouchSet::mutated`, looked up only inside a scope).
+        let tag = crate::locks::current_tag_for(|| {
+            constellation_meta::TouchSet::mutated(
+                op,
+                &|p, n| self.meta.child_ino(p, n).ok().flatten(),
+                &|i, limit| self.meta.names_of_ino(i, limit),
+            )
+            .inos
+            .into_iter()
+            .collect()
+        })
+        .map_err(|code| match code {
             Code::Intr => MutateFail::Errno(Code::Intr),
             _ => MutateFail::LockLapsed,
         })?;

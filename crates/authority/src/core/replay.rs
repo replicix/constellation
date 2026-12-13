@@ -448,6 +448,18 @@ impl Core {
                 absorb_keys(&mut behind, &entry_keys(head, replica));
                 continue;
             }
+            // ADR-91 (M6): an own tagged replay queued before this node's
+            // ops carried file tokens may lack its file's grant: held for a
+            // token memory from this core's start (its grants are dead at
+            // their owners then, and it is refused as any whose grant died).
+            // It holds only the entries on its own keys behind it (they run
+            // after it, in queue order); the others go on.
+            if self.replay_unmarked_held(head, now) {
+                self.stats.replays_held_unmarked += 1;
+                self.replay.stuck_since = None;
+                absorb_keys(&mut behind, &entry_keys(head, replica));
+                continue;
+            }
             let stuck_for = self.replay.stuck_since.get_or_insert(now.wait).to_owned();
             if now.wait.since(stuck_for) >= self.cfg.replay_lease_fallback_ms as i64
                 && self.lease.ship_epoch(now, &self.cfg).is_none()
@@ -1569,6 +1581,15 @@ impl Core {
         {
             held.hold();
             self.stats.replays_held_for_stream += 1;
+            return Ok(());
+        }
+        // ADR-91 (M6): an own tagged replay of an incarnation before file
+        // tokens is left to the drain, which holds it for a token memory.
+        if self.replay_unmarked_held(queued, now)
+            && completed_as_outcome(replica, queued.rid, 0).is_none()
+        {
+            held.hold();
+            self.stats.replays_held_unmarked += 1;
             return Ok(());
         }
         // Per-key order: behind an earlier entry left to the drain, the

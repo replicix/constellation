@@ -2412,7 +2412,11 @@ they go on, on every file the writer's process holds a lock on, owners
 already holding a lock there included, so a late
 copy of it (an inbox batch whose withdrawal failed, a forward delayed in
 transit) is refused instead of landing over their writes
-([ADR-86](DECISIONS.md#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)).
+([ADR-86](DECISIONS.md#adr-86-a-lock-grant-is-rotated-when-a-write-under-it-ends-in-doubt)). A
+node does not release a file's grant while one of its own writes of the
+file is in flight, and a write by a holder of the file's lock names that
+file's grant, so it is refused once the grant lapsed
+([ADR-91](DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)).
 
 ### Other failures
 
