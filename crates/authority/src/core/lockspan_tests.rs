@@ -17,6 +17,7 @@ use super::*;
 use constellation_meta::locks::{
     Grant, GrantId, HeldGrant, LocalLock, LocalOutcome, LockMode, LockTag, LockToken,
 };
+use std::collections::BTreeSet;
 
 type Cell = std::sync::Arc<std::sync::Mutex<Now>>;
 
@@ -254,6 +255,19 @@ fn doubted_full(
     assert_eq!(lock(&r, &cell, 7, 5, (0, 9)), LocalOutcome::Done);
     assert_eq!(lock(&r, &cell, 8, 5, (0, 9)), LocalOutcome::Done);
     assert_eq!(lock(&r, &cell, 7, 6, (20, 29)), LocalOutcome::Done);
+    // ADR-91 R2: a holder of the file it writes names that file's grant, so
+    // a write under another file's token alone is a non-holder's: its writer
+    // locks only the token's file (owner 6 on 7, owner 12 on 8), and the
+    // token's grant was minted for it.
+    if op_ino != token_of {
+        let writer = if token_of == 7 {
+            6
+        } else {
+            assert_eq!(lock(&r, &cell, 8, 12, (40, 49)), LocalOutcome::Done);
+            12
+        };
+        let _ = r.meta.locks().owner_tag(&[writer], r.clk(), 2);
+    }
     let grant = if token_of == 7 { gx } else { gy };
     let tag = LockTag(vec![LockToken::window(grant, 500)]);
     let rid = r.rid(1);
@@ -281,6 +295,9 @@ fn doubted_full(
     }
     if drop_token_grant {
         let _woke = r.meta.locks().local_unlock(token_of, 5, 0, 9, r.clk());
+        if op_ino != token_of && token_of == 8 {
+            let _woke = r.meta.locks().local_unlock(8, 12, 40, 49, r.clk());
+        }
         assert!(r.meta.locks().drop_unreleased(token_of, grant));
         assert!(r.meta.locks().held(token_of).is_none());
     }
@@ -764,7 +781,8 @@ fn lockspan_ctl_an_orphaned_registration_is_counted() {
     let (_holder, r) = pair();
     r.meta
         .locks()
-        .register_op(r.rid(9), vec![7], &LockTag::NONE);
+        .register_op(r.rid(9), vec![7], &[], &LockTag::NONE)
+        .expect("no file token is required");
     assert_eq!(r.core.lock_holds_orphaned(&r.meta), 1);
 }
 
@@ -775,7 +793,10 @@ fn lockspan_ctl_a_restarted_core_forgets_the_old_registrations() {
     let (_holder, mut r) = pair();
     r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
     let old = r.rid(9);
-    r.meta.locks().register_op(old, vec![7], &LockTag::NONE);
+    r.meta
+        .locks()
+        .register_op(old, vec![7], &[], &LockTag::NONE)
+        .expect("no file token is required");
     let mut cfg = r.core.config().clone();
     cfg.incarnation += 1;
     r.core = Core::new(cfg);
@@ -870,6 +891,8 @@ fn lockspan_l2e_the_cross_file_gate_outlives_a_dropped_token_grant() {
     let d = doubted(7, 8, false);
     sync(&d.cell, &d.r);
     let _woke = d.r.meta.locks().local_unlock(8, 5, 0, 9, d.r.clk());
+    // (The writer's own lock on 8: `doubted_full`.)
+    let _woke = d.r.meta.locks().local_unlock(8, 12, 40, 49, d.r.clk());
     let _woke = d.r.meta.locks().local_unlock(7, 5, 0, 9, d.r.clk());
     assert!(d.r.meta.locks().drop_unreleased(8, d.gy));
     assert_eq!(
@@ -1004,7 +1027,10 @@ fn lockspan_s3_an_orphaned_registration_is_ended() {
     let g = GrantId { node: 1, seq: 1 };
     r.meta.locks().install_held(7, held_of(&r, g));
     let rid = r.rid(9);
-    r.meta.locks().register_op(rid, vec![7], &LockTag::NONE);
+    r.meta
+        .locks()
+        .register_op(rid, vec![7], &[], &LockTag::NONE)
+        .expect("no file token is required");
     r.meta
         .locks()
         .pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
@@ -1412,6 +1438,9 @@ fn lockspan_cd_a_held_write_given_up_still_holds_its_file() {
         LocalOutcome::Done
     );
     let tag = LockTag(vec![LockToken::window(d.gx, 1_000_000)]);
+    // ADR-91 R2: under file 7's token alone, the writer of 9 is one with no
+    // lock on 9 (owner 6, whose lock is on 7).
+    let _ = d.r.meta.locks().owner_tag(&[6], d.r.clk(), 2);
     let rid = submit_tagged(&mut d.r, &d.cell, 2, 9, &tag);
     assert!(!d.r.core.clients.contains_key(&rid), "not held");
     d.r.meta.locks().pin_in_doubt(&tag, Some(rid));
@@ -2938,7 +2967,6 @@ fn ackfix_u12g_an_op_in_an_archive_wait_pins_no_doubt_and_wants_no_rotation() {
     );
 }
 
-
 // ------------------------------------------- Q-LOCK-CROSSFILE-INFLIGHT
 
 /// Node 1 minted `gx` (file 7), `gy` (file 8) and `gz` (file 9) for node 2.
@@ -3034,12 +3062,11 @@ fn xf_setup(writer: u64, gy_lapses: bool) -> Xf {
 /// none left).
 fn xf_write(x: &mut Xf, writer: u64) -> (Rid, LockTag, Option<PeerMsg>) {
     sync(&x.cell, &x.r);
-    let tag = x
-        .r
-        .meta
-        .locks()
-        .owner_tag(&[writer], x.r.clk(), 2)
-        .expect("the writer holds honoured grants");
+    let tag =
+        x.r.meta
+            .locks()
+            .owner_tag(&[writer], x.r.clk(), 2)
+            .expect("the writer holds honoured grants");
     x.r.meta.locks().tag_begin(&tag, x.r.clk());
     let rid = x.r.rid(1);
     let out = x.r.step(Event::Submit {
@@ -3078,6 +3105,17 @@ fn xf_judge(x: &mut Xf, fwd: &PeerMsg) -> (MutateOutcome, bool) {
 /// File 8 recalled at both ends; `unlocker` unlocks it; its release begins
 /// and its flush is reported: the `LockReleased` it sent, if any.
 fn xf_release_8(x: &mut Xf, unlocker: u64) -> (Option<PeerMsg>, Vec<Action>) {
+    xf_release_8_begin(x, unlocker);
+    let out = x.r.step(Event::LockFlushed {
+        ino: 8,
+        grant: x.gy,
+        ok: true,
+    });
+    (xf_released(&out, x.gy), out)
+}
+
+/// [`xf_release_8`] up to the release's begin (its flush not reported yet).
+fn xf_release_8_begin(x: &mut Xf, unlocker: u64) {
     assert!(x.holder.meta.locks().mark_recalled(x.gy));
     sync(&x.cell, &x.r);
     x.r.step(Event::Peer {
@@ -3092,12 +3130,6 @@ fn xf_release_8(x: &mut Xf, unlocker: u64) -> (Option<PeerMsg>, Vec<Action>) {
     let _woke = x.r.meta.locks().local_unlock(8, unlocker, 0, 9, x.r.clk());
     assert!(x.r.meta.locks().begin_release(8).is_some());
     sync(&x.cell, &x.r);
-    let out = x.r.step(Event::LockFlushed {
-        ino: 8,
-        grant: x.gy,
-        ok: true,
-    });
-    (xf_released(&out, x.gy), out)
 }
 
 fn xf_released(out: &[Action], gy: GrantId) -> Option<PeerMsg> {
@@ -3117,7 +3149,14 @@ fn xf_released(out: &[Action], gy: GrantId) -> Option<PeerMsg> {
 fn xf_x1(writer: u64) {
     let mut x = xf_setup(writer, false);
     let (rid, tag, fwd) = xf_write(&mut x, writer);
-    let fwd = fwd.expect("forwarded to node 1");
+    let Some(fwd) = fwd else {
+        // ADR-91 R2 (S9): a holder of file 8 whose tag lacks file 8's grant
+        // is refused at the submit, nothing sent: nothing can land. (The
+        // fixed builder's variant is X1f.) A non-holder's op goes.
+        assert_eq!(writer, 5, "a non-holder's op was not sent");
+        assert!(!x.r.core.clients.contains_key(&rid), "the refused op stays");
+        return;
+    };
     assert!(
         tag.0.iter().all(|t| t.grant != x.gy) || writer == 5,
         "a writer with no lock on file 8 named its grant: {tag:?}"
@@ -3126,7 +3165,10 @@ fn xf_x1(writer: u64) {
     x.r.meta.locks().pin_in_doubt(&tag, Some(rid));
     x.r.meta.locks().tag_end(&tag, true, x.r.clk());
     let (rel, _) = xf_release_8(&mut x, 5);
-    assert!(x.r.core.clients.contains_key(&rid), "the core still has the op");
+    assert!(
+        x.r.core.clients.contains_key(&rid),
+        "the core still has the op"
+    );
     if let Some(rel) = rel {
         sync(&x.hcell, &x.holder);
         x.holder.step(Event::Peer { from: 2, msg: rel });
@@ -3201,6 +3243,11 @@ fn xfile_x1n_a_release_waits_for_a_non_holders_op_in_flight_on_its_file() {
 fn xf_x2(in_doubt: bool) {
     let mut x = xf_setup(5, true);
     let (rid, _tag, fwd) = xf_write(&mut x, 5);
+    if fwd.is_none() {
+        // Refused at the submit (M1's core guard): nothing can land, and
+        // nothing ends in doubt (the fixed builder's variant is X2df).
+        return;
+    }
     if in_doubt {
         let end = until_finished(&mut x.r, &x.cell, rid);
         assert!(
@@ -3211,8 +3258,7 @@ fn xf_x2(in_doubt: bool) {
         );
     }
     let Some(fwd) = fwd else {
-        // Refused at the submit (M1's core guard): nothing can land.
-        return;
+        unreachable!("checked above");
     };
     x.holder.advance(6_000 + 1_000);
     sync(&x.hcell, &x.holder);
@@ -3265,9 +3311,18 @@ fn xfile_x2c_a_forward_naming_its_files_lapsed_grant_is_refused() {
     let x0 = xf_setup(5, true);
     let (gx, gy, gz) = (x0.gx, x0.gy, x0.gz);
     drop(x0);
-    for order in [vec![gx, gy], vec![gy, gx], vec![gx, gy, gz], vec![gz, gx, gy]] {
+    for order in [
+        vec![gx, gy],
+        vec![gy, gx],
+        vec![gx, gy, gz],
+        vec![gz, gx, gy],
+    ] {
         let mut x = xf_setup(5, true);
-        assert_eq!((x.gx, x.gy, x.gz), (gx, gy, gz), "grant ids differ per setup");
+        assert_eq!(
+            (x.gx, x.gy, x.gz),
+            (gx, gy, gz),
+            "grant ids differ per setup"
+        );
         let tag = LockTag(order.iter().map(|g| LockToken::window(*g, 500)).collect());
         let rid = x.r.rid(1);
         sync(&x.cell, &x.r);
@@ -3290,4 +3345,1063 @@ fn xfile_x2c_a_forward_naming_its_files_lapsed_grant_is_refused() {
         assert!(!passed, "order {order:?}: token passed ({outcome:?})");
         assert_eq!(outcome, MutateOutcome::LockLapsed, "order {order:?}");
     }
+}
+
+// ------------------------------------- Q-LOCK-CROSSFILE-INFLIGHT, the fix
+
+/// The tag the fixed engine builds for `writer`'s mutation of `inos` (ADR-91
+/// R2: `current_tag_for`): one token per minter (`owner_tag`), plus the
+/// grant held here on each of `inos` the writer locks (`file_tokens`).
+fn xf_fixed_tag(x: &Xf, writer: u64, inos: &[u64]) -> LockTag {
+    let locks = x.r.meta.locks();
+    let mut tag = locks
+        .owner_tag(&[writer], x.r.clk(), 2)
+        .expect("the writer holds honoured grants");
+    for (_, t) in locks
+        .file_tokens(&[writer], inos, x.r.clk(), 2)
+        .expect("the writer's file grants are honoured")
+    {
+        if !tag.0.iter().any(|k| k.grant == t.grant) {
+            tag.0.push(t);
+        }
+    }
+    tag
+}
+
+/// `setattr(ino)` submitted at node 2 with `tag`: its rid, what the step
+/// did, and its first forward to node 1 (`None`: none left).
+fn xf_submit(x: &mut Xf, seq: u64, ino: u64, tag: &LockTag) -> (Rid, Vec<Action>, Option<PeerMsg>) {
+    sync(&x.cell, &x.r);
+    let rid = x.r.rid(seq);
+    let out = x.r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(ino),
+        tag: tag.clone(),
+    });
+    let fwd = sends(&out).into_iter().find_map(|(to, m)| {
+        (to == 1 && matches!(m, PeerMsg::MutateRequest { .. })).then(|| m.clone())
+    });
+    (rid, out, fwd)
+}
+
+/// Node 1's answer to `fwd`, as node 2 receives it.
+fn xf_reply(fwd: &PeerMsg, outcome: MutateOutcome) -> PeerMsg {
+    PeerMsg::MutateReply {
+        req: match fwd {
+            PeerMsg::MutateRequest { req, .. } => *req,
+            _ => unreachable!("a forward"),
+        },
+        outcome,
+        base: None,
+        position: constellation_meta::Position::ZERO,
+        gen: 0,
+        own_chunks: OwnChunks::None,
+        own_rows: None,
+        committed: false,
+        non_stealable: false,
+        stamp: None,
+    }
+}
+
+/// Node 1 judges `fwd` and node 2 gets its answer: the actions of that
+/// step at node 2.
+fn xf_answer(x: &mut Xf, fwd: &PeerMsg) -> Vec<Action> {
+    let (outcome, passed) = xf_judge(x, fwd);
+    assert!(passed, "the forward was refused for its token: {outcome:?}");
+    sync(&x.cell, &x.r);
+    x.r.step(Event::Peer {
+        from: 1,
+        msg: xf_reply(fwd, outcome),
+    })
+}
+
+/// Run node 2 on in 10 ms steps for `ms`, firing what is due: the actions.
+fn xf_run(x: &mut Xf, ms: u64) -> Vec<Action> {
+    let mut all = Vec::new();
+    for _ in 0..ms / 10 {
+        x.r.advance(10);
+        sync(&x.cell, &x.r);
+        all.extend(fire_all(&mut x.r));
+    }
+    all
+}
+
+/// The inodes `LockTables::set_release_wake` is called with at node 2.
+fn xf_wakes(x: &Xf) -> std::sync::Arc<std::sync::Mutex<Vec<u64>>> {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let c = calls.clone();
+    x.r.meta
+        .locks()
+        .set_release_wake(std::sync::Arc::new(move |ino| c.lock().unwrap().push(ino)));
+    calls
+}
+
+fn xf_refused_lapsed(out: &[Action], rid: Rid) -> bool {
+    replies(out)
+        .iter()
+        .any(|(r, a)| *r == rid && matches!(a, ClientReply::Outcome(MutateOutcome::LockLapsed)))
+}
+
+/// X1f (S9, the fixed builder): owner 5 writes file 8 under `[gx, gy]`; its
+/// scope is open (the op waits for its answer). File 8's release waits
+/// while the op is in flight, and goes within a poll of its answer. Red
+/// before the fix: the tag names `gx` only, and the release goes at once.
+#[test]
+fn xfile_x1f_a_release_waits_for_a_fixed_tags_op_in_flight() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    x.r.meta.locks().tag_begin(&tag, x.r.clk());
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    let fwd = fwd.unwrap_or_else(|| panic!("not sent (tag {tag:?})"));
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(
+        rel.is_none(),
+        "file 8's grant was released with an own write of file 8 in flight (tag {tag:?})"
+    );
+    assert!(
+        tag.0.iter().any(|t| t.grant == x.gy),
+        "the fixed tag names file 8's grant: {tag:?}"
+    );
+    let mut all = xf_answer(&mut x, &fwd);
+    assert!(!x.r.core.clients.contains_key(&rid), "the op did not end");
+    sync(&x.cell, &x.r);
+    x.r.meta.locks().tag_end(&tag, false, x.r.clk());
+    all.extend(xf_run(&mut x, 270));
+    assert!(
+        xf_released(&all, x.gy).is_some(),
+        "the release did not go within a poll of the op's end"
+    );
+}
+
+/// X2df (S9, the fixed builder): owner 5's write of file 8 under `[gx, gy]`
+/// ends in doubt (nothing reaches node 1): file 8's grant is doubted and its
+/// rotation wanted, as `gx`'s (killer of `x_file_token_not_pinned`). Red
+/// before the fix: the tag names `gx` only.
+#[test]
+fn xfile_x2df_a_doubted_fixed_tags_file_grant_is_pinned_and_rotated() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    x.r.meta.locks().tag_begin(&tag, x.r.clk());
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some(), "not sent (tag {tag:?})");
+    let end = until_finished(&mut x.r, &x.cell, rid);
+    assert!(
+        replies(&end)
+            .iter()
+            .any(|(r, a)| *r == rid && matches!(a, ClientReply::InDoubt)),
+        "not ended in doubt: {end:?}"
+    );
+    let locks = x.r.meta.locks();
+    assert!(
+        locks.rotation_wanted(x.gx),
+        "file 7's grant is not to be rotated: {}",
+        locks.rotation_state_debug()
+    );
+    assert!(
+        locks.rotation_wanted(x.gy),
+        "file 8's grant is not to be rotated (tag {tag:?}): {}",
+        locks.rotation_state_debug()
+    );
+}
+
+/// X3 (S1): a non-holder's write of file 8 (owner 6, tag `[gx]`) gives up
+/// before the core has it: its scope ends in doubt, file 8 is recalled and
+/// flushed — the release waits (the scope's inode pin) — then the submit
+/// reaches the core (the pin goes, the registration holds), and the release
+/// goes only after the op's answer. Red before the fix (released at once).
+#[test]
+fn xfile_x3_a_give_up_before_the_core_has_the_op_holds_the_release() {
+    let mut x = xf_setup(6, false);
+    let tag =
+        x.r.meta
+            .locks()
+            .owner_tag(&[6], x.r.clk(), 2)
+            .expect("owner 6 holds an honoured grant");
+    let rid = x.r.rid(1);
+    sync(&x.cell, &x.r);
+    let counted = x.r.meta.locks().ino_begin(&[8]);
+    assert_eq!(counted, vec![8], "file 8 counted for the op");
+    let until = tag.0.iter().map(|t| t.until_h).max();
+    x.r.meta
+        .locks()
+        .ino_end(&counted, true, Some(rid), until, x.r.clk());
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(
+        rel.is_none(),
+        "file 8's grant was released while a given-up write of it may still reach the core"
+    );
+    let (rid2, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert_eq!(rid2, rid);
+    let fwd = fwd.expect("a non-holder's op goes");
+    let all = xf_run(&mut x, 300);
+    assert!(
+        xf_released(&all, x.gy).is_none(),
+        "released while the core has the op"
+    );
+    let mut all = xf_answer(&mut x, &fwd);
+    all.extend(xf_run(&mut x, 270));
+    assert!(
+        xf_released(&all, x.gy).is_some(),
+        "the release did not go within a poll of the op's end"
+    );
+}
+
+/// X4: the core's finish of an own write of file 8 wakes file 8's waiting
+/// release once (`end_hold`), and not file 7's, recalled too, which the op
+/// does not mutate (killer of `x_core_mut_gate_set`: the gate set holds 7,
+/// whose lock owner 5 writes 8 under). Red before the fix (no wake).
+#[test]
+fn xfile_x4_the_cores_finish_wakes_only_the_files_the_op_mutates() {
+    let mut x = xf_setup(5, false);
+    let wakes = xf_wakes(&x);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (_rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    let fwd = fwd.unwrap_or_else(|| panic!("not sent (tag {tag:?})"));
+    assert_eq!(x.r.meta.locks().recall_held(7, x.gx), Some(true));
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released with the op in the core");
+    wakes.lock().unwrap().clear();
+    let out = xf_answer(&mut x, &fwd);
+    assert_eq!(
+        *wakes.lock().unwrap(),
+        vec![8],
+        "the op's finish woke these releases ({out:?})"
+    );
+}
+
+/// X5: X1 with the scope open (no give-up), by a non-holder of file 8
+/// (owner 6, tag `[gx]`): file 8's release waits for the op's answer and
+/// then for its scope's end, which wakes it at once (killer of
+/// `x_tag_end_no_wake`); it is released, not dropped unreleased. Red
+/// before the fix.
+#[test]
+fn xfile_x5_an_open_scope_holds_the_release_and_its_end_wakes_it() {
+    let mut x = xf_setup(6, false);
+    let wakes = xf_wakes(&x);
+    let (rid, tag, fwd) = xf_write(&mut x, 6);
+    let fwd = fwd.expect("a non-holder's op goes");
+    let counted = x.r.meta.locks().ino_begin(&[8]);
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released with the op in flight");
+    let mut all = xf_answer(&mut x, &fwd);
+    assert!(!x.r.core.clients.contains_key(&rid), "the op did not end");
+    all.extend(xf_run(&mut x, 300));
+    assert!(
+        xf_released(&all, x.gy).is_none(),
+        "released while the op's scope is open"
+    );
+    wakes.lock().unwrap().clear();
+    sync(&x.cell, &x.r);
+    x.r.meta.locks().tag_end(&tag, false, x.r.clk());
+    x.r.meta
+        .locks()
+        .ino_end(&counted, false, None, None, x.r.clk());
+    assert!(
+        wakes.lock().unwrap().contains(&8),
+        "the scope's end did not wake file 8's release"
+    );
+    let out = x.r.step(Event::Control {
+        op: OpId(90),
+        req: Control::LockReleaseWake { ino: 8 },
+    });
+    assert!(
+        xf_released(&out, x.gy).is_some(),
+        "the wake did not release file 8 (not dropped unreleased): {out:?}"
+    );
+}
+
+/// X6 (R1(d)): an own queued replay of `setattr(8)` under `[gx]` (a
+/// non-holder's) holds file 8's release up to its token's window, then the
+/// grant is dropped unreleased (left to its owner's outwait). Red before
+/// the fix (released at once).
+#[test]
+fn xfile_x6_an_own_replay_of_a_file_holds_its_release_then_drops_it() {
+    let mut x = xf_setup(6, false);
+    let window = 2_000;
+    let tag = LockTag(vec![LockToken::minted(
+        x.gx,
+        hm(x.r.now.plus(window)),
+        x.r.clk(),
+        2,
+    )]);
+    x.r.meta
+        .queue_replay(x.r.rid(40), &setattr(8), &tag)
+        .expect("queued");
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(
+        rel.is_none(),
+        "released with an own replay of file 8 queued"
+    );
+    assert!(
+        x.r.meta.locks().held(8).is_some(),
+        "file 8's grant left inside the replay's window"
+    );
+    let all = xf_run(&mut x, window + 600);
+    assert!(
+        xf_released(&all, x.gy).is_none(),
+        "released past the replay's window: it may still execute"
+    );
+    assert!(
+        x.r.meta.locks().held(8).is_none(),
+        "file 8's grant is still held past the replay's window"
+    );
+}
+
+/// X8 (meta, S9; a control, green before the fix): a tagged op in flight
+/// under `[gx, gy]` holds `gy`'s release.
+#[test]
+fn xfile_x8_a_two_token_tag_holds_each_grants_release() {
+    let x = xf_setup(5, false);
+    let tag = LockTag(vec![
+        LockToken::window(x.gx, 500),
+        LockToken::window(x.gy, 500),
+    ]);
+    x.r.meta.locks().tag_begin(&tag, x.r.clk());
+    assert_eq!(
+        x.r.meta.locks().release_blocked(x.gy, x.r.clk()),
+        Some(None)
+    );
+}
+
+/// X9 (M1): the core refuses a holder of file 8's write of it whose tag
+/// lacks file 8's grant (`LockLapsed`, nothing sent, nothing registered);
+/// with `[gx, gy]` it goes. Red before the fix (sent under `[gx]`).
+#[test]
+fn xfile_x9_the_core_refuses_a_holders_write_without_its_files_token() {
+    let mut x = xf_setup(5, false);
+    let tag = x.r.meta.locks().owner_tag(&[5], x.r.clk(), 2).unwrap();
+    assert!(tag.0.iter().all(|t| t.grant != x.gy), "{tag:?}");
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_none(), "sent without file 8's token: {out:?}");
+    assert!(
+        xf_refused_lapsed(&out, rid),
+        "not refused as lapsed: {out:?}"
+    );
+    assert!(!x.r.core.clients.contains_key(&rid));
+    assert!(!x.r.meta.locks().has_op(rid), "registered though refused");
+    let fixed = xf_fixed_tag(&x, 5, &[8]);
+    let (rid, out, fwd) = xf_submit(&mut x, 2, 8, &fixed);
+    assert!(fwd.is_some(), "the fixed tag's op was not sent: {out:?}");
+    assert!(x.r.meta.locks().has_op(rid));
+}
+
+/// M1 (verify, round 2): a tag whose grants were minted for no known owner
+/// (none here, or pruned) is judged as if any lock on the file were its
+/// owners': a write of file 8 (locked by owner 5) under `[gx]` alone is
+/// refused, and with file 8's grant it goes — also after file 8's grant went
+/// on under a new id here (the token names the old one: `refresh_tag`'s
+/// lineage). Red before the fix.
+#[test]
+fn xfile_m1_a_tag_of_unknown_owners_fails_closed() {
+    let mut x = xf_setup(5, false);
+    let bare = LockTag(vec![LockToken::window(x.gx, 500)]);
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &bare);
+    assert!(fwd.is_none(), "sent: {out:?}");
+    assert!(xf_refused_lapsed(&out, rid), "{out:?}");
+    // File 8's grant goes on under a newer id (a re-affirmation installed
+    // over it): the token naming the old id is of its lineage.
+    let gy2 = GrantId {
+        node: 1,
+        seq: x.gy.seq + 1000,
+    };
+    x.r.meta.locks().note_continues(
+        &x.holder.meta.locks().get(x.gy).expect("node 1 has gy"),
+        gy2,
+    );
+    let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+    let two = LockTag(vec![
+        LockToken::window(x.gx, 500),
+        LockToken::window(x.gy, 500),
+    ]);
+    let (_rid, out, fwd) = xf_submit(&mut x, 2, 8, &two);
+    assert!(
+        fwd.is_some(),
+        "a token of file 8's grant's lineage was refused: {out:?}"
+    );
+}
+
+/// X10 (M3): `gy` lapsed here and owner 5 locked file 8 again under a new
+/// grant `gy2`: a reissue naming the captured `gy` is refused (no op under
+/// `gy2` leaves). Red before the fix.
+#[test]
+fn xfile_x10_a_reissue_after_the_file_was_locked_again_is_refused() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let _woke = x.r.meta.locks().local_unlock(8, 5, 0, 9, x.r.clk());
+    assert!(x.r.meta.locks().drop_held(8, x.gy));
+    let gy2 = x.holder.meta.locks().grant(
+        1,
+        2,
+        8,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(9_000_000),
+        0,
+    );
+    let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+    let _ = x.r.meta.locks().take_discard(8, x.r.clk(), true);
+    assert_eq!(lock(&x.r, &x.cell, 8, 5, (0, 9)), LocalOutcome::Done);
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(
+        fwd.is_none(),
+        "a reissue under the lapsed lineage left: {out:?}"
+    );
+    assert!(xf_refused_lapsed(&out, rid), "{out:?}");
+}
+
+/// X11 (S3, S10): file 8 is recalled with an own write of it in flight: its
+/// release waits, and its grant stays renewed meanwhile (no lapse), until
+/// the op's answer; then the release goes. Red before the fix (released at
+/// once).
+#[test]
+fn xfile_x11_a_held_release_keeps_its_grant_renewed() {
+    // (File 8's grant short at both ends: its renewal point comes inside
+    // the hold's bound.)
+    let mut x = xf_setup(5, true);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (_rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    let fwd = fwd.expect("sent");
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released with the op in flight");
+    // Past its renewal point, inside the hold's bound: renewed though
+    // recalled with no local lock.
+    let h = x.r.meta.locks().held(8).expect("held");
+    let to = u64::try_from(h.renew_at.0 - x.r.clk().honour.0).expect("ahead") + 20;
+    x.r.advance(to);
+    sync(&x.cell, &x.r);
+    let due = x.r.meta.locks().due_renewals(x.r.clk());
+    assert!(
+        due.iter().any(|(ino, _)| *ino == 8),
+        "file 8's grant held by R1 is not renewed: {due:?}"
+    );
+    let mut all = xf_answer(&mut x, &fwd);
+    all.extend(xf_run(&mut x, 270));
+    assert!(xf_released(&all, x.gy).is_some(), "not released");
+}
+
+/// X11b (S10, killer of `x_r1_renew_unbounded`; green before the fix, which
+/// renews no recalled grant for R1): past the bound (`attempts +
+/// settle_cap_span` from the hold's first poll) a grant R1 holds is renewed
+/// no more.
+#[test]
+fn xfile_x11b_a_held_releases_renewal_stops_at_the_bound() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (_rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some());
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none());
+    let dl = x.r.core.dl_t();
+    let bound = dl.attempts + dl.settle_cap_span;
+    // File 8's renewal point (far) comes past the bound, its window open.
+    let h = x.r.meta.locks().held(8).expect("held");
+    let to = u64::try_from(h.renew_at.0 - x.r.clk().honour.0).expect("ahead") + 20;
+    assert!(to > bound, "the renewal point is inside the bound");
+    x.r.advance(to);
+    sync(&x.cell, &x.r);
+    assert!(
+        x.r.meta.locks().release_held_by_ino(8, x.r.clk()),
+        "the op still holds file 8"
+    );
+    let h = x.r.meta.locks().held(8).expect("held");
+    assert!(h.renewing.is_none() && h.until > x.r.clk().honour);
+    let due = x.r.meta.locks().due_renewals(x.r.clk());
+    assert!(
+        !due.iter().any(|(ino, _)| *ino == 8),
+        "renewed past the bound: {due:?}"
+    );
+}
+
+/// X12 (M4): file 8's grant upgraded (a new id over the record, the old one
+/// of its lineage here) during an in-flight write named under the old id:
+/// the core takes the write's token as the grant's lineage (not refused at
+/// the submit). Green before the fix (a control for the guard).
+#[test]
+fn xfile_x12_an_upgrade_keeps_the_writes_token_in_the_lineage() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let gy2 = GrantId {
+        node: 1,
+        seq: x.gy.seq + 1000,
+    };
+    x.r.meta.locks().note_continues(
+        &x.holder.meta.locks().get(x.gy).expect("node 1 has gy"),
+        gy2,
+    );
+    let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+    let (_rid, out, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some(), "refused under its grant's lineage: {out:?}");
+}
+
+/// M4 (verify, round 2): a recall of file 8 whose writer keeps a shared
+/// local lock under the exclusive grant (a local downgrade) runs the whole
+/// release chain once it unlocks: an own write of 8 in flight holds it.
+#[test]
+fn xfile_m4_a_recall_with_a_residual_shared_lock_runs_the_release_chain() {
+    let mut x = xf_setup(5, false);
+    let _woke = x.r.meta.locks().local_unlock(8, 5, 0, 9, x.r.clk());
+    sync(&x.cell, &x.r);
+    assert_eq!(
+        x.r.meta.locks().local_set(
+            8,
+            LocalLock {
+                owner: 5,
+                pid: 1,
+                pid_start: 0,
+                write: false,
+                start: 0,
+                end: 9,
+            },
+            x.r.clk(),
+        ),
+        LocalOutcome::Done
+    );
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    assert!(tag.0.iter().any(|t| t.grant == x.gy), "{tag:?}");
+    let (_rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    let fwd = fwd.expect("sent");
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released with the op in flight");
+    let mut all = xf_answer(&mut x, &fwd);
+    all.extend(xf_run(&mut x, 270));
+    assert!(xf_released(&all, x.gy).is_some(), "not released");
+}
+
+/// X13 (M6): an own tagged replay queued by an incarnation before file
+/// tokens is held for a token memory from the core's start, across a
+/// second restart inside it (still unmarked); then it goes. Red before the
+/// fix (sent at once).
+#[test]
+fn xfile_x13_an_unmarked_replay_is_held_for_a_token_memory() {
+    let mut x = xf_setup(5, false);
+    let old = Rid {
+        node: 2,
+        incarnation: 0,
+        seq: 77,
+    };
+    let tag = LockTag(vec![LockToken::window(x.gx, 1_000)]);
+    x.r.meta
+        .queue_replay(old, &setattr(8), &tag)
+        .expect("queued");
+    let sent = |out: &[Action]| {
+        sends(out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid, .. } if *rid == old))
+    };
+    let memory = u64::try_from(x.r.core.lock_ttl_ms() + 2 * x.r.core.lock_margin_ms())
+        .expect("a positive token memory");
+    sync(&x.cell, &x.r);
+    let mut out = Vec::new();
+    x.r.core.locks_start(x.r.clk(), &x.r.meta, &mut out);
+    out.extend(xf_run(&mut x, memory / 2));
+    assert!(!sent(&out), "an unmarked replay left inside the hold");
+    // A second start inside the hold: still unmarked, held from there.
+    sync(&x.cell, &x.r);
+    let mut out = Vec::new();
+    x.r.core.locks_start(x.r.clk(), &x.r.meta, &mut out);
+    out.extend(xf_run(&mut x, memory / 2 + 500));
+    assert!(!sent(&out), "the replay left inside the second hold");
+    assert!(x.r.core.stats.replays_held_unmarked > 0);
+    let out = xf_run(&mut x, memory / 2 + 2_000);
+    assert!(
+        sent(&out)
+            || x.r
+                .meta
+                .pending_replays()
+                .unwrap()
+                .iter()
+                .all(|q| q.rid != old || q.refused.is_some()),
+        "the replay was held past its hold"
+    );
+}
+
+/// X13b (review 9 NIT, M6 drain): an unmarked replay held for the token
+/// memory holds back only the entries on its own keys: a later own replay on
+/// the same file waits behind it, one on another file goes on. Red before the
+/// change (the drain stopped at the held head).
+#[test]
+fn xfile_x13b_an_unmarked_replay_holds_back_only_its_keys() {
+    let mut x = xf_setup(5, false);
+    let old = Rid {
+        node: 2,
+        incarnation: 0,
+        seq: 77,
+    };
+    let (same, other) = (x.r.rid(78), x.r.rid(79));
+    let tag = LockTag(vec![LockToken::window(x.gx, 1_000)]);
+    for (rid, ino) in [(old, 8), (same, 8), (other, 9)] {
+        x.r.meta
+            .queue_replay(rid, &setattr(ino), &tag)
+            .expect("queued");
+    }
+    let sent_of = |out: &[Action], rid: Rid| {
+        sends(out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid: r, .. } if *r == rid))
+    };
+    sync(&x.cell, &x.r);
+    let mut out = Vec::new();
+    x.r.core.locks_start(x.r.clk(), &x.r.meta, &mut out);
+    out.extend(xf_run(&mut x, 500));
+    assert!(
+        !sent_of(&out, old),
+        "the unmarked replay left inside its hold"
+    );
+    assert!(
+        !sent_of(&out, same),
+        "a replay of the same file left ahead of the held one"
+    );
+    assert!(
+        sent_of(&out, other),
+        "a replay of another file was held behind the held one: {out:?}"
+    );
+}
+
+/// M7 (round 2; `x_replay_two_tokens_reload`): a replay tagged `[gx, gy]`
+/// is persisted and reloaded with both tokens; after `gy` is outwaited at
+/// node 1 the replay is refused there. Green before the fix (a control).
+#[test]
+fn xfile_x_replay_two_tokens_reload() {
+    let mut x = xf_setup(5, true);
+    let tag = LockTag(vec![
+        LockToken::window(x.gx, 9_000),
+        LockToken::window(x.gy, 9_000),
+    ]);
+    x.r.meta
+        .queue_replay(x.r.rid(30), &setattr(8), &tag)
+        .expect("queued");
+    let q = x.r.meta.pending_replays().unwrap();
+    let back = &q
+        .iter()
+        .find(|q| q.rid == x.r.rid(30))
+        .expect("queued")
+        .lock_tag;
+    let grants: Vec<GrantId> = back.0.iter().map(|t| t.grant).collect();
+    assert_eq!(grants, vec![x.gx, x.gy], "reloaded with its tokens");
+    // The drain sends it (its rid is of this incarnation: no hold).
+    let rid = x.r.rid(30);
+    let out = xf_run(&mut x, 1_000);
+    let fwd = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| {
+            (to == 1 && matches!(m, PeerMsg::MutateRequest { rid: r, .. } if *r == rid))
+                .then(|| m.clone())
+        })
+        .unwrap_or_else(|| panic!("the replay was not sent: {out:?}"));
+    x.holder.advance(7_000);
+    sync(&x.hcell, &x.holder);
+    let _ = fire_all(&mut x.holder);
+    let (outcome, passed) = xf_judge(&mut x, &fwd);
+    assert!(
+        !passed,
+        "a replay naming an outwaited grant passed: {outcome:?}"
+    );
+}
+
+/// X15 (S6; green before the fix): with no op of the file in flight, a
+/// release whose flush published dirty data goes in the step that reports
+/// the flush — the flush's own scope has ended by then.
+#[test]
+fn xfile_x15_a_flushed_release_goes_in_the_flush_step() {
+    let mut x = xf_setup(5, false);
+    // The release flush's scope (`fixed_tag_scope`): counted, then ended.
+    let counted = x.r.meta.locks().ino_begin(&[8]);
+    x.r.meta
+        .locks()
+        .ino_end(&counted, false, None, None, x.r.clk());
+    let (rel, out) = xf_release_8(&mut x, 5);
+    assert!(rel.is_some(), "not released in the flush's step: {out:?}");
+}
+
+/// X17 (S9): a mutation of files 7 and 8 by their holder names both grants,
+/// and the core holds the release of either while it has the op.
+#[test]
+fn xfile_x17_a_two_file_mutation_names_and_holds_both_grants() {
+    let x = xf_setup(5, false);
+    let locks = x.r.meta.locks();
+    let tokens = locks
+        .file_tokens(&[5], &[7, 8], x.r.clk(), 2)
+        .expect("honoured");
+    let grants: BTreeSet<GrantId> = tokens.iter().map(|(_, t)| t.grant).collect();
+    assert_eq!(grants, BTreeSet::from([x.gx, x.gy]), "{tokens:?}");
+    let tag = LockTag(tokens.into_iter().map(|(_, t)| t).collect());
+    locks
+        .register_op(x.r.rid(3), vec![7, 8], &[7, 8], &tag)
+        .expect("both files' tokens");
+    assert!(locks.release_held_by_ino(7, x.r.clk()));
+    assert!(locks.release_held_by_ino(8, x.r.clk()));
+}
+
+/// X18 (S9, the accepted case pinned; green before the fix): a non-holder's
+/// write of file 8 (owner 6, tag `[gx]`) is not refused for file 8's grant:
+/// it lands after file 8's grant lapsed at node 1. A write by a process
+/// with no lock on the file makes no exclusion claim.
+#[test]
+fn xfile_x18_a_non_holders_write_after_its_files_lapse_is_allowed() {
+    let mut x = xf_setup(6, true);
+    let (_rid, _tag, fwd) = xf_write(&mut x, 6);
+    let fwd = fwd.expect("a non-holder's op goes");
+    x.holder.advance(7_000);
+    sync(&x.hcell, &x.holder);
+    let _ = fire_all(&mut x.holder);
+    let (outcome, passed) = xf_judge(&mut x, &fwd);
+    assert!(passed, "refused: {outcome:?}");
+}
+
+// ----------------------------------------------- ADR-91, Fable review 3
+
+/// M-2: every end of an own op that holds no lock (`register_mut`) ends its
+/// registration: the core's answer, its deadline (in doubt), and the orphan
+/// path (`end_hold`). A release of file 8 is held back by the registration
+/// and goes free at each end. (Verified fine: a regression test; the row
+/// `x_untagged_end_skipped` kills a removal site that skips it.)
+#[test]
+fn xfile_m2_an_untagged_own_ops_every_end_unregisters_it() {
+    let mut x = xf_setup(6, false);
+    let held = |x: &Xf| x.r.meta.locks().release_held_by_ino(8, x.r.clk());
+    // The core's answer.
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &LockTag::NONE);
+    let fwd = fwd.expect("an untagged op goes");
+    assert!(x.r.meta.locks().registered_ops().contains(&rid));
+    assert!(held(&x), "file 8's release is not held by the registration");
+    let _ = xf_answer(&mut x, &fwd);
+    assert!(
+        x.r.meta.locks().registered_ops().is_empty(),
+        "left by the answer"
+    );
+    assert!(!held(&x));
+    // Its deadline: ended in doubt, nothing reaching node 1.
+    let (rid, _, _) = xf_submit(&mut x, 2, 8, &LockTag::NONE);
+    assert!(held(&x));
+    let end = until_finished(&mut x.r, &x.cell, rid);
+    assert!(
+        replies(&end)
+            .iter()
+            .any(|(r, a)| *r == rid && matches!(a, ClientReply::InDoubt)),
+        "not ended in doubt: {end:?}"
+    );
+    assert!(
+        x.r.meta.locks().registered_ops().is_empty(),
+        "left by the doubt"
+    );
+    assert!(!held(&x));
+    // The orphan path: the end-of-step check ends it with `end_hold`.
+    let orphan = x.r.rid(3);
+    x.r.meta.locks().register_mut(orphan, &[8]);
+    assert!(held(&x));
+    x.r.meta.locks().end_hold(orphan);
+    assert!(
+        x.r.meta.locks().registered_ops().is_empty(),
+        "left by end_hold"
+    );
+    assert!(!held(&x), "end_hold left the count");
+    // (The core's end-of-step orphan sweep would end a registration a
+    // removal site left: counted, and a debug assertion. None was needed.)
+    assert_eq!(
+        x.r.core.stats.lock_holds_orphaned_max, 0,
+        "a registration outlived its op until the end-of-step sweep"
+    );
+}
+
+/// S-1: an own op that reaches the core after the release of its file began
+/// (no local lock left on it) registers but is not counted toward the
+/// release's hold: a stream of them cannot keep a recall waiting (R1(c),
+/// S10 as `ino_begin`). Tagged (a non-holder's `[gx]`) and untagged. Red
+/// before the fix: each held the release.
+#[test]
+fn xfile_s1_an_own_op_arriving_during_the_release_does_not_hold_it() {
+    for tagged in [false, true] {
+        let mut x = xf_setup(6, false);
+        let tag = if tagged {
+            x.r.meta.locks().owner_tag(&[6], x.r.clk(), 2).unwrap()
+        } else {
+            LockTag::NONE
+        };
+        xf_release_8_begin(&mut x, 5);
+        let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+        assert!(fwd.is_some(), "tagged {tagged}: not sent");
+        assert!(
+            x.r.meta.locks().registered_ops().contains(&rid),
+            "tagged {tagged}: the op is not registered"
+        );
+        let out = x.r.step(Event::LockFlushed {
+            ino: 8,
+            grant: x.gy,
+            ok: true,
+        });
+        assert!(
+            xf_released(&out, x.gy).is_some(),
+            "tagged {tagged}: a late own op held the release: {out:?}"
+        );
+    }
+}
+
+/// S-2: an untagged own replay of a file neither holds its release nor makes
+/// it drop unreleased (it can land at any time whatever the grant: the
+/// accepted case), while a tagged one still does (X6). Red before the fix
+/// (unresolved by inode: dropped unreleased).
+#[test]
+fn xfile_s2_an_untagged_own_replay_neither_holds_nor_drops_a_release() {
+    let mut x = xf_setup(6, false);
+    x.r.meta
+        .queue_replay(x.r.rid(40), &setattr(8), &LockTag::NONE)
+        .expect("queued");
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(
+        rel.is_some(),
+        "the release did not go (dropped unreleased) with an untagged replay of file 8 queued"
+    );
+}
+
+/// S-3 (F3): the guard asks for file 8's token only of the owners the op was
+/// tagged for. Owner 6, which shares file 7's grant `gx` with owner 5, locks
+/// file 8; owner 5 locks 7 only: its write of 8 under `[gx]` (`owner_tag` of
+/// owner 5) is not refused for owner 6's lock. Red before the fix
+/// (`tag_owners[gx]` holds both: the op was refused as lapsed).
+#[test]
+fn xfile_s3_the_guard_asks_only_the_owners_the_op_was_tagged_for() {
+    let mut x = xf_setup(5, false);
+    // Owner 5 holds file 7 only; owner 6 holds 7 (another range) and 8.
+    let _woke = x.r.meta.locks().local_unlock(8, 5, 0, 9, x.r.clk());
+    assert_eq!(lock(&x.r, &x.cell, 7, 6, (20, 29)), LocalOutcome::Done);
+    assert_eq!(lock(&x.r, &x.cell, 8, 6, (0, 9)), LocalOutcome::Done);
+    // Owner 6 minted `gx` first (as a co-tenant of the grant), then owner 5.
+    let t6 = x.r.meta.locks().owner_tag(&[6], x.r.clk(), 2).unwrap();
+    let tag = x.r.meta.locks().owner_tag(&[5], x.r.clk(), 2).unwrap();
+    assert!(t6.0.iter().all(|t| t.grant == x.gx), "{t6:?}");
+    assert!(tag.0.iter().all(|t| t.grant == x.gx), "{tag:?}");
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(
+        fwd.is_some(),
+        "owner 5's write was refused for owner 6's lock on file 8: {out:?} ({rid:?})"
+    );
+}
+
+/// I1 (review 9, the superseded id): the owner re-made file 8's record under
+/// a newer id that node 2 has learned, after the core sent the write under
+/// the old one. Two ways the owner can have ended the old id:
+/// - it ended it (rotation, release: `forget`): the old id is refused
+///   (`LockLapsed`), node 2 answers the client lapsed, the engine's reissue
+///   (`refresh_tag`: the windows differ by the id) names the newer id, and
+///   the op lands: no `EIO`, no conflict copy;
+/// - it replaced the record by a grant of the same node (`LockTables::grant`
+///   keeps no memory of the old id): the old id is judged by its window
+///   at the minter too, inside it the op lands under the old id, the
+///   holder and lineage unchanged (the record continues it, to a later
+///   end).
+///
+/// Green controls of the exemption the model counts
+/// (`left_under_superseded_id`).
+#[test]
+fn xfile_i1_a_superseded_first_send_is_refused_or_lands_within_its_window_and_the_reissue_lands() {
+    for ended in [true, false] {
+        let mut x = xf_setup(5, false);
+        let tag = xf_fixed_tag(&x, 5, &[8]);
+        assert!(tag.0.iter().any(|t| t.grant == x.gy), "{tag:?}");
+        let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+        let fwd = fwd.expect("sent under gy");
+        let old = x.holder.meta.locks().get(x.gy).expect("node 1 has gy");
+        if ended {
+            x.holder.meta.locks().forget(x.gy);
+        }
+        let gy2 = x.holder.meta.locks().grant(
+            1,
+            2,
+            8,
+            LockMode::Exclusive,
+            x.holder.clk().wait.plus(9_000_000),
+            0,
+        );
+        x.holder.meta.locks().note_continues(&old, gy2);
+        assert_ne!(gy2, x.gy);
+        let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+        assert!(x.r.meta.locks().lineage(gy2).contains(&x.gy));
+        let (outcome, passed) = xf_judge(&mut x, &fwd);
+        if !ended {
+            assert!(
+                passed,
+                "the old id was refused inside its window: {outcome:?}"
+            );
+            assert_ne!(outcome, MutateOutcome::LockLapsed);
+            continue;
+        }
+        assert!(!passed, "an ended id passed node 1's token check");
+        assert_eq!(outcome, MutateOutcome::LockLapsed);
+        sync(&x.cell, &x.r);
+        let out = x.r.step(Event::Peer {
+            from: 1,
+            msg: xf_reply(&fwd, outcome),
+        });
+        assert!(xf_refused_lapsed(&out, rid), "{out:?}");
+        // The engine's reissue names the newer id and is honoured.
+        let now = x.r.clk();
+        let fresh = x.r.meta.locks().refresh_tag(&tag, now);
+        assert!(fresh.0.iter().any(|t| t.grant == gy2), "{fresh:?}");
+        assert!(fresh.0.iter().all(|t| t.grant != x.gy), "{fresh:?}");
+        assert_ne!(fresh.windows(), tag.windows());
+        assert!(x.r.meta.locks().tag_honoured(&fresh, now));
+        let (rid2, out, fwd2) = xf_submit(&mut x, 2, 8, &fresh);
+        let fwd2 = fwd2.unwrap_or_else(|| panic!("the reissue was not sent: {out:?}"));
+        let answer = xf_answer(&mut x, &fwd2);
+        let reply = replies(&answer)
+            .into_iter()
+            .find_map(|(r, a)| (r == rid2).then_some(a))
+            .unwrap_or_else(|| panic!("no answer to the reissue: {answer:?}"));
+        assert!(
+            matches!(reply, ClientReply::Outcome(o) if *o != MutateOutcome::LockLapsed),
+            "the reissue did not land: {reply:?}"
+        );
+    }
+}
+
+/// X11d (S-4, killer of `x_r1_no_lapse_end`): a grant R1 holds back whose
+/// renewals are never answered (node 1 does not hear node 2) lapses at its
+/// window's end like any, and its hold ends with it: file 8's grant is
+/// dropped here, the release wait is gone, and nothing keeps polling for it,
+/// while the op that held it is still in the core. (A hold that outlived the
+/// grant would wait for ever on a record that is gone.)
+#[test]
+fn xfile_x11d_a_held_releases_grant_lapses_and_the_hold_ends_with_it() {
+    let mut x = xf_setup(5, true);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some(), "not sent (tag {tag:?})");
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released with the op in flight");
+    assert!(x.r.meta.locks().held(8).is_some());
+    assert_eq!(
+        x.r.core.lock_releases_pending().1,
+        1,
+        "no release wait: the test lost its premise"
+    );
+    // Its window (6 s) ends while the op is still in the core (its deadline
+    // is 15 s): the grant is dropped then, not once the op's end frees it.
+    let _ = xf_run(&mut x, 9_000);
+    assert!(
+        x.r.core.clients.contains_key(&rid),
+        "the op ended before the window check: the test lost its premise"
+    );
+    assert!(
+        x.r.meta.locks().held(8).is_none(),
+        "file 8's grant is still held after its window ended, with the op in flight: {:?}",
+        x.r.meta.locks().held(8)
+    );
+    let _ = xf_run(&mut x, 111_000);
+    assert_eq!(
+        x.r.core.lock_releases_pending().1,
+        0,
+        "a release wait is left for a grant that lapsed"
+    );
+}
+
+/// M5: the inodes an op mutates are one function's answer
+/// (`TouchSet::mutated`): the core's conflict keys, its registration and
+/// the engine's scope agree for every op kind here, and a flush's
+/// `SetManifest` mutates its file.
+#[test]
+fn xfile_m5_one_mutated_set_for_every_op_kind() {
+    let (_holder, r) = pair();
+    let f = r.meta.allocate_ino(ROOT_INO).unwrap();
+    let d = r.meta.allocate_ino(ROOT_INO).unwrap();
+    let ops = vec![
+        setattr(f),
+        MutateOp::Create {
+            parent: ROOT_INO,
+            name: "a".into(),
+            ino: f,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        },
+        MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: "d".into(),
+            ino: d,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        },
+        MutateOp::Unlink {
+            parent: ROOT_INO,
+            name: "a".into(),
+        },
+        MutateOp::Rmdir {
+            parent: ROOT_INO,
+            name: "d".into(),
+        },
+        MutateOp::Rename {
+            parent: ROOT_INO,
+            name: "a".into(),
+            new_parent: ROOT_INO,
+            new_name: "b".into(),
+            noreplace: false,
+        },
+        MutateOp::SetManifest {
+            ino: f,
+            base_manifest: None,
+            manifest: Vec::new(),
+            size: 0,
+            mtime_ns: None,
+            ctime_ns: None,
+        },
+    ];
+    for op in &ops {
+        let core = super::client::conflict_keys(op, &r.meta).inos;
+        let engine = constellation_meta::TouchSet::mutated(
+            op,
+            &|p, n| r.meta.child_ino(p, n).ok().flatten(),
+            &|i, limit| r.meta.names_of_ino(i, limit),
+        )
+        .inos;
+        assert_eq!(core, engine, "{op:?}");
+        if let MutateOp::SetManifest { ino, .. } = op {
+            assert_eq!(core, BTreeSet::from([*ino]), "a flush mutates its file");
+        }
+    }
+}
+
+/// S10 (round 2): once file 8's release is under way with no local lock left
+/// on it, a new own op's scope does not count file 8 (a stream of unlocked
+/// writes cannot hold the recall); before, it does. Red before the fix (no
+/// count at all).
+#[test]
+fn xfile_s10_no_new_count_once_the_release_is_under_way() {
+    let mut x = xf_setup(5, false);
+    let locks = x.r.meta.locks();
+    let counted = locks.ino_begin(&[8]);
+    assert_eq!(counted, vec![8], "not counted before the release");
+    locks.ino_end(&counted, false, None, None, x.r.clk());
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (_rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some());
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "released with the op in flight");
+    assert!(x.r.meta.locks().held(8).is_some_and(|h| h.releasing));
+    assert_eq!(
+        x.r.meta.locks().ino_begin(&[8]),
+        Vec::<u64>::new(),
+        "counted while the release is under way"
+    );
+}
+
+/// ADR-91 R1(c) (killer of `x_restart_not_cleared`): an own op the core
+/// registered for its inodes goes with the core that registered it (a
+/// restarted core's incarnation differs). Red before the fix (nothing is
+/// registered).
+#[test]
+fn xfile_a_restart_forgets_the_old_cores_registered_inodes() {
+    let x = xf_setup(5, false);
+    let locks = x.r.meta.locks();
+    let old = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 9,
+    };
+    locks.register_mut(old, &[8]);
+    assert!(locks.release_held_by_ino(8, x.r.clk()), "not held");
+    let _ = locks.restart_ops(2, x.r.clk());
+    assert!(
+        !locks.release_held_by_ino(8, x.r.clk()),
+        "a dead core's op still holds file 8"
+    );
 }

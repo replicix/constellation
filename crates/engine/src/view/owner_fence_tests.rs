@@ -180,12 +180,17 @@ impl Fenced {
     /// `pid` holds an exclusive `flock` on `ino` under a grant this node
     /// honours until `until_ms`.
     fn lock(&self, ino: Ino, pid: u32, until: HonourMs) {
+        self.lock_under(ino, pid, GrantId { node: 9, seq: 1 }, until);
+    }
+
+    /// [`Self::lock`] under the grant `id`.
+    fn lock_under(&self, ino: Ino, pid: u32, id: GrantId, until: HonourMs) {
         let t = self.meta.locks();
         let now = crate::locks::now().honour;
         t.install_held(
             ino,
             HeldGrant {
-                id: GrantId { node: 9, seq: 1 },
+                id,
                 mode: LockMode::Exclusive,
                 until,
                 renew_at: until,
@@ -1172,6 +1177,163 @@ fn a_refused_op_under_a_grant_found_lost_stays_refused_at_once() {
         started.elapsed()
     );
     assert_eq!(f.meta.locks().stats().refused_renewed_reissues, 0);
+}
+
+/// Review 9 (I1, the superseded id), case 1: the owner re-made the record
+/// under a newer id this node has learned, with the same window end. The
+/// refused op's reissue is decided at the first look, with no wait: the
+/// windows compare the id too (`windows()` is `(grant, until)` per token),
+/// so the refreshed tag differs from the one sent and is honoured. It then
+/// names the newer id, the one the owner has live.
+#[test]
+fn xfile_i1_a_refused_op_under_a_superseded_id_is_reissued_at_once_under_the_newer_one() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    let sent = crate::locks::current_tag().unwrap();
+    assert_eq!(sent.0[0].grant, GrantId { node: 9, seq: 1 });
+    renamed(&f.meta, ino);
+    let held = f.meta.locks().held(ino).unwrap();
+    assert!(
+        f.meta.locks().lineage(held.id).contains(&sent.0[0].grant),
+        "the newer id is not of the sent id's lineage"
+    );
+    let started = Instant::now();
+    assert_eq!(crate::locks::reissue_after_refusal(), Reissue::Yes);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the reissue waited: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        f.meta.locks().stats().refused_renewed_reissues,
+        0,
+        "decided through the renewal wait, not at the first look"
+    );
+    let again = crate::locks::current_tag().unwrap();
+    assert_eq!(again.0[0].grant, GrantId { node: 9, seq: 2 });
+    assert_eq!(
+        again.0[0].until_h, sent.0[0].until_h,
+        "the window moved: the test does not pin the id-only case"
+    );
+}
+
+/// Review 9 S-4 (killer of `x_file_token_not_pinned`): an op that ends in
+/// doubt pins every grant its tag names, the file token's too. One process
+/// locks two files under two grants of one minter; its write of the second
+/// is tagged with the earlier-ending grant per minter and the second file's
+/// own grant as the file token. After the scope ends in doubt neither
+/// grant's release may go before its token's window ends.
+#[test]
+fn xfile_x2dp_a_doubted_scopes_file_token_is_pinned() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (a, _) = f.create(&root, ROOT_INO, "a").unwrap();
+    let (b, _) = f.create(&root, ROOT_INO, "b").unwrap();
+    let (ga, gb) = (GrantId { node: 9, seq: 1 }, GrantId { node: 9, seq: 2 });
+    f.lock_under(a.attr.ino, me, ga, crate::locks::now().honour.plus(60_000));
+    f.lock_under(b.attr.ino, me, gb, crate::locks::now().honour.plus(120_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    {
+        let _scope = locks.tag_scope(Some(me), None, None);
+        let tag = crate::locks::current_tag_for(|| vec![b.attr.ino]).unwrap();
+        assert!(
+            tag.0.iter().any(|t| t.grant == ga) && tag.0.iter().any(|t| t.grant == gb),
+            "the tag does not name both grants: {tag:?}"
+        );
+        crate::locks::note_tag_in_doubt(Some(constellation_meta::Rid {
+            node: 1,
+            incarnation: 1,
+            seq: 1,
+        }));
+    }
+    let now = crate::locks::now();
+    for g in [ga, gb] {
+        // Pinned until its token's window ends (`Some(Some(end))`), not an op
+        // still counted in flight (`Some(None)`): the scope ended in doubt.
+        assert!(
+            matches!(f.meta.locks().release_blocked(g, now), Some(Some(_))),
+            "the release of {g:?} is not pinned by the doubted op: {:?}",
+            f.meta.locks().release_blocked(g, now)
+        );
+    }
+}
+
+/// Review 9 S-7: the core's clock id (`Config::clock_id`, which stamps a
+/// lock request and a renewal) and the tokens' (`caller_tag`) come from one
+/// source, the protocol clock: a dropped parked re-send needs the renewal's
+/// id equal to the request's.
+#[test]
+fn xfile_s7_the_cores_clock_id_and_the_tokens_are_the_protocol_clocks() {
+    let id = constellation_platform::clock::protocol().id();
+    let cfg = crate::authority_driver::load_config(
+        1,
+        1,
+        replicix_objcas::LeaseMode::Cas,
+        false,
+        false,
+        1_000,
+        1_000,
+        3_600,
+    );
+    assert_eq!(cfg.clock_id, id);
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    f.lock(turn.attr.ino, me, crate::locks::now().honour.plus(60_000));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(Some(me), None, None);
+    let tag = crate::locks::current_tag().unwrap();
+    assert!(!tag.0.is_empty(), "no token to look at");
+    assert!(tag.0.iter().all(|t| t.clock == id), "{tag:?}");
+}
+
+/// Review 9 S-6: a close that ends the caller's turn counts its file for its
+/// scope and as a publication (`begin_close`), and waits for nothing of the
+/// file's recalled grant: it answers, and its end wakes the grant's waiting
+/// release (R1) at once, with no poll left. The release flush's X15 shape,
+/// for a close.
+#[test]
+fn xfile_s6_a_close_ending_the_turn_holds_a_release_only_until_it_ends() {
+    let f = fenced_fs();
+    let me = std::process::id();
+    let root = Caller::root();
+    let (file, opened) = f.create(&root, ROOT_INO, "data").unwrap();
+    let ino = file.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let t = f.meta.locks();
+    let mut h = t.held(ino).unwrap();
+    h.recalled = true;
+    t.install_held(ino, h);
+    let woken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let w = woken.clone();
+    t.set_release_wake(Arc::new(move |i| w.lock().unwrap().push(i)));
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let scope = locks.tag_scope(Some(me), None, None);
+    let publishing = crate::locks::begin_close(ino, true);
+    assert!(
+        t.release_held_by_ino(ino, crate::locks::now()),
+        "the close's scope does not hold the file's release"
+    );
+    drop(publishing);
+    woken.lock().unwrap().clear();
+    drop(scope);
+    assert!(
+        !t.release_held_by_ino(ino, crate::locks::now()),
+        "the close's end left the hold"
+    );
+    assert!(
+        woken.lock().unwrap().contains(&ino),
+        "the close's end did not wake the release"
+    );
+    let _ = opened;
 }
 
 /// Review 8 A3: unanswered (the owner unreachable), the wait for the
@@ -4265,4 +4427,127 @@ fn e1_a_durable_fsync_barrier_asks_for_the_forwarded_writes() {
         forwarded,
         "the barrier did not ask for the forwarded writes"
     );
+}
+
+/// ADR-91: a grant `id` held here on `ino` until `until`, and owner
+/// `owner`'s lock on `start..=end` of it (matched by lock owner).
+fn xf_hold_and_lock(meta: &Meta, ino: Ino, id: GrantId, until: HonourMs, owner: u64, start: u64) {
+    let t = meta.locks();
+    if t.held(ino).is_none() {
+        let now = crate::locks::now().honour;
+        t.install_held(
+            ino,
+            HeldGrant {
+                id,
+                mode: LockMode::Exclusive,
+                until,
+                renew_at: until,
+                owner: 9,
+                recalled: false,
+                position: constellation_meta::Position::ZERO,
+                renewing: None,
+                releasing: false,
+                first_use: false,
+                idle_since: None,
+                installed: now,
+                lapsing: None,
+                written: false,
+                route: None,
+            },
+        );
+    }
+    assert_eq!(
+        t.local_set(
+            ino,
+            constellation_meta::locks::LocalLock {
+                owner,
+                pid: 0,
+                pid_start: 0,
+                write: true,
+                start,
+                end: start + 9,
+            },
+            crate::locks::now(),
+        ),
+        constellation_meta::locks::LocalOutcome::Done
+    );
+}
+
+/// X7 (ADR-91 R2): the engine's tag for a mutation of file 8 names file
+/// 8's grant for a holder of 8 (owner 5, who also locks 7, whose grant ends
+/// first: the one token per minter is 7's), and not for a non-holder
+/// (owner 6, who locks only 7). File 8 is counted for the op while its
+/// scope is open, holder or not (R1(a)). Red before the fix.
+#[test]
+fn xfile_x7_a_holders_tag_names_its_files_grant_and_a_non_holders_does_not() {
+    let f = fenced_fs();
+    let now = crate::locks::now().honour;
+    let gx = GrantId { node: 9, seq: 1 };
+    let gy = GrantId { node: 9, seq: 2 };
+    xf_hold_and_lock(&f.meta, 7, gx, now.plus(20_000), 5, 0);
+    xf_hold_and_lock(&f.meta, 8, gy, now.plus(60_000), 5, 0);
+    xf_hold_and_lock(&f.meta, 7, gx, now.plus(20_000), 6, 20);
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    {
+        let _scope = locks.tag_scope(None, Some(5), None);
+        let tag = crate::locks::current_tag_for(|| vec![8]).unwrap();
+        let grants: Vec<GrantId> = tag.0.iter().map(|t| t.grant).collect();
+        assert!(grants.contains(&gx), "{tag:?}");
+        assert!(
+            grants.contains(&gy),
+            "the holder's tag lacks file 8's grant: {tag:?}"
+        );
+        assert!(
+            f.meta.locks().release_held_by_ino(8, crate::locks::now()),
+            "file 8 not counted for the holder's op"
+        );
+    }
+    assert!(
+        !f.meta.locks().release_held_by_ino(8, crate::locks::now()),
+        "the scope's count outlived it"
+    );
+    {
+        let _scope = locks.tag_scope(None, Some(6), None);
+        let tag = crate::locks::current_tag_for(|| vec![8]).unwrap();
+        let grants: Vec<GrantId> = tag.0.iter().map(|t| t.grant).collect();
+        assert_eq!(
+            grants,
+            vec![gx],
+            "a non-holder named file 8's grant: {tag:?}"
+        );
+        assert!(
+            f.meta.locks().release_held_by_ino(8, crate::locks::now()),
+            "file 8 not counted for the non-holder's op"
+        );
+    }
+}
+
+/// X10e (M3, killer of `x_reissue_fresh_lineage`): an op's scope captured
+/// file 8's grant `gy`; file 8's grant then lapsed here and its owner locked
+/// it again under `gy2`. The op's next mutation still names the captured
+/// lineage (never `gy2`), and its reissue is refused. Red before the fix.
+#[test]
+fn xfile_x10e_a_scope_keeps_the_file_lineage_it_captured() {
+    let f = fenced_fs();
+    let now = crate::locks::now().honour;
+    let gx = GrantId { node: 9, seq: 1 };
+    let gy = GrantId { node: 9, seq: 2 };
+    let gy2 = GrantId { node: 9, seq: 3 };
+    xf_hold_and_lock(&f.meta, 7, gx, now.plus(20_000), 5, 0);
+    xf_hold_and_lock(&f.meta, 8, gy, now.plus(60_000), 5, 0);
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(None, Some(5), None);
+    let first = crate::locks::current_tag_for(|| vec![8]).unwrap();
+    assert!(first.0.iter().any(|t| t.grant == gy), "{first:?}");
+    let t = f.meta.locks();
+    let _woke = t.local_unlock(8, 5, 0, 9, crate::locks::now());
+    assert!(t.drop_held(8, gy), "file 8's grant dropped");
+    let _ = t.take_discard(8, crate::locks::now(), true);
+    xf_hold_and_lock(&f.meta, 8, gy2, now.plus(60_000), 5, 0);
+    let again = crate::locks::current_tag_for(|| vec![8]).unwrap();
+    assert!(
+        again.0.iter().all(|t| t.grant != gy2),
+        "the op took the new lineage: {again:?}"
+    );
+    assert_eq!(crate::locks::reissue_after_lapse(), Reissue::No);
 }
