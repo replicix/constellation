@@ -185,6 +185,11 @@ enum NotYet {
 /// ends the last of them wakes the release (`Control::LockReleaseWake`).
 const RELEASE_WAIT_POLL_MS: i64 = 250;
 
+/// How many times a recalled grant's flush is asked for before the release
+/// goes on without it (the grant's expiry would drop it anyway); the data it
+/// left dirty is then tainted (Q-LOCK-ENDHELD-TAINT).
+const LOCK_FLUSH_ATTEMPTS: u32 = 5;
+
 /// How many grants in a row a peer may leave unused (outwaited) before
 /// the owner takes it for unreachable ([`LockState::unreachable`]). One
 /// can be a race (the push found no op: it had just been granted over
@@ -6865,7 +6870,7 @@ impl Core {
         if !ok {
             let attempts = self.lk.flushing.entry(ino).or_insert(0);
             *attempts += 1;
-            if *attempts < 5 {
+            if *attempts < LOCK_FLUSH_ATTEMPTS {
                 out.push(Action::LockFlush { ino, grant });
                 return;
             }
@@ -6944,7 +6949,13 @@ impl Core {
         if let Some((_, timer)) = self.lk.release_waiting.remove(&ino) {
             self.cancel_timer(timer, out);
         }
-        self.lk.flushing.remove(&ino);
+        // Q-LOCK-ENDHELD-TAINT: the release flush failed every attempt (the
+        // count survives a release wait: its timer re-enters with `ok`).
+        let unflushed = self
+            .lk
+            .flushing
+            .remove(&ino)
+            .is_some_and(|attempts| attempts >= LOCK_FLUSH_ATTEMPTS);
         // F1: a mutation tagged with the grant ended in doubt (or was
         // stranded and queued for replay). Its token's window is over now,
         // so no executor *checks* it any more — but one that checked it
@@ -6958,10 +6969,12 @@ impl Core {
         let doubted = replica.locks().was_doubted(grant)
             || self.replay_unresolved(grant, replica)
             || self.replay_unresolved_ino(ino, replica);
-        let ended = if doubted {
-            replica.locks().drop_unreleased(ino, grant)
-        } else {
-            replica.locks().end_release(ino, grant)
+        // What the failed flush left dirty is tainted with the end (never
+        // published after the next holder's writes).
+        let ended = match (doubted, unflushed) {
+            (true, false) => replica.locks().drop_unreleased(ino, grant),
+            (false, false) => replica.locks().end_release(ino, grant),
+            (doubted, true) => replica.locks().end_unflushed(ino, grant, !doubted),
         };
         if !ended {
             // Gone already, or a local lock (or the grant's first use)

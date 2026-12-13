@@ -4473,7 +4473,7 @@ impl LockTables {
     /// it stays (recalled; the last unlock releases it again). `true`:
     /// dropped.
     pub fn end_release(&self, ino: u64, id: GrantId) -> bool {
-        self.end_held(ino, id, true)
+        self.end_held(ino, id, true, false)
     }
 
     /// As [`Self::end_release`], for a grant this node gives up *without*
@@ -4484,10 +4484,20 @@ impl LockTables {
     /// last: that vouches nothing ran under the grant's successor here,
     /// and the owner will outwait this one, not see a release.
     pub fn drop_unreleased(&self, ino: u64, id: GrantId) -> bool {
-        self.end_held(ino, id, false)
+        self.end_held(ino, id, false, false)
     }
 
-    fn end_held(&self, ino: u64, id: GrantId, released: bool) -> bool {
+    /// [`Self::end_release`] (`released`) or [`Self::drop_unreleased`] for a
+    /// grant whose release flush failed every attempt
+    /// (Q-LOCK-ENDHELD-TAINT): what was written under it is still dirty
+    /// here, so the inode is tainted in the same critical section, as a
+    /// lapse leaves it ([`Self::drop_held`]): the next publication point
+    /// discards it rather than publish it after the next holder's writes.
+    pub fn end_unflushed(&self, ino: u64, id: GrantId, released: bool) -> bool {
+        self.end_held(ino, id, released, true)
+    }
+
+    fn end_held(&self, ino: u64, id: GrantId, released: bool, unflushed: bool) -> bool {
         let mut g = self.lock();
         let pinned = g.local.get(&ino).is_some_and(|v| !v.is_empty());
         match g.held.get_mut(&ino) {
@@ -4498,6 +4508,9 @@ impl LockTables {
                 }
                 g.held.remove(&ino);
                 g.tombstone(id);
+                if unflushed {
+                    g.taint(ino);
+                }
                 if released {
                     g.released_last.insert(ino, id);
                     while g.released_last.len() > NEWEST_KEPT {
