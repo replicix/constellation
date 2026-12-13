@@ -922,6 +922,18 @@ written under it. So the check also happens where the write is recorded
   on the file, is registered but does not hold it (a stream of unlocked
   writes cannot keep a recall waiting), and an untagged own replay of the
   file neither holds it nor makes it drop unreleased.
+- **Data names the grant it was written under.** A file's unpublished
+  writes remember the grant held on the file when they were written
+  (by any write while one is held, locked or not). Whoever publishes them
+  later (a close, `fsync`, `syncfs`, the release's flush), and whatever
+  locks are left by then, the commit names that grant: if it lapsed while
+  the commit was on its way, the commit is refused where it lands. Data
+  whose grant is no longer held is discarded (`EIO` at the next close or
+  `fsync`), as is the data of a grant released after its flush failed
+  every attempt. Not covered: a store through a shared writable `mmap`
+  reaches the node only when the kernel writes its page back, possibly
+  after the unlock and the grant's end, and carries no lock claim
+  ([ADR-91](../../explanation/DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)).
 - **Check.** Whichever sequencer executes the operation checks each
   token. This includes the holder or delegate executing a forward, the
   requester's own lease path, the takeover gate's local replay, the

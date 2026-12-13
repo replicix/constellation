@@ -3917,7 +3917,9 @@ gate a milestone, p99 is reported).
 `cargo test -p constellation-authority --lib xfile` and
 `cargo test -p constellation-engine --lib xfile` hold the tests of
 [ADR-91](../../explanation/DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)
-(the `xfile_*` tests of `lockspan_tests.rs` and `owner_fence_tests.rs`).
+(the `xfile_*` tests of `lockspan_tests.rs`, `owner_fence_tests.rs`,
+`flush_stamp_tests.rs` and `durable_ack_tests.rs`, and the core's
+`xfile_endheld_*`).
 Each row below is one mutation of the fix, killed (its named test fails) in
 debug and in release, or reasoned equivalent:
 
@@ -3946,6 +3948,25 @@ debug and in release, or reasoned equivalent:
 | `x_count_before_token` | the count taken before the wait for a lapsing grant | `xfile_x7l_no_count_is_taken_while_a_lapsing_grant_is_waited_for`, `xfile_x7l_an_interrupted_wait_for_a_lapsing_grant_counts_nothing` (S4 was first reasoned latency-only, then reclassified: the count is a hold on the release, which the wait must not take) |
 | `x_m6_hold_off` | no hold for replays from before file tokens | X13 |
 | `x_s10_admit` | new counts admitted while the release is under way | `xfile_s10_no_new_count_once_the_release_is_under_way` |
+| `x_stamp_off` | the flush ignores the session's stamp (`WriteState.under`) | X19, N1, N2 (both), retry/requeue, replay |
+| `x_syncview_ungated` | `syncfs` publishes without the fence | X16 (discarded at the fence, not refused at a commit) |
+| `x_stamp_first_write_only` | only a session's first write takes the stamp | N1 |
+| `x_stamp_not_in_flush_inode` | the stamp joins only a caller's scope (none with no local lock) | N1, N2 (both), retry/requeue, replay |
+| `x_stamp_mismatch_fallback` | a stamp whose grant ended falls back to the caller's tag | `xfile_stamp_a_mismatched_stamp_discards_and_never_falls_back` |
+| `x_stamp_cleared_on_requeue` | a failed flush puts its session back without the stamp | `xfile_stamp_a_retry_and_a_requeue_carry_the_stamp` |
+| `x_endheld_untainted` | a release after failed flushes ends the grant untainted | `xfile_endheld_a_release_after_failed_flushes_taints_the_file` |
+| `x_endheld_no_taint` | `end_unflushed` taints nothing | `xfile_endheld_a_release_after_failed_flushes_taints_the_file` |
+| `x_guard_no_held_open` | the core's guard skips a file with a local lock and no held grant | M1c, X2g |
+| `x_untagged_end_skipped` | the core's finish of an untagged own op leaves its registration | M2 |
+| `x_end_hold_no_remove_mut` | `end_hold` (the orphan path) leaves the registered inodes | M2 |
+| `x_s1_late_op_counted` | an op that comes during the release counts toward the hold | S1 |
+| `x_s1_pin_not_handed_over` | the core does not count an inode its scope pinned once the release is under way | X3 |
+| `x_s2_untagged_replay_counted` | an untagged own replay counts in the by-inode replay checks | S2 |
+| `x_s3_owners_unknown` | the token carries no owner set | S3 |
+| `x_s5_sync_view_stops` | `syncfs` returns at the first file whose flush discards | stamp S5 |
+| `x_s6_close_not_counted` | a close that ends the turn counts nothing for R1 | S6 |
+| `x_s7_clock_id_source` | the core's clock id is not the protocol clock's | S7 |
+| `x_i1_refresh_ignores_lineage` | `refresh_tag` does not map an id to its current one | I1 (core and engine) |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

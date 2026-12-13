@@ -2257,6 +2257,58 @@ impl ClusterLocks {
     }
 }
 
+impl ClusterLocks {
+    /// ADR-91 (M2 option A, N2): the scope a publication of `ino` runs its
+    /// commit in, whoever runs it and whatever locks are left. In the scope
+    /// of the op this thread serves, the file is captured and counted as a
+    /// mutation of it would be, and `stamp` (the grant the data was written
+    /// under, [`crate::view`]'s flush) joins its tag; the returned guard is
+    /// inert. Outside one (no local lock on this node: every scope is inert
+    /// then, though a grant may still be held), a scope of its own: the stamp
+    /// as its tag, or with no stamp an empty tag, and the file counted
+    /// (R1(a): its grant is not released while the commit may land) while a
+    /// grant on it is held.
+    pub fn flush_scope(
+        self: &Arc<Self>,
+        ino: Ino,
+        stamp: Option<constellation_meta::locks::LockToken>,
+    ) -> TagScope {
+        let joined = SCOPE.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(st) = s.as_mut() else {
+                return false;
+            };
+            // A fenced caller's `Err` is the commit's to report (its own
+            // `current_tag_for`).
+            let _fenced = capture(st, || vec![ino]);
+            if let Some(token) = stamp {
+                join_stamp(st, ino, token);
+            }
+            true
+        });
+        if joined {
+            return TagScope::inert();
+        }
+        match stamp {
+            Some(token) => self.fixed_tag_scope(LockTag(vec![token]), ino),
+            None if self.meta.locks().held(ino).is_some() => {
+                let mut st = ScopeState::new(
+                    self.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(Ok(LockTag::NONE)),
+                    Some(ino),
+                );
+                st.files.insert(ino, None);
+                st.counted = self.meta.locks().ino_begin(&[ino]);
+                TagScope::enter(st)
+            }
+            None => TagScope::inert(),
+        }
+    }
+}
+
 /// The scope of the op this thread serves taken off it, to continue on
 /// another thread ([`ScopeHandoff::enter`]) with the fencing token it has
 /// resolved (and counted the op in flight under) so far: a close that drops
@@ -2315,31 +2367,7 @@ pub fn current_tag_for(inos: impl FnOnce() -> Vec<Ino>) -> Result<LockTag, Code>
         let Some(st) = s.as_mut() else {
             return Ok(LockTag::NONE);
         };
-        if st.tag.is_none() {
-            // Plan 43 C7-F F-c: a caller whose grant is lapsing (not
-            // fenced yet) waits, here, for its owner's verdict: an op
-            // the park gate could not hold (it passed the gate before
-            // the grant lapsed) is then neither refused nor lost.
-            let tag = st.wait_lapsing(|st| st.locks.caller_tag(st.pid, st.lock_owner));
-            if let Ok(t) = &tag {
-                st.locks.meta.locks().tag_begin(t, now());
-            }
-            st.tag = Some(tag);
-        }
-        let files = if matches!(st.tag, Some(Ok(_))) {
-            let mut new: Vec<Ino> = inos();
-            new.sort_unstable();
-            new.dedup();
-            new.retain(|i| !st.files.contains_key(i));
-            if new.is_empty() {
-                Ok(())
-            } else {
-                st.wait_lapsing(|st| st.locks.caller_file_tokens(st.pid, st.lock_owner, &new))
-                    .map(|tokens| add_file_tokens(st, &new, tokens))
-            }
-        } else {
-            Ok(())
-        };
+        let files = capture(st, inos);
         let tag = match (&st.tag, files) {
             (Some(Ok(captured)), Ok(())) => {
                 let base = if st.sent.is_empty() {
@@ -2373,6 +2401,61 @@ pub fn current_tag_for(inos: impl FnOnce() -> Vec<Ino>) -> Result<LockTag, Code>
             Code::Io
         })
     })
+}
+
+/// [`current_tag_for`]'s capture in the scope `st`: the caller's grants
+/// worked out (and counted in flight) at the op's first mutation, and the
+/// file tokens and counts of the inodes `inos` gives that the op has not
+/// seen yet. `Err`: the caller holds a lock under no honoured grant.
+fn capture(st: &mut ScopeState, inos: impl FnOnce() -> Vec<Ino>) -> Result<(), OwnerFenced> {
+    if st.tag.is_none() {
+        // Plan 43 C7-F F-c: a caller whose grant is lapsing (not
+        // fenced yet) waits, here, for its owner's verdict: an op
+        // the park gate could not hold (it passed the gate before
+        // the grant lapsed) is then neither refused nor lost.
+        let tag = st.wait_lapsing(|st| st.locks.caller_tag(st.pid, st.lock_owner));
+        if let Ok(t) = &tag {
+            st.locks.meta.locks().tag_begin(t, now());
+        }
+        st.tag = Some(tag);
+    }
+    if !matches!(st.tag, Some(Ok(_))) {
+        return Ok(());
+    }
+    let mut new: Vec<Ino> = inos();
+    new.sort_unstable();
+    new.dedup();
+    new.retain(|i| !st.files.contains_key(i));
+    if new.is_empty() {
+        return Ok(());
+    }
+    st.wait_lapsing(|st| st.locks.caller_file_tokens(st.pid, st.lock_owner, &new))
+        .map(|tokens| add_file_tokens(st, &new, tokens))
+}
+
+/// ADR-91 (M2 option A): the stamp `token` of a flush of `ino` joins the
+/// scope `st` it runs in, as a file token: in its tag (counted in flight),
+/// and as the lineage its reissue keeps to, unless the scope captured one
+/// for `ino` already. A fenced caller's scope is left alone: its commit is
+/// refused anyway.
+fn join_stamp(st: &mut ScopeState, ino: Ino, token: constellation_meta::locks::LockToken) {
+    let Some(Ok(tag)) = st.tag.as_mut() else {
+        return;
+    };
+    if !tag.0.iter().any(|t| t.grant == token.grant) {
+        tag.0.push(token);
+        if !st.sent.is_empty() {
+            st.sent.0.push(token);
+        }
+        st.locks
+            .meta
+            .locks()
+            .tag_begin(&LockTag(vec![token]), now());
+    }
+    let captured = st.files.entry(ino).or_insert(None);
+    if captured.is_none() {
+        *captured = Some(token.grant);
+    }
 }
 
 /// ADR-91: the inodes `new`, first seen by the scope `st`, with the file

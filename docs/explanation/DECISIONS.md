@@ -9803,12 +9803,40 @@ live grant, judged exactly at its owner, after the next holder's writes
   locked again), the reissue is refused. Every receiver checks every token;
   a tag holds at most (minters) + (inodes mutated under a lock), 1 to 3 for
   every op kind.
-- **The publication fence, existing.** Data written under F's grant is
-  published only through the plan 30 M14 discard check (`take_discard`), at
-  every gated publication; `syncfs` goes through it too (commit before this
-  one). A grant that ends without its release (`drop_held`, a lapse, a
-  loss) taints F; a release drops nothing dirty (its flush ran first), and
-  an end of a core hold is no grant end.
+- **The publication fence, and the stamp (M2 option A).** Data written
+  under F's grant is published only through the plan 30 M14 discard check
+  (`take_discard`), at every gated publication (`syncfs` included). That
+  check is local, and the commit after it remote: a grant that lapses
+  while the commit is in transit is caught only by a token the commit
+  carries. So a write session is stamped with the grant held here on F by
+  any write while one is held and none is stamped yet
+  (`WriteState.under`; unlocked bytes written before it share its fate).
+  The publication itself (`flush_inode`, the one path of every close,
+  release, `fsync`, `O_SYNC` write, `syncfs`, release flush and rename out
+  of scratch) names the current id of the stamp's lineage as a file token,
+  whoever calls it and whatever locks remain, and counts F for R1: in the
+  caller's scope, or in a scope of its own when no local lock is left
+  (`ClusterLocks::flush_scope`). A stamp whose lineage F's held grant no
+  longer is discards the data (`EIO`); it never falls back to another
+  token. The stamp stays with the session through a failed flush and a
+  rebase retry, and the commit's tag, so its replay, carries it. Dirty
+  write state does not survive a restart (staging is cleared at start).
+  A grant that ends without its release (`drop_held`, a lapse, a loss)
+  taints F, and so does a release whose flush failed every attempt
+  (Q-LOCK-ENDHELD-TAINT); a release otherwise drops nothing dirty (its
+  flush ran first), and an end of a core hold is no grant end.
+- **Not covered: kernel-buffered writes (Q-LOCK-KERNEL-BUFFERED, open).**
+  The mount negotiates no writeback cache, so a `write(2)` reaches the
+  node before it returns, under the fence and the stamp. A store into a
+  shared writable `mmap` does not: its page stays dirty in the kernel
+  until `msync`, `fsync`, `munmap`, the close or the kernel's flusher
+  writes it back (a `WRITE` flagged `FUSE_WRITE_CACHE`), possibly after
+  the unlock and after F's grant was released or lapsed, and nothing at a
+  release writes such pages back or drops them. The late write is then
+  stamped with whatever grant is held when it arrives (none, or the next
+  local turn's) and can be published over the next holder's writes. This
+  predates ADR-91 and is outside the stamp's reach: until it is fixed, a
+  store through a shared `mmap` carries no lock claim.
 - **Replays from before file tokens (M6).** The first incarnation of a node
   whose ops carry file tokens is recorded at its first start
   (`file_tokens_since`). An own tagged replay of an earlier incarnation is
@@ -9837,10 +9865,13 @@ memory instead of possibly landing. Counters: `file_token_refusals`,
 
 **Verification**: `crates/authority/src/core/lockspan_tests.rs`
 (`xfile_*`), `crates/engine/src/view/owner_fence_tests.rs`
-(`xfile_x7_*`); mutation rows in TESTING.md.
+(`xfile_x7_*`), `crates/engine/src/view/flush_stamp_tests.rs`
+(`xfile_stamp_*`); mutation rows in TESTING.md.
 
 See: `crates/meta/src/locks.rs` (`register_op`, `ino_begin`, `ino_end`,
 `release_held_by_ino`, `file_tokens`, `due_renewals`),
-`crates/engine/src/locks.rs` (`current_tag_for`, `reissue_look`),
+`crates/engine/src/locks.rs` (`current_tag_for`, `reissue_look`,
+`flush_scope`), `crates/engine/src/view/flush.rs` (`stamp_write`,
+`flush_stamp`, `publish_inode`),
 `crates/authority/src/core/locks.rs` (`on_lock_flushed`,
 `replay_unmarked_held`).

@@ -555,9 +555,80 @@ impl View {
                 staged_base: HashMap::new(),
                 sealed_base: HashMap::new(),
                 floor: (size < manifest.file_len).then_some(size),
+                under: None,
             });
         }
-        Ok(writes.get_mut(&ino).unwrap())
+        let ws = writes.get_mut(&ino).unwrap();
+        self.stamp_write(ino, ws);
+        Ok(ws)
+    }
+
+    /// ADR-91 (M2 option A, N1): stamp `ws` with the grant held here on
+    /// `ino` — at any write while one is held and the session has none yet,
+    /// not only at its first write (what an unlocked write left before the
+    /// grant came is published, or discarded, with what was written under
+    /// it). Every write, truncate and allocation takes its session through
+    /// [`Self::write_state`], after its fence (`lock_discard_tainted_for_write`).
+    /// Two relaxed loads while this node holds no grant, lock or taint.
+    fn stamp_write(&self, ino: Ino, ws: &mut WriteState) {
+        if ws.under.is_some() {
+            return;
+        }
+        let locks = self.meta.locks();
+        if locks.nothing_to_discard() {
+            return;
+        }
+        ws.under = locks.held(ino).map(|h| h.id);
+    }
+
+    /// ADR-91 (M2 option A): the file token a publication of `ws` carries —
+    /// the grant its data was stamped with, under the current id of its
+    /// lineage held here, minted from the honour window now. `Ok(None)`:
+    /// nothing was written under a grant. `Err`: the file's grant is no
+    /// longer of that lineage (it ended and the file may have been granted
+    /// since): the data must be discarded, never published under another
+    /// token.
+    fn flush_stamp(
+        &self,
+        ino: Ino,
+        ws: &WriteState,
+    ) -> Result<Option<constellation_meta::locks::LockToken>, StampMismatch> {
+        let Some(under) = ws.under else {
+            return Ok(None);
+        };
+        let locks = self.meta.locks();
+        match locks.held(ino) {
+            Some(h) if locks.lineage(h.id).contains(&under) => {
+                Ok(Some(constellation_meta::locks::LockToken::minted(
+                    h.id,
+                    h.until,
+                    crate::locks::now(),
+                    constellation_platform::clock::protocol().id(),
+                )))
+            }
+            _ => Err(StampMismatch),
+        }
+    }
+
+    /// A detached session that must not be published (its stamp's grant
+    /// ended): its staged bytes and the upload claims of its sealed chunks
+    /// are dropped, the kernel's pages with them, and every open
+    /// description reports `EIO` once (as [`Self::discard_lock_writes`]).
+    fn discard_detached(&self, ino: Ino, mut ws: WriteState) {
+        let enrolled: Vec<u64> = ws.enrolled.iter().copied().collect();
+        for idx in enrolled {
+            if let Err(error) = self.unseal(&mut ws, ino, idx) {
+                tracing::warn!(ino, idx, %error, "withdrawing a discarded chunk's upload claim failed");
+            }
+        }
+        ws.staging.discard();
+        self.retire_writes(ino, Retired::Uncommitted);
+        self.meta.locks().note_discard(ino);
+        tracing::warn!(
+            target: "constellation::locks",
+            ino,
+            "discarded writes made under a lock grant this node no longer holds (EIO)"
+        );
     }
 
     pub(super) fn drain_inode(&self, ino: Ino) -> Result<(), Code> {
@@ -842,6 +913,20 @@ impl View {
             return Ok(false);
         }
         constellation_vfs::watch::stage("flush: compose and commit");
+        // ADR-91 (M2 option A, N2): here, whoever publishes (a close, an
+        // `fsync`, `syncfs`, a release's flush, an `O_SYNC` write, a rename
+        // out of scratch) and whatever locks remain: the data's stamp, or
+        // its discard when the stamped grant ended; the commit's tag names
+        // the stamp, and the file is counted for the flush (R1: its grant
+        // is not released while the commit may land).
+        let stamp = match self.flush_stamp(ino, &ws) {
+            Ok(stamp) => stamp,
+            Err(StampMismatch) => {
+                self.discard_detached(ino, ws);
+                return Err(Code::Io);
+            }
+        };
+        let _scope = self.cluster_locks().map(|l| l.flush_scope(ino, stamp));
         crate::locks::take_lapsed();
         REFUSED_COMMIT.with(|r| r.borrow_mut().take());
         // Plan 42 K1's fault point: a session dropped without becoming
@@ -1686,6 +1771,11 @@ impl View {
         Err(Code::Again)
     }
 }
+
+/// A session's stamp names a grant this node no longer holds in that
+/// lineage ([`View::flush_stamp`]).
+#[derive(Debug)]
+struct StampMismatch;
 
 /// Plan 30 §M14 phase 2: the manifest commit the sequencer refused for a
 /// lock grant that had ended, as `commit_manifest_with_rebase` last tried

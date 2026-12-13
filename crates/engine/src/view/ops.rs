@@ -2882,8 +2882,9 @@ impl Vfs for View {
         // then the journal as durable as `fsync` makes it. Plan 30 §M14: each
         // file goes through the publication fence first, so data written
         // under a grant that lapsed or ended without its flush is discarded,
-        // never published (`lock_publish_gate`); the sync then answers `EIO`
-        // once every other file is published.
+        // never published (`lock_publish_gate`, or the flush's own stamp
+        // check); the sync then answers `EIO` once every other file is
+        // published.
         let mut discarded = false;
         for ino in self.writes.pending_inos() {
             match self.lock_publish_gate(ino, Fh(0), &mut waiter!(cx, r)) {
@@ -2897,9 +2898,16 @@ impl Vfs for View {
                     return;
                 }
             }
-            if let Err(error) = self.flush_inode(ino, true) {
-                r.done(err(error));
-                return;
+            match self.flush_inode(ino, true) {
+                Ok(()) => {}
+                // Discarded at the flush (the data's stamped grant ended,
+                // or its commit was refused for its token): as at the
+                // gate, the other files are still published.
+                Err(Code::Io) => discarded = true,
+                Err(code) => {
+                    r.done(err(code));
+                    return;
+                }
             }
         }
         if discarded {
