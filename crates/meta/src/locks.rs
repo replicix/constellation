@@ -7681,6 +7681,42 @@ mod token_tests {
         assert_eq!(s.token_rejections, 4);
     }
 
+    /// ADR-91 I1: an id the owner replaced by a grant of the same node (a
+    /// re-affirmation, an upgrade) is dead at once, as an ended one is: a
+    /// token naming it is not judged by its window (nothing would tie it to
+    /// the record that continues it).
+    #[test]
+    fn xfile_i1_a_replaced_id_is_refused_at_once() {
+        let t = LockTables::default();
+        let old = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        let tag = LockTag(vec![LockToken::window(old, 900)]);
+        assert_eq!(t.check_tag(&tag, Now::same(100)), Ok(()));
+        let new = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        assert_ne!(old, new);
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "the replaced id passed by its window"
+        );
+        let cur = LockTag(vec![LockToken::window(new, 900)]);
+        assert_eq!(t.check_tag(&cur, Now::same(100)), Ok(()));
+    }
+
+    /// ADR-91 I1: once the record that continues a replaced id is released,
+    /// a token naming the old id, inside its window, is refused (the
+    /// minter's table holds nothing of the lineage).
+    #[test]
+    fn xfile_i1_a_replaced_id_is_refused_once_the_continuing_record_is_released() {
+        let t = LockTables::default();
+        let old = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        let tag = LockTag(vec![LockToken::window(old, 900)]);
+        let new = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        assert!(t.forget(new).is_some());
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "the old id passed by its window after the continuing record was released"
+        );
+    }
+
     /// Review round 2, must-fix 2: a grant installed from a copy (a
     /// backup's mirror, a root's reinstated handoff copy) may be one its
     /// last sequencer ended, so it passes a token only inside its window

@@ -4267,6 +4267,39 @@ fn xfile_x2g_a_write_after_its_files_grant_was_dropped_here_is_not_sent() {
     assert!(xf_refused_lapsed(&out, rid), "{out:?}");
 }
 
+/// I1 (follow-up): the old id of a superseded grant has no record at the
+/// minter (a same-node re-grant replaced it, no ended-note). Once the
+/// continuing record is forgotten (released), a send under the old id,
+/// inside its window, must be refused (`LockLapsed`): the lineage no longer
+/// has a live record.
+#[test]
+fn xfile_i1_the_old_id_is_refused_once_the_continuing_record_is_gone() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    assert!(tag.0.iter().any(|t| t.grant == x.gy), "{tag:?}");
+    let (_rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    let fwd = fwd.expect("sent under gy");
+    let old = x.holder.meta.locks().get(x.gy).expect("node 1 has gy");
+    let gy2 = x.holder.meta.locks().grant(
+        1,
+        2,
+        8,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(9_000_000),
+        0,
+    );
+    x.holder.meta.locks().note_continues(&old, gy2);
+    assert!(x.holder.meta.locks().get(x.gy).is_none(), "gy has a record");
+    // The continuing record is released at the owner.
+    assert!(x.holder.meta.locks().forget(gy2).is_some());
+    let (outcome, passed) = xf_judge(&mut x, &fwd);
+    assert!(
+        !passed && outcome == MutateOutcome::LockLapsed,
+        "a send under the old id landed after the continuing record was released: \
+         passed {passed}, {outcome:?}"
+    );
+}
+
 /// M-2: every end of an own op that holds no lock (`register_mut`) ends its
 /// registration: the core's answer, its deadline (in doubt), and the orphan
 /// path (`end_hold`). A release of file 8 is held back by the registration
@@ -4396,21 +4429,15 @@ fn xfile_s3_the_guard_asks_only_the_owners_the_op_was_tagged_for() {
 
 /// I1 (review 9, the superseded id): the owner re-made file 8's record under
 /// a newer id that node 2 has learned, after the core sent the write under
-/// the old one. Two ways the owner can have ended the old id:
-/// - it ended it (rotation, release: `forget`): the old id is refused
-///   (`LockLapsed`), node 2 answers the client lapsed, the engine's reissue
-///   (`refresh_tag`: the windows differ by the id) names the newer id, and
-///   the op lands: no `EIO`, no conflict copy;
-/// - it replaced the record by a grant of the same node (`LockTables::grant`
-///   keeps no memory of the old id): the old id is judged by its window
-///   at the minter too, inside it the op lands under the old id, the
-///   holder and lineage unchanged (the record continues it, to a later
-///   end).
-///
-/// Green controls of the exemption the model counts
-/// (`left_under_superseded_id`).
+/// the old one. Whether the owner ended the old id (`forget`: rotation,
+/// release) or replaced the record by a grant of the same node
+/// (`LockTables::grant`, which notes the replaced id as ended), the old id
+/// is refused at the owner (`LockLapsed`), node 2 answers the client lapsed,
+/// the engine's reissue (`refresh_tag`: the windows differ by the id) names
+/// the newer id, and the op lands: no `EIO`, no conflict copy. Green control
+/// of the exemption the model counts (`left_under_superseded_id`).
 #[test]
-fn xfile_i1_a_superseded_first_send_is_refused_or_lands_within_its_window_and_the_reissue_lands() {
+fn xfile_i1_a_superseded_first_send_is_refused_and_its_reissue_lands() {
     for ended in [true, false] {
         let mut x = xf_setup(5, false);
         let tag = xf_fixed_tag(&x, 5, &[8]);
@@ -4434,14 +4461,6 @@ fn xfile_i1_a_superseded_first_send_is_refused_or_lands_within_its_window_and_th
         let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
         assert!(x.r.meta.locks().lineage(gy2).contains(&x.gy));
         let (outcome, passed) = xf_judge(&mut x, &fwd);
-        if !ended {
-            assert!(
-                passed,
-                "the old id was refused inside its window: {outcome:?}"
-            );
-            assert_ne!(outcome, MutateOutcome::LockLapsed);
-            continue;
-        }
         assert!(!passed, "an ended id passed node 1's token check");
         assert_eq!(outcome, MutateOutcome::LockLapsed);
         sync(&x.cell, &x.r);
