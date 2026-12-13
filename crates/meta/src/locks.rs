@@ -2222,6 +2222,8 @@ pub struct LockTables {
     no_settle: AtomicBool,
     /// Tests only: [`LockTables::set_settle_at_release_for_tests`].
     no_settle_at_release: AtomicBool,
+    /// Tests only: [`LockTables::set_file_token_guard_for_tests`].
+    no_file_token_guard: AtomicBool,
     /// Tests only: [`LockTables::set_gap_hook_for_tests`].
     #[cfg(any(test, feature = "test-util"))]
     gap_hook: Mutex<Option<GapHook>>,
@@ -3322,6 +3324,13 @@ impl LockTables {
         !self.no_settle_at_release.load(Ordering::Relaxed)
     }
 
+    /// Tests only (the lock model's switch to the tags before ADR-91):
+    /// `false` turns [`Self::register_op`]'s file token guard (R2) off.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_file_token_guard_for_tests(&self, on: bool) {
+        self.no_file_token_guard.store(!on, Ordering::Relaxed);
+    }
+
     /// Tests only: `hook(tables, point)` runs, on the calling thread and with no
     /// table lock held, at the points where a two-step sequence of the core
     /// has a gap another writer can use — after [`Self::get`] and
@@ -3415,7 +3424,7 @@ impl LockTables {
         tag: &LockTag,
     ) -> Result<(), OwnerFenced> {
         let mut g = self.lock();
-        if !tag.is_empty() {
+        if !tag.is_empty() && !self.no_file_token_guard.load(Ordering::Relaxed) {
             if let Err(e) = g.file_token_guard(mutates, tag) {
                 g.stats.file_token_refusals += 1;
                 return Err(e);

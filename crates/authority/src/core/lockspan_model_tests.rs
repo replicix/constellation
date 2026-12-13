@@ -1,19 +1,37 @@
-//! ADR-86: a seeded random model test of the lock doubt hold and rotation at
-//! the lock-module level. Node 2 (a real core and lock table, with the lock
+//! ADR-86, ADR-91: a seeded random model test of the lock doubt hold and
+//! rotation, and of an own op's release hold and file token, at the
+//! lock-module level. Node 2 (a real core and lock table, with the lock
 //! lane) holds grants on files 7 and 8 minted by the owner: node 1 (the
 //! root: a real core and lock table), or node 3 after a takeover (a real
 //! core that installed a non-final mirror of node 1's table, taken some
 //! steps earlier). Between them a message queue drops, duplicates and
 //! reorders the lock traffic (renewals and their answers, the lane's
 //! renewals, requests and grants, recalls, releases); a renewal can also fail
-//! at the transport. Forwarded writes are never delivered, so they end in
-//! doubt and their grants are rotated. Random steps: tagged writes by lock
-//! owners 5 and 6 (sometimes given up at once, as an interrupt does), local
-//! locks and unlocks (co-holders on other ranges), node 2 asking for a grant
-//! (shared or exclusive: upgrades), node 4 asking for one (a real recall),
-//! recalls by the owner, releases with their flush, time (rarely past the
-//! late-renewal aging), the lane, a takeover, and in-process restarts of
-//! node 2's core. After every step:
+//! at the transport. Forwarded writes are delivered to the owner, which
+//! judges and executes them and answers (`LOCKSPAN_MODEL_DELIVER_PCT` of
+//! them, default 30; the others end in doubt and their grants are rotated);
+//! an op mutating inode 10 is judged as well by node 3's table as a delegate
+//! executor that judges by the window (no records), its wall clock skewed
+//! within half the margin and its receipt stamped at the delivery.
+//!
+//! Random steps: writes by lock owners 5 and 6 (`setattr` of 7, 8 or 10, a
+//! rename of 7's name over 8's or back, or over 10's, a link of 7 or 8: the
+//! names exist at node 2 only, so they stay; sometimes given up at
+//! once, as an interrupt does; the submit sometimes still on its way to the
+//! core while other steps run, until the clock moves), an engine scope per write (open until the op's answer, a give-up
+//! ends it at once; a `LockLapsed` answer is reissued as the engine's ADR-89
+//! wait does, M3), buffered writes stamped with the grant held on their file
+//! and flushed later behind the engine's fence (`take_discard`, then the
+//! commit under the stamped grant: ADR-91 M2-A modelled, not the engine's
+//! code), local locks and unlocks (co-holders on other ranges, local
+//! downgrades), node 2 asking for a grant (shared or exclusive: upgrades),
+//! node 4 asking for one (a real recall), recalls by the owner, releases
+//! with their flush, time (rarely past the late-renewal aging), the lane, a
+//! takeover, in-process restarts of node 2's core and full restarts of node
+//! 2 (the table cleared: its grants and locks dropped, its scopes gone),
+//! both leaving the ops in flight queued for replay now and then, and a
+//! file's grant outwaited at the owner while a write of it is queued, with
+//! no local lock on it. After every step:
 //!
 //! - I1: no write leaves node 2 (its first send) under an id of a grant it
 //!   holds (any id of its lineage) that the owner does not have live (a
@@ -29,22 +47,91 @@
 //!   registered for it, and (c) the owner grants another node (4) no lock
 //!   on such an inode (except under an id a renewal kept live after a
 //!   transit longer than the attempts: ADR-49's accepted residual, counted);
+//! - I5′ (ADR-91 R2): every execution that passes a token check (node 1 or
+//!   node 3's delegate) has, for each inode its op mutates that the writer
+//!   held a lock on at the scope's first sight of it (a flush: the grant
+//!   its data was written under), that grant's lineage live in the minter's
+//!   record, in a mode covering the lock, at that instant;
+//! - I6 (ADR-91 R1): no `LockReleased{F}` and no `drop_unreleased(F)` is
+//!   decided while an own op mutating F is counted in a scope, pinned (its
+//!   scope ended in doubt while the core did not have it, until its token's
+//!   window ends, its doubt is resolved or the core has it), registered in
+//!   the core, or an unresolved own replay (a drop after the replay's token
+//!   window is R1(d)'s);
+//! - I7: the core's file token guard never refuses a tag the fixed builder
+//!   has just built (default mode only: a guard that refuses every holder's
+//!   write keeps I5′ vacuous);
 //! - I3: once the queue stops dropping messages and no new op comes, every
-//!   held write leaves, every rotation and confirmation ends, every release
-//!   ends, no recalled idle grant stays held and no gate is left, within a
+//!   held write leaves, every op ends by its answer and its scope with it,
+//!   every rotation and confirmation ends, every release ends, no recalled
+//!   idle grant stays held, no gate and no registration is left, within a
 //!   bound.
 //!
 //! Seeds: `LOCKSPAN_MODEL_SEEDS` (default 20), first `LOCKSPAN_MODEL_START`,
 //! `LOCKSPAN_MODEL_STEPS` (default 600). `LOCKSPAN_MODEL_I4_ONLY=1` checks I4
 //! alone (the run that shows it failing without ADR-86).
+//! `LOCKSPAN_MODEL_FILE_TOKENS=0`: tags per minter only (`owner_tag`, the
+//! engine before ADR-91; also runs on that tree) and the core's guard off
+//! (`LOCKSPAN_MODEL_GUARD` overrides: `1` keeps it on); I5′ fails then.
+//! `LOCKSPAN_MODEL_REPORT=1`: count the invariants' hits per seed and pass
+//! (a seed stops at its first I1-I4 or I7 hit; I5′ and I6 hits are counted
+//! and the seed goes on).
+//!
+//! Approximations: a full restart drops node 2's grants, local locks and
+//! scope counts in place (the table object stays: its memory of ended
+//! grants and doubts too); a replay is queued by the model for an op the
+//! core has at a restart (the queue a deposition leaves), not by the core;
+//! node 3's delegate is judged at the delivery to node 1, not routed to.
 
 use super::lockspan::fire_all;
 use super::*;
 use crate::lane::{LaneAction, LaneEvent, LaneFacts, LockLaneView, RenewLane};
 use constellation_meta::locks::{
-    Grant, GrantId, HeldGrant, LocalLock, LocalOutcome, LockMode, LockTag,
+    Grant, GrantId, HeldGrant, LocalLock, LocalOutcome, LockMode, LockTag, LockToken,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// ADR-91's engine-side counts, the core's file token guard and the file
+/// tokens (`LockTables`), in one place: the run on the tree before ADR-91
+/// (`LOCKSPAN_MODEL_FILE_TOKENS=0`) swaps this module for one that does
+/// nothing (no counts, no tokens, no guard).
+mod adr91 {
+    use crate::ids::Now;
+    use constellation_meta::locks::{LockTables, LockToken, OwnerFenced};
+    use constellation_meta::Rid;
+
+    pub(super) fn ino_begin(t: &LockTables, inos: &[u64]) -> Vec<u64> {
+        t.ino_begin(inos)
+    }
+
+    pub(super) fn ino_end(
+        t: &LockTables,
+        inos: &[u64],
+        in_doubt: bool,
+        rid: Option<Rid>,
+        until_h: Option<i64>,
+        now: Now,
+    ) {
+        t.ino_end(inos, in_doubt, rid, until_h, now);
+    }
+
+    pub(super) fn file_tokens(
+        t: &LockTables,
+        owner: u64,
+        inos: &[u64],
+        now: Now,
+    ) -> Result<Vec<(u64, LockToken)>, OwnerFenced> {
+        t.file_tokens(&[owner], inos, now, 2)
+    }
+
+    pub(super) fn guard_refusals(t: &LockTables) -> u64 {
+        t.stats().file_token_refusals
+    }
+
+    pub(super) fn set_guard(t: &LockTables, on: bool) {
+        t.set_file_token_guard_for_tests(on);
+    }
+}
 
 /// The owner's lease lasts the whole run (the model has no bucket to renew
 /// it in; a takeover is modelled on its own).
@@ -61,11 +148,15 @@ fn hold_long(h: &mut Harness) {
 /// settle that outruns the timed hold, as ADR-77 holds and C7b claims can:
 /// the case ADR-86's level hold covers). Unset: the core's own bound.
 fn short_hold(r: &Harness) {
-    if let Ok(v) = std::env::var("LOCKSPAN_MODEL_DOUBT_HOLD_MS") {
-        if let Ok(ms) = v.parse::<i64>() {
-            r.meta.locks().set_doubt_hold_ms(ms);
-        }
+    if let Some(ms) = hold_override() {
+        r.meta.locks().set_doubt_hold_ms(ms);
     }
+}
+
+fn hold_override() -> Option<i64> {
+    std::env::var("LOCKSPAN_MODEL_DOUBT_HOLD_MS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
 }
 
 struct Rng(u64);
@@ -134,6 +225,68 @@ struct Doubted {
     inos: Vec<u64>,
 }
 
+/// An own op (by rid): what it mutates and, for I5′, the grants the
+/// writer's locks were under at the scope's first sight of each inode.
+#[derive(Clone)]
+struct OpInfo {
+    op: MutateOp,
+    inos: Vec<u64>,
+    /// `(inode, grant, the mode the lock needs, node 2's turn on the inode)`.
+    captured: Vec<(u64, GrantId, LockMode, u64)>,
+    /// The tag it was submitted with.
+    tag: LockTag,
+}
+
+/// What an engine scope is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A caller's write (it waits for the answer: given-up ones end at once).
+    Write,
+    /// A recalled grant's flush (`fixed_tag_scope`): `LockFlushed` follows
+    /// its answer.
+    ReleaseFlush { ino: u64, grant: GrantId },
+    /// A buffered write's flush (`flush_inode`, M2-A).
+    DataFlush,
+}
+
+/// An engine scope that is open (one per op; keyed by its current rid).
+struct Scope {
+    kind: Kind,
+    owner: Option<u64>,
+    /// The tag captured at its first sight (counted in flight).
+    tag: LockTag,
+    /// The tag its last mutation was sent with.
+    sent: LockTag,
+    /// The inodes the table counted (`ino_begin`) and the model's own count
+    /// (the same rule: not while the file's release is under way with no
+    /// local lock on it, S10).
+    counted: Vec<u64>,
+    mcounted: Vec<u64>,
+    /// M3: the lineage captured per inode (`None`: no lock of the writer).
+    files: BTreeMap<u64, Option<GrantId>>,
+}
+
+/// R1(b) as the model keeps it: a scope that ended in doubt while the core
+/// did not have its op holds its inodes until its token's window ends
+/// (`until_h`, honour clock), its doubt is resolved, or the core has it.
+struct Pin {
+    rid: Rid,
+    inos: Vec<u64>,
+    until_h: i64,
+    grants: Vec<GrantId>,
+}
+
+/// Data written to the page cache and not flushed: the grant held on the
+/// file when it was written (`WriteState.under`), and the mode its writer's
+/// lock needs.
+#[derive(Clone, Copy)]
+struct Dirty {
+    under: Option<GrantId>,
+    need: LockMode,
+    /// Node 2's turn on the file when `under` was stamped.
+    turn: u64,
+}
+
 struct World {
     rng: Rng,
     /// The owner (node 1, or node 3 after a takeover) and its id.
@@ -143,6 +296,9 @@ struct World {
     epoch: u64,
     r: Harness,
     cell: Cell,
+    /// Node 3's delegate executor: a table with no records (it judges every
+    /// token by its window).
+    delegate: constellation_meta::Meta,
     queue: Vec<Msg>,
     /// Dropping, duplicating and failing messages (off in the quiet phase).
     lossy: bool,
@@ -152,13 +308,21 @@ struct World {
     steps: u64,
     seed: u64,
     i4_only: bool,
+    /// `LOCKSPAN_MODEL_I1_STRICT=1`: no exemption for a superseded id.
+    i1_strict: bool,
+    /// Per own op registered in the core, the inodes it counted toward the
+    /// release hold when the core got it (S-1: not while the file's release
+    /// was under way with no local lock left on it).
+    reg_counted: BTreeMap<Rid, BTreeSet<u64>>,
+    /// ADR-91 R2 on: the fixed tag builder (`LOCKSPAN_MODEL_FILE_TOKENS`).
+    file_tokens: bool,
+    deliver_pct: u64,
+    report: bool,
     /// The last steps, for a failure's message (`LOCKSPAN_MODEL_TRACE`
     /// of them, default 150).
     trace: std::collections::VecDeque<String>,
     trace_len: usize,
-    /// The engine's release flushes: the flush commit's rid, its file and
-    /// grant; reported done (`LockFlushed`) once the commit has left.
-    flushes: BTreeMap<Rid, (u64, GrantId)>,
+    /// Releases whose flush answered, to report (`LockFlushed`).
     flushed: Vec<(u64, GrantId)>,
     /// The ids each own write left under (all attempts).
     left: BTreeMap<Rid, BTreeSet<GrantId>>,
@@ -170,10 +334,6 @@ struct World {
     lost_in_takeover: BTreeSet<GrantId>,
     lane: RenewLane,
     lane_reqs: BTreeSet<u64>,
-    /// Writes whose caller still waits (not given up), by owner: the
-    /// owner's unlock waits for them, as the engine's does (its writes are
-    /// flushed first).
-    waiting: BTreeMap<Rid, u64>,
     /// Node 4's lock requests (their inodes), for I4 (c).
     node4_reqs: BTreeMap<OpId, u64>,
     /// Grant ids the owner answered node 2 with that reached it within
@@ -191,14 +351,54 @@ struct World {
     /// attempts (ADR-49's accepted transit residual: I4 does not hold for
     /// a doubted op's copies under them).
     revived: BTreeSet<GrantId>,
+    /// Every own op, by rid.
+    ops: BTreeMap<Rid, OpInfo>,
+    /// The open engine scopes, by their op's current rid.
+    scopes: BTreeMap<Rid, Scope>,
+    /// Submits on their way to the core (lost at its restart).
+    submits: Vec<(Rid, MutateOp, LockTag)>,
+    pins: Vec<Pin>,
+    dirty: BTreeMap<u64, Dirty>,
+    /// The rids queued for replay (their sends are copies: not I1's).
+    replays: BTreeSet<Rid>,
+    /// Per op, whether its copies reach the owner (decided at its first
+    /// send, `LOCKSPAN_MODEL_DELIVER_PCT`; the others end in doubt).
+    deliverable: BTreeMap<Rid, bool>,
+    /// Every id seen in one lineage at node 2, by id.
+    lin: BTreeMap<GrantId, BTreeSet<GrantId>>,
+    /// Node 2's turns per file: a new one each time it stops holding a
+    /// grant on it (released, dropped, lapsed, a full restart), and the
+    /// grant it held last.
+    turn: BTreeMap<u64, u64>,
+    had: BTreeMap<u64, GrantId>,
     /// Faults exercised (reported).
     faults: BTreeMap<&'static str, u64>,
+    /// Invariant hits (`LOCKSPAN_MODEL_REPORT=1`), and a first message each.
+    hits: BTreeMap<&'static str, u64>,
+    first_hit: BTreeMap<&'static str, String>,
 }
 
 impl World {
     fn new(seed: u64) -> World {
         let (mut holder, mut r) = pair();
         hold_long(&mut holder);
+        // Names for files 7, 8 and 10 at node 2 (its replica as the log
+        // left it): a rename over one of them mutates both inodes.
+        for ino in [7u64, 8, 10] {
+            constellation_meta::mutate::execute(
+                &r.meta,
+                &MutateOp::Create {
+                    parent: ROOT_INO,
+                    name: format!("f{ino}"),
+                    ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+                None,
+            )
+            .expect("a name for the file");
+        }
         holder
             .core
             .locks_start(holder.clk(), &holder.meta, &mut Vec::new());
@@ -240,6 +440,17 @@ impl World {
         }
         let lane = RenewLane::new(i64::MAX / 4);
         short_hold(&r);
+        let file_tokens = env_u64("LOCKSPAN_MODEL_FILE_TOKENS", 1) != 0;
+        let guard = env_u64("LOCKSPAN_MODEL_GUARD", u64::from(file_tokens)) != 0;
+        adr91::set_guard(r.meta.locks(), guard);
+        // (The multi-inode ops mutate both their files: the model is not
+        // vacuous for them.)
+        let keys = super::client::conflict_keys(&rename(7, 8), &r.meta).inos;
+        let keys10 = super::client::conflict_keys(&rename(8, 10), &r.meta).inos;
+        assert!(
+            keys.contains(&7) && keys.contains(&8) && keys10.contains(&8) && keys10.contains(&10),
+            "a rename across 7 and 8 mutates {keys:?}, of 8 over 10 {keys10:?}"
+        );
         World {
             rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             holder,
@@ -248,6 +459,7 @@ impl World {
             epoch: 1,
             r,
             cell,
+            delegate: constellation_meta::Meta::open_in_memory().expect("node 3's table"),
             queue: Vec::new(),
             lossy: true,
             registered: BTreeMap::new(),
@@ -255,9 +467,13 @@ impl World {
             steps: 0,
             seed,
             i4_only: std::env::var("LOCKSPAN_MODEL_I4_ONLY").is_ok_and(|v| v == "1"),
+            i1_strict: env_u64("LOCKSPAN_MODEL_I1_STRICT", 0) != 0,
+            reg_counted: BTreeMap::new(),
+            file_tokens,
+            deliver_pct: env_u64("LOCKSPAN_MODEL_DELIVER_PCT", 30),
+            report: env_u64("LOCKSPAN_MODEL_REPORT", 0) != 0,
             trace: std::collections::VecDeque::new(),
             trace_len: usize::try_from(env_u64("LOCKSPAN_MODEL_TRACE", 150)).unwrap_or(150),
-            flushes: BTreeMap::new(),
             flushed: Vec::new(),
             left: BTreeMap::new(),
             copies: BTreeMap::new(),
@@ -266,18 +482,58 @@ impl World {
             lost_in_takeover: BTreeSet::new(),
             lane,
             lane_reqs: BTreeSet::new(),
-            waiting: BTreeMap::new(),
             node4_reqs: BTreeMap::new(),
             granted_seen: BTreeSet::new(),
             req_sent: BTreeMap::new(),
             rotated_at_owner: BTreeSet::new(),
             revived: BTreeSet::new(),
+            ops: BTreeMap::new(),
+            scopes: BTreeMap::new(),
+            submits: Vec::new(),
+            pins: Vec::new(),
+            dirty: BTreeMap::new(),
+            replays: BTreeSet::new(),
+            deliverable: BTreeMap::new(),
+            lin: BTreeMap::new(),
+            turn: BTreeMap::new(),
+            had: BTreeMap::new(),
             faults: BTreeMap::new(),
+            hits: BTreeMap::new(),
+            first_hit: BTreeMap::new(),
         }
     }
 
     fn fault(&mut self, what: &'static str) {
         *self.faults.entry(what).or_insert(0) += 1;
+    }
+
+    /// An invariant failed: a panic, or (`LOCKSPAN_MODEL_REPORT=1`) a
+    /// counted hit and the seed goes on.
+    fn hit(&mut self, inv: &'static str, what: String) {
+        if self.report {
+            *self.hits.entry(inv).or_insert(0) += 1;
+            self.first_hit
+                .entry(inv)
+                .or_insert_with(|| format!("seed {} step {}: {what}", self.seed, self.steps));
+            return;
+        }
+        panic!(
+            "seed {} step {}: {inv}: {what}\n{}",
+            self.seed,
+            self.steps,
+            self.dump()
+        );
+    }
+
+    /// A rid of node 2's current core.
+    fn rid(&mut self) -> Rid {
+        let rid = Rid {
+            node: 2,
+            incarnation: self.r.core.config().incarnation,
+            seq: self.next_seq,
+        };
+        self.next_seq += 1;
+        rid
     }
 
     /// Whether `id` is live at the owner: a record, not past its window.
@@ -289,9 +545,251 @@ impl World {
             .is_some_and(|g| g.until > self.holder.clk().wait)
     }
 
+    /// Every lineage of a grant held at node 2, merged into what was seen.
+    fn note_lineage(&mut self) {
+        for (_, h) in self.r.meta.locks().held_all() {
+            let mut set: BTreeSet<GrantId> =
+                self.r.meta.locks().lineage(h.id).into_iter().collect();
+            set.insert(h.id);
+            let known: Vec<GrantId> = set.iter().copied().collect();
+            for id in &known {
+                if let Some(s) = self.lin.get(id) {
+                    set.extend(s.iter().copied());
+                }
+            }
+            for id in &set {
+                self.lin.insert(*id, set.clone());
+            }
+        }
+    }
+
+    /// A new turn on each file node 2 stopped holding a grant on.
+    fn note_turns(&mut self) {
+        for ino in [7u64, 8] {
+            let now = self.r.meta.locks().held(ino).map(|h| h.id);
+            if self.had.contains_key(&ino) && now.is_none() {
+                *self.turn.entry(ino).or_insert(0) += 1;
+            }
+            match now {
+                Some(id) => self.had.insert(ino, id),
+                None => self.had.remove(&ino),
+            };
+        }
+    }
+
+    fn turn_of(&self, ino: u64) -> u64 {
+        self.turn.get(&ino).copied().unwrap_or(0)
+    }
+
+    fn lineage_of(&self, id: GrantId) -> BTreeSet<GrantId> {
+        self.lin
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([id]))
+    }
+
+    /// Node 2's core handles `ev` (the clock synced first); I6 is checked
+    /// on the releases and the drops it decided.
+    fn rstep(&mut self, ev: Event) -> Vec<Action> {
+        sync(&self.cell, &self.r);
+        self.observe(|r| r.step(ev))
+    }
+
+    /// Node 2's due timers fire.
+    fn rfire(&mut self) -> Vec<Action> {
+        sync(&self.cell, &self.r);
+        self.observe(fire_all)
+    }
+
+    /// I6 over what node 2's core did in `f`: each `LockReleased` it sent
+    /// for a grant it held, and each grant it gave up unreleased (`drop_unreleased`: the doubt
+    /// lapses counter moved and a grant honoured before is gone).
+    fn observe(&mut self, f: impl FnOnce(&mut Harness) -> Vec<Action>) -> Vec<Action> {
+        let before = self.r.meta.locks().held_all();
+        let now0 = self.r.clk().honour;
+        let lapses = self.r.core.stats.lock_doubt_lapses;
+        let out = f(&mut self.r);
+        self.note_turns();
+        let released: Vec<u64> = sends(&out)
+            .into_iter()
+            .filter_map(|(_, m)| match m {
+                PeerMsg::LockReleased { ino, .. } => Some(*ino),
+                _ => None,
+            })
+            .collect();
+        for ino in &released {
+            // (R1 is about a grant held here: a recall of an id this node
+            // never held is answered released, `on_lock_recall`.)
+            if before.iter().any(|(i, _)| i == ino) {
+                self.check_i6(*ino, true);
+            } else {
+                self.fault("released_unheld");
+            }
+        }
+        if self.r.core.stats.lock_doubt_lapses > lapses {
+            for (ino, h) in before {
+                if h.until > now0 && self.r.meta.locks().held(ino).is_none() {
+                    if released.contains(&ino) {
+                        continue;
+                    }
+                    self.fault("drop_unreleased");
+                    self.check_i6(ino, false);
+                }
+            }
+        }
+        out
+    }
+
+    /// I6 for a release (`released`) or an unreleased drop of the grant on
+    /// `ino`, decided now.
+    fn check_i6(&mut self, ino: u64, released: bool) {
+        if self.i4_only {
+            return;
+        }
+        let what = if released {
+            "LockReleased"
+        } else {
+            "drop_unreleased"
+        };
+        let mut why: Vec<String> = Vec::new();
+        for (rid, sc) in &self.scopes {
+            if sc.mcounted.contains(&ino) {
+                why.push(format!("{rid:?} counted in its scope"));
+            }
+        }
+        let active: Vec<Rid> = self
+            .pins
+            .iter()
+            .filter(|p| p.inos.contains(&ino) && self.pin_active(p))
+            .map(|p| p.rid)
+            .collect();
+        for rid in active {
+            why.push(format!("{rid:?} pinned"));
+        }
+        // (Client ops: a replay the core runs is R1(d)'s, below.)
+        let mut core: Vec<Rid> = self
+            .r
+            .core
+            .clients
+            .iter()
+            .filter(|(_, c)| c.origin == crate::core::client::Origin::Client)
+            .map(|(rid, _)| *rid)
+            .collect();
+        core.extend(self.r.core.lk.rotation_deferred.iter().map(|d| d.rid));
+        for rid in core {
+            // (S-1: an op that came when the file's release was under way
+            // with no local lock left on it is registered, not counted.)
+            let counted = self.reg_counted.get(&rid).is_some_and(|c| c.contains(&ino));
+            if counted && self.ops.get(&rid).is_some_and(|o| o.inos.contains(&ino)) {
+                why.push(format!("{rid:?} registered in the core"));
+            }
+        }
+        let now_h = self.r.clk().honour.0;
+        for q in self.r.meta.pending_replays().unwrap_or_default() {
+            if q.refused.is_some() || q.foreign || q.is_await_retry() || q.rid.node != 2 {
+                continue;
+            }
+            if !super::client::conflict_keys(&q.op, &self.r.meta)
+                .inos
+                .contains(&ino)
+            {
+                continue;
+            }
+            let window = q.lock_tag.0.iter().map(|t| t.until_h).max();
+            if released || window.is_some_and(|w| w > now_h) {
+                why.push(format!(
+                    "{:?} an unresolved own replay (window {window:?})",
+                    q.rid
+                ));
+            }
+        }
+        if !why.is_empty() {
+            self.hit("I6", format!("{what} of {ino} while {}", why.join(", ")));
+        }
+    }
+
+    /// Whether the model's R1(b) pin `p` holds now.
+    fn pin_active(&self, p: &Pin) -> bool {
+        let locks = self.r.meta.locks();
+        self.r.clk().honour.0 < p.until_h
+            && (p.grants.is_empty()
+                || p.grants.iter().any(|g| {
+                    locks
+                        .doubt_of(*g)
+                        .is_some_and(|(anon, rids)| anon || rids.contains(&p.rid))
+                }))
+    }
+
+    /// I5′ for `rid` passing a token check at `at` now (the owner's
+    /// records read on its wait clock).
+    fn check_i5(&mut self, rid: Rid, at: &'static str, tag: &LockTag) {
+        if self.i4_only {
+            return;
+        }
+        let Some(op) = self.ops.get(&rid).cloned() else {
+            return;
+        };
+        self.note_lineage();
+        self.note_turns();
+        let wait = self.holder.clk().wait;
+        for (ino, g0, need, turn) in op.captured {
+            let lineage = self.lineage_of(g0);
+            if lineage.iter().any(|id| self.lost_in_takeover.contains(id)) {
+                self.fault("i5_exempt_takeover");
+                continue;
+            }
+            // (The lineage as node 2 learned it, or as the minter keeps it:
+            // a record re-made over the captured id that node 2 has not
+            // learned yet is its lineage too.)
+            let live = {
+                let locks = self.holder.meta.locks();
+                locks.grants_snapshot().into_iter().any(|g| {
+                    g.ino == ino
+                        && g.until > wait
+                        && g.mode.covers(need)
+                        && (lineage.contains(&g.id) || locks.lineage(g.id).contains(&g0))
+                })
+            };
+            // The same turn of node 2 on the file, under an id the owner
+            // re-made the record with outside the lineage (a duplicate
+            // request's answer, a new owner's grant after a takeover): node
+            // 2 held the file throughout, so no other holder came between.
+            let same_turn = !live && turn == self.turn_of(ino) && {
+                let locks = self.holder.meta.locks();
+                locks
+                    .grants_snapshot()
+                    .into_iter()
+                    .any(|g| g.ino == ino && g.node == 2 && g.until > wait && g.mode.covers(need))
+            };
+            if same_turn {
+                self.fault("i5_same_turn_regrant");
+                continue;
+            }
+            if !live {
+                let record: Vec<Grant> = self
+                    .holder
+                    .meta
+                    .locks()
+                    .grants_snapshot()
+                    .into_iter()
+                    .filter(|g| g.ino == ino)
+                    .collect();
+                self.hit(
+                    "I5'",
+                    format!(
+                        "{rid:?} ({:?}) passed {at}'s token check (tag {tag:?}) with {ino}'s grant \
+                         {g0:?} (lineage {lineage:?}, {need:?}) not live at the owner: {record:?}",
+                        op.op
+                    ),
+                );
+            }
+        }
+    }
+
     /// Node 2's actions: its sends join the queue (forwarded writes are
-    /// checked, I1 and I4, and never delivered: they end in doubt); an
-    /// in-doubt answer records the op (I4).
+    /// checked, I1 and I4, and some of them delivered: the others end in
+    /// doubt); an in-doubt answer records the op (I4); an answer ends its
+    /// scope (or reissues it).
     fn take_r(&mut self, out: Vec<Action>) {
         let flushes: Vec<(u64, GrantId)> = out
             .iter()
@@ -304,17 +802,15 @@ impl World {
         // is recorded before a write the same step lets go after it, a gated
         // one behind it, and after one it sent before.)
         let mut failed = Vec::new();
+        let mut answered = Vec::new();
         for (_, m) in sends(&out) {
             if let PeerMsg::LockRequest { req, sent, ino, .. } = m {
                 self.req_sent.insert(*req, (*sent, *ino));
             }
         }
         for a in &out {
-            // A flush answered without leaving (refused here) is done too.
-            if let Action::Reply { rid, .. } = a {
-                if let Some(f) = self.flushes.remove(rid) {
-                    self.flushed.push(f);
-                }
+            if let Action::Reply { rid, reply, .. } = a {
+                answered.push((*rid, reply.clone()));
             }
             if let Action::Reply {
                 rid,
@@ -343,61 +839,79 @@ impl World {
                 continue;
             };
             let to = *to;
+            if let PeerMsg::MutateRequest {
+                rid, tag, settle, ..
+            } = m
             {
-                if let PeerMsg::MutateRequest {
-                    rid, tag, settle, ..
-                } = m
-                {
-                    if !*settle {
-                        self.check_left(*rid, tag);
-                        self.left
-                            .entry(*rid)
-                            .or_default()
-                            .extend(tag.0.iter().map(|t| t.grant));
-                        self.copies.entry(*rid).or_default().push(tag.clone());
-                    }
-                    if !*settle {
-                        self.note(format!("leaves {rid:?} tag {tag:?}"));
-                    }
-                    if let Some(f) = self.flushes.remove(rid) {
-                        self.flushed.push(f);
-                    }
-                    continue;
+                // (A replay from the queue, the model's or one the core
+                // stranded itself: its tokens were persisted, no receipt.)
+                if tag.0.iter().any(|t| t.recv.is_none()) {
+                    self.replays.insert(*rid);
                 }
-                if to != self.owner {
-                    // A node gone (the root after a takeover): a request fails
-                    // at the transport.
-                    if let PeerMsg::LockRenew { req, .. } | PeerMsg::LockRequest { req, .. } = m {
-                        failed.push((*req, to));
-                    }
-                    continue;
+                if !*settle && !self.replays.contains(rid) {
+                    self.check_left(*rid, tag);
+                    self.left
+                        .entry(*rid)
+                        .or_default()
+                        .extend(tag.0.iter().map(|t| t.grant));
+                    self.copies.entry(*rid).or_default().push(tag.clone());
                 }
-                if self.lossy {
-                    if let PeerMsg::LockRenew { req, .. } = m {
-                        if self.rng.chance(5) {
-                            // The connection broke under the renewal.
-                            self.fault("renew_failed");
-                            failed.push((*req, to));
-                            continue;
-                        }
-                    }
+                if self.replays.contains(rid) {
+                    self.fault("replay_sent");
                 }
-                self.note(format!("send to {to} {m:?}"));
-                self.queue.push(Msg {
-                    at: self.r.clk().wait.0,
-                    to,
-                    from: 2,
-                    msg: m.clone(),
-                });
+                self.note(format!("leaves {rid:?} settle {settle} tag {tag:?}"));
+                let pct = self.deliver_pct;
+                let deliver = *self
+                    .deliverable
+                    .entry(*rid)
+                    .or_insert_with(|| self.rng.chance(pct));
+                // (Quiet: every copy arrives. A replay's copies arrive: the
+                // drain retries one until it is answered, the rest behind it.)
+                if to == self.owner && (deliver || !self.lossy || self.replays.contains(rid)) {
+                    self.queue.push(Msg {
+                        at: self.r.clk().wait.0,
+                        to,
+                        from: 2,
+                        msg: m.clone(),
+                    });
+                }
+                continue;
             }
+            if to != self.owner {
+                // A node gone (the root after a takeover): a request fails
+                // at the transport.
+                if let PeerMsg::LockRenew { req, .. } | PeerMsg::LockRequest { req, .. } = m {
+                    failed.push((*req, to));
+                }
+                continue;
+            }
+            if self.lossy {
+                if let PeerMsg::LockRenew { req, .. } = m {
+                    if self.rng.chance(5) {
+                        // The connection broke under the renewal.
+                        self.fault("renew_failed");
+                        failed.push((*req, to));
+                        continue;
+                    }
+                }
+            }
+            self.note(format!("send to {to} {m:?}"));
+            self.queue.push(Msg {
+                at: self.r.clk().wait.0,
+                to,
+                from: 2,
+                msg: m.clone(),
+            });
+        }
+        for (rid, reply) in answered {
+            self.answered(rid, reply);
         }
         for (ino, grant) in flushes {
             self.flush(ino, grant);
         }
         for (req, to) in failed {
             self.note(format!("failed {req:?} to {to}"));
-            sync(&self.cell, &self.r);
-            let out = self.r.step(Event::PeerFailed {
+            let out = self.rstep(Event::PeerFailed {
                 req,
                 to,
                 outage: true,
@@ -412,13 +926,143 @@ impl World {
             .collect();
         for op in gets {
             let body = lease_of(self.owner, self.epoch, self.r.now.0 + 1_000_000_000);
-            sync(&self.cell, &self.r);
-            let out = self.r.step(Event::S3 {
+            let out = self.rstep(Event::S3 {
                 op,
                 result: S3Result::LeaseGet(Ok(Some((body, tag())))),
             });
             self.take_r(out);
         }
+    }
+
+    /// The answer to `rid` reached its caller: its scope ends, or (a
+    /// `LockLapsed` answer to a waiting write) the engine's ADR-89 wait
+    /// sends it again under a fresh rid and token.
+    fn answered(&mut self, rid: Rid, reply: ClientReply) {
+        let Some(sc) = self.scopes.get(&rid) else {
+            return;
+        };
+        let lapsed = matches!(reply, ClientReply::Outcome(MutateOutcome::LockLapsed));
+        if lapsed && sc.kind == Kind::Write && self.reissue(rid) {
+            return;
+        }
+        let in_doubt = matches!(reply, ClientReply::InDoubt);
+        if lapsed {
+            self.fault("lock_lapsed");
+        }
+        self.close_scope(rid, in_doubt);
+    }
+
+    /// The engine's reissue (`reissue_look`): with file tokens, refused
+    /// when a captured file's held grant is of another lineage now (M3);
+    /// sent again when the refreshed tag moved on and is honoured.
+    fn reissue(&mut self, rid: Rid) -> bool {
+        let Some(sc) = self.scopes.get(&rid) else {
+            return false;
+        };
+        sync(&self.cell, &self.r);
+        let now = self.r.clk();
+        let locks = self.r.meta.locks();
+        if self.file_tokens {
+            let moved = sc.files.iter().any(|(ino, captured)| {
+                captured.is_some_and(|g| {
+                    locks
+                        .held(*ino)
+                        .is_none_or(|h| !locks.lineage(h.id).contains(&g))
+                })
+            });
+            if moved {
+                self.fault("reissue_refused_moved");
+                return false;
+            }
+        }
+        let fresh = locks.refresh_tag(&sc.sent, now);
+        if fresh.windows() == sc.sent.windows() || !locks.tag_honoured(&fresh, now) {
+            return false;
+        }
+        self.fault("reissue");
+        let mut sc = self.scopes.remove(&rid).expect("looked up above");
+        let new = self.rid();
+        let mut info = self.ops.get(&rid).cloned().expect("an own op");
+        info.tag = fresh.clone();
+        self.ops.insert(new, info.clone());
+        sc.sent = fresh.clone();
+        self.scopes.insert(new, sc);
+        self.note(format!("reissue {rid:?} as {new:?} tag {fresh:?}"));
+        let refusals = adr91::guard_refusals(self.r.meta.locks());
+        let out = self.rstep(Event::Submit {
+            policy: Policy::Client,
+            rid: new,
+            op: info.op,
+            tag: fresh,
+        });
+        // (A reissue whose file was re-locked meanwhile is the guard's to
+        // refuse; the engine's look above refuses it first.)
+        if self.file_tokens && adr91::guard_refusals(self.r.meta.locks()) > refusals {
+            self.fault("reissue_guard_refused");
+        }
+        self.take_r(out);
+        true
+    }
+
+    /// The scope of `rid` ends (its op answered, given up, or its core
+    /// gone): its tokens and inodes are no longer counted; in doubt, its tag
+    /// is pinned and, while the core does not have the op, its inodes too.
+    fn close_scope(&mut self, rid: Rid, in_doubt: bool) {
+        let Some(sc) = self.scopes.remove(&rid) else {
+            return;
+        };
+        sync(&self.cell, &self.r);
+        let now = self.r.clk();
+        let last = if sc.sent.is_empty() {
+            sc.tag.clone()
+        } else {
+            sc.sent.clone()
+        };
+        let locks = self.r.meta.locks();
+        if in_doubt && !last.is_empty() {
+            locks.pin_in_doubt(&last, Some(rid));
+        }
+        locks.tag_end(&last, in_doubt, now);
+        let until = last.0.iter().map(|t| t.until_h).max();
+        adr91::ino_end(locks, &sc.counted, in_doubt, Some(rid), until, now);
+        let in_core = self.r.core.clients.contains_key(&rid)
+            || self
+                .r
+                .core
+                .lk
+                .rotation_deferred
+                .iter()
+                .any(|d| d.rid == rid);
+        if in_doubt && !in_core && !sc.mcounted.is_empty() {
+            let hold = hold_override().unwrap_or_else(|| {
+                let dl = self.r.core.dl_t();
+                i64::try_from(dl.attempts + dl.settle_cap_span).unwrap_or(i64::MAX)
+            });
+            self.pins.push(Pin {
+                rid,
+                inos: sc.mcounted.clone(),
+                until_h: until.unwrap_or(now.honour.0.saturating_add(hold)),
+                grants: last.0.iter().map(|t| t.grant).collect(),
+            });
+        }
+        self.note(format!("scope of {rid:?} ends (in doubt {in_doubt})"));
+        if let Kind::ReleaseFlush { ino, grant } = sc.kind {
+            self.flushed.push((ino, grant));
+        }
+    }
+
+    /// The model's count for a scope's first sight of `inos` (the table's
+    /// rule, S10: not while the file's release is under way with no local
+    /// lock left on it).
+    fn mcount(&self, inos: &[u64]) -> Vec<u64> {
+        let locks = self.r.meta.locks();
+        inos.iter()
+            .copied()
+            .filter(|ino| {
+                !(locks.held(*ino).is_some_and(|h| h.releasing)
+                    && locks.local_locks(*ino).is_empty())
+            })
+            .collect()
     }
 
     /// I4: a copy of the doubted op `d` would pass the owner's token check
@@ -429,7 +1073,7 @@ impl World {
     fn can_land(&self, d: &Doubted) -> Option<GrantId> {
         let now = self.holder.clk();
         let locks = self.holder.meta.locks();
-        let passes = |t: &constellation_meta::locks::LockToken| {
+        let passes = |t: &LockToken| {
             let exact = locks
                 .get(t.grant)
                 .is_some_and(|g| g.until > now.wait && g.confirms(t));
@@ -497,9 +1141,29 @@ impl World {
                 self.fault("left_under_replaced_by_unlearned_grant");
                 self.note(format!("I1 exempt: {rid:?} under {:?} replaced", t.grant));
             }
+            // The id was current when the core mapped the tag (an op held
+            // by a rotation, then waiting for its first send), and the
+            // owner re-made the record under a newer id since, which node 2
+            // holds now (a re-sent request's answer): the send is refused
+            // and the engine's reissue sends it under the newer id. Counted,
+            // not checked, unless `LOCKSPAN_MODEL_I1_STRICT=1` (an I1
+            // relaxation for the lead to confirm: not ADR-91's).
+            let superseded = !self.i1_strict
+                && ino.is_some_and(|ino| {
+                    !self.live(t.grant)
+                        && self.r.meta.locks().held(ino).is_some_and(|h| {
+                            h.id != t.grant
+                                && self.live(h.id)
+                                && self.r.meta.locks().lineage(h.id).contains(&t.grant)
+                        })
+                });
+            if first && superseded && !replaced {
+                self.fault("left_under_superseded_id");
+            }
             if first
                 && ino.is_some()
                 && !replaced
+                && !superseded
                 && !self.i4_only
                 && !self.lost_in_takeover.contains(&t.grant)
             {
@@ -548,10 +1212,41 @@ impl World {
         }
     }
 
+    /// Opens a scope for `kind` with `tag` (counted in flight) over `inos`.
+    fn open_scope(
+        &mut self,
+        rid: Rid,
+        kind: Kind,
+        owner: Option<u64>,
+        tag: LockTag,
+        inos: &[u64],
+        files: BTreeMap<u64, Option<GrantId>>,
+    ) {
+        let now = self.r.clk();
+        let mcounted = self.mcount(inos);
+        let locks = self.r.meta.locks();
+        locks.tag_begin(&tag, now);
+        let counted = adr91::ino_begin(locks, inos);
+        self.scopes.insert(
+            rid,
+            Scope {
+                kind,
+                owner,
+                tag: tag.clone(),
+                sent: tag,
+                counted,
+                mcounted,
+                files,
+            },
+        );
+    }
+
     /// The engine's release flush: the file's commit under the grant being
-    /// released (a fixed tag).
+    /// released (a fixed tag); the file's buffered data goes with it when
+    /// it was written under that grant's lineage.
     fn flush(&mut self, ino: u64, grant: GrantId) {
-        let tag = LockTag(vec![constellation_meta::locks::LockToken::window(
+        sync(&self.cell, &self.r);
+        let tag = LockTag(vec![LockToken::window(
             grant,
             self.r
                 .meta
@@ -559,27 +1254,45 @@ impl World {
                 .held(ino)
                 .map_or(self.r.now.0, |h| h.until.0),
         )]);
-        let rid = self.r.rid(self.next_seq);
-        self.next_seq += 1;
+        let rid = self.rid();
+        self.note_turns();
+        let turn = self.turn_of(ino);
+        let mut captured = vec![(ino, grant, LockMode::Shared, turn)];
+        if let Some(d) = self.dirty.remove(&ino) {
+            let lineage = self.lineage_of(grant);
+            match d.under {
+                Some(u) if self.file_tokens && !lineage.contains(&u) => {
+                    // N1: written under another grant: discarded.
+                    self.fault("flush_stamp_mismatch");
+                }
+                Some(u) => captured.push((ino, u, d.need, d.turn)),
+                None => {}
+            }
+        }
         self.note(format!("flush {rid:?} of {ino} under {grant:?}"));
-        self.flushes.insert(rid, (ino, grant));
-        sync(&self.cell, &self.r);
-        self.r.meta.locks().tag_begin(&tag, self.r.clk());
-        let out = self.r.step(Event::Submit {
+        self.ops.insert(
+            rid,
+            OpInfo {
+                op: setattr_of(ino, 2),
+                inos: vec![ino],
+                captured,
+                tag: tag.clone(),
+            },
+        );
+        self.open_scope(
+            rid,
+            Kind::ReleaseFlush { ino, grant },
+            None,
+            tag.clone(),
+            &[ino],
+            BTreeMap::from([(ino, Some(grant))]),
+        );
+        let out = self.rstep(Event::Submit {
             policy: Policy::Client,
             rid,
-            op: MutateOp::Setattr {
-                ino,
-                mode: None,
-                uid: None,
-                gid: None,
-                size: None,
-                atime_ns: None,
-                mtime_ns: Some(2),
-            },
-            tag: tag.clone(),
+            op: setattr_of(ino, 2),
+            tag,
         });
-        self.r.meta.locks().tag_end(&tag, false, self.r.clk());
         let deferred = self
             .r
             .core
@@ -597,11 +1310,10 @@ impl World {
         self.take_r(out);
     }
 
-    /// Flushes whose commit left are reported done to the core.
+    /// Flushes whose commit was answered are reported done to the core.
     fn report_flushes(&mut self) {
         for (ino, grant) in std::mem::take(&mut self.flushed) {
-            sync(&self.cell, &self.r);
-            let out = self.r.step(Event::LockFlushed {
+            let out = self.rstep(Event::LockFlushed {
                 ino,
                 grant,
                 ok: true,
@@ -711,6 +1423,10 @@ impl World {
             return;
         }
         let i = self.rng.below(self.queue.len() as u64) as usize;
+        self.deliver_at(i);
+    }
+
+    fn deliver_at(&mut self, i: usize) {
         let m = if self.lossy && self.rng.chance(15) {
             self.queue[i].clone()
         } else {
@@ -725,6 +1441,10 @@ impl World {
         }
         self.note(format!("deliver to {} {:?}", m.to, m.msg));
         if m.to == self.owner {
+            if let PeerMsg::MutateRequest { rid, tag, .. } = &m.msg {
+                let (rid, tag) = (*rid, tag.clone());
+                return self.execute(m, rid, &tag);
+            }
             let age = self.r.clk().wait.0 - m.at;
             if age > i64::try_from(self.r.core.dl_t().attempts).unwrap_or(i64::MAX) {
                 if let PeerMsg::LockRenew { entries, .. } = &m.msg {
@@ -765,7 +1485,6 @@ impl World {
         if m.from != self.owner {
             return;
         }
-        sync(&self.cell, &self.r);
         // (A grant answer delivered within its window: the node must learn
         // its id, installed even when its request was given up meanwhile.
         // One delivered past it, or lost, is not learned: the engine's
@@ -774,6 +1493,7 @@ impl World {
         let in_time = |sent: HonourMs, ttl: u64, now: HonourMs| {
             sent.0 + i64::try_from(ttl).unwrap_or(i64::MAX) - margin > now.0
         };
+        sync(&self.cell, &self.r);
         let now_h = self.r.clk().honour;
         // (Learned when it replaces a grant held here from the same minter:
         // an answer that finds none here is not installed late, ADR-89.)
@@ -815,7 +1535,10 @@ impl World {
                 return;
             }
         }
-        let out = self.r.step(Event::Peer {
+        if matches!(m.msg, PeerMsg::MutateReply { .. }) {
+            self.fault("reply_delivered");
+        }
+        let out = self.rstep(Event::Peer {
             from: m.from,
             msg: m.msg,
         });
@@ -823,6 +1546,72 @@ impl World {
             self.granted_seen.insert(id);
         }
         self.take_r(out);
+    }
+
+    /// A forward of `rid` reaches the owner, which judges its token and
+    /// executes it (I5′ when the token passed: read from the owner's
+    /// counters, not from the outcome). An op mutating inode 10 is judged
+    /// at node 3's delegate too, by the window.
+    fn execute(&mut self, m: Msg, rid: Rid, tag: &LockTag) {
+        self.fault("forward_delivered");
+        sync(&self.hcell, &self.holder);
+        let done_before = crate::replica::Replica::completed_outcome(&self.holder.meta, rid)
+            .ok()
+            .flatten()
+            .is_some();
+        if !done_before
+            && !tag.is_empty()
+            && self.ops.get(&rid).is_some_and(|o| o.inos.contains(&10))
+        {
+            let margin = self.r.core.lock_margin_ms().max(0);
+            let skew = i64::try_from(self.rng.below(u64::try_from(margin).unwrap_or(0) + 1))
+                .unwrap_or(0)
+                - margin / 2;
+            let mut now = self.holder.clk();
+            now.wall = Ms(now.wall.0 + skew);
+            // (Stamped at its arrival; a token with no receipt, a replay's
+            // from the queue, stays so: exact or refused.)
+            let received = LockTag(
+                tag.0
+                    .iter()
+                    .map(|t| LockToken {
+                        recv: t.recv.map(|_| now.honour.0),
+                        ..*t
+                    })
+                    .collect(),
+            );
+            if self.delegate.locks().check_tag(&received, now).is_ok() {
+                self.fault("delegate_passed");
+                self.check_i5(rid, "node 3 (delegate)", &received);
+            } else {
+                self.fault("delegate_refused");
+            }
+        }
+        let stats = |h: &Harness| {
+            let s = h.meta.locks().stats();
+            (
+                s.tokens_judged_exact.iter().sum::<u64>()
+                    + s.tokens_judged_window.iter().sum::<u64>(),
+                s.token_rejections,
+            )
+        };
+        let (judged, rejected) = stats(&self.holder);
+        let out = self.holder.step_archived(Event::Peer {
+            from: m.from,
+            msg: m.msg,
+        });
+        let (judged2, rejected2) = stats(&self.holder);
+        if !done_before && !tag.is_empty() {
+            if judged2 > judged && rejected2 == rejected {
+                self.fault("executed");
+                self.check_i5(rid, "node 1", tag);
+            } else if judged2 > judged {
+                self.fault("token_refused");
+            } else {
+                self.fault("forward_unjudged");
+            }
+        }
+        self.take_holder(out);
     }
 
     fn facts(&self) -> Facts {
@@ -881,8 +1670,7 @@ impl World {
                     sent,
                     results,
                 } => {
-                    sync(&self.cell, &self.r);
-                    let out = self.r.step(Event::LaneRenewed {
+                    let out = self.rstep(Event::LaneRenewed {
                         from,
                         sent,
                         results,
@@ -890,8 +1678,7 @@ impl World {
                     self.take_r(out);
                 }
                 LaneAction::Unanswered { to } => {
-                    sync(&self.cell, &self.r);
-                    let out = self.r.step(Event::LaneUnanswered { to });
+                    let out = self.rstep(Event::LaneUnanswered { to });
                     self.take_r(out);
                 }
                 LaneAction::OwnRenewed { .. } | LaneAction::Probe(_) => {}
@@ -944,35 +1731,151 @@ impl World {
         }
     }
 
+    /// A write by `owner`: its scope's first sight of the inodes the op
+    /// mutates captures the tag (with file tokens: the grant held on each
+    /// one the owner locks, M3's lineage) after the lapsing wait, then
+    /// counts them (S4); the submit goes to the core now or later.
     fn write(&mut self, owner: u64, give_up: bool) {
         sync(&self.cell, &self.r);
-        let Ok(tag) = self.r.meta.locks().owner_tag(&[owner], self.r.clk(), 2) else {
-            return;
-        };
-        if tag.is_empty() {
+        if self.r.meta.locks().lockers_none() {
+            // (The engine's scope is inert: no lock anywhere here.)
             return;
         }
-        let rid = self.r.rid(self.next_seq);
-        self.next_seq += 1;
-        let ino = [7u64, 8, 10][self.rng.below(3) as usize];
+        let op = match self.rng.below(10) {
+            0..=5 => setattr_of([7u64, 8, 10][self.rng.below(3) as usize], 1),
+            6..=7 => {
+                if self.rng.chance(50) {
+                    rename(7, 8)
+                } else {
+                    rename(8, 7)
+                }
+            }
+            8 => rename(7 + self.rng.below(2), 10),
+            _ => MutateOp::Link {
+                ino: 7 + self.rng.below(2),
+                parent: ROOT_INO,
+                name: "l".into(),
+            },
+        };
+        let inos: Vec<u64> = super::client::conflict_keys(&op, &self.r.meta)
+            .inos
+            .into_iter()
+            .collect();
+        let now = self.r.clk();
+        let Ok(mut tag) = self.r.meta.locks().owner_tag(&[owner], now, 2) else {
+            self.fault("write_fenced");
+            return;
+        };
+        let mut files: BTreeMap<u64, Option<GrantId>> = inos.iter().map(|i| (*i, None)).collect();
+        if self.file_tokens {
+            let Ok(tokens) = adr91::file_tokens(self.r.meta.locks(), owner, &inos, now) else {
+                self.fault("write_fenced");
+                return;
+            };
+            for (ino, t) in tokens {
+                files.insert(ino, Some(t.grant));
+                if !tag.0.iter().any(|k| k.grant == t.grant) {
+                    tag.0.push(t);
+                }
+            }
+        }
+        // I5′'s capture: the grant held on each inode the owner locks.
+        let mut captured = Vec::new();
+        for ino in &inos {
+            let mine: Vec<LocalLock> = self
+                .r
+                .meta
+                .locks()
+                .local_locks(*ino)
+                .into_iter()
+                .filter(|l| l.owner == owner)
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let need = if mine.iter().any(|l| l.write) {
+                LockMode::Exclusive
+            } else {
+                LockMode::Shared
+            };
+            if let Some(h) = self
+                .r
+                .meta
+                .locks()
+                .held(*ino)
+                .filter(|h| h.until > now.honour)
+            {
+                captured.push((*ino, h.id, need, self.turn_of(*ino)));
+            }
+        }
+        self.note_lineage();
+        let rid = self.rid();
+        self.ops.insert(
+            rid,
+            OpInfo {
+                op: op.clone(),
+                inos: inos.clone(),
+                captured,
+                tag: tag.clone(),
+            },
+        );
         self.note(format!(
-            "write {rid:?} owner {owner} ino {ino} give_up {give_up} tag {tag:?}"
+            "write {rid:?} owner {owner} {op:?} inos {inos:?} give_up {give_up} tag {tag:?}"
         ));
-        self.r.meta.locks().tag_begin(&tag, self.r.clk());
-        let out = self.r.step(Event::Submit {
+        self.open_scope(rid, Kind::Write, Some(owner), tag.clone(), &inos, files);
+        if self.rng.chance(10) {
+            // The submit is still on its way to the core.
+            self.fault("submit_in_transit");
+            self.submits.push((rid, op, tag));
+        } else {
+            self.submit(rid, op, tag, Some(owner));
+        }
+        if give_up && self.scopes.contains_key(&rid) {
+            self.close_scope(rid, true);
+        }
+    }
+
+    /// The core gets the submit of `rid` (`fresh`: its writer, the tag
+    /// built in this step: I7).
+    fn submit(&mut self, rid: Rid, op: MutateOp, tag: LockTag, fresh: Option<u64>) {
+        sync(&self.cell, &self.r);
+        let inos: Vec<u64> = self
+            .ops
+            .get(&rid)
+            .map(|o| o.inos.clone())
+            .unwrap_or_default();
+        let mut counted = self.mcount(&inos);
+        // (An inode its scope pinned was counted already: the core takes the
+        // hold over from the pin.)
+        counted.extend(
+            self.pins
+                .iter()
+                .filter(|p| p.rid == rid)
+                .flat_map(|p| p.inos.iter().copied()),
+        );
+        self.reg_counted.entry(rid).or_default().extend(counted);
+        let refusals = adr91::guard_refusals(self.r.meta.locks());
+        let out = self.rstep(Event::Submit {
             policy: Policy::Client,
             rid,
-            op: MutateOp::Setattr {
-                ino,
-                mode: None,
-                uid: None,
-                gid: None,
-                size: None,
-                atime_ns: None,
-                mtime_ns: Some(1),
-            },
+            op,
             tag: tag.clone(),
         });
+        let refused = adr91::guard_refusals(self.r.meta.locks()) > refusals;
+        if refused {
+            self.fault("guard_refused");
+        } else {
+            // R1(b): the core has it now.
+            self.pins.retain(|p| p.rid != rid);
+        }
+        if fresh.is_some() && refused && self.file_tokens {
+            // (The guard asks only the owners the op was tagged for, S-3:
+            // the fixed builder's tag of its own writer is never refused.)
+            self.hit(
+                "I7",
+                format!("the guard refused {rid:?}'s tag as the fixed builder built it: {tag:?}"),
+            );
+        }
         let phase = self
             .r
             .core
@@ -986,38 +1889,169 @@ impl World {
             .rotation_deferred
             .iter()
             .any(|d| d.rid == rid);
-        self.note(format!("write {rid:?} phase {phase:?} deferred {deferred}"));
+        self.note(format!(
+            "submit {rid:?} phase {phase:?} deferred {deferred}"
+        ));
         self.take_r(out);
-        if give_up {
-            self.r.meta.locks().pin_in_doubt(&tag, Some(rid));
-        } else {
-            self.waiting.insert(rid, owner);
+    }
+
+    /// A submit on its way reaches the core.
+    fn deliver_submit(&mut self) {
+        if self.submits.is_empty() {
+            return;
         }
-        self.r.meta.locks().tag_end(&tag, give_up, self.r.clk());
+        let i = self.rng.below(self.submits.len() as u64) as usize;
+        let (rid, op, tag) = self.submits.remove(i);
+        self.note(format!("submit of {rid:?} reaches the core"));
+        self.submit(rid, op, tag, None);
+    }
+
+    /// A buffered write by `owner` to `ino`: the engine's fence first (a
+    /// tainted file's data is discarded), then the data is stamped with
+    /// the grant held here on the file (N1: any write while one is held and
+    /// the data has none).
+    fn buffered_write(&mut self, owner: u64, ino: u64) {
+        sync(&self.cell, &self.r);
+        let now = self.r.clk();
+        match self.r.meta.locks().take_discard(ino, now, true) {
+            constellation_meta::locks::Discard::Parked => {
+                self.fault("buffered_parked");
+                return;
+            }
+            constellation_meta::locks::Discard::Discard { .. } => {
+                if self.dirty.remove(&ino).is_some() {
+                    self.fault("buffered_discarded");
+                }
+            }
+            constellation_meta::locks::Discard::Publish => {}
+        }
+        self.note_turns();
+        let turn = self.turn_of(ino);
+        let locks = self.r.meta.locks();
+        let mine: Vec<LocalLock> = locks
+            .local_locks(ino)
+            .into_iter()
+            .filter(|l| l.owner == owner)
+            .collect();
+        let need = if mine.iter().any(|l| l.write) {
+            LockMode::Exclusive
+        } else {
+            LockMode::Shared
+        };
+        let held = locks
+            .held(ino)
+            .filter(|h| h.until > now.honour)
+            .map(|h| h.id);
+        let d = self.dirty.entry(ino).or_insert(Dirty {
+            under: None,
+            need,
+            turn,
+        });
+        if d.under.is_none() {
+            d.under = held;
+            d.turn = turn;
+        }
+        if need == LockMode::Exclusive {
+            d.need = need;
+        }
+        self.fault("buffered_write");
+        self.note(format!("buffered write {ino} owner {owner} under {held:?}"));
+    }
+
+    /// The file's buffered data is flushed (write-back, a sync): the fence
+    /// (`take_discard`), then the commit, tagged with the grant the data
+    /// was written under (in its current lineage; another lineage: the data
+    /// is discarded), or, without file tokens, with a caller's per-minter
+    /// tag; its scope counts the file until the answer.
+    fn data_flush(&mut self, ino: u64) {
+        if !self.dirty.contains_key(&ino) {
+            return;
+        }
+        sync(&self.cell, &self.r);
+        let now = self.r.clk();
+        let discard = self.r.meta.locks().take_discard(ino, now, false);
+        self.note_turns();
+        match discard {
+            constellation_meta::locks::Discard::Parked => return,
+            constellation_meta::locks::Discard::Discard { .. } => {
+                self.dirty.remove(&ino);
+                self.fault("flush_discarded");
+                return;
+            }
+            constellation_meta::locks::Discard::Publish => {}
+        }
+        let Some(d) = self.dirty.remove(&ino) else {
+            return;
+        };
+        let tag = if self.file_tokens {
+            match d.under {
+                None => LockTag::NONE,
+                Some(u) => {
+                    let locks = self.r.meta.locks();
+                    let current = locks
+                        .held(ino)
+                        .filter(|h| h.until > now.honour && locks.lineage(h.id).contains(&u));
+                    let Some(h) = current else {
+                        self.fault("flush_stamp_mismatch");
+                        return;
+                    };
+                    LockTag(vec![LockToken::minted(h.id, h.until, now, 2)])
+                }
+            }
+        } else {
+            let caller = 5 + self.rng.below(2);
+            match self.r.meta.locks().owner_tag(&[caller], now, 2) {
+                Ok(t) => t,
+                Err(_) => {
+                    self.fault("flush_discarded");
+                    return;
+                }
+            }
+        };
+        let rid = self.rid();
+        let captured = d
+            .under
+            .map(|u| (ino, u, d.need, d.turn))
+            .into_iter()
+            .collect();
+        self.ops.insert(
+            rid,
+            OpInfo {
+                op: setattr_of(ino, 3),
+                inos: vec![ino],
+                captured,
+                tag: tag.clone(),
+            },
+        );
+        self.fault("data_flush");
+        self.note(format!("data flush {rid:?} of {ino} tag {tag:?}"));
+        self.open_scope(
+            rid,
+            Kind::DataFlush,
+            None,
+            tag.clone(),
+            &[ino],
+            BTreeMap::from([(ino, d.under)]),
+        );
+        self.submit(rid, setattr_of(ino, 3), tag, None);
     }
 
     /// Whether `owner` still waits for a write of its own (its unlock waits).
-    fn owner_busy(&mut self, owner: u64) -> bool {
-        let clients: Vec<Rid> = self.r.core.clients.keys().copied().collect();
-        let held: Vec<Rid> = self
-            .r
-            .core
-            .lk
-            .rotation_deferred
-            .iter()
-            .map(|d| d.rid)
-            .collect();
-        self.waiting
-            .retain(|rid, _| clients.contains(rid) || held.contains(rid));
-        self.waiting.values().any(|o| *o == owner)
+    fn owner_busy(&self, owner: u64) -> bool {
+        self.scopes.values().any(|s| s.owner == Some(owner))
     }
 
     fn tick(&mut self, ms: u64) {
+        // (A submit's way to the core takes no time: it arrives before the
+        // clock moves, after whatever else the steps since did.)
+        while !self.submits.is_empty() {
+            self.deliver_submit();
+        }
         self.r.advance(ms);
         self.holder.advance(ms);
         sync(&self.cell, &self.r);
         sync(&self.hcell, &self.holder);
-        let out = fire_all(&mut self.r);
+        let out = self.rfire();
         self.take_r(out);
         let out = fire_all(&mut self.holder);
         self.take_holder(out);
@@ -1069,6 +2103,16 @@ impl World {
                 }
             }
         }
+        // (I5′: a captured grant the mirror missed.)
+        for op in self.ops.values() {
+            for (_, g, _, _) in &op.captured {
+                for id in self.lin.get(g).into_iter().flatten().chain([g]) {
+                    if n3.meta.locks().get(*id).is_none() {
+                        self.lost_in_takeover.insert(*id);
+                    }
+                }
+            }
+        }
         self.hcell = clocked(&n3);
         self.holder = n3;
         self.owner = 3;
@@ -1076,9 +2120,196 @@ impl World {
         self.queue.retain(|m| m.to != 1 && m.from != 1);
     }
 
+    /// Ops the core has are queued for replay by rid (the queue a holder
+    /// change leaves), now and then, before a restart.
+    fn strand_some(&mut self) {
+        let mine: Vec<Rid> = self
+            .r
+            .core
+            .clients
+            .keys()
+            .copied()
+            .filter(|rid| self.ops.contains_key(rid) && !self.replays.contains(rid))
+            .collect();
+        for rid in mine {
+            if !self.rng.chance(50) {
+                continue;
+            }
+            let Some(info) = self.ops.get(&rid).cloned() else {
+                continue;
+            };
+            let tag = self
+                .scopes
+                .get(&rid)
+                .map(|s| s.sent.clone())
+                .or_else(|| self.copies.get(&rid).and_then(|c| c.last().cloned()))
+                .unwrap_or(info.tag);
+            if self.r.meta.queue_replay(rid, &info.op, &tag).is_ok() {
+                self.fault("replay_queued");
+                self.replays.insert(rid);
+                self.note(format!("{rid:?} queued for replay, tag {tag:?}"));
+            }
+        }
+    }
+
+    /// An in-process restart of node 2's core (its table stays; the
+    /// engine's waiting callers are answered in doubt; submits on their way
+    /// to the old core are lost).
+    fn restart(&mut self) {
+        self.fault("restart");
+        self.strand_some();
+        self.flushed.clear();
+        // (The earlier core's requests: their answers come to no one
+        // here, as a lost answer; the engine renews through.)
+        self.req_sent.clear();
+        self.lane_reqs.clear();
+        self.lane = RenewLane::new(i64::MAX / 4);
+        self.note("restart".into());
+        if !self.submits.is_empty() {
+            self.fault("submit_lost");
+        }
+        self.submits.clear();
+        let mut out = super::lockspan::restart_core(&mut self.r);
+        self.r.core.lease.cached_holder = Some(self.owner);
+        short_hold(&self.r);
+        // (The start's drain of the replay queue: `Core::start` arms it.)
+        let now = self.r.clk();
+        self.r.core.arm_drain(now, &mut out);
+        let open: Vec<Rid> = self.scopes.keys().copied().collect();
+        for rid in open {
+            self.close_scope(rid, true);
+        }
+        self.flushed.clear();
+        sync(&self.cell, &self.r);
+        self.take_r(out);
+    }
+
+    /// A full restart of node 2: the process is gone (its scopes, buffered
+    /// data and local locks with it) and its table starts empty (every
+    /// grant dropped, left to its owner's outwait).
+    fn full_restart(&mut self) {
+        self.fault("full_restart");
+        self.strand_some();
+        sync(&self.cell, &self.r);
+        let now = self.r.clk();
+        let open: Vec<Rid> = self.scopes.keys().copied().collect();
+        for rid in open {
+            if let Some(sc) = self.scopes.remove(&rid) {
+                let locks = self.r.meta.locks();
+                let last = if sc.sent.is_empty() { sc.tag } else { sc.sent };
+                locks.tag_end(&last, false, now);
+                adr91::ino_end(locks, &sc.counted, false, None, None, now);
+            }
+        }
+        self.pins.clear();
+        self.submits.clear();
+        self.dirty.clear();
+        self.flushed.clear();
+        for ino in [7u64, 8] {
+            for owner in [5u64, 6] {
+                let _ = self.r.meta.locks().local_release_owner(ino, owner, now);
+            }
+        }
+        for (ino, _) in self.r.meta.locks().held_all() {
+            let _ = self.r.meta.locks().drop_held_any(ino);
+        }
+        self.note_turns();
+        self.req_sent.clear();
+        self.lane_reqs.clear();
+        self.lane = RenewLane::new(i64::MAX / 4);
+        self.note("full restart".into());
+        let mut out = super::lockspan::restart_core(&mut self.r);
+        self.r.core.lease.cached_holder = Some(self.owner);
+        short_hold(&self.r);
+        // (The start's drain of the replay queue: `Core::start` arms it.)
+        let now = self.r.clk();
+        self.r.core.arm_drain(now, &mut out);
+        sync(&self.cell, &self.r);
+        self.take_r(out);
+    }
+
+    /// A forward of a write that captured a file's grant waits in the
+    /// queue (its scope ended: given up); every local lock on that file
+    /// goes; the file's renewals are lost until the owner outwaits its
+    /// grant (the others go on); then the forward is delivered: between the
+    /// core's gate and the landing, with no local lock held.
+    fn lapse_in_transit(&mut self) {
+        let pick = self.queue.iter().position(|m| {
+            m.to == self.owner
+                && matches!(&m.msg, PeerMsg::MutateRequest { rid, settle: false, .. }
+                    if !self.scopes.contains_key(rid)
+                        && self.ops.get(rid).is_some_and(|o| !o.captured.is_empty()))
+        });
+        let Some(i) = pick else {
+            return;
+        };
+        let PeerMsg::MutateRequest { rid, .. } = self.queue[i].msg else {
+            return;
+        };
+        let ino = self.ops[&rid].captured[0].0;
+        sync(&self.cell, &self.r);
+        for owner in [5u64, 6] {
+            if !self.owner_busy(owner) {
+                let _ = self
+                    .r
+                    .meta
+                    .locks()
+                    .local_release_owner(ino, owner, self.r.clk());
+            }
+        }
+        if !self.r.meta.locks().local_locks(ino).is_empty() {
+            return;
+        }
+        self.fault("lapse_in_transit");
+        self.note(format!("{ino}'s grant lapses while {rid:?} is queued"));
+        let ids: BTreeSet<GrantId> = self
+            .r
+            .meta
+            .locks()
+            .held(ino)
+            .map(|h| self.lineage_of(h.id))
+            .unwrap_or_default();
+        let span = self.r.core.lock_ttl_ms() + 2 * self.r.core.lock_margin_ms() + 1_000;
+        for _ in 0..span.max(0) / 500 + 1 {
+            self.tick(500);
+            for m in &mut self.queue {
+                if let PeerMsg::LockRenew { entries, .. } = &mut m.msg {
+                    entries.retain(|e| !ids.contains(&e.grant));
+                }
+            }
+            // (Bounded: the answers to what is delivered join the queue.)
+            let mut j = 0;
+            let mut budget = 400;
+            while j < self.queue.len() && budget > 0 {
+                budget -= 1;
+                if matches!(self.queue[j].msg, PeerMsg::MutateRequest { .. }) {
+                    j += 1;
+                    continue;
+                }
+                let m = self.queue.remove(j);
+                self.queue.insert(0, m);
+                let lossy = std::mem::replace(&mut self.lossy, false);
+                self.deliver_at(0);
+                self.lossy = lossy;
+            }
+        }
+        if ids.iter().any(|id| self.live(*id)) {
+            self.fault("lapse_not_reached");
+        }
+        if let Some(i) = self
+            .queue
+            .iter()
+            .position(|m| matches!(&m.msg, PeerMsg::MutateRequest { rid: r, .. } if *r == rid))
+        {
+            let lossy = std::mem::replace(&mut self.lossy, false);
+            self.deliver_at(i);
+            self.lossy = lossy;
+        }
+    }
+
     fn step(&mut self, quiet: bool) {
         self.steps += 1;
-        let pick = if quiet { 0 } else { self.rng.below(17) };
+        let pick = if quiet { 0 } else { self.rng.below(23) };
         match pick {
             0..=2 => {
                 let ms = 10 + self.rng.below(400);
@@ -1086,7 +2317,7 @@ impl World {
                 self.tick(ms);
             }
             3..=4 => self.deliver_one(),
-            5 => {
+            5 | 22 => {
                 let owner = 5 + self.rng.below(2);
                 let give_up = self.rng.chance(50);
                 self.write(owner, give_up);
@@ -1151,24 +2382,7 @@ impl World {
                         .local_release_owner(ino, owner, self.r.clk());
                 }
             }
-            10 if self.rng.chance(5) => {
-                self.fault("restart");
-                self.flushes.clear();
-                self.flushed.clear();
-                self.waiting.clear();
-                // (The earlier core's requests: their answers come to no one
-                // here, as a lost answer; the engine renews through.)
-                self.req_sent.clear();
-                self.lane_reqs.clear();
-                self.lane = RenewLane::new(i64::MAX / 4);
-                // An in-process restart of node 2's core (its table stays).
-                self.note("restart".into());
-                let out = super::lockspan::restart_core(&mut self.r);
-                self.r.core.lease.cached_holder = Some(self.owner);
-                short_hold(&self.r);
-                sync(&self.cell, &self.r);
-                self.take_r(out);
-            }
+            10 if self.rng.chance(5) => self.restart(),
             11 => {
                 // Node 2 asks for a grant (an upgrade when it holds shared).
                 self.fault("acquire");
@@ -1189,9 +2403,8 @@ impl World {
                     return self.after_step();
                 }
                 self.note(format!("acquire {ino} {mode:?}"));
-                sync(&self.cell, &self.r);
                 let op = OpId(3_000_000 + self.steps);
-                let out = self.r.step(Event::Control {
+                let out = self.rstep(Event::Control {
                     op,
                     req: Control::Lock {
                         ino,
@@ -1249,6 +2462,18 @@ impl World {
                     self.tick(1_000);
                 }
             }
+            17 => {
+                let owner = 5 + self.rng.below(2);
+                let ino = 7 + self.rng.below(2);
+                self.buffered_write(owner, ino);
+            }
+            18 => {
+                let ino = 7 + self.rng.below(2);
+                self.data_flush(ino);
+            }
+            19 => self.deliver_submit(),
+            20 if self.rng.chance(30) => self.lapse_in_transit(),
+            21 if self.rng.chance(2) => self.full_restart(),
             _ => self.deliver_one(),
         }
         self.after_step();
@@ -1257,6 +2482,10 @@ impl World {
     fn after_step(&mut self) {
         self.report_flushes();
         self.check_registered();
+        self.note_lineage();
+        self.note_turns();
+        let now_h = self.r.clk().honour.0;
+        self.pins.retain(|p| p.until_h > now_h);
     }
 
     /// I3's state: what still waits.
@@ -1275,15 +2504,67 @@ impl World {
             .map(|(ino, _)| ino)
             .collect();
         let gates = locks.rotation_state_debug().contains("gates {}");
-        (held || rotating || flushing > 0 || waiting > 0 || !stuck.is_empty() || !gates).then(
-            || {
-                format!(
-                    "held writes {held}, rotations {rotating}, flushing {flushing}, release waits \
-                 {waiting}, recalled idle or releasing {stuck:?}, gates left {}",
-                    !gates
-                )
-            },
-        )
+        let scopes: Vec<Rid> = self.scopes.keys().copied().collect();
+        let clients: Vec<Rid> = self.r.core.clients.keys().copied().collect();
+        let orphans: Vec<Rid> = locks
+            .registered_ops()
+            .into_iter()
+            .filter(|rid| {
+                !clients.contains(rid)
+                    && !self
+                        .r
+                        .core
+                        .lk
+                        .rotation_deferred
+                        .iter()
+                        .any(|d| d.rid == *rid)
+            })
+            .collect();
+        (held
+            || rotating
+            || flushing > 0
+            || waiting > 0
+            || !stuck.is_empty()
+            || !gates
+            || !scopes.is_empty()
+            || !clients.is_empty()
+            || !orphans.is_empty()
+            || !self.submits.is_empty())
+        .then(|| {
+            format!(
+                "held writes {held}, rotations {rotating}, flushing {flushing}, release waits \
+                 {waiting}, recalled idle or releasing {stuck:?}, gates left {}, open scopes \
+                 {scopes:?}, ops in the core {clients:?}, registrations of no op {orphans:?}, \
+                 submits on their way {}",
+                !gates,
+                self.submits.len()
+            )
+        })
+    }
+}
+
+/// `setattr(ino)` (`mark`: a write's, a release flush's or a data flush's).
+fn setattr_of(ino: u64, mark: i64) -> MutateOp {
+    MutateOp::Setattr {
+        ino,
+        mode: None,
+        uid: None,
+        gid: None,
+        size: None,
+        atime_ns: None,
+        mtime_ns: Some(mark),
+    }
+}
+
+/// File `from`'s name renamed over file `to`'s (it mutates both: the
+/// moved file and the victim).
+fn rename(from: u64, to: u64) -> MutateOp {
+    MutateOp::Rename {
+        parent: ROOT_INO,
+        name: format!("f{from}"),
+        new_parent: ROOT_INO,
+        new_name: format!("f{to}"),
+        noreplace: false,
     }
 }
 
@@ -1294,60 +2575,134 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// One seed: the random steps, then the quiet phase (I3). Its steps,
+/// doubts, faults and hits.
+fn run_seed(seed: u64, steps: u64) -> World {
+    let mut w = World::new(seed);
+    for _ in 0..steps {
+        w.step(false);
+    }
+    // Quiet: nothing dropped, duplicated or failed, no new op; deliver
+    // all and let time run. Everything held ends (I3).
+    w.lossy = false;
+    let bound_ms = 4 * w.r.core.dl_t().client_deadline + 120_000;
+    let mut waited = 0;
+    loop {
+        while !w.submits.is_empty() {
+            w.deliver_submit();
+        }
+        while !w.queue.is_empty() {
+            w.deliver_one();
+        }
+        w.report_flushes();
+        w.check_registered();
+        sync(&w.cell, &w.r);
+        let Some(what) = w.pending() else {
+            break;
+        };
+        assert!(
+            w.i4_only || waited < bound_ms,
+            "seed {seed}: I3: after {waited} ms of quiet, {what}\n{}",
+            w.dump()
+        );
+        if waited >= bound_ms {
+            break;
+        }
+        w.tick(100);
+        let acts = w.lane.handle(
+            w.r.clk(),
+            LaneEvent::Tick { stuck_ms: 0 },
+            w.r.meta.locks(),
+            &w.facts(),
+        );
+        w.take_lane(acts);
+        waited += 100;
+    }
+    w
+}
+
+/// The invariant a failed seed's panic names.
+fn invariant_of(msg: &str) -> &'static str {
+    ["I1:", "I2:", "I3:", "I4(", "I5'", "I6", "I7"]
+        .into_iter()
+        .find(|k| msg.contains(k))
+        .unwrap_or("panic")
+}
+
 #[test]
 fn lockspan_model_random_rotations_keep_the_invariants() {
     let start = env_u64("LOCKSPAN_MODEL_START", 0);
     let seeds = env_u64("LOCKSPAN_MODEL_SEEDS", 20);
     let steps = env_u64("LOCKSPAN_MODEL_STEPS", 600);
+    let report = env_u64("LOCKSPAN_MODEL_REPORT", 0) != 0;
     let mut total = 0;
     let mut faults: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut hits: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut hit_seeds: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut first: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut doubts = 0;
+    let quiet = report.then(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        prev
+    });
     for seed in start..start + seeds {
-        let mut w = World::new(seed);
-        for _ in 0..steps {
-            w.step(false);
-        }
-        doubts += w.doubted.len();
-        // Quiet: nothing dropped, duplicated or failed, no new op; deliver
-        // all and let time run. Everything held ends (I3).
-        w.lossy = false;
-        let bound_ms = 4 * w.r.core.dl_t().client_deadline + 120_000;
-        let mut waited = 0;
-        loop {
-            while !w.queue.is_empty() {
-                w.deliver_one();
+        if !report {
+            let w = run_seed(seed, steps);
+            doubts += w.doubted.len();
+            total += w.steps;
+            for (k, v) in &w.faults {
+                *faults.entry(k).or_insert(0) += v;
             }
-            w.report_flushes();
-            w.check_registered();
-            sync(&w.cell, &w.r);
-            let Some(what) = w.pending() else {
-                break;
-            };
-            assert!(
-                w.i4_only || waited < bound_ms,
-                "seed {seed}: I3: after {waited} ms of quiet, {what}\n{}",
-                w.dump()
-            );
-            if waited >= bound_ms {
-                break;
-            }
-            w.tick(100);
-            let acts = w.lane.handle(
-                w.r.clk(),
-                LaneEvent::Tick { stuck_ms: 0 },
-                w.r.meta.locks(),
-                &w.facts(),
-            );
-            w.take_lane(acts);
-            waited += 100;
+            continue;
         }
-        total += w.steps;
-        for (k, v) in &w.faults {
-            *faults.entry(k).or_insert(0) += v;
+        match std::panic::catch_unwind(|| run_seed(seed, steps)) {
+            Ok(w) => {
+                doubts += w.doubted.len();
+                total += w.steps;
+                for (k, v) in &w.faults {
+                    *faults.entry(k).or_insert(0) += v;
+                }
+                for (k, v) in &w.hits {
+                    *hits.entry(k).or_insert(0) += v;
+                    *hit_seeds.entry(k).or_insert(0) += 1;
+                }
+                for (k, v) in w.first_hit {
+                    first.entry(k).or_insert(v);
+                }
+            }
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_default();
+                let inv = invariant_of(&msg);
+                *hits.entry(inv).or_insert(0) += 1;
+                *hit_seeds.entry(inv).or_insert(0) += 1;
+                first.entry(inv).or_insert_with(|| {
+                    let mut m = format!("seed {seed}: {}", msg.lines().next().unwrap_or(""));
+                    m.truncate(600);
+                    m
+                });
+            }
         }
     }
+    if let Some(prev) = quiet {
+        std::panic::set_hook(prev);
+    }
     eprintln!(
-        "LOCKSPAN-MODEL seeds {start}..{} steps {total} doubts {doubts} faults {faults:?}",
-        start + seeds
+        "LOCKSPAN-MODEL seeds {start}..{} steps {total} doubts {doubts} file_tokens {} guard {} \
+         deliver {} hits {hits:?} hit_seeds {hit_seeds:?} faults {faults:?}",
+        start + seeds,
+        env_u64("LOCKSPAN_MODEL_FILE_TOKENS", 1),
+        env_u64(
+            "LOCKSPAN_MODEL_GUARD",
+            u64::from(env_u64("LOCKSPAN_MODEL_FILE_TOKENS", 1) != 0)
+        ),
+        env_u64("LOCKSPAN_MODEL_DELIVER_PCT", 30),
     );
+    for (k, v) in &first {
+        eprintln!("LOCKSPAN-MODEL first {k}: {v}");
+    }
 }
