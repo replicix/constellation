@@ -759,6 +759,95 @@ fn xfile_f1_a_held_write_refused_when_it_goes_out_ends_its_registration() {
     assert!(!d.r.meta.locks().has_op(rid), "still registered");
 }
 
+/// F2 (I3): file 7's grant `a` (minted by node 1) is recalled and its
+/// release flush is out when a new owner (node 3, after a takeover)
+/// re-grants file 7 here under an id of its own, recalled too. Its release
+/// flush is answered and the release waits for an own op mutating file 7;
+/// then the late answer to `a`'s flush arrives. It is not this release's:
+/// once the op ends, `b`'s release goes. (Approximation: the takeover's
+/// re-grant is installed on the table directly.)
+#[test]
+fn xfile_f2_a_late_flush_answer_of_a_replaced_grant_keeps_the_release_wait() {
+    let (holder, mut r) = pair();
+    r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
+    let cell = clocked(&r);
+    let until = holder.clk().wait.plus(10_000_000);
+    let a = holder
+        .meta
+        .locks()
+        .grant(1, 2, 7, LockMode::Exclusive, until, 0);
+    let mut ha = held_of(&r, a);
+    ha.recalled = true;
+    r.meta.locks().install_held(7, ha);
+    // (A local lock used it: no longer `first_use`.)
+    assert_eq!(lock(&r, &cell, 7, 5, (0, 9)), LocalOutcome::Done);
+    let _woke = r.meta.locks().local_unlock(7, 5, 0, 9, r.clk());
+    assert!(r.meta.locks().begin_release(7).is_some(), "a's release");
+    let b = GrantId { node: 3, seq: 1 };
+    let mut hb = held_of(&r, b);
+    hb.recalled = true;
+    r.meta.locks().install_held(7, hb);
+    assert!(
+        r.meta.locks().held(7).is_some_and(|h| h.id == b),
+        "b not held"
+    );
+    assert_eq!(lock(&r, &cell, 7, 5, (0, 9)), LocalOutcome::Done);
+    // An own op on file 7 in the core while owner 5 still holds its lock (it
+    // counts toward the release's hold); then the unlock and the release.
+    let rid = r.rid(1);
+    sync(&cell, &r);
+    r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(7),
+        tag: LockTag(vec![]),
+    });
+    let _woke = r.meta.locks().local_unlock(7, 5, 0, 9, r.clk());
+    assert!(r.meta.locks().begin_release(7).is_some(), "b's release");
+    assert!(
+        r.meta.locks().release_held_by_ino(7, r.clk()),
+        "the op holds nothing of file 7"
+    );
+    let released_b = |out: &[Action]| {
+        sends(out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LockReleased { ino: 7, grant, .. } if *grant == b))
+    };
+    sync(&cell, &r);
+    let out = r.step(Event::LockFlushed {
+        ino: 7,
+        grant: b,
+        ok: true,
+    });
+    assert!(
+        !released_b(&out),
+        "released with the op in the core: {out:?}"
+    );
+    sync(&cell, &r);
+    let out = r.step(Event::LockFlushed {
+        ino: 7,
+        grant: a,
+        ok: true,
+    });
+    assert!(
+        !released_b(&out),
+        "released with the op in the core: {out:?}"
+    );
+    let mut all = until_finished(&mut r, &cell, rid);
+    let mut waited = 0;
+    while !released_b(&all) && waited < 60_000 {
+        r.advance(10);
+        waited += 10;
+        sync(&cell, &r);
+        all.extend(fire_all(&mut r));
+    }
+    assert!(
+        released_b(&all),
+        "b's release never went after the op ended (held {:?})",
+        r.meta.locks().held(7)
+    );
+}
+
 /// Control (m7, m2 at the answered exit): a tagged op answered `Accepted`
 /// rotates nothing, and the core's registration ends with it.
 #[test]
