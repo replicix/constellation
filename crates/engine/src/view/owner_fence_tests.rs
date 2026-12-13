@@ -4551,3 +4551,149 @@ fn xfile_x10e_a_scope_keeps_the_file_lineage_it_captured() {
     );
     assert_eq!(crate::locks::reissue_after_lapse(), Reissue::No);
 }
+
+/// X7 lapsing variant body (ADR-91 S4, killer of `x_count_before_token`):
+/// owner 5 holds files 7 and 8; file 8's grant lapses (parked, not fenced)
+/// after the op's first mutation took its tag. The op's mutation of file 8
+/// waits for its owner's verdict, and counts file 8 only after it: nothing
+/// holds file 8's release while it waits (an op that never gets a token
+/// holds nothing). `resume`: the owner admits a late renewal and the op goes
+/// on, counted; else the caller's signal ends the wait (`EINTR`), counted
+/// never.
+fn xf_x7_lapsing(resume: bool) {
+    let f = fenced_fs();
+    f.meta.locks().set_lapse_park_ms(60_000);
+    let now = crate::locks::now().honour;
+    let gx = GrantId { node: 9, seq: 1 };
+    let gy = GrantId { node: 9, seq: 2 };
+    xf_hold_and_lock(&f.meta, 7, gx, now.plus(20_000), 5, 0);
+    xf_hold_and_lock(&f.meta, 8, gy, now.plus(300), 5, 0);
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let meta = f.meta.clone();
+    let token = constellation_vfs::CancelToken::new();
+    std::thread::scope(|s| {
+        let call = s.spawn(|| {
+            let _scope = locks.tag_scope(None, Some(5), Some(&token));
+            crate::locks::current_tag_for(|| vec![7]).expect("file 7 is honoured");
+            // File 8's window ends: its grant is lapsing.
+            let until = meta.locks().held(8).unwrap().until;
+            while crate::locks::now().honour < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            meta.locks().may_park(crate::locks::now());
+            let tag = crate::locks::current_tag_for(|| vec![8]);
+            let counted = meta.locks().release_held_by_ino(8, crate::locks::now());
+            (tag, counted)
+        });
+        let started = std::time::Instant::now();
+        while f.meta.locks().stats().lapse_inline_waits == 0 {
+            if started.elapsed() > std::time::Duration::from_secs(10) || call.is_finished() {
+                token.cancel();
+                panic!("the mutation of file 8 did not wait for its lapsing grant");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let early = f.meta.locks().release_held_by_ino(8, crate::locks::now());
+        if early {
+            // (Ends the wait: the failure is reported at once.)
+            token.cancel();
+        }
+        assert!(
+            !early,
+            "file 8 was counted for an op still waiting for its token"
+        );
+        if resume {
+            let now = crate::locks::now();
+            f.meta.locks().renewed(
+                8,
+                gy,
+                gy,
+                LockMode::Exclusive,
+                now.honour,
+                60_000,
+                1_000,
+                false,
+                1,
+                now,
+            );
+        } else {
+            token.cancel();
+        }
+        let (tag, counted) = call.join().unwrap();
+        if resume {
+            let tag = tag.expect("the renewed grant lets the op go on");
+            assert!(tag.0.iter().any(|t| t.grant == gy), "{tag:?}");
+            assert!(counted, "file 8 not counted once the op got its token");
+        } else {
+            assert_eq!(tag.err(), Some(Code::Intr));
+            assert!(!counted, "file 8 was counted for an interrupted op");
+        }
+    });
+    assert!(
+        !f.meta.locks().release_held_by_ino(8, crate::locks::now()),
+        "the scope's count outlived it"
+    );
+}
+
+#[test]
+fn xfile_x7l_no_count_is_taken_while_a_lapsing_grant_is_waited_for() {
+    xf_x7_lapsing(true);
+}
+
+#[test]
+fn xfile_x7l_an_interrupted_wait_for_a_lapsing_grant_counts_nothing() {
+    xf_x7_lapsing(false);
+}
+
+/// X7e (ADR-91 S9, end to end; killer of `x_file_token_off`): the tag the
+/// engine's scope builds for a holder's mutation of file 8, judged by a
+/// minter table (node 9, the file grants' owner) once file 8's grant is
+/// outwaited there, is refused: `LockLapsed` for the op. Without file 8's
+/// token the tag names file 7's live grant only and passes. (Approximates
+/// the core, whose guard and executor check are `register_op` and
+/// `check_tag`: the authority crate cannot be driven from here.)
+#[test]
+fn xfile_x7e_a_holders_write_after_its_files_grant_lapsed_at_the_minter_is_refused() {
+    let f = fenced_fs();
+    let minter = Meta::open_in_memory().unwrap();
+    let t0 = crate::locks::now();
+    let gx = minter
+        .locks()
+        .grant(9, 1, 7, LockMode::Exclusive, t0.wait.plus(20_000), 0);
+    let gy = minter
+        .locks()
+        .grant(9, 1, 8, LockMode::Exclusive, t0.wait.plus(6_000), 0);
+    // File 7's window ends first here (so a tag of one token per minter names
+    // it alone), though its record at the minter is long (renewed).
+    xf_hold_and_lock(&f.meta, 7, gx, t0.honour.plus(5_000), 5, 0);
+    xf_hold_and_lock(&f.meta, 8, gy, t0.honour.plus(6_000), 5, 0);
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let _scope = locks.tag_scope(None, Some(5), None);
+    let tag = crate::locks::current_tag_for(|| vec![8]).unwrap();
+    assert!(
+        tag.0.iter().any(|t| t.grant == gy),
+        "the tag lacks file 8's grant: {tag:?}"
+    );
+    assert_eq!(
+        minter.locks().check_tag(&tag, t0),
+        Ok(()),
+        "refused while both grants are live"
+    );
+    // File 8's grant is outwaited at the minter, file 7's lives on.
+    let later = t0.plus(7_000);
+    let refused = minter
+        .locks()
+        .check_tag(&tag, later)
+        .expect_err("the lapsed grant's token passed the minter's check");
+    assert_eq!(refused.grant, gy);
+    assert!(minter.locks().get(gx).is_some(), "file 7's grant ended");
+    let bare = constellation_meta::locks::LockTag(
+        tag.0.iter().filter(|t| t.grant == gx).copied().collect(),
+    );
+    assert_eq!(bare.0.len(), 1);
+    assert_eq!(
+        minter.locks().check_tag(&bare, later),
+        Ok(()),
+        "file 7's token alone is not live at the minter"
+    );
+}

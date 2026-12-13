@@ -4405,3 +4405,312 @@ fn xfile_a_restart_forgets_the_old_cores_registered_inodes() {
         "a dead core's op still holds file 8"
     );
 }
+
+/// `ino` 8's release at node 2 under `grant` (recalled at both ends here;
+/// `unlocker` unlocks): the `LockReleased` it sent, if any, and the
+/// actions.
+fn xf_release_8_as(x: &mut Xf, grant: GrantId, unlocker: u64) -> (Option<PeerMsg>, Vec<Action>) {
+    sync(&x.cell, &x.r);
+    x.r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::LockRecall {
+            req: OpId(78),
+            ino: 8,
+            grant,
+        },
+    });
+    sync(&x.cell, &x.r);
+    let _woke = x.r.meta.locks().local_unlock(8, unlocker, 0, 9, x.r.clk());
+    assert!(x.r.meta.locks().begin_release(8).is_some());
+    sync(&x.cell, &x.r);
+    let out = x.r.step(Event::LockFlushed {
+        ino: 8,
+        grant,
+        ok: true,
+    });
+    (xf_released(&out, grant), out)
+}
+
+/// X14 (S7, killer of `x_pin_exact_id`): the core ended an own write of file
+/// 8 in doubt (its registration is gone; only the doubt's pin, to its
+/// token's window end, holds the release), then the owner renamed file 8's
+/// grant (a minter move). The renamed grant's release still waits to the
+/// old token's window end, and then neither is released nor kept: the op
+/// may have executed under the old id until then. Red on a pin read by the
+/// exact id.
+#[test]
+fn xfile_x14_a_renamed_grants_release_waits_for_the_old_tokens_window() {
+    let mut x = xf_setup(5, false);
+    let window = 3 * x.r.core.dl_t().client_deadline;
+    let until = hm(x.r.now.plus(window));
+    let tag = LockTag(vec![LockToken::minted(x.gy, until, x.r.clk(), 2)]);
+    x.r.meta.locks().tag_begin(&tag, x.r.clk());
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some(), "not sent (tag {tag:?})");
+    let end = until_finished(&mut x.r, &x.cell, rid);
+    assert!(
+        replies(&end)
+            .iter()
+            .any(|(r, a)| *r == rid && matches!(a, ClientReply::InDoubt)),
+        "not ended in doubt: {end:?}"
+    );
+    sync(&x.cell, &x.r);
+    x.r.meta.locks().tag_end(&tag, true, x.r.clk());
+    let locks = x.r.meta.locks();
+    assert!(
+        !locks.release_held_by_ino(8, x.r.clk()),
+        "the core's registration outlived the op"
+    );
+    assert!(
+        matches!(locks.release_blocked(x.gy, x.r.clk()), Some(Some(_))),
+        "the doubt's pin is not there"
+    );
+    // The minter move: file 8's grant is `gy2` here, `gy` its lineage.
+    let gy2 = GrantId {
+        node: 1,
+        seq: x.gy.seq + 1000,
+    };
+    locks.note_continues(
+        &x.holder.meta.locks().get(x.gy).expect("node 1 has gy"),
+        gy2,
+    );
+    let _ = locks.install_held(8, held_of(&x.r, gy2));
+    let (rel, _) = xf_release_8_as(&mut x, gy2, 5);
+    assert!(
+        rel.is_none(),
+        "the renamed grant was released inside the old token's window"
+    );
+    let end_h = until.0;
+    let mut all = Vec::new();
+    while x.r.clk().honour.0 + 200 < end_h {
+        assert!(
+            x.r.meta.locks().held(8).is_some(),
+            "the renamed grant left inside the old token's window"
+        );
+        all.extend(xf_run(&mut x, 50));
+    }
+    assert!(
+        xf_released(&all, gy2).is_none(),
+        "released inside the old token's window"
+    );
+    all.extend(xf_run(&mut x, 1_000));
+    assert!(
+        xf_released(&all, gy2).is_none(),
+        "a doubted grant was released, not left to its owner's outwait"
+    );
+    assert!(
+        x.r.meta.locks().held(8).is_none(),
+        "the renamed grant is still held past the old token's window"
+    );
+}
+
+/// X11c (S3, the O1-doubted-rotation part of X11): owner 5's write (O1,
+/// tag `[gx, gy]`) ended in doubt, so file 8's grant wants a rotation; file
+/// 8 is recalled with a second own write of it (O2) in flight, which holds
+/// its release. The rotation is not held behind the release (the release
+/// waits for O2, O2 for the rotation's gate: no cycle): the rotation and
+/// the release both end within `3 × forward_timeout`, the grant never
+/// lapses and O2 is not refused. Red before the fix (the release goes at
+/// once, or the rotation never ends).
+#[test]
+fn xfile_x11c_a_doubted_rotation_and_a_held_release_both_end_without_a_lapse() {
+    let mut x = xf_setup(5, false);
+    // (File 7's grant is long here too: O1 ends in doubt only after the
+    // client deadline, far past the fixture's short window for it.)
+    let _ = x.r.meta.locks().install_held(7, held_of(&x.r, x.gx));
+    // O1's windows are over long before its in-doubt end: no pin holds the
+    // release, only the doubt's rotation is left.
+    let short = |g| LockToken::minted(g, hm(x.r.now.plus(500)), x.r.clk(), 2);
+    let tag1 = LockTag(vec![short(x.gx), short(x.gy)]);
+    x.r.meta.locks().tag_begin(&tag1, x.r.clk());
+    let (rid1, _, fwd1) = xf_submit(&mut x, 1, 8, &tag1);
+    assert!(fwd1.is_some(), "O1 not sent (tag {tag1:?})");
+    let end = until_finished(&mut x.r, &x.cell, rid1);
+    assert!(
+        replies(&end)
+            .iter()
+            .any(|(r, a)| *r == rid1 && matches!(a, ClientReply::InDoubt)),
+        "O1 not ended in doubt: {end:?}"
+    );
+    sync(&x.cell, &x.r);
+    x.r.meta.locks().tag_end(&tag1, true, x.r.clk());
+    assert!(
+        x.r.meta.locks().rotation_wanted(x.gy),
+        "file 8's grant is not to be rotated: {}",
+        x.r.meta.locks().rotation_state_debug()
+    );
+    let bound = 3 * x.r.core.cfg.forward_timeout_ms;
+    // (O2 is held behind the doubt's gate until the rotation, registered
+    // all the same: R1(c) holds file 8's release for it.)
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (rid2, _, _) = xf_submit(&mut x, 2, 8, &tag);
+    assert!(
+        x.r.meta.locks().release_held_by_ino(8, x.r.clk()),
+        "O2 holds nothing of file 8"
+    );
+    assert!(x.holder.meta.locks().mark_recalled(x.gy));
+    sync(&x.cell, &x.r);
+    x.r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::LockRecall {
+            req: OpId(77),
+            ino: 8,
+            grant: x.gy,
+        },
+    });
+    sync(&x.cell, &x.r);
+    let _woke = x.r.meta.locks().local_unlock(8, 5, 0, 9, x.r.clk());
+    assert!(x.r.meta.locks().begin_release(8).is_some());
+    sync(&x.cell, &x.r);
+    let out = x.r.step(Event::LockFlushed {
+        ino: 8,
+        grant: x.gy,
+        ok: true,
+    });
+    assert!(
+        !sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LockReleased { ino: 8, .. })),
+        "released with O2 in the core: {out:?}"
+    );
+    let (mut answered, mut rotation_reqs) = (Vec::new(), Vec::new());
+    let (mut rotated, mut ended_at) = (None, None);
+    let (mut released, mut refused, mut o2_answered) = (false, false, false);
+    let mut o2_at = None;
+    let mut all = out;
+    let mut t = 0;
+    while t <= bound {
+        let forwards: Vec<PeerMsg> = sends(&all)
+            .into_iter()
+            .filter(|(_, m)| matches!(m, PeerMsg::MutateRequest { .. }))
+            .map(|(_, m)| m.clone())
+            .collect();
+        for m in forwards {
+            let PeerMsg::MutateRequest { req, .. } = &m else {
+                continue;
+            };
+            if answered.contains(req) {
+                continue;
+            }
+            answered.push(*req);
+            let (outcome, _) = xf_judge(&mut x, &m);
+            sync(&x.cell, &x.r);
+            let more = x.r.step(Event::Peer {
+                from: 1,
+                msg: xf_reply(&m, outcome),
+            });
+            all.extend(more);
+        }
+        let renewals: Vec<(OpId, Vec<crate::event::LockRenewEntry>)> = sends(&all)
+            .into_iter()
+            .filter_map(|(_, m)| match m {
+                PeerMsg::LockRenew { req, entries, .. } if entries.iter().any(|e| e.rotate) => {
+                    Some((*req, entries.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (req, entries) in renewals {
+            if rotation_reqs.contains(&req) {
+                continue;
+            }
+            rotation_reqs.push(req);
+            sync(&x.hcell, &x.holder);
+            let hout = x.holder.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LockRenew {
+                    req,
+                    entries: entries.clone(),
+                    sent: x.r.clk().honour,
+                    clock: 2,
+                },
+            });
+            // Node 1's answer, then what it sent besides (the recall of the
+            // new id, again).
+            let mut back: Vec<PeerMsg> = sends(&hout)
+                .into_iter()
+                .filter(|(to, _)| *to == 2)
+                .map(|(_, m)| m.clone())
+                .collect();
+            back.sort_by_key(|m| !matches!(m, PeerMsg::LockRenewed { .. }));
+            for m in back {
+                if matches!(m, PeerMsg::LockRenewed { .. })
+                    && entries.iter().any(|e| e.grant == x.gy)
+                {
+                    rotated = Some(());
+                }
+                sync(&x.cell, &x.r);
+                let more = x.r.step(Event::Peer { from: 1, msg: m });
+                all.extend(more);
+            }
+        }
+        let flushes: Vec<GrantId> = all
+            .iter()
+            .filter_map(|a| match a {
+                Action::LockFlush { ino: 8, grant } => Some(*grant),
+                _ => None,
+            })
+            .collect();
+        for grant in flushes {
+            sync(&x.cell, &x.r);
+            let more = x.r.step(Event::LockFlushed {
+                ino: 8,
+                grant,
+                ok: true,
+            });
+            all.extend(more);
+        }
+        released |= xf_any_release(&all);
+        refused |= xf_refused_lapsed(&all, rid2);
+        if !o2_answered && replies(&all).iter().any(|(r, _)| *r == rid2) {
+            o2_answered = true;
+            o2_at = Some(t);
+        }
+        match x.r.meta.locks().held(8) {
+            Some(h) => assert!(
+                h.until > x.r.clk().honour,
+                "file 8's grant lapsed at {t} ms"
+            ),
+            None => {
+                ended_at.get_or_insert(t);
+            }
+        }
+        if rotated.is_some() && o2_answered && (released || ended_at.is_some()) {
+            break;
+        }
+        all = xf_run(&mut x, 10);
+        t += 10;
+    }
+    assert!(
+        rotated.is_some(),
+        "the doubted grant was not rotated within {bound} ms: {}",
+        x.r.meta.locks().rotation_state_debug()
+    );
+    assert!(
+        o2_answered,
+        "O2 got no answer within {bound} ms (rotated {rotated:?}, released {released}, ended {ended_at:?}): {}",
+        x.r.meta.locks().rotation_state_debug()
+    );
+    assert!(
+        released || ended_at.is_some(),
+        "the release did not end within {bound} ms (o2 at {o2_at:?}, rotated {rotated:?}): {:?} {}",
+        x.r.meta.locks().held(8),
+        {
+            let l = x.r.meta.locks();
+            let id = l.held(8).map(|h| h.id).unwrap_or(x.gy);
+            format!(
+                "blocked {:?} ino {} ops {} t {t}",
+                l.release_blocked(id, x.r.clk()),
+                l.release_held_by_ino(8, x.r.clk()),
+                l.release_held_by_ops(8, x.r.clk())
+            )
+        }
+    );
+    assert!(!refused, "O2 was refused for a lapsed grant");
+}
+
+fn xf_any_release(out: &[Action]) -> bool {
+    sends(out)
+        .iter()
+        .any(|(_, m)| matches!(m, PeerMsg::LockReleased { ino: 8, .. }))
+}
