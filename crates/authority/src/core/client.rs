@@ -1168,6 +1168,12 @@ impl Core {
                     "ADR-91: refused an own op whose tag lacks the file token of a held grant \
                      it writes under (LockLapsed, nothing sent)"
                 );
+                // Refused with nothing registered by this call; one held
+                // for a rotation (`lock_release_deferred`) was registered at
+                // its first submit and ends here, as at any finish.
+                if replica.locks().has_op(rid) {
+                    self.end_tagged_hold(now, rid, false, replica);
+                }
                 out.push(Action::Reply {
                     rid,
                     reply: ClientReply::Outcome(MutateOutcome::LockLapsed),
@@ -8862,28 +8868,39 @@ impl Core {
 
     fn end_lock_hold(&mut self, now: Now, c: &ClientOp, rid: Rid, replica: &dyn Replica) {
         if Self::holds_lock_op(c.origin, rid, self.cfg.node_id, &c.tag) {
-            // ADR-86 (reporting).
-            if let Some(ms) = replica.locks().end_hold_lapse(rid, now.wait) {
-                self.stats.lock_finish_past_hold += 1;
-                self.stats.lock_finish_past_hold_ms_max =
-                    self.stats.lock_finish_past_hold_ms_max.max(ms);
-                if c.settle_withdraw_failed {
-                    self.stats.lock_finish_past_hold_withdraw_failed += 1;
-                }
-                tracing::debug!(
-                    node = self.cfg.node_id,
-                    ?rid,
-                    lapse_ms = ms,
-                    withdraw_failed = c.settle_withdraw_failed,
-                    "lockspan: the core finished a tagged op past its doubt hold"
-                );
-            }
-            if c.settle_withdraw_failed {
-                self.stats.lock_settle_withdraw_failed += 1;
-            }
+            self.end_tagged_hold(now, rid, c.settle_withdraw_failed, replica);
         } else if c.origin == Origin::Client && rid.node == self.cfg.node_id {
             // ADR-91 R1(c): an untagged own op (`register_mut`).
             replica.locks().end_mut(rid, now);
+        }
+    }
+
+    /// ADR-86: the registration of the own tagged op `rid` ends
+    /// ([`LockTables::end_hold`]), with its reporting.
+    fn end_tagged_hold(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        withdraw_failed: bool,
+        replica: &dyn Replica,
+    ) {
+        if let Some(ms) = replica.locks().end_hold_lapse(rid, now.wait) {
+            self.stats.lock_finish_past_hold += 1;
+            self.stats.lock_finish_past_hold_ms_max =
+                self.stats.lock_finish_past_hold_ms_max.max(ms);
+            if withdraw_failed {
+                self.stats.lock_finish_past_hold_withdraw_failed += 1;
+            }
+            tracing::debug!(
+                node = self.cfg.node_id,
+                ?rid,
+                lapse_ms = ms,
+                withdraw_failed,
+                "lockspan: the core finished a tagged op past its doubt hold"
+            );
+        }
+        if withdraw_failed {
+            self.stats.lock_settle_withdraw_failed += 1;
         }
     }
 

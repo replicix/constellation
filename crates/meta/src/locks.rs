@@ -1834,8 +1834,11 @@ impl Inner {
             if !locked {
                 continue;
             }
+            // A lock of the op's owners on a file whose grant is no longer
+            // held here (it lapsed or was dropped: the lock stays, fenced):
+            // no token can name it. Refused (fail closed).
             let Some(h) = self.held.get(ino) else {
-                continue;
+                return Err(OwnerFenced);
             };
             // The token must name the held grant's lineage (M3: a grant
             // re-made on the inode since the op captured its token is
@@ -3412,7 +3415,8 @@ impl LockTables {
     /// ADR-91 R2 (the guard): `Err`, with nothing registered, when the tag
     /// lacks the file token of a grant held here on an inode in `mutates`
     /// that one of the tag's lock owners holds a local lock on (the token
-    /// must name that grant's current lineage). The owners are those the op's
+    /// must name that grant's current lineage), or no grant is held on the
+    /// inode at all (its lock stays, fenced). The owners are those the op's
     /// tokens were minted for ([`LockToken::owners`]); a token with none
     /// known leaves them unknown: any local lock on the inode counts (fail
     /// closed). The caller answers `LockLapsed` and sends nothing.

@@ -9798,7 +9798,8 @@ live grant, judged exactly at its owner, after the next holder's writes
   caller's lock owners holds a lock (`current_tag_for`), captured at the
   scope's first sight of the inode with its lineage. The core refuses
   (`LockLapsed`, nothing sent, nothing registered) an own op whose tag lacks
-  a token of the current lineage of such a grant. The owners are those the
+  a token of the current lineage of such a grant, or when no grant is held
+  on such an inode at all (its lock stays, fenced). The owners are those the
   op was tagged for (each token carries the set it was minted for, a local
   field, never on the wire); owners it cannot know count as any lock on the
   inode (fail closed). A holder's untagged own op is not refused: the engine

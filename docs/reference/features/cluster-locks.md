@@ -906,7 +906,9 @@ written under it. So the check also happens where the write is recorded
   nothing sent; the engine may re-send it under the renewed grant, and
   the client sees `EIO` only if that fails too), and a re-send after the
   file's grant lapsed and was taken again is refused too. The owners it
-  asks of are those the operation was tagged for. A write of a file by a process holding no
+  asks of are those the operation was tagged for, and a lock on a file
+  whose grant this node no longer holds (lapsed, dropped, the lock left
+  fenced) is refused as well. A write of a file by a process holding no
   lock on it names no grant for that file and makes no exclusion claim;
   the engine guarantees that a holder's own operation always carries the
   token (the core cannot tell an untagged operation of a holder from a
