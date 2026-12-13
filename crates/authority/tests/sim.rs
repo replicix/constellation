@@ -28223,13 +28223,20 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
 /// (the rebase onto ADR-87's answers and ADR-88 moved `locks-unlinked-
 /// delegated-blips-late-applied` 106 off the path (nothing relabelled): 168 of
 /// 0 to 2,999 takes its place.)
+/// (ADR-91's file tokens and its replaced-id note moved
+/// `locks-unlinked-delegated-blips-late-applied` 168 off the path (nothing
+/// relabelled): 5,406 of 0 to 11,999 takes its place; none of 0 to 2,999 is
+/// left.)
 #[test]
 fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
     let (mut failed, mut relabelled) = (Vec::new(), 0);
     for (label, seed) in [
         ("flex-tight-late-applied-all+unsettled", 356),
         ("flex-tight-late-applied-all+unsettled", 404),
-        ("locks-unlinked-delegated-blips-late-applied+unsettled", 168),
+        (
+            "locks-unlinked-delegated-blips-late-applied+unsettled",
+            5406,
+        ),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
