@@ -25877,6 +25877,68 @@ mod locks {
         );
     }
 
+    /// Q-LOCK-ENDHELD-TAINT: a recalled grant whose release flush failed
+    /// every attempt is still released (its expiry would drop it anyway),
+    /// but the dirty data that flush could not publish is still on the node.
+    /// The grant ends with the file tainted, as a lapse leaves it: the next
+    /// publication point discards that data (`EIO`) instead of publishing it
+    /// after the next holder's writes. Before, the grant ended untainted and
+    /// a later close published the data past the fence.
+    #[test]
+    fn xfile_endheld_a_release_after_failed_flushes_taints_the_file() {
+        let mut r = requester();
+        let grant = GrantId { node: 1, seq: 2 };
+        let req = lock_control(&mut r, 50, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(2),
+            },
+        });
+        let lock = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        r.meta.locks().local_set(42, lock, r.clk());
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockRecall {
+                req: OpId(69),
+                ino: 42,
+                grant,
+            },
+        });
+        assert!(r.meta.locks().local_unlock(42, 9, 0, u64::MAX, r.clk()));
+        r.step(Event::Control {
+            op: OpId(51),
+            req: Control::LockIdle { ino: 42 },
+        });
+        for attempt in 1..=5 {
+            let out = r.step(Event::LockFlushed {
+                ino: 42,
+                grant,
+                ok: false,
+            });
+            let released = sends(&out)
+                .iter()
+                .any(|(_, m)| matches!(m, PeerMsg::LockReleased { .. }));
+            assert_eq!(released, attempt == 5, "flush attempt {attempt}: {out:?}");
+        }
+        assert!(r.meta.locks().held(42).is_none(), "the grant ended");
+        assert!(
+            matches!(
+                r.meta.locks().take_discard(42, r.clk(), false),
+                constellation_meta::locks::Discard::Discard { .. }
+            ),
+            "the unflushed data of a grant released without its flush is not tainted"
+        );
+    }
+
     /// A push answers the op waiting for the inode even when it comes
     /// from a node other than the one the op last asked (the owner
     /// changed with a delegation, or a redirect is in flight): dropped,
