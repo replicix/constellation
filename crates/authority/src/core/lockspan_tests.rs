@@ -2937,3 +2937,357 @@ fn ackfix_u12g_an_op_in_an_archive_wait_pins_no_doubt_and_wants_no_rotation() {
         "a rotation is wanted for an op still in flight"
     );
 }
+
+
+// ------------------------------------------- Q-LOCK-CROSSFILE-INFLIGHT
+
+/// Node 1 minted `gx` (file 7), `gy` (file 8) and `gz` (file 9) for node 2.
+struct Xf {
+    holder: Harness,
+    hcell: Cell,
+    r: Harness,
+    cell: Cell,
+    gx: GrantId,
+    gy: GrantId,
+    gz: GrantId,
+}
+
+/// The grants of [`Xf`], node 1's lease made to last (the harness has no
+/// bucket to renew it in). Node 2 holds `gx` with a shorter window than
+/// `gy`, so a tag built per minter names `gx` only. `writer`: 5 locks files
+/// 7 and 8 (it writes file 8 under its own lock); 6 locks only file 7 (file
+/// 8 is locked by owner 5). `gy_lapses`: `gy` is short at both ends (its
+/// renewals will fail); `gx`'s record at node 1 is long (renewed).
+fn xf_setup(writer: u64, gy_lapses: bool) -> Xf {
+    let (mut holder, mut r) = pair();
+    holder
+        .core
+        .locks_start(holder.clk(), &holder.meta, &mut Vec::new());
+    r.core.locks_start(r.clk(), &r.meta, &mut Vec::new());
+    {
+        let (mut lease, ltag) = holder
+            .core
+            .lease
+            .held
+            .clone()
+            .expect("node 1 holds the lease");
+        let far = 1_000_000_000;
+        lease.expires_unix_ms += far;
+        lease.holder_expires_ms += far;
+        lease.holder_wait_ms += far;
+        let now = holder.clk();
+        holder.core.lease.adopt(now, lease, ltag, None);
+    }
+    let hcell = clocked(&holder);
+    let cell = clocked(&r);
+    let long = holder.clk().wait.plus(10_000_000);
+    let gy_until = if gy_lapses { 6_000 } else { 9_000_000 };
+    let gx = holder
+        .meta
+        .locks()
+        .grant(1, 2, 7, LockMode::Exclusive, long, 0);
+    let gy = holder.meta.locks().grant(
+        1,
+        2,
+        8,
+        LockMode::Exclusive,
+        holder.clk().wait.plus(gy_until),
+        0,
+    );
+    let gz = holder
+        .meta
+        .locks()
+        .grant(1, 2, 9, LockMode::Exclusive, long, 0);
+    let held = |id: GrantId, ms: u64| HeldGrant {
+        until: hm(r.now.plus(ms)),
+        renew_at: hm(r.now.plus(ms / 2)),
+        ..held_of(&r, id)
+    };
+    r.meta.locks().install_held(7, held(gx, 5_000));
+    r.meta.locks().install_held(8, held(gy, gy_until));
+    r.meta.locks().install_held(9, held(gz, 9_000_000));
+    match writer {
+        5 => {
+            assert_eq!(lock(&r, &cell, 7, 5, (0, 9)), LocalOutcome::Done);
+            assert_eq!(lock(&r, &cell, 8, 5, (0, 9)), LocalOutcome::Done);
+        }
+        6 => {
+            assert_eq!(lock(&r, &cell, 7, 6, (20, 29)), LocalOutcome::Done);
+            assert_eq!(lock(&r, &cell, 8, 5, (0, 9)), LocalOutcome::Done);
+        }
+        _ => panic!("writer 5 or 6"),
+    }
+    Xf {
+        holder,
+        hcell,
+        r,
+        cell,
+        gx,
+        gy,
+        gz,
+    }
+}
+
+/// The writer's tag as the engine builds it today (one token per minter,
+/// the window that ends first), counted in flight, and `setattr(8)`
+/// submitted with it. Its rid, tag and the first forward to node 1 (`None`:
+/// none left).
+fn xf_write(x: &mut Xf, writer: u64) -> (Rid, LockTag, Option<PeerMsg>) {
+    sync(&x.cell, &x.r);
+    let tag = x
+        .r
+        .meta
+        .locks()
+        .owner_tag(&[writer], x.r.clk(), 2)
+        .expect("the writer holds honoured grants");
+    x.r.meta.locks().tag_begin(&tag, x.r.clk());
+    let rid = x.r.rid(1);
+    let out = x.r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(8),
+        tag: tag.clone(),
+    });
+    let fwd = sends(&out).into_iter().find_map(|(to, m)| {
+        (to == 1 && matches!(m, PeerMsg::MutateRequest { .. })).then(|| m.clone())
+    });
+    (rid, tag, fwd)
+}
+
+/// Node 1 handles `fwd`: its answer to node 2, and whether the op's token
+/// passed node 1's check (no token rejection counted; N1: not inferred from
+/// the outcome).
+fn xf_judge(x: &mut Xf, fwd: &PeerMsg) -> (MutateOutcome, bool) {
+    let before = x.holder.meta.locks().stats().token_rejections;
+    sync(&x.hcell, &x.holder);
+    let hout = x.holder.step_archived(Event::Peer {
+        from: 2,
+        msg: fwd.clone(),
+    });
+    let passed = x.holder.meta.locks().stats().token_rejections == before;
+    let outcome = sends(&hout)
+        .into_iter()
+        .find_map(|(to, m)| match m {
+            PeerMsg::MutateReply { outcome, .. } if to == 2 => Some(outcome.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("node 1 did not answer the forward: {hout:?}"));
+    (outcome, passed)
+}
+
+/// File 8 recalled at both ends; `unlocker` unlocks it; its release begins
+/// and its flush is reported: the `LockReleased` it sent, if any.
+fn xf_release_8(x: &mut Xf, unlocker: u64) -> (Option<PeerMsg>, Vec<Action>) {
+    assert!(x.holder.meta.locks().mark_recalled(x.gy));
+    sync(&x.cell, &x.r);
+    x.r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::LockRecall {
+            req: OpId(77),
+            ino: 8,
+            grant: x.gy,
+        },
+    });
+    sync(&x.cell, &x.r);
+    let _woke = x.r.meta.locks().local_unlock(8, unlocker, 0, 9, x.r.clk());
+    assert!(x.r.meta.locks().begin_release(8).is_some());
+    sync(&x.cell, &x.r);
+    let out = x.r.step(Event::LockFlushed {
+        ino: 8,
+        grant: x.gy,
+        ok: true,
+    });
+    (xf_released(&out, x.gy), out)
+}
+
+fn xf_released(out: &[Action], gy: GrantId) -> Option<PeerMsg> {
+    sends(out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::LockReleased { ino: 8, grant, .. } if *grant == gy => Some(m.clone()),
+        _ => None,
+    })
+}
+
+/// X1 / X1n body. The writer's forward of `setattr(8)` is in transit; its
+/// caller gives up (an interrupt: the scope ends in doubt) while the core
+/// still has the op. File 8 is recalled and owner 5 unlocks it. The release
+/// must wait while the core has an op that mutates file 8; then, once node
+/// 1 answers the op, it goes. On main: released at once, node 1 ends `gy`,
+/// and the forward then passes node 1's token check under `gx` (live,
+/// judged exactly) on file 8, which node 1 may have granted elsewhere.
+fn xf_x1(writer: u64) {
+    let mut x = xf_setup(writer, false);
+    let (rid, tag, fwd) = xf_write(&mut x, writer);
+    let fwd = fwd.expect("forwarded to node 1");
+    assert!(
+        tag.0.iter().all(|t| t.grant != x.gy) || writer == 5,
+        "a writer with no lock on file 8 named its grant: {tag:?}"
+    );
+    sync(&x.cell, &x.r);
+    x.r.meta.locks().pin_in_doubt(&tag, Some(rid));
+    x.r.meta.locks().tag_end(&tag, true, x.r.clk());
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(x.r.core.clients.contains_key(&rid), "the core still has the op");
+    if let Some(rel) = rel {
+        sync(&x.hcell, &x.holder);
+        x.holder.step(Event::Peer { from: 2, msg: rel });
+        let gone = x.holder.meta.locks().get(x.gy).is_none();
+        let (outcome, passed) = xf_judge(&mut x, &fwd);
+        panic!(
+            "file 8's grant was released while the core still has an own write of file 8 \
+             (tag {tag:?}); node 1 ended it (record gone: {gone}), then judged the forward: \
+             token passed {passed}, {outcome:?}"
+        );
+    }
+    let (outcome, passed) = xf_judge(&mut x, &fwd);
+    assert!(passed, "the forward was refused for its token: {outcome:?}");
+    let reply = PeerMsg::MutateReply {
+        req: match &fwd {
+            PeerMsg::MutateRequest { req, .. } => *req,
+            _ => unreachable!("a forward"),
+        },
+        outcome,
+        base: None,
+        position: constellation_meta::Position::ZERO,
+        gen: 0,
+        own_chunks: OwnChunks::None,
+        own_rows: None,
+        committed: false,
+        non_stealable: false,
+        stamp: None,
+    };
+    sync(&x.cell, &x.r);
+    let mut all = x.r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    });
+    assert!(!x.r.core.clients.contains_key(&rid), "the op did not end");
+    // N4: the release goes within the poll that follows the op's end.
+    // (`RELEASE_WAIT_POLL_MS`, 250 ms, in 10 ms steps, plus two.)
+    for _ in 0..27 {
+        if xf_released(&all, x.gy).is_some() {
+            break;
+        }
+        x.r.advance(10);
+        sync(&x.cell, &x.r);
+        all.extend(fire_all(&mut x.r));
+    }
+    assert!(
+        xf_released(&all, x.gy).is_some(),
+        "the release did not go within a poll of the op's end"
+    );
+}
+
+/// X1: the writer (owner 5) holds file 8's lock itself. Red on main.
+#[test]
+fn xfile_x1_a_release_waits_for_an_own_op_in_flight_on_its_file() {
+    xf_x1(5);
+}
+
+/// X1n: the writer (owner 6) holds no lock on file 8 (owner 5 does): R1
+/// alone orders this release (S9: killer of `x_r1_off`). Red on main.
+#[test]
+fn xfile_x1n_a_release_waits_for_a_non_holders_op_in_flight_on_its_file() {
+    xf_x1(6);
+}
+
+/// X2 / X2d body. Owner 5 writes file 8 under its own lock; `gy`'s renewals
+/// fail, it lapses, and node 1 outwaits it (its record expires; node 1 may
+/// grant file 8 elsewhere). The write may not pass node 1's token check
+/// after that: either nothing left without file 8's grant in its tag (the
+/// core refused or re-tagged it), or the forward is refused there. On main
+/// the forward carries `gx` only (live at node 1: judged exactly) and passes.
+/// `in_doubt` (N2): node 2's core ends the op in doubt first (its rotation
+/// of `gx` wanted, never answered: nothing reaches node 1).
+fn xf_x2(in_doubt: bool) {
+    let mut x = xf_setup(5, true);
+    let (rid, _tag, fwd) = xf_write(&mut x, 5);
+    if in_doubt {
+        let end = until_finished(&mut x.r, &x.cell, rid);
+        assert!(
+            replies(&end)
+                .iter()
+                .any(|(r, a)| *r == rid && matches!(a, ClientReply::InDoubt)),
+            "not ended in doubt: {end:?}"
+        );
+    }
+    let Some(fwd) = fwd else {
+        // Refused at the submit (M1's core guard): nothing can land.
+        return;
+    };
+    x.holder.advance(6_000 + 1_000);
+    sync(&x.hcell, &x.holder);
+    let _ = fire_all(&mut x.holder);
+    let wait = x.holder.clk().wait;
+    assert!(
+        x.holder
+            .meta
+            .locks()
+            .get(x.gy)
+            .is_none_or(|g| g.until <= wait),
+        "file 8's grant is not outwaited at node 1"
+    );
+    assert!(
+        x.holder
+            .meta
+            .locks()
+            .get(x.gx)
+            .is_some_and(|g| g.until > wait),
+        "file 7's grant ended at node 1"
+    );
+    let (outcome, passed) = xf_judge(&mut x, &fwd);
+    assert!(
+        !passed,
+        "a write of file 8 passed node 1's token check after file 8's grant was outwaited \
+         there: {outcome:?}"
+    );
+    assert_eq!(outcome, MutateOutcome::LockLapsed);
+}
+
+/// X2 (H2, review 7 S5): the core still has the op. Red on main.
+#[test]
+fn xfile_x2_an_exact_cross_file_token_does_not_outlive_its_files_lapsed_grant() {
+    xf_x2(false);
+}
+
+/// X2d (N2): the core ended the op in doubt, `gx`'s rotation pending.
+/// Red on main.
+#[test]
+fn xfile_x2d_a_doubted_cross_file_write_does_not_outlive_its_files_lapsed_grant() {
+    xf_x2(true);
+}
+
+/// X2c (controls, M7; green on main): after file 8's grant is outwaited at
+/// node 1, a forward of `setattr(8)` whose tag names it is refused whatever
+/// the order of the tokens and however many one minter has (a check that
+/// reads only the first or the last token per minter passes `gx`).
+#[test]
+fn xfile_x2c_a_forward_naming_its_files_lapsed_grant_is_refused() {
+    let x0 = xf_setup(5, true);
+    let (gx, gy, gz) = (x0.gx, x0.gy, x0.gz);
+    drop(x0);
+    for order in [vec![gx, gy], vec![gy, gx], vec![gx, gy, gz], vec![gz, gx, gy]] {
+        let mut x = xf_setup(5, true);
+        assert_eq!((x.gx, x.gy, x.gz), (gx, gy, gz), "grant ids differ per setup");
+        let tag = LockTag(order.iter().map(|g| LockToken::window(*g, 500)).collect());
+        let rid = x.r.rid(1);
+        sync(&x.cell, &x.r);
+        let out = x.r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op: setattr(8),
+            tag,
+        });
+        let fwd = sends(&out)
+            .into_iter()
+            .find_map(|(to, m)| {
+                (to == 1 && matches!(m, PeerMsg::MutateRequest { .. })).then(|| m.clone())
+            })
+            .unwrap_or_else(|| panic!("no forward: {out:?}"));
+        x.holder.advance(6_000 + 1_000);
+        sync(&x.hcell, &x.holder);
+        let _ = fire_all(&mut x.holder);
+        let (outcome, passed) = xf_judge(&mut x, &fwd);
+        assert!(!passed, "order {order:?}: token passed ({outcome:?})");
+        assert_eq!(outcome, MutateOutcome::LockLapsed, "order {order:?}");
+    }
+}
