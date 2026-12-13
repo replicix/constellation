@@ -331,6 +331,25 @@ impl TouchSet {
         set
     }
 
+    /// ADR-91 (M5): the keys of `op` as the core holds them, with the
+    /// unlink's victim looked up as the submitter sees it: `.inos` are the
+    /// inodes the op mutates — what R1 holds a release for and R2 names a
+    /// file token for. The one function the engine's scope, the core's
+    /// registration and its conflict keys use.
+    pub fn mutated(
+        op: &crate::mutate::MutateOp,
+        lookup: &dyn Fn(u64, &str) -> Option<u64>,
+        names: &dyn Fn(u64, usize) -> NamePrefix,
+    ) -> Self {
+        let mut set = Self::from_op_in_names(op, lookup, names);
+        if let crate::mutate::MutateOp::Unlink { parent, name } = op {
+            if let Some(i) = lookup(*parent, name) {
+                set.inos.insert(i);
+            }
+        }
+        set
+    }
+
     /// [`Self::from_op_in`] plus, for each inode the op takes a name away
     /// from (an unlink, the names a rename or an exchange moves, the name
     /// a rename overwrites) whose *primary* name that is, the name that

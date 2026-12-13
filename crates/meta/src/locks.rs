@@ -3125,7 +3125,17 @@ impl LockTables {
     /// ([`Self::end_hold`] ends it). A rid finished earlier and submitted
     /// again (a retry by rid) is held again: a registered rid's doubt is
     /// held before `finished_rids` is looked at.
-    pub fn register_op(&self, rid: crate::rid::Rid, inos: Vec<u64>, tag: &LockTag) {
+    ///
+    /// ADR-91 (skeleton): `mutates`, the inodes the op mutates, and the
+    /// `Err` of the file-token guard come with the fix; never `Err` yet.
+    pub fn register_op(
+        &self,
+        rid: crate::rid::Rid,
+        inos: Vec<u64>,
+        mutates: &[u64],
+        tag: &LockTag,
+    ) -> Result<(), OwnerFenced> {
+        let _ = mutates;
         let mut g = self.lock();
         // The whole files the op's process works on: every inode its lock
         // owners hold a lock on (those the tag's grants were minted for) and
@@ -3185,6 +3195,55 @@ impl LockTables {
             g.tag_owners.retain(|_, o| !o.is_empty());
         }
         self.core_ops_n.store(g.core_ops.len(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// ADR-91 R1(c) (skeleton, inert until the fix): the core has this
+    /// node's own untagged client op `rid`, which mutates `mutates`.
+    pub fn register_mut(&self, rid: crate::rid::Rid, mutates: &[u64]) {
+        let _ = (rid, mutates);
+    }
+
+    /// ADR-91 R1(a) (skeleton, inert until the fix): a scope of this node's
+    /// own op starts counting a mutation of each of `inos`; returns those
+    /// counted.
+    pub fn ino_begin(&self, inos: &[u64]) -> Vec<u64> {
+        let _ = inos;
+        Vec::new()
+    }
+
+    /// ADR-91 R1(a), R1(b) (skeleton, inert until the fix): the scope
+    /// [`Self::ino_begin`] counted `inos` for ended.
+    pub fn ino_end(
+        &self,
+        inos: &[u64],
+        in_doubt: bool,
+        rid: Option<crate::rid::Rid>,
+        until_h: Option<i64>,
+        now: Now,
+    ) {
+        let _ = (inos, in_doubt, rid, until_h, now);
+    }
+
+    /// ADR-91 R1 (skeleton, inert until the fix): whether the grant held
+    /// on `ino` must not be released yet for an own op on it.
+    pub fn release_held_by_ino(&self, ino: u64, now: Now) -> bool {
+        let _ = (ino, now);
+        false
+    }
+
+    /// ADR-91 R2 (skeleton, inert until the fix): the file tokens a
+    /// mutation of `inos` by the lock owners `owners` carries beside its
+    /// per-minter tag, with their inodes.
+    pub fn file_tokens(
+        &self,
+        owners: &[u64],
+        inos: &[u64],
+        now: Now,
+        clock: u64,
+    ) -> Result<Vec<(u64, LockToken)>, OwnerFenced> {
+        let _ = (owners, inos, now, clock);
+        Ok(Vec::new())
     }
 
     /// ADR-86: a core of this node (re)started as `incarnation`: the ops an
@@ -7967,7 +8026,8 @@ mod token_tests {
             },
         );
         let rid = lockspan_rid(1);
-        t.register_op(rid, vec![9], &LockTag::NONE);
+        t.register_op(rid, vec![9], &[], &LockTag::NONE)
+            .expect("no file token is required");
         t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
         let far = Now::same(10_000_000);
         assert_eq!(
@@ -7994,7 +8054,8 @@ mod token_tests {
         let g = GrantId { node: 1, seq: 1 };
         t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
         let rid = lockspan_rid(1);
-        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.register_op(rid, vec![7], &[], &LockTag::NONE)
+            .expect("no file token is required");
         t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
         t.restart_ops(2, Now::same(5_000));
         assert!(!t.has_op(rid));
@@ -8019,7 +8080,8 @@ mod token_tests {
         t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
         let rid = lockspan_rid(1);
         t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
-        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.register_op(rid, vec![7], &[], &LockTag::NONE)
+            .expect("no file token is required");
         assert_eq!(
             t.local_set(7, lk(101, true, 0, 9), Now::same(10_000_000)),
             LocalOutcome::Predecessor
@@ -8041,7 +8103,8 @@ mod token_tests {
             },
         );
         let rid = lockspan_rid(1);
-        t.register_op(rid, vec![9], &LockTag::NONE);
+        t.register_op(rid, vec![9], &[], &LockTag::NONE)
+            .expect("no file token is required");
         assert_eq!(
             t.rotate_doubted(
                 &LockTag(vec![LockToken::window(g, 50)]),
@@ -8106,7 +8169,8 @@ mod token_tests {
             },
         );
         let rid = lockspan_rid(1);
-        t.register_op(rid, vec![9], &LockTag(vec![LockToken::window(g, 50)]));
+        t.register_op(rid, vec![9], &[], &LockTag(vec![LockToken::window(g, 50)]))
+            .expect("no file token is required");
         t.restart_ops(2, Now::same(10));
         assert!(t.rotation_wanted(g));
         assert_eq!(
@@ -8273,9 +8337,11 @@ mod token_tests {
         let g = GrantId { node: 1, seq: 1 };
         t.install_held(7, held(LockMode::Exclusive, i64::MAX / 4));
         let rid = lockspan_rid(1);
-        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.register_op(rid, vec![7], &[], &LockTag::NONE)
+            .expect("no file token is required");
         t.end_hold(rid);
-        t.register_op(rid, vec![7], &LockTag::NONE);
+        t.register_op(rid, vec![7], &[], &LockTag::NONE)
+            .expect("no file token is required");
         t.pin_in_doubt(&LockTag(vec![LockToken::window(g, 50)]), Some(rid));
         assert_eq!(
             t.local_set(7, lk(101, true, 0, 9), Now::same(5_000)),

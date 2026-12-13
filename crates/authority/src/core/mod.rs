@@ -1947,6 +1947,9 @@ pub struct Stats {
     /// Phase 2b round 2: drain ticks that held a delegate-accepted
     /// shadow's replay while its generation was live.
     pub replays_held_for_stream: u64,
+    /// ADR-91 (M6): drain ticks that held an own tagged replay of an
+    /// incarnation before file tokens, for a token memory from the start.
+    pub replays_held_unmarked: u64,
     /// Plan 46 M0.2 (C2g′), the replay queue's placeholders
     /// (`StrandedOp::await_retry`: another node's row `repair drop-held`
     /// rolled back, awaiting its requester's retry): entries held behind

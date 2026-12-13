@@ -2263,6 +2263,13 @@ pub fn current_tag() -> Result<LockTag, Code> {
     })
 }
 
+/// ADR-91 (skeleton, inert until the fix): [`current_tag`] for a mutation
+/// of the inodes `inos` gives.
+pub fn current_tag_for(inos: impl FnOnce() -> Vec<Ino>) -> Result<LockTag, Code> {
+    let _ = inos;
+    current_tag()
+}
+
 /// A mutation of this op was refused for a lapsed grant (`LockLapsed`):
 /// whether to send it again under a fresh rid and token — every grant it
 /// named is still held and honoured here, under a window that moved on

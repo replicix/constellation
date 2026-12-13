@@ -1160,11 +1160,15 @@ impl Core {
                 // submitted and finished): a caller that gives up on it while
                 // it waits here leaves a doubt that holds as long.
                 if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
-                    replica.locks().register_op(
+                    // (ADR-91 skeleton: the mutated inodes and the guard's
+                    // refusal come with the fix.)
+                    let registered = replica.locks().register_op(
                         rid,
                         conflict_keys(&op, replica).inos.iter().copied().collect(),
+                        &[],
                         &tag,
                     );
+                    debug_assert!(registered.is_ok());
                 }
                 self.stats.lock_rotation_deferred_ops += 1;
                 self.lk
@@ -1267,9 +1271,11 @@ impl Core {
         // (the same predicate as `end_lock_hold`, which unregisters it): a
         // doubt noted for it holds new owners back until the core is done.
         if Self::holds_lock_op(origin, rid, self.cfg.node_id, &tag) {
-            replica
-                .locks()
-                .register_op(rid, keys.inos.iter().copied().collect(), &tag);
+            let registered =
+                replica
+                    .locks()
+                    .register_op(rid, keys.inos.iter().copied().collect(), &[], &tag);
+            debug_assert!(registered.is_ok());
         }
         self.next_client_order += 1;
         self.clients.insert(
