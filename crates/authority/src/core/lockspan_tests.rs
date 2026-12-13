@@ -698,6 +698,67 @@ fn lockspan_l7_a_write_during_the_rotation_waits_and_goes_under_the_new_id() {
     assert_eq!(sent.0.first().map(|t| t.grant), Some(new));
 }
 
+/// ADR-91 R2 (F1): a write held for a rotation was registered at its
+/// submit; when the rotation is done and it goes out, the guard refuses it
+/// (a co-owner locked the file it writes, under a grant its tag does not
+/// name, while it was held). Refused, it is answered `LockLapsed`, nothing
+/// is sent, and its registration ends with it: no orphan (debug: the core's
+/// end-of-step assertion).
+#[test]
+fn xfile_f1_a_held_write_refused_when_it_goes_out_ends_its_registration() {
+    let mut d = doubted(7, 7, false);
+    let (_, req, entry) = until_rotation(&mut d.r, &d.cell, 2_000).expect("no rotation");
+    // Nothing is held on file 9 yet: the guard lets the write through.
+    let tag = LockTag(vec![LockToken::window(d.gx, 1_000_000)]);
+    let rid = d.r.rid(2);
+    sync(&d.cell, &d.r);
+    let out = d.r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(9),
+        tag,
+    });
+    assert!(
+        !sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid: x, .. } if *x == rid)),
+        "sent while the rotation is outstanding: {out:?}"
+    );
+    assert_eq!(d.r.core.stats.lock_rotation_deferred_ops, 1);
+    assert!(d.r.meta.locks().has_op(rid), "registered at its submit");
+    // While it is held, the co-owner locks file 9 under a grant held here.
+    let until = d.holder.clk().wait.plus(10_000_000);
+    let gz = d
+        .holder
+        .meta
+        .locks()
+        .grant(1, 2, 9, LockMode::Exclusive, until, 0);
+    d.r.meta.locks().install_held(9, held_of(&d.r, gz));
+    assert_eq!(lock(&d.r, &d.cell, 9, 6, (0, 9)), LocalOutcome::Done);
+    let reply = owner_answers(&mut d.holder, &d.hcell, req, entry, d.r.clk().honour);
+    sync(&d.cell, &d.r);
+    let out = d.r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    });
+    assert!(
+        replies(&out).iter().any(|(x, a)| *x == rid
+            && matches!(a, ClientReply::Outcome(MutateOutcome::LockLapsed))),
+        "the held write was not refused: {out:?}"
+    );
+    assert!(
+        !sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid: x, .. } if *x == rid)),
+        "a refused write was sent: {out:?}"
+    );
+    assert_eq!(
+        d.r.core.stats.lock_holds_orphaned_max, 0,
+        "the refused write's registration was left behind"
+    );
+    assert!(!d.r.meta.locks().has_op(rid), "still registered");
+}
+
 /// Control (m7, m2 at the answered exit): a tagged op answered `Accepted`
 /// rotates nothing, and the core's registration ends with it.
 #[test]
@@ -2349,16 +2410,25 @@ fn lockspan_h1_a_lost_id_awaiting_confirmation_does_not_hang_a_held_write() {
     });
     // Let go in the very step that loses the grant (review 5 S-J), both
     // the one held for the rotation and the one held for the confirmation.
-    assert!(
-        sends(&all)
+    // (Let go: sent, or refused at once as lapsed by the core's guard, which
+    // finds a local lock on a file whose grant is gone, ADR-91 M-1: either
+    // ends the hold.)
+    let let_go = |rid: Rid, all: &[Action]| {
+        sends(all)
             .iter()
-            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid: x, .. } if *x == rid)),
+            .any(|(_, m)| matches!(m, PeerMsg::MutateRequest { rid: x, .. } if *x == rid))
+            || replies(all).iter().any(|(r, a)| {
+                *r == rid && matches!(a, ClientReply::Outcome(MutateOutcome::LockLapsed))
+            })
+    };
+    assert!(
+        let_go(rid, &all),
         "the held write was not let go when its grant was lost: {all:?}"
     );
     // (The second is submitted: it waits at the gate behind the first, a
-    // write of the same file.)
+    // write of the same file, or is refused like it.)
     assert!(
-        d.r.core.clients.contains_key(&rid_b),
+        d.r.core.clients.contains_key(&rid_b) || let_go(rid_b, &all),
         "the write held for the confirmation was not let go when its grant was lost"
     );
     // Nothing of the lost id stays awaiting confirmation (the tick would
@@ -4049,6 +4119,64 @@ fn xfile_x18_a_non_holders_write_after_its_files_lapse_is_allowed() {
 }
 
 // ----------------------------------------------- ADR-91, Fable review 3
+
+/// M-1: the core's guard fails closed when a lock owner of the tag holds a
+/// local lock on a file whose grant is not held here any more (dropped at a
+/// lapse, `drop_held`): the lock is left fenced, and a write of the file
+/// under another file's token must not pass. Known owners (`[gx]` as
+/// `owner_tag` mints it) and unknown ones (a bare token) are both refused,
+/// nothing is sent and nothing registered. Red before the fix (the guard
+/// skipped a file with no held grant: the forward left).
+#[test]
+fn xfile_m1c_the_guard_refuses_a_local_lock_on_a_file_with_no_held_grant() {
+    let mut x = xf_setup(5, false);
+    let tag = x.r.meta.locks().owner_tag(&[5], x.r.clk(), 2).unwrap();
+    assert!(tag.0.iter().all(|t| t.grant != x.gy), "{tag:?}");
+    assert!(x.r.meta.locks().drop_held(8, x.gy));
+    assert!(x.r.meta.locks().held(8).is_none(), "gy is still held");
+    assert!(
+        !x.r.meta.locks().local_locks(8).is_empty(),
+        "owner 5's lock on file 8 is gone: the test lost its premise"
+    );
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_none(), "sent for a file with no held grant: {out:?}");
+    assert!(
+        xf_refused_lapsed(&out, rid),
+        "not refused as lapsed: {out:?}"
+    );
+    assert!(!x.r.meta.locks().has_op(rid), "registered though refused");
+
+    let mut x = xf_setup(5, false);
+    let bare = LockTag(vec![LockToken::window(x.gx, 500)]);
+    assert!(x.r.meta.locks().drop_held(8, x.gy));
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &bare);
+    assert!(fwd.is_none(), "an unknown owner's op was sent: {out:?}");
+    assert!(xf_refused_lapsed(&out, rid), "{out:?}");
+}
+
+/// X2g (M-1, the X2 variant): `gy` is outwaited at node 1 and dropped at
+/// node 2, owner 5's lock on file 8 stays (fenced). Its write of file 8
+/// under `[gx]` (live at node 1: judged exactly) is not sent. Red before the
+/// fix: it left and passed node 1's token check.
+#[test]
+fn xfile_x2g_a_write_after_its_files_grant_was_dropped_here_is_not_sent() {
+    let mut x = xf_setup(5, true);
+    let tag = x.r.meta.locks().owner_tag(&[5], x.r.clk(), 2).unwrap();
+    assert!(tag.0.iter().all(|t| t.grant != x.gy), "{tag:?}");
+    assert!(x.r.meta.locks().drop_held(8, x.gy));
+    x.holder.advance(6_000 + 1_000);
+    sync(&x.hcell, &x.holder);
+    let _ = fire_all(&mut x.holder);
+    let (rid, out, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    if let Some(fwd) = fwd {
+        let (outcome, passed) = xf_judge(&mut x, &fwd);
+        panic!(
+            "a write of file 8 left after its grant was dropped here and outwaited at node 1: \
+             token passed {passed}, {outcome:?}"
+        );
+    }
+    assert!(xf_refused_lapsed(&out, rid), "{out:?}");
+}
 
 /// M-2: every end of an own op that holds no lock (`register_mut`) ends its
 /// registration: the core's answer, its deadline (in doubt), and the orphan
