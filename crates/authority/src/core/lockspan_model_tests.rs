@@ -37,7 +37,15 @@
 //!   holds (any id of its lineage) that the owner does not have live (a
 //!   late refusal: a spurious `EIO`, or a flush's writes diverted to a
 //!   conflict copy), except ids the owner lost in a takeover (a non-final
-//!   mirror misses them; refused as before ADR-86);
+//!   mirror misses them; refused as before ADR-86), and, counted
+//!   (`left_under_superseded_id`, off with `LOCKSPAN_MODEL_I1_STRICT=1`),
+//!   a first send under an id the owner re-made since the core mapped the
+//!   tag, which node 2 holds now under the newer id: the model then asserts
+//!   of each such send that either the owner refused it and the engine's
+//!   next send names the newer id, or it passed the owner's check by the
+//!   window of an id with no record, with a live record of node 2's
+//!   continuing its lineage there (the holder unchanged); and counts how
+//!   each ended (`superseded_*`: landed, `EIO`, conflict copy, in doubt);
 //! - I2: the inodes registered for an op never shrink while it is registered;
 //! - I4: for an op that ended in doubt, while a copy of it as it left
 //!   would still pass the owner's token check (`check_tag`: the id live
@@ -249,6 +257,13 @@ enum Kind {
     DataFlush,
 }
 
+/// A first send under a superseded id (see `World::superseded`).
+#[derive(Clone, Copy)]
+struct Superseded {
+    old: GrantId,
+    ino: u64,
+}
+
 /// An engine scope that is open (one per op; keyed by its current rid).
 struct Scope {
     kind: Kind,
@@ -310,6 +325,12 @@ struct World {
     i4_only: bool,
     /// `LOCKSPAN_MODEL_I1_STRICT=1`: no exemption for a superseded id.
     i1_strict: bool,
+    /// The first sends counted as under a superseded id (the exemption of
+    /// I1), by rid, until the model has seen what became of each: the owner
+    /// refused it and the engine's reissue named the newer id, it landed
+    /// inside its window under a record that continues it, or its op ended
+    /// (counted). The reissue's rid takes the entry over.
+    superseded: BTreeMap<Rid, Superseded>,
     /// Per own op registered in the core, the inodes it counted toward the
     /// release hold when the core got it (S-1: not while the file's release
     /// was under way with no local lock left on it).
@@ -468,6 +489,7 @@ impl World {
             seed,
             i4_only: std::env::var("LOCKSPAN_MODEL_I4_ONLY").is_ok_and(|v| v == "1"),
             i1_strict: env_u64("LOCKSPAN_MODEL_I1_STRICT", 0) != 0,
+            superseded: BTreeMap::new(),
             reg_counted: BTreeMap::new(),
             file_tokens,
             deliver_pct: env_u64("LOCKSPAN_MODEL_DELIVER_PCT", 30),
@@ -949,6 +971,20 @@ impl World {
         if lapsed {
             self.fault("lock_lapsed");
         }
+        // I1's exemption: what became of a first send under a superseded id.
+        // Each end is counted: it landed (an answer), or its op ended in
+        // `EIO` (a refusal the engine did not reissue, an end in doubt) or,
+        // for a flush, in a conflict copy.
+        if let Some(kind) = self.scopes.get(&rid).map(|sc| sc.kind) {
+            if self.superseded.remove(&rid).is_some() {
+                self.fault(match (lapsed, in_doubt, kind) {
+                    (_, true, _) => "superseded_ended_in_doubt",
+                    (true, _, Kind::Write) => "superseded_ended_eio",
+                    (true, _, _) => "superseded_ended_conflict_copy",
+                    _ => "superseded_ended_answered",
+                });
+            }
+        }
         self.close_scope(rid, in_doubt);
     }
 
@@ -980,8 +1016,30 @@ impl World {
             return false;
         }
         self.fault("reissue");
+        // I1's exemption: the next send of an op whose first send left under
+        // a superseded id names the newer id (and no longer the old one).
+        if let Some(sup) = self.superseded.get(&rid).copied() {
+            self.note_lineage();
+            let newer = fresh
+                .0
+                .iter()
+                .any(|t| t.grant != sup.old && self.lineage_of(t.grant).contains(&sup.old));
+            if !newer || fresh.0.iter().any(|t| t.grant == sup.old) {
+                self.hit(
+                    "I1",
+                    format!(
+                        "the reissue of {rid:?}, whose first send left under the superseded id \
+                         {:?}, names {fresh:?}",
+                        sup.old
+                    ),
+                );
+            }
+        }
         let mut sc = self.scopes.remove(&rid).expect("looked up above");
         let new = self.rid();
+        if let Some(sup) = self.superseded.remove(&rid) {
+            self.superseded.insert(new, sup);
+        }
         let mut info = self.ops.get(&rid).cloned().expect("an own op");
         info.tag = fresh.clone();
         self.ops.insert(new, info.clone());
@@ -1011,6 +1069,10 @@ impl World {
         let Some(sc) = self.scopes.remove(&rid) else {
             return;
         };
+        if self.superseded.remove(&rid).is_some() {
+            // (Its caller gave up, or its core went: no answer to look at.)
+            self.fault("superseded_scope_closed");
+        }
         sync(&self.cell, &self.r);
         let now = self.r.clk();
         let last = if sc.sent.is_empty() {
@@ -1159,6 +1221,11 @@ impl World {
                 });
             if first && superseded && !replaced {
                 self.fault("left_under_superseded_id");
+                if let Some(ino) = ino {
+                    self.superseded
+                        .entry(rid)
+                        .or_insert(Superseded { old: t.grant, ino });
+                }
             }
             if first
                 && ino.is_some()
@@ -1605,13 +1672,64 @@ impl World {
             if judged2 > judged && rejected2 == rejected {
                 self.fault("executed");
                 self.check_i5(rid, "node 1", tag);
+                self.superseded_executed(rid, tag);
             } else if judged2 > judged {
                 self.fault("token_refused");
+                if self.superseded.contains_key(&rid) {
+                    self.fault("superseded_refused");
+                }
             } else {
                 self.fault("forward_unjudged");
             }
         }
         self.take_holder(out);
+    }
+
+    /// The send of `rid` under `tag` passed the owner's token check. For a
+    /// first send counted as under a superseded id (I1's exemption): the
+    /// owner notes an id it replaced as ended (ADR-91 I1), so a pass is
+    /// only left to an id the table does not remember (its note evicted, a
+    /// takeover's table). That is no hit only while the owner holds a live
+    /// record of node 2 on the file that continues the old id's lineage here
+    /// (the holder and the lineage unchanged: nothing conflicting was
+    /// granted); a pass with none is one under an id nothing continues. A
+    /// pass of the reissue (the entry was handed to its rid) is the op
+    /// landing under the newer id.
+    fn superseded_executed(&mut self, rid: Rid, tag: &LockTag) {
+        let Some(sup) = self.superseded.get(&rid).copied() else {
+            return;
+        };
+        if !tag.0.iter().any(|t| t.grant == sup.old) {
+            self.superseded.remove(&rid);
+            self.fault("superseded_reissue_landed");
+            return;
+        }
+        if self.live(sup.old) {
+            // (The old id live at the owner after all: judged exactly.)
+            self.superseded.remove(&rid);
+            self.fault("superseded_landed_live");
+            return;
+        }
+        self.note_lineage();
+        let continued = self.holder.meta.locks().grants_snapshot().iter().any(|g| {
+            g.node == 2
+                && g.ino == sup.ino
+                && g.until > self.holder.clk().wait
+                && self.lineage_of(g.id).contains(&sup.old)
+        });
+        if continued {
+            self.superseded.remove(&rid);
+            self.fault("superseded_landed_by_window_continued");
+        } else {
+            self.hit(
+                "I1",
+                format!(
+                    "{rid:?} landed at the owner under the superseded id {:?} (file {}), with no \
+                     live record of node 2's there that continues it",
+                    sup.old, sup.ino
+                ),
+            );
+        }
     }
 
     fn facts(&self) -> Facts {
@@ -2618,6 +2736,11 @@ fn run_seed(seed: u64, steps: u64) -> World {
         );
         w.take_lane(acts);
         waited += 100;
+    }
+    // (First sends under a superseded id whose op the model lost track of:
+    // a restart took its scope. Counted.)
+    for _ in 0..w.superseded.len() {
+        w.fault("superseded_unresolved");
     }
     w
 }
