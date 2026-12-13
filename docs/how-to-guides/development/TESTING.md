@@ -2037,6 +2037,24 @@ and its neighbours, `a_peer_read_showing_the_lease_standing_does_not_lift_the_fe
 `a_shutdown_queued_before_the_wait_gives_up_at_once`, and the lock lane's
 `no_lock_grant_is_made_while_an_unresolved_release_waits_for_a_read`).
 
+ADR-89's urged renewal changes latency only: a refused commit under a
+recalled grant with nothing pinning it asks for the renewal at once, where
+the lane and the tick would send it when the window nears its end (the
+grant is never lost either way). Its mutation rows are therefore
+latency-only rows, `r8_tick_ignores_urged`, `r8_lane_ignores_urged`,
+`r8_lane_ignores_urged_engine` and `r8_renewed_keeps_urged`, and their
+killers assert the time bound, not only the eventual outcome:
+`lockspan_an_urged_recalled_grant_with_no_local_lock_is_renewed` (meta)
+asserts that the renewal is not due late in the window without the urge and
+is due 10 ms after it, and
+`a_refused_op_under_a_recalled_unlocked_grant_has_its_renewal_sent` (engine)
+that the answer comes well inside the lapse wait's bound. The wait's own
+bound (`owner_wait_max` and its slack, counted once from the start of the
+refusal wait, a lapse wait inside it included) is pinned by
+`a_refused_ops_wait_for_an_unanswered_renewal_ends_at_the_bound` and
+`xfile_x20_the_refusal_wait_and_the_lapse_wait_inside_it_end_at_one_bound`
+(row `a2_bound_restart`).
+
 Bug B scenarios (plan 30 M3a and M3b regression tests, in `SCENARIOS`;
 **rewritten for plan 43 C2f in plan 46 M0.3**: "the state cannot arise").
 Their rig (`phantom_setup`, shared with the M6 scenario) runs every node

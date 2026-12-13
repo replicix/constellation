@@ -1326,7 +1326,14 @@ impl Core {
             let timer = self.set_timer_wait(now.wait.plus(hold), Timer::LockHeldReply(wid), out);
             let queued = self.lock_waited_since(now.wait, waited_ms);
             let w = &mut self.lk.waiters[i];
-            w.sent = sent;
+            // A re-send delivered after a newer one (reordered) keeps the
+            // newer reading, as `LockCancel`'s `upto` compares it; another
+            // clock id (another incarnation's) is not comparable: replaced.
+            w.sent = if w.clock == clock {
+                w.sent.max(sent)
+            } else {
+                sent
+            };
             w.clock = clock;
             w.recv = now.wait;
             w.req = Some(req);
@@ -3912,14 +3919,12 @@ impl Core {
             );
             results.push((e.ino, e.grant, r));
         }
-        self.lock_drop_crossed_waiters(now, from, sent, &results, out);
+        self.lock_drop_crossed_waiters(now, from, sent, &results, replica, out);
         self.lock_answer(now, from, PeerMsg::LockRenewed { req, results }, out);
         self.lock_flush_rotated_recalls(now, replica, out);
         self.lock_renew_authority(now, out);
     }
 
-    /// Renewals answered short of authority ask for more of it: a
-    /// delegate's renewal of its delegation, the root's of its lease.
     /// Q-LOCK-DUP-WAITER: a renewal that this owner honours proves `from`
     /// holds the grant on each such inode as of `sent` (its own honour
     /// reading, with the id of that clock). A request `from` parked here for
@@ -3940,6 +3945,7 @@ impl Core {
         from: NodeId,
         (clock, sent): (u64, i64),
         results: &[(Ino, GrantId, LockRenewResult)],
+        replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
         for (ino, _, r) in results {
@@ -3947,6 +3953,7 @@ impl Core {
                 continue;
             };
             let (ino, held) = (*ino, *held);
+            let mut dropped = false;
             while let Some(i) = self.lk.waiters.iter().position(|w| {
                 w.node == from
                     && w.ino == ino
@@ -3967,6 +3974,7 @@ impl Core {
                     self.lock_answer(now, from, PeerMsg::LockReply { req, outcome }, out);
                 }
                 self.stats.lock_crossed_waiters_dropped += 1;
+                dropped = true;
                 tracing::debug!(
                     node = self.cfg.node_id,
                     from,
@@ -3974,9 +3982,17 @@ impl Core {
                     "dropped a parked lock request that crossed the grant it renews"
                 );
             }
+            // The queue behind a dropped waiter (its "ask again" reservation
+            // held others back, `lock_reserved_against`) is served now, not
+            // at the next waiter tick, as `on_lock_cancel` does.
+            if dropped {
+                self.lock_serve_waiters(now, ino, replica, out);
+            }
         }
     }
 
+    /// Renewals answered short of authority ask for more of it: a
+    /// delegate's renewal of its delegation, the root's of its lease.
     fn lock_renew_authority(&mut self, now: Now, out: &mut Vec<Action>) {
         for gen in std::mem::take(&mut self.lk.deleg_renew_wanted) {
             self.deleg_renew_now(now, gen, out);
