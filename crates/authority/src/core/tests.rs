@@ -24777,6 +24777,7 @@ mod locks {
         g: GrantId,
         held: LockMode,
         renew_sent: HonourMs,
+        renew_clock: u64,
     ) -> bool {
         let out = h.step(Event::Peer {
             from: 2,
@@ -24790,7 +24791,7 @@ mod locks {
                     rotate: false,
                 }],
                 sent: renew_sent,
-                clock: 1,
+                clock: renew_clock,
             },
         });
         assert!(
@@ -24829,7 +24830,7 @@ mod locks {
         h.advance(10);
         let at = h.honour();
         assert!(
-            !parked_after_renewal(&mut h, ino, g2, X, at),
+            !parked_after_renewal(&mut h, ino, g2, X, at, 1),
             "the re-send that crossed its grant is still parked"
         );
         assert!(
@@ -24859,7 +24860,7 @@ mod locks {
         h.advance(10);
         let at = h.honour();
         assert!(
-            parked_after_renewal(&mut h, ino, g2, S, at),
+            parked_after_renewal(&mut h, ino, g2, S, at, 1),
             "an exclusive request was dropped by a shared grant's renewal"
         );
         // A request sent after the renewal (which arrives late).
@@ -24877,8 +24878,36 @@ mod locks {
         );
         h.advance(10);
         assert!(
-            parked_after_renewal(&mut h, ino, g2, X, renew_sent),
+            parked_after_renewal(&mut h, ino, g2, X, renew_sent, 1),
             "a request sent after the renewal was dropped"
+        );
+    }
+
+    /// Q-LOCK-DUP-WAITER-FU S1: a renewal's `sent` is a reading of the clock
+    /// named by its clock id, and a parked request's `sent` one of the clock
+    /// its requester sent it on: a renewal of another clock id (an earlier
+    /// incarnation's, delayed on its old stream, whose grant record still
+    /// answers) says nothing about a request of this one, and drops none,
+    /// whatever its reading.
+    #[test]
+    fn a_renewal_of_another_clock_id_does_not_drop_a_parked_re_send() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "node 3 parked: {out:?}");
+        h.advance(10);
+        let _ = request(&mut h, 2, 17, ino, X, true);
+        assert!(
+            !h.core.lock_parked_modes(2, ino).is_empty(),
+            "the re-send is not parked: the test lost its premise"
+        );
+        h.advance(10);
+        let at = h.honour();
+        assert!(
+            parked_after_renewal(&mut h, ino, g2, X, at, 7),
+            "a renewal of another clock id dropped a request of this one"
         );
     }
 
