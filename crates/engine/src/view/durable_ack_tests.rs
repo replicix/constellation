@@ -1806,6 +1806,121 @@ fn a_lapsed_grants_discard_is_eio_once_on_every_descriptor_open_at_the_time() {
     );
 }
 
+/// Q-LOCK-CROSSFILE-INFLIGHT (the `sync_view` fence gap): `syncfs` is a
+/// publication point too. Data written under a cluster-lock grant that then
+/// lapses is discarded by it (`lock_publish_gate`) and the sync answers
+/// `EIO`, as `fsync` and `close` do; before, `sync_view` published it.
+#[test]
+fn xfile_x16_sync_view_discards_data_written_under_a_lapsed_grant() {
+    use constellation_meta::locks::{GrantId, HeldGrant, LockMode};
+    use constellation_vfs::{Blocking, Caller, OpCtx, OpKind, OpenFlags, OpenOwner, Vfs};
+    let meta = Arc::new(Meta::open_in_memory().unwrap());
+    let file = meta.create(ROOT_INO, "a", 0o644, 0, 0).unwrap();
+    let (mut fs, _dir, mut core) = holder_fs(meta.clone(), false);
+    {
+        let h = fs.sync.as_mut().unwrap();
+        h.locks = Some(Arc::new(crate::locks::ClusterLocks {
+            meta: meta.clone(),
+            tx: h.tx.clone(),
+            inval: None,
+            lineage: Default::default(),
+            owner_wait_max: std::time::Duration::from_secs(50),
+            poll_hint: std::time::Duration::from_millis(50),
+            waits: Default::default(),
+            orphans: Default::default(),
+        }));
+    }
+    let caller = Caller::new(0, 0, None);
+    let open = || {
+        Blocking::run(|r| {
+            fs.open(
+                &OpCtx::new(OpKind::Open, &caller),
+                file.ino,
+                OpenFlags::READ | OpenFlags::WRITE,
+                OpenOwner::NONE,
+                r,
+            )
+        })
+        .unwrap()
+        .fh
+    };
+    let sync_view = || {
+        Blocking::run(|r| fs.sync_view(&OpCtx::new(OpKind::Fsync, &caller), r))
+            .map_err(|e| e.code())
+    };
+    let first = open();
+    // An exclusive grant, about to lapse without its release's flush.
+    let now = crate::locks::now().honour;
+    meta.locks().install_held(
+        file.ino,
+        HeldGrant {
+            id: GrantId { node: 1, seq: 1 },
+            mode: LockMode::Exclusive,
+            until: now.plus(300),
+            renew_at: now.plus(150),
+            owner: 1,
+            recalled: false,
+            position: constellation_meta::Position::ZERO,
+            renewing: None,
+            releasing: false,
+            first_use: false,
+            idle_since: None,
+            installed: now,
+            lapsing: None,
+            written: false,
+            route: None,
+        },
+    );
+    Blocking::run(|r| {
+        fs.write(
+            &OpCtx::new(OpKind::Write, &caller),
+            file.ino,
+            first,
+            0,
+            constellation_vfs::WriteData::Borrowed(b"written under the grant"),
+            OpenFlags::WRITE,
+            r,
+        )
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    /// Ends the core's loop when the scope body returns or panics: a failed
+    /// assertion must not leave the scope waiting for the loop for ever.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        // The core: every drain and barrier succeeds (nothing is left to
+        // drain).
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match core.try_recv() {
+                    Ok(SyncRequest::DrainInode { reply, .. }) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(SyncRequest::Barrier { reply, .. }) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+        assert_eq!(sync_view(), Err(Code::Io), "the fence discards");
+        assert_eq!(sync_view(), Ok(()), "nothing is left to publish");
+    });
+    assert_eq!(
+        meta.getattr(file.ino).unwrap().unwrap().size,
+        0,
+        "nothing written under the lapsed grant was published"
+    );
+}
+
 /// Plan 39b, scripted: one `fsync` of `file` (already written as the
 /// caller left it) against a core that answers every drain `Ok` and
 /// counts them.
