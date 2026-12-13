@@ -2431,6 +2431,7 @@ impl World {
                         mode: LockMode::Exclusive,
                         blocking: true,
                         sent,
+                        clock: 1,
                         incarnation: 1,
                         waited_ms: 0,
                     },

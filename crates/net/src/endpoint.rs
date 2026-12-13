@@ -1936,6 +1936,7 @@ pub trait PeerService: Send + Sync + 'static {
         _exclusive: bool,
         _blocking: bool,
         _sent: i64,
+        _clock: u64,
         _incarnation: u32,
         _waited_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {

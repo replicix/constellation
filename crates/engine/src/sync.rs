@@ -829,6 +829,8 @@ pub enum SyncRequest {
         blocking: bool,
         /// The requester's clock when it sent (echoed in a push).
         sent: i64,
+        /// The id of the clock `sent` is a reading of.
+        clock: u64,
         incarnation: u32,
         /// How long its application has waited (a duration).
         waited_ms: u64,

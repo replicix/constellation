@@ -1311,7 +1311,9 @@ recalled for another waiter): the re-send would park, and after the
 node's release the owner would push it a grant the node no longer wants,
 left uninstalled and outwaited. When the node's renewal of the grant
 arrives, the owner drops that node's requests parked on the inode in a
-mode the grant covers and sent before the renewal (ADR-89's amendment,
+mode the grant covers and sent before the renewal, both readings of the
+same clock id (a request carries its sender's clock id like a renewal; one
+of another incarnation's clock is never compared) (ADR-89's amendment,
 Q-LOCK-DUP-WAITER). This changes only who waits: a client that still
 needs the lock asks again and keeps its place.
 

@@ -1281,6 +1281,10 @@ pub enum PeerMsg {
         /// starts later than the request it answers (a stale push after a
         /// pause found this). The owner never reads it as its own time.
         sent: HonourMs,
+        /// The id of the clock `sent` is a reading of (the requester's
+        /// `clock_id`: one per incarnation): a renewal's reading is
+        /// compared with a parked request's only under the same id.
+        clock: u64,
         /// The requester's incarnation: the owner drops what an earlier
         /// one left queued (`LockState::incarnations`).
         incarnation: u32,

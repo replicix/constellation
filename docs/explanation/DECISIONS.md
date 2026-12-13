@@ -9349,7 +9349,11 @@ renewal's send (the holder's own honour reading, the clock the parked
 requests carry): that node's requests parked on the inode, in a mode the
 grant covers (an exclusive grant covers both modes, a shared one only
 shared) and sent before that reading, are dropped, and a pending RPC among
-them is answered `Waiting`. Safety: liveness only. No grant, record, fence
+them is answered `Waiting`. The readings are compared only under one clock
+id: a request carries its sender's clock id (`LockRequest.clock`, stored on
+the parked request), as a renewal does, so a renewal that an earlier
+incarnation sent and a stream delayed drops no request of the next one,
+whose clock reads otherwise. Safety: liveness only. No grant, record, fence
 or barrier changes; a dropped request names no grant, so nothing executed
 under one is affected. A client of that node that still needs the lock is
 served by the held grant while it is honoured, and otherwise asks again on

@@ -5269,6 +5269,7 @@ impl Core {
                 mode,
                 blocking,
                 sent,
+                clock,
                 incarnation,
                 waited_ms,
             } => self.on_lock_request(
@@ -5279,6 +5280,7 @@ impl Core {
                 mode,
                 blocking,
                 sent,
+                clock,
                 incarnation,
                 waited_ms,
                 replica,

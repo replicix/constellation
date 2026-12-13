@@ -1203,6 +1203,7 @@ impl constellation_net::PeerService for P2pBridge {
         exclusive: bool,
         blocking: bool,
         sent: i64,
+        clock: u64,
         incarnation: u32,
         waited_ms: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>>
@@ -1217,6 +1218,7 @@ impl constellation_net::PeerService for P2pBridge {
                     mode: crate::locks::mode_of(exclusive),
                     blocking,
                     sent,
+                    clock,
                     incarnation,
                     waited_ms,
                     reply,

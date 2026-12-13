@@ -215,6 +215,10 @@ struct Waiter {
     /// (and compares it with a `LockCancel`'s `upto`, a reading of the
     /// same requester clock).
     sent: HonourMs,
+    /// The id of the clock `sent` is a reading of (the requester's
+    /// `clock_id`, one per incarnation): a renewal's reading of its own
+    /// clock is compared with `sent` only under the same id.
+    clock: u64,
     /// This owner's wait clock when that request (the park, or the latest
     /// re-send) arrived: a grant served to a remote waiter is live from
     /// here, not from when it is served. The requester's window counts
@@ -1289,6 +1293,7 @@ impl Core {
         mode: LockMode,
         blocking: bool,
         sent: HonourMs,
+        clock: u64,
         incarnation: u32,
         waited_ms: u64,
         replica: &dyn Replica,
@@ -1322,6 +1327,7 @@ impl Core {
             let queued = self.lock_waited_since(now.wait, waited_ms);
             let w = &mut self.lk.waiters[i];
             w.sent = sent;
+            w.clock = clock;
             w.recv = now.wait;
             w.req = Some(req);
             // A client that lost a round keeps its place (`waited_ms`).
@@ -1351,7 +1357,7 @@ impl Core {
             blocking,
             Some(req),
             None,
-            sent,
+            (clock, sent),
             waited_ms,
             replica,
             out,
@@ -1850,7 +1856,7 @@ impl Core {
         blocking: bool,
         req: Option<OpId>,
         op: Option<OpId>,
-        sent: HonourMs,
+        (clock, sent): (u64, HonourMs),
         waited_ms: u64,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
@@ -1930,7 +1936,7 @@ impl Core {
         if self.lock_grace_active(now, ino, replica) {
             self.stats.lock_grace_refusals += 1;
             if blocking {
-                self.lock_park(now, from, ino, mode, req, op, sent, waited_ms, out);
+                self.lock_park(now, from, ino, mode, req, op, (clock, sent), waited_ms, out);
                 return Served::Parked;
             }
             // Nothing granted in a grace, and a live grant that conflicts
@@ -1976,7 +1982,7 @@ impl Core {
                 .locks()
                 .conflicting(ino, from, eff, now.wait)
                 .is_empty();
-            self.lock_park(now, from, ino, mode, req, op, sent, waited_ms, out);
+            self.lock_park(now, from, ino, mode, req, op, (clock, sent), waited_ms, out);
             if order_alone {
                 if let Some(w) = self.lk.waiters.last_mut() {
                     w.queued_behind = Some(now.wait);
@@ -2026,7 +2032,7 @@ impl Core {
             self.lock_recall(now, g, replica, out);
         }
         if blocking {
-            self.lock_park(now, from, ino, mode, req, op, sent, waited_ms, out);
+            self.lock_park(now, from, ino, mode, req, op, (clock, sent), waited_ms, out);
             Served::Parked
         } else {
             self.stats.lock_would_block += 1;
@@ -3207,7 +3213,7 @@ impl Core {
         mode: LockMode,
         req: Option<OpId>,
         op: Option<OpId>,
-        sent: HonourMs,
+        (clock, sent): (u64, HonourMs),
         waited_ms: u64,
         out: &mut Vec<Action>,
     ) {
@@ -3246,6 +3252,7 @@ impl Core {
             mode,
             req,
             sent,
+            clock,
             recv: now.wait,
             op,
             held_timer,
@@ -3905,7 +3912,7 @@ impl Core {
             );
             results.push((e.ino, e.grant, r));
         }
-        self.lock_drop_crossed_waiters(now, from, sent.1, &results, out);
+        self.lock_drop_crossed_waiters(now, from, sent, &results, out);
         self.lock_answer(now, from, PeerMsg::LockRenewed { req, results }, out);
         self.lock_flush_rotated_recalls(now, replica, out);
         self.lock_renew_authority(now, out);
@@ -3915,8 +3922,10 @@ impl Core {
     /// delegate's renewal of its delegation, the root's of its lease.
     /// Q-LOCK-DUP-WAITER: a renewal that this owner honours proves `from`
     /// holds the grant on each such inode as of `sent` (its own honour
-    /// reading). A request `from` parked here for that inode, in a mode the
-    /// grant covers and sent before then, crossed the grant on the wire: a
+    /// reading, with the id of that clock). A request `from` parked here for
+    /// that inode, in a mode the grant covers and sent before then on the
+    /// same clock id (a reading of another incarnation's clock compares with
+    /// nothing), crossed the grant on the wire: a
     /// re-send of a request the grant already answered. Pushed later, its
     /// grant reaches a node that no longer wants it, is not installed (the
     /// ADR-89 rule), and is outwaited (`TTL + margin`, then the outwait's
@@ -3929,7 +3938,7 @@ impl Core {
         &mut self,
         now: Now,
         from: NodeId,
-        sent: i64,
+        (clock, sent): (u64, i64),
         results: &[(Ino, GrantId, LockRenewResult)],
         out: &mut Vec<Action>,
     ) {
@@ -3943,6 +3952,7 @@ impl Core {
                     && w.ino == ino
                     && w.op.is_none()
                     && held.covers(w.mode)
+                    && w.clock == clock
                     && w.sent.0 < sent
             }) {
                 let w = self.lk.waiters.remove(i);
@@ -4578,7 +4588,7 @@ impl Core {
                     blocking,
                     None,
                     Some(op),
-                    now.honour,
+                    (self.cfg.clock_id, now.honour),
                     waited_ms,
                     replica,
                     out,
@@ -4622,6 +4632,7 @@ impl Core {
                         mode,
                         blocking,
                         sent: now.honour,
+                        clock: self.cfg.clock_id,
                         incarnation: self.cfg.incarnation,
                         waited_ms,
                     },

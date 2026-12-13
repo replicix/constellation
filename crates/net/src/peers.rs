@@ -2483,6 +2483,7 @@ async fn handle_stream<S: PeerService>(
                 exclusive,
                 blocking,
                 sent,
+                clock,
                 incarnation,
                 waited_ms,
             } => Some(
@@ -2494,6 +2495,7 @@ async fn handle_stream<S: PeerService>(
                         exclusive,
                         blocking,
                         sent,
+                        clock,
                         incarnation,
                         waited_ms,
                     )

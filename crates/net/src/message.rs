@@ -727,6 +727,9 @@ pub enum Payload {
         /// The requester's clock (unix ms) when it sent; echoed in a
         /// `LockGranted` push.
         sent: i64,
+        /// The id of the clock `sent` is a reading of (the requester's
+        /// `clock_id`; opaque here).
+        clock: u64,
         /// The requester's node incarnation: the owner drops what an
         /// earlier one left queued.
         incarnation: u32,
@@ -2117,6 +2120,7 @@ mod tests {
                 exclusive: true,
                 blocking: false,
                 sent: 7,
+                clock: 5,
                 incarnation: 2,
                 waited_ms: 1_500,
             },

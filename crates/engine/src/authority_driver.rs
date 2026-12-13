@@ -4862,6 +4862,7 @@ impl Driver {
                 mode,
                 blocking,
                 sent,
+                clock,
                 incarnation,
                 waited_ms,
                 reply,
@@ -4880,6 +4881,7 @@ impl Driver {
                         mode,
                         blocking,
                         sent: HonourMs(sent),
+                        clock,
                         incarnation,
                         waited_ms,
                     },
@@ -5602,6 +5604,7 @@ impl Driver {
                 mode,
                 blocking,
                 sent,
+                clock,
                 incarnation,
                 waited_ms,
             } => {
@@ -5612,6 +5615,7 @@ impl Driver {
                     exclusive: crate::locks::exclusive(mode),
                     blocking,
                     sent: sent.0,
+                    clock,
                     incarnation,
                     waited_ms,
                 };
