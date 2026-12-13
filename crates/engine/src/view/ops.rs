@@ -2876,15 +2876,35 @@ impl Vfs for View {
         r.done(Ok(()));
     }
 
-    fn sync_view<R: Responder<()>>(&self, _cx: &OpCtx<'_>, r: R) {
+    fn sync_view<R: Responder<()>>(&self, cx: &OpCtx<'_>, mut r: R) {
         let _w = self.watch.enter("sync_view", WatchKey::View);
         // Every write session published (write-through: its chunks up),
-        // then the journal as durable as `fsync` makes it.
+        // then the journal as durable as `fsync` makes it. Plan 30 §M14: each
+        // file goes through the publication fence first, so data written
+        // under a grant that lapsed or ended without its flush is discarded,
+        // never published (`lock_publish_gate`); the sync then answers `EIO`
+        // once every other file is published.
+        let mut discarded = false;
         for ino in self.writes.pending_inos() {
+            match self.lock_publish_gate(ino, Fh(0), &mut waiter!(cx, r)) {
+                Ok(_) => {}
+                Err(Code::Io) => {
+                    discarded = true;
+                    continue;
+                }
+                Err(code) => {
+                    r.done(err(code));
+                    return;
+                }
+            }
             if let Err(error) = self.flush_inode(ino, true) {
                 r.done(err(error));
                 return;
             }
+        }
+        if discarded {
+            r.done(err(Code::Io));
+            return;
         }
         r.done(self.sync_barrier(self.view_root).map_err(VfsError::from));
     }
