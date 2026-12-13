@@ -9808,6 +9808,16 @@ live grant, judged exactly at its owner, after the next holder's writes
   locked again), the reissue is refused. Every receiver checks every token;
   a tag holds at most (minters) + (inodes mutated under a lock), 1 to 3 for
   every op kind.
+- **A replaced id is dead (I1).** An owner's grant to a node that already
+  holds a record on the inode (a re-affirmation, an upgrade) replaces the
+  record under a new id and notes the old id as ended, as a release does,
+  until the continuing record's end plus the token memory. A token naming it
+  is refused (`LockLapsed`) at every executor of the owner's table, never
+  judged by its window alone: judged so, it passed after the continuing
+  record was released, while the owner could grant the file elsewhere. The
+  holder's reissue (`refresh_tag`) names the newer id and lands. The note is
+  as durable as every ended-note (a bounded memory, gone with the table at a
+  restart, where the takeover floors and grace order such tokens).
 - **The publication fence, and the stamp (M2 option A).** Data written
   under F's grant is published only through the plan 30 M14 discard check
   (`take_discard`), at every gated publication (`syncfs` included). That

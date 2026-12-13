@@ -2670,8 +2670,18 @@ impl LockTables {
         };
         let mut g = self.lock();
         let mut until = until;
+        let mut replaced = Vec::new();
         for e in g.grants.remove_on_ino_where(ino, |e| e.node == node) {
             until = until.max(e.until);
+            replaced.push(e.id);
+        }
+        // ADR-91 I1: an id replaced by this grant (a re-affirmation, an
+        // upgrade) is dead from now on, as an ended one is, to the end of
+        // the record that continues it: a token naming it is refused (its
+        // holder's reissue names the newer id), never judged by its window
+        // alone, which would let it land once the new record is released.
+        for old in replaced {
+            g.note_ended(old, until);
         }
         g.grants.insert(Grant {
             id,
