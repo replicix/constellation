@@ -6894,6 +6894,47 @@ impl Core {
                 h.releasing && h.id != grant && replica.locks().lineage(h.id).contains(&grant)
             })
             .map_or(grant, |h| h.id);
+        // The answer to a flush of a grant no longer held on `ino`, another
+        // lineage held there now (a new owner's re-grant after a takeover):
+        // nothing of the old grant is left here to end (every end below
+        // names it, a no-op). A release wait kept for `ino` is the held
+        // grant's only under an id of its lineage, and the flush attempts
+        // only while its release is under way (begun since, which reset
+        // them); the rest is the old grant's and goes. Clearing the held
+        // grant's would leave it releasing for good, its wait's timer
+        // cancelled (model seeds 2325, 668).
+        //
+        // No taint is lost by returning before the ends below: a re-grant
+        // installed over the old record (`LockTables::install_held` does not
+        // taint a live record it replaces) leaves the data's stamp
+        // (`WriteState.under`, the old grant) outside the new lineage, so the
+        // flush that publishes it (`View::flush_inode`) discards it with `EIO`
+        // (ADR-91 M2-A; pinned by
+        // `xfile_stamp_a_mismatched_stamp_discards_and_never_falls_back`). A
+        // grant ended by `drop_held` taints itself.
+        if let Some(h) = replica.locks().held(ino).filter(|h| h.id != grant) {
+            if self
+                .lk
+                .release_waiting
+                .get(&ino)
+                .is_some_and(|(id, _)| !replica.locks().lineage(h.id).contains(id))
+            {
+                if let Some((_, timer)) = self.lk.release_waiting.remove(&ino) {
+                    self.cancel_timer(timer, out);
+                }
+            }
+            if !h.releasing {
+                self.lk.flushing.remove(&ino);
+            }
+            Self::lock_resolve_doubts(grant, replica);
+            tracing::debug!(
+                node = self.cfg.node_id,
+                ino,
+                ?grant,
+                "a flush answer for a grant no longer held: the held grant's release goes on"
+            );
+            return;
+        }
         if !ok {
             let attempts = self.lk.flushing.entry(ino).or_insert(0);
             *attempts += 1;
