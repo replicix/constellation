@@ -5794,6 +5794,11 @@ impl Core {
     /// Releases under way (flushes asked for, releases waiting for tagged
     /// writes), for the model test's liveness check.
     #[cfg(test)]
+    pub(crate) fn lock_replay_cache_held(&self) -> bool {
+        self.lk.replay_cache.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn lock_releases_pending(&self) -> (usize, usize) {
         (self.lk.flushing.len(), self.lk.release_waiting.len())
     }

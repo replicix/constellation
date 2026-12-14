@@ -7685,10 +7685,12 @@ mod token_tests {
             "outwaited: remembered"
         );
         assert!(t.check_tag(&late, Now::same(4_999)).is_err());
-        // Past `until + memory` only the window is left.
-        assert_eq!(t.check_tag(&late, Now::same(5_001)), Ok(()));
+        // Past `until + memory` only the window is left (the 300 ends after
+        // it keep an older id of their minter dead to 5,100).
+        assert!(t.check_tag(&late, Now::same(5_001)).is_err());
+        assert_eq!(t.check_tag(&late, Now::same(5_101)), Ok(()));
         let s = t.stats();
-        assert_eq!(s.token_rejections, 4);
+        assert_eq!(s.token_rejections, 5);
     }
 
     /// ADR-91 I1: an id the owner replaced by a grant of the same node (a
@@ -7724,6 +7726,117 @@ mod token_tests {
         assert!(
             t.check_tag(&tag, Now::same(100)).is_err(),
             "the old id passed by its window after the continuing record was released"
+        );
+    }
+
+    /// ADR-91 I1 (takeover): the new owner's table holds the mirrored record
+    /// of the grant's newest id only (no lineage, no note for the older id).
+    /// Releasing that record cleanly ends the lineage: the older id, inside
+    /// its window, is refused too, since the file may be granted elsewhere
+    /// at once.
+    #[test]
+    fn xfile_i1_a_mirrored_lineage_ends_with_its_newest_record() {
+        let t = LockTables::default();
+        let (older, newest) = (GrantId { node: 1, seq: 10 }, GrantId { node: 1, seq: 20 });
+        let copy = Grant {
+            id: newest,
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::UNCONFIRMED,
+            settled: false,
+        };
+        assert!(t.install_if_consistent(copy, WaitMs(0)));
+        let tag = LockTag(vec![LockToken::window(older, 900)]);
+        assert_eq!(t.check_tag(&tag, Now::same(100)), Ok(()), "the window");
+        assert!(t.forget(newest).is_some());
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "the older id of a released lineage passed by its window"
+        );
+    }
+
+    /// ADR-91 I1 (eviction): the note of a replaced id is evicted under
+    /// pressure (`ENDED_KEPT` later ends); releasing the continuing record
+    /// then still refuses the old id.
+    #[test]
+    fn xfile_i1_an_evicted_note_does_not_revive_a_replaced_id() {
+        let t = LockTables::default();
+        let old = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        let tag = LockTag(vec![LockToken::window(old, 900)]);
+        let new = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        for k in 0..(ENDED_KEPT as u64 + 50) {
+            let g = t.grant(1, 10 + k, 100 + k, LockMode::Shared, WaitMs(1_000), 0);
+            t.forget(g);
+        }
+        assert!(
+            !t.was_ended(old),
+            "the note was not evicted: the test lost its premise"
+        );
+        assert!(t.forget(new).is_some());
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "the replaced id passed by its window once its note was evicted"
+        );
+    }
+
+    /// ADR-91 S-3 (N-2): a token's owner set pruned since (its owners
+    /// released every lock) is unknown, not "no one": the guard asks of any
+    /// owner then.
+    #[test]
+    fn xfile_s3_a_pruned_owner_set_is_unknown() {
+        let t = LockTables::default();
+        let id7 = GrantId { node: 1, seq: 1 };
+        t.install_held(
+            7,
+            HeldGrant {
+                id: id7,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        let id8 = GrantId { node: 1, seq: 2 };
+        t.install_held(
+            8,
+            HeldGrant {
+                id: id8,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        assert_eq!(
+            t.local_set(7, lk(5, true, 0, 9), Now::same(0)),
+            LocalOutcome::Done
+        );
+        let tag = t.owner_tag(&[5], Now::same(0), 7).unwrap();
+        assert_eq!(tag.0.len(), 1);
+        // Owner 5 lets go; owner 6 then locks file 8 (another turn).
+        assert!(t.local_unlock(7, 5, 0, 9, Now::same(0)));
+        assert_eq!(
+            t.local_set(8, lk(6, true, 0, 9), Now::same(0)),
+            LocalOutcome::Done
+        );
+        // Any registration prunes the sets of owners with no lock left.
+        let other = crate::rid::Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        let _ = t.register_op(
+            other,
+            Vec::new(),
+            &[],
+            &LockTag(vec![LockToken::window(id8, 500)]),
+        );
+        let rid = crate::rid::Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 2,
+        };
+        assert!(
+            t.register_op(rid, Vec::new(), &[8], &tag).is_err(),
+            "a write of file 8 passed under a token whose owners are no longer known"
         );
     }
 

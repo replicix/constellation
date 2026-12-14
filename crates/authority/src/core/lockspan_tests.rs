@@ -4300,6 +4300,72 @@ fn xfile_i1_the_old_id_is_refused_once_the_continuing_record_is_gone() {
     );
 }
 
+/// N-1: the replay queue a release decision read (`replay_cache`) does not
+/// outlive the decision: after a `LockFlushed` step that consulted it (a
+/// tagged own replay of file 8 holds the release) no snapshot is held, and a
+/// replay queued afterwards is seen by the next decision. Approximates a
+/// caller outside the decision by the invariant: no reader outside it exists
+/// today, so this is a regression guard only. Red
+/// before the fix (the snapshot stayed until the next decision cleared it).
+#[test]
+fn xfile_n1_the_replay_snapshot_does_not_outlive_the_release_decision() {
+    let mut x = xf_setup(6, false);
+    let tag = LockTag(vec![LockToken::minted(
+        x.gx,
+        hm(x.r.now.plus(60_000)),
+        x.r.clk(),
+        2,
+    )]);
+    x.r.meta
+        .queue_replay(x.r.rid(40), &setattr(8), &tag)
+        .expect("queued");
+    let (rel, _) = xf_release_8(&mut x, 5);
+    assert!(rel.is_none(), "the replay did not hold the release");
+    assert!(
+        !x.r.core.lock_replay_cache_held(),
+        "the snapshot of the replay queue outlived the decision"
+    );
+}
+
+/// N-3: an op's resend names each grant under its current id: a grant the
+/// owner replaced since the op was tagged (an upgrade, a re-affirmation) is
+/// named by its newer id, not the dead one the owner now refuses (a resend
+/// has no engine reissue behind it: a flush commit became a conflict copy).
+/// Red before the fix (the resend kept the id it was tagged with).
+#[test]
+fn xfile_n3_a_resend_names_the_grants_current_id() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some(), "not sent");
+    let old = x.holder.meta.locks().get(x.gy).expect("node 1 has gy");
+    let gy2 = x.holder.meta.locks().grant(
+        1,
+        2,
+        8,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(9_000_000),
+        0,
+    );
+    x.holder.meta.locks().note_continues(&old, gy2);
+    let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+    let out = xf_run(&mut x, 2_000);
+    let resent: Vec<LockTag> = sends(&out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateRequest { rid: r, tag, .. } if to == 1 && *r == rid => Some(tag.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!resent.is_empty(), "the op was not sent again: {out:?}");
+    for t in &resent {
+        assert!(
+            t.0.iter().any(|k| k.grant == gy2) && t.0.iter().all(|k| k.grant != x.gy),
+            "a resend names the dead id: {t:?}"
+        );
+    }
+}
+
 /// M-2: every end of an own op that holds no lock (`register_mut`) ends its
 /// registration: the core's answer, its deadline (in doubt), and the orphan
 /// path (`end_hold`). A release of file 8 is held back by the registration
