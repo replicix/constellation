@@ -1138,6 +1138,18 @@ struct Inner {
     /// takes the lease for `TTL + 2 × margin` (`lock_released_grace_ms`), more
     /// than any token's window (`TTL - margin`) and a margin.
     ended_floor: BTreeMap<u64, (u64, WaitMs)>,
+    /// Sequencer side (ADR-91 I1): ids whose record left this table for a
+    /// delegate (a move is not an end), until their record's end plus the
+    /// token memory: the ended-floor does not refuse them (a delegate holds
+    /// the record; this table judges such a token by its window, as before).
+    moved: BTreeMap<GrantId, WaitMs>,
+    /// Sequencer side (ADR-91 I1, takeover): `(this node, until)`: until then
+    /// an id this table minted in no incarnation of its own running now (any
+    /// other minter's, a restarted node's earlier incarnation's) with no
+    /// record here is refused: a taker holds every live record of its
+    /// predecessor through the mirror, and the predecessor's ended-notes and
+    /// floor are not mirrored.
+    exact_foreign: Option<(u64, WaitMs)>,
     /// Sequencer side: the expired records [`Inner::drop_expired`]
     /// dropped (outwaited: their holders never released them) since the
     /// sequencer last took them ([`LockTables::take_outwaited`]), at most
@@ -2186,6 +2198,9 @@ pub struct LockTables {
     /// fast path (with `local_inos`).
     tracked: AtomicUsize,
     next_seq: AtomicU64,
+    /// The base the id counter was last seeded above ([`Self::seed_ids`]):
+    /// ids of this node at or below it are an earlier incarnation's.
+    seed_base: AtomicU64,
     /// Discard error events ever noted (the last one's sequence number):
     /// [`LockTables::error_seq`]'s fast path while it is 0.
     error_events: AtomicU64,
@@ -2636,6 +2651,18 @@ impl LockTables {
     /// holds): seed the counter above `base`.
     pub fn seed_ids(&self, base: u64) {
         self.next_seq.fetch_max(base, Ordering::Relaxed);
+        self.seed_base.fetch_max(base, Ordering::Relaxed);
+    }
+
+    /// ADR-91 I1 (takeover, restart): until `until` (wait clock) an id with
+    /// no record here that this node (`me`) did not mint in its running
+    /// incarnation is refused, not judged by its window. Called when a
+    /// tenure is taken over: this table holds every live record of the
+    /// predecessor (the mirror), but not its ended-notes or floor.
+    pub fn judge_unrecorded_exactly(&self, me: u64, until: WaitMs) {
+        let mut g = self.lock();
+        let until = g.exact_foreign.map_or(until, |(_, u)| u.max(until));
+        g.exact_foreign = Some((me, until));
     }
 
     /// `node`'s live grant on `ino`, if any.
@@ -7867,6 +7894,82 @@ mod token_tests {
         assert!(
             t.register_op(rid, Vec::new(), &[8], &tag).is_err(),
             "a write of file 8 passed under a token whose owners are no longer known"
+        );
+    }
+
+    /// ADR-91 I1 (takeover, restart): until the tenure's grants have lapsed,
+    /// an id of another minter (or of an earlier incarnation of this node)
+    /// with no record in the taker's table is refused, whatever its window
+    /// says; after that the window judges again.
+    #[test]
+    fn xfile_i1_a_taker_judges_the_former_minters_ids_exactly() {
+        let t = LockTables::default();
+        t.seed_ids(1 << 40);
+        let (foreign, earlier) = (GrantId { node: 1, seq: 20 }, GrantId { node: 3, seq: 20 });
+        let tag = LockTag(vec![LockToken::window(foreign, 9_000)]);
+        let tag_earlier = LockTag(vec![LockToken::window(earlier, 9_000)]);
+        assert_eq!(t.check_tag(&tag, Now::same(100)), Ok(()), "the window");
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(t.check_tag(&tag, Now::same(100)).is_err(), "another minter");
+        assert!(
+            t.check_tag(&tag_earlier, Now::same(100)).is_err(),
+            "an earlier incarnation of this node"
+        );
+        let own = t.grant(3, 2, 7, LockMode::Exclusive, WaitMs(9_000), 0);
+        let own_tag = LockTag(vec![LockToken::window(own, 9_000)]);
+        assert_eq!(
+            t.check_tag(&own_tag, Now::same(100)),
+            Ok(()),
+            "a record here"
+        );
+        assert_eq!(
+            t.check_tag(&tag, Now::same(6_000)),
+            Ok(()),
+            "past the grace"
+        );
+    }
+
+    /// ADR-91 I1: the ended-floor does not refuse an id whose record moved to
+    /// a delegate (a move is not an end): this table judges it by its window
+    /// as before, whatever else of its minter ended since.
+    #[test]
+    fn xfile_i1_the_floor_spares_an_id_moved_to_a_delegate() {
+        let t = LockTables::default();
+        let moved = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        assert_eq!(t.take_where(|_| true).len(), 1);
+        let other = t.grant(1, 3, 8, LockMode::Exclusive, WaitMs(1_000), 0);
+        assert!(t.forget(other).is_some());
+        let tag = LockTag(vec![LockToken::window(moved, 900)]);
+        assert_eq!(
+            t.check_tag(&tag, Now::same(100)),
+            Ok(()),
+            "a moved id was refused because another id of its minter ended"
+        );
+    }
+
+    /// ADR-91 I1: an installed record that replaces the same node's record
+    /// under another id (a late or carried copy) ends the replaced id.
+    #[test]
+    fn xfile_i1_an_install_over_a_record_ends_the_replaced_id() {
+        let t = LockTables::default();
+        let (a, b) = (GrantId { node: 1, seq: 5 }, GrantId { node: 1, seq: 9 });
+        let rec = |id| Grant {
+            id,
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::UNCONFIRMED,
+            settled: false,
+        };
+        t.install(rec(a));
+        let tag = LockTag(vec![LockToken::window(a, 900)]);
+        t.install(rec(b));
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "the replaced id passed by its window"
         );
     }
 

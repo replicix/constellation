@@ -4366,6 +4366,117 @@ fn xfile_n3_a_resend_names_the_grants_current_id() {
     }
 }
 
+/// N-3: a persisted replay of an op tagged with a grant the owner replaced
+/// since (an upgrade, a re-affirmation) names the current id when it is sent
+/// (it has no engine reissue behind it: refused as lapsed it was dropped).
+/// Red before the fix (the replay left under the dead id).
+#[test]
+fn xfile_n3_a_persisted_replay_names_the_current_id() {
+    let mut x = xf_setup(5, false);
+    let old = x.holder.meta.locks().get(x.gy).expect("node 1 has gy");
+    let gy2 = x.holder.meta.locks().grant(
+        1,
+        2,
+        8,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(9_000_000),
+        0,
+    );
+    x.holder.meta.locks().note_continues(&old, gy2);
+    let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+    let tag = LockTag(vec![LockToken::minted(
+        x.gy,
+        hm(x.r.now.plus(60_000)),
+        x.r.clk(),
+        2,
+    )]);
+    let rid = x.r.rid(41);
+    x.r.meta
+        .queue_replay(rid, &setattr(8), &tag)
+        .expect("queued");
+    let out = xf_run(&mut x, 1_500);
+    let sent: Vec<LockTag> = sends(&out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateRequest { rid: r, tag, .. } if to == 1 && *r == rid => Some(tag.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!sent.is_empty(), "the replay was not sent: {out:?}");
+    for t in &sent {
+        assert!(
+            t.0.iter().any(|k| k.grant == gy2) && t.0.iter().all(|k| k.grant != x.gy),
+            "the replay names the dead id: {t:?}"
+        );
+    }
+}
+
+/// Takeover (ADR-91 I1): the taker's ended-notes and floor are not the old
+/// owner's, so when its takeover floor is armed (the marker landed) an id of
+/// another minter with no record in its table is refused, not judged by its
+/// window; this node's own record passes. Red before the fix.
+#[test]
+fn xfile_i1_a_takeover_refuses_an_unrecorded_id_of_the_former_minter() {
+    let mut x = xf_setup(5, false);
+    let tag = LockTag(vec![LockToken::minted(
+        GrantId { node: 1, seq: 99 },
+        hm(x.r.now.plus(60_000)),
+        x.r.clk(),
+        2,
+    )]);
+    sync(&x.cell, &x.r);
+    assert_eq!(
+        x.r.meta.locks().check_tag(&tag, x.r.clk()),
+        Ok(()),
+        "unknown here: the window judges before the takeover"
+    );
+    x.r.core.ack.pending_floor = true;
+    let mut out = Vec::new();
+    let now = x.r.clk();
+    x.r.core.note_marker_landed(now, &x.r.meta, &mut out);
+    assert!(
+        x.r.meta.locks().check_tag(&tag, x.r.clk()).is_err(),
+        "an unrecorded id of the former minter passed by its window after a takeover"
+    );
+}
+
+/// Liveness (ADR-91 I1, rr2 §3): a release whose flush is refused every time
+/// (a commit under a refused id: the engine answers `LockFlushed(ok=false)`
+/// for each attempt, `authority_driver` sends it whatever the outcome) ends:
+/// the attempts run out, the grant is ended (tainted) and neither `flushing`
+/// nor a release wait is left.
+#[test]
+fn xfile_i1_a_release_whose_flush_is_refused_every_time_ends() {
+    let mut x = xf_setup(6, false);
+    xf_release_8_begin(&mut x, 5);
+    // (The core asks for the flush up to five times, `LOCK_FLUSH_ATTEMPTS`,
+    // and ends the release without one after the last.)
+    for attempt in 1..=6 {
+        sync(&x.cell, &x.r);
+        let out = x.r.step(Event::LockFlushed {
+            ino: 8,
+            grant: x.gy,
+            ok: false,
+        });
+        let asked = out
+            .iter()
+            .any(|a| matches!(a, Action::LockFlush { ino: 8, .. }));
+        assert_eq!(asked, attempt < 5, "attempt {attempt}: {out:?}");
+        if attempt >= 5 {
+            break;
+        }
+    }
+    assert_eq!(
+        x.r.core.lock_releases_pending(),
+        (0, 0),
+        "a refused flush left the release pending"
+    );
+    assert!(
+        x.r.meta.locks().held(8).is_none(),
+        "the grant was not ended"
+    );
+}
+
 /// M-2: every end of an own op that holds no lock (`register_mut`) ends its
 /// registration: the core's answer, its deadline (in doubt), and the orphan
 /// path (`end_hold`). A release of file 8 is held back by the registration
