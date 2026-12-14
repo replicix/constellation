@@ -2041,8 +2041,20 @@ impl Inner {
         let f = self.ended_floor.entry(id.node).or_insert((id.seq, keep));
         f.0 = f.0.max(id.seq);
         f.1 = f.1.max(keep);
+        self.moved.remove(&id);
         while self.ended.len() > ENDED_KEPT {
             self.ended.pop_first();
+        }
+    }
+
+    /// `taken` left this table for a delegate: not ends (see [`Inner::moved`]).
+    fn note_moved(&mut self, taken: &[Grant]) {
+        for e in taken {
+            let keep = WaitMs(e.until.0.saturating_add(self.ended_keep_ms));
+            self.moved.insert(e.id, keep);
+        }
+        while self.moved.len() > ENDED_KEPT {
+            self.moved.pop_first();
         }
     }
 
@@ -2754,8 +2766,13 @@ impl LockTables {
     /// same inode is replaced.
     pub fn install(&self, grant: Grant) {
         let mut g = self.lock();
-        g.grants
+        let replaced = g
+            .grants
             .remove_on_ino_where(grant.ino, |e| e.node == grant.node);
+        // ADR-91 I1: an id this record replaces is dead (as at `grant`).
+        for e in replaced.iter().filter(|e| e.id != grant.id) {
+            g.note_ended(e.id, e.until.max(grant.until));
+        }
         g.supersede(grant.ino, grant.node, grant.mode);
         g.grants.insert(grant);
     }
@@ -2769,11 +2786,18 @@ impl LockTables {
     pub fn install_keeping_later(&self, grant: Grant) {
         let mut g = self.lock();
         let mut grant = grant;
+        let mut replaced = Vec::new();
         for e in g
             .grants
             .remove_on_ino_where(grant.ino, |e| e.node == grant.node)
         {
             grant.until = grant.until.max(e.until);
+            if e.id != grant.id {
+                replaced.push(e.id);
+            }
+        }
+        for old in replaced {
+            g.note_ended(old, grant.until);
         }
         g.supersede(grant.ino, grant.node, grant.mode);
         g.grants.insert(grant);
@@ -4172,9 +4196,23 @@ impl LockTables {
                 // table ended a newer id of its minter (the continuing
                 // record of its lineage, or one that outlived its note).
                 if g.grants.get(&t.grant).is_none()
+                    && !g.moved.contains_key(&t.grant)
                     && g.ended_floor
                         .get(&t.grant.node)
                         .is_some_and(|(seq, keep)| t.grant.seq <= *seq && *keep > now.wait)
+                {
+                    return true;
+                }
+                // A taker (or a restarted node) judges an id of any other
+                // minter, or of an earlier incarnation, exactly while the
+                // tenure it took over could have granted it: no record here
+                // is a refusal.
+                if g.grants.get(&t.grant).is_none()
+                    && g.exact_foreign.is_some_and(|(me, until)| {
+                        until > now.wait
+                            && (t.grant.node != me
+                                || t.grant.seq <= self.seed_base.load(Ordering::Relaxed))
+                    })
                 {
                     return true;
                 }
@@ -4212,6 +4250,7 @@ impl LockTables {
         let taken = g.grants.remove_where(|e| e.gen == gen);
         // The generation's inodes leave this table: so does the memory.
         g.supersede_where(|e| e.gen == gen);
+        g.note_moved(&taken);
         taken
     }
 
@@ -4252,6 +4291,7 @@ impl LockTables {
         let chosen = |e: &Grant| ids.contains(&e.id) && skip_gen != Some(e.gen);
         let taken = g.grants.remove_where(|e| chosen(e));
         g.supersede_where(|e| chosen(e));
+        g.note_moved(&taken);
         taken
     }
 
@@ -4332,6 +4372,7 @@ impl LockTables {
         let mut g = self.lock();
         let taken = g.grants.remove_where(|e| under(e.ino));
         g.supersede_where(|e| under(e.ino));
+        g.note_moved(&taken);
         taken
     }
 
@@ -4344,6 +4385,7 @@ impl LockTables {
         let mut g = self.lock();
         let taken = g.grants.remove_where(|e| e.gen == gen && under(e.ino));
         g.supersede_where(|e| e.gen == gen && under(e.ino));
+        g.note_moved(&taken);
         taken
     }
 

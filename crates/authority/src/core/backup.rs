@@ -4522,6 +4522,13 @@ impl Core {
         }
         if self.cfg.locks && locks_until > now.wait {
             replica.locks().set_quarantine(locks_until);
+            // ADR-91 I1: the predecessor's ended-notes are not mirrored (nor
+            // are the ids of this node's own earlier incarnation known): an
+            // id with no record here is refused for as long as new grants
+            // wait for the tenure's, not judged by its window.
+            replica
+                .locks()
+                .judge_unrecorded_exactly(self.cfg.node_id, locks_until);
         }
         self.ack.floor_until = floor_end;
         self.stats.ack_floor_waits += 1;

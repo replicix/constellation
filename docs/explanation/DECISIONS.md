@@ -9809,20 +9809,31 @@ live grant, judged exactly at its owner, after the next holder's writes
   a tag holds at most (minters) + (inodes mutated under a lock), 1 to 3 for
   every op kind.
 - **A replaced id is dead (I1).** An owner's grant to a node that already
-  holds a record on the inode (a re-affirmation, an upgrade) replaces the
-  record under a new id and notes the old id as ended, as a release does,
-  until the continuing record's end plus the token memory. A token naming it
-  is refused (`LockLapsed`) at every executor of the owner's table, never
-  judged by its window alone: judged so, it passed after the continuing
-  record was released, while the owner could grant the file elsewhere. The
-  holder's reissue (`refresh_tag`) names the newer id and lands. The note is
-  as durable as every ended-note, and each note also raises its minter's
-  ended-floor: an id of that minter with no record and an older seq than an
-  ended one is refused too (its own note evicted, or a takeover's table, which
-  holds a mirrored record's newest id only, releasing it cleanly). A restart
-  empties the table: the restarted owner grants nothing before the lease it
-  takes again is usable, and its grants ended with that lease, outwaited for
-  `TTL + 2 × margin`, more than any token's window and a margin.
+  holds a record on the inode (a re-affirmation, an upgrade), and an install
+  of a record over the same node's under another id, replace the record under
+  a new id and note the old id as ended, as a release does, until the
+  continuing record's end plus the token memory. Each note also raises its
+  minter's ended-floor: an id of that minter with no record and an older seq
+  than an ended one is refused too (its own note evicted, a lineage whose
+  newest record was released), except an id whose record moved to a delegate
+  (a move is not an end: the table judges it by its window as before). A
+  token naming a dead id is refused (`LockLapsed`) at every executor of the
+  table, never judged by its window alone: judged so, it passed after the
+  continuing record was released, while the owner could grant the file
+  elsewhere. The holder's reissue (`refresh_tag`), and every send of the op
+  (a resend, a settle's probe, a persisted replay: each names its grants
+  under their current ids) lands under the newer id. The notes and the floor
+  are not mirrored: a taker whose takeover floor is armed (the marker
+  landed) judges ids exactly until the predecessor's grants have lapsed (the
+  time new lock grants wait): an id of another minter, or of an earlier
+  incarnation of its own node, with no record in its table is refused (it
+  holds every live record through the mirror; a lagging mirror refuses, which
+  fails closed). A restart empties the table and the floor: the restarted
+  owner claims its own lease as a takeover (`lease.rs`: an own lease it does
+  not track is claimed with the gate and the marker), so the same grace
+  applies; its grant ids are seeded above every earlier incarnation's
+  (`locks_start`: `incarnation << 40`, the incarnation persisted at every
+  mount), so an id never repeats.
 - **The publication fence, and the stamp (M2 option A).** Data written
   under F's grant is published only through the plan 30 M14 discard check
   (`take_discard`), at every gated publication (`syncfs` included). That

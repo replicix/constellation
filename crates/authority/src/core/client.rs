@@ -1386,6 +1386,10 @@ impl Core {
                 tag,
             },
         );
+        // ADR-91 I1 (N-3): a persisted replay's tag (and any other origin's)
+        // names each grant under its current id here from the start; the
+        // sends and probes do it again (`map_tag_ids`).
+        self.map_tag_ids(rid, replica);
         if settle {
             // Plan 46 M0.2 (R5): settled from the start; nothing of the
             // op's own is ever routed.

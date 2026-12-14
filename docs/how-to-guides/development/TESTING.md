@@ -3984,6 +3984,9 @@ debug and in release, or reasoned equivalent:
 | `x_s5_sync_view_stops` | `syncfs` returns at the first file whose flush discards | stamp S5 |
 | `x_s6_close_not_counted` | a close that ends the turn counts nothing for R1 | S6 |
 | `x_s7_clock_id_source` | the core's clock id is not the protocol clock's | S7 |
+| `x_i1_taker_exact_off` | a taker's takeover floor does not arm the exact judgement of unrecorded ids | takeover (core) |
+| `x_i1_moved_not_spared` | the floor refuses an id whose record moved to a delegate | moved |
+| `x_i1_install_no_note` | an install over a record notes no end for the replaced id | install |
 | `x_i1_floor_off` | the minter's ended-floor (an older id of an ended lineage, with no note, is dead) removed | `xfile_i1_a_mirrored_lineage_ends_with_its_newest_record`, `xfile_i1_an_evicted_note_does_not_revive_a_replaced_id` |
 | `x_s3_pruned_set_known` | a pruned owner set stands for no one (fail open) | S3 pruned |
 | `x_n1_cache_kept` | the replay snapshot of a release decision is kept after it | N1 |
