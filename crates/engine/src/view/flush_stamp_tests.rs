@@ -437,6 +437,37 @@ fn xfile_stamp_s5_sync_view_goes_on_after_a_file_it_discards() {
     );
 }
 
+/// ADR-91 I1: a release's flush whose commit is refused for an id the
+/// executor's table ended without a note of the id's own (its minter's
+/// ended-floor is above it) fails: `flush_for_lock` answers `false`, which
+/// the driver sends as `LockFlushed(ok=false)` (the core retries, then ends
+/// the release and taints the file). The window alone would pass it.
+#[test]
+fn xfile_stamp_a_release_flush_refused_by_the_floor_fails() {
+    use crate::locks::LockFlush;
+    let mut f = stamped(true);
+    let file = f.file("f");
+    f.hold(file, GF, 600_000);
+    f.lock(file, 5);
+    f.write(file, b"written under gF");
+    f.unlock(file, 5);
+    // The executor ended a later id of GF's minter (no note for GF itself).
+    f.node1.locks().seed_ids(100);
+    let later = f.node1.locks().grant(
+        GF.node,
+        4,
+        50,
+        constellation_meta::locks::LockMode::Exclusive,
+        constellation_authority::WaitMs(i64::MAX / 2),
+        0,
+    );
+    f.node1.locks().forget(later);
+    let (ok, seen) = f.serve(file, |fs| fs.flush_for_lock(file, GF), judge);
+    assert!(!seen.is_empty(), "nothing was forwarded");
+    assert!(seen.iter().all(|s| !s.executed), "executed: {seen:?}");
+    assert!(!ok, "the refused release flush reported success");
+}
+
 /// The stamp travels with the data: through the rebase retry of one flush
 /// (a `Conflict`), and through a failed flush whose session is put back
 /// (requeued) and published by the next one. Every forward names `gF`.

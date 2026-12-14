@@ -8015,6 +8015,304 @@ mod token_tests {
         );
     }
 
+    /// ADR-91 I1 (a node that takes its tenure back without a restart): an id
+    /// it minted before it lost the tenure, with no record in its table now
+    /// (the mirror it took back carries what was granted since), is refused
+    /// while the takeover floor is armed, like any foreign id.
+    #[test]
+    fn xfile_i1_a_node_that_takes_its_tenure_back_refuses_its_own_old_ids() {
+        let t = LockTables::default();
+        t.seed_ids(1 << 40);
+        let g = t.grant(3, 2, 7, LockMode::Exclusive, WaitMs(9_000), 0);
+        let tag = LockTag(vec![LockToken::window(g, 9_000)]);
+        assert_eq!(t.take_where(|_| true).len(), 1, "the record is gone");
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "an own id of the running incarnation with no record passed by its window"
+        );
+        let fresh = t.grant(3, 2, 8, LockMode::Exclusive, WaitMs(9_000), 0);
+        let ok = LockTag(vec![LockToken::window(fresh, 9_000)]);
+        assert_eq!(t.check_tag(&ok, Now::same(100)), Ok(()), "minted after");
+    }
+
+    /// ADR-91 I1 (restart): grant ids are seeded above `incarnation << 40`
+    /// ([`LockTables::seed_ids`]: at most 2^40 grants per incarnation), so
+    /// the first id of the next incarnation is above every id of the one
+    /// before, and an old id with no record is refused at an armed table.
+    #[test]
+    fn xfile_i1_a_restart_never_repeats_an_id_and_refuses_the_old_ones() {
+        let t = LockTables::default();
+        t.seed_ids(1 << 40);
+        let old = t.grant(3, 2, 7, LockMode::Exclusive, WaitMs(9_000), 0);
+        assert!(old.seq > (1 << 40));
+        let tag = LockTag(vec![LockToken::window(old, 9_000)]);
+        // The next incarnation: the table is empty, the counter reseeded.
+        let t = LockTables::default();
+        t.seed_ids(2 << 40);
+        let first = t.grant(3, 2, 7, LockMode::Exclusive, WaitMs(9_000), 0);
+        assert!(first.seq > (2 << 40) && first != old, "an id repeated");
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "an id of the earlier incarnation passed by its window"
+        );
+    }
+
+    /// ADR-91 I1: an id whose record moved to a delegate and ended there is
+    /// dead here once the inode is back (granted anew or installed): it is
+    /// no longer spared by the move, and no floor of its own is needed.
+    #[test]
+    fn xfile_i1_a_moved_id_that_ended_at_the_delegate_is_dead_when_the_inode_is_back() {
+        let t = LockTables::default();
+        let moved = t.grant(1, 2, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        assert_eq!(t.take_where(|_| true).len(), 1);
+        let tag = LockTag(vec![LockToken::window(moved, 900)]);
+        assert_eq!(
+            t.check_tag(&tag, Now::same(100)),
+            Ok(()),
+            "moved: the window"
+        );
+        // Back, granted to another node (the delegate ended `moved`).
+        let _back = t.grant(1, 3, 7, LockMode::Exclusive, WaitMs(1_000), 0);
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "a moved id passed by its window after the inode was granted again"
+        );
+    }
+
+    /// ADR-91 I1: a shared record that moved to a delegate may be live there
+    /// still when another node is granted the inode shared: it is not noted
+    /// ended by that grant (only the same node's replacement, or a conflicting
+    /// mode, ends it). Ended wrongly, its holder was refused and the table
+    /// could take it for released (mutual exclusion, sim seeds 698 and 700).
+    #[test]
+    fn xfile_i1_a_compatible_grant_does_not_end_a_moved_shared_id() {
+        let t = LockTables::default();
+        let moved = t.grant(1, 2, 7, LockMode::Shared, WaitMs(1_000), 0);
+        assert_eq!(t.take_where(|_| true).len(), 1);
+        let _other = t.grant(1, 3, 7, LockMode::Shared, WaitMs(1_000), 0);
+        let tag = LockTag(vec![LockToken::window(moved, 900)]);
+        assert_eq!(t.check_tag(&tag, Now::same(100)), Ok(()));
+        assert!(!t.was_ended(moved), "a live moved id was noted ended");
+        // Its own node granted again: replaced, dead.
+        let _own = t.grant(1, 2, 7, LockMode::Shared, WaitMs(1_000), 0);
+        assert!(t.was_ended(moved), "the replaced moved id was not ended");
+    }
+
+    /// ADR-91 I1 (a stale mirror): a record the taker installed unconfirmed
+    /// (the mirror's copy) is not judged by its window while its takeover
+    /// floor is armed: the predecessor may have released it and granted the
+    /// inode on after the mirror was taken. Once its holder renews it here it
+    /// confirms the tokens sent after the renewal, and the window judges again
+    /// when the floor ends.
+    #[test]
+    fn xfile_i1_an_unconfirmed_mirrored_record_admits_no_token_while_armed() {
+        let t = LockTables::default();
+        let id = GrantId { node: 1, seq: 9 };
+        let copy = Grant {
+            id,
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::UNCONFIRMED,
+            settled: false,
+        };
+        assert!(t.install_if_consistent(copy, WaitMs(0)));
+        let tag = LockTag(vec![LockToken::window(id, 9_000)]);
+        assert_eq!(t.check_tag(&tag, Now::same(100)), Ok(()), "unarmed: window");
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "a stale mirrored record admitted a token by its window while armed"
+        );
+        // Its holder's renewal reaches it: the record lives on, but nothing
+        // confirms it while armed (the renewal may predate the takeover).
+        assert!(t.extend(id, 2, WaitMs(12_000), (1, 50)).is_some());
+        assert!(
+            t.check_tag(&tag, Now::same(100)).is_err(),
+            "a renewal delivered while armed confirmed the record"
+        );
+        // The floor over: the window judges an unconfirmed record again.
+        let t2 = LockTables::default();
+        let copy2 = Grant {
+            id: GrantId { node: 1, seq: 10 },
+            ino: 8,
+            ..copy
+        };
+        assert!(t2.install_if_consistent(copy2, WaitMs(0)));
+        t2.judge_unrecorded_exactly(3, WaitMs(5_000));
+        t2.set_clock(std::sync::Arc::new(|| Now::same(6_000)));
+        let tag2 = LockTag(vec![LockToken::window(copy2.id, 9_000)]);
+        assert_eq!(
+            t2.check_tag(&tag2, Now::same(6_000)),
+            Ok(()),
+            "past the floor"
+        );
+        // Past the floor a renewal confirms again.
+        assert!(t2.extend(copy2.id, 2, WaitMs(12_000), (1, 6_000)).is_some());
+        assert_eq!(t2.get(copy2.id).unwrap().confirmed, Some((1, 6_000)));
+    }
+
+    /// ADR-91 I1: the live renewal path (`extend_live`, what a peer's
+    /// `LockRenew` takes) confirms nothing while armed either.
+    #[test]
+    fn xfile_i1_a_live_renewal_does_not_confirm_a_mirrored_record_while_armed() {
+        let t = LockTables::default();
+        let id = GrantId { node: 1, seq: 9 };
+        let copy = Grant {
+            id,
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::UNCONFIRMED,
+            settled: false,
+        };
+        assert!(t.install_if_consistent(copy, WaitMs(0)));
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        let tag = LockTag(vec![LockToken::window(id, 9_000)]);
+        assert!(t
+            .extend_live(id, 2, WaitMs(12_000), Now::same(100), (1, 50))
+            .is_some());
+        assert!(
+            t.get(id).unwrap().confirmed.is_none(),
+            "confirmed while armed"
+        );
+        assert!(t.check_tag(&tag, Now::same(100)).is_err());
+    }
+
+    /// ADR-91 I1: a copy moved in (`install_if_consistent`) while armed is
+    /// unconfirmed, whatever its sender confirmed; unarmed it keeps it.
+    #[test]
+    fn xfile_i1_a_moved_in_copy_is_unconfirmed_while_armed() {
+        let copy = |seq| Grant {
+            id: GrantId { node: 1, seq },
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::MINTED,
+            settled: true,
+        };
+        let t = LockTables::default();
+        assert!(t.install_if_consistent(copy(1), WaitMs(0)));
+        assert_eq!(t.get(copy(1).id).unwrap().confirmed, Grant::MINTED);
+        let t = LockTables::default();
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(t.install_if_consistent(copy(2), WaitMs(0)));
+        assert!(
+            t.get(copy(2).id).unwrap().confirmed.is_none(),
+            "a moved-in copy kept its sender's confirmation while armed"
+        );
+    }
+
+    /// ADR-91 I1: a late admission (`admit_late`) delivered while armed
+    /// confirms nothing either, of a record or of a lapsed memory.
+    #[test]
+    fn xfile_i1_a_late_admission_does_not_confirm_while_armed() {
+        let t = LockTables::default();
+        let id = GrantId { node: 1, seq: 9 };
+        let copy = Grant {
+            id,
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::UNCONFIRMED,
+            settled: true,
+        };
+        assert!(t.install_if_consistent(copy, WaitMs(0)));
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(t
+            .admit_late(
+                id,
+                2,
+                LockMode::Exclusive,
+                WaitMs(12_000),
+                false,
+                Now::same(100),
+                (1, 50)
+            )
+            .is_some());
+        assert!(
+            t.get(id).unwrap().confirmed.is_none(),
+            "a late admission confirmed a record while armed"
+        );
+        // A lapsed memory re-admitted while armed stays unconfirmed too.
+        let t = LockTables::default();
+        let id = GrantId { node: 1, seq: 10 };
+        t.install_lapsed(Grant {
+            id,
+            until: WaitMs(50),
+            ..copy
+        });
+        t.judge_unrecorded_exactly(3, WaitMs(5_000));
+        assert!(t
+            .admit_late(
+                id,
+                2,
+                LockMode::Exclusive,
+                WaitMs(12_000),
+                false,
+                Now::same(100),
+                (1, 50)
+            )
+            .is_some());
+        assert!(
+            t.get(id).unwrap().confirmed.is_none(),
+            "a late admission confirmed a memory while armed"
+        );
+    }
+
+    /// ADR-91 I1: a late copy of an older id of the same minter over the
+    /// newer record does not replace it: the newer id lives on, the older
+    /// is dead.
+    #[test]
+    fn xfile_i1_a_late_older_copy_does_not_revive_its_id() {
+        let t = LockTables::default();
+        let (older, newer) = (GrantId { node: 1, seq: 5 }, GrantId { node: 1, seq: 9 });
+        let rec = |id| Grant {
+            id,
+            node: 2,
+            ino: 7,
+            mode: LockMode::Exclusive,
+            until: WaitMs(10_000),
+            recalled: false,
+            gen: 0,
+            confirmed: Grant::MINTED,
+            settled: true,
+        };
+        t.install(rec(newer));
+        t.install(rec(older));
+        assert_eq!(
+            t.get(newer).map(|g| g.id),
+            Some(newer),
+            "the newer record went"
+        );
+        let new_tag = LockTag(vec![LockToken::window(newer, 900)]);
+        let old_tag = LockTag(vec![LockToken::window(older, 900)]);
+        assert_eq!(t.check_tag(&new_tag, Now::same(100)), Ok(()));
+        assert!(t.check_tag(&old_tag, Now::same(100)).is_err(), "revived");
+        let t = LockTables::default();
+        t.install_keeping_later(rec(newer));
+        t.install_keeping_later(rec(older));
+        assert_eq!(t.get(newer).map(|g| g.id), Some(newer));
+        assert!(
+            t.check_tag(&old_tag, Now::same(100)).is_err(),
+            "revived (later)"
+        );
+    }
+
     /// Review round 2, must-fix 2: a grant installed from a copy (a
     /// backup's mirror, a root's reinstated handoff copy) may be one its
     /// last sequencer ended, so it passes a token only inside its window

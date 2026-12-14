@@ -4475,6 +4475,230 @@ fn xfile_i1_a_release_whose_flush_is_refused_every_time_ends() {
         x.r.meta.locks().held(8).is_none(),
         "the grant was not ended"
     );
+    // The data the failed flush left dirty is never published: the end
+    // tainted the file, and its next publication point discards it.
+    assert!(
+        matches!(
+            x.r.meta.locks().take_discard(8, x.r.clk(), false),
+            constellation_meta::locks::Discard::Discard { .. }
+        ),
+        "the release ended without a flush and left the file untainted"
+    );
+}
+
+/// N-3: the settle probes of an op that reached its settle window name each
+/// grant under its current id (a probe has no engine reissue behind it).
+#[test]
+fn xfile_n3_a_settle_probe_names_the_current_id() {
+    let mut x = xf_setup(5, false);
+    let tag = xf_fixed_tag(&x, 5, &[8]);
+    let (rid, _, fwd) = xf_submit(&mut x, 1, 8, &tag);
+    assert!(fwd.is_some(), "not sent");
+    let old = x.holder.meta.locks().get(x.gy).expect("node 1 has gy");
+    let gy2 = x.holder.meta.locks().grant(
+        1,
+        2,
+        8,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(9_000_000),
+        0,
+    );
+    x.holder.meta.locks().note_continues(&old, gy2);
+    let _ = x.r.meta.locks().install_held(8, held_of(&x.r, gy2));
+    let out = xf_run(&mut x, 20_000);
+    let probes: Vec<LockTag> = sends(&out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::MutateRequest {
+                rid: r,
+                tag,
+                settle: true,
+                ..
+            } if to == 1 && *r == rid => Some(tag.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!probes.is_empty(), "no settle probe was sent");
+    for t in &probes {
+        assert!(
+            t.0.iter().any(|k| k.grant == gy2) && t.0.iter().all(|k| k.grant != x.gy),
+            "a settle probe names the dead id: {t:?}"
+        );
+    }
+}
+
+/// Takeover, stale mirror (ADR-91 I1): a record the taker installed from the
+/// mirror (unconfirmed) whose grant the predecessor released since (the inode
+/// then granted on) admits no token by its window once the takeover floor is
+/// armed: a late write under it would land over the new holder's. Red before
+/// the fix.
+#[test]
+fn xfile_i1_a_takeover_refuses_a_token_of_an_unconfirmed_mirrored_record() {
+    let mut x = xf_setup(5, false);
+    let id = GrantId {
+        node: 1,
+        seq: 4_000_000,
+    };
+    let rec = constellation_meta::locks::Grant {
+        id,
+        node: 4,
+        ino: 21,
+        mode: LockMode::Exclusive,
+        until: x.r.clk().wait.plus(60_000),
+        recalled: false,
+        gen: 0,
+        confirmed: constellation_meta::locks::Grant::UNCONFIRMED,
+        settled: false,
+    };
+    assert!(x.r.meta.locks().install_if_consistent(rec, x.r.clk().wait));
+    let tag = LockTag(vec![LockToken::minted(
+        id,
+        hm(x.r.now.plus(60_000)),
+        x.r.clk(),
+        2,
+    )]);
+    sync(&x.cell, &x.r);
+    assert_eq!(
+        x.r.meta.locks().check_tag(&tag, x.r.clk()),
+        Ok(()),
+        "unarmed: the window judges"
+    );
+    x.r.core.ack.pending_floor = true;
+    let mut out = Vec::new();
+    let now = x.r.clk();
+    x.r.core.note_marker_landed(now, &x.r.meta, &mut out);
+    assert!(
+        x.r.meta.locks().check_tag(&tag, x.r.clk()).is_err(),
+        "a stale mirrored record admitted a token by its window after a takeover"
+    );
+}
+
+/// Driven takeover through the mirror path (ADR-91 I1, rr4 §3): the old root
+/// granted file 21 to node 4 (`g`), mirrored it, then node 4 released `g` and
+/// the file went to node 5: the mirror is stale. The taker installs it
+/// (`lock_install_mirror`, unconfirmed), its takeover floor arms, and node 4's
+/// late write under `g` is refused there, also after a renewal of `g` that
+/// was sent before the release reaches the taker (it keeps the record alive
+/// and confirms nothing while armed). Red before the fix.
+#[test]
+fn xfile_i1_a_driven_takeover_refuses_a_released_grants_late_write() {
+    let mut x = xf_setup(5, false);
+    let g = x.holder.meta.locks().grant(
+        1,
+        4,
+        21,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(60_000),
+        0,
+    );
+    let snapshot = x.holder.meta.locks().final_snapshot(x.holder.clk());
+    x.r.core
+        .on_lock_mirror(1, 1, snapshot, constellation_meta::Position::ZERO, None);
+    // The release and the next grant at the old root: the mirror knows neither.
+    x.holder.meta.locks().forget(g);
+    let _c = x.holder.meta.locks().grant(
+        1,
+        5,
+        21,
+        LockMode::Exclusive,
+        x.holder.clk().wait.plus(60_000),
+        0,
+    );
+    sync(&x.cell, &x.r);
+    let now = x.r.clk();
+    x.r.core.lock_install_mirror(now, &x.r.meta);
+    assert!(
+        x.r.meta.locks().get(g).is_some(),
+        "the stale record was not installed"
+    );
+    // The floor arms from the lease takeover (`note_fast_takeover`: the
+    // predecessor served delegations) and its marker (`note_marker_landed`).
+    x.r.core.note_fast_takeover(
+        &replicix_objcas::Lease::granted("p0", 1, 1, 60_000).with_granted_delegations(),
+        None,
+    );
+    let mut out = Vec::new();
+    x.r.core.note_marker_landed(x.r.clk(), &x.r.meta, &mut out);
+    assert!(
+        x.r.meta.locks().get(g).unwrap().confirmed.is_none(),
+        "a mirrored record is installed unconfirmed"
+    );
+    let tag = LockTag(vec![LockToken::minted(
+        g,
+        hm(x.r.now.plus(60_000)),
+        x.r.clk(),
+        2,
+    )]);
+    assert!(
+        x.r.meta.locks().check_tag(&tag, x.r.clk()).is_err(),
+        "a late write under the released grant passed at the taker (unconfirmed record)"
+    );
+    // The renewal node 4 sent before it released `g`, delivered now.
+    assert!(x
+        .r
+        .meta
+        .locks()
+        .extend(g, 4, x.r.clk().wait.plus(60_000), (2, 50))
+        .is_some());
+    assert!(
+        x.r.meta.locks().check_tag(&tag, x.r.clk()).is_err(),
+        "a renewal delivered while armed confirmed the stale record"
+    );
+}
+
+/// The reclaim path while armed (ADR-91 I1, rr5): the taker's mirror holds
+/// nothing on file 21 (it predates `g`), node 4's pre-release renewal of `g`
+/// reaches the taker during its grace and is reclaimed (nothing it knows
+/// conflicts: the file's later grant is at the old root only). The record
+/// keeps the holder alive but is unconfirmed: node 4's late write under `g`
+/// is refused. Red before the fix (the reclaim confirmed it at the renewal).
+#[test]
+fn xfile_i1_a_reclaim_while_armed_admits_no_token() {
+    let mut x = xf_setup(5, false);
+    let now = x.holder.clk();
+    x.holder.core.note_fast_takeover(
+        &replicix_objcas::Lease::granted("p0", 1, 1, 60_000).with_granted_delegations(),
+        None,
+    );
+    let mut out = Vec::new();
+    x.holder
+        .core
+        .note_marker_landed(now, &x.holder.meta, &mut out);
+    let g = GrantId { node: 1, seq: 3 };
+    sync(&x.hcell, &x.holder);
+    let out = x.holder.step(Event::Peer {
+        from: 4,
+        msg: PeerMsg::LockRenew {
+            req: OpId(1),
+            entries: vec![crate::event::LockRenewEntry {
+                ino: 21,
+                grant: g,
+                mode: LockMode::Exclusive,
+                late: false,
+                rotate: false,
+            }],
+            sent: x.holder.clk().honour,
+            clock: 2,
+        },
+    });
+    // (The answer waits for the lease read; the record is decided now.)
+    let _ = out;
+    let rec = x.holder.meta.locks().get(g).expect("the reclaimed record");
+    assert!(rec.confirmed.is_none(), "a reclaim confirmed while armed");
+    let tag = LockTag(vec![LockToken::minted(
+        g,
+        hm(x.holder.now.plus(60_000)),
+        x.holder.clk(),
+        2,
+    )]);
+    assert!(
+        x.holder
+            .meta
+            .locks()
+            .check_tag(&tag, x.holder.clk())
+            .is_err(),
+        "a late write under a reclaimed, unconfirmed id passed while armed"
+    );
 }
 
 /// M-2: every end of an own op that holds no lock (`register_mut`) ends its

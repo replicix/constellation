@@ -32084,6 +32084,59 @@ mod locks {
         assert!(r.meta.locks().held(42).is_some(), "a late Lost dropped it");
     }
 
+    /// ADR-91 I1: a renewal is stamped as it leaves, and nothing resends it.
+    /// One that times out (its owner changed meanwhile, a takeover) is
+    /// replaced at the next tick by a request of its own id and a later
+    /// `sent`: an owner that confirms a record from a renewal's `sent` never
+    /// gets an old stamp again, so a delivery after a takeover's floor was
+    /// sent after the floor less the delay bound.
+    #[test]
+    fn xfile_i1_a_timed_out_renewal_is_replaced_by_one_stamped_anew() {
+        let mut r = requester();
+        let sent = r.honour();
+        let req = lock_control(&mut r, 50, 42, true);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(1),
+            },
+        });
+        let tick = timer_of(&out, TimerKind::LockRenewTick);
+        r.now = Ms(sent.plus(2_600).0);
+        let out = r.step(Event::Timer { id: tick });
+        let [(
+            1,
+            PeerMsg::LockRenew {
+                req: r1, sent: s1, ..
+            },
+        )] = sends(&out).as_slice()
+        else {
+            panic!("expected a renewal: {out:?}")
+        };
+        let (r1, s1) = (*r1, *s1);
+        let timeout = timer_of(&out, TimerKind::LockRenewTimeout);
+        let tick = timer_of(&out, TimerKind::LockRenewTick);
+        r.advance(r.core.cfg.forward_timeout_ms);
+        r.step(Event::Timer { id: timeout });
+        let out = r.step(Event::Timer { id: tick });
+        let renewals: Vec<_> = sends(&out)
+            .into_iter()
+            .filter_map(|(_, m)| match m {
+                PeerMsg::LockRenew { req, sent, .. } => Some((*req, *sent)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !renewals.is_empty(),
+            "no renewal after the timeout: {out:?}"
+        );
+        for (req, sent) in renewals {
+            assert_ne!(req, r1, "the timed-out request was resent");
+            assert!(sent.0 > s1.0, "a renewal went out with an old stamp");
+        }
+    }
+
     /// The grant is installed honoured until sent + ttl − margin; the
     /// renewal tick renews it at the owner from ttl/2; a recall with no
     /// local lock flushes, then releases.
