@@ -1125,6 +1125,19 @@ struct Inner {
     /// naming one is rejected at once ([`LockTables::check_tag`]). Moves
     /// to and from a delegate are not ends.
     ended: BTreeMap<GrantId, WaitMs>,
+    /// Sequencer side (ADR-91 I1): per minter, the highest id seq this table
+    /// ended and until when (the latest `ended` keep): an id of that minter
+    /// at or below it with no record here is dead too, whether its own note
+    /// was evicted (`ENDED_KEPT`) or never made here (a takeover's table
+    /// knows a mirrored record's newer id only: the ids of its lineage
+    /// before it are older). A grant's ids only grow, so every older id of
+    /// the lineage of an ended one is at or below it. A restart empties the
+    /// table, notes and floor with it: the restarted owner grants nothing
+    /// before the lease it takes again is usable, and every grant it made
+    /// ended with that lease (`Core::lock_cap_ms`), outwaited by whoever
+    /// takes the lease for `TTL + 2 × margin` (`lock_released_grace_ms`), more
+    /// than any token's window (`TTL - margin`) and a margin.
+    ended_floor: BTreeMap<u64, (u64, WaitMs)>,
     /// Sequencer side: the expired records [`Inner::drop_expired`]
     /// dropped (outwaited: their holders never released them) since the
     /// sequencer last took them ([`LockTables::take_outwaited`]), at most
@@ -1802,19 +1815,22 @@ impl Inner {
     /// ADR-91 R2, the core's guard (see [`LockTables::register_op`]).
     fn file_token_guard(&self, mutates: &[u64], tag: &LockTag) -> Result<(), OwnerFenced> {
         // The owners the op was tagged for: those each token was minted for
-        // (`LockToken::owners`; a set left with no lock here stands for no
-        // one). A token that carries none (`0`: one a replay or a flush's
-        // stamp built) stands for the owners its grant (any id of its
-        // lineage) was minted into a tag for. Owners unknown for every token
-        // (none minted here, or pruned since): any local lock on the file
-        // counts (fail closed).
+        // (`LockToken::owners`). A set pruned since (its owners had no lock
+        // left) leaves them unknown, as does a token with none (`0`) whose
+        // grant (any id of its lineage) was minted into no tag: any local
+        // lock on the file then counts (fail closed). A token without a key
+        // (a replay's, a flush's stamp) stands for the owners its grant was
+        // minted into a tag for.
         let mut owners: BTreeSet<u64> = BTreeSet::new();
-        let mut known = false;
+        let (mut known, mut unknown) = (false, false);
         for t in &tag.0 {
             if t.owners != 0 {
-                known = true;
-                if let Some(o) = self.tag_owner_sets.get(&t.owners) {
-                    owners.extend(o.iter().copied());
+                match self.tag_owner_sets.get(&t.owners) {
+                    Some(o) => {
+                        known = true;
+                        owners.extend(o.iter().copied());
+                    }
+                    None => unknown = true,
                 }
                 continue;
             }
@@ -1826,6 +1842,7 @@ impl Inner {
                 }
             }
         }
+        let known = known && !unknown;
         for ino in mutates {
             let locked = self
                 .local
@@ -2009,6 +2026,9 @@ impl Inner {
     fn note_ended(&mut self, id: GrantId, until: WaitMs) {
         let keep = WaitMs(until.0.saturating_add(self.ended_keep_ms));
         self.ended.insert(id, keep);
+        let f = self.ended_floor.entry(id.node).or_insert((id.seq, keep));
+        f.0 = f.0.max(id.seq);
+        f.1 = f.1.max(keep);
         while self.ended.len() > ENDED_KEPT {
             self.ended.pop_first();
         }
@@ -4119,6 +4139,16 @@ impl LockTables {
                     return false;
                 }
                 if g.ended.contains_key(&t.grant) {
+                    return true;
+                }
+                // No record, no note of its own: dead all the same when this
+                // table ended a newer id of its minter (the continuing
+                // record of its lineage, or one that outlived its note).
+                if g.grants.get(&t.grant).is_none()
+                    && g.ended_floor
+                        .get(&t.grant.node)
+                        .is_some_and(|(seq, keep)| t.grant.seq <= *seq && *keep > now.wait)
+                {
                     return true;
                 }
                 match t.recv {

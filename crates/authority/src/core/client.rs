@@ -2083,6 +2083,16 @@ impl Core {
         }
     }
 
+    /// ADR-91 I1 (N-3): `rid`'s tag names each grant under its current id
+    /// here (identity for an id with no known lineage).
+    fn map_tag_ids(&mut self, rid: Rid, replica: &dyn Replica) {
+        if let Some(c) = self.clients.get_mut(&rid) {
+            for t in &mut c.tag.0 {
+                t.grant = replica.locks().current_id_of(t.grant);
+            }
+        }
+    }
+
     /// Not the holder: forward if a holder is known and reachable, learn
     /// it if not, submit through its inbox when there is no P2P path, or
     /// take the lease path when forwarding is off.
@@ -2096,6 +2106,14 @@ impl Core {
         let Some((policy, settle)) = self.clients.get(&rid).map(|c| (c.policy, c.settle)) else {
             return;
         };
+        // ADR-91 I1 (N-3): every send of an op names each grant of its tag
+        // under its current id here. A grant the owner replaced since the op
+        // was tagged (an upgrade, a re-affirmation: the old id is dead at the
+        // owner) would be refused as lapsed, and a resend, a settle's or a
+        // persisted replay's, has no engine reissue behind it (a flush commit
+        // went to a conflict copy, a replay was dropped). An id with no known
+        // lineage here stays as it is.
+        self.map_tag_ids(rid, replica);
         if self.held_for_overflow(now, rid, replica, out) {
             return;
         }
@@ -2558,6 +2576,7 @@ impl Core {
         if holder != 0 && self.held_for_overflow(now, rid, replica, out) {
             return;
         }
+        self.map_tag_ids(rid, replica);
         let req = self.op_id();
         let timer = self.set_timer_wait(
             now.wait.plus(self.cfg.forward_timeout_ms),
@@ -8234,6 +8253,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        self.map_tag_ids(rid, replica);
         let (window, client_deadline) = (self.dl_t().settle_window, self.dl_t().client_deadline);
         let req = self.op_id();
         let floor = self.forward_floor(now, rid, replica);

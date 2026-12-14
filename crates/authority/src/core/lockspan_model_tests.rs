@@ -1687,9 +1687,12 @@ impl World {
 
     /// The send of `rid` under `tag` passed the owner's token check. For a
     /// first send counted as under a superseded id (I1's exemption): the
-    /// owner notes an id it replaced as ended (ADR-91 I1), so a pass is
-    /// only left to an id the table does not remember (its note evicted, a
-    /// takeover's table). That is no hit only while the owner holds a live
+    /// owner notes an id it replaced as ended, and the ended-floor of its
+    /// minter refuses every older id of an ended lineage (ADR-91 I1), so a
+    /// pass is left to an id of a table that never saw the lineage end: (b) a
+    /// takeover's table before any newer id of the minter ended, (c) none
+    /// else (an evicted note is covered by the floor); a restart is (a), by
+    /// the lease's outwait. That is no hit only while the owner holds a live
     /// record of node 2 on the file that continues the old id's lineage here
     /// (the holder and the lineage unchanged: nothing conflicting was
     /// granted); a pass with none is one under an id nothing continues. A

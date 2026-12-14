@@ -9816,8 +9816,13 @@ live grant, judged exactly at its owner, after the next holder's writes
   judged by its window alone: judged so, it passed after the continuing
   record was released, while the owner could grant the file elsewhere. The
   holder's reissue (`refresh_tag`) names the newer id and lands. The note is
-  as durable as every ended-note (a bounded memory, gone with the table at a
-  restart, where the takeover floors and grace order such tokens).
+  as durable as every ended-note, and each note also raises its minter's
+  ended-floor: an id of that minter with no record and an older seq than an
+  ended one is refused too (its own note evicted, or a takeover's table, which
+  holds a mirrored record's newest id only, releasing it cleanly). A restart
+  empties the table: the restarted owner grants nothing before the lease it
+  takes again is usable, and its grants ended with that lease, outwaited for
+  `TTL + 2 × margin`, more than any token's window and a margin.
 - **The publication fence, and the stamp (M2 option A).** Data written
   under F's grant is published only through the plan 30 M14 discard check
   (`take_discard`), at every gated publication (`syncfs` included). That

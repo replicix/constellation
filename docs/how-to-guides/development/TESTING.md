@@ -3974,7 +3974,7 @@ debug and in release, or reasoned equivalent:
 | `x_stamp_cleared_on_requeue` | a failed flush puts its session back without the stamp | `xfile_stamp_a_retry_and_a_requeue_carry_the_stamp` |
 | `x_endheld_untainted` | a release after failed flushes ends the grant untainted | `xfile_endheld_a_release_after_failed_flushes_taints_the_file` |
 | `x_endheld_no_taint` | `end_unflushed` taints nothing | `xfile_endheld_a_release_after_failed_flushes_taints_the_file` |
-| `x_guard_no_held_open` | the core's guard skips a file with a local lock and no held grant | M1c, X2g |
+| `x_guard_no_held_open` | the core's guard skips a file with a local lock and no held grant | M1c, X2g, and `lockspan_h1` (the held write is refused as lapsed when its grant is lost) |
 | `x_untagged_end_skipped` | the core's finish of an untagged own op leaves its registration | M2 |
 | `x_end_hold_no_remove_mut` | `end_hold` (the orphan path) leaves the registered inodes | M2 |
 | `x_s1_late_op_counted` | an op that comes during the release counts toward the hold | S1 |
@@ -3984,6 +3984,10 @@ debug and in release, or reasoned equivalent:
 | `x_s5_sync_view_stops` | `syncfs` returns at the first file whose flush discards | stamp S5 |
 | `x_s6_close_not_counted` | a close that ends the turn counts nothing for R1 | S6 |
 | `x_s7_clock_id_source` | the core's clock id is not the protocol clock's | S7 |
+| `x_i1_floor_off` | the minter's ended-floor (an older id of an ended lineage, with no note, is dead) removed | `xfile_i1_a_mirrored_lineage_ends_with_its_newest_record`, `xfile_i1_an_evicted_note_does_not_revive_a_replaced_id` |
+| `x_s3_pruned_set_known` | a pruned owner set stands for no one (fail open) | S3 pruned |
+| `x_n1_cache_kept` | the replay snapshot of a release decision is kept after it | N1 |
+| `x_n3_resend_old_id` | a resend keeps the id the op was tagged with | N3 |
 | `x_i1_refresh_ignores_lineage` | `refresh_tag` does not map an id to its current one | I1 (core and engine) |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`

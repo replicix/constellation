@@ -6886,8 +6886,23 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        // (A new decision reads the queue afresh; see `replay_cache`.)
+        // The decision reads the replay queue once (`replay_cache`); the
+        // snapshot never outlives it, whatever way it returns.
         self.lk.replay_cache = None;
+        self.on_lock_flushed_decide(now, ino, grant, ok, replica, out);
+        self.lk.replay_cache = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_lock_flushed_decide(
+        &mut self,
+        now: Now,
+        ino: Ino,
+        grant: GrantId,
+        ok: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
         // The grant went on under the owner's newer id while its release
         // was under way (an upgrade's answer, a re-affirmation, installed
         // over it with the release): the release is the newer id's, or it
