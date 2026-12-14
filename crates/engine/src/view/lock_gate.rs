@@ -109,6 +109,7 @@ pub(crate) struct OwnedCx {
     kind: OpKind,
     caller: constellation_vfs::Caller,
     lock_owner: Option<u64>,
+    page_writeback: bool,
     deadline: Option<Instant>,
     cancel: Option<CancelToken>,
     span: tracing::Span,
@@ -121,6 +122,7 @@ impl OwnedCx {
             kind: cx.kind,
             caller: constellation_vfs::Caller::new(cx.caller.uid, cx.caller.gid, cx.caller.pid),
             lock_owner: cx.lock_owner,
+            page_writeback: cx.page_writeback,
             deadline: cx.deadline,
             cancel: cancel.or_else(|| cx.cancel.cloned()),
             span: cx.span.clone(),
@@ -133,6 +135,7 @@ impl OwnedCx {
             kind: self.kind,
             caller: &self.caller,
             lock_owner: self.lock_owner,
+            page_writeback: self.page_writeback,
             deadline: self.deadline,
             cancel: self.cancel.as_ref(),
             span: &self.span,
@@ -725,7 +728,11 @@ impl crate::locks::LockFlush for View {
         View::view_root(self)
     }
 
-    fn flush_for_lock(&self, ino: Ino, grant: constellation_meta::locks::GrantId) -> bool {
+    fn flush_for_lock(
+        &self,
+        ino: Ino,
+        grant: constellation_meta::locks::GrantId,
+    ) -> crate::locks::LockFlushOutcome {
         // Plan 30 §M14 phase 2: the file's commit carries the grant being
         // released as its fencing token — a commit stalled past the
         // grant's window is refused where it would land, never published
@@ -780,6 +787,6 @@ impl crate::locks::LockFlush for View {
         if let Err(code) = r {
             tracing::warn!(target: "constellation::locks", ino, %code, "flush before a lock release failed");
         }
-        r.is_ok()
+        crate::locks::LockFlushOutcome::clean(r.is_ok())
     }
 }

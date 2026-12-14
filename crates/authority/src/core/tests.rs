@@ -98,6 +98,9 @@ struct Harness {
     /// off-core write: the release CAS waits for it); otherwise it
     /// completes it at once, as the driver would.
     manual_release_record: bool,
+    /// ADR-92: a clean flush answer is not confirmed on the table (tests of
+    /// the relaunder).
+    unconfirmed_launder: bool,
     /// The read-grant horizons are not written ahead before a read: the
     /// first grant finds nothing durable (`Core::grant_horizon_covers`).
     /// Otherwise a read finds the lane warm, as steady reading does.
@@ -178,6 +181,7 @@ impl Harness {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         }
@@ -290,6 +294,25 @@ impl Harness {
             {
                 let lease = lease.clone();
                 self.watch(&lease);
+            }
+        }
+        // ADR-92: a flush answered clean means the view laundered the
+        // kernel's pages and confirmed it on the table (`launder_for_release`);
+        // a test of the unconfirmed case sets `unconfirmed_launder`.
+        if let Event::LockFlushed {
+            ino,
+            grant,
+            ok: true,
+            kernel: crate::event::KernelState::Clean,
+        } = &event
+        {
+            if !self.unconfirmed_launder {
+                // The grant held now: a release that went on under a newer
+                // id of its lineage is that id's.
+                let held = self.meta.locks().held(*ino).map_or(*grant, |h| h.id);
+                if let Some(mark) = self.meta.locks().mark_launder(*ino, held) {
+                    self.meta.locks().confirm_launder(*ino, held, mark);
+                }
             }
         }
         let mut out = self.core.handle(self.clk(), event, &self.meta);
@@ -13314,6 +13337,7 @@ mod cto {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -21125,6 +21149,7 @@ mod backup_crash {
                 wait_off: 0,
                 manual_horizon: false,
                 manual_release_record: false,
+                unconfirmed_launder: false,
                 cold_horizon: false,
                 auto_echo: true,
             };
@@ -25893,6 +25918,7 @@ mod locks {
             ino: 42,
             grant: GrantId { node: 1, seq: 2 },
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(
             sends(&out)
@@ -25963,6 +25989,7 @@ mod locks {
             ino: 42,
             grant: GrantId { node: 1, seq: 2 },
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(r.meta.locks().held(42).is_none());
         // The recall of 3 comes before its push: released at once.
@@ -26062,6 +26089,7 @@ mod locks {
                 ino: 42,
                 grant,
                 ok: false,
+                kernel: crate::event::KernelState::Clean,
             });
             let released = sends(&out)
                 .iter()
@@ -26655,6 +26683,7 @@ mod locks {
             ino,
             grant: flush,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         let [(2, OpId(7), LockOutcome::Granted { .. })] = lock_replies(&out).as_slice() else {
             panic!("expected the waiter's grant: {out:?}")
@@ -26700,6 +26729,7 @@ mod locks {
                 wait_off: 0,
                 manual_horizon: false,
                 manual_release_record: false,
+                unconfirmed_launder: false,
                 cold_horizon: false,
                 auto_echo: true,
             };
@@ -26800,6 +26830,7 @@ mod locks {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -26861,6 +26892,7 @@ mod locks {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -27291,6 +27323,7 @@ mod locks {
             ino,
             grant: flush,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         let rs = lock_replies(&out);
         let [(2, OpId(7), LockOutcome::Granted { position, .. })] = rs.as_slice() else {
@@ -31435,6 +31468,9 @@ mod locks {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             };
             r.meta.locks().install_held(10_000 + k, h);
         }
@@ -31531,6 +31567,9 @@ mod locks {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             };
             r.meta.locks().install_held(10_000 + k, h);
         }
@@ -32233,6 +32272,7 @@ mod locks {
             ino: 42,
             grant: GrantId { node: 1, seq: 1 },
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(matches!(
             sends(&out).as_slice(),
@@ -32297,6 +32337,7 @@ mod locks {
             ino: 42,
             grant: GrantId { node: 1, seq: 6 },
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(matches!(
             sends(&out).as_slice(),
@@ -37151,6 +37192,7 @@ mod locks {
             ino: 42,
             grant: g,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(
             !sends(&out)
@@ -37278,6 +37320,7 @@ mod locks {
             ino: 42,
             grant: g,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(!released(&out), "released while pinned: {out:?}");
         (g, out)
@@ -37517,6 +37560,7 @@ mod locks {
             ino: 42,
             grant: g4,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(
             !released(&out),
@@ -37605,6 +37649,7 @@ mod locks {
                 ino: 42,
                 grant: g4,
                 ok: true,
+                kernel: crate::event::KernelState::Clean,
             });
             assert!(
                 !released(&out),
@@ -37675,6 +37720,7 @@ mod locks {
             ino: 42,
             grant: g3,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         let rel: Vec<GrantId> = sends(&out)
             .iter()
@@ -37685,6 +37731,154 @@ mod locks {
             .collect();
         assert_eq!(rel, vec![g4], "{out:?}");
         assert!(r.meta.locks().held(42).is_none());
+    }
+
+    /// A recalled grant of file 42 whose first use came and went, its flush
+    /// asked for: ADR-92's tests drive the answers from here.
+    fn recalled_flushing(r: &mut Harness) -> GrantId {
+        let req = lock_control(r, 50, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(3),
+            },
+        });
+        let g3 = GrantId { node: 1, seq: 3 };
+        let local = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        r.meta.locks().local_set(42, local, r.clk());
+        assert!(r.meta.locks().local_unlock(42, 9, 0, u64::MAX, r.clk()));
+        r.advance(10);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockRecall {
+                req: OpId(77),
+                ino: 42,
+                grant: g3,
+            },
+        });
+        assert!(out
+            .iter()
+            .any(|a| matches!(a, Action::LockFlush { ino: 42, grant } if *grant == g3)));
+        g3
+    }
+
+    fn flush_asked(out: &[Action], g: GrantId) -> bool {
+        out.iter()
+            .any(|a| matches!(a, Action::LockFlush { ino: 42, grant } if *grant == g))
+    }
+
+    fn released_g(out: &[Action], g: GrantId) -> bool {
+        sends(out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LockReleased { grant, .. } if *grant == g))
+    }
+
+    /// ADR-92 (T3): a clean flush answer whose launder the table has not
+    /// confirmed (a local turn began after it, or nobody confirmed) does not
+    /// end the release: the flush is asked for again, not counted as a flush
+    /// attempt, up to the table's cap; then the grant is released with its
+    /// inode quarantined.
+    #[test]
+    fn adr92_an_unconfirmed_launder_asks_for_the_flush_again_up_to_the_cap() {
+        let mut r = requester();
+        r.unconfirmed_launder = true;
+        let g3 = recalled_flushing(&mut r);
+        for n in 1..=constellation_meta::locks::LOCK_FLUSH_ATTEMPTS {
+            let out = r.step(Event::LockFlushed {
+                ino: 42,
+                grant: g3,
+                ok: true,
+                kernel: crate::event::KernelState::Clean,
+            });
+            assert!(flush_asked(&out, g3), "relaunder {n}: {out:?}");
+            assert!(!released_g(&out, g3), "not released at relaunder {n}");
+            assert!(r.meta.locks().held(42).is_some());
+        }
+        let out = r.step(Event::LockFlushed {
+            ino: 42,
+            grant: g3,
+            ok: true,
+            kernel: crate::event::KernelState::Clean,
+        });
+        assert!(released_g(&out, g3), "the cap ends it: {out:?}");
+        assert!(r.meta.locks().kq_has(42), "with the inode quarantined");
+        assert_eq!(
+            r.meta.locks().stats().release_relaunders,
+            u64::from(constellation_meta::locks::LOCK_FLUSH_ATTEMPTS)
+        );
+    }
+
+    /// ADR-92: a flush that published but whose kernel launder was not
+    /// delivered is asked for again like a failed one (the same count); at
+    /// the last attempt the release ends with the inode quarantined and
+    /// nothing tainted (what the flush published stays published).
+    #[test]
+    fn adr92_an_undelivered_launder_retries_then_ends_quarantined_without_a_taint() {
+        let mut r = requester();
+        let g3 = recalled_flushing(&mut r);
+        for n in 1..constellation_meta::locks::LOCK_FLUSH_ATTEMPTS {
+            let out = r.step(Event::LockFlushed {
+                ino: 42,
+                grant: g3,
+                ok: true,
+                kernel: crate::event::KernelState::Unlaundered,
+            });
+            assert!(flush_asked(&out, g3), "retry {n}: {out:?}");
+            assert!(!released_g(&out, g3));
+        }
+        let out = r.step(Event::LockFlushed {
+            ino: 42,
+            grant: g3,
+            ok: true,
+            kernel: crate::event::KernelState::Unlaundered,
+        });
+        assert!(
+            released_g(&out, g3),
+            "released at the last attempt: {out:?}"
+        );
+        assert!(r.meta.locks().kq_has(42));
+        assert_eq!(
+            r.meta.locks().take_discard(42, r.clk(), false),
+            constellation_meta::locks::Discard::Publish,
+            "nothing to discard: the data was published under the grant"
+        );
+        assert_eq!(r.meta.locks().stats().release_unlaundered, 1);
+    }
+
+    /// ADR-92: a failed flush stays a taint with the quarantine, as before.
+    #[test]
+    fn adr92_a_flush_that_failed_every_attempt_taints_and_quarantines() {
+        let mut r = requester();
+        let g3 = recalled_flushing(&mut r);
+        for _ in 1..constellation_meta::locks::LOCK_FLUSH_ATTEMPTS {
+            let out = r.step(Event::LockFlushed {
+                ino: 42,
+                grant: g3,
+                ok: false,
+                kernel: crate::event::KernelState::Clean,
+            });
+            assert!(flush_asked(&out, g3));
+        }
+        let out = r.step(Event::LockFlushed {
+            ino: 42,
+            grant: g3,
+            ok: false,
+            kernel: crate::event::KernelState::Clean,
+        });
+        assert!(released_g(&out, g3), "{out:?}");
+        assert!(r.meta.locks().kq_has(42));
+        assert!(matches!(
+            r.meta.locks().take_discard(42, r.clk(), false),
+            constellation_meta::locks::Discard::Discard { .. }
+        ));
     }
 
     /// Review nit: the release waiting for a tagged op is woken by the
@@ -37918,6 +38112,7 @@ mod locks {
             ino,
             grant: flush,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         let wait = timer_of(&out, TimerKind::LockReleaseWait);
         assert!(h.meta.locks().held(ino).is_some(), "the release waits");
@@ -47594,6 +47789,7 @@ fn a_restarted_delegate_readopts_its_delegation_at_start() {
         wait_off: 0,
         manual_horizon: false,
         manual_release_record: false,
+        unconfirmed_launder: false,
         cold_horizon: false,
         auto_echo: true,
     };
@@ -54887,6 +55083,7 @@ mod persisted_floor {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -57238,6 +57435,7 @@ mod deleg_group {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -61204,6 +61402,7 @@ mod c1_counted {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -63644,6 +63843,9 @@ mod lock_lane_core_tests {
             lapsing: None,
             written: false,
             route: Some(3),
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         };
         h.meta.locks().install_held(7, held);
         let sent = hm(h.now);
@@ -63879,6 +64081,7 @@ mod c1_tail_fetch {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -64921,6 +65124,7 @@ mod c1_tail_fetch {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -69365,6 +69569,9 @@ mod c2g_settle {
                 lapsing: None,
                 written: false,
                 route: Some(1),
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         let next_turn = |r: &Harness| {
@@ -74401,6 +74608,7 @@ mod await_retry {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };
@@ -108882,6 +109090,7 @@ mod released_stream_end {
             wait_off: 0,
             manual_horizon: false,
             manual_release_record: false,
+            unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
         };

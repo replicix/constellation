@@ -849,6 +849,9 @@ mod tests {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         }
     }
 

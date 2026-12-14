@@ -590,6 +590,7 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ("lock-failover", Skip::Local(&[KILL, NODES4])),
     ("lock-holder-killed-contention", Skip::Local(&[KILL, NODES4])),
     ("lock-fence-at-close", Skip::Local(&[P2P_CUT, NODES3])),
+    ("lock-mmap-late-writeback", Skip::Local(&[P2P_CUT, NODES3])),
     (
         "lock-release-at-close",
         Skip::Local(&["compares against mounts with CONSTELLATION_LOCKS=local"]),

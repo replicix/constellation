@@ -45,6 +45,7 @@ fn fenced_fs_waiting(owner_wait_max: std::time::Duration) -> Fenced {
         poll_hint: std::time::Duration::from_millis(50),
         waits: Default::default(),
         orphans: Default::default(),
+        kq: Default::default(),
     }));
     fs.caps.cluster_locks = true;
     Fenced {
@@ -205,6 +206,9 @@ impl Fenced {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         // Through the view, as FUSE asks: `pid` is the locking thread.
@@ -741,6 +745,7 @@ fn a_deadline_times_out_a_blocking_lock_request_and_never_a_non_blocking_one() {
         poll_hint: std::time::Duration::from_millis(50),
         waits: Default::default(),
         orphans: Default::default(),
+        kq: Default::default(),
     });
     let lock = || constellation_meta::locks::LocalLock {
         owner: TURN_OWNER + 2,
@@ -1682,6 +1687,9 @@ fn releasing_a_handle_drops_the_locks_taken_through_it() {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         },
     );
     // Two descriptions, each its own owner (the kernel names an OFD
@@ -1755,6 +1763,9 @@ fn a_late_release_spares_a_reused_owners_new_lock() {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         },
     );
     let lock = |fh: Fh| {
@@ -1832,6 +1843,9 @@ fn two_descriptions(f: &Fenced, caller: &Caller, name: &str) -> (Ino, Fh, Fh) {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         },
     );
     (ino, a.fh, b.fh)
@@ -2939,6 +2953,9 @@ fn script_core_waits(f: &mut Fenced, ino: Ino, script: Vec<Scripted>) -> Seen {
                             lapsing: None,
                             written: false,
                             route: None,
+                            turns: 0,
+                            laundered: None,
+                            relaunders: 0,
                         },
                     );
                     constellation_authority::LockAnswer::Granted { position }
@@ -4496,6 +4513,9 @@ fn xf_hold_and_lock(meta: &Meta, ino: Ino, id: GrantId, until: HonourMs, owner: 
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
     }

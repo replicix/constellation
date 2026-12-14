@@ -1713,6 +1713,7 @@ fn a_lapsed_grants_discard_is_eio_once_on_every_descriptor_open_at_the_time() {
             poll_hint: std::time::Duration::from_millis(50),
             waits: Default::default(),
             orphans: Default::default(),
+            kq: Default::default(),
         }));
     }
     let caller = Caller::new(0, 0, None);
@@ -1762,6 +1763,9 @@ fn a_lapsed_grants_discard_is_eio_once_on_every_descriptor_open_at_the_time() {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         },
     );
     Blocking::run(|r| {
@@ -1828,6 +1832,7 @@ fn xfile_x16_sync_view_discards_data_written_under_a_lapsed_grant() {
             poll_hint: std::time::Duration::from_millis(50),
             waits: Default::default(),
             orphans: Default::default(),
+            kq: Default::default(),
         }));
     }
     let caller = Caller::new(0, 0, None);
@@ -1869,6 +1874,9 @@ fn xfile_x16_sync_view_discards_data_written_under_a_lapsed_grant() {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         },
     );
     Blocking::run(|r| {

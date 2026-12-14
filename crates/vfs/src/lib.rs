@@ -44,7 +44,7 @@ pub mod watch;
 pub use caps::{Cap, CasePolicy, FrontendCaps, OpenUnlinked, PushInval, XattrSupport};
 pub use ctx::{Caller, CancelToken, OpCtx, OpId, OpKind, OpKindSet, Principal};
 pub use error::{VfsError, VfsResult};
-pub use events::{FrontendEvents, Invalidation};
+pub use events::{FrontendEvents, Invalidation, LaunderPurpose, Laundered};
 pub use metrics::{OpMetrics, OpSeries, Timed, NO_TRANSPORT};
 pub use name::{Name, NameBuf, XattrName, XattrNameBuf};
 pub use observe::{ObservedOp, Observer, ViewIdentity};

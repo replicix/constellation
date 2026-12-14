@@ -162,6 +162,7 @@ fn m2_a_retry_of_an_unshipped_sticky_row_is_labelled_archive() {
         wait_off: 0,
         manual_horizon: false,
         manual_release_record: false,
+        unconfirmed_launder: false,
         cold_horizon: false,
         auto_echo: true,
     };

@@ -19,6 +19,16 @@ use constellation_store_s3::heartbeat::Promise;
 use constellation_store_s3::inbox::InboxBatch;
 use replicix_objcas::{Lease, LeaseTag};
 
+/// ADR-92: what a lock release's kernel launder reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelState {
+    /// Delivered, or nothing could be dirty in the kernel.
+    Clean,
+    /// Not delivered: the data was still published under the grant, and the
+    /// inode ends quarantined if no later attempt delivers.
+    Unlaundered,
+}
+
 /// One input to the core.
 #[derive(Debug)]
 #[allow(
@@ -88,6 +98,9 @@ pub enum Event {
         ino: Ino,
         grant: constellation_meta::locks::GrantId,
         ok: bool,
+        /// ADR-92: whether the kernel's pages of the file were laundered
+        /// (written back under the grant and dropped) before the flush.
+        kernel: KernelState,
     },
     /// Plan 30 §M14: `Action::PersistLockHorizon { until }` finished:
     /// `durable` is the horizon now on disk (at least `until`), `None`

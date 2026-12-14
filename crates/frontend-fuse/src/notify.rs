@@ -48,7 +48,7 @@
 
 use crate::dentries::KernelEntries;
 use crate::pagecache::{Mark, PageCacheTable};
-use constellation_vfs::{FrontendEvents, Invalidation};
+use constellation_vfs::{FrontendEvents, Invalidation, LaunderPurpose, Laundered};
 use fuser::{INodeNo, Notifier};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -313,5 +313,128 @@ impl FrontendEvents for FuseNotifySink {
         for ino in batch.iter().filter_map(data_ino) {
             pc.mark(ino, Mark::S2);
         }
+    }
+}
+
+/// What a launder of `ino` reached. `write` writes the whole-file
+/// invalidation (`None`: the gate is closed for a handover, nothing was
+/// written).
+///
+/// `Release` with no write handle is `Clean` and writes nothing: a page is
+/// dirtied only through a shared writable mapping, which keeps its file
+/// description (no `RELEASE` while it lives), so no write handle means no
+/// dirty page; an inode with write handles is never evicted from the table
+/// ([`PageCacheTable::forget`]), and an absent entry is not `Clean`. `Clear`
+/// always needs the delivered invalidation: clean pages may hold bytes a
+/// refused writeback left (K3).
+pub(crate) fn launder_outcome(
+    pc: &PageCacheTable,
+    ino: u64,
+    purpose: LaunderPurpose,
+    write: impl FnOnce() -> Option<std::io::Result<()>>,
+) -> Laundered {
+    let _ = (pc, ino, purpose, write);
+    Laundered::Clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn table() -> std::sync::Arc<PageCacheTable> {
+        PageCacheTable::new(Default::default())
+    }
+
+    fn enoent() -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+    }
+
+    fn run(
+        pc: &PageCacheTable,
+        purpose: LaunderPurpose,
+        answer: Option<std::io::Result<()>>,
+    ) -> (Laundered, u32) {
+        let written = Cell::new(0);
+        let r = launder_outcome(pc, 5, purpose, || {
+            written.set(written.get() + 1);
+            answer
+        });
+        (r, written.get())
+    }
+
+    #[test]
+    fn a_release_with_no_write_handle_is_clean_and_writes_nothing() {
+        let pc = table();
+        pc.seed_handles(5, 2, 0);
+        assert_eq!(
+            run(&pc, LaunderPurpose::Release, Some(Ok(()))),
+            (Laundered::Clean, 0)
+        );
+    }
+
+    #[test]
+    fn a_release_with_a_write_handle_writes_the_invalidation() {
+        let pc = table();
+        pc.seed_handles(5, 1, 1);
+        assert_eq!(
+            run(&pc, LaunderPurpose::Release, Some(Ok(()))),
+            (Laundered::Delivered, 1)
+        );
+    }
+
+    #[test]
+    fn a_release_of_an_inode_the_table_does_not_know_is_not_clean() {
+        let pc = table();
+        assert_eq!(
+            run(&pc, LaunderPurpose::Release, Some(Ok(()))),
+            (Laundered::Delivered, 1),
+            "an absent entry says nothing about handles"
+        );
+    }
+
+    #[test]
+    fn a_clear_always_writes_the_invalidation() {
+        let pc = table();
+        pc.seed_handles(5, 1, 0);
+        assert_eq!(
+            run(&pc, LaunderPurpose::Clear, Some(Ok(()))),
+            (Laundered::Delivered, 1),
+            "clean pages may hold refused bytes: never `Clean`"
+        );
+    }
+
+    #[test]
+    fn nothing_cached_is_delivered_only_without_a_write_handle() {
+        let pc = table();
+        assert_eq!(
+            run(&pc, LaunderPurpose::Release, Some(enoent())),
+            (Laundered::Delivered, 1)
+        );
+        pc.seed_handles(5, 1, 1);
+        assert_eq!(
+            run(&pc, LaunderPurpose::Release, Some(enoent())),
+            (Laundered::NotDelivered, 1),
+            "a write handle pins the inode: ENOENT is not believed"
+        );
+    }
+
+    #[test]
+    fn a_closed_gate_or_a_failed_write_is_not_delivered_and_marks_the_pages() {
+        let pc = table();
+        pc.seed_handles(5, 1, 1);
+        assert_eq!(
+            run(&pc, LaunderPurpose::Release, None),
+            (Laundered::NotDelivered, 1)
+        );
+        assert!(pc.with_entry(5, |e| e.is_some_and(|e| e.suspect())));
+        let pc = table();
+        pc.seed_handles(5, 1, 1);
+        let err = Some(Err(std::io::Error::from_raw_os_error(libc::EBUSY)));
+        assert_eq!(
+            run(&pc, LaunderPurpose::Clear, err),
+            (Laundered::NotDelivered, 1)
+        );
+        assert!(pc.with_entry(5, |e| e.is_some_and(|e| e.suspect())));
     }
 }

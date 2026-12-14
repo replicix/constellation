@@ -4538,9 +4538,12 @@ impl Core {
             Event::UploadsDone { op, result } => {
                 self.on_uploads_done(now, op, result, replica, &mut out)
             }
-            Event::LockFlushed { ino, grant, ok } => {
-                self.on_lock_flushed(now, ino, grant, ok, replica, &mut out)
-            }
+            Event::LockFlushed {
+                ino,
+                grant,
+                ok,
+                kernel,
+            } => self.on_lock_flushed(now, ino, grant, ok, Some(kernel), replica, &mut out),
             Event::DelegStreamSynced { gen, through, ok } => {
                 self.on_deleg_stream_synced(now, gen, through, ok, replica, &mut out)
             }
@@ -5575,7 +5578,7 @@ impl Core {
             Timer::LockGrantExpiry(id) => self.on_lock_grant_expiry(now, id, replica, out),
             Timer::LockRenewTick => self.on_lock_renew_tick(now, replica, out),
             Timer::LockReleaseWait(ino, grant) => {
-                self.on_lock_flushed(now, ino, grant, true, replica, out)
+                self.on_lock_flushed(now, ino, grant, true, None, replica, out)
             }
             Timer::LockWaiterTick => self.on_lock_waiter_tick(now, replica, out),
             Timer::LockGraceEnd => self.on_lock_grace_end(now, replica, out),

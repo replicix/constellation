@@ -51,7 +51,7 @@ pub use core::{
 };
 pub use event::{
     AbandonTarget, AheadGrants, Carrier, CasFailure, Control, DoubtFence, Echo, Event,
-    HandoffAnswer, HoldOffer, LeaseKey, LockOutcome, LockRenewEntry, LockRenewResult,
+    HandoffAnswer, HoldOffer, KernelState, LeaseKey, LockOutcome, LockRenewEntry, LockRenewResult,
     LockTestOutcome, OfferKind, PeerLink, PeerMsg, Policy, ProbedLease, ReadAhead, ReadGrantMsg,
     ReadIndexOutcome, ReleaseWhy, S3Failure, S3Result, SegmentRunFailure, Stamp, StickyReleaseWhy,
     UploadResult, VoidScope, XferNo,

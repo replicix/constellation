@@ -1585,6 +1585,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m14::lock_fence_at_close,
     },
     Scenario {
+        name: "lock-mmap-late-writeback",
+        desc: "ADR-92 (Q-LOCK-KERNEL-BUFFERED): a store through a shared writable mapping, made under a lock and left dirty in the kernel past the unlock, is written back under the grant that covered it or never. Release: P on A stores \"A\" at 0 and unlocks without msync; B locks (A's grant is recalled: its pages are written back under it and dropped), reads \"A\", writes \"B\" at 100 of the same page; P's msync answers 0 and the file holds both everywhere (before: P's stale page erased B's write). Lapse: B's grant lapses (cut from the owner) while its page is dirty; C writes \"B\" at 100; P's msync answers EIO and \"A\" never reaches the file",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_late_writeback,
+    },
+    Scenario {
         name: "lock-release-at-close",
         desc: "the last close(2) of an open file description releases its OFD and flock locks before it returns: another description's non-blocking lock right after is granted and F_OFD_GETLK reports nothing, 500 rounds on a lone node under --locks cluster (over /dev/fuse, over the transport ladder, and with a single FUSE worker over /dev/fuse — the ring's single-worker case is not exercised; at most 1 % of rounds, for a RELEASE a loaded host holds back past the 100 ms wait) and --locks local (none) (was: EAGAIN in 40-80 % of rounds, the kernel's RELEASE served after the next request); a dup's close keeps the lock",
         requires: &[],

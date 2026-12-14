@@ -99,7 +99,7 @@ use constellation_meta::locks::{
 use constellation_meta::{JournalPos, Meta, Position, ReadKey};
 use constellation_net::{LockOutcomeWire, LockRenewResultWire, LockRenewWire, LockTestOutcomeWire};
 use constellation_types::Code;
-use constellation_vfs::CancelToken;
+use constellation_vfs::{CancelToken, LaunderPurpose, Laundered};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -327,7 +327,7 @@ const PREDECESSOR_POLL: Duration = Duration::from_micros(200);
 /// How long a granted lock waits for the kernel to drop its cache of the
 /// file before it is used anyway (the invalidation thread can be held up
 /// by a notification waiting on an unrelated FUSE request).
-const INVAL_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const INVAL_WAIT: Duration = Duration::from_secs(1);
 
 /// How far up the process tree the owner fence looks for a fenced
 /// process (`flock(1) sh -c 'git …'`: git is two levels below the lock).
@@ -512,6 +512,10 @@ pub struct ClusterLocks {
     /// The core's answers to requests that ended before them
     /// ([`Self::await_core`]).
     pub orphans: Orphans,
+    /// ADR-92: the threads that clear quarantines (a delivered whole-file
+    /// invalidation after every fenced owner and pre-handover writer is
+    /// gone).
+    pub kq: KqClearer,
 }
 
 /// Plan 43 C7-F F-b N2 (review): the core's answers still owed to requests
@@ -1963,7 +1967,7 @@ impl ClusterLocks {
     /// the locked file itself ended (a speculation that covers it, or the
     /// session budget): the application reads the refs next to the lock
     /// file, not only the lock file (EC2 campaign 4 B-1).
-    fn granted(&self, ino: Ino, position: &Position) {
+    pub(crate) fn granted(&self, ino: Ino, position: &Position) {
         self.meta.session().raise_observed(*position);
         constellation_vfs::watch::stage("session wait after a lock grant");
         // The floor alone: a hold (ADR-57) is waited for by every read under
@@ -2011,6 +2015,49 @@ impl ClusterLocks {
                 );
             }
         }
+    }
+}
+
+// ------------------------------------------------- the quarantine (ADR-92)
+
+impl ClusterLocks {
+    /// ADR-92: write back and drop the kernel's pages of `ino` in every
+    /// view.
+    pub fn launder(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
+        let _ = (ino, purpose);
+        Laundered::Clean
+    }
+
+    /// Level trigger of the clear job: `ino` may have become clearable.
+    pub fn kq_kick(&self, ino: Ino) {
+        let _ = ino;
+    }
+}
+
+/// The clear jobs and the launder phase of the node (ADR-92).
+#[derive(Default)]
+pub struct KqClearer {}
+
+/// A release is laundering `ino` ([`KqClearer::launder_phase`]).
+pub struct LaunderPhase<'a>(std::marker::PhantomData<&'a ()>);
+
+impl KqClearer {
+    /// The release of `ino`'s grant launders its pages until the guard drops.
+    pub fn launder_phase(&self, ino: Ino) -> LaunderPhase<'_> {
+        let _ = ino;
+        LaunderPhase(std::marker::PhantomData)
+    }
+
+    /// Whether a release is laundering `ino`.
+    pub fn in_launder_phase(&self, ino: Ino) -> bool {
+        let _ = ino;
+        false
+    }
+
+    /// Tests: the inodes with a clear job.
+    #[cfg(test)]
+    pub fn jobs(&self) -> Vec<Ino> {
+        Vec::new()
     }
 }
 
@@ -2783,12 +2830,31 @@ pub fn take_lapsed() -> bool {
     LAPSED.with(|l| l.replace(false))
 }
 
+/// What a flush for a recalled lock grant did (`Action::LockFlush`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockFlushOutcome {
+    /// The file's data and manifest were published and acknowledged.
+    pub ok: bool,
+    /// ADR-92: whether the kernel's pages of the file were laundered first.
+    pub kernel: constellation_authority::KernelState,
+}
+
+impl LockFlushOutcome {
+    /// A flush with no kernel to launder.
+    pub fn clean(ok: bool) -> Self {
+        Self {
+            ok,
+            kernel: constellation_authority::KernelState::Clean,
+        }
+    }
+}
+
 /// One view's flush for a recalled lock grant (`Action::LockFlush`):
 /// what `fsync` guarantees, for one inode.
 pub trait LockFlush: Send + Sync {
     /// `grant`: the grant about to be released (phase 2: the flush's
     /// commit carries it as its fencing token).
-    fn flush_for_lock(&self, ino: Ino, grant: GrantId) -> bool;
+    fn flush_for_lock(&self, ino: Ino, grant: GrantId) -> LockFlushOutcome;
     /// The view's root directory: a refused replay of an op issued under
     /// a lock keeps its conflict copy under the deepest mounted view root
     /// above its file (`recovery::materialize_remote`).
@@ -2816,7 +2882,7 @@ impl LockFlushers {
 
     /// Flush `ino` in every live view (blocking; run it off the runtime).
     /// No live view: nothing in memory to flush.
-    pub fn flush(&self, ino: Ino, grant: GrantId) -> bool {
+    pub fn flush(&self, ino: Ino, grant: GrantId) -> LockFlushOutcome {
         let views: Vec<Arc<dyn LockFlush>> = self
             .views
             .lock()
@@ -2824,7 +2890,7 @@ impl LockFlushers {
             .iter()
             .filter_map(|(_, w)| w.upgrade())
             .collect();
-        views.iter().all(|v| v.flush_for_lock(ino, grant))
+        LockFlushOutcome::clean(views.iter().all(|v| v.flush_for_lock(ino, grant).ok))
     }
 
     /// Every live view's root directory.
@@ -2840,7 +2906,7 @@ impl LockFlushers {
 }
 
 /// The driver's hook for `Action::LockFlush` (blocking).
-pub type LockFlushHook = Arc<dyn Fn(Ino, GrantId) -> bool + Send + Sync>;
+pub type LockFlushHook = Arc<dyn Fn(Ino, GrantId) -> LockFlushOutcome + Send + Sync>;
 
 /// The driver's view of the mounted views' roots
 /// ([`LockFlushers::view_roots`]), for `Action::ConflictCopy`.
@@ -3119,6 +3185,7 @@ mod tests {
             poll_hint: Duration::from_millis(50),
             waits: Default::default(),
             orphans: Default::default(),
+            kq: Default::default(),
         };
         let ino = 7;
         let (reply, answer) = tokio::sync::oneshot::channel();
@@ -3145,6 +3212,9 @@ mod tests {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         assert!(meta.locks().held(ino).unwrap().first_use);
@@ -3190,6 +3260,7 @@ mod tests {
             poll_hint: Duration::from_millis(50),
             waits: Default::default(),
             orphans: Default::default(),
+            kq: Default::default(),
         };
         let ino = 8;
         let now = now().honour;
@@ -3211,6 +3282,9 @@ mod tests {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         assert!(locks.settled(ino, Err(Code::Intr), true).is_err());

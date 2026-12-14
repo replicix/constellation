@@ -2059,6 +2059,7 @@ impl Engine {
                             poll_hint: std::time::Duration::from_millis(self.lock_poll_ms),
                             waits: Default::default(),
                             orphans: Default::default(),
+                            kq: Default::default(),
                         })
                     }),
                     lease: self.lease.clone(),
@@ -3907,5 +3908,32 @@ mod tests {
         let removed = host.remove_engine(&id).unwrap();
         removed.shutdown().unwrap();
         assert!(host.engines().is_empty());
+    }
+
+    /// ADR-92: a launder reaches the frontend the deferred events forward
+    /// to (the invalidation thread's sink is this wrapper), and before one
+    /// is set no kernel holds pages.
+    #[test]
+    fn deferred_events_forward_a_launder_to_their_frontend() {
+        use constellation_vfs::{Invalidation, LaunderPurpose, Laundered};
+        struct Sink(Laundered);
+        impl FrontendEvents for Sink {
+            fn invalidate(&self, _batch: &[Invalidation]) {}
+
+            fn launder(&self, _ino: constellation_vfs::Ino, _purpose: LaunderPurpose) -> Laundered {
+                self.0
+            }
+        }
+        let events = DeferredEvents::new();
+        assert_eq!(
+            events.launder(7, LaunderPurpose::Release),
+            Laundered::Delivered,
+            "no frontend yet: no kernel holds a page"
+        );
+        events.set(Arc::new(Sink(Laundered::NotDelivered)));
+        assert_eq!(
+            events.launder(7, LaunderPurpose::Clear),
+            Laundered::NotDelivered
+        );
     }
 }

@@ -397,6 +397,9 @@ mod tests {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         let view = LockLaneView {
@@ -475,6 +478,9 @@ mod tests {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         off_core.lane_cell.publish(LockLaneView {
@@ -572,6 +578,9 @@ mod tests {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         let told = tokio::time::timeout(Duration::from_secs(3), rx.recv())
@@ -647,6 +656,9 @@ mod tests {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
         tokio::time::sleep(Duration::from_millis(300)).await;

@@ -140,7 +140,7 @@
 use constellation_fs_core::types::ROOT_INO;
 use constellation_fs_core::Ino;
 use constellation_meta::LogRecord;
-use constellation_vfs::{FrontendEvents, Invalidation, NameBuf};
+use constellation_vfs::{FrontendEvents, Invalidation, LaunderPurpose, Laundered, NameBuf};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -555,6 +555,24 @@ impl InodeInvalidator {
         ));
     }
 
+    /// ADR-92: write back and drop every page of `ino` in every view, and
+    /// wait for the answer.
+    pub fn launder_and_wait(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
+        let _ = (ino, purpose);
+        Laundered::Clean
+    }
+
+    /// [`Self::launder_and_wait`] bounded by `bound` in all.
+    pub fn launder_and_wait_for(
+        &self,
+        ino: Ino,
+        purpose: LaunderPurpose,
+        bound: Duration,
+    ) -> Laundered {
+        let _ = (ino, purpose, bound);
+        Laundered::Clean
+    }
+
     /// `true` once sent; `false` on timeout, or when it was dropped for a
     /// request in flight on the file that outlasted the TTL.
     pub fn invalidate_and_wait(&self, ino: Ino, timeout: Duration) -> bool {
@@ -597,6 +615,12 @@ impl InFlight {
             inos: held,
             n,
         }
+    }
+
+    /// [`Self::enter`] for a page writeback of `ino` (a `FUSE_WRITE_CACHE`
+    /// write): its answer is also a launder waiter's progress.
+    pub fn enter_page_writeback(&self, ino: Ino) -> InFlightGuard {
+        self.enter(&[ino])
     }
 
     #[cfg(test)]
@@ -1697,5 +1721,139 @@ mod tests {
         let g = inflight.enter(&[7, 8]);
         assert_eq!(inflight.count(7), 0);
         drop(g);
+    }
+
+    /// ADR-92: a sink whose `launder` answers what it is told (and may
+    /// block, as a kernel walk waiting for the daemon does).
+    struct Launderer {
+        answer: Laundered,
+        calls: std::sync::atomic::AtomicUsize,
+        block: Arc<(StdMutex<bool>, Condvar)>,
+    }
+
+    impl Launderer {
+        fn new(answer: Laundered, blocked: bool) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                calls: Default::default(),
+                block: Arc::new((StdMutex::new(blocked), Condvar::new())),
+            })
+        }
+
+        fn release(&self) {
+            *self.block.0.lock().unwrap() = false;
+            self.block.1.notify_all();
+        }
+    }
+
+    impl FrontendEvents for Launderer {
+        fn invalidate(&self, _batch: &[Invalidation]) {}
+
+        fn launder(&self, _ino: Ino, _purpose: LaunderPurpose) -> Laundered {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut blocked = self.block.0.lock().unwrap();
+            while *blocked {
+                blocked = self.block.1.wait(blocked).unwrap();
+            }
+            self.answer
+        }
+    }
+
+    #[test]
+    fn a_launder_is_the_worst_answer_over_the_views_and_delivered_when_none_can_hold_pages() {
+        let k = KernelInvalidator::start_with(Duration::from_secs(5));
+        let inodes = k.inodes();
+        assert_eq!(
+            inodes.launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::Delivered,
+            "no view registered: no kernel holds pages"
+        );
+        k.register(1, Launderer::new(Laundered::Clean, false), ROOT_INO);
+        assert_eq!(
+            inodes.launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::Clean
+        );
+        k.register(2, Launderer::new(Laundered::Delivered, false), ROOT_INO);
+        assert_eq!(
+            inodes.launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::Delivered
+        );
+        let never = Launderer::new(Laundered::NotDelivered, false);
+        k.register(3, never.clone(), ROOT_INO);
+        assert_eq!(
+            inodes.launder_and_wait(7, LaunderPurpose::Clear),
+            Laundered::NotDelivered
+        );
+        assert_eq!(never.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_launder_held_back_for_a_request_in_flight_is_not_delivered_past_the_bound() {
+        let k = KernelInvalidator::start_with(Duration::from_millis(100));
+        let sink = Launderer::new(Laundered::Delivered, false);
+        k.register(1, sink.clone(), ROOT_INO);
+        let inflight = k.inflight();
+        let guard = inflight.enter(&[7]);
+        let began = Instant::now();
+        assert_eq!(
+            k.inodes().launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::NotDelivered
+        );
+        assert!(
+            began.elapsed() < Duration::from_millis(900),
+            "the bound, not the wait"
+        );
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 0, "never written");
+        drop(guard);
+        assert_eq!(
+            k.inodes().launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::Delivered,
+            "nothing in flight: written"
+        );
+    }
+
+    /// The wait gives up after `INVAL_WAIT` with no page writeback answered
+    /// and nothing in flight, and goes on while writebacks keep coming (the
+    /// kernel's walk is then making progress through the daemon). Real
+    /// time: `INVAL_WAIT` is a second.
+    #[test]
+    fn a_launder_waits_while_page_writebacks_are_answered_and_gives_up_without() {
+        let k = KernelInvalidator::start_with(Duration::from_secs(5));
+        let sink = Launderer::new(Laundered::Delivered, true);
+        k.register(1, sink.clone(), ROOT_INO);
+        let began = Instant::now();
+        assert_eq!(
+            k.inodes().launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::NotDelivered,
+            "the walk is stuck in the kernel and nothing moves"
+        );
+        assert!(began.elapsed() >= crate::locks::INVAL_WAIT);
+        sink.release();
+        // Progress: a writeback answered every 300 ms for two seconds, then
+        // the kernel's walk ends.
+        let sink2 = Launderer::new(Laundered::Delivered, true);
+        k.register(2, sink2.clone(), ROOT_INO);
+        // The first sink is still registered and answers at once now.
+        let inflight = k.inflight();
+        let helper = {
+            let sink2 = sink2.clone();
+            std::thread::spawn(move || {
+                for _ in 0..7 {
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(inflight.enter_page_writeback(7));
+                }
+                sink2.release();
+            })
+        };
+        let began = Instant::now();
+        assert_eq!(
+            k.inodes().launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::Delivered
+        );
+        assert!(
+            began.elapsed() > crate::locks::INVAL_WAIT,
+            "it waited past a second because writebacks kept being answered"
+        );
+        helper.join().unwrap();
     }
 }

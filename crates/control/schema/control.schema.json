@@ -5373,6 +5373,42 @@
           "minimum": 0,
           "type": "integer"
         },
+        "kernel_launder_failed": {
+          "description": "ADR-92: launders not delivered.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kernel_launders": {
+          "description": "ADR-92: whole-file kernel launders delivered (a lock release's or a quarantine clear's).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kq_cleared": {
+          "description": "ADR-92: quarantines cleared by a delivered whole-file invalidation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kq_holder_refusals": {
+          "description": "ADR-92: of those, the ones of a node holding a grant on the file.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kq_race_discards": {
+          "description": "ADR-92: writebacks discarded because the quarantine changed while they were staged.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kq_set": {
+          "description": "ADR-92: quarantines set (a grant ended without its release, a release whose launder was not delivered, a handover).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "lane": {
           "$ref": "#/$defs/LockLaneStatus",
           "default": {
@@ -5595,6 +5631,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "release_relaunders": {
+          "description": "ADR-92: releases whose launder was redone after a local turn began.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "release_unlaundered": {
+          "description": "ADR-92: releases ended with their launder not delivered (published under the grant, file quarantined).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "release_waits": {
           "format": "uint64",
           "minimum": 0,
@@ -5709,6 +5757,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "writeback_refused": {
+          "description": "ADR-92: page writebacks of a quarantined file refused (`EIO`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -5778,6 +5832,15 @@
         "token_rejections_at_write",
         "settle_waits",
         "doubt_lapses",
+        "kernel_launders",
+        "kernel_launder_failed",
+        "kq_set",
+        "kq_cleared",
+        "writeback_refused",
+        "kq_holder_refusals",
+        "kq_race_discards",
+        "release_relaunders",
+        "release_unlaundered",
         "lapse_parks",
         "lapse_parks_resumed",
         "lapse_parks_refused",

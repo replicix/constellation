@@ -780,6 +780,15 @@ pub struct HeldGrant {
     /// owner). Cleared when that node answered `NotOwner`
     /// ([`LockTables::clear_route`]); `None`: not known, the core routes.
     pub route: Option<u64>,
+    /// ADR-92: local locks taken under this grant (bumped in the critical
+    /// section of the `local` insert).
+    pub turns: u64,
+    /// ADR-92: the `turns` count at which the release's kernel launder was
+    /// delivered ([`LockTables::confirm_launder`]); the release may end only
+    /// while `turns` still equals it.
+    pub laundered: Option<u64>,
+    /// ADR-92: release relaunders so far (capped at [`LOCK_FLUSH_ATTEMPTS`]).
+    pub relaunders: u32,
 }
 
 /// A held grant whose window ended while it pins something (see
@@ -1021,6 +1030,34 @@ pub struct LockStats {
     /// of released, because a mutation tagged with them had ended in
     /// doubt (it may still be committing at an executor).
     pub doubt_lapses: u64,
+    /// ADR-92: whole-file kernel launders delivered (release and clear), and
+    /// the ones not delivered.
+    #[serde(default)]
+    pub kernel_launders: u64,
+    #[serde(default)]
+    pub kernel_launder_failed: u64,
+    /// ADR-92 quarantine: sets, clears.
+    #[serde(default)]
+    pub kq_set: u64,
+    #[serde(default)]
+    pub kq_cleared: u64,
+    /// Page writebacks refused (`EIO`) for a quarantined file.
+    #[serde(default)]
+    pub writeback_refused: u64,
+    /// Of those, the ones of a holder of a live grant.
+    #[serde(default)]
+    pub kq_holder_refusals: u64,
+    /// Writebacks discarded because the quarantine changed while they were
+    /// staged (other staged writes of the file went with them).
+    #[serde(default)]
+    pub kq_race_discards: u64,
+    /// Releases launder again (a turn began after the launder was confirmed).
+    #[serde(default)]
+    pub release_relaunders: u64,
+    /// Releases that ended with their launder not delivered (published
+    /// under the grant, quarantine set).
+    #[serde(default)]
+    pub release_unlaundered: u64,
     /// ADR-86 (reporting): new local turns
     /// admitted while an op in doubt of the grant's lineage was still
     /// unfinished in the core but past its doubt hold.
@@ -1413,6 +1450,26 @@ pub struct FencedOwner {
     /// under that lock.
     pub grant: Option<GrantId>,
 }
+
+/// How often a recalled grant's release flush is retried, and (ADR-92) how
+/// often its kernel launder is redone after a turn began under it.
+pub const LOCK_FLUSH_ATTEMPTS: u32 = 5;
+
+/// What [`LockTables::end_release`] and its variants did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndHeld {
+    /// The grant ended.
+    Ended,
+    /// A local lock (or the grant's first use) appeared: it stays.
+    Stays,
+    /// A turn began after the kernel launder was confirmed: launder and
+    /// flush again (the release is not ended, `releasing` is cleared).
+    Relaunder,
+}
+
+/// The turn count a launder started at ([`LockTables::mark_launder`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunderMark(pub u64);
 
 const RELEASED_KEPT: usize = 512;
 
@@ -4745,9 +4802,11 @@ impl LockTables {
 
     /// The release's flush completed: drop the grant — unless a local
     /// lock (or the grant's first use) appeared meanwhile, in which case
-    /// it stays (recalled; the last unlock releases it again). `true`:
-    /// dropped.
-    pub fn end_release(&self, ino: u64, id: GrantId) -> bool {
+    /// it stays (recalled; the last unlock releases it again). ADR-92: one
+    /// whose kernel launder is not confirmed for the current turn count is
+    /// [`EndHeld::Relaunder`] (up to [`LOCK_FLUSH_ATTEMPTS`] times, then it
+    /// ends with the inode quarantined).
+    pub fn end_release(&self, ino: u64, id: GrantId) -> EndHeld {
         self.end_held(ino, id, true, false)
     }
 
@@ -4758,7 +4817,7 @@ impl LockTables {
     /// reinstall what this node gave up — but not recorded as released
     /// last: that vouches nothing ran under the grant's successor here,
     /// and the owner will outwait this one, not see a release.
-    pub fn drop_unreleased(&self, ino: u64, id: GrantId) -> bool {
+    pub fn drop_unreleased(&self, ino: u64, id: GrantId) -> EndHeld {
         self.end_held(ino, id, false, false)
     }
 
@@ -4768,18 +4827,60 @@ impl LockTables {
     /// here, so the inode is tainted in the same critical section, as a
     /// lapse leaves it ([`Self::drop_held`]): the next publication point
     /// discards it rather than publish it after the next holder's writes.
-    pub fn end_unflushed(&self, ino: u64, id: GrantId, released: bool) -> bool {
+    pub fn end_unflushed(&self, ino: u64, id: GrantId, released: bool) -> EndHeld {
         self.end_held(ino, id, released, true)
     }
 
-    fn end_held(&self, ino: u64, id: GrantId, released: bool, unflushed: bool) -> bool {
+    /// ADR-92: a release whose flush published (under the grant) but whose
+    /// kernel launder was never delivered: the grant ends, the inode is
+    /// quarantined, nothing is tainted (the data was published).
+    pub fn end_release_kq(&self, ino: u64, id: GrantId) -> EndHeld {
+        self.end_held(ino, id, true, false)
+    }
+
+    /// ADR-92 (two-phase launder, step 1): the release is about to launder
+    /// the kernel's pages of `ino`. `None` when `id` is not held or a local
+    /// lock is on `ino`; else the turn count the launder starts at.
+    pub fn mark_launder(&self, ino: u64, id: GrantId) -> Option<LaunderMark> {
+        let _ = (ino, id);
+        None
+    }
+
+    /// ADR-92 (step 2): the launder was delivered (or nothing could be
+    /// dirty): recorded while `id` is held and no turn began since the mark.
+    pub fn confirm_launder(&self, ino: u64, id: GrantId, mark: LaunderMark) {
+        let _ = (ino, id, mark);
+    }
+
+    /// Tests: a local turn began on `ino` under its grant, as a local lock
+    /// taken under it would count (`turns`). A grant being released is
+    /// recalled, which admits no new owner (`local_set`), so this is the guard
+    /// of the mark against a table property, not a path the release meets.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn note_turn_for_tests(&self, ino: u64) {
+        if let Some(h) = self.lock().held.get_mut(&ino) {
+            h.turns += 1;
+        }
+    }
+
+    /// Tests: [`Self::mark_launder`] and [`Self::confirm_launder`] (what a
+    /// view's kernel launder does), then [`Self::end_release`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn end_release_laundered(&self, ino: u64, id: GrantId) -> EndHeld {
+        if let Some(mark) = self.mark_launder(ino, id) {
+            self.confirm_launder(ino, id, mark);
+        }
+        self.end_release(ino, id)
+    }
+
+    fn end_held(&self, ino: u64, id: GrantId, released: bool, unflushed: bool) -> EndHeld {
         let mut g = self.lock();
         let pinned = g.local.get(&ino).is_some_and(|v| !v.is_empty());
         match g.held.get_mut(&ino) {
             Some(h) if h.id == id => {
                 if pinned || h.first_use {
                     h.releasing = false;
-                    return false;
+                    return EndHeld::Stays;
                 }
                 g.held.remove(&ino);
                 g.tombstone(id);
@@ -4795,9 +4896,9 @@ impl LockTables {
                     g.released_last.remove(&ino);
                 }
                 self.track(&g);
-                true
+                EndHeld::Ended
             }
-            _ => false,
+            _ => EndHeld::Stays,
         }
     }
 
@@ -6119,6 +6220,51 @@ impl LockTables {
         self.lock().errors.remove(&ino);
     }
 
+    // -------------------------------------------- node: quarantine (ADR-92)
+
+    /// The quarantine's sequence number: bumped by every set and every clear,
+    /// never reset.
+    pub fn kq_seq(&self) -> u64 {
+        0
+    }
+
+    /// Whether `ino` is quarantined.
+    pub fn kq_has(&self, ino: u64) -> bool {
+        let _ = ino;
+        false
+    }
+
+    /// Every quarantined inode that can be cleared now.
+    pub fn kq_clearable(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
+    /// Whether a fenced owner holds a local lock on `ino`.
+    pub fn captured_on(&self, ino: u64) -> bool {
+        let _ = ino;
+        false
+    }
+
+    /// Clear `ino`'s quarantine after a delivered whole-file invalidation
+    /// that began at `seq_at_start`.
+    pub fn kq_clear(&self, ino: u64, seq_at_start: u64) -> bool {
+        let _ = (ino, seq_at_start);
+        false
+    }
+
+    /// ADR-92 (handover): `ino` had `writers` write handles in the
+    /// predecessor process; quarantined until each is released.
+    pub fn kq_seed_handover(&self, ino: u64, writers: u32) {
+        let _ = (ino, writers);
+    }
+
+    /// A pre-handover write handle of `ino` was released. `true` when the
+    /// last one is gone.
+    pub fn handover_writer_gone(&self, ino: u64) -> bool {
+        let _ = ino;
+        false
+    }
+
     // ------------------------------------------------------ node: local locks
 
     /// The strongest local lock on `ino`, if any.
@@ -6603,6 +6749,9 @@ mod tests {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         }
     }
 
@@ -7452,7 +7601,7 @@ mod tests {
         assert_eq!(t.expire_first_use(Now::same(1_000)), vec![7]);
         assert_eq!(t.stats().first_use_abandoned, 1);
         assert!(t.begin_release(7).is_some());
-        assert!(t.end_release(7, id));
+        assert_eq!(t.end_release_laundered(7, id), EndHeld::Ended);
 
         // The requester gives up before the budget: released at once.
         let id2 = GrantId { node: 1, seq: 2 };
@@ -7501,7 +7650,7 @@ mod tests {
         assert!(t.local_unlock(7, 1, 0, 10, Now::same(10)));
         assert_eq!(t.recall_held(7, id), Some(false));
         assert!(t.begin_release(7).is_some());
-        assert!(t.end_release(7, id));
+        assert_eq!(t.end_release_laundered(7, id), EndHeld::Ended);
         assert_eq!(t.take_discard(7, Now::same(500), false), Discard::Publish);
         assert_eq!(t.error_seq(7), 0);
         let seq = t.note_discard(7);
@@ -7548,7 +7697,7 @@ mod tests {
         assert!(t.begin_release(7).is_none());
         assert!(t.local_unlock(7, 1, 0, 10, Now::same(0)));
         assert!(t.begin_release(7).is_some());
-        assert!(t.end_release(7, id));
+        assert_eq!(t.end_release_laundered(7, id), EndHeld::Ended);
         // Released: a reply for the same id that crosses the release is
         // refused.
         assert_eq!(
@@ -7692,6 +7841,9 @@ mod idle_tests {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         };
         t.install_held(7, h);
         assert!(
@@ -7736,6 +7888,9 @@ mod supersede_tests {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         }
     }
 
@@ -7805,7 +7960,7 @@ mod supersede_tests {
         assert_eq!(t.recall_held(7, GrantId { node: 1, seq: 6 }), Some(false));
         let h = t.begin_release(7).expect("idle and recalled: released");
         assert_eq!(h.id, GrantId { node: 1, seq: 6 });
-        assert!(t.end_release(7, h.id));
+        assert_eq!(t.end_release_laundered(7, h.id), EndHeld::Ended);
         assert!(t.held(7).is_none());
         assert!(matches!(t.install_held(7, held(5)), Installed::Released));
         assert!(
@@ -7871,6 +8026,9 @@ mod token_tests {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         }
     }
 
@@ -10156,6 +10314,42 @@ mod token_tests {
         assert_eq!(s.lapse_park_ms_max, 60_000);
     }
 
+    /// ADR-92: every way a lapse ends quarantines the inode: a park that
+    /// gave up, a refusal by another id's push, and the tick's drop of a
+    /// grant that pins nothing.
+    #[test]
+    fn adr92_a_park_that_gave_up_quarantines() {
+        let t = locked();
+        assert_eq!(t.fenced(7, Now::same(120)), Fence::Parked);
+        assert!(!t.kq_has(7), "parked: not decided yet");
+        assert_eq!(t.fenced(7, Now::same(60_120)), Fence::Fenced);
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn adr92_a_push_of_another_id_over_a_lapsing_grant_quarantines() {
+        let t = locked();
+        assert_eq!(t.fenced(7, Now::same(120)), Fence::Parked);
+        t.install_held(
+            7,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 9 },
+                installed: HonourMs(130),
+                ..held(LockMode::Exclusive, 400)
+            },
+        );
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn adr92_a_grant_the_tick_drops_quarantines() {
+        let t = parking();
+        t.install_held(7, held(LockMode::Exclusive, 100));
+        let _ = t.lapse_tick(Now::same(200));
+        assert!(t.held(7).is_none(), "dropped");
+        assert!(t.kq_has(7));
+    }
+
     /// A lapsed grant that pins nothing (no local lock, no write under it)
     /// is dropped as before: nothing waits for it.
     #[test]
@@ -10826,6 +11020,9 @@ mod window_tests {
             lapsing: None,
             written: false,
             route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         }
     }
 
@@ -11512,5 +11709,294 @@ mod window_tests {
         assert!(!t.may_park(at(2_990)));
         assert_eq!(t.next_end.load(Ordering::Relaxed), 6_400);
         assert!(!t.may_park_est(WaitMs(2_990)));
+    }
+}
+
+/// ADR-92: the quarantine (kq) and the two-phase launder mark.
+#[cfg(test)]
+mod kq_tests {
+    use super::*;
+
+    const ID: GrantId = GrantId { node: 1, seq: 1 };
+
+    fn held(until: i64) -> HeldGrant {
+        HeldGrant {
+            id: ID,
+            mode: LockMode::Exclusive,
+            until: HonourMs(until),
+            renew_at: HonourMs(until / 2),
+            owner: 1,
+            recalled: false,
+            position: Position::ZERO,
+            renewing: None,
+            releasing: false,
+            first_use: false,
+            idle_since: None,
+            installed: HonourMs(0),
+            lapsing: None,
+            written: false,
+            route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
+        }
+    }
+
+    fn lk(owner: u64) -> LocalLock {
+        LocalLock {
+            owner,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        }
+    }
+
+    /// A grant held on inode 7 whose first use came and went (a release
+    /// waits for the first local lock).
+    fn table(until: i64) -> LockTables {
+        let t = LockTables::default();
+        t.install_held(7, held(until));
+        assert_eq!(t.local_set(7, lk(99), Now::same(0)), LocalOutcome::Done);
+        assert!(t.local_unlock(7, 99, 0, u64::MAX, Now::same(0)));
+        t
+    }
+
+    #[test]
+    fn a_grant_ended_by_drop_held_quarantines_its_inode() {
+        let t = table(i64::MAX);
+        assert!(!t.kq_has(7));
+        assert!(t.drop_held(7, ID));
+        assert!(t.kq_has(7), "the lapse's taint carries the quarantine");
+        assert!(!t.kq_has(8), "only that inode");
+    }
+
+    #[test]
+    fn a_lapse_found_by_drop_held_if_lapsed_quarantines() {
+        let t = table(100);
+        assert!(t.drop_held_if_lapsed(7, ID, Now::same(200)));
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn drop_held_any_quarantines() {
+        let t = table(i64::MAX);
+        assert!(t.drop_held_any(7).is_some());
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn a_lapse_found_by_take_discard_quarantines() {
+        let t = table(100);
+        assert!(matches!(
+            t.take_discard(7, Now::same(200), false),
+            Discard::Discard { .. }
+        ));
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn a_lost_grant_quarantines() {
+        let t = table(i64::MAX);
+        assert!(t.lost(7, ID, Now::same(1)));
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn a_release_whose_flush_failed_every_attempt_quarantines() {
+        let t = table(i64::MAX);
+        assert_eq!(t.end_unflushed(7, ID, true), EndHeld::Ended);
+        assert!(t.kq_has(7));
+    }
+
+    #[test]
+    fn a_close_under_a_lapsed_grant_quarantines() {
+        let t = table(100);
+        assert_eq!(t.local_set(7, lk(4), Now::same(0)), LocalOutcome::Done);
+        // The window is over: the lock is fenced, its unlock lifts the fence
+        // and the taint stays.
+        assert!(matches!(
+            t.take_discard(7, Now::same(200), false),
+            Discard::Discard { fenced: true }
+        ));
+        assert!(t.kq_has(7));
+        let (idle, dropped) = t.local_release_owner_dropped(7, 4, Now::same(201));
+        assert!(idle && dropped);
+        assert!(t.kq_has(7), "the unlock does not clear it");
+    }
+
+    #[test]
+    fn take_discard_consumes_the_taint_and_keeps_the_quarantine() {
+        let t = table(i64::MAX);
+        assert!(t.drop_held(7, ID));
+        assert!(matches!(
+            t.take_discard(7, Now::same(1), false),
+            Discard::Discard { .. }
+        ));
+        assert_eq!(t.take_discard(7, Now::same(2), false), Discard::Publish);
+        assert!(t.kq_has(7), "only a delivered invalidation clears it");
+        assert!(!t.nothing_to_discard(), "a quarantine keeps the slow path");
+    }
+
+    #[test]
+    fn a_release_without_a_confirmed_launder_launders_again_up_to_the_cap() {
+        let t = table(i64::MAX);
+        for n in 1..=LOCK_FLUSH_ATTEMPTS {
+            assert_eq!(t.end_release(7, ID), EndHeld::Relaunder, "attempt {n}");
+            assert!(t.held(7).is_some());
+            assert_eq!(t.stats().release_relaunders, u64::from(n));
+        }
+        assert_eq!(t.end_release(7, ID), EndHeld::Ended, "the cap ends it");
+        assert!(t.kq_has(7), "with the inode quarantined");
+        assert!(t.held(7).is_none());
+    }
+
+    #[test]
+    fn a_confirmed_launder_lets_the_release_end_clean() {
+        let t = table(i64::MAX);
+        let mark = t.mark_launder(7, ID).expect("held, no local lock");
+        t.confirm_launder(7, ID, mark);
+        assert_eq!(t.end_release(7, ID), EndHeld::Ended);
+        assert!(!t.kq_has(7));
+    }
+
+    #[test]
+    fn a_turn_after_the_mark_voids_the_confirmation() {
+        let t = table(i64::MAX);
+        let mark = t.mark_launder(7, ID).expect("held");
+        assert_eq!(t.local_set(7, lk(4), Now::same(0)), LocalOutcome::Done);
+        // Confirmed after the turn began: a no-op.
+        t.confirm_launder(7, ID, mark);
+        assert!(t.local_unlock(7, 4, 0, u64::MAX, Now::same(1)));
+        assert_eq!(t.end_release(7, ID), EndHeld::Relaunder);
+        // A confirmation before the turn: voided by the turn.
+        let mark = t.mark_launder(7, ID).expect("idle again");
+        t.confirm_launder(7, ID, mark);
+        assert_eq!(t.local_set(7, lk(4), Now::same(2)), LocalOutcome::Done);
+        assert!(t.local_unlock(7, 4, 0, u64::MAX, Now::same(3)));
+        assert_eq!(t.end_release(7, ID), EndHeld::Relaunder);
+    }
+
+    #[test]
+    fn a_mark_is_refused_under_a_local_lock_or_for_another_grant() {
+        let t = table(i64::MAX);
+        assert_eq!(t.local_set(7, lk(4), Now::same(0)), LocalOutcome::Done);
+        assert!(t.mark_launder(7, ID).is_none());
+        assert!(t.local_unlock(7, 4, 0, u64::MAX, Now::same(1)));
+        assert!(t.mark_launder(7, GrantId { node: 1, seq: 9 }).is_none());
+        assert!(t.mark_launder(8, ID).is_none());
+    }
+
+    #[test]
+    fn an_unreleased_end_without_a_confirmed_launder_quarantines() {
+        let t = table(i64::MAX);
+        assert_eq!(t.drop_unreleased(7, ID), EndHeld::Ended);
+        assert!(
+            t.kq_has(7),
+            "a doubted release never vouched for the kernel"
+        );
+        let t = table(i64::MAX);
+        let mark = t.mark_launder(7, ID).expect("held");
+        t.confirm_launder(7, ID, mark);
+        assert_eq!(t.drop_unreleased(7, ID), EndHeld::Ended);
+        assert!(!t.kq_has(7), "a confirmed launder covers it");
+    }
+
+    #[test]
+    fn a_release_whose_launder_was_never_delivered_ends_quarantined_but_untainted() {
+        let t = table(i64::MAX);
+        assert_eq!(t.end_release_kq(7, ID), EndHeld::Ended);
+        assert!(t.kq_has(7));
+        assert_eq!(
+            t.take_discard(7, Now::same(1), false),
+            Discard::Publish,
+            "its data was published under the grant: nothing to discard"
+        );
+        assert_eq!(t.stats().release_unlaundered, 1);
+    }
+
+    #[test]
+    fn a_local_lock_keeps_the_grant_whatever_the_launder_says() {
+        let t = table(i64::MAX);
+        assert_eq!(t.local_set(7, lk(4), Now::same(0)), LocalOutcome::Done);
+        assert_eq!(t.end_release(7, ID), EndHeld::Stays);
+        assert_eq!(t.end_release_kq(7, ID), EndHeld::Stays);
+        assert!(!t.kq_has(7));
+    }
+
+    #[test]
+    fn the_sequence_is_monotonic_and_bumped_by_every_set_and_clear() {
+        let t = table(i64::MAX);
+        let s0 = t.kq_seq();
+        assert!(t.drop_held(7, ID));
+        let s1 = t.kq_seq();
+        assert!(s1 > s0, "a set bumps it");
+        assert!(t.kq_clear(7, s1));
+        let s2 = t.kq_seq();
+        assert!(s2 > s1, "a clear bumps it too");
+        t.install_held(
+            8,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 2 },
+                ..held(i64::MAX)
+            },
+        );
+        assert!(t.drop_held(8, GrantId { node: 1, seq: 2 }));
+        assert!(
+            t.kq_seq() > s2,
+            "never reset: a later set is above every earlier value"
+        );
+    }
+
+    #[test]
+    fn a_clear_that_began_before_a_set_does_not_clear() {
+        let t = table(i64::MAX);
+        assert!(t.drop_held(7, ID));
+        let began = t.kq_seq();
+        // Another end of the file's grant quarantines it again meanwhile.
+        t.install_held(
+            7,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 2 },
+                ..held(i64::MAX)
+            },
+        );
+        assert!(t.drop_held(7, GrantId { node: 1, seq: 2 }));
+        assert!(!t.kq_clear(7, began), "a stale clear fails");
+        assert!(t.kq_has(7));
+        assert!(t.kq_clear(7, t.kq_seq()));
+        assert!(!t.kq_has(7));
+        assert!(!t.kq_clear(7, t.kq_seq()), "nothing to clear");
+    }
+
+    #[test]
+    fn a_pre_handover_writer_holds_the_quarantine_until_the_last_is_gone() {
+        let t = LockTables::default();
+        t.kq_seed_handover(9, 2);
+        assert!(t.kq_has(9));
+        assert!(t.kq_clearable().is_empty(), "two writers left");
+        assert!(!t.kq_clear(9, t.kq_seq()), "not while a writer is left");
+        assert!(!t.handover_writer_gone(9));
+        assert!(!t.kq_clear(9, t.kq_seq()));
+        assert!(t.handover_writer_gone(9), "the last one");
+        assert_eq!(t.kq_clearable(), vec![9]);
+        assert!(t.kq_clear(9, t.kq_seq()));
+        assert!(!t.kq_has(9));
+    }
+
+    #[test]
+    fn an_owner_fenced_on_the_file_makes_it_unclearable_until_the_lock_goes() {
+        let t = table(100);
+        assert_eq!(t.local_set(7, lk(4), Now::same(0)), LocalOutcome::Done);
+        assert!(matches!(
+            t.take_discard(7, Now::same(200), false),
+            Discard::Discard { fenced: true }
+        ));
+        assert!(t.captured_on(7));
+        assert!(t.kq_clearable().is_empty());
+        assert!(t.local_release_owner(7, 4, Now::same(201)));
+        assert!(!t.captured_on(7));
+        assert_eq!(t.kq_clearable(), vec![7]);
     }
 }

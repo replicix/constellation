@@ -5317,6 +5317,11 @@ impl Driver {
                     // flush is only a delay (seeded by the grant, so a
                     // replay repeats it): the release still races the
                     // recalls, renewals and requests that arrive meanwhile.
+                    // ADR-92: no kernel holds pages here: the launder is
+                    // confirmed as a view's would be.
+                    if let Some(mark) = self.meta.locks().mark_launder(ino, grant) {
+                        self.meta.locks().confirm_launder(ino, grant, mark);
+                    }
                     let tx = self.tx.clone();
                     let delay = (grant.seq.wrapping_mul(7) ^ ino) % 25;
                     tokio::spawn(async move {
@@ -5327,6 +5332,7 @@ impl Driver {
                             ino,
                             grant,
                             ok: true,
+                            kernel: constellation_authority::event::KernelState::Clean,
                         });
                     });
                 }

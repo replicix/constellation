@@ -143,6 +143,7 @@ impl<'o> ObservedOp<'o> {
             kind: self.kind,
             caller,
             lock_owner: None,
+            page_writeback: false,
             deadline: None,
             cancel: None,
             span: &self.span,

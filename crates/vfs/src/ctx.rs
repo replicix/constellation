@@ -246,6 +246,9 @@ pub struct OpCtx<'a> {
     /// fenced by it even when the pid does not tell (plan 30 §M14). Never
     /// a `flock` owner (the open file).
     pub lock_owner: Option<u64>,
+    /// A write that is a page's writeback of a shared writable mapping
+    /// (FUSE: `FUSE_WRITE_CACHE`): it carries no lock owner and any pid.
+    pub page_writeback: bool,
     pub deadline: Option<Instant>,
     pub cancel: Option<&'a CancelToken>,
     pub span: &'a tracing::Span,
@@ -301,6 +304,7 @@ impl<'a> OpCtx<'a> {
             kind,
             caller,
             lock_owner: None,
+            page_writeback: false,
             deadline: None,
             cancel: None,
             span: &NO_SPAN,
@@ -309,6 +313,11 @@ impl<'a> OpCtx<'a> {
 
     pub fn with_lock_owner(mut self, owner: Option<u64>) -> Self {
         self.lock_owner = owner;
+        self
+    }
+
+    pub fn with_page_writeback(mut self, on: bool) -> Self {
+        self.page_writeback = on;
         self
     }
 

@@ -2226,6 +2226,24 @@ pub struct LockStatus {
     /// instead of releasing them (a mutation tagged with them ended in
     /// doubt and was not resolved yet).
     pub doubt_lapses: u64,
+    /// ADR-92: whole-file kernel launders delivered (a lock release's or a quarantine clear's).
+    pub kernel_launders: u64,
+    /// ADR-92: launders not delivered.
+    pub kernel_launder_failed: u64,
+    /// ADR-92: quarantines set (a grant ended without its release, a release whose launder was not delivered, a handover).
+    pub kq_set: u64,
+    /// ADR-92: quarantines cleared by a delivered whole-file invalidation.
+    pub kq_cleared: u64,
+    /// ADR-92: page writebacks of a quarantined file refused (`EIO`).
+    pub writeback_refused: u64,
+    /// ADR-92: of those, the ones of a node holding a grant on the file.
+    pub kq_holder_refusals: u64,
+    /// ADR-92: writebacks discarded because the quarantine changed while they were staged.
+    pub kq_race_discards: u64,
+    /// ADR-92: releases whose launder was redone after a local turn began.
+    pub release_relaunders: u64,
+    /// ADR-92: releases ended with their launder not delivered (published under the grant, file quarantined).
+    pub release_unlaundered: u64,
     /// Plan 43 C7-F F-c, node side: grants whose window ended while they
     /// pinned local locks or writes (the I/O they fence waited instead of
     /// failing), and how those parks ended: renewed late by the owner

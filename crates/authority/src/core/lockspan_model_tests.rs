@@ -456,6 +456,9 @@ impl World {
                     lapsing: None,
                     written: false,
                     route: Some(1),
+                    turns: 0,
+                    laundered: None,
+                    relaunders: 0,
                 },
             );
         }
@@ -1384,6 +1387,7 @@ impl World {
                 ino,
                 grant,
                 ok: true,
+                kernel: crate::event::KernelState::Clean,
             });
             self.take_r(out);
         }

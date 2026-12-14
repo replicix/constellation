@@ -50,6 +50,7 @@ fn stamped(forwards: bool) -> Stamped {
             poll_hint: std::time::Duration::from_millis(50),
             waits: Default::default(),
             orphans: Default::default(),
+            kq: Default::default(),
         }));
     }
     fs.caps.cluster_locks = true;
@@ -90,6 +91,9 @@ impl Stamped {
                 lapsing: None,
                 written: false,
                 route: None,
+                turns: 0,
+                laundered: None,
+                relaunders: 0,
             },
         );
     }
@@ -462,7 +466,7 @@ fn xfile_stamp_a_release_flush_refused_by_the_floor_fails() {
         0,
     );
     f.node1.locks().forget(later);
-    let (ok, seen) = f.serve(file, |fs| fs.flush_for_lock(file, GF), judge);
+    let (ok, seen) = f.serve(file, |fs| fs.flush_for_lock(file, GF).ok, judge);
     assert!(!seen.is_empty(), "nothing was forwarded");
     assert!(seen.iter().all(|s| !s.executed), "executed: {seen:?}");
     assert!(!ok, "the refused release flush reported success");

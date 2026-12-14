@@ -1846,7 +1846,9 @@ impl<V: Vfs> Filesystem for FuseFs<V> {
         };
         if !flags.contains(OpenFlags::SYNC) {
             self.vfs.write(
-                &op.ctx(&caller).with_lock_owner(lock_owner.map(|o| o.0)),
+                &op.ctx(&caller)
+                    .with_lock_owner(lock_owner.map(|o| o.0))
+                    .with_page_writeback(writeback),
                 ino.0,
                 Fh(fh.0),
                 offset,
@@ -1867,7 +1869,8 @@ impl<V: Vfs> Filesystem for FuseFs<V> {
         self.vfs.write(
             &op.ctx(&caller)
                 .with_cancel(&token)
-                .with_lock_owner(lock_owner.map(|o| o.0)),
+                .with_lock_owner(lock_owner.map(|o| o.0))
+                .with_page_writeback(writeback),
             ino.0,
             Fh(fh.0),
             offset,

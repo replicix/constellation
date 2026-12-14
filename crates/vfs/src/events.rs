@@ -39,6 +39,30 @@ pub enum Invalidation {
     ViewClosing,
 }
 
+/// What a [`FrontendEvents::launder`] reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Laundered {
+    /// Nothing of the inode can be dirty in the kernel (only for
+    /// [`LaunderPurpose::Release`]): nothing was written.
+    Clean,
+    /// A whole-file invalidation was delivered: every dirty page was written
+    /// back through the daemon (and answered) and every page dropped.
+    Delivered,
+    /// Not delivered: the pages may still be dirty, or refused bytes may be
+    /// left in clean ones.
+    NotDelivered,
+}
+
+/// Why a [`FrontendEvents::launder`] is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunderPurpose {
+    /// A lock grant is released: only "no dirty page" is needed.
+    Release,
+    /// Quarantine clearing: refused bytes may sit in clean pages, so only a
+    /// delivered whole-file invalidation answers.
+    Clear,
+}
+
 /// The frontend's side of the engine's events.
 pub trait FrontendEvents: Send + Sync + 'static {
     /// Deliver `batch` to the frontend's cache. Called from one dedicated
@@ -60,5 +84,14 @@ pub trait FrontendEvents: Send + Sync + 'static {
     /// it (a frontend that keeps nothing across opens).
     fn undelivered(&self, batch: &[Invalidation]) {
         let _ = batch;
+    }
+
+    /// Write back and drop every page of `ino` (the kernel's dirty pages of
+    /// a shared writable mapping are written back through the daemon as
+    /// page writebacks, which the engine stamps with the lock grant held).
+    /// Called from the engine's notifier thread, like [`Self::invalidate`].
+    fn launder(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
+        let _ = (ino, purpose);
+        Laundered::Clean
     }
 }

@@ -5318,8 +5318,13 @@ impl Driver {
                     let tx = self.int_tx.clone();
                     let flush = self.deps.lock_flush.clone();
                     tokio::task::spawn_blocking(move || {
-                        let ok = flush(ino, grant);
-                        let _ = tx.send(Internal::Event(Event::LockFlushed { ino, grant, ok }));
+                        let crate::locks::LockFlushOutcome { ok, kernel } = flush(ino, grant);
+                        let _ = tx.send(Internal::Event(Event::LockFlushed {
+                            ino,
+                            grant,
+                            ok,
+                            kernel,
+                        }));
                     });
                 }
                 Action::PersistLockHorizon { until } => {
@@ -8938,12 +8943,19 @@ impl Standalone {
                     })
                 }
                 Action::RebuildReplica { op } => self.pending_rebuild.push_back(op),
-                // No FUSE views here: nothing unflushed to flush.
-                Action::LockFlush { ino, grant } => self.queue.push_back(Event::LockFlushed {
-                    ino,
-                    grant,
-                    ok: true,
-                }),
+                // No FUSE views here: nothing unflushed to flush, no kernel
+                // holding pages (ADR-92: confirmed as a view's launder would).
+                Action::LockFlush { ino, grant } => {
+                    if let Some(mark) = self.meta.locks().mark_launder(ino, grant) {
+                        self.meta.locks().confirm_launder(ino, grant, mark);
+                    }
+                    self.queue.push_back(Event::LockFlushed {
+                        ino,
+                        grant,
+                        ok: true,
+                        kernel: constellation_authority::event::KernelState::Clean,
+                    })
+                }
                 Action::PersistLockHorizon { until } => {
                     self.queue.push_back(Event::LockHorizonPersisted {
                         until,

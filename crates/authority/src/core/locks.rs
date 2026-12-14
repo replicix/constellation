@@ -97,11 +97,12 @@ use super::backup::{FreshHold, FreshVerdict};
 use super::{Core, Timer};
 use crate::action::{Action, ControlOk, LockAnswer, LockTestAnswer, S3Op};
 use crate::event::{
-    LeaseKey, LockOutcome, LockRenewEntry, LockRenewResult, LockTestOutcome, PeerMsg,
+    KernelState, LeaseKey, LockOutcome, LockRenewEntry, LockRenewResult, LockTestOutcome, PeerMsg,
 };
 use crate::ids::{HonourMs, Ms, NodeId, Now, OpId, TimerId, WaitMs};
 use crate::replica::Replica;
 use constellation_fs_core::Ino;
+use constellation_meta::locks::{EndHeld, LOCK_FLUSH_ATTEMPTS};
 use constellation_meta::locks::{
     Grant, GrantId, GrantWire, HeldGrant, Installed, LockMode, LockTag,
 };
@@ -185,10 +186,11 @@ enum NotYet {
 /// ends the last of them wakes the release (`Control::LockReleaseWake`).
 const RELEASE_WAIT_POLL_MS: i64 = 250;
 
-/// How many times a recalled grant's flush is asked for before the release
-/// goes on without it (the grant's expiry would drop it anyway); the data it
-/// left dirty is then tainted (Q-LOCK-ENDHELD-TAINT).
-const LOCK_FLUSH_ATTEMPTS: u32 = 5;
+// `LOCK_FLUSH_ATTEMPTS` (meta): how many times a recalled grant's flush is
+// asked for before the release goes on without it (the grant's expiry would
+// drop it anyway); the data it left dirty is then tainted
+// (Q-LOCK-ENDHELD-TAINT). ADR-92: the same count bounds the attempts to
+// launder the kernel's pages.
 
 /// How many grants in a row a peer may leave unused (outwaited) before
 /// the owner takes it for unreachable ([`LockState::unreachable`]). One
@@ -5132,6 +5134,9 @@ impl Core {
             lapsing: None,
             written: false,
             route: Some(from),
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
         };
         if matches!(
             replica.locks().install_held(ino, held),
@@ -5476,6 +5481,9 @@ impl Core {
                     lapsing: None,
                     written: false,
                     route: Some(from),
+                    turns: 0,
+                    laundered: None,
+                    relaunders: 0,
                 };
                 let ino = o.ino;
                 let waited = now.wait.since(o.created).max(0) as u64;
@@ -6863,7 +6871,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         if let Some(&(grant, _)) = self.lk.release_waiting.get(&ino) {
-            self.on_lock_flushed(now, ino, grant, true, replica, out);
+            self.on_lock_flushed(now, ino, grant, true, None, replica, out);
         }
         out.push(Action::ControlDone {
             op,
@@ -6894,9 +6902,11 @@ impl Core {
         ino: Ino,
         grant: GrantId,
         ok: bool,
+        kernel: Option<KernelState>,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        let _ = kernel;
         // The decision reads the replay queue once (`replay_cache`); the
         // snapshot never outlives it, whatever way it returns.
         self.lk.replay_cache = None;
@@ -7075,7 +7085,7 @@ impl Core {
             (false, false) => replica.locks().end_release(ino, grant),
             (doubted, true) => replica.locks().end_unflushed(ino, grant, !doubted),
         };
-        if !ended {
+        if ended != EndHeld::Ended {
             // Gone already, or a local lock (or the grant's first use)
             // appeared meanwhile: it stays, recalled; the last unlock
             // releases it again (sim seed 90106).

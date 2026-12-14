@@ -244,6 +244,12 @@ impl View {
         registry.next = registry.next.max(snapshot.synthetic_next);
     }
 
+    /// ADR-92: `fh`, a write handle, was released: when it was one of the
+    /// predecessor's, its inode's quarantine may clear once it was the last.
+    pub(super) fn note_pre_handover_release(&self, ino: Ino, fh: constellation_vfs::Fh) {
+        let _ = (ino, fh);
+    }
+
     /// Why this view's state cannot be handed over right now (empty: it
     /// can). A cluster lock held here lives in this node's memory
     /// (`Meta::locks`) and in its grant at the sequencer, neither of which

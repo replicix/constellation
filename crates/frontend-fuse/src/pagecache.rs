@@ -959,6 +959,16 @@ impl PageCacheTable {
         self.shard(ino).lock().unwrap().remove(&ino);
     }
 
+    /// ADR-92: the open handles of `ino` with write access this session
+    /// knows of (a resumed session's included); `None`: no entry.
+    pub(crate) fn write_handles(&self, ino: Ino) -> Option<u32> {
+        self.shard(ino)
+            .lock()
+            .unwrap()
+            .get(&ino)
+            .map(|e| e.write_handles)
+    }
+
     /// A resumed session's handles (plan 42 §5.1.2): `ino` has `handles`
     /// open, `writers` of them with write access, from before the
     /// handover. Seeded before the session reads its first request.
@@ -1511,6 +1521,24 @@ mod tests {
             ..facts(1, S)
         }));
         t.with_entry(42, |e| assert!(e.unwrap().suspect(), "S4"));
+    }
+
+    /// ADR-92: `Forgot::Last` leaves an entry with a write handle (a count
+    /// in doubt does not mean the kernel dropped an inode a file description
+    /// pins): `launder` trusts its `write_handles`.
+    #[test]
+    fn a_forgotten_inode_with_a_write_handle_keeps_its_entry() {
+        let t = current();
+        t.seed_handles(7, 1, 1);
+        t.forget(7);
+        assert_eq!(t.write_handles(7), Some(1), "ADR-92: a handle pins it");
+        t.released(7, 1, true);
+        t.forget(7);
+        assert_eq!(
+            t.write_handles(7),
+            None,
+            "gone once no write handle is left"
+        );
     }
 
     /// `Forgot::Last` removes the entry: the inode is not current.

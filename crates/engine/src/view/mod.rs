@@ -148,6 +148,8 @@ mod flush_stamp_tests;
 #[cfg(test)]
 mod fsync_drain_tests;
 #[cfg(test)]
+mod kbuf_tests;
+#[cfg(test)]
 mod kernel_cache_tests;
 #[cfg(test)]
 mod listing_perf;
@@ -432,6 +434,10 @@ pub struct View {
     /// reads the chunk file and would never see what such a handle writes
     /// (`passthrough.rs`'s module doc).
     writers: Mutex<HashMap<Ino, u32>>,
+    /// Tests: run by a page writeback right after the quarantine check
+    /// (ADR-92 (a)) and before it stages, to open the window (b) closes.
+    #[cfg(test)]
+    pub(super) writeback_window: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Whether the frontend serving this view can consume
     /// [`constellation_vfs::Opened::backing`] — `caps.passthrough` at open,
     /// then whatever the frontend's own negotiation with its kernel said
@@ -576,6 +582,8 @@ impl View {
             handles: durable::Handles::default(),
             passthrough: Mutex::new(HashMap::new()),
             writers: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            writeback_window: Mutex::new(None),
             passthrough_on: std::sync::atomic::AtomicBool::new(deps.caps.passthrough),
             zero_copy: Mutex::new(HashMap::new()),
             zero_copy_on: std::sync::atomic::AtomicBool::new(deps.caps.zero_copy),

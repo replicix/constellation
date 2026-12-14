@@ -38,6 +38,9 @@ fn held_of(r: &Harness, id: GrantId) -> HeldGrant {
         lapsing: None,
         written: false,
         route: Some(1),
+        turns: 0,
+        laundered: None,
+        relaunders: 0,
     }
 }
 
@@ -298,7 +301,10 @@ fn doubted_full(
         if op_ino != token_of && token_of == 8 {
             let _woke = r.meta.locks().local_unlock(8, 12, 40, 49, r.clk());
         }
-        assert!(r.meta.locks().drop_unreleased(token_of, grant));
+        assert_eq!(
+            r.meta.locks().drop_unreleased(token_of, grant),
+            constellation_meta::locks::EndHeld::Ended
+        );
         assert!(r.meta.locks().held(token_of).is_none());
     }
     let second = behind.then(|| {
@@ -319,7 +325,10 @@ fn doubted_full(
             sync(&cell, &r);
             let _woke = r.meta.locks().local_unlock(7, 5, 0, 9, r.clk());
             let _woke = r.meta.locks().local_unlock(7, 6, 20, 29, r.clk());
-            assert!(r.meta.locks().drop_unreleased(7, gx));
+            assert_eq!(
+                r.meta.locks().drop_unreleased(7, gx),
+                constellation_meta::locks::EndHeld::Ended
+            );
         }
         let rid2 = r.rid(2);
         sync(&cell, &r);
@@ -818,6 +827,7 @@ fn xfile_f2_a_late_flush_answer_of_a_replaced_grant_keeps_the_release_wait() {
         ino: 7,
         grant: b,
         ok: true,
+        kernel: crate::event::KernelState::Clean,
     });
     assert!(
         !released_b(&out),
@@ -828,6 +838,7 @@ fn xfile_f2_a_late_flush_answer_of_a_replaced_grant_keeps_the_release_wait() {
         ino: 7,
         grant: a,
         ok: true,
+        kernel: crate::event::KernelState::Clean,
     });
     assert!(
         !released_b(&out),
@@ -1044,7 +1055,10 @@ fn lockspan_l2e_the_cross_file_gate_outlives_a_dropped_token_grant() {
     // (The writer's own lock on 8: `doubted_full`.)
     let _woke = d.r.meta.locks().local_unlock(8, 12, 40, 49, d.r.clk());
     let _woke = d.r.meta.locks().local_unlock(7, 5, 0, 9, d.r.clk());
-    assert!(d.r.meta.locks().drop_unreleased(8, d.gy));
+    assert_eq!(
+        d.r.meta.locks().drop_unreleased(8, d.gy),
+        constellation_meta::locks::EndHeld::Ended
+    );
     assert_eq!(
         lock(&d.r, &d.cell, 7, 9, (0, 9)),
         LocalOutcome::Predecessor,
@@ -2402,7 +2416,10 @@ fn lockspan_l2g_a_write_under_a_grant_gone_unrotated_waits_for_its_gate() {
     sync(&d.cell, &r);
     let _woke = r.meta.locks().local_unlock(7, 5, 0, 9, r.clk());
     let _woke = r.meta.locks().local_unlock(7, 6, 20, 29, r.clk());
-    assert!(r.meta.locks().drop_unreleased(7, d.gx));
+    assert_eq!(
+        r.meta.locks().drop_unreleased(7, d.gx),
+        constellation_meta::locks::EndHeld::Ended
+    );
     assert_eq!(r.meta.locks().held_count(), 0);
     let rid = submit_tagged(&mut r, &d.cell, 2, 8, &tag);
     assert!(
@@ -3001,6 +3018,7 @@ fn lockspan_l2i_a_release_waits_for_a_cross_file_doubt_gate() {
         ino: 8,
         grant: gy,
         ok: true,
+        kernel: crate::event::KernelState::Clean,
     });
     assert!(
         !released(&out),
@@ -3269,6 +3287,7 @@ fn xf_release_8(x: &mut Xf, unlocker: u64) -> (Option<PeerMsg>, Vec<Action>) {
         ino: 8,
         grant: x.gy,
         ok: true,
+        kernel: crate::event::KernelState::Clean,
     });
     (xf_released(&out, x.gy), out)
 }
@@ -4457,6 +4476,7 @@ fn xfile_i1_a_release_whose_flush_is_refused_every_time_ends() {
             ino: 8,
             grant: x.gy,
             ok: false,
+            kernel: crate::event::KernelState::Clean,
         });
         let asked = out
             .iter()
@@ -4779,6 +4799,7 @@ fn xfile_s1_an_own_op_arriving_during_the_release_does_not_hold_it() {
             ino: 8,
             grant: x.gy,
             ok: true,
+            kernel: crate::event::KernelState::Clean,
         });
         assert!(
             xf_released(&out, x.gy).is_some(),
@@ -5064,6 +5085,7 @@ fn xf_release_8_as(x: &mut Xf, grant: GrantId, unlocker: u64) -> (Option<PeerMsg
         ino: 8,
         grant,
         ok: true,
+        kernel: crate::event::KernelState::Clean,
     });
     (xf_released(&out, grant), out)
 }
@@ -5203,6 +5225,7 @@ fn xfile_x11c_a_doubted_rotation_and_a_held_release_both_end_without_a_lapse() {
         ino: 8,
         grant: x.gy,
         ok: true,
+        kernel: crate::event::KernelState::Clean,
     });
     assert!(
         !sends(&out)
@@ -5294,6 +5317,7 @@ fn xfile_x11c_a_doubted_rotation_and_a_held_release_both_end_without_a_lapse() {
                 ino: 8,
                 grant,
                 ok: true,
+                kernel: crate::event::KernelState::Clean,
             });
             all.extend(more);
         }

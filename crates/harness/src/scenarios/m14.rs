@@ -4727,3 +4727,242 @@ pub fn lock_xcheckfs_cell(_seed: u64) -> Result<()> {
     }
     result
 }
+
+/// A shared writable mapping of the first page of `f`, as the application
+/// sees it: stores through it dirty the kernel's page, which is written back
+/// (`WRITE` with `FUSE_WRITE_CACHE`) by `msync`, `munmap`, the close or the
+/// kernel's flusher, whenever the application's lock is long gone.
+struct Mapped {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Mapped {
+    fn new(f: &File, len: usize) -> Result<Self> {
+        // SAFETY: a fresh anonymous-address mapping of `f`; the pointer is
+        // used only through `store`/`load` within `len` and unmapped once.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            bail!("mmap: {}", std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            ptr: ptr.cast(),
+            len,
+        })
+    }
+
+    fn store(&self, off: usize, data: &[u8]) {
+        assert!(off + data.len() <= self.len);
+        // SAFETY: within the mapping.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len()) };
+    }
+
+    fn msync(&self) -> std::result::Result<(), Code> {
+        // SAFETY: the whole mapping.
+        if unsafe { libc::msync(self.ptr.cast(), self.len, libc::MS_SYNC) } == 0 {
+            Ok(())
+        } else {
+            Err(Code::from_io_error(&std::io::Error::last_os_error()))
+        }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: unmapped once, with the length it was mapped with.
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+    }
+}
+
+/// ADR-92 (Q-LOCK-KERNEL-BUFFERED): a store through a shared writable
+/// mapping, made under a lock and left dirty in the kernel past the unlock,
+/// is written back under the grant that covered it, or never. Two phases,
+/// one environment at a time:
+///
+/// - **release** (two nodes): P on A locks, maps the file shared, stores
+///   "A" at 0, unlocks without `msync` and keeps the mapping; B locks (A's
+///   grant is recalled and released: its kernel pages are written back under
+///   the grant and dropped), reads "A", writes "B" at 100 (the same page)
+///   and unlocks. P's `msync` then answers 0 and the file holds "A" at 0 and
+///   "B" at 100 everywhere (it held zeros at 100 in P's stale page: written
+///   back after B, it erased B's write).
+/// - **lapse** (three nodes): the same store on B, B's grant lapses (it is
+///   cut from the owner), C takes the lock and writes "B" at 100. P's
+///   `msync` answers `EIO`, "A" never reaches the file, "B" stays.
+pub fn lock_mmap_late_writeback(_seed: u64) -> Result<()> {
+    mmap_release()?;
+    mmap_lapse()
+}
+
+const PAGE_BYTES: usize = 4096;
+
+fn mmap_release() -> Result<()> {
+    const NAME: &str = "lock-mmap-late-writeback";
+    let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b"], &[], 0)?;
+    let result = (|| -> Result<()> {
+        let a = &clients[0];
+        let b = &clients[1];
+        let fa = a.mnt.join("f");
+        let fb = b.mnt.join("f");
+        std::fs::write(&fa, vec![0u8; PAGE_BYTES])?;
+        eventually("the file visible on B", Duration::from_secs(30), || {
+            anyhow::ensure!(std::fs::metadata(&fb)?.len() == PAGE_BYTES as u64);
+            Ok(())
+        })?;
+        // P: lock, map, store "A", unlock without msync, keep the mapping.
+        let p = open_rw(&fa)?;
+        fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's lock: {e}"))?;
+        let map = Mapped::new(&p, PAGE_BYTES)?;
+        map.store(0, b"A");
+        fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's unlock: {e}"))?;
+        // B locks (A's grant is recalled), reads "A" under its lock, writes
+        // "B" at 100 and unlocks.
+        let mut qb = open_rw(&fb)?;
+        fcntl_lock(&qb, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("B's lock: {e}"))?;
+        let seen = read_at(&mut qb, 0, 1)?;
+        anyhow::ensure!(
+            seen == b"A",
+            "B under its lock read {:?}, not what P stored before it unlocked",
+            String::from_utf8_lossy(&seen)
+        );
+        write_at(&mut qb, 100, b"B")?;
+        qb.sync_all()?;
+        fcntl_lock(&qb, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("B's unlock: {e}"))?;
+        // P's late writeback.
+        map.msync()
+            .map_err(|e| anyhow::anyhow!("P's msync after its unlock: {e}"))?;
+        drop(map);
+        drop(p);
+        for n in [a, b] {
+            let path = n.mnt.join("f");
+            eventually(
+                "A at 0 and B at 100 on every node",
+                Duration::from_secs(30),
+                || {
+                    let got = std::fs::read(&path)?;
+                    anyhow::ensure!(
+                        got.len() >= 101 && got[0] == b'A' && got[100] == b'B',
+                        "{}: file holds {:?} at 0 and {:?} at 100",
+                        n.name,
+                        got.first(),
+                        got.get(100)
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        for c in &clients {
+            print_locks(NAME, c);
+        }
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
+fn mmap_lapse() -> Result<()> {
+    const NAME: &str = "lock-mmap-late-writeback-lapse";
+    const LOCK_TTL_MS: u64 = 3_000;
+    let ttl = LOCK_TTL_MS.to_string();
+    let (_env, root, mut clients, _) = cluster(
+        NAME,
+        &["a", "b", "c"],
+        &[
+            ("CONSTELLATION_LOCK_TTL_MS", &ttl),
+            ("CONSTELLATION_BACKUP_RTT_BUDGET_MS", "0"),
+            ("CONSTELLATION_DELEGATION_STICKY_PLACEMENT", "off"),
+        ],
+        0,
+    )?;
+    let result = (|| -> Result<()> {
+        let a = &clients[0];
+        let b = &clients[1];
+        let c = &clients[2];
+        let a_id = node_id(a)?;
+        let b_id = node_id(b)?;
+        std::fs::write(a.mnt.join("f"), vec![0u8; PAGE_BYTES])?;
+        for n in [b, c] {
+            eventually("the file visible", Duration::from_secs(30), || {
+                anyhow::ensure!(std::fs::metadata(n.mnt.join("f"))?.len() == PAGE_BYTES as u64);
+                Ok(())
+            })?;
+        }
+        // P on B: lock, map, store "A", unlock, keep the mapping dirty.
+        let p = open_rw(&b.mnt.join("f"))?;
+        fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's lock: {e}"))?;
+        let map = Mapped::new(&p, PAGE_BYTES)?;
+        map.store(0, b"A");
+        fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's unlock: {e}"))?;
+        // Cut B from the owner (A), both directions: its grant lapses.
+        std::fs::write(
+            super::m9::c_deny_path(root.path(), &a.name),
+            format!("{b_id}\n"),
+        )?;
+        std::fs::write(
+            super::m9::c_deny_path(root.path(), &b.name),
+            format!("{a_id}\n"),
+        )?;
+        // C takes the lock once the owner outwaited B's grant and writes
+        // "B" at 100.
+        let mut fc = open_rw(&c.mnt.join("f"))?;
+        fcntl_lock(&fc, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("C's lock: {e}"))?;
+        write_at(&mut fc, 100, b"B")?;
+        fc.sync_all()?;
+        fcntl_lock(&fc, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0).ok();
+        drop(fc);
+        // Heal; P's late writeback is refused.
+        let _ = std::fs::remove_file(super::m9::c_deny_path(root.path(), &a.name));
+        let _ = std::fs::remove_file(super::m9::c_deny_path(root.path(), &b.name));
+        let late = map.msync();
+        anyhow::ensure!(
+            late == Err(Code::Io),
+            "P's msync after its grant lapsed: {late:?}, expected EIO"
+        );
+        drop(map);
+        drop(p);
+        for n in [a, b, c] {
+            let path = n.mnt.join("f");
+            eventually(
+                "B at 100 and no A at 0 on every node",
+                Duration::from_secs(30),
+                || {
+                    let got = std::fs::read(&path)?;
+                    anyhow::ensure!(
+                        got.len() >= 101 && got[0] == 0 && got[100] == b'B',
+                        "{}: file holds {:?} at 0 and {:?} at 100",
+                        n.name,
+                        got.first(),
+                        got.get(100)
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        for n in &clients {
+            print_locks(NAME, n);
+        }
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
