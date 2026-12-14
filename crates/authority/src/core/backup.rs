@@ -4523,9 +4523,21 @@ impl Core {
         if self.cfg.locks && locks_until > now.wait {
             replica.locks().set_quarantine(locks_until);
             // ADR-91 I1: the predecessor's ended-notes are not mirrored (nor
-            // are the ids of this node's own earlier incarnation known): an
-            // id with no record here is refused for as long as new grants
-            // wait for the tenure's, not judged by its window.
+            // are the ids of this node's own earlier incarnation, or of its
+            // own earlier tenure, known): an id with no record here is
+            // refused for as long as new grants wait for the tenure's, not
+            // judged by its window. The bound is `locks_until` = this node's
+            // wait clock at the marker + `ack_floor(locks)` (T + max(R, K) +
+            // 2m, `deadlines.rs`): it counts only this node's own elapsed
+            // time (the comment above `pending_floor`), so a window the
+            // predecessor's holders honour on their clocks (their send +
+            // ttl - margin, no later than the true send + ttl: the readings'
+            // P2/P3, `lease.rs` observation rule) is over by then. The
+            // predecessor's grants never outlive its lease's usable end
+            // (`lock_cap_ms`), and a floor already capped by its beats
+            // (`capped`) or over (`floor_end <= now.wait`, above: "its
+            // lease, as its beats placed it, has ended") has nothing to arm:
+            // every window has lapsed.
             replica
                 .locks()
                 .judge_unrecorded_exactly(self.cfg.node_id, locks_until);

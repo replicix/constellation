@@ -3984,9 +3984,14 @@ debug and in release, or reasoned equivalent:
 | `x_s5_sync_view_stops` | `syncfs` returns at the first file whose flush discards | stamp S5 |
 | `x_s6_close_not_counted` | a close that ends the turn counts nothing for R1 | S6 |
 | `x_s7_clock_id_source` | the core's clock id is not the protocol clock's | S7 |
-| `x_i1_taker_exact_off` | a taker's takeover floor does not arm the exact judgement of unrecorded ids | takeover (core) |
-| `x_i1_moved_not_spared` | the floor refuses an id whose record moved to a delegate | moved |
-| `x_i1_install_no_note` | an install over a record notes no end for the replaced id | install |
+| `x_i1_taker_exact_off` | a taker's takeover floor does not arm the exact judgement of unrecorded ids | `xfile_i1_a_takeover_refuses_an_unrecorded_id_of_the_former_minter`, `xfile_i1_a_taker_judges_the_former_minters_ids_exactly`, `xfile_i1_a_node_that_takes_its_tenure_back_refuses_its_own_old_ids` |
+| `x_i1_moved_not_spared` | the floor refuses an id whose record moved to a delegate | `xfile_i1_the_floor_spares_an_id_moved_to_a_delegate`, `xfile_i1_a_moved_id_that_ended_at_the_delegate_is_dead_when_the_inode_is_back` |
+| `x_i1_install_no_note` | an install over a record notes no end for the replaced id | `xfile_i1_an_install_over_a_record_ends_the_replaced_id`, `xfile_i1_a_late_older_copy_does_not_revive_its_id` |
+| `x_i1_unconfirmed_admits` | an unconfirmed mirrored record admits a token by its window while the takeover floor is armed | `xfile_i1_an_unconfirmed_mirrored_record_admits_no_token_while_armed`, `xfile_i1_a_takeover_refuses_a_token_of_an_unconfirmed_mirrored_record` |
+| `x_i1_reclaim_confirms_armed` | a reclaim installed while the takeover floor is armed is confirmed at the renewal | `xfile_i1_a_reclaim_while_armed_admits_no_token` |
+| `x_i1_late_admit_confirms_armed` | a late admission while armed confirms the record | `xfile_i1_a_late_admission_does_not_confirm_while_armed` |
+| `x_i1_renewal_old_stamp` | a renewal leaves with an old `sent` | `xfile_i1_a_timed_out_renewal_is_replaced_by_one_stamped_anew` |
+| `x_i1_moved_in_keeps_confirmed` | a copy moved in while the takeover floor is armed keeps its sender's confirmation | `xfile_i1_a_moved_in_copy_is_unconfirmed_while_armed` |
 | `x_i1_floor_off` | the minter's ended-floor (an older id of an ended lineage, with no note, is dead) removed | `xfile_i1_a_mirrored_lineage_ends_with_its_newest_record`, `xfile_i1_an_evicted_note_does_not_revive_a_replaced_id` |
 | `x_s3_pruned_set_known` | a pruned owner set stands for no one (fail open) | S3 pruned |
 | `x_n1_cache_kept` | the replay snapshot of a release decision is kept after it | N1 |

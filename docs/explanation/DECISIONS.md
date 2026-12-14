@@ -9828,12 +9828,33 @@ live grant, judged exactly at its owner, after the next holder's writes
   time new lock grants wait): an id of another minter, or of an earlier
   incarnation of its own node, with no record in its table is refused (it
   holds every live record through the mirror; a lagging mirror refuses, which
-  fails closed). A restart empties the table and the floor: the restarted
+  fails closed). The mirror is a versioned snapshot of the table, so it may
+  list a record the predecessor released since (the inode then granted on):
+  installed unconfirmed, such a record admits no token by its window while
+  the floor is armed. A renewal carries no tenure, so one delivered while
+  armed cannot be told from one sent before the takeover (the holder may
+  have released the grant since): it keeps the record alive and confirms
+  nothing. This holds for a renewal of a known record, for a late admission
+  (`admit_late`), for a copy moved in from a delegate and for a reclaim of an
+  id the table does not know (each installs unconfirmed). A renewal is stamped as it leaves and
+  never resent (a timed-out request is replaced at the next tick), and the
+  delay bound `m` covers the receiver's queueing: both are premises of the
+  claim that a renewal delivered after the floor confirms nothing stale. Tokens under such a record are refused until the floor ends (a
+  refused token is reissued, then judged by the window again: an
+  availability cost only, up to the floor's length after a takeover).
+  The same refusal covers the node's own ids minted before the arming (a
+  node that takes its tenure back without a restart: the counter is
+  recorded). A record moved to a delegate is spared by the floor until the
+  inode comes back (installed or granted anew): then every id of it that is
+  not returned live is noted ended. A late copy of an older id of a minter
+  over its newer record notes the older id and keeps the newer. A restart
+  empties the table and the floor: the restarted
   owner claims its own lease as a takeover (`lease.rs`: an own lease it does
   not track is claimed with the gate and the marker), so the same grace
   applies; its grant ids are seeded above every earlier incarnation's
-  (`locks_start`: `incarnation << 40`, the incarnation persisted at every
-  mount), so an id never repeats.
+  (`locks_start`: `incarnation << 40`: at most 2^40 grants per incarnation;
+  the incarnation is synced to disk at every mount, before any grant), so an
+  id never repeats.
 - **The publication fence, and the stamp (M2 option A).** Data written
   under F's grant is published only through the plan 30 M14 discard check
   (`take_discard`), at every gated publication (`syncfs` included). That

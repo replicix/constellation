@@ -4213,10 +4213,15 @@ impl Core {
             if hold.is_some() {
                 self.lk.fresh_need = hold;
             }
-            // Its holder's renewal: confirmed from now on.
+            // Its holder's renewal: confirmed from now on, unless a takeover's
+            // floor is armed: the renewal carries no tenure, and its grant may
+            // have been released and the file granted on at the old root
+            // (the mirror knows nothing of either). Unconfirmed, the record
+            // keeps its holder alive and admits no token until the floor
+            // ends (ADR-91 I1).
             // Not settled: nothing proves what was granted between the
             // grant it names and now (`Grant::settled`).
-            replica.locks().install(Grant {
+            let mut grant = Grant {
                 id,
                 node: from,
                 ino,
@@ -4224,9 +4229,15 @@ impl Core {
                 until,
                 recalled: false,
                 gen,
-                confirmed: Some(sent),
+                confirmed: Grant::UNCONFIRMED,
                 settled: false,
-            });
+            };
+            if !replica.locks().takeover_armed(now.wait) {
+                // (Through `confirm`: clock 0 is no clock and confirms
+                // nothing, where a direct `Some((0, _))` is `MINTED`.)
+                grant.confirm(sent.0, sent.1);
+            }
+            replica.locks().install(grant);
             self.stats.lock_reclaimed += 1;
             self.lk.mirror_dirty = true;
             tracing::info!(node = self.cfg.node_id, from, ino, "reclaimed a lock grant");
@@ -8727,9 +8738,15 @@ impl Core {
 
     pub(crate) fn locks_start(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         self.lk.tenure_floor_due = true;
+        // (At most 2^40 grants per incarnation, and 2^24 incarnations; the
+        // incarnation is synced to disk at every mount,
+        // `Meta::bump_incarnation`, before any grant. A store restored from
+        // an older copy repeats an incarnation: not detectable here.)
+        let incarnation = u64::from(self.cfg.incarnation);
+        debug_assert!(incarnation < (1 << 24), "grant ids: incarnation past 2^24");
         replica
             .locks()
-            .seed_ids(u64::from(self.cfg.incarnation) << 40);
+            .seed_ids(incarnation.min((1 << 24) - 1) << 40);
         // Phase 2: an ended grant's id is refused for as long as a token
         // naming it could still be within its window somewhere.
         replica

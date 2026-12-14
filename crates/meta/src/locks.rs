@@ -490,6 +490,20 @@ impl Grant {
 
     /// Whether this grant confirms `t`: its window ran past the renewal
     /// that confirmed the grant here, on the holder's own clock.
+    /// (A confirmed record admits a token by its own record, not by the
+    /// token's window: `until_h > sent` ties it to a renewal sent before the
+    /// token. A renewal delivered after a takeover's floor ended was sent
+    /// after the floor less the delay bound `m` (the bound the windows and
+    /// `ack_floor`'s `2m` rest on); every grant the predecessor made, and
+    /// every release it saw, ended before that, so no token of a released
+    /// id carries `until_h > sent` of such a renewal. Two premises: every
+    /// renewal is stamped as it leaves (the core's tick and the lane stamp
+    /// `sent` at the send, a timed-out request is replaced by a new one at
+    /// the next tick, nothing resends a message), and `m` is a model
+    /// assumption that covers the receiver's queueing (inbox and lane
+    /// queue) as well as the wire: the receiver cannot check `sent`, since
+    /// the clocks differ, and the record is decided when the message is
+    /// processed.)
     pub fn confirms(&self, t: &LockToken) -> bool {
         match self.confirmed {
             None => false,
@@ -1142,14 +1156,15 @@ struct Inner {
     /// delegate (a move is not an end), until their record's end plus the
     /// token memory: the ended-floor does not refuse them (a delegate holds
     /// the record; this table judges such a token by its window, as before).
-    moved: BTreeMap<GrantId, WaitMs>,
-    /// Sequencer side (ADR-91 I1, takeover): `(this node, until)`: until then
-    /// an id this table minted in no incarnation of its own running now (any
-    /// other minter's, a restarted node's earlier incarnation's) with no
-    /// record here is refused: a taker holds every live record of its
+    moved: BTreeMap<GrantId, (u64, u64, LockMode, WaitMs)>,
+    /// Sequencer side (ADR-91 I1, takeover): `(this node, until, cutoff)`:
+    /// until then an id with no record here that this table did not mint after
+    /// arming (any other minter's, an earlier incarnation's, and this
+    /// incarnation's own up to `cutoff`, the counter when it was armed: a node
+    /// that took its tenure back) is refused: a taker holds every live record of its
     /// predecessor through the mirror, and the predecessor's ended-notes and
     /// floor are not mirrored.
-    exact_foreign: Option<(u64, WaitMs)>,
+    exact_foreign: Option<(u64, WaitMs, u64)>,
     /// Sequencer side: the expired records [`Inner::drop_expired`]
     /// dropped (outwaited: their holders never released them) since the
     /// sequencer last took them ([`LockTables::take_outwaited`]), at most
@@ -2047,14 +2062,61 @@ impl Inner {
         }
     }
 
+    /// Whether a takeover's floor is armed at `now` ([`Inner::exact_foreign`]).
+    fn armed(&self, now: WaitMs) -> bool {
+        self.exact_foreign.is_some_and(|(_, until, _)| until > now)
+    }
+
     /// `taken` left this table for a delegate: not ends (see [`Inner::moved`]).
     fn note_moved(&mut self, taken: &[Grant]) {
         for e in taken {
             let keep = WaitMs(e.until.0.saturating_add(self.ended_keep_ms));
-            self.moved.insert(e.id, keep);
+            self.moved.insert(e.id, (e.ino, e.node, e.mode, keep));
         }
         while self.moved.len() > ENDED_KEPT {
-            self.moved.pop_first();
+            // (The one that is spared the longest goes last; one evicted is
+            // refused by the floor: fail closed.)
+            let Some(oldest) = self
+                .moved
+                .iter()
+                .min_by_key(|(_, (_, _, _, k))| *k)
+                .map(|(i, _)| *i)
+            else {
+                break;
+            };
+            self.moved.remove(&oldest);
+        }
+    }
+
+    /// A record of `id` (`node`, `mode`) is back on `ino` (installed, or
+    /// granted anew). Of the ids that moved to a delegate from the inode: `id`
+    /// itself is returned live; another of the same node's is replaced by it;
+    /// one whose mode conflicts with it cannot still be live beside it. Those
+    /// ended (there or here) and are dead here too. A compatible record of
+    /// another node (a shared holder) is untouched: it may be live still.
+    fn note_returned(&mut self, ino: u64, node: u64, mode: LockMode, id: GrantId, until: WaitMs) {
+        if self.moved.is_empty() {
+            return;
+        }
+        let back: Vec<(GrantId, bool)> = self
+            .moved
+            .iter()
+            .filter(|(_, (i, _, _, _))| *i == ino)
+            .filter_map(|(m, (_, n, md, _))| {
+                if *m == id {
+                    Some((*m, false))
+                } else if *n == node || md.conflicts(mode) {
+                    Some((*m, true))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (m, ended) in back {
+            self.moved.remove(&m);
+            if ended {
+                self.note_ended(m, until);
+            }
         }
     }
 
@@ -2672,9 +2734,14 @@ impl LockTables {
     /// tenure is taken over: this table holds every live record of the
     /// predecessor (the mirror), but not its ended-notes or floor.
     pub fn judge_unrecorded_exactly(&self, me: u64, until: WaitMs) {
+        let cutoff = self
+            .next_seq
+            .load(Ordering::Relaxed)
+            .max(self.seed_base.load(Ordering::Relaxed));
         let mut g = self.lock();
-        let until = g.exact_foreign.map_or(until, |(_, u)| u.max(until));
-        g.exact_foreign = Some((me, until));
+        let until = g.exact_foreign.map_or(until, |(_, u, _)| u.max(until));
+        let cutoff = g.exact_foreign.map_or(cutoff, |(_, _, c)| c.max(cutoff));
+        g.exact_foreign = Some((me, until, cutoff));
     }
 
     /// `node`'s live grant on `ino`, if any.
@@ -2693,10 +2760,12 @@ impl LockTables {
         let changed = g.grants.update(&id, |e| {
             e.mode = e.mode.max(mode);
             e.until = e.until.max(until);
-            (e.ino, e.node, e.mode)
+            (e.ino, e.node, e.mode, e.until)
         });
         match changed {
-            Some((ino, node, mode)) => {
+            Some((ino, node, mode, until)) => {
+                // (A stronger mode: a moved id it conflicts with is dead.)
+                g.note_returned(ino, node, mode, id, until);
                 g.supersede(ino, node, mode);
                 true
             }
@@ -2742,6 +2811,7 @@ impl LockTables {
         for old in replaced {
             g.note_ended(old, until);
         }
+        g.note_returned(ino, node, mode, id, until);
         g.grants.insert(Grant {
             id,
             node,
@@ -2766,6 +2836,18 @@ impl LockTables {
     /// same inode is replaced.
     pub fn install(&self, grant: Grant) {
         let mut g = self.lock();
+        // ADR-91 I1: of two records of one minter for the same node on the
+        // inode, the higher id is the live one (a late copy of an older id
+        // must not revive it): the lower is noted ended.
+        let newer = g
+            .grants
+            .on_ino(grant.ino)
+            .find(|e| e.node == grant.node && e.id.node == grant.id.node && e.id.seq > grant.id.seq)
+            .copied();
+        if let Some(newer) = newer {
+            g.note_ended(grant.id, newer.until.max(grant.until));
+            return;
+        }
         let replaced = g
             .grants
             .remove_on_ino_where(grant.ino, |e| e.node == grant.node);
@@ -2773,6 +2855,7 @@ impl LockTables {
         for e in replaced.iter().filter(|e| e.id != grant.id) {
             g.note_ended(e.id, e.until.max(grant.until));
         }
+        g.note_returned(grant.ino, grant.node, grant.mode, grant.id, grant.until);
         g.supersede(grant.ino, grant.node, grant.mode);
         g.grants.insert(grant);
     }
@@ -2786,6 +2869,18 @@ impl LockTables {
     pub fn install_keeping_later(&self, grant: Grant) {
         let mut g = self.lock();
         let mut grant = grant;
+        let newer = g
+            .grants
+            .on_ino(grant.ino)
+            .find(|e| e.node == grant.node && e.id.node == grant.id.node && e.id.seq > grant.id.seq)
+            .copied();
+        if let Some(newer) = newer {
+            // (The newer id lives on, to the later end of the two.)
+            let until = newer.until.max(grant.until);
+            g.grants.update(&newer.id, |e| e.until = until);
+            g.note_ended(grant.id, until);
+            return;
+        }
         let mut replaced = Vec::new();
         for e in g
             .grants
@@ -2799,6 +2894,7 @@ impl LockTables {
         for old in replaced {
             g.note_ended(old, grant.until);
         }
+        g.note_returned(grant.ino, grant.node, grant.mode, grant.id, grant.until);
         g.supersede(grant.ino, grant.node, grant.mode);
         g.grants.insert(grant);
     }
@@ -2822,8 +2918,14 @@ impl LockTables {
     /// root's stale record of the same holder on an unlinked inode kept
     /// the grant that came with the unlink out, and the root granted the
     /// inode to another node while the holder was inside its section).
-    pub fn install_if_consistent(&self, grant: Grant, now: WaitMs) -> bool {
+    pub fn install_if_consistent(&self, mut grant: Grant, now: WaitMs) -> bool {
         let mut g = self.lock();
+        // A copy moved in while a takeover is armed (a delegate's hand-back,
+        // a handoff) is unconfirmed whatever its sender confirmed: the
+        // holder may have released it since (ADR-91 I1).
+        if g.armed(now) {
+            grant.confirmed = Grant::UNCONFIRMED;
+        }
         if g.drop_expired(now) {
             self.expired_dropped.store(true, Ordering::Relaxed);
         }
@@ -2833,6 +2935,7 @@ impl LockTables {
         {
             return false;
         }
+        g.note_returned(grant.ino, grant.node, grant.mode, grant.id, grant.until);
         g.supersede(grant.ino, grant.node, grant.mode);
         g.grants.insert(grant);
         true
@@ -2892,13 +2995,21 @@ impl LockTables {
         from: (u64, i64),
     ) -> Option<(LockMode, bool)> {
         let mut g = self.lock();
+        let armed = g.armed(g.now_or(Now::same(i64::MIN)).wait);
         g.grants
             .update(&id, |e| {
                 if e.node != node {
                     return None;
                 }
                 e.until = e.until.max(until);
-                e.confirm(from.0, from.1);
+                // A renewal carries no tenure: while a takeover's floor is
+                // armed it cannot be told from one sent before the takeover
+                // (delayed, or of a grant its holder released since), so it
+                // keeps an unconfirmed mirrored record alive and confirms
+                // nothing (ADR-91 I1).
+                if !(armed && e.confirmed.is_none()) {
+                    e.confirm(from.0, from.1);
+                }
                 Some((e.mode, e.recalled))
             })
             .flatten()
@@ -2923,13 +3034,17 @@ impl LockTables {
     ) -> Option<(LockMode, bool)> {
         let mut g = self.lock();
         let now = g.now_or(fallback);
+        let armed = g.armed(now.wait);
         g.grants
             .update(&id, |e| {
                 if e.node != node || e.until <= now.wait {
                     return None;
                 }
                 e.until = e.until.max(until);
-                e.confirm(from.0, from.1);
+                // (As `extend`: no confirmation while a takeover is armed.)
+                if !(armed && e.confirmed.is_none()) {
+                    e.confirm(from.0, from.1);
+                }
                 Some((e.mode, e.recalled))
             })
             .flatten()
@@ -3082,6 +3197,7 @@ impl LockTables {
                 .on_ino(ino)
                 .any(|o| o.until > now.wait && o.node != node && o.mode.conflicts(mode))
         };
+        let armed = g.armed(now.wait);
         if let Some(e) = g
             .grants
             .get(&id)
@@ -3097,7 +3213,15 @@ impl LockTables {
                 .grants
                 .update(&id, |e| {
                     e.until = e.until.max(until);
-                    e.confirmed = Some(from);
+                    // A renewal delivered while a takeover is armed carries
+                    // no tenure: it confirms nothing (as `extend`).
+                    if !(armed && e.confirmed.is_none()) {
+                        // From the admission on (an older token is judged
+                        // by its window, also a minted record's), through
+                        // `confirm`: clock 0 confirms nothing.
+                        e.confirmed = Grant::UNCONFIRMED;
+                        e.confirm(from.0, from.1);
+                    }
                     LateAdmitted {
                         id,
                         mode: e.mode,
@@ -3117,7 +3241,11 @@ impl LockTables {
                 let mut e = g.forget_lapsed(id).expect("remembered");
                 e.until = until;
                 e.recalled = waiter;
-                e.confirmed = Some(from);
+                // (A memory is no confirmation; while armed it stays none.)
+                e.confirmed = Grant::UNCONFIRMED;
+                if !armed {
+                    e.confirm(from.0, from.1);
+                }
                 e.settled = true;
                 // The same node's older record on the inode is replaced.
                 g.grants.remove_on_ino_where(e.ino, |o| o.node == e.node);
@@ -4167,6 +4295,9 @@ impl LockTables {
         if g.ended.len() > 256 {
             g.ended.retain(|_, keep| *keep > now.wait);
         }
+        if g.moved.len() > 256 {
+            g.moved.retain(|_, (_, _, _, keep)| *keep > now.wait);
+        }
         if g.drop_expired(now.wait) {
             self.expired_dropped.store(true, Ordering::Relaxed);
         }
@@ -4196,10 +4327,28 @@ impl LockTables {
                 // table ended a newer id of its minter (the continuing
                 // record of its lineage, or one that outlived its note).
                 if g.grants.get(&t.grant).is_none()
-                    && !g.moved.contains_key(&t.grant)
+                    && !g
+                        .moved
+                        .get(&t.grant)
+                        .is_some_and(|(_, _, _, keep)| *keep > now.wait)
                     && g.ended_floor
                         .get(&t.grant.node)
                         .is_some_and(|(seq, keep)| t.grant.seq <= *seq && *keep > now.wait)
+                {
+                    return true;
+                }
+                // While a takeover's floor is armed, a record no holder has
+                // renewed here yet (a mirrored copy, installed unconfirmed) does
+                // not admit a token by its window: the predecessor may have
+                // ended it (released, the inode then granted on) after the
+                // mirror was taken, and a late write under it would land over
+                // the new holder's. A renewal delivered while armed carries no
+                // tenure, so it confirms nothing (`extend`): the record is
+                // judged by its window again once the floor has ended.
+                if g.grants
+                    .get(&t.grant)
+                    .is_some_and(|e| e.confirmed.is_none())
+                    && g.armed(now.wait)
                 {
                     return true;
                 }
@@ -4208,10 +4357,8 @@ impl LockTables {
                 // tenure it took over could have granted it: no record here
                 // is a refusal.
                 if g.grants.get(&t.grant).is_none()
-                    && g.exact_foreign.is_some_and(|(me, until)| {
-                        until > now.wait
-                            && (t.grant.node != me
-                                || t.grant.seq <= self.seed_base.load(Ordering::Relaxed))
+                    && g.exact_foreign.is_some_and(|(me, until, cutoff)| {
+                        until > now.wait && (t.grant.node != me || t.grant.seq <= cutoff)
                     })
                 {
                     return true;
@@ -4233,6 +4380,12 @@ impl LockTables {
             }
             None => Ok(()),
         }
+    }
+
+    /// Whether a takeover's floor is armed at `now`: a record installed now
+    /// from a renewal (a reclaim) stays unconfirmed (ADR-91 I1).
+    pub fn takeover_armed(&self, now: WaitMs) -> bool {
+        self.lock().armed(now)
     }
 
     /// Grants whose `until` has passed (still in the table).

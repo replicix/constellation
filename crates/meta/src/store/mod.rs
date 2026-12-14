@@ -2170,6 +2170,11 @@ impl Meta {
         let next = current + 1;
         kv_set_tx(&mut tx, &self.local, KV_INCARNATION, &next.to_string());
         tx.commit()?;
+        // Synced before anything is minted under it: the lock table's grant
+        // ids are seeded above `incarnation << 40` (at most 2^40 grants per
+        // incarnation), so a bump lost to a power cut would repeat the ids
+        // of the incarnation before.
+        self.db.persist(fjall::PersistMode::SyncAll)?;
         Ok(next)
     }
 
