@@ -1168,6 +1168,9 @@ struct Inner {
     /// ADR-92: per inode, the `kq_seq` of its last set or clear (never evicted
     /// with it: a clear removes the entry, not this).
     kq_changed: BTreeMap<u64, u64>,
+    /// The largest `kq_seq` of an entry evicted from `kq_changed`: a file with
+    /// none reads as changed at least then (a refusal, never a miss).
+    kq_changed_floor: u64,
     /// ADR-92: table-wide, never reset; every kq set and clear takes the
     /// next value.
     kq_seq: u64,
@@ -1600,12 +1603,32 @@ impl Inner {
         self.kq_set(ino);
     }
 
+    /// Record a change of `ino`'s quarantine at `seq`, keeping at most
+    /// [`ENDED_KEPT`] files: the oldest go, and their sequence becomes the
+    /// floor every file reads at least (so an evicted file is never read as
+    /// unchanged since a later reading).
+    fn note_kq_change(&mut self, ino: u64, seq: u64) {
+        self.kq_changed.insert(ino, seq);
+        while self.kq_changed.len() > ENDED_KEPT {
+            let Some((old, at)) = self
+                .kq_changed
+                .iter()
+                .min_by_key(|(_, s)| **s)
+                .map(|(i, s)| (*i, *s))
+            else {
+                break;
+            };
+            self.kq_changed.remove(&old);
+            self.kq_changed_floor = self.kq_changed_floor.max(at);
+        }
+    }
+
     /// ADR-92: quarantine `ino` (late page writebacks are refused). Every
     /// set takes the next `kq_seq`.
     fn kq_set(&mut self, ino: u64) {
         self.kq_seq += 1;
         let gen = self.kq_seq;
-        self.kq_changed.insert(ino, gen);
+        self.note_kq_change(ino, gen);
         self.kq
             .entry(ino)
             .and_modify(|e| e.gen = gen)
@@ -6327,7 +6350,12 @@ impl LockTables {
     /// page writeback that read [`Self::kq_seq`] before it staged sees a
     /// change of its own file after it as a value above that reading.
     pub fn kq_ino_seq(&self, ino: u64) -> u64 {
-        self.lock().kq_changed.get(&ino).copied().unwrap_or(0)
+        let g = self.lock();
+        g.kq_changed
+            .get(&ino)
+            .copied()
+            .unwrap_or(0)
+            .max(g.kq_changed_floor)
     }
 
     /// Tests: the files `kq_changed` keeps.
@@ -6385,7 +6413,7 @@ impl LockTables {
         g.kq.remove(&ino);
         g.kq_seq += 1;
         let at = g.kq_seq;
-        g.kq_changed.insert(ino, at);
+        g.note_kq_change(ino, at);
         g.stats.kq_cleared += 1;
         self.track(&g);
         true

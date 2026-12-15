@@ -4056,6 +4056,9 @@ tests) applied to a fresh archive of the fix.
 | `r10` | the release wait's timer asks for another flush for an undelivered launder | `adr92_the_release_wait_timer_does_not_ask_for_another_flush` |
 | `r11` | a mark or confirmation by an older id of the held grant's lineage is refused | `kq_tests::a_confirmation_by_an_older_id_of_the_lineage_still_counts` |
 | `r12` | the deferred events answer a clear `Delivered` before a frontend exists | `node::tests::deferred_events_forward_a_launder_to_their_frontend` |
+| `n1` | the launder's wait has no hard bound (another writer's answers keep it going) | K19+R |
+| `n2` | the per-file change record is never evicted | `kq_tests::the_per_file_change_record_is_bounded_and_never_reads_an_evicted_file_as_unchanged` |
+| `n3` | an evicted file reads as unchanged (no floor) | the same test |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

@@ -10017,8 +10017,9 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   is refused with `EIO` while the inode is quarantined, before it stages
   anything ((a): the other staged `write(2)` data of F survives), and again if
   F's quarantine was set or cleared meanwhile ((b): F's staged writes are
-  discarded with it; judged by F's own last change, `kq_ino_seq`, never by
-  another inode's: a set-then-clear of F needs a `Clear` invalidation begun
+  discarded with it; judged by F's own last change, `kq_ino_seq` (a record of at most `ENDED_KEPT` files; the oldest go and
+  raise a floor every file reads at least, so an evicted file never reads as
+  unchanged), never by another inode's: a set-then-clear of F needs a `Clear` invalidation begun
   after the set, which is held back while this writeback is in flight on F;
   counted `kq_race_discards`). The kernel keeps the
   refused folio clean (K3) until the clear drops it. Every description open on
@@ -10052,7 +10053,10 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   the view's staging admission by the release's own session) is not progress
   and is never waited for: that would be waiting for oneself, and the release's
   flush that frees the staging comes after the launder. The walk is finite,
-  so the wait is bounded by the file's size. No view registered (the
+  so the wait is bounded by the file's size; and a hard bound of eight times the
+  hold-back bound caps the whole wait whatever moves (another writer's answered
+  writebacks of the file are progress of the file, not of this walk): past it
+  the answer is `NotDelivered`. No view registered (the
   session ended, the connection aborted) is `Delivered`: no kernel holds pages.
   Mounting `--locks cluster` with `CONSTELLATION_KERNEL_INVALIDATE=0` is refused.
 - **Admission.** A page writeback of an inode in a release's launder phase skips

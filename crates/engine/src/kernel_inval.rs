@@ -614,6 +614,14 @@ impl InodeInvalidator {
         self.shared.push(Msg::Launder(ino, purpose, done));
         let mut seen = watch.value();
         let mut extended = false;
+        // A hard bound on the whole wait, whatever moves: answers of other
+        // writebacks of the file (a non-holder storing and syncing other
+        // pages) are progress of the file, not of this walk, and a walk stuck
+        // behind a folio held by an op that waits for this release's own
+        // session would never end. Past it the answer is `NotDelivered`: the
+        // flush that follows frees what the walk waits for, and the next
+        // attempt launders again.
+        let hard_stop = Instant::now() + DEFER_MAX * 8;
         loop {
             match wait.recv_timeout(crate::locks::INVAL_WAIT) {
                 Ok(answer) => return answer,
@@ -621,6 +629,9 @@ impl InodeInvalidator {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // A thread that is gone (a sink panicked) answers nothing.
                     if self.shared.closed.load(Ordering::SeqCst) {
+                        return Laundered::NotDelivered;
+                    }
+                    if Instant::now() >= hard_stop {
                         return Laundered::NotDelivered;
                     }
                     let now = watch.value();
