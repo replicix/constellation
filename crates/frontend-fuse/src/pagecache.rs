@@ -955,8 +955,16 @@ impl PageCacheTable {
 
     /// The kernel evicted `ino` (its last lookup given back), or the count
     /// is in doubt: what is known of its pages goes.
+    ///
+    /// ADR-92: an entry with write handles stays (a count in doubt does not
+    /// mean the kernel dropped an inode a file description still pins): its
+    /// `write_handles` is what `launder` trusts to call a release clean.
     pub(crate) fn forget(&self, ino: Ino) {
-        self.shard(ino).lock().unwrap().remove(&ino);
+        let mut shard = self.shard(ino).lock().unwrap();
+        if shard.get(&ino).is_some_and(|e| e.write_handles > 0) {
+            return;
+        }
+        shard.remove(&ino);
     }
 
     /// ADR-92: the open handles of `ino` with write access this session

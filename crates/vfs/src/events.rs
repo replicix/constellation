@@ -90,8 +90,10 @@ pub trait FrontendEvents: Send + Sync + 'static {
     /// a shared writable mapping are written back through the daemon as
     /// page writebacks, which the engine stamps with the lock grant held).
     /// Called from the engine's notifier thread, like [`Self::invalidate`].
+    /// The default has no page cache to launder: [`Laundered::NotDelivered`],
+    /// the fail-closed answer.
     fn launder(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
         let _ = (ino, purpose);
-        Laundered::Clean
+        Laundered::NotDelivered
     }
 }

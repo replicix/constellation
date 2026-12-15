@@ -1163,6 +1163,11 @@ struct Inner {
     /// grant that ended without the release's flush (see
     /// [`LockTables::take_discard`]).
     taint: std::collections::BTreeSet<u64>,
+    /// ADR-92 quarantine, by inode; never evicted.
+    kq: BTreeMap<u64, KqEntry>,
+    /// ADR-92: table-wide, never reset; every kq set and clear takes the
+    /// next value.
+    kq_seq: u64,
     /// Node side: per inode, the sequence number of its latest discard
     /// error event ([`LockTables::note_discard`]); absent: none since the
     /// last [`LockTables::forget_errors`].
@@ -1471,6 +1476,17 @@ pub enum EndHeld {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunderMark(pub u64);
 
+/// ADR-92: an inode whose kernel pages may hold bytes no grant covers
+/// (quarantine): late page writebacks are refused until a delivered
+/// whole-file invalidation clears it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KqEntry {
+    /// `kq_seq` of the latest set.
+    gen: u64,
+    /// Write handles of the predecessor process (handover) not yet released.
+    handover_writers: u32,
+}
+
 const RELEASED_KEPT: usize = 512;
 
 /// Past this many ended grants the oldest go (an end forgotten early only
@@ -1578,6 +1594,22 @@ impl Inner {
     /// dirty on it must not be published.
     fn taint(&mut self, ino: u64) {
         self.taint.insert(ino);
+        self.kq_set(ino);
+    }
+
+    /// ADR-92: quarantine `ino` (late page writebacks are refused). Every
+    /// set takes the next `kq_seq`.
+    fn kq_set(&mut self, ino: u64) {
+        self.kq_seq += 1;
+        let gen = self.kq_seq;
+        self.kq
+            .entry(ino)
+            .and_modify(|e| e.gen = gen)
+            .or_insert(KqEntry {
+                gen,
+                handover_writers: 0,
+            });
+        self.stats.kq_set += 1;
     }
 
     /// `ino`'s local locks are under no honoured grant: fence their
@@ -1627,6 +1659,13 @@ impl Inner {
                 self.stats.owners_fenced += 1;
             }
         }
+    }
+
+    /// Whether a local lock on `ino` belongs to a fenced owner.
+    fn captured_on(&self, ino: u64) -> bool {
+        self.local
+            .get(&ino)
+            .is_some_and(|v| v.iter().any(|l| self.fenced_owners.contains_key(&l.owner)))
     }
 
     /// Capture the owners of every inode that is fenced at `now` — except
@@ -2573,7 +2612,7 @@ impl LockTables {
             Ordering::Relaxed,
         );
         self.tracked
-            .store(g.held.len() + g.taint.len(), Ordering::Relaxed);
+            .store(g.held.len() + g.taint.len() + g.kq.len(), Ordering::Relaxed);
         self.lapsing_n.store(
             g.held.values().filter(|h| h.lapsing.is_some()).count(),
             Ordering::Relaxed,
@@ -4807,7 +4846,7 @@ impl LockTables {
     /// [`EndHeld::Relaunder`] (up to [`LOCK_FLUSH_ATTEMPTS`] times, then it
     /// ends with the inode quarantined).
     pub fn end_release(&self, ino: u64, id: GrantId) -> EndHeld {
-        self.end_held(ino, id, true, false)
+        self.end_held(ino, id, true, false, false)
     }
 
     /// As [`Self::end_release`], for a grant this node gives up *without*
@@ -4818,7 +4857,7 @@ impl LockTables {
     /// last: that vouches nothing ran under the grant's successor here,
     /// and the owner will outwait this one, not see a release.
     pub fn drop_unreleased(&self, ino: u64, id: GrantId) -> EndHeld {
-        self.end_held(ino, id, false, false)
+        self.end_held(ino, id, false, false, false)
     }
 
     /// [`Self::end_release`] (`released`) or [`Self::drop_unreleased`] for a
@@ -4828,28 +4867,42 @@ impl LockTables {
     /// lapse leaves it ([`Self::drop_held`]): the next publication point
     /// discards it rather than publish it after the next holder's writes.
     pub fn end_unflushed(&self, ino: u64, id: GrantId, released: bool) -> EndHeld {
-        self.end_held(ino, id, released, true)
+        self.end_held(ino, id, released, true, false)
     }
 
     /// ADR-92: a release whose flush published (under the grant) but whose
     /// kernel launder was never delivered: the grant ends, the inode is
     /// quarantined, nothing is tainted (the data was published).
     pub fn end_release_kq(&self, ino: u64, id: GrantId) -> EndHeld {
-        self.end_held(ino, id, true, false)
+        self.end_held(ino, id, true, false, true)
     }
 
     /// ADR-92 (two-phase launder, step 1): the release is about to launder
     /// the kernel's pages of `ino`. `None` when `id` is not held or a local
-    /// lock is on `ino`; else the turn count the launder starts at.
+    /// lock is on `ino` (the release cannot proceed); else the turn count the
+    /// launder starts at, with any earlier confirmation cleared.
     pub fn mark_launder(&self, ino: u64, id: GrantId) -> Option<LaunderMark> {
-        let _ = (ino, id);
-        None
+        let mut g = self.lock();
+        if g.local.get(&ino).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let h = g.held.get_mut(&ino).filter(|h| h.id == id)?;
+        h.laundered = None;
+        Some(LaunderMark(h.turns))
     }
 
     /// ADR-92 (step 2): the launder was delivered (or nothing could be
-    /// dirty): recorded while `id` is held and no turn began since the mark.
+    /// dirty). Recorded only while `id` is still held and no turn began
+    /// since the mark.
     pub fn confirm_launder(&self, ino: u64, id: GrantId, mark: LaunderMark) {
-        let _ = (ino, id, mark);
+        let mut g = self.lock();
+        if let Some(h) = g
+            .held
+            .get_mut(&ino)
+            .filter(|h| h.id == id && h.turns == mark.0)
+        {
+            h.laundered = Some(mark.0);
+        }
     }
 
     /// Tests: a local turn began on `ino` under its grant, as a local lock
@@ -4873,7 +4926,14 @@ impl LockTables {
         self.end_release(ino, id)
     }
 
-    fn end_held(&self, ino: u64, id: GrantId, released: bool, unflushed: bool) -> EndHeld {
+    fn end_held(
+        &self,
+        ino: u64,
+        id: GrantId,
+        released: bool,
+        unflushed: bool,
+        kq: bool,
+    ) -> EndHeld {
         let mut g = self.lock();
         let pinned = g.local.get(&ino).is_some_and(|v| !v.is_empty());
         match g.held.get_mut(&ino) {
@@ -4882,10 +4942,29 @@ impl LockTables {
                     h.releasing = false;
                     return EndHeld::Stays;
                 }
+                let laundered = h.laundered == Some(h.turns);
+                let mut quarantine = kq;
+                if !laundered && !unflushed && !kq {
+                    if released && h.relaunders < LOCK_FLUSH_ATTEMPTS {
+                        h.releasing = false;
+                        h.relaunders += 1;
+                        g.stats.release_relaunders += 1;
+                        return EndHeld::Relaunder;
+                    }
+                    // A doubted release, or the relaunder cap: the end
+                    // stands, the kernel's pages are not covered.
+                    quarantine = true;
+                }
                 g.held.remove(&ino);
                 g.tombstone(id);
                 if unflushed {
                     g.taint(ino);
+                }
+                if quarantine {
+                    g.kq_set(ino);
+                }
+                if kq {
+                    g.stats.release_unlaundered += 1;
                 }
                 if released {
                     g.released_last.insert(ino, id);
@@ -6157,7 +6236,7 @@ impl LockTables {
         if lapsed.is_some()
             || fenced
             || tainted
-            || g.held.len() + g.taint.len() != self.tracked.load(Ordering::Relaxed)
+            || g.held.len() + g.taint.len() + g.kq.len() != self.tracked.load(Ordering::Relaxed)
         {
             self.track(&g);
         }
@@ -6225,44 +6304,81 @@ impl LockTables {
     /// The quarantine's sequence number: bumped by every set and every clear,
     /// never reset.
     pub fn kq_seq(&self) -> u64 {
-        0
+        self.lock().kq_seq
     }
 
     /// Whether `ino` is quarantined.
     pub fn kq_has(&self, ino: u64) -> bool {
-        let _ = ino;
-        false
+        if self.tracked.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.lock().kq.contains_key(&ino)
     }
 
-    /// Every quarantined inode that can be cleared now.
+    /// Every quarantined inode (the clear job's work list), with whether it
+    /// can be cleared now: no fenced owner holds a local lock on it and no
+    /// pre-handover writer is left.
     pub fn kq_clearable(&self) -> Vec<u64> {
-        Vec::new()
+        if self.tracked.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let g = self.lock();
+        g.kq.iter()
+            .filter(|(ino, e)| e.handover_writers == 0 && !g.captured_on(**ino))
+            .map(|(ino, _)| *ino)
+            .collect()
     }
 
     /// Whether a fenced owner holds a local lock on `ino`.
     pub fn captured_on(&self, ino: u64) -> bool {
-        let _ = ino;
-        false
+        self.lock().captured_on(ino)
     }
 
     /// Clear `ino`'s quarantine after a delivered whole-file invalidation
-    /// that began at `seq_at_start`.
+    /// that began at `seq_at_start` ([`Self::kq_seq`]): only if no set on
+    /// `ino` came since and no pre-handover writer is left. Bumps the
+    /// sequence, so a writeback in flight sees the change.
     pub fn kq_clear(&self, ino: u64, seq_at_start: u64) -> bool {
-        let _ = (ino, seq_at_start);
-        false
+        let mut g = self.lock();
+        let Some(e) = g.kq.get(&ino).copied() else {
+            return false;
+        };
+        if e.gen > seq_at_start || e.handover_writers != 0 {
+            return false;
+        }
+        g.kq.remove(&ino);
+        g.kq_seq += 1;
+        g.stats.kq_cleared += 1;
+        self.track(&g);
+        true
     }
 
     /// ADR-92 (handover): `ino` had `writers` write handles in the
     /// predecessor process; quarantined until each is released.
     pub fn kq_seed_handover(&self, ino: u64, writers: u32) {
-        let _ = (ino, writers);
+        if writers == 0 {
+            return;
+        }
+        let mut g = self.lock();
+        g.kq_set(ino);
+        if let Some(e) = g.kq.get_mut(&ino) {
+            e.handover_writers = e.handover_writers.saturating_add(writers);
+        }
+        self.track(&g);
     }
 
     /// A pre-handover write handle of `ino` was released. `true` when the
-    /// last one is gone.
+    /// last one is gone and the quarantine may now be cleared.
     pub fn handover_writer_gone(&self, ino: u64) -> bool {
-        let _ = ino;
-        false
+        let mut g = self.lock();
+        let Some(e) = g.kq.get_mut(&ino) else {
+            return false;
+        };
+        if e.handover_writers == 0 {
+            return false;
+        }
+        e.handover_writers -= 1;
+        e.handover_writers == 0
     }
 
     // ------------------------------------------------------ node: local locks
@@ -6473,6 +6589,7 @@ impl LockTables {
         if let Some(h) = g.held.get_mut(&ino) {
             h.first_use = false;
             h.idle_since = None;
+            h.turns += 1;
         }
         let was_empty = g.local.get(&ino).is_none_or(|v| v.is_empty());
         let v = g.local.entry(ino).or_default();

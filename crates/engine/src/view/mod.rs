@@ -434,6 +434,11 @@ pub struct View {
     /// reads the chunk file and would never see what such a handle writes
     /// (`passthrough.rs`'s module doc).
     writers: Mutex<HashMap<Ino, u32>>,
+    /// ADR-92: write handles a predecessor process opened (a handover's
+    /// handle table), by handle: their inode's quarantine lasts until every
+    /// one is released (their mappings may still be dirtied by processes
+    /// whose lock use this process never saw).
+    pre_handover_writers: Mutex<std::collections::BTreeMap<u64, Ino>>,
     /// Tests: run by a page writeback right after the quarantine check
     /// (ADR-92 (a)) and before it stages, to open the window (b) closes.
     #[cfg(test)]
@@ -582,6 +587,7 @@ impl View {
             handles: durable::Handles::default(),
             passthrough: Mutex::new(HashMap::new()),
             writers: Mutex::new(HashMap::new()),
+            pre_handover_writers: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(test)]
             writeback_window: Mutex::new(None),
             passthrough_on: std::sync::atomic::AtomicBool::new(deps.caps.passthrough),

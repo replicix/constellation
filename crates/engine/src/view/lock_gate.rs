@@ -697,6 +697,58 @@ impl View {
         }
     }
 
+    /// ADR-92 (a): a page writeback of `ino` (before anything is staged).
+    /// `Ok(seq)`: not quarantined, `seq` the quarantine's sequence number now;
+    /// `Err(EIO)`: quarantined — the bytes may have been dirtied after the
+    /// grant that covered them ended, so nothing is staged, and the kernel
+    /// keeps its page (clean, with these bytes) until a delivered
+    /// invalidation clears the quarantine. Every description open on the
+    /// file reports `EIO` at its next close or `fsync`.
+    pub(super) fn writeback_quarantine(
+        &self,
+        l: &Arc<crate::locks::ClusterLocks>,
+        ino: Ino,
+    ) -> Result<u64, Code> {
+        let locks = l.meta.locks();
+        let seq = locks.kq_seq();
+        if !locks.kq_has(ino) {
+            return Ok(seq);
+        }
+        let holder = locks.held(ino).is_some();
+        locks.with_stats(|s| {
+            s.writeback_refused += 1;
+            s.kq_holder_refusals += u64::from(holder);
+        });
+        l.note_discard(ino);
+        Err(Code::Io)
+    }
+
+    /// ADR-92 (b): after the writeback was staged — a quarantine set or
+    /// cleared since (a) (any change: conservative) discards the file's
+    /// staged writes with it and refuses.
+    pub(super) fn writeback_quarantine_after(
+        &self,
+        l: &Arc<crate::locks::ClusterLocks>,
+        ino: Ino,
+        seq0: u64,
+    ) -> Result<(), Code> {
+        let locks = l.meta.locks();
+        if !locks.kq_has(ino) && locks.kq_seq() == seq0 {
+            return Ok(());
+        }
+        // (Whether anything was staged does not matter: the writeback itself
+        // was refused.)
+        let _staged = self.discard_lock_writes(ino);
+        let holder = locks.held(ino).is_some();
+        locks.with_stats(|s| {
+            s.writeback_refused += 1;
+            s.kq_race_discards += 1;
+            s.kq_holder_refusals += u64::from(holder);
+        });
+        l.note_discard(ino);
+        Err(Code::Io)
+    }
+
     /// Plan 30 §M14: drop `ino`'s unpublished writes (staged bytes, sealed
     /// chunks and their pending-upload claims) and the kernel's pages of
     /// the file, which hold the same bytes. `true` if there were any.
@@ -767,10 +819,18 @@ impl crate::locks::LockFlush for View {
             .cluster_locks()
             .filter(|l| l.meta.locks().held(ino).is_some_and(|h| h.id == grant))
             .map(|l| l.publishing(grant));
+        // ADR-92: before anything is published, the kernel's dirty pages of
+        // the file (a shared writable mapping's, written back later than the
+        // unlock that ended the holder's stores) are written back through
+        // the daemon *while this node still holds the grant*: they are
+        // stamped with it and join the session this flush publishes. Marked
+        // first, so a local lock taken meanwhile is seen at the end.
+        let kernel = self.launder_for_release(ino, grant);
         // The release's flush publishes only what its grant still covers:
         // one that lapsed meanwhile (a partition, a stalled node) has
         // been outwaited by its owner, who may have granted the file
-        // since — its data is discarded (reported at the next close).
+        // since — its data is discarded (reported at the next close). The
+        // pages laundered above go with the rest.
         if let Some(l) = self.cluster_locks() {
             if matches!(
                 self.lock_take_discard(l, ino, false, &mut Waiter::cancel(None)),
@@ -787,6 +847,41 @@ impl crate::locks::LockFlush for View {
         if let Err(code) = r {
             tracing::warn!(target: "constellation::locks", ino, %code, "flush before a lock release failed");
         }
-        crate::locks::LockFlushOutcome::clean(r.is_ok())
+        crate::locks::LockFlushOutcome {
+            ok: r.is_ok(),
+            kernel,
+        }
+    }
+}
+
+impl View {
+    /// ADR-92 steps 1 and 2 of a release: mark, launder (`Release`), confirm
+    /// when delivered. `Unlaundered` when it was not: the flush still
+    /// publishes what the kernel already wrote back under the grant (a
+    /// failure of the kernel's delivery never discards a held grant's data),
+    /// and the release goes on to quarantine the file.
+    fn launder_for_release(
+        &self,
+        ino: Ino,
+        grant: constellation_meta::locks::GrantId,
+    ) -> constellation_authority::KernelState {
+        use constellation_authority::KernelState;
+        let Some(l) = self.cluster_locks() else {
+            return KernelState::Clean;
+        };
+        // No mark: the grant is not held, or a local lock is on the file:
+        // the release cannot end now (the core's `end_release` stays), and
+        // a lock that goes before it does is seen as a turn.
+        let Some(mark) = l.meta.locks().mark_launder(ino, grant) else {
+            return KernelState::Clean;
+        };
+        let _phase = l.kq.launder_phase(ino);
+        match l.launder(ino, constellation_vfs::LaunderPurpose::Release) {
+            constellation_vfs::Laundered::Clean | constellation_vfs::Laundered::Delivered => {
+                l.meta.locks().confirm_launder(ino, grant, mark);
+                KernelState::Clean
+            }
+            constellation_vfs::Laundered::NotDelivered => KernelState::Unlaundered,
+        }
     }
 }

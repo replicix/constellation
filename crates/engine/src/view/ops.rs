@@ -1527,7 +1527,14 @@ impl Vfs for View {
         let _w = self.watch.enter("write", ino);
         admit!(self, cx, r, _admitted);
         let ino = enter!(self, ino, r);
-        let _inflight = self.inflight.enter(&[ino]);
+        // ADR-92: a page's writeback (a shared writable mapping's) answers
+        // a lock release's kernel launder: its end is that launder's
+        // progress.
+        let _inflight = if cx.page_writeback {
+            self.inflight.enter_page_writeback(ino)
+        } else {
+            self.inflight.enter(&[ino])
+        };
         // Plan 42 K1's fault point: a slow server (race 1's window).
         if let Some(delay) = crate::fault::view_write_delay() {
             std::thread::sleep(delay);
@@ -1536,13 +1543,41 @@ impl Vfs for View {
             r.done(self.ino_err(ino, Code::ReadOnly));
             return;
         }
+        // ADR-92 (a): a page writeback of a quarantined file is refused
+        // before anything is staged; the sequence read here shows (b) a
+        // quarantine set or cleared meanwhile.
+        let writeback_locks = self.cluster_locks().filter(|_| cx.page_writeback).cloned();
+        let kq_seq0 = match &writeback_locks {
+            Some(l) => match self.writeback_quarantine(l, ino) {
+                Ok(s0) => Some(s0),
+                Err(code) => {
+                    r.done(self.ino_err(ino, code));
+                    return;
+                }
+            },
+            None => None,
+        };
+        #[cfg(test)]
+        if cx.page_writeback {
+            if let Some(hook) = self.writeback_window.lock().unwrap().as_ref() {
+                hook();
+            }
+        }
         // `ViewQos::max_staging_bytes`: wait for this view's own flushes.
-        if let Err(code) = self
-            .admission
-            .admit_staging(cx, data.as_slice().len() as u64)
-        {
-            r.done(self.ino_err(ino, code));
-            return;
+        // Not for a writeback answering a release's launder of the file:
+        // the bytes are already in the kernel's RAM, and what frees their
+        // staging (the release's own flush) runs after the launder.
+        let exempt = writeback_locks
+            .as_ref()
+            .is_some_and(|l| l.kq.in_launder_phase(ino));
+        if !exempt {
+            if let Err(code) = self
+                .admission
+                .admit_staging(cx, data.as_slice().len() as u64)
+            {
+                r.done(self.ino_err(ino, code));
+                return;
+            }
         }
         let fenced = self.lock_fenced(ino, &mut waiter!(cx, r));
         if let Err(code) = fenced {
@@ -1554,7 +1589,18 @@ impl Vfs for View {
             r.done(self.ino_err(ino, code));
             return;
         }
-        let n = match self.do_write(ino, off, data.as_slice()) {
+        let done = self.do_write(ino, off, data.as_slice());
+        // ADR-92 (b): the quarantine changed while the bytes were staged.
+        // Staged data merges per file, so the file's other staged writes go
+        // with them (counted); a quarantine set after this point taints the
+        // staged bytes itself.
+        if let (Ok(_), Some(l), Some(s0)) = (&done, &writeback_locks, kq_seq0) {
+            if let Err(code) = self.writeback_quarantine_after(l, ino, s0) {
+                r.done(self.ino_err(ino, code));
+                return;
+            }
+        }
+        let n = match done {
             Ok(n) if flags.contains(OpenFlags::SYNC) => n,
             Ok(n) => return r.done(Ok(n)),
             Err(e) => return r.done(self.ino_err(ino, e)),
@@ -1855,6 +1901,14 @@ impl Vfs for View {
         // which handle closed, so what is dropped is whatever the inode
         // holds beyond the handles still open on it.
         self.note_writer_release(ino, flags);
+        // ADR-92: a write handle of the predecessor process, or the last
+        // write handle of a quarantined file: the quarantine may clear.
+        if passthrough::writes(flags) {
+            self.note_pre_handover_release(ino, fh);
+            if let Some(l) = locks {
+                l.kq_kick(ino);
+            }
+        }
         self.drop_passthrough(ino, still_open);
         if last {
             self.forget_discard_errors(ino);

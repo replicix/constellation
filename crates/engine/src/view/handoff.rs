@@ -224,6 +224,7 @@ impl View {
                 *writers.entry(*ino).or_insert(0) += n;
             }
         }
+        self.import_pre_handover_writers(&snapshot.handles);
         self.import_passthrough(&snapshot.passthrough);
         self.import_listing(&snapshot.listing);
         // Referenced since before this process, maybe claimed by its hold
@@ -244,10 +245,40 @@ impl View {
         registry.next = registry.next.max(snapshot.synthetic_next);
     }
 
+    /// ADR-92 (handover): a write handle opened by the predecessor process
+    /// may have a shared writable mapping whose dirty pages were stored by a
+    /// process that took its lock there, in a lifetime this process never
+    /// saw: under `--locks cluster` every inode with such a handle starts
+    /// quarantined (its page writebacks are refused) until each of those
+    /// handles is released and a delivered whole-file invalidation follows.
+    /// Narrowing it is deferred (Q-KBUF-HANDOVER-NARROW).
+    fn import_pre_handover_writers(&self, handles: &[(u64, OpenHandle)]) {
+        let Some(l) = self.cluster_locks() else {
+            return;
+        };
+        let mut per_ino: std::collections::BTreeMap<Ino, u32> = std::collections::BTreeMap::new();
+        let mut set = self.pre_handover_writers.lock().unwrap();
+        for (fh, h) in handles.iter().filter(|(_, h)| h.write) {
+            set.insert(*fh, h.ino);
+            *per_ino.entry(h.ino).or_insert(0) += 1;
+        }
+        drop(set);
+        for (ino, n) in per_ino {
+            l.meta.locks().kq_seed_handover(ino, n);
+        }
+    }
+
     /// ADR-92: `fh`, a write handle, was released: when it was one of the
     /// predecessor's, its inode's quarantine may clear once it was the last.
     pub(super) fn note_pre_handover_release(&self, ino: Ino, fh: constellation_vfs::Fh) {
-        let _ = (ino, fh);
+        let removed = self.pre_handover_writers.lock().unwrap().remove(&fh.0);
+        if removed.is_none() {
+            return;
+        }
+        if let Some(l) = self.cluster_locks() {
+            l.meta.locks().handover_writer_gone(ino);
+            l.kq_kick(ino);
+        }
     }
 
     /// Why this view's state cannot be handed over right now (empty: it

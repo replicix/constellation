@@ -244,6 +244,9 @@ enum Msg {
     /// Plan 30 §M14: a batch someone waits for (`true` once sent, `false`
     /// when dropped).
     Waited(Vec<Inval>, mpsc::Sender<bool>),
+    /// ADR-92: write back and drop every page of one inode, answering what
+    /// the views' frontends reached. Never merged with another message.
+    Launder(Ino, LaunderPurpose, mpsc::Sender<Laundered>),
 }
 
 impl Msg {
@@ -251,7 +254,7 @@ impl Msg {
     fn batch(&self) -> Option<&[Inval]> {
         match self {
             Msg::Batch(b) | Msg::BatchExcept(_, b) | Msg::Waited(b, _) => Some(b),
-            Msg::Register { .. } | Msg::Unregister(_) => None,
+            Msg::Register { .. } | Msg::Unregister(_) | Msg::Launder(..) => None,
         }
     }
 }
@@ -321,9 +324,24 @@ struct Shared {
     closed: AtomicBool,
     stats: Stats,
     defer_max: Duration,
+    /// ADR-92: page writebacks answered per inode, kept only while a
+    /// launder waits on the inode (the waiter's progress signal).
+    progress: Mutex<HashMap<Ino, (u32, u64)>>,
+    /// Inodes in [`Self::progress`]: the writeback path's fast check.
+    watching: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
+    /// A page writeback of `ino` was answered.
+    fn writeback_answered(&self, ino: Ino) {
+        if self.watching.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(e) = self.progress.lock().unwrap().get_mut(&ino) {
+            e.1 += 1;
+        }
+    }
+
     fn push(&self, msg: Msg) {
         let mut st = self.state.lock().unwrap();
         if let Some(batch) = msg.batch() {
@@ -408,6 +426,8 @@ impl KernelInvalidator {
             closed: AtomicBool::new(false),
             stats: Stats::default(),
             defer_max,
+            progress: Mutex::new(HashMap::new()),
+            watching: std::sync::atomic::AtomicUsize::new(0),
         });
         {
             let shared = shared.clone();
@@ -556,21 +576,57 @@ impl InodeInvalidator {
     }
 
     /// ADR-92: write back and drop every page of `ino` in every view, and
-    /// wait for the answer.
+    /// wait for the answer. The result is the worst over the views; with no
+    /// view registered nothing in a kernel holds pages ([`Laundered::
+    /// Delivered`]). Never called from a FUSE worker or the invalidation
+    /// thread (the walk waits for workers to answer the pages' writebacks).
+    ///
+    /// The wait is progress-based: while the kernel writes pages back
+    /// through the daemon ([`InFlight::enter_page_writeback`] counts their
+    /// answers) or an op of `ino` is in flight, it goes on; it gives up
+    /// ([`Laundered::NotDelivered`]; the notification stays queued or in the
+    /// kernel) after [`crate::locks::INVAL_WAIT`] with neither. The walk is
+    /// finite (one launder per folio), so the wait is bounded by the file's
+    /// size.
     pub fn launder_and_wait(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
-        let _ = (ino, purpose);
-        Laundered::Clean
+        let (done, wait) = mpsc::channel();
+        let watch = ProgressWatch::new(&self.shared, ino);
+        self.shared.push(Msg::Launder(ino, purpose, done));
+        let mut seen = watch.value();
+        loop {
+            match wait.recv_timeout(crate::locks::INVAL_WAIT) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Laundered::NotDelivered,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // A thread that is gone (a sink panicked) answers nothing.
+                    if self.shared.closed.load(Ordering::SeqCst) {
+                        return Laundered::NotDelivered;
+                    }
+                    let now = watch.value();
+                    if now != seen {
+                        seen = now;
+                        continue;
+                    }
+                    if self.shared.inflight_of(ino) > 0 {
+                        continue;
+                    }
+                    return Laundered::NotDelivered;
+                }
+            }
+        }
     }
 
-    /// [`Self::launder_and_wait`] bounded by `bound` in all.
+    /// [`Self::launder_and_wait`] bounded by `bound` in all (the lock
+    /// grant's, which never waits longer than its invalidation did).
     pub fn launder_and_wait_for(
         &self,
         ino: Ino,
         purpose: LaunderPurpose,
         bound: Duration,
     ) -> Laundered {
-        let _ = (ino, purpose, bound);
-        Laundered::Clean
+        let (done, wait) = mpsc::channel();
+        self.shared.push(Msg::Launder(ino, purpose, done));
+        wait.recv_timeout(bound).unwrap_or(Laundered::NotDelivered)
     }
 
     /// `true` once sent; `false` on timeout, or when it was dropped for a
@@ -580,6 +636,44 @@ impl InodeInvalidator {
         self.shared
             .push(Msg::Waited(vec![Inval::Inode { ino, data: true }], done));
         matches!(wait.recv_timeout(timeout), Ok(true))
+    }
+}
+
+/// A launder waiter's registration in [`Shared::progress`].
+struct ProgressWatch<'a> {
+    shared: &'a Shared,
+    ino: Ino,
+}
+
+impl<'a> ProgressWatch<'a> {
+    fn new(shared: &'a Shared, ino: Ino) -> Self {
+        let mut m = shared.progress.lock().unwrap();
+        let e = m.entry(ino).or_insert((0, 0));
+        e.0 += 1;
+        shared.watching.store(m.len(), Ordering::Relaxed);
+        Self { shared, ino }
+    }
+
+    fn value(&self) -> u64 {
+        self.shared
+            .progress
+            .lock()
+            .unwrap()
+            .get(&self.ino)
+            .map_or(0, |e| e.1)
+    }
+}
+
+impl Drop for ProgressWatch<'_> {
+    fn drop(&mut self) {
+        let mut m = self.shared.progress.lock().unwrap();
+        if let Some(e) = m.get_mut(&self.ino) {
+            e.0 -= 1;
+            if e.0 == 0 {
+                m.remove(&self.ino);
+            }
+        }
+        self.shared.watching.store(m.len(), Ordering::Relaxed);
     }
 }
 
@@ -614,13 +708,16 @@ impl InFlight {
             shared: self.0.clone(),
             inos: held,
             n,
+            answers_writeback: false,
         }
     }
 
     /// [`Self::enter`] for a page writeback of `ino` (a `FUSE_WRITE_CACHE`
     /// write): its answer is also a launder waiter's progress.
     pub fn enter_page_writeback(&self, ino: Ino) -> InFlightGuard {
-        self.enter(&[ino])
+        let mut guard = self.enter(&[ino]);
+        guard.answers_writeback = true;
+        guard
     }
 
     #[cfg(test)]
@@ -684,6 +781,8 @@ pub struct InFlightGuard {
     shared: Option<Arc<Shared>>,
     inos: [Ino; 2],
     n: usize,
+    /// A page writeback: counted as a launder's progress when it ends.
+    answers_writeback: bool,
 }
 
 impl Drop for InFlightGuard {
@@ -691,6 +790,9 @@ impl Drop for InFlightGuard {
         let Some(shared) = &self.shared else {
             return;
         };
+        if self.answers_writeback {
+            shared.writeback_answered(self.inos[0]);
+        }
         let mut st = shared.state.lock().unwrap();
         let mut idle = false;
         for ino in &self.inos[..self.n] {
@@ -880,6 +982,37 @@ fn merge(
     }
 }
 
+/// A launder not sent yet: since when, and who waits.
+struct PendingLaunder {
+    ino: Ino,
+    purpose: LaunderPurpose,
+    since: Instant,
+    done: mpsc::Sender<Laundered>,
+}
+
+/// ADR-92: the answer over the views: the worst of what each frontend
+/// reached; no view that can see `ino` means no kernel holds its pages.
+fn launder_views(views: &[ViewSink], ino: Ino, purpose: LaunderPurpose) -> Laundered {
+    let mut worst = Laundered::Clean;
+    let mut any = false;
+    for view in views {
+        let Some(in_view) = in_view(ino, view.view_root) else {
+            continue;
+        };
+        any = true;
+        match view.sink.launder(in_view, purpose) {
+            Laundered::NotDelivered => return Laundered::NotDelivered,
+            Laundered::Delivered => worst = Laundered::Delivered,
+            Laundered::Clean => {}
+        }
+    }
+    if any {
+        worst
+    } else {
+        Laundered::Delivered
+    }
+}
+
 /// Marks the node's invalidation thread gone, however it ends (a sink
 /// that panics included), and wakes what waits for it to go idle.
 struct ThreadExit(Arc<Shared>);
@@ -900,6 +1033,9 @@ fn run(shared: Arc<Shared>) {
     let mut pending: BTreeMap<Inval, Pending> = BTreeMap::new();
     let mut to_send: Vec<Inval> = Vec::new();
     let mut to_drop: Vec<Inval> = Vec::new();
+    let mut launders: Vec<PendingLaunder> = Vec::new();
+    let mut to_launder: Vec<PendingLaunder> = Vec::new();
+    let mut launders_dropped: Vec<PendingLaunder> = Vec::new();
     let mut last_drop_warn: Option<Instant> = None;
     let mut drops_unlogged: u64 = 0;
     loop {
@@ -933,6 +1069,12 @@ fn run(shared: Arc<Shared>) {
                         Msg::Waited(batch, done) => {
                             merge(&mut st, &mut pending, batch, now, Some(done), None)
                         }
+                        Msg::Launder(ino, purpose, done) => launders.push(PendingLaunder {
+                            ino,
+                            purpose,
+                            since: now,
+                            done,
+                        }),
                     }
                 }
                 to_send.clear();
@@ -953,10 +1095,27 @@ fn run(shared: Arc<Shared>) {
                         next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
                     }
                 }
-                if !to_send.is_empty() || !to_drop.is_empty() {
+                for l in std::mem::take(&mut launders) {
+                    let busy = st.inflight.get(&l.ino).is_some_and(|c| *c > 0);
+                    if !busy {
+                        to_launder.push(l);
+                    } else if now.duration_since(l.since) >= shared.defer_max {
+                        launders_dropped.push(l);
+                    } else {
+                        st.gated = true;
+                        let deadline = l.since + shared.defer_max;
+                        next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
+                        launders.push(l);
+                    }
+                }
+                if !to_send.is_empty()
+                    || !to_drop.is_empty()
+                    || !to_launder.is_empty()
+                    || !launders_dropped.is_empty()
+                {
                     break;
                 }
-                if pending.is_empty() && !st.idle {
+                if pending.is_empty() && launders.is_empty() && !st.idle {
                     st.idle = true;
                     shared.idle.notify_all();
                 }
@@ -994,6 +1153,36 @@ fn run(shared: Arc<Shared>) {
                 let _ = w.send(true);
             }
         }
+        for l in to_launder.drain(..) {
+            // Checked again right before the write, as above: one gone busy
+            // meanwhile waits for the next decision.
+            if shared.inflight_of(l.ino) > 0 {
+                launders.push(l);
+                continue;
+            }
+            let what = Inval::Inode {
+                ino: l.ino,
+                data: true,
+            };
+            *shared.busy.lock().unwrap() = Some((Instant::now(), what));
+            let answer = launder_views(&views, l.ino, l.purpose);
+            *shared.busy.lock().unwrap() = None;
+            shared.stats.sent.fetch_add(1, Ordering::Relaxed);
+            let _ = l.done.send(answer);
+        }
+        for l in launders_dropped.drain(..) {
+            shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            // The frontend learns its pages were not dropped (S2).
+            undelivered(
+                &views,
+                &Inval::Inode {
+                    ino: l.ino,
+                    data: true,
+                },
+                None,
+            );
+            let _ = l.done.send(Laundered::NotDelivered);
+        }
         for inval in to_drop.drain(..) {
             let Some(p) = pending.remove(&inval) else {
                 continue;
@@ -1028,7 +1217,7 @@ fn run(shared: Arc<Shared>) {
                 let _ = w.send(false);
             }
         }
-        if !pending.is_empty() {
+        if !pending.is_empty() || !launders.is_empty() {
             shared.stats.deferred.fetch_add(1, Ordering::Relaxed);
         }
     }

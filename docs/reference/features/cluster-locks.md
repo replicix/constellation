@@ -932,9 +932,28 @@ written under it. So the check also happens where the write is recorded
   the commit was on its way, the commit is refused where it lands. Data
   whose grant is no longer held is discarded (`EIO` at the next close or
   `fsync`), as is the data of a grant released after its flush failed
-  every attempt. Not covered: a store through a shared writable `mmap`
-  reaches the node only when the kernel writes its page back, possibly
-  after the unlock and the grant's end, and carries no lock claim
+  every attempt. A store through a shared writable `mmap` reaches the node
+  only when the kernel writes its page back, possibly after the unlock:
+  a release of the file's grant writes the kernel's dirty pages of the file
+  back **under the grant** (a whole-file invalidation, which also drops the
+  file's clean pages) before it publishes; when the grant ends any other
+  way (a lapse, a loss, a release whose flush failed or was left in doubt)
+  the file is **quarantined** and the page writebacks that follow are
+  refused with `EIO` (`msync`, the close, `munmap` or the next `fsync`
+  report it) until a delivered whole-file invalidation clears it: after the
+  last fenced owner's lock on the file is gone, the last write handle is
+  released, and (after a daemon restart that handed its mounts over) the
+  handles that were open before it are released. A node granted the file
+  meanwhile has its own mapping writebacks refused too, for as long as the
+  quarantine stands (counted `kq_holder_refusals`). `--locks cluster`
+  needs the kernel invalidation: a mount with
+  `CONSTELLATION_KERNEL_INVALIDATE=0` is refused
+  ([ADR-92](../../explanation/DECISIONS.md#adr-92-a-page-dirtied-under-a-grant-is-published-under-it-or-never)).
+  A store by a process holding no lock on the file, after its page was
+  written back at the release, is the accepted non-holder case.
+  Counters in `status.locks`: `kernel_launders`, `kernel_launder_failed`,
+  `kq_set`, `kq_cleared`, `writeback_refused`, `kq_holder_refusals`,
+  `kq_race_discards`, `release_relaunders`, `release_unlaundered`
   ([ADR-91](../../explanation/DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)).
 - **Check.** Whichever sequencer executes the operation checks each
   token. This includes the holder or delegate executing a forward, the
@@ -2042,8 +2061,8 @@ WAN numbers are measured separately (`lock-latency`, `bench/remote`).
   shared `mmap` are written back by the kernel's flusher threads: the
   request carries a kernel worker's pid and no lock owner, so a fenced
   owner's mmap'd writes to *other* files are published. (On the locked
-  file itself the per-file fence and the discard at publication still
-  apply.)
+  file itself the per-file fence, the quarantine and the discard at
+  publication apply.)
 - **Without `/proc`, and where it lies.** Without `/proc` (macOS,
   other platforms), the owner fence matches a request by the pid it
   carries alone: requests with the pid that took the lock are fenced,

@@ -1349,6 +1349,33 @@ mod tests {
     use super::*;
     use constellation_types::Rdev;
 
+    /// ADR-92 (K4): the kernel writes a file's dirty pages back before the
+    /// close's `FLUSH` drops its locks (`fuse_flush`), and at `munmap`, only
+    /// while the open does not say `FOPEN_NOFLUSH`: no open answer sets it.
+    #[test]
+    fn no_open_answer_sets_noflush() {
+        let answers = [
+            OpenAnswer::Plain,
+            OpenAnswer::Passthrough {
+                id: 1,
+                direct_io: false,
+            },
+            OpenAnswer::Passthrough {
+                id: 1,
+                direct_io: true,
+            },
+        ];
+        for answer in answers {
+            let (flags, _) = fopen(answer).expect("an open that is not refused");
+            for keep in [false, true] {
+                assert!(
+                    !with_keep(flags, keep).contains(FopenFlags::FOPEN_NOFLUSH),
+                    "{flags:?}"
+                );
+            }
+        }
+    }
+
     /// A write's reply dropped without an answer (fuser then answers
     /// `EIO`) gives its registration up: the pending write goes, the inode
     /// is marked S5 and its in-flight count returns to 0 — else every later

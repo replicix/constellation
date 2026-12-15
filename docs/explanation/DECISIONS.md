@@ -9877,18 +9877,15 @@ live grant, judged exactly at its owner, after the next holder's writes
   taints F, and so does a release whose flush failed every attempt
   (Q-LOCK-ENDHELD-TAINT); a release otherwise drops nothing dirty (its
   flush ran first), and an end of a core hold is no grant end.
-- **Not covered: kernel-buffered writes (Q-LOCK-KERNEL-BUFFERED, open).**
+- **Covered by [ADR-92](#adr-92-a-page-dirtied-under-a-grant-is-published-under-it-or-never): kernel-buffered writes (Q-LOCK-KERNEL-BUFFERED).**
   The mount negotiates no writeback cache, so a `write(2)` reaches the
   node before it returns, under the fence and the stamp. A store into a
   shared writable `mmap` does not: its page stays dirty in the kernel
   until `msync`, `fsync`, `munmap`, the close or the kernel's flusher
   writes it back (a `WRITE` flagged `FUSE_WRITE_CACHE`), possibly after
-  the unlock and after F's grant was released or lapsed, and nothing at a
-  release writes such pages back or drops them. The late write is then
-  stamped with whatever grant is held when it arrives (none, or the next
-  local turn's) and can be published over the next holder's writes. This
-  predates ADR-91 and is outside the stamp's reach: until it is fixed, a
-  store through a shared `mmap` carries no lock claim.
+  the unlock and after F's grant was released or lapsed. ADR-92 writes
+  such pages back under the grant at a release and quarantines the file
+  at every other end.
 - **Replays from before file tokens (M6).** The first incarnation of a node
   whose ops carry file tokens is recorded at its first start
   (`file_tokens_since`). An own tagged replay of an earlier incarnation is
@@ -9927,3 +9924,197 @@ See: `crates/meta/src/locks.rs` (`register_op`, `ino_begin`, `ino_end`,
 `flush_stamp`, `publish_inode`),
 `crates/authority/src/core/locks.rs` (`on_lock_flushed`,
 `replay_unmarked_held`).
+
+## ADR-92: A page dirtied under a grant is published under it, or never
+
+**Context**: the mount negotiates no writeback cache (`FUSE_WRITEBACK_CACHE`
+is not set at `init`), so a `write(2)` reaches the node before it returns,
+under ADR-91's fence and stamp. A store into a shared writable `mmap` does
+not: `fuse_file_mmap` links the mapping's file to the inode for writeback,
+and the page stays dirty in the kernel until `msync`, `fsync`, `munmap`, the
+close or the flusher writes it back, as a `WRITE` flagged `FUSE_WRITE_CACHE`
+carrying no lock owner and any process's pid. That can be after the holder
+unlocked and after this node released or lost the file's grant. The late
+`WRITE` was then stamped with whatever grant was held when it arrived (none,
+or the next local turn's) and published over the next holder's writes
+(Q-LOCK-KERNEL-BUFFERED, ADR-91 "Not covered").
+
+**Kernel facts** (Linux v7.0 `fs/fuse/file.c`, `inode.c`, `mm/truncate.c`):
+
+- K1: no writeback cache, so `write(2)` is synchronous; pages stay dirty only
+  through a shared writable mapping, written back as `WRITE` +
+  `FUSE_WRITE_CACHE`.
+- K2: `FUSE_NOTIFY_INVAL_INODE(ino, 0, 0)` is `invalidate_inode_pages2_range`
+  over the file: per folio it locks, unmaps (a PTE-dirty page makes the folio
+  dirty), waits for writeback, **launders** a dirty one (`fuse_launder_folio`:
+  a `WRITE_CACHE`, then `folio_wait_writeback`; the daemon's notify
+  `write(2)` blocks until the daemon answered it) and drops it. The walk is
+  serial and not a snapshot: folios ahead of it stay mapped writable and take
+  stores without a fault. A store to the folio being walked waits in
+  `page_mkwrite` on its lock and refaults a fresh folio afterwards (a
+  non-holder store after the unmap). `EBUSY` comes only from GUP or direct-I/O
+  pins.
+- K3: a `WRITE_CACHE` answered with an error ends in `mapping_set_error` (the
+  next `fsync`, `msync` or close reports `EIO`); the folio is **not** re-dirtied
+  but stays **clean and uptodate with the refused bytes** until something
+  drops it, and a later partial store writes the whole page back, refused
+  bytes included. Only a delivered whole-file invalidation clears that.
+- K4: `munmap` (`fuse_vma_close`) and a close (`fuse_flush`) write back before
+  the lock is dropped (`locks_remove_posix`), because the daemon never sets
+  `FOPEN_NOFLUSH` nor answers `FLUSH` with `ENOSYS`; an explicit `F_UNLCK`
+  writes nothing back.
+- K5: a mapping keeps its `struct file`, so no `RELEASE` while a shared mapping
+  lives: "no write handle open in this kernel" implies "no dirty page" (not "no
+  page holding refused bytes"). `MAP_PRIVATE` and read-only mappings never
+  dirty page-cache folios; a read-write passthrough open is refused, so a
+  writable mapping of a passthrough handle is impossible.
+- K6: no FUSE notification writes back without dropping: the whole-file
+  invalidation is the only lever the daemon has.
+
+**Options**: A (chosen) launder at a clean end, quarantine and refuse at every
+other end. B (rejected): `FOPEN_DIRECT_IO` for read-write opens without
+`FUSE_DIRECT_IO_ALLOW_MMAP`: safe, but read-write handles lose the page cache
+and a shared mapping of one fails (SQLite WAL `-shm`, LMDB). C (impossible):
+no folio dirty time is exported and the writeback has no owner; the only fact
+is "dirty at T means dirtied before T".
+
+**Decision**: **I-KB**: a page dirtied in the kernel while this node held gF
+on F is published only under gF's lineage (stamp and the file token), or never.
+A `WRITE_CACHE` published otherwise carries bytes dirtied after gF's end by a
+process holding no local lock on F: ADR-91's accepted non-holder case.
+
+- **Release (clean end).** `flush_for_lock`, inside ADR-91's `fixed_tag_scope`
+  and `publishing` guards, first marks the grant (`mark_launder`: `None` when a
+  local lock is on F), then runs a `Release` launder (`FrontendEvents::launder`,
+  below) with a launder phase set for F, then confirms the mark when the launder
+  was delivered or nothing could be dirty (`confirm_launder`). The laundered
+  `WRITE_CACHE`s arrive on FUSE workers while gF is held: stamped gF, joined
+  into the session the flush then publishes. Then the unchanged M14 fence
+  (`take_discard`: a lapse during the launder discards the laundered bytes with
+  the rest), flush, drain, barrier. The core's `LockFlushed` carries
+  `kernel: Clean | Unlaundered`.
+- **Two-phase mark.** `HeldGrant` counts `turns` (bumped with every local lock
+  taken under it, in the critical section of the insert), `laundered` (the
+  `turns` the launder was confirmed at) and `relaunders`. `end_held` returns
+  `Ended | Stays | Relaunder`: a release with `laundered != Some(turns)` is
+  `Relaunder` (flush and launder again, its own cap of `LOCK_FLUSH_ATTEMPTS`,
+  not a flush attempt); at the cap it ends with the inode quarantined. An end
+  without a release (`drop_unreleased`) with an unconfirmed mark ends
+  quarantined. `NotDelivered` never discards a held grant's `write(2)` data:
+  the flush still publishes it under gF, the core retries up to
+  `LOCK_FLUSH_ATTEMPTS` (the same count), and at the last attempt ends with
+  `end_release_kq` (quarantined, nothing tainted: what was published was
+  published under gF).
+- **Quarantine (kq).** Per inode, in the lock table, never evicted, counted in
+  `tracked`. Set in `taint()` (so on every taint path in the same critical
+  section: lapse, loss, `drop_held*`, the lapse found by `take_discard`, an
+  unflushed release, the fenced close), by a capped or unconfirmed end, and at
+  a handover. `take_discard` removes the taint, never kq. Every set and every
+  clear takes the next `kq_seq` (monotonic, never reset). A page writeback
+  (`OpCtx::page_writeback`, from `FUSE_WRITE_CACHE`) under `--locks cluster`
+  is refused with `EIO` while the inode is quarantined, before it stages
+  anything ((a): the other staged `write(2)` data of F survives), and again if
+  the quarantine was set or cleared meanwhile ((b): F's staged writes are
+  discarded with it; such a write is a racing writeback's or pre-end data that
+  was tainted anyway; counted `kq_race_discards`). The kernel keeps the
+  refused folio clean (K3) until the clear drops it. Every description open on
+  the file reports the `EIO` at its next close or `fsync`.
+- **Clearing.** A delivered whole-file invalidation (`Clear`: never answered
+  `Clean`), begun at `kq_seq = s`, clears only if no set came since (`kq_clear`),
+  no fenced owner still has a local lock on the file (`captured_on`: its writes
+  are fenced per inode anyway) and no pre-handover writer is left. The jobs run
+  on a pool of two threads (`KqClearer`, not a FUSE worker or the invalidation
+  thread), one per inode, with exponential backoff from `INVAL_WAIT` up to
+  eight times the invalidation hold-back bound after an undelivered one. They
+  are level-triggered: the last captured owner's unlock or close, the last write
+  handle released, the last pre-handover writer gone, and an idle thread's look
+  at the table (re-derived from it, so no kick can be lost). A lock grant on a
+  quarantined file runs the clear inline (bounded like its invalidation); the
+  plain invalidation is never used meanwhile. If it stays set (a captured
+  owner, or undelivered), the new holder's mapping writebacks get `EIO` until it
+  clears: counted `kq_holder_refusals`, accepted (Q1).
+- **The launder.** `FrontendEvents::launder(ino, purpose) -> Laundered`
+  (`Clean | Delivered | NotDelivered`; the default `NotDelivered`, the
+  fail-closed answer) runs on the invalidation thread, queued like the
+  other notifications and held back while an op on the inode is in flight; one
+  held back past the bound is `NotDelivered`. FUSE writes
+  `inval_inode(ino, 0, 0)`; `Release` with no write handle (the page-cache
+  table's count, which an inode with write handles never leaves) is `Clean` and
+  writes nothing; `ENOENT` is `Delivered` only without write handles. The
+  waiter is progress-based: it gives up only after `INVAL_WAIT` with no
+  `WRITE_CACHE` answered on the inode and nothing of it in flight; the walk is
+  finite, so the wait is bounded by the file's size. No view registered (the
+  session ended, the connection aborted) is `Delivered`: no kernel holds pages.
+  Mounting `--locks cluster` with `CONSTELLATION_KERNEL_INVALIDATE=0` is refused.
+- **Admission.** A page writeback of an inode in a release's launder phase skips
+  the view's staging wait. Staging is freed mid-session by seals (sequential
+  runs, zero chunks, and, at half of the node's staging, whole dirty chunks of
+  the session), but not for a view limit below that half, a partial tail chunk,
+  or a seal that fails with `NoSpace`: there the release would wait for the
+  staging only its own flush frees. The overrun is bounded by the file's dirty
+  kernel pages, already in RAM.
+- **Handover.** Under `--locks cluster`, every inode with write handles in the
+  predecessor's handle table starts quarantined with `handover_writers` set;
+  each release of such a handle decrements it, and the quarantine clears only
+  at zero and after a delivered invalidation. A predecessor-era lock holder's
+  later stores stay refused until its descriptors and mappings are gone.
+  Narrowing it is deferred (Q-KBUF-HANDOVER-NARROW).
+
+**Why it is sufficient.** `begin_release` needs no local lock, and a lock at
+the mark gives `None`. A holder's stores precede its unlock, which precedes the
+mark, so the pages are dirty when the walk unmaps them and are laundered under
+gF. A turn after the mark bumps `turns`: no confirmation, or a confirmation
+then `Relaunder`. A store not under a lock after the walk passed its folio is a
+non-holder store.
+
+**Proof notes (no deadlock).** The waiters on a launder are the release (a
+blocking-pool thread) and the clear jobs, never a FUSE worker or the
+invalidation thread. The walk waits on folio locks (held by in-flight reads,
+readahead and write-through `WRITE`s), writeback (`WRITE_CACHE`) and
+`i_mmap`; FUSE workers' replies release all of them. (i) The read path
+(`View::read`: `admit!`, `lock_read_gate`, `lock_owner_gate`) waits only on a
+lapsing-grant park, whose verdict comes from the core's lapse tick, never on
+`publishing`, `fixed_tag_scope`, `inode_ops` or the release thread. (ii) The
+write path of a page writeback likewise: `lock_fenced` and
+`lock_discard_tainted_for_write` park only on a lapsing verdict, and admission
+is exempt in the launder phase. (iii) `flush_for_lock` holds no `inode_ops`,
+write-shard or meta-table lock during the launder. Residual: all workers
+stuck elsewhere gives no progress, so `NotDelivered`: the data is published
+under gF, the file quarantined; the invalidation thread stays in the kernel
+until a worker answers (the module doc's window; the zombie reaper covers a
+kill).
+
+**Known corner.** A page a holder has pinned (GUP or direct I/O, e.g. an
+`O_DIRECT` read into the mapping) survives the walk as `EBUSY` and may be
+dirtied through the pin. A holder's pin dirtying under a held lock is covered
+by `turns`; one after the holder unlocked is a non-holder store.
+
+**Costs.** A release with a write handle costs one invalidation plus the dirty
+writeback, and drops the clean pages too (Q4); without one, a channel round
+trip. A `drop_unreleased` with an unconfirmed mark costs one invalidation and a
+quarantine even when nothing was mapped (Q1). A page writeback while
+quarantined gets `EIO` briefly, a new holder included. Page writes on non-lock
+paths add a relaxed load; `write(2)` and `--locks off`/`local` are unchanged (no
+grant, no quarantine, no launder).
+
+**Consequences**: a shared mapping's store made under a lock reaches the file
+under that lock's grant at a release, or the writeback answers `EIO` once the
+grant ended without its release. Counters (`status.locks`): `kernel_launders`,
+`kernel_launder_failed`, `kq_set`, `kq_cleared`, `writeback_refused`,
+`kq_holder_refusals`, `kq_race_discards`, `release_relaunders`,
+`release_unlaundered`.
+
+**Verification**: `crates/engine/src/view/kbuf_tests.rs` (K1-K18, a fake
+kernel), `crates/meta/src/locks.rs` (`kq_tests`),
+`crates/authority/src/core/tests.rs` (`adr92_*`),
+`crates/frontend-fuse/src/notify.rs` and `pagecache.rs`, the harness scenario
+`lock-mmap-late-writeback` (real kernel, two and three nodes); mutation rows in
+TESTING.md.
+
+See: `crates/vfs/src/events.rs` (`FrontendEvents::launder`),
+`crates/engine/src/kernel_inval.rs` (`launder_and_wait`),
+`crates/engine/src/locks.rs` (`KqClearer`, `ClusterLocks::launder`),
+`crates/engine/src/view/lock_gate.rs` (`launder_for_release`,
+`writeback_quarantine`), `crates/meta/src/locks.rs` (`mark_launder`,
+`end_held`, `kq_*`), `crates/authority/src/core/locks.rs` (`on_lock_flushed`),
+`crates/frontend-fuse/src/notify.rs` (`launder_outcome`).

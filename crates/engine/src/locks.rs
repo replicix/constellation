@@ -106,6 +106,11 @@ use std::time::Duration;
 /// The error an explicit `--locks cluster` gets without P2P.
 pub const NEEDS_P2P: &str = "cluster locks need P2P; use --locks local";
 
+/// ADR-92: why `--locks cluster` refuses `CONSTELLATION_KERNEL_INVALIDATE=0`.
+pub const NEEDS_KERNEL_INVAL: &str = "cluster locks need the kernel invalidation \
+(CONSTELLATION_KERNEL_INVALIDATE is off): a released lock's dirty pages are written back by \
+it; use --locks local, or leave it on";
+
 /// `--locks` (or `CONSTELLATION_LOCKS`): `Some(true)` cluster,
 /// `Some(false)` local, `None` when neither says (cluster with P2P).
 pub fn cluster_flag(flag: Option<&str>) -> Result<Option<bool>> {
@@ -1056,6 +1061,7 @@ impl ClusterLocks {
         {
             self.idle(ino);
         }
+        self.kq_kick(ino);
     }
 
     /// A close (`flush`) or a `flock` release: drop every lock of `owner`
@@ -1063,7 +1069,9 @@ impl ClusterLocks {
     /// on the file). Returns whether no local lock is left on `ino`; the
     /// caller then calls [`Self::idle`] once the file's data is flushed.
     pub fn drop_owner(&self, ino: Ino, owner: u64) -> bool {
-        self.meta.locks().local_release_owner(ino, owner, now())
+        let idle = self.meta.locks().local_release_owner(ino, owner, now());
+        self.kq_kick(ino);
+        idle
     }
 
     /// [`Self::drop_owner`], also saying whether it dropped any lock:
@@ -2007,7 +2015,20 @@ impl ClusterLocks {
         }
         if let Some(inval) = &self.inval {
             constellation_vfs::watch::stage("kernel invalidation after a lock grant");
-            if !inval.invalidate_and_wait(ino, INVAL_WAIT) {
+            // ADR-92: while the inode is quarantined, the grant's
+            // invalidation is the clear job, run here: the plain one would
+            // write back pages (the refused bytes of a clean page among
+            // them) under the new grant and clear nothing.
+            if self.meta.locks().kq_has(ino) {
+                if !self.kq_clear_inline(ino) {
+                    tracing::debug!(
+                        target: "constellation::locks",
+                        ino,
+                        "quarantine not cleared at a lock grant: the holder's page writebacks \
+                         are refused until it is"
+                    );
+                }
+            } else if !inval.invalidate_and_wait(ino, INVAL_WAIT) {
                 tracing::debug!(
                     target: "constellation::locks",
                     ino,
@@ -2022,42 +2043,255 @@ impl ClusterLocks {
 
 impl ClusterLocks {
     /// ADR-92: write back and drop the kernel's pages of `ino` in every
-    /// view.
-    pub fn launder(&self, ino: Ino, purpose: LaunderPurpose) -> Laundered {
-        let _ = (ino, purpose);
-        Laundered::Clean
+    /// view (counted). `NotDelivered` without an invalidator: a mount with
+    /// cluster locks refuses `CONSTELLATION_KERNEL_INVALIDATE=0`.
+    pub fn launder(&self, ino: Ino, purpose: constellation_vfs::LaunderPurpose) -> Laundered {
+        let Some(inval) = &self.inval else {
+            return Laundered::NotDelivered;
+        };
+        let answer = inval.launder_and_wait(ino, purpose);
+        self.note_launder(answer);
+        answer
     }
 
-    /// Level trigger of the clear job: `ino` may have become clearable.
+    fn note_launder(&self, answer: Laundered) {
+        self.meta.locks().with_stats(|s| match answer {
+            Laundered::Clean => {}
+            Laundered::Delivered => s.kernel_launders += 1,
+            Laundered::NotDelivered => s.kernel_launder_failed += 1,
+        });
+    }
+
+    /// The clear job for `ino`, once, now (`granted()`'s, bounded like its
+    /// invalidation): a delivered whole-file invalidation clears the
+    /// quarantine unless a fenced owner still has a lock on the file or a
+    /// set came since it began. `true`: the inode is not quarantined now.
+    fn kq_clear_inline(&self, ino: Ino) -> bool {
+        let Some(inval) = &self.inval else {
+            return false;
+        };
+        let locks = self.meta.locks();
+        let seq = locks.kq_seq();
+        let answer = inval.launder_and_wait_for(ino, LaunderPurpose::Clear, INVAL_WAIT);
+        self.note_launder(answer);
+        match answer {
+            Laundered::Delivered if !locks.captured_on(ino) => {
+                locks.kq_clear(ino, seq);
+            }
+            // `Clean` never answers `Clear` (the sink writes the
+            // invalidation): not believed if it did.
+            Laundered::Delivered | Laundered::Clean | Laundered::NotDelivered => {}
+        }
+        !locks.kq_has(ino)
+    }
+
+    /// Level trigger of the clear job: `ino` may have become clearable (its
+    /// last fenced owner's lock went, its last write handle was released, the
+    /// last pre-handover writer is gone). A relaxed load while nothing is
+    /// quarantined.
     pub fn kq_kick(&self, ino: Ino) {
-        let _ = ino;
+        if !self.meta.locks().kq_has(ino) {
+            return;
+        }
+        self.kq.kick(&self.meta, &self.inval, ino);
     }
 }
 
-/// The clear jobs and the launder phase of the node (ADR-92).
-#[derive(Default)]
-pub struct KqClearer {}
+/// Threads clearing quarantines.
+const KQ_CLEAR_THREADS: usize = 2;
 
-/// A release is laundering `ino` ([`KqClearer::launder_phase`]).
-pub struct LaunderPhase<'a>(std::marker::PhantomData<&'a ()>);
+/// The clear jobs ([`ClusterLocks::kq_kick`]): one per inode at most, on a
+/// pool of [`KQ_CLEAR_THREADS`] threads of their own (never a FUSE worker or
+/// the invalidation thread: the launder waits for workers to answer page
+/// writebacks). A job whose launder was not delivered backs off
+/// exponentially from [`INVAL_WAIT`] up to eight times the invalidation
+/// hold-back bound, per inode; an idle thread looks at the quarantine
+/// (level-triggered: what is clearable is re-derived from the table, so no
+/// kick can be lost).
+#[derive(Default)]
+pub struct KqClearer {
+    shared: Arc<KqShared>,
+    /// Files a release is laundering now, with the count (views flush one
+    /// after the other): their page writebacks skip the view's staging
+    /// admission.
+    phase: Mutex<std::collections::BTreeMap<Ino, u32>>,
+    phase_n: std::sync::atomic::AtomicUsize,
+}
+
+/// A release is laundering `ino` ([`KqClearer::launder_phase`]); cleared on
+/// every exit.
+pub struct LaunderPhase<'a> {
+    kq: &'a KqClearer,
+    ino: Ino,
+}
+
+impl Drop for LaunderPhase<'_> {
+    fn drop(&mut self) {
+        let mut m = self.kq.phase.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ino) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ino);
+            }
+        }
+        self.kq
+            .phase_n
+            .store(m.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct KqShared {
+    state: Mutex<KqState>,
+    wake: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct KqState {
+    jobs: std::collections::BTreeMap<Ino, KqJob>,
+    threads: usize,
+}
+
+struct KqJob {
+    due: std::time::Instant,
+    backoff: Duration,
+    running: bool,
+}
 
 impl KqClearer {
     /// The release of `ino`'s grant launders its pages until the guard drops.
     pub fn launder_phase(&self, ino: Ino) -> LaunderPhase<'_> {
-        let _ = ino;
-        LaunderPhase(std::marker::PhantomData)
+        let mut m = self.phase.lock().unwrap();
+        *m.entry(ino).or_insert(0) += 1;
+        self.phase_n
+            .store(m.len(), std::sync::atomic::Ordering::Relaxed);
+        LaunderPhase { kq: self, ino }
     }
 
-    /// Whether a release is laundering `ino`.
+    /// Whether a release is laundering `ino` (one relaxed load otherwise).
     pub fn in_launder_phase(&self, ino: Ino) -> bool {
-        let _ = ino;
-        false
+        self.phase_n.load(std::sync::atomic::Ordering::Relaxed) != 0
+            && self.phase.lock().unwrap().contains_key(&ino)
+    }
+
+    fn kick(
+        &self,
+        meta: &Arc<Meta>,
+        inval: &Option<crate::kernel_inval::InodeInvalidator>,
+        ino: Ino,
+    ) {
+        let Some(inval) = inval else {
+            return;
+        };
+        let mut st = self.shared.state.lock().unwrap();
+        st.jobs.entry(ino).or_insert_with(|| KqJob {
+            due: std::time::Instant::now(),
+            backoff: Duration::ZERO,
+            running: false,
+        });
+        while st.threads < KQ_CLEAR_THREADS {
+            let (shared, meta, inval) = (self.shared.clone(), meta.clone(), inval.clone());
+            let spawned = std::thread::Builder::new()
+                .name("kq-clear".into())
+                .spawn(move || kq_worker(shared, meta, inval));
+            if spawned.is_err() {
+                // The idle scan of a thread that did start (or the next
+                // kick) tries again; nothing is lost.
+                break;
+            }
+            st.threads += 1;
+        }
+        drop(st);
+        self.shared.wake.notify_all();
     }
 
     /// Tests: the inodes with a clear job.
     #[cfg(test)]
     pub fn jobs(&self) -> Vec<Ino> {
-        Vec::new()
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .keys()
+            .copied()
+            .collect()
+    }
+}
+
+/// The longest a quarantine job backs off.
+fn kq_backoff_max() -> Duration {
+    crate::kernel_inval::DEFER_MAX * 8
+}
+
+fn kq_worker(shared: Arc<KqShared>, meta: Arc<Meta>, inval: crate::kernel_inval::InodeInvalidator) {
+    loop {
+        let ino = {
+            let mut st = shared.state.lock().unwrap();
+            loop {
+                // The `ClusterLocks` that owned the pool is gone.
+                if Arc::strong_count(&shared) == 1 {
+                    st.threads -= 1;
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let due = st
+                    .jobs
+                    .iter()
+                    .find(|(_, j)| !j.running && j.due <= now)
+                    .map(|(ino, _)| *ino);
+                if let Some(ino) = due {
+                    if let Some(j) = st.jobs.get_mut(&ino) {
+                        j.running = true;
+                    }
+                    break ino;
+                }
+                let wait = st
+                    .jobs
+                    .values()
+                    .filter(|j| !j.running)
+                    .map(|j| j.due.saturating_duration_since(now))
+                    .min()
+                    .unwrap_or(INVAL_WAIT)
+                    .min(INVAL_WAIT);
+                st = shared.wake.wait_timeout(st, wait).unwrap().0;
+                if st.jobs.is_empty() {
+                    // Level trigger: whatever the table says is clearable.
+                    for ino in meta.locks().kq_clearable() {
+                        st.jobs.entry(ino).or_insert_with(|| KqJob {
+                            due: std::time::Instant::now(),
+                            backoff: Duration::ZERO,
+                            running: false,
+                        });
+                    }
+                }
+            }
+        };
+        let locks = meta.locks();
+        let clearable = locks.kq_has(ino) && !locks.captured_on(ino);
+        let delivered = if clearable {
+            let seq = locks.kq_seq();
+            let answer = inval.launder_and_wait(ino, LaunderPurpose::Clear);
+            locks.with_stats(|s| match answer {
+                Laundered::Delivered => s.kernel_launders += 1,
+                Laundered::NotDelivered => s.kernel_launder_failed += 1,
+                Laundered::Clean => {}
+            });
+            answer == Laundered::Delivered && locks.kq_clear(ino, seq)
+        } else {
+            false
+        };
+        let mut st = shared.state.lock().unwrap();
+        if delivered || !clearable || !locks.kq_has(ino) {
+            // Cleared, or not clearable now (a fenced owner, a pre-handover
+            // writer): the event that makes it so kicks it again.
+            st.jobs.remove(&ino);
+        } else if let Some(j) = st.jobs.get_mut(&ino) {
+            // Not delivered, or a set came while it ran: try again later.
+            j.backoff = (j.backoff.max(INVAL_WAIT / 2) * 2).min(kq_backoff_max());
+            j.due = std::time::Instant::now() + j.backoff;
+            j.running = false;
+        }
     }
 }
 
@@ -2881,8 +3115,9 @@ impl LockFlushers {
     }
 
     /// Flush `ino` in every live view (blocking; run it off the runtime).
-    /// No live view: nothing in memory to flush.
-    pub fn flush(&self, ino: Ino, grant: GrantId) -> LockFlushOutcome {
+    /// No live view: nothing in memory to flush, and no kernel holding pages
+    /// (the second field counts the views flushed).
+    pub fn flush(&self, ino: Ino, grant: GrantId) -> (LockFlushOutcome, usize) {
         let views: Vec<Arc<dyn LockFlush>> = self
             .views
             .lock()
@@ -2890,7 +3125,15 @@ impl LockFlushers {
             .iter()
             .filter_map(|(_, w)| w.upgrade())
             .collect();
-        LockFlushOutcome::clean(views.iter().all(|v| v.flush_for_lock(ino, grant).ok))
+        let mut out = LockFlushOutcome::clean(true);
+        for v in &views {
+            let one = v.flush_for_lock(ino, grant);
+            out.ok &= one.ok;
+            if one.kernel == constellation_authority::KernelState::Unlaundered {
+                out.kernel = one.kernel;
+            }
+        }
+        (out, views.len())
     }
 
     /// Every live view's root directory.

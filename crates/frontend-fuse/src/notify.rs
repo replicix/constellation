@@ -314,6 +314,22 @@ impl FrontendEvents for FuseNotifySink {
             pc.mark(ino, Mark::S2);
         }
     }
+
+    /// ADR-92: the whole-file invalidation that writes the inode's dirty
+    /// pages back (a `FUSE_WRITE_CACHE` write each, answered before the
+    /// kernel drops the page) and drops them all; see [`launder_outcome`].
+    fn launder(&self, ino: u64, purpose: LaunderPurpose) -> Laundered {
+        let pc = self.gate.page_cache();
+        launder_outcome(&pc, ino, purpose, || {
+            let (notifier, _entries, pc) = self.gate.enter().ok()?;
+            pc.mark(ino, Mark::S1);
+            let seq = pc.arm_drop(ino, false, true);
+            let result = notifier.inval_inode(INodeNo(ino), 0, 0);
+            pc.drop_written(ino, seq);
+            self.gate.exit();
+            Some(result)
+        })
+    }
 }
 
 /// What a launder of `ino` reached. `write` writes the whole-file
@@ -333,8 +349,29 @@ pub(crate) fn launder_outcome(
     purpose: LaunderPurpose,
     write: impl FnOnce() -> Option<std::io::Result<()>>,
 ) -> Laundered {
-    let _ = (pc, ino, purpose, write);
-    Laundered::Clean
+    if purpose == LaunderPurpose::Release && pc.write_handles(ino) == Some(0) {
+        return Laundered::Clean;
+    }
+    match write() {
+        // Closed for a handover (or retired): nothing reached the kernel,
+        // and its pages stay as they are (S2).
+        None => {
+            pc.mark(ino, Mark::S2);
+            Laundered::NotDelivered
+        }
+        Some(Ok(())) => Laundered::Delivered,
+        // Nothing cached: no page of the inode is in the kernel. With a
+        // write handle the inode must be cached, so the answer is not
+        // believed.
+        Some(Err(e)) if e.raw_os_error() == Some(libc::ENOENT) => match pc.write_handles(ino) {
+            None | Some(0) => Laundered::Delivered,
+            Some(_) => Laundered::NotDelivered,
+        },
+        Some(Err(_)) => {
+            pc.mark(ino, Mark::S2);
+            Laundered::NotDelivered
+        }
+    }
 }
 
 #[cfg(test)]

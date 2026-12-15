@@ -2416,7 +2416,10 @@ transit) is refused instead of landing over their writes
 node does not release a file's grant while one of its own writes of the
 file is in flight, and a write by a holder of the file's lock names that
 file's grant, so it is refused once the grant lapsed
-([ADR-91](DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)).
+([ADR-91](DECISIONS.md#adr-91-an-own-write-holds-its-files-releases-and-a-holders-write-names-its-files-grant)). A page a holder dirtied through a shared writable `mmap` is written back
+under the file's grant when the grant is released, and refused (`EIO`) once the
+grant ended any other way
+([ADR-92](DECISIONS.md#adr-92-a-page-dirtied-under-a-grant-is-published-under-it-or-never)).
 
 ### Other failures
 

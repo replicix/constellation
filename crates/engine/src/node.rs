@@ -200,6 +200,19 @@ impl FrontendEvents for DeferredEvents {
             events.undelivered(batch);
         }
     }
+
+    /// ADR-92: before the frontend exists no kernel holds a page of any
+    /// file, so there is nothing to write back or drop.
+    fn launder(
+        &self,
+        ino: constellation_vfs::Ino,
+        purpose: constellation_vfs::LaunderPurpose,
+    ) -> constellation_vfs::Laundered {
+        match self.0.get() {
+            Some(events) => events.launder(ino, purpose),
+            None => constellation_vfs::Laundered::Delivered,
+        }
+    }
 }
 
 /// One open view, as [`Engine::views`] lists it.
@@ -1134,6 +1147,11 @@ impl Engine {
         core_config.forward_only = profile.leases == crate::LeaseMode::ForwardOnly;
         // Plan 30 §M14: cluster locks need a P2P path to the sequencer.
         let locks_cluster = crate::locks::cluster_effective(locks, peers.is_enabled())?;
+        // ADR-92: a lock release writes the kernel's dirty pages back through
+        // a whole-file invalidation, and a quarantine is cleared by one.
+        if locks_cluster && !kernel_inval::enabled() {
+            anyhow::bail!(crate::locks::NEEDS_KERNEL_INVAL);
+        }
         core_config.locks = locks_cluster;
         // The protocol deadlines, once every knob they read is set (the
         // promise TTL set below enters none of the checks): the
@@ -1297,7 +1315,19 @@ impl Engine {
                     config: core_config,
                     lock_flush: {
                         let flushers = lock_flushers.clone();
-                        Arc::new(move |ino, grant| flushers.flush(ino, grant))
+                        let meta = meta.clone();
+                        Arc::new(move |ino, grant| {
+                            let (outcome, views) = flushers.flush(ino, grant);
+                            // No view: no kernel holds pages of the file
+                            // (the sessions ended): nothing to launder, and
+                            // the release may end (ADR-92 K18).
+                            if views == 0 {
+                                if let Some(mark) = meta.locks().mark_launder(ino, grant) {
+                                    meta.locks().confirm_launder(ino, grant, mark);
+                                }
+                            }
+                            outcome
+                        })
                     },
                     view_roots: {
                         let flushers = lock_flushers.clone();

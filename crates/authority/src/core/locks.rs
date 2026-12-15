@@ -109,7 +109,7 @@ use constellation_meta::locks::{
 use constellation_meta::Position;
 use constellation_meta::Rid;
 use constellation_meta::StrandedOp;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A client-side lock request in progress.
 #[derive(Debug)]
@@ -441,6 +441,10 @@ pub(crate) struct LockState {
     deleg_moved: BTreeMap<u64, NodeId>,
     /// Flush attempts per inode with a release in flight.
     flushing: BTreeMap<Ino, u32>,
+    /// ADR-92: inodes whose latest flush answer said the kernel's pages were
+    /// not laundered / the flush itself failed. Cleared with `flushing`.
+    unlaundered: BTreeSet<Ino>,
+    flush_failed: BTreeSet<Ino>,
     /// Phase 2: inodes whose release waits for tagged mutations
     /// (`on_lock_flushed`; counted once per wait), with the timer that
     /// looks again.
@@ -6891,6 +6895,8 @@ impl Core {
             return;
         };
         self.lk.flushing.insert(ino, 0);
+        self.lk.unlaundered.remove(&ino);
+        self.lk.flush_failed.remove(&ino);
         let _ = now;
         out.push(Action::LockFlush { ino, grant: h.id });
     }
@@ -6906,7 +6912,19 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let _ = kernel;
+        // `kernel: None`: a release wait's timer, re-entering with the answer
+        // of the last flush.
+        if let Some(kernel) = kernel {
+            match kernel {
+                KernelState::Clean => self.lk.unlaundered.remove(&ino),
+                KernelState::Unlaundered => self.lk.unlaundered.insert(ino),
+            };
+            if ok {
+                self.lk.flush_failed.remove(&ino);
+            } else {
+                self.lk.flush_failed.insert(ino);
+            }
+        }
         // The decision reads the replay queue once (`replay_cache`); the
         // snapshot never outlives it, whatever way it returns.
         self.lk.replay_cache = None;
@@ -6976,18 +6994,24 @@ impl Core {
             );
             return;
         }
-        if !ok {
+        // ADR-92: a flush that published but did not launder the kernel's
+        // pages is asked again like a failed one (the same count); at the last
+        // attempt the release ends with the inode quarantined.
+        let unlaundered = self.lk.unlaundered.contains(&ino);
+        if !ok || unlaundered {
             let attempts = self.lk.flushing.entry(ino).or_insert(0);
             *attempts += 1;
             if *attempts < LOCK_FLUSH_ATTEMPTS {
                 out.push(Action::LockFlush { ino, grant });
                 return;
             }
-            tracing::warn!(
-                node = self.cfg.node_id,
-                ino,
-                "releasing a recalled lock grant without a successful flush (its expiry would drop it anyway)"
-            );
+            if !ok {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ino,
+                    "releasing a recalled lock grant without a successful flush (its expiry would drop it anyway)"
+                );
+            }
         }
         // Plan 30 §M14 phase 2, release ordering: no release while a
         // mutation tagged with this grant is in flight, or one left in
@@ -7060,11 +7084,16 @@ impl Core {
         }
         // Q-LOCK-ENDHELD-TAINT: the release flush failed every attempt (the
         // count survives a release wait: its timer re-enters with `ok`).
-        let unflushed = self
+        let attempts_out = self
             .lk
             .flushing
             .remove(&ino)
             .is_some_and(|attempts| attempts >= LOCK_FLUSH_ATTEMPTS);
+        let unflushed = attempts_out && self.lk.flush_failed.remove(&ino);
+        // Published, but the kernel's pages were never laundered.
+        let kernel_unlaundered = attempts_out && self.lk.unlaundered.remove(&ino);
+        self.lk.flush_failed.remove(&ino);
+        self.lk.unlaundered.remove(&ino);
         // F1: a mutation tagged with the grant ended in doubt (or was
         // stranded and queued for replay). Its token's window is over now,
         // so no executor *checks* it any more — but one that checked it
@@ -7082,14 +7111,24 @@ impl Core {
         // published after the next holder's writes).
         let ended = match (doubted, unflushed) {
             (true, false) => replica.locks().drop_unreleased(ino, grant),
+            (false, false) if kernel_unlaundered => replica.locks().end_release_kq(ino, grant),
             (false, false) => replica.locks().end_release(ino, grant),
             (doubted, true) => replica.locks().end_unflushed(ino, grant, !doubted),
         };
-        if ended != EndHeld::Ended {
-            // Gone already, or a local lock (or the grant's first use)
-            // appeared meanwhile: it stays, recalled; the last unlock
-            // releases it again (sim seed 90106).
-            return;
+        match ended {
+            EndHeld::Ended => {}
+            EndHeld::Stays => {
+                // Gone already, or a local lock (or the grant's first use)
+                // appeared meanwhile: it stays, recalled; the last unlock
+                // releases it again (sim seed 90106).
+                return;
+            }
+            EndHeld::Relaunder => {
+                // A local turn began after the kernel launder was confirmed:
+                // flush and launder again (its own cap, not a flush attempt).
+                self.lock_release_begin(now, ino, replica, out);
+                return;
+            }
         }
         if doubted {
             self.stats.lock_doubt_lapses += 1;
