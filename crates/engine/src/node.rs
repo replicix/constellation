@@ -202,7 +202,8 @@ impl FrontendEvents for DeferredEvents {
     }
 
     /// ADR-92: before the frontend exists no kernel holds a page of any
-    /// file, so there is nothing to write back or drop.
+    /// file, so a release has nothing to write back or drop; a quarantine
+    /// is cleared only by a delivered invalidation, which nobody delivered.
     fn launder(
         &self,
         ino: constellation_vfs::Ino,
@@ -210,7 +211,10 @@ impl FrontendEvents for DeferredEvents {
     ) -> constellation_vfs::Laundered {
         match self.0.get() {
             Some(events) => events.launder(ino, purpose),
-            None => constellation_vfs::Laundered::Delivered,
+            None if purpose == constellation_vfs::LaunderPurpose::Release => {
+                constellation_vfs::Laundered::Delivered
+            }
+            None => constellation_vfs::Laundered::NotDelivered,
         }
     }
 }
@@ -355,6 +359,8 @@ pub struct Engine {
     /// Plan 30 §M14: the effective `--locks` mode, and every view's flush
     /// for a recalled grant.
     locks_cluster: bool,
+    /// ADR-92: the node's quarantine clear pool (running with `--locks cluster`).
+    kq_clearer: Arc<crate::locks::KqClearer>,
     /// Plan 43 F-b: how long a non-blocking lock request waits for an
     /// owner that cannot grant yet (`Deadlines::lock_owner_wait_max`), and
     /// how often it first asks again (`Deadlines::lock_poll`).
@@ -1832,6 +1838,10 @@ impl Engine {
                 meta.set_rollback_hook(k.rollback_hook());
             }
         }
+        let kq_clearer = match (&kernel_inval, locks_cluster) {
+            (Some(k), true) => crate::locks::KqClearer::start(&meta, &k.inodes()),
+            _ => Default::default(),
+        };
         // Plan 31 C8: the host's lifecycle, applied from now on.
         let lifecycle = crate::lifecycle::Lifecycle::new(
             profile.clone(),
@@ -1869,6 +1879,7 @@ impl Engine {
             profile,
             allotment,
             kernel_inval,
+            kq_clearer,
             op_watch: OpWatch::from_env("fuse-watch"),
             node_id,
             incarnation,
@@ -2089,7 +2100,7 @@ impl Engine {
                             poll_hint: std::time::Duration::from_millis(self.lock_poll_ms),
                             waits: Default::default(),
                             orphans: Default::default(),
-                            kq: Default::default(),
+                            kq: self.kq_clearer.clone(),
                         })
                     }),
                     lease: self.lease.clone(),

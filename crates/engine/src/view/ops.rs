@@ -1567,9 +1567,7 @@ impl Vfs for View {
         // Not for a writeback answering a release's launder of the file:
         // the bytes are already in the kernel's RAM, and what frees their
         // staging (the release's own flush) runs after the launder.
-        let exempt = writeback_locks
-            .as_ref()
-            .is_some_and(|l| l.kq.in_launder_phase(ino));
+        let exempt = writeback_locks.is_some() && self.inflight.in_launder_phase(ino);
         if !exempt {
             if let Err(code) = self
                 .admission

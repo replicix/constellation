@@ -1165,6 +1165,9 @@ struct Inner {
     taint: std::collections::BTreeSet<u64>,
     /// ADR-92 quarantine, by inode; never evicted.
     kq: BTreeMap<u64, KqEntry>,
+    /// ADR-92: per inode, the `kq_seq` of its last set or clear (never evicted
+    /// with it: a clear removes the entry, not this).
+    kq_changed: BTreeMap<u64, u64>,
     /// ADR-92: table-wide, never reset; every kq set and clear takes the
     /// next value.
     kq_seq: u64,
@@ -1602,6 +1605,7 @@ impl Inner {
     fn kq_set(&mut self, ino: u64) {
         self.kq_seq += 1;
         let gen = self.kq_seq;
+        self.kq_changed.insert(ino, gen);
         self.kq
             .entry(ino)
             .and_modify(|e| e.gen = gen)
@@ -4886,7 +4890,13 @@ impl LockTables {
         if g.local.get(&ino).is_some_and(|v| !v.is_empty()) {
             return None;
         }
-        let h = g.held.get_mut(&ino).filter(|h| h.id == id)?;
+        let held = g.held.get(&ino)?.id;
+        // The flush's id or an older id of the held grant's lineage (a recall
+        // may have adopted a newer id of the same record meanwhile).
+        if held != id && !g.lineage(held).contains(&id) {
+            return None;
+        }
+        let h = g.held.get_mut(&ino)?;
         h.laundered = None;
         Some(LaunderMark(h.turns))
     }
@@ -4896,11 +4906,13 @@ impl LockTables {
     /// since the mark.
     pub fn confirm_launder(&self, ino: u64, id: GrantId, mark: LaunderMark) {
         let mut g = self.lock();
-        if let Some(h) = g
-            .held
-            .get_mut(&ino)
-            .filter(|h| h.id == id && h.turns == mark.0)
-        {
+        let Some(held) = g.held.get(&ino).map(|h| h.id) else {
+            return;
+        };
+        if held != id && !g.lineage(held).contains(&id) {
+            return;
+        }
+        if let Some(h) = g.held.get_mut(&ino).filter(|h| h.turns == mark.0) {
             h.laundered = Some(mark.0);
         }
     }
@@ -4960,11 +4972,15 @@ impl LockTables {
                 if unflushed {
                     g.taint(ino);
                 }
-                if quarantine {
-                    g.kq_set(ino);
-                }
                 if kq {
+                    // What the walk still in the kernel wrote back after the
+                    // last publication is staged, stamped with this grant and
+                    // untainted otherwise: tainted, it is discarded at the
+                    // next publication point.
+                    g.taint(ino);
                     g.stats.release_unlaundered += 1;
+                } else if quarantine {
+                    g.kq_set(ino);
                 }
                 if released {
                     g.released_last.insert(ino, id);
@@ -6307,16 +6323,18 @@ impl LockTables {
         self.lock().kq_seq
     }
 
-    /// The `kq_seq` of `ino`'s last quarantine set or clear (0: never).
+    /// The `kq_seq` of `ino`'s last quarantine set or clear (0: never). A
+    /// page writeback that read [`Self::kq_seq`] before it staged sees a
+    /// change of its own file after it as a value above that reading.
     pub fn kq_ino_seq(&self, ino: u64) -> u64 {
-        let _ = ino;
-        0
+        self.lock().kq_changed.get(&ino).copied().unwrap_or(0)
     }
 
-    /// Whether `ino` is quarantined and the clear job may run now.
+    /// Whether `ino` is quarantined and the clear job may run now: no fenced
+    /// owner holds a local lock on it and no pre-handover writer is left.
     pub fn kq_clearable_now(&self, ino: u64) -> bool {
-        let _ = ino;
-        false
+        let g = self.lock();
+        g.kq.get(&ino).is_some_and(|e| e.handover_writers == 0) && !g.captured_on(ino)
     }
 
     /// Whether `ino` is quarantined.
@@ -6360,6 +6378,8 @@ impl LockTables {
         }
         g.kq.remove(&ino);
         g.kq_seq += 1;
+        let at = g.kq_seq;
+        g.kq_changed.insert(ino, at);
         g.stats.kq_cleared += 1;
         self.track(&g);
         true

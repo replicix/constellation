@@ -520,7 +520,7 @@ pub struct ClusterLocks {
     /// ADR-92: the threads that clear quarantines (a delivered whole-file
     /// invalidation after every fenced owner and pre-handover writer is
     /// gone).
-    pub kq: KqClearer,
+    pub kq: Arc<KqClearer>,
 }
 
 /// Plan 43 C7-F F-b N2 (review): the core's answers still owed to requests
@@ -2085,6 +2085,12 @@ impl ClusterLocks {
         !locks.kq_has(ino)
     }
 
+    /// ADR-92: a release is laundering `ino` until the guard drops
+    /// (node-wide: see [`crate::kernel_inval::InodeInvalidator::launder_phase`]).
+    pub fn launder_phase(&self, ino: Ino) -> Option<crate::kernel_inval::LaunderPhase> {
+        self.inval.as_ref().map(|i| i.launder_phase(ino))
+    }
+
     /// Level trigger of the clear job: `ino` may have become clearable (its
     /// last fenced owner's lock went, its last write handle was released, the
     /// last pre-handover writer is gone). A relaxed load while nothing is
@@ -2105,39 +2111,14 @@ const KQ_CLEAR_THREADS: usize = 2;
 /// the invalidation thread: the launder waits for workers to answer page
 /// writebacks). A job whose launder was not delivered backs off
 /// exponentially from [`INVAL_WAIT`] up to eight times the invalidation
-/// hold-back bound, per inode; an idle thread looks at the quarantine
-/// (level-triggered: what is clearable is re-derived from the table, so no
-/// kick can be lost).
+/// hold-back bound, per inode. The pool is the node's, started with it
+/// ([`KqClearer::start`]); its threads also look at the quarantine every
+/// [`INVAL_WAIT`] (level-triggered: what is clearable is re-derived from the
+/// table, so no kick can be lost), and end when the pool is dropped. A pool
+/// made by `Default` (tests) starts its threads at its first kick.
 #[derive(Default)]
 pub struct KqClearer {
     shared: Arc<KqShared>,
-    /// Files a release is laundering now, with the count (views flush one
-    /// after the other): their page writebacks skip the view's staging
-    /// admission.
-    phase: Mutex<std::collections::BTreeMap<Ino, u32>>,
-    phase_n: std::sync::atomic::AtomicUsize,
-}
-
-/// A release is laundering `ino` ([`KqClearer::launder_phase`]); cleared on
-/// every exit.
-pub struct LaunderPhase<'a> {
-    kq: &'a KqClearer,
-    ino: Ino,
-}
-
-impl Drop for LaunderPhase<'_> {
-    fn drop(&mut self) {
-        let mut m = self.kq.phase.lock().unwrap();
-        if let Some(n) = m.get_mut(&self.ino) {
-            *n -= 1;
-            if *n == 0 {
-                m.remove(&self.ino);
-            }
-        }
-        self.kq
-            .phase_n
-            .store(m.len(), std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 #[derive(Default)]
@@ -2149,7 +2130,10 @@ struct KqShared {
 #[derive(Default)]
 struct KqState {
     jobs: std::collections::BTreeMap<Ino, KqJob>,
+    /// Worker threads running.
     threads: usize,
+    /// The pool was dropped: the workers end.
+    shutdown: bool,
 }
 
 struct KqJob {
@@ -2158,26 +2142,41 @@ struct KqJob {
     running: bool,
 }
 
+impl Drop for KqClearer {
+    fn drop(&mut self) {
+        self.shared.state.lock().unwrap().shutdown = true;
+        self.shared.wake.notify_all();
+    }
+}
+
 impl KqClearer {
-    /// The node's pool, its threads running.
+    /// The node's pool, its threads running (a clearable quarantine is found
+    /// by their look at the table even if no event kicks it).
     pub fn start(meta: &Arc<Meta>, inval: &crate::kernel_inval::InodeInvalidator) -> Arc<Self> {
-        let _ = (meta, inval);
-        Arc::new(Self::default())
+        let pool = Arc::new(Self::default());
+        pool.spawn_workers(meta, inval);
+        pool
     }
 
-    /// The release of `ino`'s grant launders its pages until the guard drops.
-    pub fn launder_phase(&self, ino: Ino) -> LaunderPhase<'_> {
-        let mut m = self.phase.lock().unwrap();
-        *m.entry(ino).or_insert(0) += 1;
-        self.phase_n
-            .store(m.len(), std::sync::atomic::Ordering::Relaxed);
-        LaunderPhase { kq: self, ino }
+    /// Tests: the worker threads running.
+    #[cfg(test)]
+    pub fn threads(&self) -> usize {
+        self.shared.state.lock().unwrap().threads
     }
 
-    /// Whether a release is laundering `ino` (one relaxed load otherwise).
-    pub fn in_launder_phase(&self, ino: Ino) -> bool {
-        self.phase_n.load(std::sync::atomic::Ordering::Relaxed) != 0
-            && self.phase.lock().unwrap().contains_key(&ino)
+    fn spawn_workers(&self, meta: &Arc<Meta>, inval: &crate::kernel_inval::InodeInvalidator) {
+        let mut st = self.shared.state.lock().unwrap();
+        while st.threads < KQ_CLEAR_THREADS && !st.shutdown {
+            let (shared, meta, inval) = (self.shared.clone(), meta.clone(), inval.clone());
+            let spawned = std::thread::Builder::new()
+                .name("kq-clear".into())
+                .spawn(move || kq_worker(shared, meta, inval));
+            if spawned.is_err() {
+                // The next kick tries again; nothing is lost.
+                break;
+            }
+            st.threads += 1;
+        }
     }
 
     fn kick(
@@ -2189,25 +2188,15 @@ impl KqClearer {
         let Some(inval) = inval else {
             return;
         };
-        let mut st = self.shared.state.lock().unwrap();
-        st.jobs.entry(ino).or_insert_with(|| KqJob {
-            due: std::time::Instant::now(),
-            backoff: Duration::ZERO,
-            running: false,
-        });
-        while st.threads < KQ_CLEAR_THREADS {
-            let (shared, meta, inval) = (self.shared.clone(), meta.clone(), inval.clone());
-            let spawned = std::thread::Builder::new()
-                .name("kq-clear".into())
-                .spawn(move || kq_worker(shared, meta, inval));
-            if spawned.is_err() {
-                // The idle scan of a thread that did start (or the next
-                // kick) tries again; nothing is lost.
-                break;
-            }
-            st.threads += 1;
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.jobs.entry(ino).or_insert_with(|| KqJob {
+                due: std::time::Instant::now(),
+                backoff: Duration::ZERO,
+                running: false,
+            });
         }
-        drop(st);
+        self.spawn_workers(meta, inval);
         self.shared.wake.notify_all();
     }
 
@@ -2235,8 +2224,7 @@ fn kq_worker(shared: Arc<KqShared>, meta: Arc<Meta>, inval: crate::kernel_inval:
         let ino = {
             let mut st = shared.state.lock().unwrap();
             loop {
-                // The `ClusterLocks` that owned the pool is gone.
-                if Arc::strong_count(&shared) == 1 {
+                if st.shutdown {
                     st.threads -= 1;
                     return;
                 }
@@ -2261,20 +2249,24 @@ fn kq_worker(shared: Arc<KqShared>, meta: Arc<Meta>, inval: crate::kernel_inval:
                     .unwrap_or(INVAL_WAIT)
                     .min(INVAL_WAIT);
                 st = shared.wake.wait_timeout(st, wait).unwrap().0;
-                if st.jobs.is_empty() {
-                    // Level trigger: whatever the table says is clearable.
-                    for ino in meta.locks().kq_clearable() {
-                        st.jobs.entry(ino).or_insert_with(|| KqJob {
-                            due: std::time::Instant::now(),
-                            backoff: Duration::ZERO,
-                            running: false,
-                        });
-                    }
+                if st.shutdown {
+                    continue;
+                }
+                // Level trigger: whatever the table says is clearable.
+                for ino in meta.locks().kq_clearable() {
+                    st.jobs.entry(ino).or_insert_with(|| KqJob {
+                        due: std::time::Instant::now(),
+                        backoff: Duration::ZERO,
+                        running: false,
+                    });
                 }
             }
         };
         let locks = meta.locks();
-        let clearable = locks.kq_has(ino) && !locks.captured_on(ino);
+        // The preconditions before anything is laundered: no fenced owner
+        // holds a lock on the file and no pre-handover writer is left (a
+        // launder that cannot clear would drop the file's pages for nothing).
+        let clearable = locks.kq_clearable_now(ino);
         let delivered = if clearable {
             let seq = locks.kq_seq();
             let answer = inval.launder_and_wait(ino, LaunderPurpose::Clear);
@@ -3098,7 +3090,7 @@ pub trait LockFlush: Send + Sync {
         self.flush_for_lock_with(ino, grant, true)
     }
     /// [`Self::flush_for_lock`], laundering the kernel's pages of the file
-    /// only when `launder`.
+    /// only when `launder` (ADR-92: once per release, by the first view).
     fn flush_for_lock_with(&self, ino: Ino, grant: GrantId, launder: bool) -> LockFlushOutcome;
     /// The view's root directory: a refused replay of an op issued under
     /// a lock keeps its conflict copy under the deepest mounted view root
@@ -3137,8 +3129,8 @@ impl LockFlushers {
             .filter_map(|(_, w)| w.upgrade())
             .collect();
         let mut out = LockFlushOutcome::clean(true);
-        for v in &views {
-            let one = v.flush_for_lock(ino, grant);
+        for (n, v) in views.iter().enumerate() {
+            let one = v.flush_for_lock_with(ino, grant, n == 0);
             out.ok &= one.ok;
             if one.kernel == constellation_authority::KernelState::Unlaundered {
                 out.kernel = one.kernel;

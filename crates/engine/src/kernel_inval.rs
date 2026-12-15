@@ -279,6 +279,9 @@ struct State {
     /// lowered by a thread that panicked in a sink, so a stuck pipeline
     /// leaves every later change pending ([`InFlight::data_pending`]).
     data_pending: HashMap<Ino, u32>,
+    /// ADR-92: page writebacks (`FUSE_WRITE_CACHE` writes) in flight per
+    /// inode: what a launder's walk is waiting on and being answered by.
+    wb_inflight: HashMap<Ino, u32>,
 }
 
 impl State {
@@ -329,9 +332,23 @@ struct Shared {
     progress: Mutex<HashMap<Ino, (u32, u64)>>,
     /// Inodes in [`Self::progress`]: the writeback path's fast check.
     watching: std::sync::atomic::AtomicUsize,
+    /// ADR-92: files a release is laundering now (node-wide: the walk writes
+    /// into every view), with the count.
+    phase: Mutex<HashMap<Ino, u32>>,
+    phase_n: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
+    fn wb_inflight_of(&self, ino: Ino) -> u32 {
+        self.state
+            .lock()
+            .unwrap()
+            .wb_inflight
+            .get(&ino)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// A page writeback of `ino` was answered.
     fn writeback_answered(&self, ino: Ino) {
         if self.watching.load(Ordering::Relaxed) == 0 {
@@ -419,6 +436,7 @@ impl KernelInvalidator {
                 gated: false,
                 idle: true,
                 data_pending: HashMap::new(),
+                wb_inflight: HashMap::new(),
             }),
             wake: Condvar::new(),
             idle: Condvar::new(),
@@ -428,6 +446,8 @@ impl KernelInvalidator {
             defer_max,
             progress: Mutex::new(HashMap::new()),
             watching: std::sync::atomic::AtomicUsize::new(0),
+            phase: Mutex::new(HashMap::new()),
+            phase_n: std::sync::atomic::AtomicUsize::new(0),
         });
         {
             let shared = shared.clone();
@@ -593,6 +613,7 @@ impl InodeInvalidator {
         let watch = ProgressWatch::new(&self.shared, ino);
         self.shared.push(Msg::Launder(ino, purpose, done));
         let mut seen = watch.value();
+        let mut extended = false;
         loop {
             match wait.recv_timeout(crate::locks::INVAL_WAIT) {
                 Ok(answer) => return answer,
@@ -605,14 +626,36 @@ impl InodeInvalidator {
                     let now = watch.value();
                     if now != seen {
                         seen = now;
+                        extended = false;
                         continue;
                     }
-                    if self.shared.inflight_of(ino) > 0 {
+                    // Only a page writeback in flight is the walk's own: it
+                    // gets one more wait. Any other op of the file (an
+                    // unlocked `write(2)` the walk waits behind, held in the
+                    // view's staging admission by the release's own session)
+                    // is no progress, and waiting for it would wait for
+                    // oneself: not delivered, the release's flush then frees
+                    // what it waits for.
+                    if !extended && self.shared.wb_inflight_of(ino) > 0 {
+                        extended = true;
                         continue;
                     }
                     return Laundered::NotDelivered;
                 }
             }
+        }
+    }
+
+    /// ADR-92: a release is laundering `ino` until the guard drops. Node-wide
+    /// (every view's page writebacks are exempt from its staging admission:
+    /// the walk writes into all of them).
+    pub fn launder_phase(&self, ino: Ino) -> LaunderPhase {
+        let mut m = self.shared.phase.lock().unwrap();
+        *m.entry(ino).or_insert(0) += 1;
+        self.shared.phase_n.store(m.len(), Ordering::Relaxed);
+        LaunderPhase {
+            shared: self.shared.clone(),
+            ino,
         }
     }
 
@@ -629,12 +672,6 @@ impl InodeInvalidator {
         wait.recv_timeout(bound).unwrap_or(Laundered::NotDelivered)
     }
 
-    /// ADR-92: a release is laundering `ino` until the guard drops.
-    pub fn launder_phase(&self, ino: Ino) -> LaunderPhase {
-        let _ = ino;
-        LaunderPhase
-    }
-
     /// `true` once sent; `false` on timeout, or when it was dropped for a
     /// request in flight on the file that outlasted the TTL.
     pub fn invalidate_and_wait(&self, ino: Ino, timeout: Duration) -> bool {
@@ -645,8 +682,25 @@ impl InodeInvalidator {
     }
 }
 
-/// A release is laundering a file ([`InodeInvalidator::launder_phase`]).
-pub struct LaunderPhase;
+/// A release is laundering a file ([`InodeInvalidator::launder_phase`]);
+/// cleared on every exit.
+pub struct LaunderPhase {
+    shared: Arc<Shared>,
+    ino: Ino,
+}
+
+impl Drop for LaunderPhase {
+    fn drop(&mut self) {
+        let mut m = self.shared.phase.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ino) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ino);
+            }
+        }
+        self.shared.phase_n.store(m.len(), Ordering::Relaxed);
+    }
+}
 
 /// A launder waiter's registration in [`Shared::progress`].
 struct ProgressWatch<'a> {
@@ -726,13 +780,26 @@ impl InFlight {
     pub fn enter_page_writeback(&self, ino: Ino) -> InFlightGuard {
         let mut guard = self.enter(&[ino]);
         guard.answers_writeback = true;
+        if let Some(shared) = &self.0 {
+            *shared
+                .state
+                .lock()
+                .unwrap()
+                .wb_inflight
+                .entry(ino)
+                .or_insert(0) += 1;
+        }
         guard
     }
 
-    /// ADR-92: whether a release is laundering `ino`.
+    /// ADR-92: whether a release is laundering `ino` (one relaxed load
+    /// otherwise): its page writebacks skip the view's staging admission.
     pub fn in_launder_phase(&self, ino: Ino) -> bool {
-        let _ = ino;
-        false
+        let Some(shared) = &self.0 else {
+            return false;
+        };
+        shared.phase_n.load(Ordering::Relaxed) != 0
+            && shared.phase.lock().unwrap().contains_key(&ino)
     }
 
     #[cfg(test)]
@@ -809,6 +876,14 @@ impl Drop for InFlightGuard {
             shared.writeback_answered(self.inos[0]);
         }
         let mut st = shared.state.lock().unwrap();
+        if self.answers_writeback {
+            if let Some(c) = st.wb_inflight.get_mut(&self.inos[0]) {
+                *c -= 1;
+                if *c == 0 {
+                    st.wb_inflight.remove(&self.inos[0]);
+                }
+            }
+        }
         let mut idle = false;
         for ino in &self.inos[..self.n] {
             if let Some(c) = st.inflight.get_mut(ino) {

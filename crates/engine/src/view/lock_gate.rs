@@ -723,9 +723,11 @@ impl View {
         Err(Code::Io)
     }
 
-    /// ADR-92 (b): after the writeback was staged — a quarantine set or
-    /// cleared since (a) (any change: conservative) discards the file's
-    /// staged writes with it and refuses.
+    /// ADR-92 (b): after the writeback was staged — a quarantine of this file
+    /// set or cleared since (a) discards the file's staged writes with it and
+    /// refuses. (A clear after a set needs a `Clear` invalidation begun after
+    /// the set; it is held back while this writeback is in flight on the
+    /// file, so such a pair inside the window cannot both fit unseen.)
     pub(super) fn writeback_quarantine_after(
         &self,
         l: &Arc<crate::locks::ClusterLocks>,
@@ -733,7 +735,9 @@ impl View {
         seq0: u64,
     ) -> Result<(), Code> {
         let locks = l.meta.locks();
-        if !locks.kq_has(ino) && locks.kq_seq() == seq0 {
+        // This file's own set or clear (a change of another inode's is none
+        // of this writeback's: its bytes are discarded only for its own file).
+        if !locks.kq_has(ino) && locks.kq_ino_seq(ino) <= seq0 {
             return Ok(());
         }
         // (Whether anything was staged does not matter: the writeback itself
@@ -780,11 +784,22 @@ impl crate::locks::LockFlush for View {
         View::view_root(self)
     }
 
+    fn flush_for_lock(
+        &self,
+        ino: Ino,
+        grant: constellation_meta::locks::GrantId,
+    ) -> crate::locks::LockFlushOutcome {
+        self.flush_for_lock_with(ino, grant, true)
+    }
+
+    /// `launder`: this call also launders the kernel's pages of the file
+    /// (once per release, whichever view does it: the walk writes into every
+    /// view; [`crate::locks::LockFlushers::flush`] asks the first view only).
     fn flush_for_lock_with(
         &self,
         ino: Ino,
         grant: constellation_meta::locks::GrantId,
-        _launder: bool,
+        launder: bool,
     ) -> crate::locks::LockFlushOutcome {
         // Plan 30 §M14 phase 2: the file's commit carries the grant being
         // released as its fencing token — a commit stalled past the
@@ -826,7 +841,11 @@ impl crate::locks::LockFlush for View {
         // the daemon *while this node still holds the grant*: they are
         // stamped with it and join the session this flush publishes. Marked
         // first, so a local lock taken meanwhile is seen at the end.
-        let kernel = self.launder_for_release(ino, grant);
+        let kernel = if launder {
+            self.launder_for_release(ino, grant)
+        } else {
+            constellation_authority::KernelState::Clean
+        };
         // The release's flush publishes only what its grant still covers:
         // one that lapsed meanwhile (a partition, a stalled node) has
         // been outwaited by its owner, who may have granted the file
@@ -876,7 +895,7 @@ impl View {
         let Some(mark) = l.meta.locks().mark_launder(ino, grant) else {
             return KernelState::Clean;
         };
-        let _phase = l.kq.launder_phase(ino);
+        let _phase = l.launder_phase(ino);
         match l.launder(ino, constellation_vfs::LaunderPurpose::Release) {
             constellation_vfs::Laundered::Clean | constellation_vfs::Laundered::Delivered => {
                 l.meta.locks().confirm_launder(ino, grant, mark);

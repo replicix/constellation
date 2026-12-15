@@ -10003,8 +10003,10 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   quarantined. `NotDelivered` never discards a held grant's `write(2)` data:
   the flush still publishes it under gF, the core retries up to
   `LOCK_FLUSH_ATTEMPTS` (the same count), and at the last attempt ends with
-  `end_release_kq` (quarantined, nothing tainted: what was published was
-  published under gF).
+  `end_release_kq` (quarantined, and tainted: what was published was
+  published under gF, but what the walk still in the kernel writes back after
+  the last publication is staged and stamped with it, and the next publication
+  point discards it).
 - **Quarantine (kq).** Per inode, in the lock table, never evicted, counted in
   `tracked`. Set in `taint()` (so on every taint path in the same critical
   section: lapse, loss, `drop_held*`, the lapse found by `take_discard`, an
@@ -10014,9 +10016,11 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   (`OpCtx::page_writeback`, from `FUSE_WRITE_CACHE`) under `--locks cluster`
   is refused with `EIO` while the inode is quarantined, before it stages
   anything ((a): the other staged `write(2)` data of F survives), and again if
-  the quarantine was set or cleared meanwhile ((b): F's staged writes are
-  discarded with it; such a write is a racing writeback's or pre-end data that
-  was tainted anyway; counted `kq_race_discards`). The kernel keeps the
+  F's quarantine was set or cleared meanwhile ((b): F's staged writes are
+  discarded with it; judged by F's own last change, `kq_ino_seq`, never by
+  another inode's: a set-then-clear of F needs a `Clear` invalidation begun
+  after the set, which is held back while this writeback is in flight on F;
+  counted `kq_race_discards`). The kernel keeps the
   refused folio clean (K3) until the clear drops it. Every description open on
   the file reports the `EIO` at its next close or `fsync`.
 - **Clearing.** A delivered whole-file invalidation (`Clear`: never answered
@@ -10041,13 +10045,22 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   `inval_inode(ino, 0, 0)`; `Release` with no write handle (the page-cache
   table's count, which an inode with write handles never leaves) is `Clean` and
   writes nothing; `ENOENT` is `Delivered` only without write handles. The
-  waiter is progress-based: it gives up only after `INVAL_WAIT` with no
-  `WRITE_CACHE` answered on the inode and nothing of it in flight; the walk is
-  finite, so the wait is bounded by the file's size. No view registered (the
+  waiter is progress-based: it goes on while `WRITE_CACHE` writes of the inode
+  keep being answered, gives a page writeback still in flight one more wait,
+  and otherwise gives up after `INVAL_WAIT` (`NotDelivered`). An ordinary op
+  of the file in flight (an unlocked `write(2)` the walk waits behind, held in
+  the view's staging admission by the release's own session) is not progress
+  and is never waited for: that would be waiting for oneself, and the release's
+  flush that frees the staging comes after the launder. The walk is finite,
+  so the wait is bounded by the file's size. No view registered (the
   session ended, the connection aborted) is `Delivered`: no kernel holds pages.
   Mounting `--locks cluster` with `CONSTELLATION_KERNEL_INVALIDATE=0` is refused.
 - **Admission.** A page writeback of an inode in a release's launder phase skips
-  the view's staging wait. Staging is freed mid-session by seals (sequential
+  the view's staging wait. The phase is the node's (kept with the invalidation
+  thread's state, seen by every view), and a release launders once, in the
+  first view's flush (`LockFlushers::flush`), not once per view: the walk
+  writes into every view's kernel, each view's later flush publishes what
+  landed in it. Staging is freed mid-session by seals (sequential
   runs, zero chunks, and, at half of the node's staging, whole dirty chunks of
   the session), but not for a view limit below that half, a partial tail chunk,
   or a seal that fails with `NoSpace`: there the release would wait for the
@@ -10058,13 +10071,20 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   each release of such a handle decrements it, and the quarantine clears only
   at zero and after a delivered invalidation. A predecessor-era lock holder's
   later stores stay refused until its descriptors and mappings are gone.
-  Narrowing it is deferred (Q-KBUF-HANDOVER-NARROW).
+  Narrowing it is deferred (Q-KBUF-HANDOVER-NARROW). The seeding happens in
+  `View::import_handles`, which the engine calls on the view it just built
+  from the same dependencies as any other (`open_view`: cluster locks included
+  when the node runs them), before any request.
 
 **Why it is sufficient.** `begin_release` needs no local lock, and a lock at
 the mark gives `None`. A holder's stores precede its unlock, which precedes the
 mark, so the pages are dirty when the walk unmaps them and are laundered under
 gF. A turn after the mark bumps `turns`: no confirmation, or a confirmation
-then `Relaunder`. A store not under a lock after the walk passed its folio is a
+then `Relaunder`. (A grant being released is recalled, and a recalled grant
+admits no new owner, `local_set`; so a turn after the mark is in practice
+excluded by the table, and `turns` is the guard that keeps it so should that
+rule change; an idle, non-recalled release is marked recalled first
+(`idle_before`) and has the same property.) A store not under a lock after the walk passed its folio is a
 non-holder store.
 
 **Proof notes (no deadlock).** The waiters on a launder are the release (a

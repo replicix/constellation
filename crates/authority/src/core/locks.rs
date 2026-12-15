@@ -6928,7 +6928,7 @@ impl Core {
         // The decision reads the replay queue once (`replay_cache`); the
         // snapshot never outlives it, whatever way it returns.
         self.lk.replay_cache = None;
-        self.on_lock_flushed_decide(now, ino, grant, ok, replica, out);
+        self.on_lock_flushed_decide(now, ino, grant, ok, kernel.is_some(), replica, out);
         self.lk.replay_cache = None;
     }
 
@@ -6939,6 +6939,7 @@ impl Core {
         ino: Ino,
         grant: GrantId,
         ok: bool,
+        answered: bool,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
@@ -6997,7 +6998,9 @@ impl Core {
         // ADR-92: a flush that published but did not launder the kernel's
         // pages is asked again like a failed one (the same count); at the last
         // attempt the release ends with the inode quarantined.
-        let unlaundered = self.lk.unlaundered.contains(&ino);
+        // Only a flush's own answer asks for another flush: the release wait's
+        // timer re-enters with the answer of the last one (no new attempt).
+        let unlaundered = answered && self.lk.unlaundered.contains(&ino);
         if !ok || unlaundered {
             let attempts = self.lk.flushing.entry(ino).or_insert(0);
             *attempts += 1;
