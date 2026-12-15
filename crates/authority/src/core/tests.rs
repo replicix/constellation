@@ -21497,6 +21497,10 @@ mod locks {
         let mut out = Vec::new();
         let now = h.clk();
         h.core.deleg_unpark_grown(now, 7, sent, &mut out);
+        // The granting answer also opened the renewal window (`deleg_granted`
+        // runs before the unpark in the real path): the holder locks only
+        // inside it.
+        h.renewed_for_test(7);
         let out = request(&mut h, 4, 2, f, X, true);
         assert!(granted_any(&out), "not served after the handoff: {out:?}");
     }
@@ -21516,6 +21520,7 @@ mod locks {
         let mut out = Vec::new();
         let now = h.clk();
         h.core.deleg_unpark_grown(now, 7, sent, &mut out);
+        h.renewed_for_test(7);
         let out = request(&mut h, 4, 1, f, X, true);
         assert!(granted_any(&out), "the honoured subtree is served: {out:?}");
         // The root grew the stream by `/e`, committed.

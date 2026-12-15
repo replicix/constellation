@@ -1304,7 +1304,8 @@ fn holder_with_window(ttl: u64) -> (Harness, Ino, i64) {
 #[test]
 fn a_cut_off_holder_grants_no_lock_past_its_last_renewals_window() {
     let (mut h, dir, end) = holder_with_window(5_000);
-    advance_to(&mut h, end + 2 * h.core.lock_ttl_ms());
+    let late = end + 2 * h.core.lock_ttl_ms();
+    advance_to(&mut h, late);
     let outcomes = peer_lock(&mut h, 900, dir);
     assert!(
         !outcomes.iter().any(is_granted),
@@ -1347,10 +1348,14 @@ fn a_lock_granted_inside_the_window_ends_with_it() {
 #[test]
 fn a_cut_off_holder_grants_its_own_client_no_lock_past_the_window() {
     let (mut h, dir, end) = holder_with_window(5_000);
-    assert!(own_lock_granted(&mut h, 910, dir), "refused inside the window");
+    assert!(
+        own_lock_granted(&mut h, 910, dir),
+        "refused inside the window"
+    );
     let (mut h, dir, end2) = holder_with_window(5_000);
     assert_eq!(end, end2);
-    advance_to(&mut h, end + 2 * h.core.lock_ttl_ms());
+    let late = end + 2 * h.core.lock_ttl_ms();
+    advance_to(&mut h, late);
     assert!(
         !own_lock_granted(&mut h, 911, dir),
         "the cut-off holder granted its own client a lock"
@@ -1382,5 +1387,25 @@ fn a_late_granted_renewal_opens_the_locks_window() {
     assert!(
         outcomes.iter().any(is_granted),
         "not granted after the late renewal: {outcomes:?}"
+    );
+}
+
+/// A stream the log has ended (`void_cut`) has no lock authority, even inside
+/// the window of its last renewal: the root grants its subtrees now.
+#[test]
+fn a_holder_whose_stream_the_log_ended_grants_no_lock() {
+    let (mut h, dir, _end) = holder_with_window(5_000);
+    let outcomes = peer_lock(&mut h, 930, dir);
+    assert!(
+        outcomes.iter().any(is_granted),
+        "not granted inside: {outcomes:?}"
+    );
+    let (mut h, dir, _end) = holder_with_window(5_000);
+    Replica::void_stream(&h.meta, GEN, 0);
+    Replica::note_void_cut(&h.meta, GEN, 0);
+    let outcomes = peer_lock(&mut h, 931, dir);
+    assert!(
+        !outcomes.iter().any(is_granted),
+        "granted after the log ended the stream: {outcomes:?}"
     );
 }

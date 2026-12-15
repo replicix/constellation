@@ -9750,8 +9750,23 @@ a core test asserts that no source outside the core mentions it.
 the dense cell, with the count of reads refused and none answered degraded at
 the holder), `an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded`
 and seed 498; the sweep of the sticky and designated cells, fix against the
-parent. Not covered: lock grants a cut-off non-stealable holder keeps making
-under `until` (the same window could cap them: a separate item).
+parent.
+
+**Locks (Q-ABREAD-LOCK-TWIN)**: the same window caps the locks. A non-stealable
+holder without a usable lease grants and renews a lock of its subtrees only
+until `min(until, read_until)` (`deleg_lock_until`, used by `lock_route_for`);
+a stream the log has ended, or one with no granted renewal yet, has none, so the
+holder answers a lock request `NotOwner{0}`/`Waiting` and its own clients wait
+(availability only, as for reads; no write is refused). Why every lock minted
+before the window's end lapses inside the abandon's outwait: a grant's end is
+`now + min(lock_ttl, cap) + m` with `cap = read_until - now - m`, so it is
+never later than `read_until = sent + ttl - m`; the abandon's floor is
+`renewed_until`, the root's window of that renewal (`receipt + ttl` plus the
+inherit slack), which is not earlier than `read_until` (the argument above), and
+the root's lock grace and barrier start from the ended generation after it. A
+lock renewal takes the same route, so it is capped likewise. Costs: an offline
+designee cannot take a new cluster lock, nor renew one, past its window (its
+held locks lapse).
 
 See: `crates/authority/src/core/delegate.rs` (`deleg_read_route`,
 `own_read_fresh`, `abandon_floor`), `crates/authority/src/core/readindex.rs`
