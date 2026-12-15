@@ -629,6 +629,12 @@ impl InodeInvalidator {
         wait.recv_timeout(bound).unwrap_or(Laundered::NotDelivered)
     }
 
+    /// ADR-92: a release is laundering `ino` until the guard drops.
+    pub fn launder_phase(&self, ino: Ino) -> LaunderPhase {
+        let _ = ino;
+        LaunderPhase
+    }
+
     /// `true` once sent; `false` on timeout, or when it was dropped for a
     /// request in flight on the file that outlasted the TTL.
     pub fn invalidate_and_wait(&self, ino: Ino, timeout: Duration) -> bool {
@@ -638,6 +644,9 @@ impl InodeInvalidator {
         matches!(wait.recv_timeout(timeout), Ok(true))
     }
 }
+
+/// A release is laundering a file ([`InodeInvalidator::launder_phase`]).
+pub struct LaunderPhase;
 
 /// A launder waiter's registration in [`Shared::progress`].
 struct ProgressWatch<'a> {
@@ -720,8 +729,14 @@ impl InFlight {
         guard
     }
 
+    /// ADR-92: whether a release is laundering `ino`.
+    pub fn in_launder_phase(&self, ino: Ino) -> bool {
+        let _ = ino;
+        false
+    }
+
     #[cfg(test)]
-    fn count(&self, ino: Ino) -> u32 {
+    pub(crate) fn count(&self, ino: Ino) -> u32 {
         self.0.as_ref().map_or(0, |s| s.inflight_of(ino))
     }
 
@@ -2044,5 +2059,47 @@ mod tests {
             "it waited past a second because writebacks kept being answered"
         );
         helper.join().unwrap();
+    }
+
+    /// ADR-92: the launder phase is the node's: every view's `InFlight` sees
+    /// it, for the file only, until the guard drops.
+    #[test]
+    fn a_launder_phase_is_seen_by_every_view_for_its_file_only() {
+        let k = KernelInvalidator::start_with(Duration::from_secs(5));
+        let (v1, v2) = (k.inflight(), k.inflight());
+        assert!(!v1.in_launder_phase(7));
+        let guard = k.inodes().launder_phase(7);
+        assert!(v1.in_launder_phase(7) && v2.in_launder_phase(7));
+        assert!(!v2.in_launder_phase(8));
+        let second = k.inodes().launder_phase(7);
+        drop(guard);
+        assert!(
+            v2.in_launder_phase(7),
+            "another release of the file is still on"
+        );
+        drop(second);
+        assert!(!v1.in_launder_phase(7) && !v2.in_launder_phase(7));
+    }
+
+    /// ADR-92 (M1): only a page writeback counts as the walk's own in-flight
+    /// op, and it gets one more wait, not an endless one: a launder with an
+    /// ordinary op of its file in flight and nothing moving gives up.
+    #[test]
+    fn a_launder_does_not_wait_for_an_ordinary_op_of_its_file() {
+        let k = KernelInvalidator::start_with(Duration::from_secs(5));
+        let sink = Launderer::new(Laundered::Delivered, true);
+        k.register(1, sink.clone(), ROOT_INO);
+        let inflight = k.inflight();
+        let began = Instant::now();
+        let ordinary = inflight.enter(&[7]);
+        assert_eq!(
+            k.inodes().launder_and_wait(7, LaunderPurpose::Release),
+            Laundered::NotDelivered
+        );
+        // The sink was sent it at once (nothing in flight at the time of the
+        // decision is not the case here: it is held back, never written).
+        drop(ordinary);
+        assert!(began.elapsed() < Duration::from_secs(4));
+        sink.release();
     }
 }

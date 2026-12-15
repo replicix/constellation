@@ -5317,10 +5317,29 @@ impl Driver {
                     // flush is only a delay (seeded by the grant, so a
                     // replay repeats it): the release still races the
                     // recalls, renewals and requests that arrive meanwhile.
-                    // ADR-92: no kernel holds pages here: the launder is
-                    // confirmed as a view's would be.
-                    if let Some(mark) = self.meta.locks().mark_launder(ino, grant) {
-                        self.meta.locks().confirm_launder(ino, grant, mark);
+                    // ADR-92: no kernel holds pages here. With the fault arm on,
+                    // seeded by the grant (a replay repeats it): most flushes confirm their launder as
+                    // a view's would; one in eight answers clean without the
+                    // confirmation (a turn after it: the release launders again,
+                    // up to the cap), one in eight says the launder was not
+                    // delivered (retried, then the release ends quarantined).
+                    // Off unless `AUTHORITY_SIM_LAUNDER_FAULTS` is set (a sweep arm):
+                    // the pinned seeds keep their schedules.
+                    let faults = std::env::var_os("AUTHORITY_SIM_LAUNDER_FAULTS").is_some();
+                    let mode = if faults {
+                        (grant.seq.wrapping_mul(13) ^ ino.wrapping_mul(5)) % 8
+                    } else {
+                        2
+                    };
+                    let kernel = if mode == 1 {
+                        constellation_authority::event::KernelState::Unlaundered
+                    } else {
+                        constellation_authority::event::KernelState::Clean
+                    };
+                    if mode > 1 {
+                        if let Some(mark) = self.meta.locks().mark_launder(ino, grant) {
+                            self.meta.locks().confirm_launder(ino, grant, mark);
+                        }
                     }
                     let tx = self.tx.clone();
                     let delay = (grant.seq.wrapping_mul(7) ^ ino) % 25;
@@ -5332,7 +5351,7 @@ impl Driver {
                             ino,
                             grant,
                             ok: true,
-                            kernel: constellation_authority::event::KernelState::Clean,
+                            kernel,
                         });
                     });
                 }

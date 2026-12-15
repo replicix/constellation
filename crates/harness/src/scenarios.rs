@@ -1586,10 +1586,31 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "lock-mmap-late-writeback",
-        desc: "ADR-92 (Q-LOCK-KERNEL-BUFFERED): a store through a shared writable mapping, made under a lock and left dirty in the kernel past the unlock, is written back under the grant that covered it or never. Release: P on A stores \"A\" at 0 and unlocks without msync; B locks (A's grant is recalled: its pages are written back under it and dropped), reads \"A\", writes \"B\" at 100 of the same page; P's msync answers 0 and the file holds both everywhere (before: P's stale page erased B's write). Lapse: B's grant lapses (cut from the owner) while its page is dirty; C writes \"B\" at 100; P's msync answers EIO and \"A\" never reaches the file",
+        desc: "ADR-92 (Q-LOCK-KERNEL-BUFFERED): a store through a shared writable mapping, made under a lock and left dirty in the kernel past the unlock, is written back under the grant that covered it or never. Release: P on A stores \"A\" at 0 and unlocks without msync; B locks (A's grant is recalled: its pages are written back under it and dropped), reads \"A\", writes \"B\" at 100 of the same page; P's msync answers 0 and the file holds both everywhere (before: P's stale page erased B's write). (the lapse, closed-descriptor and big variants are their own scenarios)",
         requires: &[],
         caps: &[Cap::ClusterLocks],
         run: m14::lock_mmap_late_writeback,
+    },
+    Scenario {
+        name: "lock-mmap-closed-fd",
+        desc: "ADR-92 (K5): lock-mmap-late-writeback's release with P closing its descriptor and keeping the mapping: the mapping keeps the open file description, so the file still has a write handle at the release and its pages are written back under the grant (B reads \"A\" under its lock; P's later msync answers 0 and the file holds \"A\" at 0 and \"B\" at 100 everywhere)",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_closed_fd,
+    },
+    Scenario {
+        name: "lock-mmap-lapse-clear",
+        desc: "ADR-92: B's grant lapses (cut from the owner) while P's mapping page is dirty; C writes \"B\" at 100; P's msync answers EIO and \"A\" never reaches the file; then the application closes everything and a new process stores one byte of the same page: its writeback is refused until the quarantine clears (the last write handle's release), then accepted, and \"A\" still never reaches the file",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_lapse_clear,
+    },
+    Scenario {
+        name: "lock-mmap-big",
+        desc: "ADR-92 (S-big): a 256 MiB shared mapping with every page dirtied under a lock and left dirty past the unlock: the next node's lock completes in bounded time (the release's launder walks 65,536 folios, each written back through the daemon) and reads what was stored",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_big,
     },
     Scenario {
         name: "lock-release-at-close",

@@ -780,10 +780,11 @@ impl crate::locks::LockFlush for View {
         View::view_root(self)
     }
 
-    fn flush_for_lock(
+    fn flush_for_lock_with(
         &self,
         ino: Ino,
         grant: constellation_meta::locks::GrantId,
+        _launder: bool,
     ) -> crate::locks::LockFlushOutcome {
         // Plan 30 §M14 phase 2: the file's commit carries the grant being
         // released as its fencing token — a commit stalled past the

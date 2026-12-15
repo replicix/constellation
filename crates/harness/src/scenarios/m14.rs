@@ -4799,15 +4799,36 @@ impl Drop for Mapped {
 ///   cut from the owner), C takes the lock and writes "B" at 100. P's
 ///   `msync` answers `EIO`, "A" never reaches the file, "B" stays.
 pub fn lock_mmap_late_writeback(_seed: u64) -> Result<()> {
-    mmap_release()?;
+    mmap_release(false)
+}
+
+/// K5: the mapping keeps its description: no `RELEASE`, so the file still has
+/// a write handle at the release and its pages are written back. (One cluster
+/// per scenario: the verifier's token-order check reads every daemon log of a
+/// scenario as one history, and fresh clusters reuse inode and grant numbers.)
+pub fn lock_mmap_closed_fd(_seed: u64) -> Result<()> {
+    mmap_release(true)
+}
+
+/// The lapse phase, then the clear: see [`lock_mmap_late_writeback`].
+pub fn lock_mmap_lapse_clear(_seed: u64) -> Result<()> {
     mmap_lapse()
+}
+
+/// S-big: see [`mmap_big`].
+pub fn lock_mmap_big(_seed: u64) -> Result<()> {
+    mmap_big()
 }
 
 const PAGE_BYTES: usize = 4096;
 
-fn mmap_release() -> Result<()> {
-    const NAME: &str = "lock-mmap-late-writeback";
-    let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b"], &[], 0)?;
+fn mmap_release(close_fd: bool) -> Result<()> {
+    let name = if close_fd {
+        "lock-mmap-late-writeback-closed-fd"
+    } else {
+        "lock-mmap-late-writeback"
+    };
+    let (_env, _root, mut clients, _) = cluster(name, &["a", "b"], &[], 0)?;
     let result = (|| -> Result<()> {
         let a = &clients[0];
         let b = &clients[1];
@@ -4826,6 +4847,10 @@ fn mmap_release() -> Result<()> {
         map.store(0, b"A");
         fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
             .map_err(|e| anyhow::anyhow!("P's unlock: {e}"))?;
+        if close_fd {
+            // The application closes the descriptor and keeps the mapping.
+            drop(p);
+        }
         // B locks (A's grant is recalled), reads "A" under its lock, writes
         // "B" at 100 and unlocks.
         let mut qb = open_rw(&fb)?;
@@ -4845,7 +4870,6 @@ fn mmap_release() -> Result<()> {
         map.msync()
             .map_err(|e| anyhow::anyhow!("P's msync after its unlock: {e}"))?;
         drop(map);
-        drop(p);
         for n in [a, b] {
             let path = n.mnt.join("f");
             eventually(
@@ -4865,7 +4889,7 @@ fn mmap_release() -> Result<()> {
             )?;
         }
         for c in &clients {
-            print_locks(NAME, c);
+            print_locks(name, c);
         }
         Ok(())
     })();
@@ -4938,19 +4962,45 @@ fn mmap_lapse() -> Result<()> {
         );
         drop(map);
         drop(p);
+        // S-clear: the application closed everything; the page that took the
+        // refusal stays in the kernel clean with "A" until the quarantine
+        // clears (the last write handle's release triggers a delivered
+        // invalidation). A new process stores one byte of the same page: the
+        // page is written back whole, and "A" must not come with it. Its
+        // writeback is refused until the clear is done.
+        let mut q = open_rw(&b.mnt.join("f"))?;
+        let qmap = Mapped::new(&q, PAGE_BYTES)?;
+        let began = Instant::now();
+        loop {
+            qmap.store(4000, b"Z");
+            match qmap.msync() {
+                Ok(()) => break,
+                Err(Code::Io) if began.elapsed() < Duration::from_secs(60) => {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(e) => bail!("Q's msync after the quarantine's clear: {e:?}"),
+            }
+        }
+        eprintln!(
+            "    {NAME}: Q's writeback accepted {:?} after the close",
+            began.elapsed()
+        );
+        drop(qmap);
+        let _ = q.flush();
         for n in [a, b, c] {
             let path = n.mnt.join("f");
             eventually(
-                "B at 100 and no A at 0 on every node",
+                "B at 100, Z at 4000 and no A at 0 on every node",
                 Duration::from_secs(30),
                 || {
                     let got = std::fs::read(&path)?;
                     anyhow::ensure!(
-                        got.len() >= 101 && got[0] == 0 && got[100] == b'B',
-                        "{}: file holds {:?} at 0 and {:?} at 100",
+                        got.len() >= 4001 && got[0] == 0 && got[100] == b'B' && got[4000] == b'Z',
+                        "{}: file holds {:?} at 0, {:?} at 100 and {:?} at 4000",
                         n.name,
                         got.first(),
-                        got.get(100)
+                        got.get(100),
+                        got.get(4000)
                     );
                     Ok(())
                 },
@@ -4958,6 +5008,64 @@ fn mmap_lapse() -> Result<()> {
         }
         for n in &clients {
             print_locks(NAME, n);
+        }
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
+/// S-big: a 256 MiB shared mapping with every page dirtied under a lock, left
+/// dirty past the unlock; the next node's lock (the release's launder walks
+/// 65,536 folios, each written back through the daemon) completes in bounded
+/// time and reads what was stored.
+fn mmap_big() -> Result<()> {
+    const NAME: &str = "lock-mmap-late-writeback-big";
+    const PAGES: usize = 65_536;
+    let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b"], &[], 0)?;
+    let result = (|| -> Result<()> {
+        let a = &clients[0];
+        let b = &clients[1];
+        let fa = a.mnt.join("big");
+        let fb = b.mnt.join("big");
+        {
+            let f = open_rw(&fa)?;
+            f.set_len((PAGES * PAGE_BYTES) as u64)?;
+            f.sync_all()?;
+        }
+        eventually("the file visible on B", Duration::from_secs(60), || {
+            anyhow::ensure!(std::fs::metadata(&fb)?.len() == (PAGES * PAGE_BYTES) as u64);
+            Ok(())
+        })?;
+        let p = open_rw(&fa)?;
+        fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's lock: {e}"))?;
+        let map = Mapped::new(&p, PAGES * PAGE_BYTES)?;
+        for page in 0..PAGES {
+            map.store(page * PAGE_BYTES + 7, b"S");
+        }
+        fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's unlock: {e}"))?;
+        let began = Instant::now();
+        let mut qb = open_rw(&fb)?;
+        fcntl_lock(&qb, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("B's lock: {e}"))?;
+        let took = began.elapsed();
+        eprintln!("    {NAME}: B's lock after {PAGES} dirty pages took {took:?}");
+        anyhow::ensure!(
+            took < Duration::from_secs(300),
+            "B's lock waited {took:?} for the release's launder"
+        );
+        for page in [0, 1, PAGES / 2, PAGES - 1] {
+            let got = read_at(&mut qb, (page * PAGE_BYTES + 7) as u64, 1)?;
+            anyhow::ensure!(got == b"S", "page {page}: B read {got:?} under its lock");
+        }
+        fcntl_lock(&qb, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0).ok();
+        drop(map);
+        for c in &clients {
+            print_locks(NAME, c);
         }
         Ok(())
     })();

@@ -8944,16 +8944,30 @@ impl Standalone {
                 }
                 Action::RebuildReplica { op } => self.pending_rebuild.push_back(op),
                 // No FUSE views here: nothing unflushed to flush, no kernel
-                // holding pages (ADR-92: confirmed as a view's launder would).
+                // holding pages. ADR-92: seeded by the grant (as the sim's):
+                // most launders are confirmed as a view's would be, one in
+                // eight answers clean unconfirmed (a relaunder), one in
+                // eight not delivered.
                 Action::LockFlush { ino, grant } => {
-                    if let Some(mark) = self.meta.locks().mark_launder(ino, grant) {
-                        self.meta.locks().confirm_launder(ino, grant, mark);
+                    let mode = if std::env::var_os("AUTHORITY_SIM_LAUNDER_FAULTS").is_some() {
+                        (grant.seq.wrapping_mul(13) ^ ino.wrapping_mul(5)) % 8
+                    } else {
+                        2
+                    };
+                    if mode > 1 {
+                        if let Some(mark) = self.meta.locks().mark_launder(ino, grant) {
+                            self.meta.locks().confirm_launder(ino, grant, mark);
+                        }
                     }
                     self.queue.push_back(Event::LockFlushed {
                         ino,
                         grant,
                         ok: true,
-                        kernel: constellation_authority::event::KernelState::Clean,
+                        kernel: if mode == 1 {
+                            constellation_authority::event::KernelState::Unlaundered
+                        } else {
+                            constellation_authority::event::KernelState::Clean
+                        },
                     })
                 }
                 Action::PersistLockHorizon { until } => {

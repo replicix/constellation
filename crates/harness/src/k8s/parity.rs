@@ -165,6 +165,8 @@ const CTO_STRICT: &str = "mounts with --cto strict (the driver mounts the defaul
 const LIFECYCLE: &str = "drives a local daemon's node.lifecycle (suspend, resume, metered network)";
 const SNAPSCHED: &str =
     "runs the snapshot scheduler on scenario timescales (CONSTELLATION_SNAPSCHED_*)";
+const MMAP: &str =
+    "maps the mounted file shared into the harness process (mmap, msync) on local mounts";
 const NODES3: &str =
     "runs three clients of one filesystem (the kind lane has two workers: a pool has two node-owned engine pods)";
 const NODES4: &str =
@@ -590,7 +592,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ("lock-failover", Skip::Local(&[KILL, NODES4])),
     ("lock-holder-killed-contention", Skip::Local(&[KILL, NODES4])),
     ("lock-fence-at-close", Skip::Local(&[P2P_CUT, NODES3])),
-    ("lock-mmap-late-writeback", Skip::Local(&[P2P_CUT, NODES3])),
+    ("lock-mmap-late-writeback", Skip::Local(&[MMAP])),
+    ("lock-mmap-closed-fd", Skip::Local(&[MMAP])),
+    ("lock-mmap-lapse-clear", Skip::Local(&[MMAP, P2P_CUT, NODES3])),
+    ("lock-mmap-big", Skip::Local(&[MMAP])),
     (
         "lock-release-at-close",
         Skip::Local(&["compares against mounts with CONSTELLATION_LOCKS=local"]),

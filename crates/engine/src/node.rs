@@ -3960,6 +3960,11 @@ mod tests {
             Laundered::Delivered,
             "no frontend yet: no kernel holds a page"
         );
+        assert_eq!(
+            events.launder(7, LaunderPurpose::Clear),
+            Laundered::NotDelivered,
+            "nothing was delivered: a quarantine is not cleared"
+        );
         events.set(Arc::new(Sink(Laundered::NotDelivered)));
         assert_eq!(
             events.launder(7, LaunderPurpose::Clear),

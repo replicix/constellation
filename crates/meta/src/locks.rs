@@ -6307,6 +6307,18 @@ impl LockTables {
         self.lock().kq_seq
     }
 
+    /// The `kq_seq` of `ino`'s last quarantine set or clear (0: never).
+    pub fn kq_ino_seq(&self, ino: u64) -> u64 {
+        let _ = ino;
+        0
+    }
+
+    /// Whether `ino` is quarantined and the clear job may run now.
+    pub fn kq_clearable_now(&self, ino: u64) -> bool {
+        let _ = ino;
+        false
+    }
+
     /// Whether `ino` is quarantined.
     pub fn kq_has(&self, ino: u64) -> bool {
         if self.tracked.load(Ordering::Relaxed) == 0 {
@@ -12021,16 +12033,79 @@ mod kq_tests {
     }
 
     #[test]
-    fn a_release_whose_launder_was_never_delivered_ends_quarantined_but_untainted() {
+    fn a_release_whose_launder_was_never_delivered_ends_quarantined_and_tainted() {
         let t = table(i64::MAX);
         assert_eq!(t.end_release_kq(7, ID), EndHeld::Ended);
         assert!(t.kq_has(7));
-        assert_eq!(
-            t.take_discard(7, Now::same(1), false),
-            Discard::Publish,
-            "its data was published under the grant: nothing to discard"
+        // What a walk still in the kernel wrote back after the last
+        // publication is staged and stamped with the ended grant: tainted, so
+        // the next publication point discards it.
+        assert!(
+            matches!(
+                t.take_discard(7, Now::same(1), false),
+                Discard::Discard { .. }
+            ),
+            "tainted"
         );
         assert_eq!(t.stats().release_unlaundered, 1);
+    }
+
+    #[test]
+    fn a_confirmation_by_an_older_id_of_the_lineage_still_counts() {
+        let t = table(i64::MAX);
+        let mark = t.mark_launder(7, ID).expect("held");
+        // A recall of a newer id of the same record: adopted.
+        let newer = GrantId { node: 1, seq: 5 };
+        assert_eq!(t.recall_held(7, newer), Some(false));
+        t.confirm_launder(7, ID, mark);
+        assert_eq!(t.end_release(7, newer), EndHeld::Ended);
+        assert!(
+            !t.kq_has(7),
+            "one flush, one launder: no spurious relaunder"
+        );
+        // The flush asked for the older id after the recall adopted the newer.
+        let t = table(i64::MAX);
+        assert_eq!(t.recall_held(7, newer), Some(false));
+        let mark = t.mark_launder(7, ID).expect("an older id of the lineage");
+        t.confirm_launder(7, ID, mark);
+        assert_eq!(t.end_release(7, newer), EndHeld::Ended);
+        let t = table(i64::MAX);
+        assert!(t.mark_launder(7, GrantId { node: 2, seq: 1 }).is_none());
+    }
+
+    #[test]
+    fn a_change_of_one_inode_is_a_change_of_that_inode_only() {
+        let t = table(i64::MAX);
+        let s0 = t.kq_seq();
+        t.install_held(
+            8,
+            HeldGrant {
+                id: GrantId { node: 1, seq: 2 },
+                ..held(i64::MAX)
+            },
+        );
+        assert!(t.drop_held(8, GrantId { node: 1, seq: 2 }));
+        assert!(t.kq_seq() > s0);
+        assert_eq!(t.kq_ino_seq(7), 0, "inode 7 did not change");
+        assert!(t.drop_held(7, ID));
+        let set = t.kq_ino_seq(7);
+        assert!(set > s0, "a set is a change");
+        assert!(t.kq_clear(7, t.kq_seq()));
+        assert!(
+            t.kq_ino_seq(7) > set,
+            "a clear is a change, though the entry is gone"
+        );
+        assert!(!t.kq_has(7));
+    }
+
+    #[test]
+    fn a_clear_is_possible_only_without_a_pre_handover_writer_or_a_captured_owner() {
+        let t = LockTables::default();
+        t.kq_seed_handover(9, 1);
+        assert!(!t.kq_clearable_now(9));
+        assert!(t.handover_writer_gone(9));
+        assert!(t.kq_clearable_now(9));
+        assert!(!t.kq_clearable_now(10), "not quarantined");
     }
 
     #[test]

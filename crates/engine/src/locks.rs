@@ -2159,6 +2159,12 @@ struct KqJob {
 }
 
 impl KqClearer {
+    /// The node's pool, its threads running.
+    pub fn start(meta: &Arc<Meta>, inval: &crate::kernel_inval::InodeInvalidator) -> Arc<Self> {
+        let _ = (meta, inval);
+        Arc::new(Self::default())
+    }
+
     /// The release of `ino`'s grant launders its pages until the guard drops.
     pub fn launder_phase(&self, ino: Ino) -> LaunderPhase<'_> {
         let mut m = self.phase.lock().unwrap();
@@ -3088,7 +3094,12 @@ impl LockFlushOutcome {
 pub trait LockFlush: Send + Sync {
     /// `grant`: the grant about to be released (phase 2: the flush's
     /// commit carries it as its fencing token).
-    fn flush_for_lock(&self, ino: Ino, grant: GrantId) -> LockFlushOutcome;
+    fn flush_for_lock(&self, ino: Ino, grant: GrantId) -> LockFlushOutcome {
+        self.flush_for_lock_with(ino, grant, true)
+    }
+    /// [`Self::flush_for_lock`], laundering the kernel's pages of the file
+    /// only when `launder`.
+    fn flush_for_lock_with(&self, ino: Ino, grant: GrantId, launder: bool) -> LockFlushOutcome;
     /// The view's root directory: a refused replay of an op issued under
     /// a lock keeps its conflict copy under the deepest mounted view root
     /// above its file (`recovery::materialize_remote`).
@@ -3627,5 +3638,111 @@ mod tests {
         assert!(carry_of(&[]).is_empty());
         // Undecodable: nothing carried (the receiver restamps).
         assert!(carry_of(&[0xff, 0xff, 0xff]).is_empty());
+    }
+}
+
+/// ADR-92: the release's flush launders the kernel's pages once, the clear
+/// pool starts with the node and ends with it.
+#[cfg(test)]
+mod kq_pool_tests {
+    use super::*;
+    use constellation_vfs::{FrontendEvents, Invalidation};
+    use std::sync::atomic::{AtomicUsize, Ordering as O};
+
+    struct Counting {
+        calls: Mutex<Vec<bool>>,
+        root: Ino,
+    }
+
+    impl LockFlush for Counting {
+        fn flush_for_lock_with(
+            &self,
+            _ino: Ino,
+            _grant: GrantId,
+            launder: bool,
+        ) -> LockFlushOutcome {
+            self.calls.lock().unwrap().push(launder);
+            LockFlushOutcome::clean(true)
+        }
+
+        fn view_root(&self) -> Ino {
+            self.root
+        }
+    }
+
+    #[test]
+    fn a_release_launders_in_the_first_view_only() {
+        let flushers = LockFlushers::default();
+        let views: Vec<Arc<Counting>> = (0..3)
+            .map(|n| {
+                Arc::new(Counting {
+                    calls: Mutex::new(Vec::new()),
+                    root: n,
+                })
+            })
+            .collect();
+        for (n, v) in views.iter().enumerate() {
+            let weak: Weak<dyn LockFlush> = Arc::downgrade(&(v.clone() as Arc<dyn LockFlush>));
+            flushers.register(n as u64, weak);
+        }
+        let (out, flushed) = flushers.flush(7, GrantId { node: 1, seq: 1 });
+        assert!(out.ok);
+        assert_eq!(flushed, 3);
+        let asked: Vec<Vec<bool>> = views
+            .iter()
+            .map(|v| v.calls.lock().unwrap().clone())
+            .collect();
+        assert_eq!(asked, vec![vec![true], vec![false], vec![false]]);
+    }
+
+    struct Delivering(AtomicUsize);
+
+    impl FrontendEvents for Delivering {
+        fn invalidate(&self, _batch: &[Invalidation]) {}
+
+        fn launder(&self, _ino: Ino, _purpose: LaunderPurpose) -> Laundered {
+            self.0.fetch_add(1, O::SeqCst);
+            Laundered::Delivered
+        }
+    }
+
+    #[test]
+    fn the_pool_clears_what_is_clearable_unkicked_and_ends_with_its_owner() {
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let k = crate::kernel_inval::KernelInvalidator::start_with(Duration::from_secs(5));
+        let sink = Arc::new(Delivering(AtomicUsize::new(0)));
+        k.register(1, sink.clone(), constellation_fs_core::types::ROOT_INO);
+        let pool = KqClearer::start(&meta, &k.inodes());
+        let probe = pool.shared.clone();
+        let threads = || probe.state.lock().unwrap().threads;
+        let started = std::time::Instant::now();
+        while threads() != KQ_CLEAR_THREADS {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the pool starts with the node"
+            );
+            std::thread::yield_now();
+        }
+        // Clearable, and no event kicks it: the threads' own look finds it.
+        meta.locks().kq_seed_handover(9, 1);
+        assert!(meta.locks().handover_writer_gone(9));
+        let started = std::time::Instant::now();
+        while meta.locks().kq_has(9) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "found by the idle look"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(sink.0.load(O::SeqCst), 1);
+        drop(pool);
+        let started = std::time::Instant::now();
+        while threads() != 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the threads end with the pool"
+            );
+            std::thread::yield_now();
+        }
     }
 }

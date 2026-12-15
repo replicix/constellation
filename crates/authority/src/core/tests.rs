@@ -307,11 +307,10 @@ impl Harness {
         } = &event
         {
             if !self.unconfirmed_launder {
-                // The grant held now: a release that went on under a newer
-                // id of its lineage is that id's.
-                let held = self.meta.locks().held(*ino).map_or(*grant, |h| h.id);
-                if let Some(mark) = self.meta.locks().mark_launder(*ino, held) {
-                    self.meta.locks().confirm_launder(*ino, held, mark);
+                // As the view does: by the id its flush was asked for (the
+                // table matches an older id of the held grant's lineage).
+                if let Some(mark) = self.meta.locks().mark_launder(*ino, *grant) {
+                    self.meta.locks().confirm_launder(*ino, *grant, mark);
                 }
             }
         }
@@ -37821,7 +37820,7 @@ mod locks {
     /// the last attempt the release ends with the inode quarantined and
     /// nothing tainted (what the flush published stays published).
     #[test]
-    fn adr92_an_undelivered_launder_retries_then_ends_quarantined_without_a_taint() {
+    fn adr92_an_undelivered_launder_retries_then_ends_quarantined_and_tainted() {
         let mut r = requester();
         let g3 = recalled_flushing(&mut r);
         for n in 1..constellation_meta::locks::LOCK_FLUSH_ATTEMPTS {
@@ -37847,10 +37846,39 @@ mod locks {
         assert!(r.meta.locks().kq_has(42));
         assert_eq!(
             r.meta.locks().take_discard(42, r.clk(), false),
-            constellation_meta::locks::Discard::Publish,
-            "nothing to discard: the data was published under the grant"
+            constellation_meta::locks::Discard::Discard { fenced: false },
+            "tainted: what a walk still in the kernel wrote back after the last publication goes"
         );
         assert_eq!(r.meta.locks().stats().release_unlaundered, 1);
+    }
+
+    /// ADR-92: the release wait's timer re-enters the decision with the answer
+    /// of the last flush; a kernel launder that was not delivered then is not
+    /// a new attempt (no flush asked again, no attempt counted) — the release
+    /// goes on.
+    #[test]
+    fn adr92_the_release_wait_timer_does_not_ask_for_another_flush() {
+        let mut r = requester();
+        let g3 = recalled_flushing(&mut r);
+        let out = r.step(Event::LockFlushed {
+            ino: 42,
+            grant: g3,
+            ok: true,
+            kernel: crate::event::KernelState::Unlaundered,
+        });
+        assert!(
+            flush_asked(&out, g3),
+            "the first answer asks again: {out:?}"
+        );
+        // The table now holds a confirmed launder (a later flush's), and the
+        // timer re-enters.
+        let mark = r.meta.locks().mark_launder(42, g3).expect("held");
+        r.meta.locks().confirm_launder(42, g3, mark);
+        let mut out = Vec::new();
+        r.core
+            .on_lock_flushed(r.clk(), 42, g3, true, None, &r.meta, &mut out);
+        assert!(!flush_asked(&out, g3), "no new flush: {out:?}");
+        assert!(released_g(&out, g3), "the release goes on: {out:?}");
     }
 
     /// ADR-92: a failed flush stays a taint with the quarantine, as before.

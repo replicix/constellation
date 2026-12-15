@@ -45,6 +45,7 @@ enum Delivery {
 
 /// Run by a launder with its ordinal, before it walks.
 type LaunderHook = Box<dyn Fn(usize) + Send + Sync>;
+type PageHook = Box<dyn Fn(u64) + Send + Sync>;
 
 struct Folio {
     bytes: Vec<u8>,
@@ -70,6 +71,9 @@ struct Kernel {
     on_launder: std::sync::Mutex<Option<LaunderHook>>,
     /// Run by a delivered launder after it walked, before it answers.
     after_launder: std::sync::Mutex<Option<LaunderHook>>,
+    /// Run by the walk before it writes a page back, with the page's offset:
+    /// the kernel waiting for the page's folio lock.
+    before_page: std::sync::Mutex<Option<PageHook>>,
 }
 
 impl Kernel {
@@ -84,6 +88,7 @@ impl Kernel {
             plain: AtomicUsize::new(0),
             on_launder: std::sync::Mutex::new(None),
             after_launder: std::sync::Mutex::new(None),
+            before_page: std::sync::Mutex::new(None),
         })
     }
 
@@ -176,6 +181,9 @@ impl Kernel {
     fn walk(&self, ino: Ino) {
         let pages: Vec<u64> = self.folios.lock().unwrap().keys().copied().collect();
         for page in pages {
+            if let Some(hook) = self.before_page.lock().unwrap().as_ref() {
+                hook(page);
+            }
             let dirty = self
                 .folios
                 .lock()
@@ -930,6 +938,135 @@ fn k10_a_resumed_views_write_handles_hold_a_quarantine_until_released() {
     e.fs.note_pre_handover_release(e.file, constellation_vfs::Fh(7));
     assert!(e.kq(), "one pre-handover writer is left");
     e.fs.note_pre_handover_release(e.file, constellation_vfs::Fh(8));
+    wait_for("the quarantine to clear", || !e.kq());
+    assert_eq!(e.kernel.calls(), vec![LaunderPurpose::Clear]);
+}
+
+/// K19: an unlocked `write(2)` of the file (no lock owner: not a writeback,
+/// so not exempt from the view's staging admission) takes the folio the walk
+/// reaches next and waits in admission for the staging the release's own
+/// session holds. The launder's wait sees no progress and an op of the file
+/// in flight: it must not wait for that op (it would wait for itself) but
+/// give up, so that the release's flush frees the staging, the write goes in
+/// and the walk goes on.
+#[test]
+fn k19_an_unlocked_write_blocked_in_admission_ahead_of_the_walk_does_not_wedge_the_release() {
+    let e = env_staging(Some(6000));
+    e.hold(GF, 20_000);
+    e.kernel.handles.store(1, O::SeqCst);
+    e.turn();
+    e.kernel.store(e.file, 0, b"A");
+    e.kernel.store(e.file, 4096, b"B");
+    let q_done = Arc::new(AtomicU32::new(0));
+    let q_result: Arc<std::sync::Mutex<Option<Result<u32, Code>>>> = Default::default();
+    let (fs, file) = (e.fs.clone(), e.file);
+    let (done, result) = (q_done.clone(), q_result.clone());
+    *e.kernel.before_page.lock().unwrap() = Some(Box::new(move |page| {
+        if page != 4096 {
+            return;
+        }
+        // Process Q, holding no lock: a plain write into the page the walk
+        // is about to take.
+        let (fs2, done2, result2) = (fs.clone(), done.clone(), result.clone());
+        std::thread::spawn(move || {
+            let caller = Caller::new(0, 0, Some(777));
+            let r = Blocking::run(|r| {
+                fs2.write(
+                    &OpCtx::new(OpKind::Write, &caller),
+                    file,
+                    constellation_vfs::Fh(2),
+                    4096,
+                    WriteData::Shared(bytes::Bytes::from(vec![b'Q'; 4096])),
+                    OpenFlags::WRITE,
+                    r,
+                )
+            })
+            .map_err(|e| e.code());
+            *result2.lock().unwrap() = Some(r);
+            done2.store(1, O::SeqCst);
+        });
+        // The walk waits for the folio Q holds until Q's write is answered.
+        wait_for("Q's write to be in flight", || fs.inflight.count(file) >= 1);
+        wait_for("Q's write to be answered", || done.load(O::SeqCst) == 1);
+    }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (fs, file) = (e.fs.clone(), e.file);
+    std::thread::spawn(move || {
+        let _ = tx.send(fs.flush_for_lock(file, GF));
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the release waits for an op its own session blocks");
+    assert!(out.ok, "the flush published");
+    assert_eq!(
+        out.kernel,
+        constellation_authority::KernelState::Unlaundered,
+        "the walk was stuck: not delivered, the flush goes on"
+    );
+    wait_for("Q's write", || q_done.load(O::SeqCst) == 1);
+    assert_eq!(*q_result.lock().unwrap(), Some(Ok(4096)));
+    // Q's session published, the walk's page goes in too.
+    e.publish();
+}
+
+/// K21: a quarantine set and cleared on another file inside a writeback's
+/// window is none of its business: it is accepted.
+#[test]
+fn k21_a_change_of_another_file_does_not_refuse_a_writeback() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.turn();
+    let other = e.meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap().ino;
+    let meta = e.meta.clone();
+    *e.fs.writeback_window.lock().unwrap() = Some(Box::new(move || {
+        meta.locks().kq_seed_handover(other, 1);
+        assert!(meta.locks().handover_writer_gone(other));
+        assert!(meta.locks().kq_clear(other, meta.locks().kq_seq()));
+    }));
+    e.kernel.store(e.file, 0, b"mine");
+    assert_eq!(e.kernel.flusher(e.file)[0].1, Ok(()));
+    *e.fs.writeback_window.lock().unwrap() = None;
+    e.publish();
+    assert_eq!(e.content(0, 4), b"mine".to_vec());
+    assert_eq!(e.locks().stats().kq_race_discards, 0);
+}
+
+/// K22: the file's quarantine set and cleared again inside the window (a
+/// set-then-clear) is seen: the writeback is refused and its staged bytes go.
+#[test]
+fn k22_a_set_then_clear_of_the_file_inside_the_window_is_seen() {
+    let e = env();
+    e.hold(GF, 20_000);
+    e.turn();
+    let (meta, file) = (e.meta.clone(), e.file);
+    *e.fs.writeback_window.lock().unwrap() = Some(Box::new(move || {
+        assert!(meta.locks().drop_held(file, GF));
+        assert!(meta.locks().kq_clear(file, meta.locks().kq_seq()));
+        assert!(!meta.locks().kq_has(file), "cleared again");
+    }));
+    e.kernel.store(e.file, 0, b"late");
+    assert_eq!(e.kernel.flusher(e.file)[0].1, Err(Code::Io));
+    *e.fs.writeback_window.lock().unwrap() = None;
+    e.consume_taint();
+    e.publish();
+    assert_eq!(e.content(0, 4), vec![0u8; 4]);
+    assert_eq!(e.locks().stats().kq_race_discards, 1);
+}
+
+/// K23: a quarantine with a pre-handover writer left is not laundered by the
+/// clear job (it could not clear it: the file's pages would go for nothing).
+#[test]
+fn k23_a_clear_job_does_not_launder_while_a_pre_handover_writer_is_left() {
+    let e = env();
+    e.locks().kq_seed_handover(e.file, 1);
+    e.cluster().kq_kick(e.file);
+    wait_for("the job to be looked at", || {
+        e.cluster().kq.jobs().is_empty()
+    });
+    assert!(e.kernel.calls().is_empty(), "no launder");
+    assert!(e.kq());
+    assert!(e.locks().handover_writer_gone(e.file));
+    e.cluster().kq_kick(e.file);
     wait_for("the quarantine to clear", || !e.kq());
     assert_eq!(e.kernel.calls(), vec![LaunderPurpose::Clear]);
 }
