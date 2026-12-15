@@ -1070,3 +1070,70 @@ fn k23_a_clear_job_does_not_launder_while_a_pre_handover_writer_is_left() {
     wait_for("the quarantine to clear", || !e.kq());
     assert_eq!(e.kernel.calls(), vec![LaunderPurpose::Clear]);
 }
+
+/// K19+R: the same wedge, with a non-holder R storing and syncing other pages
+/// of the file all through it (its writebacks are exempt in the phase and are
+/// answered, so the launder sees "progress" forever). The wait has a hard
+/// bound: the release ends, not delivered, the flush frees the staging, Q goes
+/// in, and the walk finishes.
+#[test]
+fn k19r_progress_by_another_writer_does_not_keep_the_release_waiting() {
+    let e = env_staging(Some(6000));
+    e.hold(GF, 20_000);
+    e.kernel.handles.store(1, O::SeqCst);
+    e.turn();
+    e.kernel.store(e.file, 0, b"A");
+    e.kernel.store(e.file, 4096, b"B");
+    let q_done = Arc::new(AtomicU32::new(0));
+    let stop = Arc::new(AtomicU32::new(0));
+    let (fs, file) = (e.fs.clone(), e.file);
+    let (done, stop2, kernel) = (q_done.clone(), stop.clone(), e.kernel.clone());
+    *e.kernel.before_page.lock().unwrap() = Some(Box::new(move |page| {
+        if page != 4096 {
+            return;
+        }
+        let (fs2, done2) = (fs.clone(), done.clone());
+        std::thread::spawn(move || {
+            let caller = Caller::new(0, 0, Some(777));
+            let _ = Blocking::run(|r| {
+                fs2.write(
+                    &OpCtx::new(OpKind::Write, &caller),
+                    file,
+                    constellation_vfs::Fh(2),
+                    4096,
+                    WriteData::Shared(bytes::Bytes::from(vec![b'Q'; 4096])),
+                    OpenFlags::WRITE,
+                    r,
+                )
+            });
+            done2.store(1, O::SeqCst);
+        });
+        // R: a writeback of another page now and then, more often than the
+        // launder's wait looks, for as long as the walk is held.
+        let (kernel2, stop3, file2) = (kernel.clone(), stop2.clone(), file);
+        std::thread::spawn(move || {
+            while stop3.load(O::SeqCst) == 0 {
+                let _ = kernel2.writeback(file2, 8192, vec![b'R'; 16]);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        wait_for("Q's write to be in flight", || fs.inflight.count(file) >= 1);
+        wait_for("Q's write to be answered", || done.load(O::SeqCst) == 1);
+    }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (fs, file) = (e.fs.clone(), e.file);
+    std::thread::spawn(move || {
+        let _ = tx.send(fs.flush_for_lock(file, GF));
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("another writer's writebacks kept the launder waiting for ever");
+    stop.store(1, O::SeqCst);
+    assert!(out.ok);
+    assert_eq!(
+        out.kernel,
+        constellation_authority::KernelState::Unlaundered
+    );
+    wait_for("Q's write", || q_done.load(O::SeqCst) == 1);
+    e.publish();
+}

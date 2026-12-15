@@ -4866,6 +4866,18 @@ fn mmap_release(close_fd: bool) -> Result<()> {
         qb.sync_all()?;
         fcntl_lock(&qb, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
             .map_err(|e| anyhow::anyhow!("B's unlock: {e}"))?;
+        if close_fd {
+            // K5, directly: the release that recalled A's grant wrote an
+            // invalidation (the file still had a write handle: the mapping
+            // keeps its description, no RELEASE came). Without the handle it
+            // would have answered clean and counted none.
+            let launders = locks_of(a)?["kernel_launders"].as_u64().unwrap_or(0);
+            anyhow::ensure!(
+                launders >= 1,
+                "A's release of the grant counted {launders} delivered launders: the file looked \
+                 closed to the sink while its mapping lives"
+            );
+        }
         // P's late writeback.
         map.msync()
             .map_err(|e| anyhow::anyhow!("P's msync after its unlock: {e}"))?;

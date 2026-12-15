@@ -6330,6 +6330,12 @@ impl LockTables {
         self.lock().kq_changed.get(&ino).copied().unwrap_or(0)
     }
 
+    /// Tests: the files `kq_changed` keeps.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn kq_changed_len(&self) -> usize {
+        self.lock().kq_changed.len()
+    }
+
     /// Whether `ino` is quarantined and the clear job may run now: no fenced
     /// owner holds a local lock on it and no pre-handover writer is left.
     pub fn kq_clearable_now(&self, ino: u64) -> bool {
@@ -12116,6 +12122,21 @@ mod kq_tests {
             "a clear is a change, though the entry is gone"
         );
         assert!(!t.kq_has(7));
+    }
+
+    #[test]
+    fn the_per_file_change_record_is_bounded_and_never_reads_an_evicted_file_as_unchanged() {
+        let t = LockTables::default();
+        let before = t.kq_seq();
+        for n in 0..(ENDED_KEPT as u64 + 50) {
+            t.kq_seed_handover(1_000 + n, 1);
+        }
+        assert!(t.kq_changed_len() <= ENDED_KEPT, "bounded");
+        assert!(
+            t.kq_ino_seq(1_000) > before,
+            "the first file, evicted long ago, is not read as unchanged since a reading before its set"
+        );
+        assert!(t.kq_has(1_000), "the quarantine itself is never evicted");
     }
 
     #[test]
