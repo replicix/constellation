@@ -1221,3 +1221,52 @@ fn an_abandon_waiting_for_a_window_when_the_root_is_deposed_ends_in_an_error() {
     assert!(!h.core.dl.gens[&gen].ended);
     assert!(h.core.dl.abandons.is_empty());
 }
+
+/// SHOULD-7 (lock twin): the holder is cut off from its root after its last
+/// granted renewal; the root's abandon outwaits that window and then grants
+/// the same inode elsewhere. Past the window the holder must not mint a lock
+/// grant either (its table is not the root's any more), or two nodes hold
+/// the exclusive lock at once. A peer asks the holder for an exclusive lock
+/// two lock TTLs after the window's end.
+#[test]
+fn a_cut_off_holder_grants_no_lock_past_its_last_renewals_window() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, 5_000));
+    assert!(
+        !h.core.deleg_lock_waits(dir, GEN, &h.meta),
+        "the first granting answer did not open the subtree's locks"
+    );
+    let window_end = h.core.dl.mine[&GEN].read_until.0;
+    assert_eq!(window_end, sent + 5_000 - margin(&h), "the read window");
+    let late = window_end + 2 * h.core.lock_ttl_ms();
+    advance_to(&mut h, late);
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::LockRequest {
+            req: OpId(900),
+            ino: dir,
+            mode: constellation_meta::locks::LockMode::Exclusive,
+            blocking: false,
+            sent: h.honour(),
+            clock: 1,
+            incarnation: 1,
+            waited_ms: 0,
+        },
+    });
+    let replies: Vec<_> = sends(&out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::LockReply { outcome, .. } => Some((to, outcome.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(!replies.is_empty(), "no answer to the request: {out:?}");
+    assert!(
+        !replies
+            .iter()
+            .any(|(_, o)| matches!(o, crate::event::LockOutcome::Granted { .. })),
+        "a holder cut off for {} ms past its window granted a lock: {replies:?}",
+        2 * h.core.lock_ttl_ms()
+    );
+}
