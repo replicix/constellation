@@ -3885,6 +3885,7 @@ Harness scenarios (the harness process is the application: it calls
 | `lock-latency` | measurements: first lock from a non-sequencer, cached re-locks, the sequencer's own locks, a contended handoff, and a lone node under `cluster` against `local` |
 | `lock-holder-killed-contention` | four nodes increment one `flock`ed counter (read, add, write, `fsync`); the holder is `kill -9`'d with the lock held. The survivors stall only until its grant is outwaited (ttl + margin, never less than its remaining life), hand the lock on with no further outwait (the owner's `recalls_expired` is 1), and the count is exact. Then a node killed while parked first in line costs the next waiter nothing (granted within milliseconds of the unlock, not ttl + margin later) |
 | `lock-fence-at-close` | B writes under a lock and is cut from the owner past its grant; C takes the lock and writes. B's close returns `EIO` (`fcntl` closed while still locked; `flock` unlocked first, then closed), and the file holds C's data on every node |
+| `lock-mmap-late-writeback` | ADR-92: a store through a shared writable `mmap`, made under a lock and left dirty past the unlock, is written back under the grant that covered it or never. Release (two nodes): P on A stores "A" at 0 and unlocks without `msync`; B locks (A's grant is recalled, its pages are written back under it and dropped), reads "A" under its lock, writes "B" at 100 of the same page; P's `msync` answers 0 and the file holds both on every node (before: P's stale page erased B's write). Lapse (three nodes, ttl 3 s): B's grant lapses while its page is dirty; C writes "B" at 100; P's `msync` answers `EIO`, "A" never reaches the file |
 | `lock-stall-lone-node` | plan 41 L3: `lock-lapse-lone-node`'s workload with one of the core's own metadata commits holding the store's writer lock 5/12/20 s (`CONSTELLATION_FAULT_STORE_STALL_FILE`, `once core-only`) instead of a freeze: the node's lock lane renews its own grant off the stuck core, so no op answers `EIO`, no owner is fenced, the lock is never lost, `locks.lane.own_renewals > 0` and no op parked for a lapsed grant (`lapse_parks` 0, `late_admitted` 0); the tree holds what answered `OK`, fsck is clean also after a remount. `CONSTELLATION_HARNESS_LONE_LANE=off` runs the daemon with `CONSTELLATION_LOCK_LANE=off` and expects the lapse, read from the parking (plan 43's lapse parking keeps the owner from being fenced: the ops park for most of the stall, `lapse_parks > 0`): the in-scenario fail-before, proving the fault point reaches the core |
 | `lock-store-stall-past-lease` | plan 41 L3's cap: a lone node, lease 12 s, one core commit holding the store 20 s (more than is left of the lease): the lane renews the node's own grant up to the lease's usable end and the grant lapses there, never later (read from the lapse parking: `lapse_parks > 0`, the I/O parked for the rest of the stall, then admitted late) |
 | `lock-device-stall-lone-node` | plan 41 section 9's real-device run: `lock-stall-lone-node`'s workload with `TMPDIR` on a dm device (`CONSTELLATION_HARNESS_STALL_DM`) frozen by `dmsetup suspend`/`resume` for `CONSTELLATION_HARNESS_STALL_MS` (15 s) under 8 fsyncing threads; `CONSTELLATION_HARNESS_DEVICE_HOOK slow\|fast` swaps the dm-delay table around the workload; lane on: no lapse, no `EIO`, nothing fenced (`bench/lock-lane`); `CONSTELLATION_HARNESS_LONE_LANE=off` only records |
@@ -3997,6 +3998,42 @@ debug and in release, or reasoned equivalent:
 | `x_n1_cache_kept` | the replay snapshot of a release decision is kept after it | N1 |
 | `x_n3_resend_old_id` | a resend keeps the id the op was tagged with | N3 |
 | `x_i1_refresh_ignores_lineage` | `refresh_tag` does not map an id to its current one | I1 (core and engine) |
+
+### Q-LOCK-KERNEL-BUFFERED (ADR-92): mutation rows
+
+`cargo test -p constellation-engine --lib kbuf_tests` (K1-K18 over a fake
+kernel), `cargo test -p constellation-meta --lib kq_tests`,
+`cargo test -p constellation-authority --lib adr92`,
+`cargo test -p constellation-frontend-fuse --lib -- notify pagecache`, and the
+harness scenario `lock-mmap-late-writeback` hold the tests of
+[ADR-92](../../explanation/DECISIONS.md#adr-92-a-page-dirtied-under-a-grant-is-published-under-it-or-never).
+Each row below is one mutation of the fix, killed (its named test fails) in
+debug and in release; each is a table entry of (file, old text, new text,
+tests) applied to a fresh archive of the fix.
+
+| row | mutation | killer |
+|---|---|---|
+| `m1` | a release does not launder | K3, K13 (and the scenario's release phase) |
+| `m2` | `taint()` sets no quarantine | K1, K2 and the `kq_tests` that set it per taint path |
+| `m3` | `take_discard` clears the quarantine with the taint | K1 |
+| `m4` | no quarantine check before a page writeback stages | K2 (the other staged `write(2)` data of the file is discarded with the refusal) |
+| `m5` | no quarantine check after the writeback was staged | K9 |
+| `m6` | `end_held` ignores the launder mark | K5, K17 |
+| `m7` | `kq_clear` ignores the sequence a clear began at | `kq_tests::a_clear_that_began_before_a_set_does_not_clear` |
+| `m8` | the clear job ignores a captured owner | K8 |
+| `m9` | the sink answers `Clean` to a release whatever the write handles | `notify::tests` (a release with a write handle writes the invalidation, ENOENT with a handle is not delivered) |
+| `m10` | a release treats `NotDelivered` as delivered | K4, K16 |
+| `m11` | the quarantine check applies without cluster locks | K6 (a quarantine in the table is not consulted) |
+| `m12` | a resumed view's write handles seed no quarantine | K10 |
+| `m13` | `Clear` accepts `Clean` | `notify::tests` (a clear always writes the invalidation) |
+| `m14` | the mark confirms itself (one phase) | K16, K4 |
+| `m15` | relaunders uncapped | K17 |
+| `m16` | a lock grant with a quarantine uses the plain invalidation | K12 |
+| `m17` | an undelivered clear clears | K14 |
+| `m18` | launder after the M14 fence (swapped) | K13 |
+| `m19` | the launder phase does not exempt the writeback from the view's staging admission | K11 (the release stays behind its own launder) |
+| `m20` | ENOENT with write handles is delivered | `notify::tests` |
+| `m21` | a clear does not bump the quarantine sequence | `kq_tests::the_sequence_is_monotonic_and_bumped_by_every_set_and_clear` |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

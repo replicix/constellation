@@ -10072,13 +10072,19 @@ blocking-pool thread) and the clear jobs, never a FUSE worker or the
 invalidation thread. The walk waits on folio locks (held by in-flight reads,
 readahead and write-through `WRITE`s), writeback (`WRITE_CACHE`) and
 `i_mmap`; FUSE workers' replies release all of them. (i) The read path
-(`View::read`: `admit!`, `lock_read_gate`, `lock_owner_gate`) waits only on a
-lapsing-grant park, whose verdict comes from the core's lapse tick, never on
-`publishing`, `fixed_tag_scope`, `inode_ops` or the release thread. (ii) The
-write path of a page writeback likewise: `lock_fenced` and
-`lock_discard_tainted_for_write` park only on a lapsing verdict, and admission
-is exempt in the launder phase. (iii) `flush_for_lock` holds no `inode_ops`,
-write-shard or meta-table lock during the launder. Residual: all workers
+(`View::read`: `admit!`, `lock_read_gate`, `lock_owner_gate`, then
+`do_read_zc`) waits on a lapsing-grant park, whose verdict comes from the
+core's lapse tick, and on the file's `inode_ops` lock, which only write,
+flush and discard ops hold and which none of them keeps while it waits for the
+kernel or for a release; it never waits on `publishing`, `fixed_tag_scope` or
+the release thread (neither `View::read` nor `View::write` calls
+`begin_close`, `ClusterLocks::publishing` or `fixed_tag_scope`). (ii) The write path of a page writeback likewise:
+`lock_fenced` and `lock_discard_tainted_for_write` park only on a lapsing
+verdict, admission is exempt in the launder phase, and `inode_ops` is taken
+after both. (iii) `flush_for_lock` holds no `inode_ops`, write-shard or
+meta-table lock during the launder: `launder_for_release` runs before
+`flush_inode`, whose `inode_ops` hold it then takes (grep `inode_ops` over
+`view/lock_gate.rs`: none). Residual: all workers
 stuck elsewhere gives no progress, so `NotDelivered`: the data is published
 under gF, the file quarantined; the invalidation thread stays in the kernel
 until a worker answers (the module doc's window; the zombie reaper covers a
