@@ -26,7 +26,7 @@ const ARCHIVE: usize = 3;
 
 /// Node 3 holds generation 7 of `/d` as `kind` (the root is node 1), installed
 /// from the log, its first renewal answered.
-fn holder(kind: SubtreeKind) -> (Harness, Ino) {
+pub(super) fn holder(kind: SubtreeKind) -> (Harness, Ino) {
     let mut h = Harness::new(3);
     h.core.cfg.delegation = true;
     h.core.cfg.p2p = true;
@@ -66,7 +66,7 @@ fn holder(kind: SubtreeKind) -> (Harness, Ino) {
 /// Node `from`'s create of `name` in `dir`, rid sequence `seq`, request
 /// `req`, forwarded to node 3 and routed by generation 7; the inode it
 /// names.
-fn forward(
+pub(super) fn forward(
     h: &mut Harness,
     dir: Ino,
     from: NodeId,
@@ -108,7 +108,7 @@ fn forward(
 
 /// The reply to request `req` sent to node `to` in `out`: its outcome and
 /// position.
-fn reply(out: &[Action], to: NodeId, req: u64) -> Option<(MutateOutcome, Position)> {
+pub(super) fn reply(out: &[Action], to: NodeId, req: u64) -> Option<(MutateOutcome, Position)> {
     sends(out).into_iter().find_map(|(t, m)| match m {
         PeerMsg::MutateReply {
             req: r,
@@ -120,7 +120,7 @@ fn reply(out: &[Action], to: NodeId, req: u64) -> Option<(MutateOutcome, Positio
     })
 }
 
-fn accepted_to(out: &[Action], to: NodeId, req: u64) -> bool {
+pub(super) fn accepted_to(out: &[Action], to: NodeId, req: u64) -> bool {
     matches!(
         reply(out, to, req),
         Some((MutateOutcome::Accepted { .. }, _))
@@ -130,7 +130,7 @@ fn accepted_to(out: &[Action], to: NodeId, req: u64) -> bool {
 /// A segment carrying the create of `ino` as row `(7, idx)` of the
 /// generation is applied here, and the core looks at its parks, as the tail
 /// apply path does.
-fn log_carries(
+pub(super) fn log_carries(
     h: &mut Harness,
     seq: u64,
     (dir, name, ino): (Ino, &str, Ino),

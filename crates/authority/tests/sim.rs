@@ -25999,8 +25999,10 @@ fn a_drop_fills_the_stream_indices_it_rolls_back() {
 fn a_reappended_seed_is_dropped_under_its_own_rid() {
     // (ADR-87 moved 226 off the drop; of seeds 0..299 the finder gives 35, 172,
     // 184, 206, 222, 235, 251 and 279.)
+    // (The stranded sticky holder's lease read moved 414 off the drop: 35 of the
+    // same finder's list takes its place.)
     let report = run_seed(
-        414,
+        35,
         config_variant(far_root_writes_config(), "lost-chunk-late"),
     )
     .unwrap();
@@ -26436,9 +26438,10 @@ fn the_root_own_controls_fail_the_oracles() {
         let (mut failed, mut named) = (0, 0);
         // (ADR-88's stamps before the first forward: no seed of 0..250 fails the
         // deposed control any more, with the knob too; 507 is the first of
-        // 250..4,000 that does.)
+        // 250..4,000 that does. A stranded sticky holder's lease read moved the
+        // schedules again: 131 is the first of 0..4,000 that does.)
         let seeds = if name == "deposed_root_strands_own_stream" {
-            507..508
+            131..132
         } else {
             0..250
         };
@@ -26857,6 +26860,20 @@ fn a_roots_own_leave_ends_its_own_sticky_stream() {
             )
         });
         assert_eq!(r.leave_driver.own, 1, "seed {seed}: the root did not leave");
+    }
+}
+
+/// Q-STICKY-LEAVE-HANG: the root's own leave released the lease while two
+/// sticky holders still had rows it had not acknowledged. Nothing told them
+/// and nobody else needed a sequencer: their client ops were never answered
+/// (seeds 1062 and 1338 of `+settle+s3ack`, which ended at the client cap).
+#[test]
+fn a_roots_own_leave_does_not_strand_its_sticky_holders_rows() {
+    let label = "sticky-leave-root-self+settle+s3ack";
+    for seed in [1062u64, 1338] {
+        run_seed(seed, label_config(label)).unwrap_or_else(|e| {
+            panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
+        });
     }
 }
 
@@ -27840,6 +27857,8 @@ fn s3ack_holder_cut_from_the_root_does_not_land_after_the_eio() {
 /// no seed of 0..2,999 has the root ask a live holder any more; 5562 and 6858
 /// of 3,000..8,999 do, 217, 1456, 1638 and 1918 of 0..2,999 hold an op for its
 /// holder's commit.)
+/// (A stranded sticky holder's lease read moved 1638 and 1918 off the path: 71
+/// and 1384 of 0 to 2,999 hold an op for its holder's commit.)
 /// (a settle's refusal parked for the log says `Held`, and a held settle asks
 /// the touched holder when its root is not reached: ADR-77's amendment of
 /// 2026-12-12 moved 5562, 6858, 217 and 1456 off the path: 303 and 323 of 0 to
@@ -27847,7 +27866,7 @@ fn s3ack_holder_cut_from_the_root_does_not_land_after_the_eio() {
 #[test]
 fn s3ack_a_roots_own_op_under_a_designated_holder_is_answered() {
     let (mut redirects, mut holds, mut longest) = (0, 0, 0);
-    for seed in [303, 323, 1638, 1918] {
+    for seed in [303, 323, 71, 1384] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000")
@@ -27911,7 +27930,7 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
     let (mut failed, mut asks) = (Vec::new(), 0);
     // (Seed 38 gave way to 71 under ADR-90, as avail2's pin: a settle probed
     // beside the lease path, by the finder, of seeds 0..399.)
-    for seed in [2, 212, 19, 305, 71] {
+    for seed in [2, 212, 19, 25, 71] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
             ..label_config("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000")
@@ -27954,6 +27973,8 @@ fn qsla_s3ack_settle_on_the_lease_path_asks_a_reachable_sequencer() {
 /// lr.)
 /// (the rebase onto ADR-87's answers and ADR-88 moved 292 off the path (no gate
 /// held a settle), at lr: 412 of 0 to 2,999 takes its place.)
+/// (A stranded sticky holder's lease read moved 412 and 562 off the path, both
+/// at lr: 416 and 538 of 0 to 1,499 take their places.)
 #[test]
 fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
     let (mut failed, mut held) = (Vec::new(), 0);
@@ -27962,8 +27983,8 @@ fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
         (1118, false),
         (1178, false),
         (644, true),
-        (412, true),
-        (562, true),
+        (416, true),
+        (538, true),
     ] {
         let base = label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000");
         let config = if lr {
@@ -28005,10 +28026,12 @@ fn gbusy_a_gated_root_holds_a_settle_until_it_opens() {
 /// the touched holder when its root is not reached: ADR-77's amendment of
 /// 2026-12-12 moved 174 off the path (no own settle held for its gate): 345 of
 /// 0 to 400, the first beside 218, takes its place.)
+/// (A stranded sticky holder's lease read moved 2409, 218 and 345 off the path:
+/// 1709, 2487 and 2777 of 0 to 3,999 take their places beside 1029.)
 #[test]
 fn gbusy_a_gated_root_holds_its_own_settle() {
     let (mut failed, mut held) = (Vec::new(), 0);
-    for seed in [2409, 1029, 218, 345] {
+    for seed in [1709, 1029, 2487, 2777] {
         let config = label_config("delegated-designated+unsettled+s3ack+part2-1_4000_12000");
         match run_seed(seed, config) {
             Ok(report) => {
@@ -30013,7 +30036,7 @@ fn the_controls_also_fire_under_the_fixes_answers() {
                 ..far_root_writes_paused_config()
             },
             far_root_writes_paused_config(),
-            &[60, 215],
+            &[525, 215],
             &["deposed_root_strands_own_stream"],
         ),
         (

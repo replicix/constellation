@@ -110817,6 +110817,8 @@ mod ackfix_req;
 mod lockspan_model;
 #[path = "stale_root_tests.rs"]
 mod stale_root;
+#[path = "stickyleave_tests.rs"]
+mod stickyleave;
 
 #[path = "doubtfence_tests.rs"]
 mod doubtfence;
