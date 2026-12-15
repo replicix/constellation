@@ -3886,7 +3886,7 @@ Harness scenarios (the harness process is the application: it calls
 | `lock-holder-killed-contention` | four nodes increment one `flock`ed counter (read, add, write, `fsync`); the holder is `kill -9`'d with the lock held. The survivors stall only until its grant is outwaited (ttl + margin, never less than its remaining life), hand the lock on with no further outwait (the owner's `recalls_expired` is 1), and the count is exact. Then a node killed while parked first in line costs the next waiter nothing (granted within milliseconds of the unlock, not ttl + margin later) |
 | `lock-fence-at-close` | B writes under a lock and is cut from the owner past its grant; C takes the lock and writes. B's close returns `EIO` (`fcntl` closed while still locked; `flock` unlocked first, then closed), and the file holds C's data on every node |
 | `lock-mmap-late-writeback` | ADR-92: a store through a shared writable `mmap`, made under a lock and left dirty past the unlock, is written back under the grant that covered it or never. Release (two nodes): P on A stores "A" at 0 and unlocks without `msync`; B locks (A's grant is recalled, its pages are written back under it and dropped), reads "A" under its lock, writes "B" at 100 of the same page; P's `msync` answers 0 and the file holds both on every node (before: P's stale page erased B's write) |
-| `lock-mmap-closed-fd` | ADR-92 (K5): the same release with P closing its descriptor and keeping the mapping: the mapping keeps the open file description, so the file still has a write handle at the release and its pages are written back |
+| `lock-mmap-closed-fd` | ADR-92 (K4, K5): the same release with P closing its descriptor and keeping the mapping: the close's flush writes the page back before the unlock is forgotten (K4), and the mapping keeps the open file description, so the file still has a write handle at the release (K5). It passes on the base too (the close's writeback publishes the page): it guards the premises, it cannot make a holder dirty a page after the last close (the unlock needs a descriptor) |
 | `lock-mmap-lapse-clear` | ADR-92 (three nodes, ttl 3 s): B's grant lapses while its page is dirty; C writes "B" at 100; P's `msync` answers `EIO`, "A" never reaches the file; then the application closes everything and a new process stores one byte of the same page: its writeback is refused until the quarantine clears, then accepted, and "A" still never reaches the file |
 | `lock-mmap-big` | ADR-92: a 256 MiB mapping with every page dirtied under a lock, left dirty past the unlock; the next node's lock completes in bounded time and reads the stored bytes. (One cluster per scenario: the verifier reads every daemon log of a scenario as one history, and fresh clusters reuse inode and grant numbers) |
 | `lock-stall-lone-node` | plan 41 L3: `lock-lapse-lone-node`'s workload with one of the core's own metadata commits holding the store's writer lock 5/12/20 s (`CONSTELLATION_FAULT_STORE_STALL_FILE`, `once core-only`) instead of a freeze: the node's lock lane renews its own grant off the stuck core, so no op answers `EIO`, no owner is fenced, the lock is never lost, `locks.lane.own_renewals > 0` and no op parked for a lapsed grant (`lapse_parks` 0, `late_admitted` 0); the tree holds what answered `OK`, fsck is clean also after a remount. `CONSTELLATION_HARNESS_LONE_LANE=off` runs the daemon with `CONSTELLATION_LOCK_LANE=off` and expects the lapse, read from the parking (plan 43's lapse parking keeps the owner from being fenced: the ops park for most of the stall, `lapse_parks > 0`): the in-scenario fail-before, proving the fault point reaches the core |
@@ -4003,6 +4003,13 @@ debug and in release, or reasoned equivalent:
 | `x_i1_refresh_ignores_lineage` | `refresh_tag` does not map an id to its current one | I1 (core and engine) |
 
 ### Q-LOCK-KERNEL-BUFFERED (ADR-92): mutation rows
+
+The authority sim and the engine's standalone driver confirm every release's
+launder as a view's would; with `AUTHORITY_SIM_LAUNDER_FAULTS` set (a sweep
+arm: `cst-sweep --arm launder=AUTHORITY_SIM_LAUNDER_FAULTS=1`) one flush in
+eight answers clean without the confirmation (a relaunder, up to the cap) and
+one in eight answers not delivered (retried, then the release ends
+quarantined). Off by default: the pinned seeds keep their schedules.
 
 `cargo test -p constellation-engine --lib kbuf_tests` (K1-K18 over a fake
 kernel), `cargo test -p constellation-meta --lib kq_tests`,
