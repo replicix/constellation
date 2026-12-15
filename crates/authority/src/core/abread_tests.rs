@@ -1322,6 +1322,44 @@ fn own_lock_granted(h: &mut Harness, op: u64, ino: Ino) -> bool {
     })
 }
 
+/// Node 2 renews (or, `late`, re-admits; `rotate`, rotates) its grant `id` on
+/// `ino` now: the one result.
+fn lock_renew(
+    h: &mut Harness,
+    req: u64,
+    ino: Ino,
+    id: constellation_meta::locks::GrantId,
+    late: bool,
+    rotate: bool,
+) -> crate::event::LockRenewResult {
+    let out = h.step(Event::Peer {
+        from: 2,
+        msg: PeerMsg::LockRenew {
+            req: OpId(req),
+            entries: vec![crate::event::LockRenewEntry {
+                ino,
+                grant: id,
+                mode: constellation_meta::locks::LockMode::Exclusive,
+                late,
+                rotate,
+            }],
+            sent: h.honour(),
+            clock: 1,
+        },
+    });
+    sends(&out)
+        .into_iter()
+        .find_map(|(_, m)| match m {
+            PeerMsg::LockRenewed { results, .. } => results.first().map(|r| r.2),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no renewal answer: {out:?}"))
+}
+
+fn is_renew_no_authority(r: &crate::event::LockRenewResult) -> bool {
+    matches!(r, crate::event::LockRenewResult::NotOwner { owner: 0, gen: 0 })
+}
+
 /// A holder with its first granting renewal answered (window of `ttl`):
 /// the harness, the directory and the window's end on the honour clock.
 fn holder_with_window(ttl: u64) -> (Harness, Ino, i64) {
@@ -1427,30 +1465,7 @@ fn a_lock_renewal_is_capped_by_the_window_and_refused_at_its_end() {
     let (mut h, dir, end) = holder_with_window(15_000);
     let outcomes = peer_lock(&mut h, 940, dir);
     let id = granted_id(&outcomes);
-    let renew = |h: &mut Harness, req: u64| {
-        let out = h.step(Event::Peer {
-            from: 2,
-            msg: PeerMsg::LockRenew {
-                req: OpId(req),
-                entries: vec![crate::event::LockRenewEntry {
-                    ino: dir,
-                    grant: id,
-                    mode: constellation_meta::locks::LockMode::Exclusive,
-                    late: false,
-                    rotate: false,
-                }],
-                sent: h.honour(),
-                clock: 1,
-            },
-        });
-        sends(&out)
-            .into_iter()
-            .find_map(|(_, m)| match m {
-                PeerMsg::LockRenewed { results, .. } => results.first().map(|r| r.2),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no renewal answer: {out:?}"))
-    };
+    let renew = |h: &mut Harness, req: u64| lock_renew(h, req, dir, id, false, false);
     let mut req = 941;
     while h.honour().0 + 2_000 < end - 3 * margin(&h) {
         h.advance(2_000);
@@ -1466,8 +1481,27 @@ fn a_lock_renewal_is_capped_by_the_window_and_refused_at_its_end() {
         }
         req += 1;
     }
+    // The last grant is still live (it ends with the window): half a margin
+    // before the end the cap is below zero, so no renewal.
+    let half = margin(&h) / 2;
+    advance_to(&mut h, end - half);
+    assert!(
+        h.meta
+            .locks()
+            .own_grant(dir, 2, h.clk().wait)
+            .is_some_and(|g| g.until.since(h.clk().wait) > 0),
+        "the last grant lapsed before the probe: the probe would be vacuous"
+    );
+    let near_end = renew(&mut h, req);
+    assert!(
+        matches!(
+            near_end,
+            crate::event::LockRenewResult::NotOwner { owner: 0, gen: 0 }
+        ),
+        "renewed half a margin before the window's end: {near_end:?}"
+    );
     advance_to(&mut h, end);
-    let at_end = renew(&mut h, req);
+    let at_end = renew(&mut h, req + 1);
     assert!(
         !matches!(at_end, crate::event::LockRenewResult::Ok { .. }),
         "renewed at the window's end: {at_end:?}"
@@ -1497,9 +1531,19 @@ fn a_parked_waiter_woken_after_the_window_is_not_granted() {
     advance_to(&mut h, end + 1);
     let mut all = super::lockspan::fire_all(&mut h);
     h.core.on_lock_waiter_tick(h.clk(), &h.meta, &mut all);
+    let to_4: Vec<_> = sends(&all)
+        .into_iter()
+        .filter(|(to, _)| *to == 4)
+        .collect();
     assert!(
         !lock_outcomes(&all).iter().any(is_granted),
         "a waiter woken after the window was granted: {all:?}"
+    );
+    // Node 4 is told to ask the lease (`NotOwner { 0 }`), or is left to ask
+    // again; never answered by anything else.
+    assert!(
+        lock_outcomes(&all).iter().all(is_no_authority),
+        "node 4 was answered {to_4:?}"
     );
     assert_eq!(
         h.core.lock_waiters(),
@@ -1596,4 +1640,143 @@ fn the_unbounded_reads_knob_does_not_weaken_the_locks() {
     let outcomes = peer_lock(&mut h, 970, dir);
     assert!(outcomes.iter().all(is_no_authority), "{outcomes:?}");
     assert!(!own_lock_granted(&mut h, 971, dir), "own client granted");
+}
+
+/// S4: every other way a lock is minted or extended takes the route and its
+/// cap: a late re-admission, a rotation, a reclaim of an id the table does
+/// not know, all past the window, are refused as having no authority
+/// (`NotOwner { 0 }`, before the table is looked at), though the stream's
+/// `until` is unbounded. In the window the same requests are served (the
+/// refusal is the window's, not the request's).
+#[test]
+fn a_late_a_rotating_and_a_reclaiming_renewal_past_the_window_are_refused() {
+    let unknown = constellation_meta::locks::GrantId { node: 1, seq: 987_654 };
+    for (name, late, rotate, known) in [
+        ("late", true, false, true),
+        ("rotate", false, true, true),
+        ("reclaim", false, false, false),
+        ("late reclaim", true, false, false),
+    ] {
+        let (mut h, dir, end) = holder_with_window(5_000);
+        let at = end - 3 * margin(&h);
+        advance_to(&mut h, at);
+        let id = granted_id(&peer_lock(&mut h, 980, dir));
+        let id = if known { id } else { unknown };
+        if rotate {
+            // The positive control: inside the window a rotation is served.
+            let r = lock_renew(&mut h, 981, dir, id, false, true);
+            assert!(
+                matches!(r, crate::event::LockRenewResult::Ok { .. }),
+                "{name}: a rotation inside the window: {r:?}"
+            );
+        }
+        advance_to(&mut h, end + 1);
+        let id = if rotate {
+            h.meta
+                .locks()
+                .own_grant(dir, 2, h.clk().wait)
+                .map_or(id, |g| g.id)
+        } else {
+            id
+        };
+        let r = lock_renew(&mut h, 982, dir, id, late, rotate);
+        assert!(
+            is_renew_no_authority(&r),
+            "{name}: renewed past the window's end: {r:?}"
+        );
+        let r = lock_renew(&mut h, 983, dir, id, late, rotate);
+        assert!(
+            is_renew_no_authority(&r),
+            "{name}: renewed again past the window's end: {r:?}"
+        );
+    }
+}
+
+/// S4: a whole stream handed back to its root (a recall: the subtrees'
+/// grants went to the root) grants no lock inside what is left of its
+/// window: the root serves them, so the holder answers where to ask
+/// (`NotOwner { root }`), for a request and a renewal alike, and its own
+/// client waits.
+#[test]
+fn a_holder_that_handed_its_stream_back_grants_no_lock_inside_the_window() {
+    let (mut h, dir, end) = holder_with_window(5_000);
+    let at = end - 3 * margin(&h);
+    advance_to(&mut h, at);
+    let id = granted_id(&peer_lock(&mut h, 990, dir));
+    let wait = h.clk().wait;
+    h.core.dl.handed_back.insert(GEN, (1, wait, true));
+    h.core.dl.mine.get_mut(&GEN).expect("the stream").stopped = true;
+    let outcomes = peer_lock(&mut h, 991, dir);
+    assert!(
+        !outcomes.iter().any(is_granted)
+            && outcomes.iter().all(|o| matches!(
+                o,
+                crate::event::LockOutcome::NotOwner { owner: 1, gen: 0 }
+            )),
+        "answered after the hand-back: {outcomes:?}"
+    );
+    let r = lock_renew(&mut h, 992, dir, id, false, false);
+    assert!(
+        matches!(r, crate::event::LockRenewResult::NotOwner { owner: 1, gen: 0 }),
+        "renewed after the hand-back: {r:?}"
+    );
+    assert!(!own_lock_granted(&mut h, 993, dir), "own client granted");
+}
+
+/// S4a: a write tagged with a grant the holder capped is refused at the
+/// store once the window is over: the grant's record ends with the window,
+/// so `check_tag_at_write` finds it dead though the token (as an uncapped
+/// grant's would be) names a far window. Inside the window it passes.
+#[test]
+fn a_tagged_write_under_a_capped_grant_is_refused_after_the_window() {
+    use constellation_meta::locks::{LockTag, LockToken};
+    let far = 1_i64 << 50;
+    let (mut h, dir, end) = holder_with_window(5_000);
+    let at = end - 3 * margin(&h);
+    advance_to(&mut h, at);
+    let id = granted_id(&peer_lock(&mut h, 995, dir));
+    let tag = LockTag(vec![LockToken::window(id, far)]);
+    advance_to(&mut h, end - 1);
+    assert_eq!(
+        h.meta.locks().check_tag_at_write(&tag, h.clk()),
+        Ok(()),
+        "refused inside the window: the test would not bind"
+    );
+    h.meta.locks().unpin(&tag);
+    advance_to(&mut h, end + 1);
+    assert!(
+        h.meta.locks().check_tag_at_write(&tag, h.clk()).is_err(),
+        "a tagged write passed past the window's end under a capped grant"
+    );
+}
+
+/// S9: each margin covers its own hop. The window's margin keeps the
+/// holder's `read_until` inside what the root outwaits over the delegation's
+/// ttl (holder to root); the lock cap's margin keeps a grant's end inside
+/// the window over the lock ttl (grantee to holder). Both are
+/// `expiry_margin_ms`, so the margin covers `2 * rho` of each hop alone and
+/// of both together, `rho` the clock rate budget (DESIGN: 0.1 % by
+/// default), for the defaults and for the harness's configuration.
+#[test]
+fn each_margin_covers_the_clock_drift_of_its_own_hop() {
+    let (h, _dir, _end) = holder_with_window(5_000);
+    for (name, cfg) in [
+        ("harness", h.core.cfg.clone()),
+        ("defaults", Config::defaults(3, 1)),
+    ] {
+        let rho = u128::from(cfg.clock_rate_budget_ppm);
+        assert!(rho > 0, "{name}: no rate budget");
+        let drift = |ttl: u64| 2 * rho * u128::from(ttl) / 1_000_000;
+        let (ttl, lock_ttl) = (cfg.delegation_ttl_ms, cfg.lock_ttl_ms);
+        let m = u128::from(cfg.expiry_margin_ms);
+        assert!(m >= drift(ttl), "{name}: margin {m} ms < drift over ttl {ttl}");
+        assert!(
+            m >= drift(lock_ttl),
+            "{name}: margin {m} ms < drift over lock ttl {lock_ttl}"
+        );
+        assert!(
+            m >= drift(ttl) + drift(lock_ttl),
+            "{name}: margin {m} ms < drift over both hops"
+        );
+    }
 }

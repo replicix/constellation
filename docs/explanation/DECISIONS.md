@@ -9766,8 +9766,10 @@ refused (availability only, as for reads).
 Why every lock minted before the window's end lapses inside the abandon's
 outwait. A grant's end at the holder is `now + min(lock_ttl, cap) + m` with
 `cap = read_until - now - m`, so it is never later than `read_until = sent +
-ttl - m` (a request in the last margin has `cap <= 0` and gets nothing: the
-signed cap does not wrap). The grantee counts from its own send (a peer) or
+ttl - m` (a request whose cap is below the minimum grant, `min(2m, K)`, gets
+nothing: the delegation's renewal is asked for and the request waits; a cap
+at or below zero, the last margin, is refused outright, and the signed cap
+does not wrap). The grantee counts from its own send (a peer) or
 holds the record in the holder's table (the holder's own client: no ttl of its
 own from the answer). Every renewal, late admission, parked waiter's wake and
 own-client request takes the same route and re-reads the cap
@@ -9783,7 +9785,9 @@ judged against its grant's window at the sequencer
 Clocks: the chain spans the grantee's, the holder's and the root's clocks, each
 read by its own monotonic reading; only rates enter, within the budget of
 DESIGN (each oscillator within 0.1 %, paid by the margin). The bound is
-`2 * epsilon * (ttl + lock_ttl) <= m`; with the defaults (a 20 s ttl and lock
+`2 * epsilon * (ttl + lock_ttl) <= m` (the one margin covers the holder-to-root
+hop over `ttl` and the grantee-to-holder hop over `lock_ttl`, each alone and
+both; `each_margin_covers_the_clock_drift_of_its_own_hop` asserts it); with the defaults (a 20 s ttl and lock
 ttl) that is 80 ms, which the margin (the budget for this drift) must cover.
 
 Costs: an offline designee cannot take a new cluster lock, nor renew one, past
