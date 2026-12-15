@@ -155,20 +155,33 @@ impl Kernel {
     /// The kernel's flusher: dirty folios written back, kept clean; a
     /// refused one stays with its bytes (K3). Returns the answers, by page.
     fn flusher(&self, ino: Ino) -> Vec<(u64, Result<(), Code>)> {
-        let dirty: Vec<(u64, Vec<u8>)> = self
+        // A folio is clean from the moment its writeback starts (the kernel
+        // clears the dirty bit before it calls the daemon): an invalidation
+        // walk the daemon's refusal queues must not write the same bytes
+        // back a second time.
+        let pages: Vec<u64> = self
             .folios
             .lock()
             .unwrap()
             .iter()
             .filter(|(_, f)| f.dirty)
-            .map(|(p, f)| (*p, f.bytes.clone()))
+            .map(|(p, _)| *p)
             .collect();
         let mut out = Vec::new();
-        for (page, bytes) in dirty {
+        for page in pages {
+            let bytes = {
+                let mut folios = self.folios.lock().unwrap();
+                match folios.get_mut(&page).filter(|f| f.dirty) {
+                    Some(f) => {
+                        f.dirty = false;
+                        f.bytes.clone()
+                    }
+                    None => continue,
+                }
+            };
             let r = self.writeback(ino, page, bytes);
             let mut folios = self.folios.lock().unwrap();
             if let Some(f) = folios.get_mut(&page) {
-                f.dirty = false;
                 f.refused = r.is_err();
             }
             out.push((page, r));
@@ -429,6 +442,16 @@ impl Env {
     fn turn(&self) {
         self.lock(HOLDER);
         self.unlock(HOLDER);
+    }
+
+    /// The kernel has been told of everything queued so far: a turn's
+    /// invalidation walk would otherwise run on the invalidator thread at
+    /// any later point, under load inside a test's writeback window.
+    fn settle(&self) {
+        assert!(
+            self.inval.wait_idle(Duration::from_secs(30)),
+            "the invalidator went idle"
+        );
     }
 
     /// A `write(2)`.
@@ -1016,6 +1039,7 @@ fn k21_a_change_of_another_file_does_not_refuse_a_writeback() {
     let e = env();
     e.hold(GF, 20_000);
     e.turn();
+    e.settle();
     let other = e.meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap().ino;
     let meta = e.meta.clone();
     *e.fs.writeback_window.lock().unwrap() = Some(Box::new(move || {
@@ -1038,6 +1062,7 @@ fn k22_a_set_then_clear_of_the_file_inside_the_window_is_seen() {
     let e = env();
     e.hold(GF, 20_000);
     e.turn();
+    e.settle();
     let (meta, file) = (e.meta.clone(), e.file);
     *e.fs.writeback_window.lock().unwrap() = Some(Box::new(move || {
         assert!(meta.locks().drop_held(file, GF));
