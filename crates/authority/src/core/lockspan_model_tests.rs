@@ -128,8 +128,9 @@ mod adr91 {
         owner: u64,
         inos: &[u64],
         now: Now,
+        clock: u64,
     ) -> Result<Vec<(u64, LockToken)>, OwnerFenced> {
-        t.file_tokens(&[owner], inos, now, 2)
+        t.file_tokens(&[owner], inos, now, clock)
     }
 
     pub(super) fn guard_refusals(t: &LockTables) -> u64 {
@@ -1887,13 +1888,15 @@ impl World {
             .into_iter()
             .collect();
         let now = self.r.clk();
-        let Ok(mut tag) = self.r.meta.locks().owner_tag(&[owner], now, 2) else {
+        let clock = self.r.core.config().clock_id;
+        let Ok(mut tag) = self.r.meta.locks().owner_tag(&[owner], now, clock) else {
             self.fault("write_fenced");
             return;
         };
         let mut files: BTreeMap<u64, Option<GrantId>> = inos.iter().map(|i| (*i, None)).collect();
         if self.file_tokens {
-            let Ok(tokens) = adr91::file_tokens(self.r.meta.locks(), owner, &inos, now) else {
+            let Ok(tokens) = adr91::file_tokens(self.r.meta.locks(), owner, &inos, now, clock)
+            else {
                 self.fault("write_fenced");
                 return;
             };
@@ -2094,6 +2097,7 @@ impl World {
         }
         sync(&self.cell, &self.r);
         let now = self.r.clk();
+        let clock = self.r.core.config().clock_id;
         let discard = self.r.meta.locks().take_discard(ino, now, false);
         self.note_turns();
         match discard {
@@ -2120,12 +2124,12 @@ impl World {
                         self.fault("flush_stamp_mismatch");
                         return;
                     };
-                    LockTag(vec![LockToken::minted(h.id, h.until, now, 2)])
+                    LockTag(vec![LockToken::minted(h.id, h.until, now, clock)])
                 }
             }
         } else {
             let caller = 5 + self.rng.below(2);
-            match self.r.meta.locks().owner_tag(&[caller], now, 2) {
+            match self.r.meta.locks().owner_tag(&[caller], now, clock) {
                 Ok(t) => t,
                 Err(_) => {
                     self.fault("flush_discarded");
