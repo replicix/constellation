@@ -7831,6 +7831,7 @@ impl Core {
         self.sticky_release_progress(now, replica, out);
         self.idle_release_progress(now, replica, out);
         self.own_release_progress(now, replica, out);
+        self.own_cursor_progress(now, replica, out);
         self.kept_row_progress(now, replica, out);
         self.abandon_progress(now, replica, out);
         self.deleg_restart_void_round(now, replica, out);
@@ -14491,6 +14492,36 @@ impl Core {
             _ => self.stats.deleg_recalls_expired += 1,
         }
         self.end_generation(now, gen, None, replica, out);
+    }
+
+    /// Q-STICKY-LEAVE-SLOW: the root's own stream, recalled to a cut its rows
+    /// have already reached in the log: no batch of its own carries them again
+    /// (a row that left the journal is never streamed), so its cursor stays
+    /// below the cut and the end waits for ever. The log's word is the
+    /// witness; checked on every event, the end follows at once.
+    fn own_cursor_progress(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+        let me = self.me();
+        let behind: Vec<(u64, u64)> = self
+            .dl
+            .gens
+            .iter()
+            .filter(|(_, g)| g.node == me && !g.ended && g.prev_roots.is_empty())
+            .filter_map(|(gen, g)| match g.recall {
+                RecallPhase::Drained(th) if g.cursor < th => Some((*gen, th)),
+                _ => None,
+            })
+            .filter(|(gen, th)| replica.log_stream_idx(*gen) >= *th)
+            .collect();
+        if behind.is_empty() {
+            return;
+        }
+        for (gen, th) in behind {
+            let past = replica.stream_fills_past(gen, th);
+            if let Some(g) = self.dl.gens.get_mut(&gen) {
+                g.cursor = g.cursor.max(past);
+            }
+        }
+        self.root_progress(now, replica, out);
     }
 
     /// A drained recall whose stream caught up ends the generation.
