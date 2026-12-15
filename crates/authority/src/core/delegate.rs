@@ -10351,6 +10351,30 @@ impl Core {
             .map(|d| d.until)
     }
 
+    /// The end of what this node may grant or renew a lock of generation
+    /// `gen`'s subtrees to: the stream's `until`, and, for a non-stealable
+    /// stream whose holder has no usable lease, no later than its last
+    /// granted renewal's window ([`Self::own_read_cap`]). That window is what
+    /// the root's abandon outwaits (ADR-90), so a lock minted here lapses
+    /// before the root can end the stream and grant the inode elsewhere
+    /// (Q-ABREAD-LOCK-TWIN). A stream the log has ended has none.
+    pub(crate) fn deleg_lock_until(
+        &self,
+        now: Now,
+        gen: u64,
+        replica: &dyn Replica,
+    ) -> Option<HonourMs> {
+        let d = self
+            .dl
+            .mine
+            .get(&gen)
+            .filter(|d| !d.stopped && d.until.0 > 0)?;
+        if d.non_stealable && !self.cfg.holder_reads_unbounded && replica.void_cut(gen).is_some() {
+            return None;
+        }
+        Some(self.own_read_cap(now, d))
+    }
+
     /// The root a recall handed generation `gen`'s lock grants back to,
     /// while this node is still its delegate in the table.
     pub(crate) fn deleg_handed_back_to(&self, gen: u64) -> Option<NodeId> {

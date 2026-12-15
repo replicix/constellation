@@ -1222,30 +1222,24 @@ fn an_abandon_waiting_for_a_window_when_the_root_is_deposed_ends_in_an_error() {
     assert!(h.core.dl.abandons.is_empty());
 }
 
-/// SHOULD-7 (lock twin): the holder is cut off from its root after its last
-/// granted renewal; the root's abandon outwaits that window and then grants
-/// the same inode elsewhere. Past the window the holder must not mint a lock
-/// grant either (its table is not the root's any more), or two nodes hold
-/// the exclusive lock at once. A peer asks the holder for an exclusive lock
-/// two lock TTLs after the window's end.
-#[test]
-fn a_cut_off_holder_grants_no_lock_past_its_last_renewals_window() {
-    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
-    let sent = h.honour().0;
-    h.step(renewed(&h, renew, GEN, 5_000));
-    assert!(
-        !h.core.deleg_lock_waits(dir, GEN, &h.meta),
-        "the first granting answer did not open the subtree's locks"
-    );
-    let window_end = h.core.dl.mine[&GEN].read_until.0;
-    assert_eq!(window_end, sent + 5_000 - margin(&h), "the read window");
-    let late = window_end + 2 * h.core.lock_ttl_ms();
-    advance_to(&mut h, late);
+/// The lock outcomes `out` answers to a peer.
+fn lock_outcomes(out: &[Action]) -> Vec<crate::event::LockOutcome> {
+    sends(out)
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            PeerMsg::LockReply { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Node 2 asks the holder for an exclusive lock on `ino` now.
+fn peer_lock(h: &mut Harness, req: u64, ino: Ino) -> Vec<crate::event::LockOutcome> {
     let out = h.step(Event::Peer {
         from: 2,
         msg: PeerMsg::LockRequest {
-            req: OpId(900),
-            ino: dir,
+            req: OpId(req),
+            ino,
             mode: constellation_meta::locks::LockMode::Exclusive,
             blocking: false,
             sent: h.honour(),
@@ -1254,19 +1248,139 @@ fn a_cut_off_holder_grants_no_lock_past_its_last_renewals_window() {
             waited_ms: 0,
         },
     });
-    let replies: Vec<_> = sends(&out)
-        .into_iter()
-        .filter_map(|(to, m)| match m {
-            PeerMsg::LockReply { outcome, .. } => Some((to, outcome.clone())),
+    let outcomes = lock_outcomes(&out);
+    assert!(!outcomes.is_empty(), "no answer to the request: {out:?}");
+    outcomes
+}
+
+fn is_granted(o: &crate::event::LockOutcome) -> bool {
+    matches!(o, crate::event::LockOutcome::Granted { .. })
+}
+
+/// The holder's own client asks for an exclusive lock on `ino` now: whether
+/// it was granted.
+fn own_lock_granted(h: &mut Harness, op: u64, ino: Ino) -> bool {
+    h.step(Event::Control {
+        op: OpId(op),
+        req: Control::Lock {
+            ino,
+            mode: constellation_meta::locks::LockMode::Exclusive,
+            blocking: false,
+            waited_ms: 0,
+        },
+    })
+    .iter()
+    .any(|a| {
+        matches!(
+            a,
+            Action::ControlDone {
+                result: Ok(ControlOk::Lock(crate::action::LockAnswer::Granted { .. })),
+                ..
+            }
+        )
+    })
+}
+
+/// A holder with its first granting renewal answered (window of `ttl`).
+fn holder_with_window(ttl: u64) -> (Harness, Ino, i64) {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let sent = h.honour().0;
+    h.step(renewed(&h, renew, GEN, ttl));
+    assert!(
+        !h.core.deleg_lock_waits(dir, GEN, &h.meta),
+        "the first granting answer did not open the subtree's locks"
+    );
+    let end = h.core.dl.mine[&GEN].read_until.0;
+    assert_eq!(end, sent + ttl as i64 - margin(&h), "the read window");
+    (h, dir, end)
+}
+
+/// SHOULD-7 (lock twin): the holder is cut off from its root after its last
+/// granted renewal; the root's abandon outwaits that window and then grants
+/// the same inode elsewhere. Past the window the holder must not mint a lock
+/// grant either (its table is not the root's any more), or two nodes hold
+/// the exclusive lock at once. A peer asks the holder for an exclusive lock
+/// two lock TTLs after the window's end.
+#[test]
+fn a_cut_off_holder_grants_no_lock_past_its_last_renewals_window() {
+    let (mut h, dir, end) = holder_with_window(5_000);
+    advance_to(&mut h, end + 2 * h.core.lock_ttl_ms());
+    let outcomes = peer_lock(&mut h, 900, dir);
+    assert!(
+        !outcomes.iter().any(is_granted),
+        "a holder cut off past its window granted a lock: {outcomes:?}"
+    );
+}
+
+/// The same at the window's last millisecond, and the grant just inside it
+/// ends no later than the window (it lapses before the root's abandon can
+/// end the stream): the grant's ttl plus the margin stays inside what is
+/// left of the window.
+#[test]
+fn a_lock_granted_inside_the_window_ends_with_it() {
+    let (mut h, dir, end) = holder_with_window(5_000);
+    let at = end - 3 * margin(&h);
+    advance_to(&mut h, at);
+    let outcomes = peer_lock(&mut h, 901, dir);
+    let ttl = outcomes
+        .iter()
+        .find_map(|o| match o {
+            crate::event::LockOutcome::Granted { ttl_ms, .. } => Some(*ttl_ms as i64),
             _ => None,
         })
-        .collect();
-    assert!(!replies.is_empty(), "no answer to the request: {out:?}");
+        .unwrap_or_else(|| panic!("not granted inside the window: {outcomes:?}"));
     assert!(
-        !replies
-            .iter()
-            .any(|(_, o)| matches!(o, crate::event::LockOutcome::Granted { .. })),
-        "a holder cut off for {} ms past its window granted a lock: {replies:?}",
-        2 * h.core.lock_ttl_ms()
+        at + ttl + margin(&h) <= end,
+        "the grant ends at {} past the window's end {end}",
+        at + ttl + margin(&h)
+    );
+    advance_to(&mut h, end);
+    let outcomes = peer_lock(&mut h, 902, dir);
+    assert!(
+        !outcomes.iter().any(is_granted),
+        "granted at the window's end: {outcomes:?}"
+    );
+}
+
+/// The holder's own clients are refused too past the window (and granted
+/// inside it).
+#[test]
+fn a_cut_off_holder_grants_its_own_client_no_lock_past_the_window() {
+    let (mut h, dir, end) = holder_with_window(5_000);
+    assert!(own_lock_granted(&mut h, 910, dir), "refused inside the window");
+    let (mut h, dir, end2) = holder_with_window(5_000);
+    assert_eq!(end, end2);
+    advance_to(&mut h, end + 2 * h.core.lock_ttl_ms());
+    assert!(
+        !own_lock_granted(&mut h, 911, dir),
+        "the cut-off holder granted its own client a lock"
+    );
+}
+
+/// A holder whose renewal was never granted has no window: no lock at all
+/// (fail closed), until a renewal answer, in time or late, opens it
+/// (`a_late_granted_renewal_opens_the_read_window`'s twin).
+#[test]
+fn a_late_granted_renewal_opens_the_locks_window() {
+    let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
+    let outcomes = peer_lock(&mut h, 920, dir);
+    assert!(
+        !outcomes.iter().any(is_granted),
+        "granted before any renewal: {outcomes:?}"
+    );
+    let timeout = h.core.deleg_request_timeout_ms();
+    h.advance(timeout + 1);
+    let mut out = Vec::new();
+    h.core.on_deleg_renew_timer(h.clk(), GEN, &mut out);
+    assert!(renew_req(&out, GEN).is_some_and(|again| again != renew));
+    h.step(renewed(&h, renew, GEN, 5_000));
+    assert!(
+        !h.core.deleg_lock_waits(dir, GEN, &h.meta),
+        "the late answer did not open the subtree's locks"
+    );
+    let outcomes = peer_lock(&mut h, 921, dir);
+    assert!(
+        outcomes.iter().any(is_granted),
+        "not granted after the late renewal: {outcomes:?}"
     );
 }

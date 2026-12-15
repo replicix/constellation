@@ -1075,7 +1075,7 @@ impl Core {
                     if self.deleg_lock_waits(ino, d.gen, replica) {
                         return Route::Unknown;
                     }
-                    return match self.deleg_mine_until(d.gen) {
+                    return match self.deleg_lock_until(now, d.gen, replica) {
                         Some(until) if now.honour < until => Route::Me {
                             cap_ms: until.since(now.honour) - self.lock_margin_ms(),
                             gen: d.gen,
