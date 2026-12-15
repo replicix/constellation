@@ -1467,10 +1467,11 @@ fn a_lock_renewal_is_capped_by_the_window_and_refused_at_its_end() {
         req += 1;
     }
     advance_to(&mut h, end);
-    match renew(&mut h, req) {
-        crate::event::LockRenewResult::Ok { .. } => panic!("renewed at the window's end"),
-        _ => {}
-    }
+    let at_end = renew(&mut h, req);
+    assert!(
+        !matches!(at_end, crate::event::LockRenewResult::Ok { .. }),
+        "renewed at the window's end: {at_end:?}"
+    );
 }
 
 /// S2: a blocking request that parked behind a grant inside the window is
