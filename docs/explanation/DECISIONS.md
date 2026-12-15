@@ -9752,21 +9752,43 @@ the holder), `an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded
 and seed 498; the sweep of the sticky and designated cells, fix against the
 parent.
 
-**Locks (Q-ABREAD-LOCK-TWIN)**: the same window caps the locks. A non-stealable
-holder without a usable lease grants and renews a lock of its subtrees only
-until `min(until, read_until)` (`deleg_lock_until`, used by `lock_route_for`);
-a stream the log has ended, or one with no granted renewal yet, has none, so the
-holder answers a lock request `NotOwner{0}`/`Waiting` and its own clients wait
-(availability only, as for reads; no write is refused). Why every lock minted
-before the window's end lapses inside the abandon's outwait: a grant's end is
-`now + min(lock_ttl, cap) + m` with `cap = read_until - now - m`, so it is
-never later than `read_until = sent + ttl - m`; the abandon's floor is
-`renewed_until`, the root's window of that renewal (`receipt + ttl` plus the
-inherit slack), which is not earlier than `read_until` (the argument above), and
-the root's lock grace and barrier start from the ended generation after it. A
-lock renewal takes the same route, so it is capped likewise. Costs: an offline
-designee cannot take a new cluster lock, nor renew one, past its window (its
-held locks lapse).
+**Locks (Q-ABREAD-LOCK-TWIN)**: the same window caps the locks. A
+non-stealable holder grants and renews a lock of its subtrees only until
+`deleg_lock_until` (used by `lock_route_for`): none once the log ended the
+stream (`void_cut`) or while no renewal was granted (`read_until` 0); the
+root's own stream (usable lease) is capped as the root's other grants are
+(`lock_cap_ms`: the lease's end less the margin, or the ttl in an epoch hold);
+any other holder, `min(until, read_until)`. It does not read
+`holder_reads_unbounded`. Without authority the holder answers `NotOwner { 0 }`
+(a blocking request is not parked either) and its own clients wait; no write is
+refused (availability only, as for reads).
+
+Why every lock minted before the window's end lapses inside the abandon's
+outwait. A grant's end at the holder is `now + min(lock_ttl, cap) + m` with
+`cap = read_until - now - m`, so it is never later than `read_until = sent +
+ttl - m` (a request in the last margin has `cap <= 0` and gets nothing: the
+signed cap does not wrap). The grantee counts from its own send (a peer) or
+holds the record in the holder's table (the holder's own client: no ttl of its
+own from the answer). Every renewal, late admission, parked waiter's wake and
+own-client request takes the same route and re-reads the cap
+(`lock_serve`, `lock_serve_again`, the renewal path, `lock_route_op`); the
+other users of `deleg_mine_until` only test that the stream is served. The
+abandon's floor is `renewed_until`, the root's window of that renewal
+(`receipt + ttl` plus the inherit slack), not earlier than `read_until`; the
+root's lock grace and barrier start from the ended generation after it. A
+write under a lapsed lock is refused where it is checked: a tagged write is
+judged against its grant's window at the sequencer
+(`check_tag_at_write`), and the stream's rows after the abandon are void.
+
+Clocks: the chain spans the grantee's, the holder's and the root's clocks, each
+read by its own monotonic reading; only rates enter, within the budget of
+DESIGN (each oscillator within 0.1 %, paid by the margin). The bound is
+`2 * epsilon * (ttl + lock_ttl) <= m`; with the defaults (a 20 s ttl and lock
+ttl) that is 80 ms, which the margin (the budget for this drift) must cover.
+
+Costs: an offline designee cannot take a new cluster lock, nor renew one, past
+its window (its held locks lapse); a root's own stream's locks end with its
+lease like its other grants.
 
 See: `crates/authority/src/core/delegate.rs` (`deleg_read_route`,
 `own_read_fresh`, `abandon_floor`), `crates/authority/src/core/readindex.rs`

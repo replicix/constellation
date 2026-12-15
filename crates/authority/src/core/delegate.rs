@@ -10352,12 +10352,16 @@ impl Core {
     }
 
     /// The end of what this node may grant or renew a lock of generation
-    /// `gen`'s subtrees to: the stream's `until`, and, for a non-stealable
-    /// stream whose holder has no usable lease, no later than its last
-    /// granted renewal's window ([`Self::own_read_cap`]). That window is what
-    /// the root's abandon outwaits (ADR-90), so a lock minted here lapses
-    /// before the root can end the stream and grant the inode elsewhere
-    /// (Q-ABREAD-LOCK-TWIN). A stream the log has ended has none.
+    /// `gen`'s subtrees to (Q-ABREAD-LOCK-TWIN). A stealable stream's is its
+    /// `until`. A non-stealable stream has none once the log ended it
+    /// ([`Replica::void_cut`]); the root's own (this node holds a usable
+    /// lease) is capped as the root's other grants are (`lock_cap_ms`: the
+    /// lease's end, or the ttl in an epoch hold); any other holder's is its
+    /// last granted renewal's window, `read_until`, which the root's abandon
+    /// outwaits (ADR-90), so a lock minted here lapses before the root can
+    /// end the stream and grant the inode elsewhere. Independent of
+    /// `holder_reads_unbounded`, which must not weaken lock exclusivity. An
+    /// end that cannot be computed is no authority.
     pub(crate) fn deleg_lock_until(
         &self,
         now: Now,
@@ -10369,10 +10373,21 @@ impl Core {
             .mine
             .get(&gen)
             .filter(|d| !d.stopped && d.until.0 > 0)?;
-        if d.non_stealable && !self.cfg.holder_reads_unbounded && replica.void_cut(gen).is_some() {
+        if !d.non_stealable {
+            return Some(d.until);
+        }
+        if replica.void_cut(gen).is_some() {
             return None;
         }
-        Some(self.own_read_cap(now, d))
+        if self.lease.usable(now, &self.cfg) {
+            let end = now
+                .honour
+                .0
+                .checked_add(self.lock_cap_ms(now))?
+                .checked_add(self.lock_margin_ms())?;
+            return Some(d.until.min(HonourMs(end)));
+        }
+        Some(d.until.min(d.read_until))
     }
 
     /// The root a recall handed generation `gen`'s lock grants back to,

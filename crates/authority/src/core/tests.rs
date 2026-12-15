@@ -21497,12 +21497,40 @@ mod locks {
         let mut out = Vec::new();
         let now = h.clk();
         h.core.deleg_unpark_grown(now, 7, sent, &mut out);
-        // The granting answer also opened the renewal window (`deleg_granted`
-        // runs before the unpark in the real path): the holder locks only
-        // inside it.
+        // The real granting answer opens the renewal window
+        // (`deleg_granted`) before it unparks; this test calls the unpark
+        // alone, so the window is set by hand (`renewed_for_test`, an
+        // approximation). The holder locks only inside it; the real order
+        // is `abread::a_cut_off_holder_grants_no_lock_past_its_last_renewals_window`,
+        // and the window closed is `an_unparked_stream_with_no_window_grants_no_lock`.
         h.renewed_for_test(7);
         let out = request(&mut h, 4, 2, f, X, true);
         assert!(granted_any(&out), "not served after the handoff: {out:?}");
+    }
+
+    /// Unparked with the renewal window never opened (the unpark called
+    /// alone, which the real granting answer never does: it opens the window
+    /// first): the holder grants no lock, and a blocking request is answered
+    /// at once (`NotOwner { 0 }`), not parked to be granted later.
+    #[test]
+    fn an_unparked_stream_with_no_window_grants_no_lock() {
+        let (mut h, f) = sticky_delegate();
+        let sent = h.honour().plus(1);
+        h.advance(2);
+        let mut out = Vec::new();
+        let now = h.clk();
+        h.core.deleg_unpark_grown(now, 7, sent, &mut out);
+        assert!(!h.core.deleg_lock_waits(f, 7, &h.meta), "still waiting");
+        let out = request(&mut h, 4, 1, f, X, true);
+        assert!(!granted_any(&out), "granted with no window: {out:?}");
+        assert_eq!(h.core.lock_waiters(), 0, "parked: {out:?}");
+        assert!(
+            matches!(
+                lock_replies(&out).as_slice(),
+                [(4, OpId(1), LockOutcome::NotOwner { owner: 0, gen: 0 })]
+            ),
+            "{out:?}"
+        );
     }
 
     /// The same for a subtree a live sticky stream grew by: honoured for ops
@@ -104844,6 +104872,33 @@ mod root_own_sticky {
             Replica::delegate_txs_from(&h.meta, d.gen, 1, usize::MAX).is_empty(),
             "a row of the own stream is still in the journal"
         );
+    }
+
+    /// Q-ABREAD-LOCK-TWIN (the lease branch): the root's own sticky stream
+    /// grants and renews locks only as far as the root's other grants go
+    /// (`lock_cap_ms`: its lease, less the margin), not for a whole lock ttl
+    /// past a lease that is about to be lost.
+    #[test]
+    fn a_roots_own_sticky_stream_grants_locks_only_as_far_as_its_lease() {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        let d = own_grant_of(&h, dirs[0]).expect("granted");
+        archive_and_step(&mut h);
+        assert!(h.core.dl.mine.contains_key(&d.gen), "not installed");
+        let now = h.clk();
+        assert!(
+            h.core.lease.usable(now, &h.core.cfg),
+            "not the root's own stream"
+        );
+        let until = h
+            .core
+            .deleg_lock_until(now, d.gen, &h.meta)
+            .expect("the root's own stream has authority");
+        assert_eq!(
+            until.0 - now.honour.0 - h.core.lock_margin_ms(),
+            h.core.lock_cap_ms(now)
+        );
+        assert!(until.0 < i64::MAX / 4, "unbounded");
     }
 
     /// Test 12 (pins today's claim; step 12 changes it): a node that claims
