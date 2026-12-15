@@ -104780,6 +104780,113 @@ mod root_own_sticky {
         assert!(h.core.dl.gens[&gen].ended);
     }
 
+    /// Q-STICKY-LEAVE-SLOW (sim `sticky-leave-root-self` seeds 826, 3196,
+    /// 4576): the root's own rows shipped in its segments while it refused its
+    /// own batches (back from a suspend), and its holder state was let go
+    /// before the release was caught up. The recall is then answered with a
+    /// rowless cut at the stream's end, no row rides it, and the root's cursor
+    /// stays below the cut: the generation never ends, and the root's own
+    /// leave waits for it until the operator gives up. The log holds the rows:
+    /// the cursor follows it, and the generation ends at the cut. Fails on the
+    /// parent (the generation stays live, drained below its cut).
+    #[test]
+    fn the_roots_own_stream_recalled_to_a_cut_its_shipped_rows_reached_ends() {
+        let (mut h, dirs, gen, _id) = own_stream_refused();
+        submit_in(&mut h, 1, dirs[0], "f");
+        submit_in(&mut h, 2, dirs[0], "g");
+        let cut = Replica::delegate_idx(&h.meta, gen);
+        assert!(
+            cut > h.core.dl.gens[&gen].cursor,
+            "no own row waits for the append"
+        );
+        ship_except(&mut h, None);
+        archive_and_step(&mut h);
+        assert!(
+            Replica::log_stream_idx(&h.meta, gen) >= cut,
+            "the log does not hold the shipped rows"
+        );
+        h.core.dl.mine.remove(&gen);
+        h.core.dl.test_refuse_own_batches = false;
+        let note = constellation_meta::locks::ReleaseNote {
+            dirs: vec![dirs[0]],
+            end_at: Some(cut),
+            locks: Default::default(),
+            leaving: false,
+            seal: true,
+            no_stream: true,
+        };
+        h.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::DelegateStream {
+                req: OpId(960),
+                gen,
+                round: 0,
+                txs: Vec::new(),
+                leaving: Vec::new(),
+                leaving_barriers: Vec::new(),
+                released: Some(note),
+                stamp: None,
+            },
+        });
+        archive_and_step(&mut h);
+        assert!(
+            h.core.dl.gens[&gen].ended,
+            "the own generation stays live, drained to {:?} with its cursor at {}",
+            h.core.dl.gens[&gen].recall, h.core.dl.gens[&gen].cursor
+        );
+    }
+
+    /// The own generation drained to `cut` with the log holding the rows
+    /// (shipped) or not: the cursor catches up only for a root's own
+    /// generation, with no previous root to seal, and only when the log holds
+    /// the cut. `tweak` changes the generation after the setup.
+    fn own_stream_drained_below_cut(
+        shipped: bool,
+        tweak: impl FnOnce(&mut crate::core::delegate::GenState),
+    ) -> (Harness, u64) {
+        let (mut h, dirs, gen, _id) = own_stream_refused();
+        submit_in(&mut h, 1, dirs[0], "f");
+        submit_in(&mut h, 2, dirs[0], "g");
+        let cut = Replica::delegate_idx(&h.meta, gen);
+        if shipped {
+            ship_except(&mut h, None);
+            archive_and_step(&mut h);
+            assert!(Replica::log_stream_idx(&h.meta, gen) >= cut);
+        }
+        h.core.dl.mine.remove(&gen);
+        let g = h.core.dl.gens.get_mut(&gen).expect("generation");
+        assert!(g.cursor < cut);
+        g.recall = crate::core::delegate::RecallPhase::Drained(cut);
+        tweak(g);
+        archive_and_step(&mut h);
+        (h, gen)
+    }
+
+    /// The catch-up's guards: the log must hold the cut, the generation must be
+    /// the root's own and no previous root may owe it a tail.
+    #[test]
+    fn the_roots_own_cursor_follows_the_log_only_for_its_own_drained_stream() {
+        let (h, gen) = own_stream_drained_below_cut(true, |_| {});
+        assert!(
+            h.core.dl.gens[&gen].ended,
+            "the control: the cursor follows"
+        );
+        let (h, gen) = own_stream_drained_below_cut(false, |_| {});
+        let g = &h.core.dl.gens[&gen];
+        assert!(!g.ended && g.cursor == 0, "the cut is not in the log yet");
+        let (h, gen) = own_stream_drained_below_cut(true, |g| g.node = 2);
+        let g = &h.core.dl.gens[&gen];
+        assert!(!g.ended && g.cursor == 0, "another node's stream moved");
+        let (h, gen) = own_stream_drained_below_cut(true, |g| {
+            g.prev_roots.insert(3);
+        });
+        let g = &h.core.dl.gens[&gen];
+        assert!(
+            !g.ended && g.cursor == 0,
+            "a previous root's tail was skipped"
+        );
+    }
+
     /// ADR-61 (sim `sticky-leave-root-self` seed 853): a root whose own leave
     /// is under way (or answered, before it flushes and is retired) grants
     /// itself nothing: a subtree it dominates then stays the root's own path.

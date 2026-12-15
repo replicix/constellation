@@ -26841,6 +26841,10 @@ fn a_node_that_leaves_ends_its_grants_first() {
 ///   generation, `no_live_grant_off_roster` (seed 853; 1 of 2,000 with the
 ///   first two fixed; with the idle release on, seeds 855 and 1697).
 ///
+/// Q-STICKY-LEAVE-SLOW: seeds 826, 3196 and 4576 (the leave starts while the
+/// root is suspended): the root's cursor of its own stream stayed below the
+/// cut its rows had already reached in the log, and the leave never ended.
+///
 /// Each seed now ends with the root's own leave answered and the root retired.
 #[test]
 fn a_roots_own_leave_ends_its_own_sticky_stream() {
@@ -26849,7 +26853,7 @@ fn a_roots_own_leave_ends_its_own_sticky_stream() {
         sticky_idle_ms: Some(1_200),
         ..sticky_leave_root_self_config()
     };
-    let runs = [1u64, 2, 3, 4, 8, 140, 242, 853]
+    let runs = [1u64, 2, 3, 4, 8, 140, 242, 826, 853, 3196, 4576]
         .map(|seed| (seed, &plain, ""))
         .into_iter()
         .chain([855u64, 1697].map(|seed| (seed, &idle, " AUTHORITY_SIM_STICKY_IDLE_MS=1200")));
