@@ -1190,6 +1190,13 @@ pub(crate) struct DelegateState {
 }
 
 impl DelegateState {
+    /// A stream that never lapses with rows only a root can acknowledge: it
+    /// runs, and it executed rows the root has not acknowledged
+    /// (`Core::deleg_rootless_acquire`, the failed renewal's lease read).
+    fn strands_rows(&self) -> bool {
+        self.non_stealable && !self.stopped && self.executed > self.streamed_through
+    }
+
     /// A restart's remnant (installed again after the restart for a release
     /// row nobody acknowledged yet) whose release row is still to ship: the
     /// stream is the only path its rows, and so the release, reach the log,
@@ -8372,6 +8379,38 @@ impl Core {
             .is_some_and(|(n, at)| n == root && sent.is_some_and(|s| at >= s))
     }
 
+    /// A holder's stream rows are acknowledged only by a root, and the lease
+    /// read found nobody holding it (the root left and released it): with no
+    /// other op to need a sequencer, nothing would ever take the lease, and
+    /// the rows, and the answers that wait for them, would wait for ever
+    /// (`sticky-leave-root-self+settle+s3ack` seed 1338). This node acquires
+    /// it like any op that needs one (`lock`, `fuse-acquire`); the takeover
+    /// gate inherits the generations as for any other new root. Level
+    /// triggered: every read that finds the lease free and the rows still
+    /// unacknowledged asks again (an acquisition running or queued absorbs
+    /// the request, `enqueue_job`).
+    pub(crate) fn deleg_rootless_acquire(
+        &mut self,
+        now: Now,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.lease.claimable_observed(now, &self.cfg)
+            || !self.dl.mine.values().any(DelegateState::strands_rows)
+        {
+            return;
+        }
+        self.enqueue_job(
+            now,
+            super::jobs::JobReq::Acquire {
+                reason: "delegate-rootless",
+                ask_handoff: false,
+            },
+            replica,
+            out,
+        );
+    }
+
     /// The answer (or error) of a `RefreshHolder` read: the one
     /// [`Self::deleg_learn_root`] has out is done.
     pub(crate) fn deleg_root_read_done(&mut self, op: OpId) {
@@ -9139,6 +9178,22 @@ impl Core {
                         );
                         self.dl.mine.get_mut(&gen).expect("present").renew_timer = Some(t);
                     }
+                }
+                // A stream that never lapses learns nothing from an op that
+                // forwards, and rows the root has not acknowledged wait for
+                // it: the root that cannot be reached may be gone (it left
+                // and released the lease, and nothing told this node).
+                // The lease is read for it, at most once a stream tick
+                // ([`Self::deleg_learn_root`]); the holder it names, or
+                // [`Self::deleg_rootless_acquire`] when it names none, take
+                // it from there.
+                if self
+                    .dl
+                    .mine
+                    .get(&gen)
+                    .is_some_and(DelegateState::strands_rows)
+                {
+                    self.deleg_learn_root(now, out);
                 }
             }
             ReqKind::Recall => {

@@ -5433,6 +5433,7 @@ impl Core {
                 self.deleg_root_read_done(op);
                 if let S3Result::LeaseGet(Ok(Some((lease, _)))) = result {
                     self.lease.note_object(&lease);
+                    self.deleg_rootless_acquire(now, replica, out);
                 }
             }
             S3For::RegisterWanted { escalation } => {
