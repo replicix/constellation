@@ -1357,7 +1357,10 @@ fn lock_renew(
 }
 
 fn is_renew_no_authority(r: &crate::event::LockRenewResult) -> bool {
-    matches!(r, crate::event::LockRenewResult::NotOwner { owner: 0, gen: 0 })
+    matches!(
+        r,
+        crate::event::LockRenewResult::NotOwner { owner: 0, gen: 0 }
+    )
 }
 
 /// A holder with its first granting renewal answered (window of `ttl`):
@@ -1531,10 +1534,7 @@ fn a_parked_waiter_woken_after_the_window_is_not_granted() {
     advance_to(&mut h, end + 1);
     let mut all = super::lockspan::fire_all(&mut h);
     h.core.on_lock_waiter_tick(h.clk(), &h.meta, &mut all);
-    let to_4: Vec<_> = sends(&all)
-        .into_iter()
-        .filter(|(to, _)| *to == 4)
-        .collect();
+    let to_4: Vec<_> = sends(&all).into_iter().filter(|(to, _)| *to == 4).collect();
     assert!(
         !lock_outcomes(&all).iter().any(is_granted),
         "a waiter woken after the window was granted: {all:?}"
@@ -1650,7 +1650,10 @@ fn the_unbounded_reads_knob_does_not_weaken_the_locks() {
 /// refusal is the window's, not the request's).
 #[test]
 fn a_late_a_rotating_and_a_reclaiming_renewal_past_the_window_are_refused() {
-    let unknown = constellation_meta::locks::GrantId { node: 1, seq: 987_654 };
+    let unknown = constellation_meta::locks::GrantId {
+        node: 1,
+        seq: 987_654,
+    };
     for (name, late, rotate, known) in [
         ("late", true, false, true),
         ("rotate", false, true, true),
@@ -1709,15 +1712,17 @@ fn a_holder_that_handed_its_stream_back_grants_no_lock_inside_the_window() {
     let outcomes = peer_lock(&mut h, 991, dir);
     assert!(
         !outcomes.iter().any(is_granted)
-            && outcomes.iter().all(|o| matches!(
-                o,
-                crate::event::LockOutcome::NotOwner { owner: 1, gen: 0 }
-            )),
+            && outcomes
+                .iter()
+                .all(|o| matches!(o, crate::event::LockOutcome::NotOwner { owner: 1, gen: 0 })),
         "answered after the hand-back: {outcomes:?}"
     );
     let r = lock_renew(&mut h, 992, dir, id, false, false);
     assert!(
-        matches!(r, crate::event::LockRenewResult::NotOwner { owner: 1, gen: 0 }),
+        matches!(
+            r,
+            crate::event::LockRenewResult::NotOwner { owner: 1, gen: 0 }
+        ),
         "renewed after the hand-back: {r:?}"
     );
     assert!(!own_lock_granted(&mut h, 993, dir), "own client granted");
@@ -1769,7 +1774,10 @@ fn each_margin_covers_the_clock_drift_of_its_own_hop() {
         let drift = |ttl: u64| 2 * rho * u128::from(ttl) / 1_000_000;
         let (ttl, lock_ttl) = (cfg.delegation_ttl_ms, cfg.lock_ttl_ms);
         let m = u128::from(cfg.expiry_margin_ms);
-        assert!(m >= drift(ttl), "{name}: margin {m} ms < drift over ttl {ttl}");
+        assert!(
+            m >= drift(ttl),
+            "{name}: margin {m} ms < drift over ttl {ttl}"
+        );
         assert!(
             m >= drift(lock_ttl),
             "{name}: margin {m} ms < drift over lock ttl {lock_ttl}"
