@@ -27525,6 +27525,38 @@ fn s4_pin_finder() {
                     println!("FOUND {name} seed {seed}");
                 }
             }
+            "merge-counts" => {
+                // The parts of the `merge-cut-row` condition, per seed.
+                let tagged = run_seed(
+                    seed,
+                    main_answers(SimConfig {
+                        no_release_cut: true,
+                        ..sticky_s4_merge_config()
+                    }),
+                )
+                .is_err_and(|e| {
+                    e.contains("s4_release_read_recall") && e.contains(sim::oracle::S4_MARK)
+                });
+                let fix = run_seed(
+                    seed,
+                    SimConfig {
+                        no_release_cut: false,
+                        ..sticky_s4_merge_config()
+                    },
+                );
+                let (ok, sent, phase) = match &fix {
+                    Ok(f) => (
+                        (f.unsettled_s4, f.s4_strict.len(), f.exec_in_cut) == (0, 0, 0),
+                        f.resume_counts[0],
+                        f.stats
+                            .values()
+                            .map(|s| s.settles_woken_at_cut_phase)
+                            .sum::<u64>(),
+                    ),
+                    Err(_) => (false, 0, 0),
+                };
+                println!("COUNTS seed {seed} tagged {tagged} fix_clean {ok} sent {sent} phase {phase}");
+            }
             "w2" => {
                 // `s4_settles_reach_the_cut_under_slow_lease_reads`, per seed.
                 let mut cfg = sticky_s4_merge_config();
