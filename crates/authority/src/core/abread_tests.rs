@@ -1788,3 +1788,211 @@ fn each_margin_covers_the_clock_drift_of_its_own_hop() {
         );
     }
 }
+
+// ---- Q-ABREAD-PEER-WAIT-EIO: a peer's strict read at another node's
+// non-stealable stream waits for the holder's renewal (or the stream's end),
+// and ends `EIO`, not degraded, when the wait's bound passes.
+
+/// Node 2, a reader whose table names node 3 holder of `kind` stream `GEN`
+/// over a directory; node 1 is the root. The directory.
+fn peer_reader(kind: SubtreeKind) -> (Harness, Ino) {
+    let mut r = Harness::new(2);
+    r.core.cfg.delegation = true;
+    r.core.cfg.p2p = true;
+    r.core.lease.cached_holder = Some(1);
+    let dir = r.meta.allocate_ino(ROOT_INO).unwrap();
+    Replica::apply_segment(
+        &r.meta,
+        1,
+        1,
+        0,
+        &[],
+        &[],
+        &[
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "a".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, GEN, dir, kind),
+        ],
+    )
+    .unwrap();
+    (r, dir)
+}
+
+/// The ReadIndex request `out` sent, and to whom.
+fn sent_read_index(out: &[Action]) -> (NodeId, OpId) {
+    let sent: Vec<_> = sends(out)
+        .into_iter()
+        .filter_map(|(to, m)| match m {
+            PeerMsg::ReadIndex { req, .. } => Some((to, *req)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 1, "expected one ReadIndex: {out:?}");
+    sent[0]
+}
+
+fn reply_to(h: &mut Harness, from: NodeId, req: OpId, outcome: ReadIndexOutcome) -> Vec<Action> {
+    h.step(Event::Peer {
+        from,
+        msg: PeerMsg::ReadIndexReply { req, outcome },
+    })
+}
+
+/// The peer's read of `dir` at a holder that is not renewed: the holder
+/// sends it to the root, the root names the holder again. The read's
+/// deadline timer and retry timer after that.
+fn peer_read_parked(r: &mut Harness, op: u64, dir: Ino) -> (TimerId, TimerId) {
+    let out = read(r, op, dir);
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 3, "{out:?}");
+    let deadline = timers(&out, TimerKind::ReadIndexDeadline)[0];
+    let out = reply_to(r, 3, req, ReadIndexOutcome::NotHolder { holder: 1, gen: 0 });
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 1, "not sent to the root: {out:?}");
+    let out = reply_to(
+        r,
+        1,
+        req,
+        ReadIndexOutcome::NotHolder {
+            holder: 3,
+            gen: GEN,
+        },
+    );
+    let retry = timers(&out, TimerKind::ReadIndexRetry);
+    assert_eq!(retry.len(), 1, "{out:?}");
+    (deadline, retry[0])
+}
+
+/// Fires the read's deadline timer `deadline` after the read budget; the
+/// actions, and the deadline timer the read set again (none: it ended).
+fn budget_passes(h: &mut Harness, deadline: TimerId) -> (Vec<Action>, Option<TimerId>) {
+    let out = deadline_fires(h, deadline);
+    let again = timers(&out, TimerKind::ReadIndexDeadline).first().copied();
+    (out, again)
+}
+
+/// The first deadline (the read index budget) of a peer's read at a stream
+/// that is not renewed passes: the read still waits for the holder, and is
+/// not read from the replica. Fails on the parent: answered `Degraded`.
+#[test]
+fn a_peers_read_at_an_unrenewed_stream_outwaits_the_read_budget() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, _) = peer_read_parked(&mut r, 90, dir);
+    let (out, again) = budget_passes(&mut r, deadline);
+    assert!(
+        answered(&out, 90).is_none(),
+        "answered at the read budget: {out:?}"
+    );
+    assert_eq!(r.core.stats.read_index_degraded, 0, "read degraded");
+    assert!(again.is_some(), "the read's wait is not armed again: {out:?}");
+    let after: Vec<u64> = out
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer {
+                kind: TimerKind::ReadIndexDeadline,
+                after_ms,
+                ..
+            } => Some(*after_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        after,
+        vec![r.core.cfg.read_index_deadline_ms],
+        "looked at again at each budget, not once at the bound"
+    );
+}
+
+/// The holder's renewal comes after the read budget: the read is answered
+/// by the holder's position (fresh), not from the replica.
+#[test]
+fn a_peers_read_is_answered_by_the_holder_once_it_renews() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, 91, dir);
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 91).is_none(), "{out:?}");
+    let out = r.step(Event::Timer { id: retry });
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 3, "{out:?}");
+    let out = reply_to(
+        &mut r,
+        3,
+        req,
+        ReadIndexOutcome::Ok {
+            position: Position {
+                seq: 3,
+                pending: None,
+                streams: Default::default(),
+            },
+            grant: None,
+            ahead: None,
+        },
+    );
+    assert!(is(&out, 91, "Position"), "{out:?}");
+    assert_eq!(r.core.stats.read_index_degraded, 0);
+}
+
+/// No answer comes: the read ends `EIO` (`Unserved`), never degraded, once
+/// the existing read-hold bound (`read_hold_span`, the successor's gate and
+/// its first ship) has passed, and not before.
+#[test]
+fn a_peers_read_at_an_unrenewed_stream_ends_unserved_after_the_hold_bound() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let bound = r.core.dl_t().read_hold_span;
+    let budget = r.core.cfg.read_index_deadline_ms;
+    let (mut deadline, _) = peer_read_parked(&mut r, 92, dir);
+    let mut waited = 0;
+    let out = loop {
+        let (out, again) = budget_passes(&mut r, deadline);
+        waited += budget;
+        if answered(&out, 92).is_some() {
+            break out;
+        }
+        assert!(waited <= bound + budget, "still waiting after {waited} ms");
+        deadline = again.expect("neither answered nor armed again");
+    };
+    assert!(waited >= bound, "ended after {waited} ms, bound {bound}");
+    assert_eq!(answered(&out, 92).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(r.core.stats.read_index_degraded, 0, "answered degraded");
+    assert_eq!(r.core.stats.read_index_unserved, 1);
+}
+
+/// The log ended the stream while the read waited (the reader applied the
+/// abandon): the keys are the root's, and a read the root does not answer in
+/// time degrades as any strict read does.
+#[test]
+fn a_peers_read_degrades_as_before_once_the_stream_ended() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, _) = peer_read_parked(&mut r, 93, dir);
+    r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegReadVoid {
+            req: OpId(500),
+            gen: GEN,
+            scope: crate::event::VoidScope::Ended,
+        },
+    });
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert_eq!(answered(&out, 93).as_deref(), Some("Degraded"), "{out:?}");
+}
+
+/// Control: keys under a stealable (placed) delegation are not covered: the
+/// read degrades at its budget as before.
+#[test]
+fn a_peers_read_at_a_placed_delegation_degrades_at_the_budget() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Placed);
+    let out = read(&mut r, 94, dir);
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 3, "{out:?}");
+    let deadline = timers(&out, TimerKind::ReadIndexDeadline)[0];
+    reply_to(&mut r, 3, req, ReadIndexOutcome::Busy);
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert_eq!(answered(&out, 94).as_deref(), Some("Degraded"), "{out:?}");
+}
