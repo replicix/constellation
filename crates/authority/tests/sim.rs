@@ -27465,6 +27465,103 @@ fn s4_fix_pin(label: &str, config: fn() -> SimConfig, seed: u64) {
     assert_eq!(fix.exec_in_cut, 0);
 }
 
+/// Finder for the seed-pinned S4 tests (a re-pin scans for the seeds that
+/// still reach the path after a change moved the schedules):
+/// `AUTHORITY_SIM_FIND=merge-cut-row|w2|root-restart-tag`, seeds
+/// `AUTHORITY_SIM_START..+AUTHORITY_SIM_SEEDS`. Prints `FOUND <name> seed N`.
+#[test]
+#[ignore = "a finder, run by hand"]
+fn s4_pin_finder() {
+    let name = std::env::var("AUTHORITY_SIM_FIND").expect("AUTHORITY_SIM_FIND");
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (start, n) = (env("AUTHORITY_SIM_START", 0), env("AUTHORITY_SIM_SEEDS", 400));
+    for seed in start..start + n {
+        match name.as_str() {
+            "merge-cut-row" => {
+                // `s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff`.
+                let control = run_seed(
+                    seed,
+                    main_answers(SimConfig {
+                        no_release_cut: true,
+                        ..sticky_s4_merge_config()
+                    }),
+                );
+                let tagged = control.is_err_and(|e| {
+                    e.contains("s4_release_read_recall") && e.contains(sim::oracle::S4_MARK)
+                });
+                if !tagged {
+                    continue;
+                }
+                let Ok(fix) = run_seed(
+                    seed,
+                    SimConfig {
+                        no_release_cut: false,
+                        ..sticky_s4_merge_config()
+                    },
+                ) else {
+                    continue;
+                };
+                let [sent, ..] = fix.resume_counts;
+                let phase: u64 = fix
+                    .stats
+                    .values()
+                    .map(|s| s.settles_woken_at_cut_phase)
+                    .sum();
+                if (fix.unsettled_s4, fix.s4_strict.len(), fix.exec_in_cut) == (0, 0, 0)
+                    && sent > 0
+                    && phase > 0
+                {
+                    println!("FOUND {name} seed {seed}");
+                }
+            }
+            "w2" => {
+                // `s4_settles_reach_the_cut_under_slow_lease_reads`, per seed.
+                let mut cfg = sticky_s4_merge_config();
+                cfg.lease_reads = sim::store::SlowReads {
+                    before: (0, 0),
+                    reply: (800, 1_000),
+                };
+                let Ok(r) = run_seed(seed, cfg) else { continue };
+                let sum = |f: fn(&constellation_authority::Stats) -> u64| r.stats.values().map(f).sum::<u64>();
+                let (a, w, l) = (
+                    sum(|s| s.stream_applied_in_acquire_read),
+                    sum(|s| s.settles_woken_at_cut),
+                    sum(|s| s.learn_holder_waits_resolved),
+                );
+                if a + w + l > 0 {
+                    println!("FOUND {name} seed {seed} applied {a} woken {w} learn {l}");
+                }
+            }
+            "root-restart-tag" => {
+                // `the_s4_tag_fires_on_the_fix_arm_with_either_negative_control_root_restart`.
+                let fires = |knob: fn(SimConfig) -> SimConfig| {
+                    run_seed(seed, main_answers(knob(sticky_s4_root_restart_config())))
+                        .is_err_and(|e| {
+                            e.contains("s4_release_read_recall")
+                                && e.contains(sim::oracle::S4_MARK)
+                                && e.contains("cut span")
+                        })
+                };
+                if fires(|c| SimConfig {
+                    cut_row_withheld: true,
+                    ..c
+                }) && fires(|c| SimConfig {
+                    root_ignores_cut: true,
+                    ..c
+                }) {
+                    println!("FOUND {name} seed {seed}");
+                }
+            }
+            other => panic!("unknown finder {other}"),
+        }
+    }
+}
+
 /// The refusal bookkeeping (`Driver::note_journaled_refusals`) reads the
 /// journal rows a change appended, not the whole journal again: on one
 /// `sticky-s4-merge` seed the rows it read stay within one and a half times
