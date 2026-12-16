@@ -9690,17 +9690,25 @@ close it, since a holder cut from the log never applies it.
    void wait and its deadline run as before; the end waits for the later.
 5. (Q-ABREAD-PEER-WAIT-EIO, user decision of 2026-12-16.) A peer's strict
    read of keys under another node's sticky or designated stream that the
-   reader has not applied the end of does not degrade at the ReadIndex
-   budget: it keeps asking the holder, and the root once redirected, by the
+   reader has no void note for (`DelegReadVoid`, which the root sends before
+   it journals the stream's end) when the ReadIndex budget passes does not
+   degrade at the budget: it keeps asking the holder, and the root once redirected, by the
    read's retry timer, and is answered by the holder's position inside its
    renewal window or by the root once the stream's end or a takeover gate
    has passed. It waits up to the bound of the restart quarantine and the
    takeover gate's read horizon (`read_span`, `R + m + 2000`: what a read
    grant of the previous process or root can outlive; user decision of
-   2026-12-16) from its start, and ends `EIO` then, never degraded. No new constant. A stream the
-   reader has applied the end of, and keys under a stealable (placed)
-   delegation or the root, end at the budget as every strict read does
-   (degraded from the reader's replica).
+   2026-12-16) from its start, and ends `EIO` then, never degraded. No new
+   constant. The read is latched at the first budget that finds its keys
+   under such a stream: from then on a void note, a table change or the
+   expiry of the bound end it `EIO` (the replica may trail what the holder
+   acknowledged, as the Rejected list says), the position it is answered
+   with carries `eio_on_timeout` (the session wait never degrades), and a
+   failed tail to head ends it `EIO` too. A read whose keys had a void note
+   before the first budget, and keys under a stealable (placed) delegation
+   or the root, end at the budget as every strict read does (degraded from
+   the reader's replica). With a read budget above `read_span` the first
+   deadline is `read_span`.
 
 **User decision (2026-12-12)**: with `--cto strict`, a holder past its read
 window that cannot reach its root answers strict reads with `EIO`, never
@@ -9727,7 +9735,7 @@ usable lease (a fenced or unusable lease: the safe direction): its reads end
 - Answering a peer's read of such keys degraded at the budget while the
   holder is unrenewed (a holder restart or a root takeover gate longer than
   the budget): the replica can trail what the abandoned or restarted
-  holder acknowledged. Superseded by item 5.
+  holder acknowledged. Rejected for that reason (item 5 waits instead).
 - Ending the abandon at the root's own clock `until`: a seal or a prev-root
   clear lowers it below the window of a renewal granted just before.
 

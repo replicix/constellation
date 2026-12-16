@@ -1263,7 +1263,8 @@ it by rid (its own retry; nothing is replayed by a server).
   gate bound, `R + m + 2000`: [derived
   timings](../configuration.md#derived-timings)); they then fail with `EIO` (`cto.unserved`),
   never degraded from the peer's replica ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
-  item 5). Reads of other keys are unchanged.
+  item 5). A read whose keys the root had already voided before the 2 s
+  budget passed, and reads of other keys, are unchanged.
 - **A backup that says it holds nothing**: it is sealed, and the generation
   ends at the root's cursor, because with write-all a member that holds
   nothing proves nothing was acknowledged through the group. The exceptions

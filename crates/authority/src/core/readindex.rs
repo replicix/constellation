@@ -122,6 +122,12 @@ struct ReadReq {
     /// When the read began, for the wait a peer's read at another node's
     /// non-stealable stream is owed ([`Core::peer_wait_left`]).
     began: WaitMs,
+    /// The keys were under another node's non-stealable stream at a deadline
+    /// of this read (Q-ABREAD-PEER-WAIT-EIO): latched there, so that the read
+    /// ends `EIO`, never degraded, whatever the table or the void notes say
+    /// by the time it ends (the void note precedes the log's end this replica
+    /// has not applied).
+    peer_stream: bool,
     deadline: TimerId,
 }
 
@@ -281,6 +287,7 @@ impl ReadState {
             ("rd_recalls", self.recalls.len()),
             ("rd_parked_rids", self.parked_rids.len()),
             ("rd_horizon_parked", self.horizon_parked.len()),
+            ("rd_tail_refuse", self.tail_refuse.len()),
         ]
     }
 }
@@ -311,6 +318,10 @@ pub(crate) struct ReadState {
     /// leader's followers.
     pub(crate) read_tail_open: Option<OpId>,
     pub(crate) read_tails: BTreeMap<OpId, Vec<OpId>>,
+    /// Strict reads that went to a tail to head and that must end `EIO`,
+    /// never degraded, if it fails: reads under a non-stealable stream (this
+    /// node's, or one a peer's read waited for).
+    tail_refuse: BTreeSet<OpId>,
     quarantine_timer: Option<TimerId>,
     /// The write-ahead lanes of the read-grant horizons, by
     /// [`GrantHorizon::index`].
@@ -3674,11 +3685,16 @@ impl Core {
             self.read_tail(now, op, replica, out);
             return;
         }
-        let deadline = self.set_timer_wait(
-            now.wait.plus(self.cfg.read_index_deadline_ms),
-            Timer::ReadIndexDeadline(op),
-            out,
-        );
+        // A read of keys under another node's non-stealable stream is owed
+        // no longer than `read_span` (a configuration with a read budget
+        // above it ends the read there).
+        let budget = if self.peer_stream_covers(ino, name.as_deref(), replica) {
+            self.cfg.read_index_deadline_ms.min(self.dl_t().read_span)
+        } else {
+            self.cfg.read_index_deadline_ms
+        };
+        let deadline =
+            self.set_timer_wait(now.wait.plus(budget), Timer::ReadIndexDeadline(op), out);
         let own_stream = self.own_stream_refuses_stale(ino, name.as_deref(), replica);
         self.rd.reads.insert(
             op,
@@ -3696,6 +3712,7 @@ impl Core {
                 own_stream,
                 parked: false,
                 began: now.wait,
+                peer_stream: false,
                 deadline,
             },
         );
@@ -3851,6 +3868,9 @@ impl Core {
                     return;
                 };
                 self.cancel_timer(r.deadline, out);
+                if r.own_stream || r.peer_stream {
+                    self.rd.tail_refuse.insert(op);
+                }
                 self.read_tail(now, op, replica, out);
             }
         }
@@ -3897,6 +3917,7 @@ impl Core {
                 // and no read delegation is installed that a later read would
                 // serve from the same replica.
                 let eio_on_timeout = r.own_stream
+                    || r.peer_stream
                     || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica);
                 let (grant, ahead) = if eio_on_timeout {
                     (None, None)
@@ -4072,6 +4093,9 @@ impl Core {
             if self.strict_answer_allowed(now, out) {
                 self.read_answer(op, ReadAnswer::Holder, out);
             } else {
+                if r.own_stream || r.peer_stream {
+                    self.rd.tail_refuse.insert(op);
+                }
                 self.read_tail(now, op, replica, out);
             }
             return;
@@ -4091,21 +4115,28 @@ impl Core {
         // the holder answers again once the root renews it (or the stream
         // ends and the root answers), which the retry timer asks for. It is
         // looked at again at each budget until the hold bound.
-        if let Some(left) = self
-            .rd
-            .reads
-            .get(&op)
-            .and_then(|r| self.peer_wait_left(now, r.ino, r.name.as_deref(), r.began, replica))
-        {
-            let id = self.set_timer_wait(
-                now.wait.plus(left.min(self.cfg.read_index_deadline_ms)),
-                Timer::ReadIndexDeadline(op),
-                out,
-            );
-            if let Some(r) = self.rd.reads.get_mut(&op) {
-                r.deadline = id;
-            }
+        let Some(r) = self.rd.reads.get(&op) else {
             return;
+        };
+        let covered = self.peer_stream_covers(r.ino, r.name.as_deref(), replica);
+        if covered || r.peer_stream {
+            let left = self.peer_wait_left(now, r.began);
+            if let Some(r) = self.rd.reads.get_mut(&op) {
+                r.peer_stream = true;
+            }
+            // Still covered and time left: wait on. Not covered any more (a
+            // void note, a table change) or out of time: `EIO` below.
+            if covered && left > 0 {
+                let id = self.set_timer_wait(
+                    now.wait.plus(left.min(self.cfg.read_index_deadline_ms)),
+                    Timer::ReadIndexDeadline(op),
+                    out,
+                );
+                if let Some(r) = self.rd.reads.get_mut(&op) {
+                    r.deadline = id;
+                }
+                return;
+            }
         }
         let Some(r) = self.rd.reads.remove(&op) else {
             return;
@@ -4121,8 +4152,8 @@ impl Core {
         // replica it would read may be older than what the root has completed,
         // or hold rows the log voided.
         if r.own_stream
+            || r.peer_stream
             || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica)
-            || self.peer_stream_covers(r.ino, r.name.as_deref(), replica)
         {
             self.stats.read_index_unserved += 1;
             tracing::warn!(
@@ -4174,11 +4205,24 @@ impl Core {
             self.rd.read_tail_open = None;
         }
         for op in self.rd.read_tails.remove(&control).unwrap_or_default() {
-            out.push(Action::ControlDone {
-                op,
-                result: result.clone(),
-            });
+            let result = self.tail_result(op, result.clone());
+            out.push(Action::ControlDone { op, result });
         }
+    }
+
+    /// The answer of tail job `op` (or of the read that joined it): a failed
+    /// tail ends a read that must not be degraded `EIO`, not as the failed
+    /// control the engine reads as degraded.
+    pub(crate) fn tail_result(
+        &mut self,
+        op: OpId,
+        result: Result<ControlOk, String>,
+    ) -> Result<ControlOk, String> {
+        if self.rd.tail_refuse.remove(&op) && result.is_err() {
+            self.stats.read_index_unserved += 1;
+            return Ok(ControlOk::ReadIndex(ReadAnswer::Unserved));
+        }
+        result
     }
 
     fn read_answer(&mut self, op: OpId, answer: ReadAnswer, out: &mut Vec<Action>) {
