@@ -1645,7 +1645,7 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   node that reads keys under another node's sticky or designated stream
   does not read its own replica at the ReadIndex budget while the holder is
   unrenewed (a restart, a root failover, a takeover gate): it waits for the
-  holder's position or the root's answer, up to the read-hold bound, and
+  holder's position or the root's answer, up to `read_span` (the quarantine bound), and
   then fails with `EIO`, never degraded
   ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
   item 5).

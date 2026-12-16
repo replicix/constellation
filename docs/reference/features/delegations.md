@@ -1259,8 +1259,8 @@ it by rid (its own retry; nothing is replayed by a server).
 - **A peer reading under a sticky or designated stream whose holder is
   unrenewed** (a restart, a root failover or takeover gate): with `--cto
   strict` its reads wait for the holder's or the root's answer, longer than
-  the 2 s read budget, up to the read-hold bound (`read_hold_span`, the client
-  deadline plus the takeover window plus a forward round: [derived
+  the 2 s read budget, up to `read_span` (the restart quarantine and takeover
+  gate bound, `R + m + 2000`: [derived
   timings](../configuration.md#derived-timings)); they then fail with `EIO` (`cto.unserved`),
   never degraded from the peer's replica ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
   item 5). Reads of other keys are unchanged.

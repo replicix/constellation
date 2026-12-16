@@ -4091,9 +4091,12 @@ impl Core {
         // the holder answers again once the root renews it (or the stream
         // ends and the root answers), which the retry timer asks for. It is
         // looked at again at each budget until the hold bound.
-        if let Some(left) = self.rd.reads.get(&op).and_then(|r| {
-            self.peer_wait_left(now, r.ino, r.name.as_deref(), r.began, replica)
-        }) {
+        if let Some(left) = self
+            .rd
+            .reads
+            .get(&op)
+            .and_then(|r| self.peer_wait_left(now, r.ino, r.name.as_deref(), r.began, replica))
+        {
             let id = self.set_timer_wait(
                 now.wait.plus(left.min(self.cfg.read_index_deadline_ms)),
                 Timer::ReadIndexDeadline(op),

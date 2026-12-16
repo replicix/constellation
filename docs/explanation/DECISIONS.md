@@ -9694,10 +9694,10 @@ close it, since a holder cut from the log never applies it.
    budget: it keeps asking the holder, and the root once redirected, by the
    read's retry timer, and is answered by the holder's position inside its
    renewal window or by the root once the stream's end or a takeover gate
-   has passed. It waits up to the read-hold bound already in use
-   (`read_hold_span`, the client deadline, the takeover window and a
-   forward round: the successor's gate and its first ship) from its start,
-   and ends `EIO` then, never degraded. No new constant. A stream the
+   has passed. It waits up to the bound of the restart quarantine and the
+   takeover gate's read horizon (`read_span`, `R + m + 2000`: what a read
+   grant of the previous process or root can outlive; user decision of
+   2026-12-16) from its start, and ends `EIO` then, never degraded. No new constant. A stream the
    reader has applied the end of, and keys under a stealable (placed)
    delegation or the root, end at the budget as every strict read does
    (degraded from the reader's replica).
@@ -9733,7 +9733,7 @@ usable lease (a fenced or unusable lease: the safe direction): its reads end
 
 **Consequences**: steady state costs one comparison on the route. A peer's strict reads under
 a holder that is unrenewed (a restart, a root failover or takeover gate)
-wait for the holder or the root, up to the read-hold bound, instead of
+wait for the holder or the root, up to `read_span` (the quarantine bound), instead of
 degrading after 2 s; past the bound they fail `EIO`. `read_index_degraded`
 falls and `read_index_unserved` may rise on the holder-restart and root-failover
 cells. A holder cut

@@ -12585,8 +12585,9 @@ impl Core {
     /// How much longer a read that began at `began` is owed its wait for the
     /// holder of another node's non-stealable stream over its keys, or `None`
     /// (the read ends at its budget as every strict read does). The wait
-    /// ends at the hold bound already in use for reads (`read_hold_span`: the
-    /// successor's gate and its first ship), no new constant.
+    /// ends at the bound of the restart quarantine and the takeover gate's
+    /// read horizon (`read_span`, `R + m + 2000`: what a grant the previous
+    /// process or root made can outlive), no new constant.
     pub(crate) fn peer_wait_left(
         &self,
         now: Now,
@@ -12599,7 +12600,7 @@ impl Core {
             return None;
         }
         let spent = u64::try_from(now.wait.since(began)).unwrap_or(0);
-        self.dl_t().read_hold_span.checked_sub(spent).filter(|l| *l > 0)
+        self.dl_t().read_span.checked_sub(spent).filter(|l| *l > 0)
     }
 
     /// A strict read of the keys that no answer reached must end `EIO`, and

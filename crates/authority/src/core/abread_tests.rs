@@ -1891,7 +1891,10 @@ fn a_peers_read_at_an_unrenewed_stream_outwaits_the_read_budget() {
         "answered at the read budget: {out:?}"
     );
     assert_eq!(r.core.stats.read_index_degraded, 0, "read degraded");
-    assert!(again.is_some(), "the read's wait is not armed again: {out:?}");
+    assert!(
+        again.is_some(),
+        "the read's wait is not armed again: {out:?}"
+    );
     let after: Vec<u64> = out
         .iter()
         .filter_map(|a| match a {
@@ -1940,12 +1943,12 @@ fn a_peers_read_is_answered_by_the_holder_once_it_renews() {
 }
 
 /// No answer comes: the read ends `EIO` (`Unserved`), never degraded, once
-/// the existing read-hold bound (`read_hold_span`, the successor's gate and
-/// its first ship) has passed, and not before.
+/// the quarantine bound (`read_span`, `R + m + 2000`: the takeover gate's and
+/// the restart quarantine's read horizon) has passed, and not before.
 #[test]
-fn a_peers_read_at_an_unrenewed_stream_ends_unserved_after_the_hold_bound() {
+fn a_peers_read_at_an_unrenewed_stream_ends_unserved_after_the_quarantine_bound() {
     let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
-    let bound = r.core.dl_t().read_hold_span;
+    let bound = r.core.dl_t().read_span;
     let budget = r.core.cfg.read_index_deadline_ms;
     let (mut deadline, _) = peer_read_parked(&mut r, 92, dir);
     let mut waited = 0;
