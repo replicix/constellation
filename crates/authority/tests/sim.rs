@@ -21224,9 +21224,15 @@ fn s4_settles_reach_the_cut_under_slow_lease_reads() {
     );
 }
 
-/// The seeds of [`s4_settles_reach_the_cut_under_slow_lease_reads`]: red on
-/// the parent (c04a4def), green on the fix.
-const W2_SEEDS: [u64; 5] = [77, 1564, 21, 90, 30];
+/// The seeds of [`s4_settles_reach_the_cut_under_slow_lease_reads`]: the
+/// original witnesses (77, 1564, 21, 90, 30) were red on the parent (c04a4def)
+/// and green on the fix; after a peer's strict read began to wait for a
+/// non-stealable holder (Q-ABREAD-PEER-WAIT-EIO) moved the schedules they no
+/// longer reach the path, so the pin is re-found by `s4_pin_finder` (`w2`,
+/// seeds 0..399): 8 (a settle woken, a learn-holder wait resolved), 0 and 27
+/// (learn-holder waits), 2 and 19 (settles woken). Non-vacuity is the three
+/// counters below, as before.
+const W2_SEEDS: [u64; 5] = [8, 0, 27, 2, 19];
 
 /// W2 C4 (ADR-64 R6): a root that sent a settle into a delegation generation
 /// that has since ended keeps its lease until the settle has come back, and
@@ -29007,8 +29013,11 @@ fn a_cut_that_arrives_alone_is_in_the_table_history() {
 /// has both negative controls too.
 #[test]
 fn the_s4_tag_fires_on_the_fix_arm_with_either_negative_control_root_restart() {
-    // (ADR-76: 772 for 23, after the echo moved the schedules.)
-    s4_knob_fires("sticky-s4-root-restart", sticky_s4_root_restart_config, 772);
+    // (ADR-76: 772 for 23, after the echo moved the schedules. A peer's strict
+    // read waiting for a non-stealable holder moved them again: 23 for 772;
+    // of seeds 0..399 the finder `s4_pin_finder` (`root-restart-tag`) gives
+    // only 23, where both controls fire the tag.)
+    s4_knob_fires("sticky-s4-root-restart", sticky_s4_root_restart_config, 23);
 }
 
 /// Plan 46 M1.3 step 15a, S4 (review MUST-2), now the control arm
