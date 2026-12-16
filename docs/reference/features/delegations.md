@@ -1256,6 +1256,14 @@ it by rid (its own retry; nothing is replayed by a server).
   step is a strict lookup, so a holder past its window also fails `open`,
   `create` and `mkdir` by path under its subtree with `EIO`; only files it
   already has open still write.
+- **A peer reading under a sticky or designated stream whose holder is
+  unrenewed** (a restart, a root failover or takeover gate): with `--cto
+  strict` its reads wait for the holder's or the root's answer, longer than
+  the 2 s read budget, up to the read-hold bound (`read_hold_span`, the client
+  deadline plus the takeover window plus a forward round: [derived
+  timings](../configuration.md#derived-timings)); they then fail with `EIO` (`cto.unserved`),
+  never degraded from the peer's replica ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
+  item 5). Reads of other keys are unchanged.
 - **A backup that says it holds nothing**: it is sealed, and the generation
   ends at the root's cursor, because with write-all a member that holds
   nothing proves nothing was acknowledged through the group. The exceptions

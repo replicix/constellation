@@ -9688,6 +9688,19 @@ close it, since a holder cut from the log never applies it.
    inheritance with the reclaim horizon and the takeover slack, and only
    raised). Not `until`, which seals and prev-root clears assign. The readers'
    void wait and its deadline run as before; the end waits for the later.
+5. (Q-ABREAD-PEER-WAIT-EIO, user decision of 2026-12-16.) A peer's strict
+   read of keys under another node's sticky or designated stream that the
+   reader has not applied the end of does not degrade at the ReadIndex
+   budget: it keeps asking the holder, and the root once redirected, by the
+   read's retry timer, and is answered by the holder's position inside its
+   renewal window or by the root once the stream's end or a takeover gate
+   has passed. It waits up to the read-hold bound already in use
+   (`read_hold_span`, the client deadline, the takeover window and a
+   forward round: the successor's gate and its first ship) from its start,
+   and ends `EIO` then, never degraded. No new constant. A stream the
+   reader has applied the end of, and keys under a stealable (placed)
+   delegation or the root, end at the budget as every strict read does
+   (degraded from the reader's replica).
 
 **User decision (2026-12-12)**: with `--cto strict`, a holder past its read
 window that cannot reach its root answers strict reads with `EIO`, never
@@ -9711,10 +9724,19 @@ usable lease (a fenced or unusable lease: the safe direction): its reads end
   exempt degraded reads).
 - `Busy` for a peer's ask at an unfresh holder (a fresh read becomes degraded
   at the peer).
+- Answering a peer's read of such keys degraded at the budget while the
+  holder is unrenewed (a holder restart or a root takeover gate longer than
+  the budget): the replica can trail what the abandoned or restarted
+  holder acknowledged. Superseded by item 5.
 - Ending the abandon at the root's own clock `until`: a seal or a prev-root
   clear lowers it below the window of a renewal granted just before.
 
-**Consequences**: steady state costs one comparison on the route. A holder cut
+**Consequences**: steady state costs one comparison on the route. A peer's strict reads under
+a holder that is unrenewed (a restart, a root failover or takeover gate)
+wait for the holder or the root, up to the read-hold bound, instead of
+degrading after 2 s; past the bound they fail `EIO`. `read_index_degraded`
+falls and `read_index_unserved` may rise on the holder-restart and root-failover
+cells. A holder cut
 from its root, or a root failover longer than half a ttl less the margin past
 the last answer, fails its strict reads under the subtree after the ReadIndex
 budget (2 s) each, until a renewal is granted. The first own strict read after

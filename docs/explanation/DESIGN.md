@@ -1641,6 +1641,14 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   offline designee past its window also fails `open`, `create` and `mkdir`
   by path under its subtree with `EIO`; only files it already has open still
   write.
+- **A peer's strict read under a non-stealable stream waits, then fails.** A
+  node that reads keys under another node's sticky or designated stream
+  does not read its own replica at the ReadIndex budget while the holder is
+  unrenewed (a restart, a root failover, a takeover gate): it waits for the
+  holder's position or the root's answer, up to the read-hold bound, and
+  then fails with `EIO`, never degraded
+  ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
+  item 5).
 - **Designee cut from the root → peers' writes run inside their requesters'
   budgets.** A non-stealable holder is honoured whatever the root says, so one
   that stalled (a suspend, a backlog) or read a forward held in the network
