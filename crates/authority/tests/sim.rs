@@ -27485,7 +27485,10 @@ fn s4_pin_finder() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    let (start, n) = (env("AUTHORITY_SIM_START", 0), env("AUTHORITY_SIM_SEEDS", 400));
+    let (start, n) = (
+        env("AUTHORITY_SIM_START", 0),
+        env("AUTHORITY_SIM_SEEDS", 400),
+    );
     for seed in start..start + n {
         match name.as_str() {
             "merge-cut-row" => {
@@ -27555,7 +27558,9 @@ fn s4_pin_finder() {
                     ),
                     Err(_) => (false, 0, 0),
                 };
-                println!("COUNTS seed {seed} tagged {tagged} fix_clean {ok} sent {sent} phase {phase}");
+                println!(
+                    "COUNTS seed {seed} tagged {tagged} fix_clean {ok} sent {sent} phase {phase}"
+                );
             }
             "w2" => {
                 // `s4_settles_reach_the_cut_under_slow_lease_reads`, per seed.
@@ -27565,7 +27570,9 @@ fn s4_pin_finder() {
                     reply: (800, 1_000),
                 };
                 let Ok(r) = run_seed(seed, cfg) else { continue };
-                let sum = |f: fn(&constellation_authority::Stats) -> u64| r.stats.values().map(f).sum::<u64>();
+                let sum = |f: fn(&constellation_authority::Stats) -> u64| {
+                    r.stats.values().map(f).sum::<u64>()
+                };
                 let (a, w, l) = (
                     sum(|s| s.stream_applied_in_acquire_read),
                     sum(|s| s.settles_woken_at_cut),
@@ -27578,12 +27585,13 @@ fn s4_pin_finder() {
             "root-restart-tag" => {
                 // `the_s4_tag_fires_on_the_fix_arm_with_either_negative_control_root_restart`.
                 let fires = |knob: fn(SimConfig) -> SimConfig| {
-                    run_seed(seed, main_answers(knob(sticky_s4_root_restart_config())))
-                        .is_err_and(|e| {
+                    run_seed(seed, main_answers(knob(sticky_s4_root_restart_config()))).is_err_and(
+                        |e| {
                             e.contains("s4_release_read_recall")
                                 && e.contains(sim::oracle::S4_MARK)
                                 && e.contains("cut span")
-                        })
+                        },
+                    )
                 };
                 if fires(|c| SimConfig {
                     cut_row_withheld: true,
