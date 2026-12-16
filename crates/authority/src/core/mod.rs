@@ -5550,7 +5550,7 @@ impl Core {
             Timer::HeldReply(park) => self.on_held_reply_timer(now, park, replica, out),
             Timer::ReadIndexTimeout(req) => self.on_read_index_timeout(now, req, out),
             Timer::ReadIndexRetry(op) => self.on_read_index_retry(now, op, replica, out),
-            Timer::ReadIndexDeadline(op) => self.on_read_index_deadline(op, replica, out),
+            Timer::ReadIndexDeadline(op) => self.on_read_index_deadline(now, op, replica, out),
             Timer::BackupTick => {
                 self.ack.tick_timer = None;
                 self.backup_tick(now, replica, out);

@@ -12553,6 +12553,55 @@ impl Core {
         })
     }
 
+    /// Whether the keys of a read are under another node's non-stealable
+    /// stream that the log has not ended (as far as this node has applied):
+    /// the holder's renewal or the stream's end, not this replica, answers
+    /// them (Q-ABREAD-PEER-WAIT-EIO). Level-triggered: the table and the
+    /// readers' void notes are read when asked.
+    pub(crate) fn peer_stream_covers(
+        &self,
+        ino: Ino,
+        name: Option<&str>,
+        replica: &dyn Replica,
+    ) -> bool {
+        if !self.cfg.delegation
+            || self.cfg.holder_reads_unbounded
+            || replica.delegation_table().is_empty()
+        {
+            return false;
+        }
+        match replica.resolve_ownership(&Self::read_keys(ino, name)) {
+            Ownership::Delegated(d) => {
+                d.node != self.cfg.node_id
+                    && d.non_stealable()
+                    && !replica
+                        .read_delegations()
+                        .is_voided_epoch(super::DELEG_READ_EPOCH_BASE + d.gen)
+            }
+            Ownership::Root | Ownership::CrossSubtree { .. } => false,
+        }
+    }
+
+    /// How much longer a read that began at `began` is owed its wait for the
+    /// holder of another node's non-stealable stream over its keys, or `None`
+    /// (the read ends at its budget as every strict read does). The wait
+    /// ends at the hold bound already in use for reads (`read_hold_span`: the
+    /// successor's gate and its first ship), no new constant.
+    pub(crate) fn peer_wait_left(
+        &self,
+        now: Now,
+        ino: Ino,
+        name: Option<&str>,
+        began: WaitMs,
+        replica: &dyn Replica,
+    ) -> Option<u64> {
+        if !self.peer_stream_covers(ino, name, replica) {
+            return None;
+        }
+        let spent = u64::try_from(now.wait.since(began)).unwrap_or(0);
+        self.dl_t().read_hold_span.checked_sub(spent).filter(|l| *l > 0)
+    }
+
     /// A strict read of the keys that no answer reached must end `EIO`, and
     /// one the root answered with a position this replica does not reach in
     /// the session wait too (`ReadAnswer::Position::eio_on_timeout`): this

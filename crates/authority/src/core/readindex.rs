@@ -119,6 +119,9 @@ struct ReadReq {
     own_stream: bool,
     /// The read waited for a renewal of that stream (counted once).
     parked: bool,
+    /// When the read began, for the wait a peer's read at another node's
+    /// non-stealable stream is owed ([`Core::peer_wait_left`]).
+    began: WaitMs,
     deadline: TimerId,
 }
 
@@ -3692,6 +3695,7 @@ impl Core {
                 redirected: false,
                 own_stream,
                 parked: false,
+                began: now.wait,
                 deadline,
             },
         );
@@ -4077,10 +4081,29 @@ impl Core {
 
     pub(crate) fn on_read_index_deadline(
         &mut self,
+        now: Now,
         op: OpId,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // Q-ABREAD-PEER-WAIT-EIO: a read of keys under another node's
+        // non-stealable stream is not read from this replica at the budget:
+        // the holder answers again once the root renews it (or the stream
+        // ends and the root answers), which the retry timer asks for. It is
+        // looked at again at each budget until the hold bound.
+        if let Some(left) = self.rd.reads.get(&op).and_then(|r| {
+            self.peer_wait_left(now, r.ino, r.name.as_deref(), r.began, replica)
+        }) {
+            let id = self.set_timer_wait(
+                now.wait.plus(left.min(self.cfg.read_index_deadline_ms)),
+                Timer::ReadIndexDeadline(op),
+                out,
+            );
+            if let Some(r) = self.rd.reads.get_mut(&op) {
+                r.deadline = id;
+            }
+            return;
+        }
         let Some(r) = self.rd.reads.remove(&op) else {
             return;
         };
@@ -4094,13 +4117,16 @@ impl Core {
         // S3 are out of reach): the read ends `EIO`, never degraded. The
         // replica it would read may be older than what the root has completed,
         // or hold rows the log voided.
-        if r.own_stream || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica) {
+        if r.own_stream
+            || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica)
+            || self.peer_stream_covers(r.ino, r.name.as_deref(), replica)
+        {
             self.stats.read_index_unserved += 1;
             tracing::warn!(
                 node = self.cfg.node_id,
                 ino = r.ino,
-                "strict read under this node's own non-stealable stream: its read window has run out and \
-                 no renewal or root answer came within the budget; refused (EIO), not read from the replica"
+                "strict read under a non-stealable stream: no renewal or root answer came within the \
+                 wait owed; refused (EIO), not read from the replica"
             );
             self.read_answer(op, ReadAnswer::Unserved, out);
             return;
