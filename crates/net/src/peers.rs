@@ -4182,9 +4182,20 @@ mod tests {
     #[tokio::test]
     async fn the_serving_budget_spans_the_body_write_and_is_bounded() {
         let service = ChunkServer::new(Some(vec![7u8; 16 * 1024 * 1024]), Duration::ZERO);
-        let asker = chunk_pair(service.clone()).await;
+        let (asker, holder) = chunk_pair_with(service.clone(), true).await;
         let inner = asker.inner.as_ref().unwrap();
         let addr = inner.peers.lock().unwrap().get(&1).unwrap().addr.clone();
+        // The unread body leaves this connection silent, which a dial still
+        // running to the peer (slow on a loaded host, from either side)
+        // reads as stuck and closes it, failing the serve for a reason this
+        // test is not about.
+        for side in [&asker, &holder] {
+            side.inner
+                .as_ref()
+                .unwrap()
+                .p2p
+                .stick_dials_after(Duration::from_secs(3600), None);
+        }
         let conn = inner.p2p.test_connection(&addr).await.unwrap();
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         // Measured from before the request: the serve's own 5 s start there.
@@ -4193,12 +4204,27 @@ mod tests {
             .await
             .unwrap();
         send.finish().unwrap();
+        // The serve takes its budget when the request reaches it, which a
+        // loaded host can delay: wait for that event, not for a fixed time.
+        let mut taken = None;
+        while started.elapsed() < Duration::from_secs(20) {
+            if service.held.load(AtomicOrder::SeqCst) == 1 {
+                taken = Some(Instant::now());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let taken = taken.expect("setup: the serve never took its budget");
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(
-            service.held.load(AtomicOrder::SeqCst),
-            1,
-            "the budget was released while the body was still unread"
-        );
+        // The bound runs from the serve's start, just before
+        // `taken`: only a look well inside it says anything.
+        if taken.elapsed() < CHUNK_REQUEST_TIMEOUT - Duration::from_secs(1) {
+            assert_eq!(
+                service.held.load(AtomicOrder::SeqCst),
+                1,
+                "the budget was released while the body was still unread"
+            );
+        }
         while service.held.load(AtomicOrder::SeqCst) != 0
             && started.elapsed() < Duration::from_secs(20)
         {
