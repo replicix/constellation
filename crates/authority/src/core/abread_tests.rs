@@ -1942,26 +1942,50 @@ fn a_peers_read_is_answered_by_the_holder_once_it_renews() {
     assert_eq!(r.core.stats.read_index_degraded, 0);
 }
 
-/// No answer comes: the read ends `EIO` (`Unserved`), never degraded, once
-/// the quarantine bound (`read_span`, `R + m + 2000`: the takeover gate's and
-/// the restart quarantine's read horizon) has passed, and not before.
+/// No answer comes: the read ends `EIO` (`Unserved`), never degraded, at
+/// exactly `began + read_span` of the wait clock (the quarantine bound), and
+/// not one millisecond before.
 #[test]
 fn a_peers_read_at_an_unrenewed_stream_ends_unserved_after_the_quarantine_bound() {
     let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
     let bound = r.core.dl_t().read_span;
     let budget = r.core.cfg.read_index_deadline_ms;
+    assert!(bound > 2 * budget, "the bound must span several budgets");
+    let began = r.clk().wait;
     let (mut deadline, _) = peer_read_parked(&mut r, 92, dir);
-    let mut waited = 0;
     let out = loop {
-        let (out, again) = budget_passes(&mut r, deadline);
-        waited += budget;
+        let after = r.clk().wait.since(began);
+        let after = u64::try_from(after).expect("the clock went back");
+        assert!(after < bound, "past the bound: {after}");
+        r.advance(budget.min(bound - after));
+        let out = r.step(Event::Timer { id: deadline });
         if answered(&out, 92).is_some() {
             break out;
         }
-        assert!(waited <= bound + budget, "still waiting after {waited} ms");
-        deadline = again.expect("neither answered nor armed again");
+        deadline = timers(&out, TimerKind::ReadIndexDeadline)
+            .first()
+            .copied()
+            .expect("neither answered nor armed again");
+        // The wait is armed for what is left of the bound, at most a budget.
+        let spent = u64::try_from(r.clk().wait.since(began)).expect("the clock went back");
+        let armed: Vec<u64> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer {
+                    kind: TimerKind::ReadIndexDeadline,
+                    after_ms,
+                    ..
+                } => Some(*after_ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(armed, vec![budget.min(bound - spent)], "after {spent} ms");
     };
-    assert!(waited >= bound, "ended after {waited} ms, bound {bound}");
+    assert_eq!(
+        r.clk().wait.since(began),
+        i64::try_from(bound).expect("the bound fits"),
+        "ended off the bound"
+    );
     assert_eq!(answered(&out, 92).as_deref(), Some("Unserved"), "{out:?}");
     assert_eq!(r.core.stats.read_index_degraded, 0, "answered degraded");
     assert_eq!(r.core.stats.read_index_unserved, 1);
@@ -1998,4 +2022,203 @@ fn a_peers_read_at_a_placed_delegation_degrades_at_the_budget() {
     reply_to(&mut r, 3, req, ReadIndexOutcome::Busy);
     let (out, _) = budget_passes(&mut r, deadline);
     assert_eq!(answered(&out, 94).as_deref(), Some("Degraded"), "{out:?}");
+}
+
+/// M1: a read that waited past the budget is never answered degraded: the
+/// readers' void note (sent before the log's end is applied here) arriving
+/// after the wait began ends it `EIO`, not from a replica that may trail what
+/// the holder acknowledged. Fails on the parent of the latch: `Degraded`.
+#[test]
+fn a_waiting_peers_read_ends_unserved_when_the_void_arrives_after_a_re_arm() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, _) = peer_read_parked(&mut r, 95, dir);
+    let (out, again) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 95).is_none(), "{out:?}");
+    r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegReadVoid {
+            req: OpId(500),
+            gen: GEN,
+            scope: crate::event::VoidScope::Ended,
+        },
+    });
+    let (out, _) = budget_passes(&mut r, again.expect("armed again"));
+    assert_eq!(answered(&out, 95).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(r.core.stats.read_index_degraded, 0, "answered degraded");
+}
+
+/// S1: the root's or holder's position answer to a read that waited carries
+/// `eio_on_timeout`: the session wait for the position never ends degraded.
+#[test]
+fn a_waiting_peers_position_answer_ends_eio_if_its_wait_times_out() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, 96, dir);
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 96).is_none(), "{out:?}");
+    let out = r.step(Event::Timer { id: retry });
+    let (to, req) = sent_read_index(&out);
+    let out = reply_to(
+        &mut r,
+        to,
+        req,
+        ReadIndexOutcome::Ok {
+            position: Position {
+                seq: 3,
+                pending: None,
+                streams: Default::default(),
+            },
+            grant: None,
+            ahead: None,
+        },
+    );
+    let a = answered(&out, 96).expect("answered");
+    assert!(
+        a.starts_with("Position") && a.contains("eio_on_timeout: true"),
+        "{a}"
+    );
+}
+
+/// S6: the holder sends the read to the root, which answers fresh after the
+/// gate (the stream ended): the read is answered by the root's position, not
+/// degraded.
+#[test]
+fn a_waiting_peers_read_is_answered_fresh_by_the_root_after_the_gate() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, 97, dir);
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 97).is_none(), "{out:?}");
+    // The stream ended: the reader applies the void and asks the root.
+    r.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegReadVoid {
+            req: OpId(500),
+            gen: GEN,
+            scope: crate::event::VoidScope::Ended,
+        },
+    });
+    r.core.lease.cached_holder = Some(1);
+    let out = r.step(Event::Timer { id: retry });
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 1, "not asked of the root: {out:?}");
+    let out = reply_to(
+        &mut r,
+        1,
+        req,
+        ReadIndexOutcome::Ok {
+            position: Position {
+                seq: 3,
+                pending: None,
+                streams: Default::default(),
+            },
+            grant: None,
+            ahead: None,
+        },
+    );
+    let a = answered(&out, 97).expect("answered");
+    assert!(a.starts_with("Position"), "{a}");
+    assert_eq!(r.core.stats.read_index_degraded, 0);
+}
+
+/// S6: an answer after a re-arm cancels the deadline timer that is armed
+/// now (the re-armed one), and leaves no read, request or timer behind.
+#[test]
+fn an_answer_after_a_re_arm_cancels_the_armed_deadline() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, 98, dir);
+    let (_, again) = budget_passes(&mut r, deadline);
+    let again = again.expect("armed again");
+    let out = r.step(Event::Timer { id: retry });
+    let (to, req) = sent_read_index(&out);
+    let out = reply_to(
+        &mut r,
+        to,
+        req,
+        ReadIndexOutcome::Ok {
+            position: Position {
+                seq: 3,
+                pending: None,
+                streams: Default::default(),
+            },
+            grant: None,
+            ahead: None,
+        },
+    );
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::CancelTimer { id } if *id == again)),
+        "the re-armed deadline was not cancelled: {out:?}"
+    );
+    let sizes = r.core.rd.container_sizes();
+    assert!(
+        sizes
+            .iter()
+            .filter(|(n, _)| matches!(*n, "rd_reads" | "rd_by_req"))
+            .all(|(_, v)| *v == 0),
+        "{sizes:?}"
+    );
+}
+
+/// S6: a designated stream, the other non-stealable kind, is waited for too.
+#[test]
+fn a_peers_read_at_an_unrenewed_designated_stream_outwaits_the_read_budget() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Designated);
+    let (deadline, _) = peer_read_parked(&mut r, 99, dir);
+    let (out, again) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 99).is_none(), "{out:?}");
+    assert!(again.is_some(), "{out:?}");
+    assert_eq!(r.core.stats.read_index_degraded, 0);
+}
+
+/// S2: a waiting read whose answer is a failed tail to head ends `EIO`, not
+/// the engine's degraded read for a failed control: the stream ended
+/// (void), no sequencer is known, S3 says nobody holds the lease, and the
+/// tail is cut short.
+#[test]
+fn a_waiting_peers_read_whose_tail_to_head_fails_ends_unserved() {
+    use crate::event::{S3Failure, SegmentRunFailure};
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, 100, dir);
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 100).is_none(), "{out:?}");
+    log_ended_the_stream_by_a_segment(&r, dir);
+    r.core.lease.cached_holder = None;
+    let out = r.step(Event::Timer { id: retry });
+    let (get, op) = only_s3(&out);
+    assert!(matches!(op, S3Op::LeaseGet), "{op:?}");
+    let out = r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    let (tail, op) = only_s3(&out);
+    assert!(matches!(op, S3Op::SegmentRun { .. }), "{op:?}");
+    let out = r.step(Event::S3 {
+        op: tail,
+        result: S3Result::SegmentRun(Err(SegmentRunFailure {
+            prefix: vec![],
+            error: S3Failure("cut".into()),
+        })),
+    });
+    assert_eq!(answered(&out, 100).as_deref(), Some("Unserved"), "{out:?}");
+}
+
+/// NIT 1: with a read budget above `read_span`, the first deadline of a read
+/// of keys under another node's non-stealable stream is `read_span`.
+#[test]
+fn a_peers_first_deadline_is_at_most_the_quarantine_bound() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let bound = r.core.dl_t().read_span;
+    r.core.cfg.read_index_deadline_ms = bound * 3;
+    let out = read(&mut r, 101, dir);
+    let after: Vec<u64> = out
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer {
+                kind: TimerKind::ReadIndexDeadline,
+                after_ms,
+                ..
+            } => Some(*after_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(after, vec![bound], "{out:?}");
 }
