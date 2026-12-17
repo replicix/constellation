@@ -4028,6 +4028,59 @@ impl Core {
         true
     }
 
+    /// Q-RESTARTED-HOLDER-AWAITING-ARCHIVE: the open root's resend of an op
+    /// in a fresh archive wait (not decided) to the sticky holder that gave
+    /// it, while the table still lists that holder's generation as owning the
+    /// op's keys. The root is the lease holder, so the probe of
+    /// [`Self::archive_resend`] has nobody to ask; the holder is asked alone.
+    /// The wait ends as ever: the holder answers `NotHolder` or `Fenced`
+    /// (the generation ended), the table names a newer generation or a void
+    /// cut, or the wait goes stale (the holder is silent). Whether the op was
+    /// sent.
+    fn root_archive_resend(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Some(aw) = self.archive_wait_fresh(now, rid) else {
+            return false;
+        };
+        if aw.decided || aw.gen == 0 || !self.reaches(now, aw.node) {
+            return false;
+        }
+        if replica.void_cut(aw.gen).is_some() {
+            self.drop_archive_wait(rid);
+            return false;
+        }
+        let Some(keys) = self
+            .clients
+            .get(&rid)
+            .map(|c| super::holder::keys_of_op_in(&c.op, replica))
+        else {
+            return false;
+        };
+        match replica.resolve_ownership(&keys) {
+            Ownership::Delegated(d) if d.gen == aw.gen && d.node == aw.node => {}
+            Ownership::Delegated(d) if d.gen > aw.gen => {
+                self.drop_archive_wait(rid);
+                return false;
+            }
+            _ => return false,
+        }
+        if let Some(a) = self
+            .clients
+            .get_mut(&rid)
+            .and_then(|c| c.archive_wait.as_mut())
+        {
+            a.sends = a.sends.saturating_add(1);
+        }
+        self.send_forward(now, rid, aw.node, aw.gen, replica, out);
+        self.stats.archive_wait_resends += 1;
+        true
+    }
+
     /// ADR-87 (2.2.3): the peer a probe asks while no lease holder is cached:
     /// the directory's reachable peers other than the node waited for, in
     /// turn (each probe asks the next).
@@ -4284,6 +4337,16 @@ impl Core {
         // (A settle has no effect to order after this node's replays.)
         let settle = c.settle;
         if !settle && self.hold_for_lost_deps(now, rid, replica, out) {
+            return;
+        }
+        // Q-RESTARTED-HOLDER-AWAITING-ARCHIVE: a root whose op the sticky
+        // holder answered "alive, nothing ran" asks that holder again, as any
+        // other requester does. Executing here would refuse the op under the
+        // holder's designation and park it for the holder's word, which
+        // nothing asks for, until the client's deadline.
+        if self.lease.new_mutation_epoch(now, &self.cfg).is_some()
+            && self.root_archive_resend(now, rid, replica, out)
+        {
             return;
         }
         // The view may have opened meanwhile (another op's acquisition
