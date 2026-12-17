@@ -2125,12 +2125,10 @@ fn the_root_does_not_resend_a_decided_op_by_the_wait_of_an_undecided_one() {
     let aw = sim.op(&r).archive_wait.expect("no wait");
     assert!(aw.decided, "the wait is not a decided one: {aw:?}");
     assert_eq!(aw.gen, 0, "a decided wait is recorded with generation 0");
+    // The first send only: the decided op is not asked again by this path.
     let sent = sends_to_holder_after(&sim, 0);
-    eprintln!("DECIDED-SENDS {sent:?}");
-    assert!(
-        sent.iter().all(|(_, routed)| *routed == 0),
-        "a decided op was sent under the holder's generation: {sent:?}"
-    );
+    assert!(sent.is_empty(), "a decided op was sent again: {sent:?}");
+    assert_eq!(sim.sent.len(), 1, "sends: {:?}", sim.sent);
 }
 
 /// The wait ends on positive evidence that the generation ended: a void cut.
