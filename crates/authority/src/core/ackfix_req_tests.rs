@@ -2067,3 +2067,109 @@ fn the_root_asks_a_holder_that_answered_awaiting_archive_again() {
         "ended at {at}, the holder was ready at {ready_at}"
     );
 }
+
+/// Sends to node 3 after `at` ms, as `(at, routed generation)`.
+fn sends_to_holder_after(sim: &Sim, at: u64) -> Vec<(u64, u64)> {
+    sim.sent
+        .iter()
+        .filter(|s| s.to == 3 && s.at > at)
+        .map(|s| (s.at, s.routed_gen))
+        .collect()
+}
+
+/// The root's wait asks the holder alone, routed by its generation: no probe
+/// of another node, no routing 0.
+#[test]
+fn the_roots_wait_sends_only_to_the_holder_routed_by_its_generation() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
+    sim.run(&mut r, 1_500, &mut script);
+    let targets = sim.targets_since(0);
+    assert!(targets.len() >= 8, "too few sends: {targets:?}");
+    assert!(
+        targets.iter().all(|t| *t == (3, 7)),
+        "a send went elsewhere: {targets:?}"
+    );
+}
+
+/// The root stops asking once its wait is stale: the holder fell silent.
+#[test]
+fn the_roots_wait_ends_when_the_holder_falls_silent() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let quiet_at = 500;
+    let mut script = |s: &Sent| (s.to == 3 && s.at < quiet_at).then(|| (hold.clone(), 7));
+    let (_, w, _) = windows(&r);
+    let retry = r.core.cfg.delegation_stream_tick_ms.max(10);
+    sim.run(&mut r, quiet_at + w + 5_000, &mut script);
+    let late = sends_to_holder_after(&sim, quiet_at + w + 4 * retry);
+    assert!(late.is_empty(), "asked on past the stale wait: {late:?}");
+}
+
+/// An op the holder decided (`Held`, kind archive) is not the root's to
+/// re-send under the holder's generation: nothing is asked of the holder again
+/// by this path.
+#[test]
+fn the_root_does_not_resend_a_decided_op_by_the_wait_of_an_undecided_one() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let held = archive_held(50);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (held.clone(), 7));
+    sim.run(&mut r, 1_500, &mut script);
+    assert!(
+        sim.op(&r).archive_wait.is_some_and(|aw| aw.decided),
+        "the wait is not a decided one: {:?}",
+        sim.op(&r).archive_wait
+    );
+    let n = sends_to_holder_after(&sim, 0).len();
+    assert!(n <= 2, "{n} sends to the holder of a decided op");
+}
+
+/// The wait ends on positive evidence that the generation ended: a void cut.
+#[test]
+fn the_roots_wait_ends_at_a_void_cut_of_the_generation() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
+    sim.run(&mut r, 400, &mut script);
+    assert!(!sends_to_holder_after(&sim, 0).is_empty());
+    Replica::note_void_cut(&r.meta, 7, 1);
+    let cut_at = sim.elapsed(&r);
+    sim.run(&mut r, 2_500, &mut script);
+    let late = sends_to_holder_after(&sim, cut_at + 1);
+    assert!(late.len() <= 1, "asked on after the void cut: {late:?}");
+}
+
+/// The wait ends once a newer generation owns the op's keys.
+#[test]
+fn the_roots_wait_ends_when_a_newer_generation_owns_the_keys() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
+    sim.run(&mut r, 400, &mut script);
+    assert!(!sends_to_holder_after(&sim, 0).is_empty());
+    let records = vec![LogRecord::delegate_one(
+        4,
+        8,
+        d1,
+        constellation_meta::SubtreeKind::Sticky,
+    )];
+    Replica::install_streamed(&r.meta, 1, 1, 3, 4, &records, true, (0, 0)).unwrap();
+    let mut out = Vec::new();
+    r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+    sim.feed(out);
+    let at = sim.elapsed(&r);
+    sim.run(&mut r, 2_500, &mut script);
+    let late = sends_to_holder_after(&sim, at + 1);
+    assert!(late.len() <= 1, "asked on after the newer generation: {late:?}");
+}
