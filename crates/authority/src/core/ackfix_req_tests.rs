@@ -2197,15 +2197,15 @@ fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
     let grace = r.core.cfg.inbox_p2p_grace_ms;
     r.core.note_p2p_result(r.clk(), 3, false);
     let mut silent = |_: &Sent| None;
-    sim.run(&mut r, 100 + grace + 300, &mut silent);
+    sim.run(&mut r, 100 + grace + 900, &mut silent);
     let now = r.clk();
     assert!(!r.core.reaches(now, 3), "the holder is still reachable");
     let c = sim.op(&r);
     assert!(
-        matches!(c.phase, Phase::Backoff) && !c.designation_held && c.timer.is_some(),
-        "the op left the backoff: phase {:?}, held by designation {}",
-        c.phase,
-        c.designation_held
+        !c.designation_held && c.archive_wait.is_some(),
+        "the op left the wait: held by designation {}, wait {:?}",
+        c.designation_held,
+        c.archive_wait
     );
     r.core.note_p2p_result(r.clk(), 3, true);
     let back = sim.elapsed(&r);
