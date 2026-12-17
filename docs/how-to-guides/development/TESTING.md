@@ -4026,11 +4026,11 @@ tests) applied to a fresh archive of the fix.
 
 | row | mutation | killer |
 |---|---|---|
-| `m1` | a release does not launder | K3, K13 (and the scenario's release phase) |
+| `m1` | a release does not launder (`let kernel = if launder {` becomes `if false {` in `view/lock_gate.rs`) | K3, K13 (and the scenario's release phase) |
 | `m2` | `taint()` sets no quarantine | K1, K2 and the `kq_tests` that set it per taint path |
 | `m3` | `take_discard` clears the quarantine with the taint | K1 |
 | `m4` | no quarantine check before a page writeback stages | K2 (the other staged `write(2)` data of the file is discarded with the refusal) |
-| `m5` | no quarantine check after the writeback was staged | K9 |
+| `m5` | no quarantine check after the writeback was staged (the guard `!locks.kq_has(ino) && locks.kq_ino_seq(ino) <= seq0` becomes `true`) | K9 |
 | `m6` | `end_held` ignores the launder mark | K5, K17 |
 | `m7` | `kq_clear` ignores the sequence a clear began at | `kq_tests::a_clear_that_began_before_a_set_does_not_clear` |
 | `m8` | the clear job ignores a captured owner | K8 |
@@ -4062,6 +4062,27 @@ tests) applied to a fresh archive of the fix.
 | `n1` | the launder's wait has no hard bound (another writer's answers keep it going) | K19+R |
 | `n2` | the per-file change record is never evicted | `kq_tests::the_per_file_change_record_is_bounded_and_never_reads_an_evicted_file_as_unchanged` |
 | `n3` | an evicted file reads as unchanged (no floor) | the same test |
+
+Mutation row of `lock-mmap-live` (real kernel, killed in the scenario and
+green on the unmutated tree; `lock-mmap-relock` and `lock-mmap-flusher` are
+killed by single client-side rows of the table above):
+
+| row | mutation | killer |
+|---|---|---|
+| `s_live_fences` | three client-side layers off at once: the owner fence (`ClusterLocks::owner_fenced` answers `Ok`), the fence in `LockTables::take_discard` (`fenced_at` false at both uses) and the quarantine (`m2`: `taint()` sets none) | `lock-mmap-live`: P's `msync` under its lapsed lock answers 0, expected `EIO` |
+
+`lock-mmap-live` is deliberately redundant, and no authority mutant is needed
+to kill it. Each of these passes it: any one client-side mutant of the
+table above, the owner and inode fences together, and a late renewal
+answered `Ok` (`lock_renew_one`) with the token checks (`check_tag`,
+`check_tag_at_write`) off and the quarantine off, also with the owner and
+inode fences off and `n4`+`n5`. The row above kills it (seeds 1 to 3), with
+the inode fence (`ClusterLocks::fenced`) left on or off. Leaving the owner
+fence out of it makes the scenario pass again; the other two each have an
+equivalent spelling (`take_discard` answering `Publish`; `n4`+`n5`) that kills
+it too. With these client layers off the scenario fails with the authority's
+refusal of a lapsed holder's writes (`check_tag*`, late renewals) intact, so
+those checks are not what decides it.
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
