@@ -1053,6 +1053,7 @@ impl Core {
                         Some(error) => Err(error),
                     };
                     self.read_tail_done(control, &result, out);
+                    self.debug_assert_tail_done(control, out);
                 }
                 self.start_next_job(now, replica, out);
             }
@@ -7240,6 +7241,7 @@ impl Core {
                 }) = self.job.take()
                 {
                     self.read_tail_done(control, &Ok(ControlOk::Done), out);
+                    self.debug_assert_tail_done(control, out);
                 }
                 self.start_next_job(now, replica, out);
             }
@@ -7343,6 +7345,7 @@ impl Core {
                 {
                     let result = Err(error);
                     self.read_tail_done(control, &result, out);
+                    self.debug_assert_tail_done(control, out);
                 }
                 self.start_next_job(now, replica, out);
             }

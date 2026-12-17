@@ -9706,7 +9706,7 @@ close it, since a holder cut from the log never applies it.
    acknowledged, as the Rejected list says. It ends `EIO` at the bound, the
    position it is answered with carries `eio_on_timeout` (the session wait
    never degrades), and a failed tail to head ends it `EIO` too. A read
-   that waits in a tail to head (no sequencer, or no P2P) keeps its bound:
+   that waits in a tail to head (no sequencer, no P2P, or a lease holder without fresh liveness) keeps its bound:
    its deadline stays armed for what is left of `read_span`. Keys that were
    never under such a stream, when the read began or at one of its budgets
    (a stealable (placed) delegation, the root), end at the budget as every

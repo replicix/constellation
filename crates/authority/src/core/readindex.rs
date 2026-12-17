@@ -3679,21 +3679,27 @@ impl Core {
         // keys have a peer delegate, `deleg_read_route`, so the first branch
         // below is not taken for them; the refusal is kept there regardless.)
         let covered = self.peer_stream_covers(ino, name.as_deref(), replica);
+        // Keys under a stream of this node's own that it may not answer from
+        // its replica: a failed tail ends the read `EIO`, as in the ReadIndex
+        // route.
+        let own_stream = self.own_stream_refuses_stale(ino, name.as_deref(), replica);
         if delegate.is_none() && self.lease.usable(now, &self.cfg) && !self.lease.fenced() {
             // Plan 30 §M9: a holder of a tenure that may be taken over
             // before its lease expires reads its own replica only with
             // fresh S3 liveness; otherwise this read probes first (a tail
             // to head reveals a deposition), then reads.
             if self.strict_answer_allowed(now, out) {
+                // (Covered keys have a peer delegate: not this branch.)
+                debug_assert!(!covered, "a read of a peer's stream answered from here");
                 self.read_answer(op, ReadAnswer::Holder, out);
             } else {
-                self.read_tail_refusing(now, op, now.wait, covered, false, replica, out);
+                self.read_tail_refusing(now, op, now.wait, covered, own_stream, replica, out);
             }
             return;
         }
         if !self.cfg.p2p {
             // No ReadIndex without P2P: the log in S3 is the index.
-            self.read_tail_refusing(now, op, now.wait, covered, false, replica, out);
+            self.read_tail_refusing(now, op, now.wait, covered, own_stream, replica, out);
             return;
         }
         // A read of keys under another node's non-stealable stream is owed
@@ -3706,7 +3712,6 @@ impl Core {
         };
         let deadline =
             self.set_timer_wait(now.wait.plus(budget), Timer::ReadIndexDeadline(op), out);
-        let own_stream = self.own_stream_refuses_stale(ino, name.as_deref(), replica);
         self.rd.reads.insert(
             op,
             ReadReq {
@@ -3879,6 +3884,8 @@ impl Core {
                     return;
                 };
                 self.cancel_timer(r.deadline, out);
+                // The renewal attempt (if this read was one) ended without a grant.
+                replica.read_delegations().renewal_done(r.ino);
                 self.read_tail_refusing(
                     now,
                     op,
@@ -4109,6 +4116,8 @@ impl Core {
             if self.strict_answer_allowed(now, out) {
                 self.read_answer(op, ReadAnswer::Holder, out);
             } else {
+                // The renewal attempt (if this read was one) ended without a grant.
+                replica.read_delegations().renewal_done(r.ino);
                 self.read_tail_refusing(
                     now,
                     op,
@@ -4238,6 +4247,11 @@ impl Core {
             let left = self.peer_wait_left(now, began);
             if left == 0 {
                 self.stats.read_index_unserved += 1;
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    "strict read under a non-stealable stream: the wait owed is spent before its tail \
+                     to head; refused (EIO), not read from the replica"
+                );
                 self.read_answer(op, ReadAnswer::Unserved, out);
                 return;
             }
@@ -4271,6 +4285,25 @@ impl Core {
              the tail to head included; refused (EIO), not read from the replica"
         );
         self.read_answer(op, ReadAnswer::Unserved, out);
+    }
+
+    /// Every exit of a tail job: the leader was answered by `read_tail_done`
+    /// alone, once at most (an expired leader not at all), and nothing of it
+    /// is left.
+    pub(crate) fn debug_assert_tail_done(&self, control: OpId, out: &[Action]) {
+        debug_assert!(
+            out.iter()
+                .filter(|a| matches!(a, Action::ControlDone { op, .. } if *op == control))
+                .count()
+                <= 1,
+            "a tail's leader was answered twice"
+        );
+        debug_assert!(
+            !self.rd.tail_expired.contains(&control)
+                && !self.rd.tail_refuse.contains_key(&control)
+                && !self.rd.read_tails.contains_key(&control),
+            "a tail's leader left state behind"
+        );
     }
 
     /// The tail job `control` ended (every exit of it comes here, and none
