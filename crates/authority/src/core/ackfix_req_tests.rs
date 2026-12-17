@@ -1997,7 +1997,10 @@ fn root_world() -> (Harness, Ino) {
     r.core.cfg.delegation = true;
     r.core.cfg.p2p = true;
     r.hold(1, None);
-    let ino = r.meta.allocate_ino(constellation_fs_core::types::ROOT_INO).unwrap();
+    let ino = r
+        .meta
+        .allocate_ino(constellation_fs_core::types::ROOT_INO)
+        .unwrap();
     let records = vec![
         LogRecord::Mkdir {
             parent: constellation_fs_core::types::ROOT_INO,
