@@ -1991,23 +1991,31 @@ fn a_peers_read_at_an_unrenewed_stream_ends_unserved_after_the_quarantine_bound(
     assert_eq!(r.core.stats.read_index_unserved, 1);
 }
 
-/// The log ended the stream while the read waited (the reader applied the
-/// abandon): the keys are the root's, and a read the root does not answer in
-/// time degrades as any strict read does.
+/// Fires the read's deadline timers, each when it is due, until `op` is
+/// answered: the actions that answered it.
+fn until_answered(h: &mut Harness, op: u64, mut deadline: TimerId) -> Vec<Action> {
+    for _ in 0..64 {
+        let (out, again) = budget_passes(h, deadline);
+        if answered(&out, op).is_some() {
+            return out;
+        }
+        deadline = again.expect("neither answered nor armed again");
+    }
+    panic!("the read was never answered");
+}
+
+/// MUST-1: a read that began under the stream and whose table was emptied
+/// (the log's end applied) before its first deadline is latched from its
+/// start: it waits for the root's answer and ends `EIO` at the bound, never
+/// degraded from the replica. Fails on the parent of the start latch.
 #[test]
-fn a_peers_read_degrades_as_before_once_the_stream_ended() {
+fn a_read_that_began_covered_ends_unserved_when_the_table_empties_before_the_first_budget() {
     let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
     let (deadline, _) = peer_read_parked(&mut r, 93, dir);
-    r.step(Event::Peer {
-        from: 1,
-        msg: PeerMsg::DelegReadVoid {
-            req: OpId(500),
-            gen: GEN,
-            scope: crate::event::VoidScope::Ended,
-        },
-    });
-    let (out, _) = budget_passes(&mut r, deadline);
-    assert_eq!(answered(&out, 93).as_deref(), Some("Degraded"), "{out:?}");
+    log_ended_the_stream_by_a_segment(&r, dir);
+    let out = until_answered(&mut r, 93, deadline);
+    assert_eq!(answered(&out, 93).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(r.core.stats.read_index_degraded, 0, "answered degraded");
 }
 
 /// Control: keys under a stealable (placed) delegation are not covered: the
@@ -2026,8 +2034,10 @@ fn a_peers_read_at_a_placed_delegation_degrades_at_the_budget() {
 
 /// M1: a read that waited past the budget is never answered degraded: the
 /// readers' void note (sent before the log's end is applied here) arriving
-/// after the wait began ends it `EIO`, not from a replica that may trail what
-/// the holder acknowledged. Fails on the parent of the latch: `Degraded`.
+/// after the wait began does not end it early (the root may still answer
+/// fresh, SHOULD-1) and does not turn it into a read from a replica that may
+/// trail what the holder acknowledged: it ends `EIO` at the bound. Fails on
+/// the parent of the latch: `Degraded`.
 #[test]
 fn a_waiting_peers_read_ends_unserved_when_the_void_arrives_after_a_re_arm() {
     let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
@@ -2042,15 +2052,21 @@ fn a_waiting_peers_read_ends_unserved_when_the_void_arrives_after_a_re_arm() {
             scope: crate::event::VoidScope::Ended,
         },
     });
-    let (out, _) = budget_passes(&mut r, again.expect("armed again"));
+    let (out, again) = budget_passes(&mut r, again.expect("armed again"));
+    assert!(
+        answered(&out, 95).is_none(),
+        "ended early, with the root still to answer: {out:?}"
+    );
+    let out = until_answered(&mut r, 95, again.expect("armed again"));
     assert_eq!(answered(&out, 95).as_deref(), Some("Unserved"), "{out:?}");
     assert_eq!(r.core.stats.read_index_degraded, 0, "answered degraded");
 }
 
 /// S1: the root's or holder's position answer to a read that waited carries
-/// `eio_on_timeout`: the session wait for the position never ends degraded.
+/// `eio_on_timeout`; the engine's position wait maps a refused wait with it
+/// to `EIO` (`position_wait_refused`), so it never ends degraded.
 #[test]
-fn a_waiting_peers_position_answer_ends_eio_if_its_wait_times_out() {
+fn a_waiting_peers_position_answer_carries_eio_on_timeout() {
     let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
     let (deadline, retry) = peer_read_parked(&mut r, 96, dir);
     let (out, _) = budget_passes(&mut r, deadline);
@@ -2152,7 +2168,7 @@ fn an_answer_after_a_re_arm_cancels_the_armed_deadline() {
     assert!(
         sizes
             .iter()
-            .filter(|(n, _)| matches!(*n, "rd_reads" | "rd_by_req"))
+            .filter(|(n, _)| matches!(*n, "rd_reads" | "rd_by_req" | "rd_tail_refuse"))
             .all(|(_, v)| *v == 0),
         "{sizes:?}"
     );
@@ -2221,4 +2237,235 @@ fn a_peers_first_deadline_is_at_most_the_quarantine_bound() {
         })
         .collect();
     assert_eq!(after, vec![bound], "{out:?}");
+}
+
+/// N8: a read latched at a peer's stream, whose stream then ended (a void
+/// note), is routed again by its retry timer on the lease holder that
+/// received the read. When the holder's liveness is stale (a reconfiguration
+/// in doubt, no fresh S3 proof) it may not answer from its replica: it tails
+/// the log, and a tail that fails ends the read `EIO` (`Unserved`), never the
+/// degraded read the engine makes of a failed control.
+#[test]
+fn a_latched_read_retried_at_a_stale_lease_holder_ends_unserved_when_its_tail_fails() {
+    use crate::event::{S3Failure, SegmentRunFailure};
+    let mut r = Harness::new(1);
+    r.hold(1, None);
+    r.core.cfg.delegation = true;
+    r.core.cfg.p2p = true;
+    let dir = r.meta.allocate_ino(ROOT_INO).unwrap();
+    Replica::apply_segment(
+        &r.meta,
+        1,
+        1,
+        0,
+        &[],
+        &[],
+        &[
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "a".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, GEN, dir, SubtreeKind::Sticky),
+        ],
+    )
+    .unwrap();
+    let out = read(&mut r, 102, dir);
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 3, "{out:?}");
+    let deadline = timers(&out, TimerKind::ReadIndexDeadline)[0];
+    let out = reply_to(&mut r, 3, req, ReadIndexOutcome::Busy);
+    let retry = timers(&out, TimerKind::ReadIndexRetry);
+    assert_eq!(retry.len(), 1, "{out:?}");
+    // The budget passes: the read is latched and waits on.
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, 102).is_none(), "{out:?}");
+    // The lease holder's tenure is a fast one (a backup is listed) and its
+    // liveness proof is old: it may not answer a strict read from its replica.
+    if let Some((lease, _)) = r.core.lease.held.as_mut() {
+        lease.backups = vec![2];
+        lease.ack_policy = replicix_objcas::AckPolicy::Backup;
+    }
+    assert!(r.core.fast_tenure());
+    r.advance(r.core.cfg.backup_takeover_ms + 100);
+    // The stream ended: the table gives the keys to the root.
+    log_ended_the_stream_by_a_segment(&r, dir);
+    assert!(r.core.lease.usable(r.clk(), &r.core.cfg), "lease unusable");
+    let out = r.step(Event::Timer { id: retry[0] });
+    let (tail, op) = only_s3(&out);
+    assert!(matches!(op, S3Op::SegmentRun { .. }), "{op:?} {out:?}");
+    let out = r.step(Event::S3 {
+        op: tail,
+        result: S3Result::SegmentRun(Err(SegmentRunFailure {
+            prefix: vec![],
+            error: S3Failure("cut".into()),
+        })),
+    });
+    assert_eq!(answered(&out, 102).as_deref(), Some("Unserved"), "{out:?}");
+}
+
+/// A latched read `op` (A) of a peer's stream whose end is applied here and
+/// whose route finds no sequencer: its lease read is out. The harness, the
+/// directory, and the lease read's op.
+fn latched_read_at_its_lease_get(op: u64) -> (Harness, Ino, OpId) {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, op, dir);
+    let (out, _) = budget_passes(&mut r, deadline);
+    assert!(answered(&out, op).is_none(), "{out:?}");
+    log_ended_the_stream_by_a_segment(&r, dir);
+    r.core.lease.cached_holder = None;
+    let out = r.step(Event::Timer { id: retry });
+    let (get, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+    (r, dir, get)
+}
+
+fn control_result(out: &[Action], op: u64) -> Option<Result<ControlOk, String>> {
+    out.iter().find_map(|a| match a {
+        Action::ControlDone { op: o, result } if *o == OpId(op) => Some(result.clone()),
+        _ => None,
+    })
+}
+
+/// The tail to head ends at the head: the latched read is answered `Tailed`
+/// and leaves nothing of the refusal behind (the leader's entry is removed on
+/// success too).
+#[test]
+fn a_latched_reads_tail_that_succeeds_answers_tailed_and_leaves_no_refusal() {
+    let (mut r, _dir, get) = latched_read_at_its_lease_get(103);
+    let out = r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(
+        r.core.rd.container_sizes().contains(&("rd_tail_refuse", 1)),
+        "the read's refusal is not recorded"
+    );
+    let mut done = None;
+    let mut next = only_s3(&out);
+    for _ in 0..8 {
+        let (op, req) = next;
+        let result = match req {
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            other => panic!("unexpected {other:?}"),
+        };
+        let out = r.step(Event::S3 { op, result });
+        if let Some(res) = control_result(&out, 103) {
+            done = Some(res);
+            break;
+        }
+        next = only_s3(&out);
+    }
+    assert!(
+        matches!(done, Some(Ok(ControlOk::Done))),
+        "the tail did not end at the head: {done:?}"
+    );
+    let sizes = r.core.rd.container_sizes();
+    assert!(
+        sizes
+            .iter()
+            .filter(|(n, _)| matches!(*n, "rd_reads" | "rd_by_req" | "rd_tail_refuse"))
+            .all(|(_, v)| *v == 0),
+        "{sizes:?}"
+    );
+}
+
+fn failing_tail(r: &mut Harness, tail: OpId) -> Vec<Action> {
+    use crate::event::{S3Failure, SegmentRunFailure};
+    r.step(Event::S3 {
+        op: tail,
+        result: S3Result::SegmentRun(Err(SegmentRunFailure {
+            prefix: vec![],
+            error: S3Failure("cut".into()),
+        })),
+    })
+}
+
+/// A latched read A (lease read out) and a tail already running for another
+/// read, so that the next reads' tails queue and the second joins the first.
+/// The harness, the directory, A's lease read, and the running tail's op.
+fn latched_read_beside_a_running_tail(op: u64) -> (Harness, Ino, OpId, OpId) {
+    let (mut r, dir, get_a) = latched_read_at_its_lease_get(op);
+    let out = read(&mut r, 108, dir);
+    let (get_0, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+    let out = r.step(Event::S3 {
+        op: get_0,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    let (tail_0, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+    (r, dir, get_a, tail_0)
+}
+
+/// SHOULD-3: a latched read that joined the queued tail of an unlatched
+/// leader ends `Unserved` when the tail fails; the leader (not latched) is
+/// told the failure as before.
+#[test]
+fn a_latched_follower_of_an_unlatched_tail_ends_unserved_when_it_fails() {
+    let (mut r, dir, get_a, tail_0) = latched_read_beside_a_running_tail(104);
+    // B began after the stream's end: not latched. It leads the queued tail.
+    let out = read(&mut r, 105, dir);
+    let (get_b, _) = only_s3(&out);
+    let out = r.step(Event::S3 {
+        op: get_b,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(sends_none_s3(&out), "B did not queue its tail: {out:?}");
+    let out = r.step(Event::S3 {
+        op: get_a,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(
+        sends_none_s3(&out),
+        "A did not join the queued tail: {out:?}"
+    );
+    // The running tail fails (its reader, 108, is told), then the queued one.
+    let out = failing_tail(&mut r, tail_0);
+    assert!(answered(&out, 104).is_none(), "{out:?}");
+    let (tail, _) = only_s3(&out);
+    let out = failing_tail(&mut r, tail);
+    assert_eq!(answered(&out, 104).as_deref(), Some("Unserved"), "{out:?}");
+    assert!(
+        matches!(control_result(&out, 105), Some(Err(_))),
+        "the unlatched leader is not turned into an answer: {out:?}"
+    );
+    assert!(r.core.rd.container_sizes().contains(&("rd_tail_refuse", 0)));
+}
+
+/// SHOULD-3, the reverse: a latched leader of a queued tail an unlatched read
+/// joined: the leader ends `Unserved`, the follower is told the failure.
+#[test]
+fn an_unlatched_follower_of_a_latched_tail_is_told_the_failure_as_before() {
+    let (mut r, dir, get_a, tail_0) = latched_read_beside_a_running_tail(106);
+    let out = r.step(Event::S3 {
+        op: get_a,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(sends_none_s3(&out), "A did not queue its tail: {out:?}");
+    let out = read(&mut r, 107, dir);
+    let (get_b, _) = only_s3(&out);
+    let out = r.step(Event::S3 {
+        op: get_b,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(
+        sends_none_s3(&out),
+        "B did not join the queued tail: {out:?}"
+    );
+    let out = failing_tail(&mut r, tail_0);
+    let (tail, _) = only_s3(&out);
+    let out = failing_tail(&mut r, tail);
+    assert_eq!(answered(&out, 106).as_deref(), Some("Unserved"), "{out:?}");
+    assert!(matches!(control_result(&out, 107), Some(Err(_))), "{out:?}");
+    assert!(r.core.rd.container_sizes().contains(&("rd_tail_refuse", 0)));
+}
+
+fn sends_none_s3(out: &[Action]) -> bool {
+    !out.iter().any(|a| matches!(a, Action::S3 { .. }))
 }
