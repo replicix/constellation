@@ -4033,13 +4033,19 @@ impl Core {
     /// it, while the table still lists that holder's generation as owning the
     /// op's keys. The root is the lease holder, so the probe of
     /// [`Self::archive_resend`] has nobody to ask; the holder is asked alone.
-    /// A holder this node does not reach keeps the op in backoff (the wait
-    /// goes stale if it stays silent). The resend is bounded by
+    /// A holder this node does not reach keeps the op in backoff, re-armed at
+    /// the backoff interval. The wait's freshness is measured from the
+    /// holder's last answer (`heard`), never from this node's sends, so a
+    /// holder silent for a settle window ends it. The resend is bounded by
     /// `settle_cap_span` at the resend interval, and the wait ends as ever:
     /// the holder answers `NotHolder` or `Fenced`, a void cut or a newer
     /// generation drops it, or it goes stale. Whenever this returns `false`
-    /// the op takes the old path (local execution). Whether the op was sent
-    /// or kept in backoff.
+    /// the op takes the old path (local execution under the holder's
+    /// designation: refused and parked, never applied, until the holder's
+    /// word or the client deadline, which ends it in doubt). It is not ended
+    /// with an errno here: the holder may have run it since its last answer,
+    /// so only the deadline's in-doubt answer is true. Returns whether the op
+    /// was sent or kept in backoff.
     fn root_archive_resend(
         &mut self,
         now: Now,
@@ -4052,7 +4058,7 @@ impl Core {
         };
         let tick = self.cfg.delegation_stream_tick_ms.max(10);
         // (A decided wait, `Held { Archive }`, is recorded with generation 0.)
-        if aw.gen == 0 || u64::from(aw.sends) >= self.dl_t().settle_cap_span / tick {
+        if aw.decided || aw.gen == 0 || u64::from(aw.sends) >= self.dl_t().settle_cap_span / tick {
             return false;
         }
         if replica.void_cut(aw.gen).is_some() {
@@ -4077,7 +4083,8 @@ impl Core {
             _ => return false,
         }
         if !self.reaches(now, aw.node) {
-            let timer = self.set_timer_wait(now.wait.plus(tick), Timer::ForwardBackoff(rid), out);
+            let rearm = self.cfg.forward_backoff_ms.max(tick);
+            let timer = self.set_timer_wait(now.wait.plus(rearm), Timer::ForwardBackoff(rid), out);
             if let Some(c) = self.clients.get_mut(&rid) {
                 c.phase = Phase::Backoff;
                 c.timer = Some(timer);

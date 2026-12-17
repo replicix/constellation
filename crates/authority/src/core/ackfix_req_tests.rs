@@ -2122,13 +2122,15 @@ fn the_root_does_not_resend_a_decided_op_by_the_wait_of_an_undecided_one() {
     let held = archive_held(50);
     let mut script = |s: &Sent| (s.to == 3).then(|| (held.clone(), 7));
     sim.run(&mut r, 1_500, &mut script);
+    let aw = sim.op(&r).archive_wait.expect("no wait");
+    assert!(aw.decided, "the wait is not a decided one: {aw:?}");
+    assert_eq!(aw.gen, 0, "a decided wait is recorded with generation 0");
+    let sent = sends_to_holder_after(&sim, 0);
+    eprintln!("DECIDED-SENDS {sent:?}");
     assert!(
-        sim.op(&r).archive_wait.is_some_and(|aw| aw.decided),
-        "the wait is not a decided one: {:?}",
-        sim.op(&r).archive_wait
+        sent.iter().all(|(_, routed)| *routed == 0),
+        "a decided op was sent under the holder's generation: {sent:?}"
     );
-    let n = sends_to_holder_after(&sim, 0).len();
-    assert!(n <= 2, "{n} sends to the holder of a decided op");
 }
 
 /// The wait ends on positive evidence that the generation ended: a void cut.
@@ -2225,7 +2227,7 @@ fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
 
 /// A holder that answers `AwaitingArchive` for ever is asked a bounded number
 /// of times (`settle_cap_span` at the resend interval); past it the op takes
-/// the old path, and the root's retry path never runs the op itself.
+/// the old path: parked under the holder's designation, never applied.
 #[test]
 fn the_roots_resends_to_a_holder_that_never_answers_finally_are_bounded() {
     let (mut r, d1) = root_world();
@@ -2254,7 +2256,14 @@ fn the_roots_resends_to_a_holder_that_never_answers_finally_are_bounded() {
         "{} sends after the bound was within three",
         late.len()
     );
-    assert_eq!(r.core.stats.deleg_retry_executed, 0, "the root ran the op");
+    // Past the bound the op is under the old path: refused and parked under
+    // the holder's designation, not applied, not answered.
+    let c = sim.op(&r);
+    assert!(
+        c.designation_held,
+        "the op is not parked under the designation"
+    );
+    assert!(sim.told.is_none(), "the op was answered: {:?}", sim.told);
     assert!(
         r.core.stats.archive_wait_resends > 0,
         "no resend was counted"
@@ -2282,4 +2291,37 @@ fn the_roots_wait_ends_on_not_holder_from_the_holder() {
     sim.run(&mut r, 3_000, &mut script);
     let late = sends_to_holder_after(&sim, end_at + 200);
     assert!(late.is_empty(), "asked on after NotHolder: {late:?}");
+}
+
+/// The wait's freshness runs from the holder's last answer: a holder out of
+/// reach for longer than a settle window ends the wait (the old path takes
+/// the op), not before.
+#[test]
+fn the_roots_wait_ends_a_settle_window_after_the_holders_last_answer() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
+    sim.run(&mut r, 100, &mut script);
+    let (_, w, _) = windows(&r);
+    r.core.cfg.inbox_p2p_grace_ms = 200;
+    r.core.note_p2p_result(r.clk(), 3, false);
+    let mut silent = |_: &Sent| None;
+    sim.run(&mut r, w - 150, &mut silent);
+    assert!(
+        !sim.op(&r).designation_held && sim.op(&r).archive_wait.is_some(),
+        "the wait ended early"
+    );
+    let rearm = r
+        .core
+        .cfg
+        .forward_backoff_ms
+        .max(r.core.cfg.delegation_stream_tick_ms);
+    sim.run(&mut r, w + 100 + 4 * rearm, &mut silent);
+    assert!(
+        sim.op(&r).designation_held,
+        "the wait outlived the silent holder's window: {:?}",
+        sim.op(&r).archive_wait
+    );
 }
