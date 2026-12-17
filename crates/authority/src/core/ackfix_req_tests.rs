@@ -2172,6 +2172,13 @@ fn the_roots_wait_ends_when_a_newer_generation_owns_the_keys() {
     sim.run(&mut r, 2_500, &mut script);
     let late = sends_to_holder_after(&sim, at + 1);
     assert!(late.len() <= 1, "asked on after the newer generation: {late:?}");
+    assert!(
+        r.core
+            .clients
+            .get(&sim.rid)
+            .is_none_or(|c| c.archive_wait.is_none()),
+        "the wait of the ended generation was kept"
+    );
 }
 
 /// The holder is out of reach for a while inside the wait: the op stays in
@@ -2193,6 +2200,13 @@ fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
     sim.run(&mut r, 100 + grace + 300, &mut silent);
     let now = r.clk();
     assert!(!r.core.reaches(now, 3), "the holder is still reachable");
+    let c = sim.op(&r);
+    assert!(
+        matches!(c.phase, Phase::Backoff) && !c.designation_held && c.timer.is_some(),
+        "the op left the backoff: phase {:?}, held by designation {}",
+        c.phase,
+        c.designation_held
+    );
     r.core.note_p2p_result(r.clk(), 3, true);
     let back = sim.elapsed(&r);
     let mut ready = |s: &Sent| (s.to == 3).then(|| (final_outcome(), 7));
@@ -2204,8 +2218,8 @@ fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
 }
 
 /// A holder that answers `AwaitingArchive` for ever is asked a bounded number
-/// of times (`settle_cap_span` at the resend interval); the op is never run
-/// by the root's retry path meanwhile.
+/// of times (`settle_cap_span` at the resend interval); past it the op takes
+/// the old path, and the root's retry path never runs the op itself.
 #[test]
 fn the_roots_resends_to_a_holder_that_never_answers_finally_are_bounded() {
     let (mut r, d1) = root_world();
@@ -2213,14 +2227,26 @@ fn the_roots_resends_to_a_holder_that_never_answers_finally_are_bounded() {
     let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
     let hold = awaiting(&r, 7);
     let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
-    let (deadline, _, cap) = windows(&r);
+    sim.run(&mut r, 300, &mut script);
+    assert!(!sends_to_holder_after(&sim, 0).is_empty());
+    let (_, _, cap) = windows(&r);
     let tick = r.core.cfg.delegation_stream_tick_ms.max(10);
-    sim.run(&mut r, deadline + cap + 5_000, &mut script);
-    let bound = usize::try_from(cap / tick).unwrap() + 3;
+    let max = u32::try_from(cap / tick).unwrap();
+    // The wait has been asked all but three times of its bound.
+    let rid = sim.rid;
+    r.core
+        .clients
+        .get_mut(&rid)
+        .and_then(|c| c.archive_wait.as_mut())
+        .expect("no wait")
+        .sends = max - 3;
+    let at = sim.elapsed(&r);
+    sim.run(&mut r, at + 1_500, &mut script);
+    let late = sends_to_holder_after(&sim, at);
     assert!(
-        sim.sent.len() <= bound,
-        "{} sends, bound {bound}",
-        sim.sent.len()
+        (1..=3).contains(&late.len()),
+        "{} sends after the bound was within three",
+        late.len()
     );
     assert_eq!(r.core.stats.deleg_retry_executed, 0, "the root ran the op");
     assert!(

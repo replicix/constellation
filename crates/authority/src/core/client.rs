@@ -4029,7 +4029,7 @@ impl Core {
     }
 
     /// Q-RESTARTED-HOLDER-AWAITING-ARCHIVE: the open root's resend of an op
-    /// in a fresh archive wait (not decided) to the sticky holder that gave
+    /// in a fresh archive wait (not a decided one) to the sticky holder that gave
     /// it, while the table still lists that holder's generation as owning the
     /// op's keys. The root is the lease holder, so the probe of
     /// [`Self::archive_resend`] has nobody to ask; the holder is asked alone.
@@ -4051,10 +4051,8 @@ impl Core {
             return false;
         };
         let tick = self.cfg.delegation_stream_tick_ms.max(10);
-        if aw.decided
-            || aw.gen == 0
-            || u64::from(aw.sends) >= self.dl_t().settle_cap_span / tick
-        {
+        // (A decided wait, `Held { Archive }`, is recorded with generation 0.)
+        if aw.gen == 0 || u64::from(aw.sends) >= self.dl_t().settle_cap_span / tick {
             return false;
         }
         if replica.void_cut(aw.gen).is_some() {
