@@ -74,8 +74,17 @@ fn holder_at(kind: SubtreeKind, incarnation: u32) -> (Harness, Ino, OpId) {
     (h, dir, renew)
 }
 
+thread_local! {
+    /// When the read a test follows through a tail began.
+    static BEGAN_OF_A: std::cell::Cell<Option<WaitMs>> = const { std::cell::Cell::new(None) };
+    /// When the last read of this test began (the wait clock), for the
+    /// exact arithmetic of its deadline timers.
+    static BEGAN: std::cell::Cell<Option<WaitMs>> = const { std::cell::Cell::new(None) };
+}
+
 /// A strict lookup of `a/f` by this node's own client.
 fn read(h: &mut Harness, op: u64, dir: Ino) -> Vec<Action> {
+    BEGAN.with(|b| b.set(Some(h.clk().wait)));
     h.step(Event::Control {
         op: OpId(op),
         req: Control::ReadIndex {
@@ -137,9 +146,17 @@ fn next_renewal(h: &mut Harness) -> OpId {
     renew_req(&out, GEN).expect("the stream's renewal timer sent none")
 }
 
-/// The read's deadline fires.
+/// What a peer's read is still owed of the bound (`read_span`) at `now`.
+fn bound_left(h: &Harness) -> u64 {
+    let began = BEGAN.with(|b| b.get()).expect("no read began");
+    let spent = u64::try_from(h.clk().wait.since(began)).expect("the clock went back");
+    h.core.dl_t().read_span.saturating_sub(spent)
+}
+
+/// The read's deadline fires, when it is due: a budget after the read began
+/// or was armed again, or at the bound, whichever is first.
 fn deadline_fires(h: &mut Harness, deadline: TimerId) -> Vec<Action> {
-    h.advance(h.core.cfg.read_index_deadline_ms);
+    h.advance(h.core.cfg.read_index_deadline_ms.min(bound_left(h)));
     h.step(Event::Timer { id: deadline })
 }
 
@@ -1875,6 +1892,22 @@ fn peer_read_parked(r: &mut Harness, op: u64, dir: Ino) -> (TimerId, TimerId) {
 fn budget_passes(h: &mut Harness, deadline: TimerId) -> (Vec<Action>, Option<TimerId>) {
     let out = deadline_fires(h, deadline);
     let again = timers(&out, TimerKind::ReadIndexDeadline).first().copied();
+    // A deadline armed again is armed for what is left of the bound, at most
+    // a budget: exactly.
+    for a in &out {
+        if let Action::SetTimer {
+            kind: TimerKind::ReadIndexDeadline,
+            after_ms,
+            ..
+        } = a
+        {
+            assert_eq!(
+                *after_ms,
+                h.core.cfg.read_index_deadline_ms.min(bound_left(h)),
+                "armed off the bound"
+            );
+        }
+    }
     (out, again)
 }
 
@@ -1997,6 +2030,7 @@ fn until_answered(h: &mut Harness, op: u64, mut deadline: TimerId) -> Vec<Action
     for _ in 0..64 {
         let (out, again) = budget_passes(h, deadline);
         if answered(&out, op).is_some() {
+            assert_eq!(bound_left(h), 0, "ended off the bound");
             return out;
         }
         deadline = again.expect("neither answered nor armed again");
@@ -2312,7 +2346,14 @@ fn a_latched_read_retried_at_a_stale_lease_holder_ends_unserved_when_its_tail_fa
 /// whose route finds no sequencer: its lease read is out. The harness, the
 /// directory, and the lease read's op.
 fn latched_read_at_its_lease_get(op: u64) -> (Harness, Ino, OpId) {
+    let (r, dir, get, _) = latched_read_at_its_lease_get_from(op);
+    (r, dir, get)
+}
+
+/// [`latched_read_at_its_lease_get`] and when the read began.
+fn latched_read_at_its_lease_get_from(op: u64) -> (Harness, Ino, OpId, WaitMs) {
     let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let began = r.clk().wait;
     let (deadline, retry) = peer_read_parked(&mut r, op, dir);
     let (out, _) = budget_passes(&mut r, deadline);
     assert!(answered(&out, op).is_none(), "{out:?}");
@@ -2321,7 +2362,7 @@ fn latched_read_at_its_lease_get(op: u64) -> (Harness, Ino, OpId) {
     let out = r.step(Event::Timer { id: retry });
     let (get, req) = only_s3(&out);
     assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
-    (r, dir, get)
+    (r, dir, get, began)
 }
 
 fn control_result(out: &[Action], op: u64) -> Option<Result<ControlOk, String>> {
@@ -2390,7 +2431,8 @@ fn failing_tail(r: &mut Harness, tail: OpId) -> Vec<Action> {
 /// read, so that the next reads' tails queue and the second joins the first.
 /// The harness, the directory, A's lease read, and the running tail's op.
 fn latched_read_beside_a_running_tail(op: u64) -> (Harness, Ino, OpId, OpId) {
-    let (mut r, dir, get_a) = latched_read_at_its_lease_get(op);
+    let (mut r, dir, get_a, began) = latched_read_at_its_lease_get_from(op);
+    BEGAN_OF_A.with(|b| b.set(Some(began)));
     let out = read(&mut r, 108, dir);
     let (get_0, req) = only_s3(&out);
     assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
@@ -2468,4 +2510,207 @@ fn an_unlatched_follower_of_a_latched_tail_is_told_the_failure_as_before() {
 
 fn sends_none_s3(out: &[Action]) -> bool {
     !out.iter().any(|a| matches!(a, Action::S3 { .. }))
+}
+
+/// The ReadIndexDeadline timers `out` set: (id, after_ms).
+fn deadline_timers(out: &[Action]) -> Vec<(TimerId, u64)> {
+    out.iter()
+        .filter_map(|a| match a {
+            Action::SetTimer {
+                id,
+                after_ms,
+                kind: TimerKind::ReadIndexDeadline,
+            } => Some((*id, *after_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn container(r: &Harness, name: &str) -> usize {
+    r.core
+        .rd
+        .container_sizes()
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| *v)
+        .unwrap_or_else(|| panic!("no container {name}"))
+}
+
+/// A latched read A and a tail already running for another read, so A's own
+/// tail queues behind it (as it does behind an acquisition). When A's lease
+/// read answers, the read keeps a deadline for what is left of the bound.
+/// S2: fails on the parent: the read is bounded by the tail job alone.
+#[test]
+fn a_latched_read_in_a_queued_tail_ends_unserved_at_the_bound() {
+    let (mut r, _dir, get_a, tail_0) = latched_read_beside_a_running_tail(110);
+    let began = BEGAN_OF_A.with(|b| b.get()).expect("A began");
+    let out = r.step(Event::S3 {
+        op: get_a,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(sends_none_s3(&out), "A did not queue its tail: {out:?}");
+    let armed = deadline_timers(&out);
+    assert_eq!(
+        armed.len(),
+        1,
+        "no deadline kept for the read in the tail: {out:?}"
+    );
+    let spent = u64::try_from(r.clk().wait.since(began)).expect("the clock went back");
+    let bound = r.core.dl_t().read_span;
+    assert_eq!(armed[0].1, bound - spent, "armed off the bound");
+    r.advance(armed[0].1);
+    let out = r.step(Event::Timer { id: armed[0].0 });
+    assert_eq!(answered(&out, 110).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(r.core.stats.read_index_degraded, 0);
+    // The tails end later: the read is not answered a second time.
+    let out = failing_tail(&mut r, tail_0);
+    assert!(
+        control_result(&out, 110).is_none(),
+        "answered twice: {out:?}"
+    );
+    let (tail, _) = only_s3(&out);
+    let out = failing_tail(&mut r, tail);
+    assert!(
+        control_result(&out, 110).is_none(),
+        "answered twice: {out:?}"
+    );
+    assert_eq!(container(&r, "rd_tail_refuse"), 0);
+    assert!(
+        r.core.rd.read_tails.is_empty(),
+        "{:?}",
+        r.core.rd.read_tails
+    );
+}
+
+/// S2, a follower: A joined the queued tail of another read and its deadline
+/// ends it at the bound; the leader is still told the failure, A once.
+#[test]
+fn a_latched_follower_in_a_queued_tail_ends_unserved_at_the_bound() {
+    let (mut r, dir, get_a, tail_0) = latched_read_beside_a_running_tail(111);
+    let out = read(&mut r, 112, dir);
+    let (get_b, _) = only_s3(&out);
+    let out = r.step(Event::S3 {
+        op: get_b,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert!(sends_none_s3(&out), "B did not queue its tail: {out:?}");
+    let out = r.step(Event::S3 {
+        op: get_a,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    let armed = deadline_timers(&out);
+    assert_eq!(armed.len(), 1, "no deadline kept for the follower: {out:?}");
+    r.advance(armed[0].1);
+    let out = r.step(Event::Timer { id: armed[0].0 });
+    assert_eq!(answered(&out, 111).as_deref(), Some("Unserved"), "{out:?}");
+    let out = failing_tail(&mut r, tail_0);
+    let (tail, _) = only_s3(&out);
+    let out = failing_tail(&mut r, tail);
+    assert!(
+        control_result(&out, 111).is_none(),
+        "answered twice: {out:?}"
+    );
+    assert!(matches!(control_result(&out, 112), Some(Err(_))), "{out:?}");
+    assert_eq!(container(&r, "rd_tail_refuse"), 0);
+    assert!(
+        r.core.rd.read_tails.is_empty(),
+        "{:?}",
+        r.core.rd.read_tails
+    );
+}
+
+/// S2: a tail that ends first cancels the read's deadline (no second answer
+/// when it would have fired).
+#[test]
+fn a_latched_reads_tail_that_ends_cancels_its_deadline() {
+    let (mut r, _dir, get) = latched_read_at_its_lease_get(113);
+    let out = r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    let armed = deadline_timers(&out);
+    assert_eq!(
+        armed.len(),
+        1,
+        "no deadline kept for the read in the tail: {out:?}"
+    );
+    let (tail, _) = only_s3(&out);
+    let out = failing_tail(&mut r, tail);
+    assert_eq!(answered(&out, 113).as_deref(), Some("Unserved"), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::CancelTimer { id } if *id == armed[0].0)),
+        "the read's deadline was left armed: {out:?}"
+    );
+    let out = r.step(Event::Timer { id: armed[0].0 });
+    assert!(answered(&out, 113).is_none(), "answered twice: {out:?}");
+}
+
+/// S2: a read that reaches its tail with the bound spent is answered
+/// `Unserved` at once; no tail is queued for it.
+#[test]
+fn a_latched_read_at_the_bound_is_not_given_a_tail() {
+    let (mut r, _dir, get) = latched_read_at_its_lease_get(114);
+    let bound = r.core.dl_t().read_span;
+    r.advance(bound);
+    let out = r.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    assert_eq!(answered(&out, 114).as_deref(), Some("Unserved"), "{out:?}");
+    assert!(sends_none_s3(&out), "a tail was queued: {out:?}");
+    assert_eq!(container(&r, "rd_tail_refuse"), 0);
+}
+
+/// S3: without P2P the log in S3 is the index: a read of keys under a peer's
+/// stream tails at once, and a failed tail ends it `Unserved`, not degraded
+/// as a failed control.
+#[test]
+fn a_covered_read_without_p2p_ends_unserved_when_its_tail_fails() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    r.core.cfg.p2p = false;
+    let out = read(&mut r, 115, dir);
+    let (tail, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+    let out = failing_tail(&mut r, tail);
+    assert_eq!(answered(&out, 115).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(container(&r, "rd_tail_refuse"), 0);
+}
+
+/// N2: a read that began covered and whose table emptied before its first
+/// deadline takes the root's fresh answer when it comes.
+#[test]
+fn a_read_that_began_covered_is_answered_by_the_root_after_the_table_empties() {
+    let (mut r, dir) = peer_reader(SubtreeKind::Sticky);
+    let (deadline, retry) = peer_read_parked(&mut r, 116, dir);
+    log_ended_the_stream_by_a_segment(&r, dir);
+    r.core.lease.cached_holder = Some(1);
+    let out = r.step(Event::Timer { id: retry });
+    let (to, req) = sent_read_index(&out);
+    assert_eq!(to, 1, "{out:?}");
+    let out = reply_to(
+        &mut r,
+        1,
+        req,
+        ReadIndexOutcome::Ok {
+            position: Position {
+                seq: 3,
+                pending: None,
+                streams: Default::default(),
+            },
+            grant: None,
+            ahead: None,
+        },
+    );
+    let a = answered(&out, 116).expect("answered");
+    assert!(
+        a.starts_with("Position") && a.contains("eio_on_timeout: true"),
+        "{a}"
+    );
+    assert!(
+        out.iter().any(|a| matches!(a, Action::CancelTimer { .. })),
+        "{out:?}"
+    );
+    let out = r.step(Event::Timer { id: deadline });
+    assert!(answered(&out, 116).is_none(), "answered twice: {out:?}");
 }
