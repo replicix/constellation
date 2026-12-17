@@ -52,6 +52,8 @@ struct Sim {
     /// Nodes whose requests fail as an outage (`PeerFailed`) instead of going
     /// unanswered: a node cut from this one.
     cut: Vec<NodeId>,
+    /// Timers the core armed (every `SetTimer` it emitted).
+    timers_set: u64,
 }
 
 fn answer_event(from: NodeId, req: OpId, outcome: MutateOutcome, gen: u64) -> Event {
@@ -102,6 +104,7 @@ impl Sim {
             sent: Vec::new(),
             told: None,
             cut: Vec::new(),
+            timers_set: 0,
         };
         sim.queue.push_back(out);
         sim
@@ -124,6 +127,7 @@ impl Sim {
                 for a in &out {
                     match a {
                         Action::SetTimer { id, after_ms, .. } => {
+                            self.timers_set += 1;
                             self.pending.insert(*id, r.now.0 as u64 + after_ms);
                         }
                         Action::CancelTimer { id } => {
@@ -2306,6 +2310,20 @@ fn the_roots_wait_ends_a_settle_window_after_the_holders_last_answer() {
     r.core.cfg.inbox_p2p_grace_ms = 200;
     r.core.note_p2p_result(r.clk(), 3, false);
     let mut silent = |_: &Sent| None;
+    sim.run(&mut r, 100 + 200 + 100, &mut silent);
+    // The re-arm of the unreachable holder is throttled to the backoff.
+    let (set_before, from) = (sim.timers_set, sim.elapsed(&r));
+    sim.run(&mut r, from + 1_000, &mut silent);
+    let backoff = r
+        .core
+        .cfg
+        .forward_backoff_ms
+        .max(r.core.cfg.delegation_stream_tick_ms);
+    let armed = sim.timers_set - set_before;
+    assert!(
+        armed <= 1_000 / backoff + 3,
+        "{armed} timers armed in a second against a backoff of {backoff} ms"
+    );
     sim.run(&mut r, w - 150, &mut silent);
     assert!(
         !sim.op(&r).designation_held && sim.op(&r).archive_wait.is_some(),
