@@ -27737,13 +27737,14 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
     // (ADR-76: 689 for 633, after the echo moved the schedules: of seeds
     // 0..899 the finder (control fails by the tag, fix arm clean, a resume sent
     // and a settle woken from the acquire waits) gives 689.)
-    // (Q-ABREAD-PEER-WAIT-EIO: 3748 for 633, after a peer's strict read
-    // waiting for a non-stealable holder moved the schedules; the finder
-    // `s4_pin_finder` (`merge-cut-row`, the same condition) finds one in seeds
-    // 0..9,999: the condition holds for about one seed in 1,500 on both trees
+    // (Q-ABREAD-PEER-WAIT-EIO: a peer's strict read waiting for a non-stealable
+    // holder moves the schedules, and with them the seeds that satisfy the
+    // condition, which holds for about one seed in 1,500 on both trees
     // (control tag, a resume sent and a settle woken from an acquire wait: 3%,
-    // 7% and 38% of the seeds), so it is the seed, not the path, that moved.)
-    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 3748, false);
+    // 7% and 38% of the seeds). The finder `s4_pin_finder` (`merge-cut-row`)
+    // finds 633 and 689 of seeds 0..2,499 with the start-latched wait; 633 is
+    // the original pin.)
+    let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 633, false);
     // The path the pin is chosen for: a stream resume, and a settle woken
     // from its acquire wait.
     let [sent, ..] = fix.resume_counts;
@@ -27754,7 +27755,7 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
         .sum();
     assert!(
         sent > 0 && phase > 0,
-        "seed 3748: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
+        "seed 633: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
     );
 }
 
