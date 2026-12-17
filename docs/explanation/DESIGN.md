@@ -1646,8 +1646,8 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   does not read its own replica at the ReadIndex budget while the holder is
   unrenewed (a restart, a root failover, a takeover gate): it waits for the
   holder's position or the root's answer, up to `read_span` (the quarantine bound), and
-  then fails with `EIO`, never degraded (once the wait has begun, a void note
-  or table change does not turn it into a degraded read)
+  then fails with `EIO`, never degraded (a void note or table change after
+  the read began does not turn it into a degraded read)
   ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
   item 5).
 - **Designee cut from the root → peers' writes run inside their requesters'
