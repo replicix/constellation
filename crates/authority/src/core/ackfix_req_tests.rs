@@ -2141,7 +2141,7 @@ fn the_roots_wait_ends_at_a_void_cut_of_the_generation() {
     let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
     sim.run(&mut r, 400, &mut script);
     assert!(!sends_to_holder_after(&sim, 0).is_empty());
-    Replica::note_void_cut(&r.meta, 7, 1);
+    Replica::void_stream(&r.meta, 7, 1);
     let cut_at = sim.elapsed(&r);
     sim.run(&mut r, 2_500, &mut script);
     let late = sends_to_holder_after(&sim, cut_at + 1);
@@ -2186,9 +2186,11 @@ fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
     let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
     sim.run(&mut r, 100, &mut script);
     assert!(!sends_to_holder_after(&sim, 0).is_empty());
-    r.core.note_p2p_result(r.clk(), 3, false);
+    r.core.cfg.inbox_p2p_grace_ms = 200;
     let grace = r.core.cfg.inbox_p2p_grace_ms;
-    sim.run(&mut r, 100 + grace + 300, &mut script);
+    r.core.note_p2p_result(r.clk(), 3, false);
+    let mut silent = |_: &Sent| None;
+    sim.run(&mut r, 100 + grace + 300, &mut silent);
     let now = r.clk();
     assert!(!r.core.reaches(now, 3), "the holder is still reachable");
     r.core.note_p2p_result(r.clk(), 3, true);
