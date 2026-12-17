@@ -122,11 +122,11 @@ struct ReadReq {
     /// When the read began, for the wait a peer's read at another node's
     /// non-stealable stream is owed ([`Core::peer_wait_left`]).
     began: WaitMs,
-    /// The keys were under another node's non-stealable stream at a deadline
-    /// of this read (Q-ABREAD-PEER-WAIT-EIO): latched there, so that the read
-    /// ends `EIO`, never degraded, whatever the table or the void notes say
-    /// by the time it ends (the void note precedes the log's end this replica
-    /// has not applied).
+    /// The keys were under another node's non-stealable stream when the read
+    /// began or at a deadline of it (Q-ABREAD-PEER-WAIT-EIO): latched, so that
+    /// the read ends `EIO`, never degraded, whatever the table or the void
+    /// notes say by the time it ends (the void note precedes the log's end
+    /// this replica has not applied).
     peer_stream: bool,
     deadline: TimerId,
 }
@@ -3688,7 +3688,8 @@ impl Core {
         // A read of keys under another node's non-stealable stream is owed
         // no longer than `read_span` (a configuration with a read budget
         // above it ends the read there).
-        let budget = if self.peer_stream_covers(ino, name.as_deref(), replica) {
+        let covered = self.peer_stream_covers(ino, name.as_deref(), replica);
+        let budget = if covered {
             self.cfg.read_index_deadline_ms.min(self.dl_t().read_span)
         } else {
             self.cfg.read_index_deadline_ms
@@ -3712,7 +3713,7 @@ impl Core {
                 own_stream,
                 parked: false,
                 began: now.wait,
-                peer_stream: false,
+                peer_stream: covered,
                 deadline,
             },
         );
@@ -4124,9 +4125,9 @@ impl Core {
             if let Some(r) = self.rd.reads.get_mut(&op) {
                 r.peer_stream = true;
             }
-            // Still covered and time left: wait on. Not covered any more (a
-            // void note, a table change) or out of time: `EIO` below.
-            if covered && left > 0 {
+            // Time left: wait on, for the holder or, once the stream ended
+            // here, for the root. Out of time: `EIO` below.
+            if left > 0 {
                 let id = self.set_timer_wait(
                     now.wait.plus(left.min(self.cfg.read_index_deadline_ms)),
                     Timer::ReadIndexDeadline(op),
@@ -4194,7 +4195,8 @@ impl Core {
         );
     }
 
-    /// The tail job `control` ended: answer the reads that joined it.
+    /// The tail job `control` ended (every exit of it comes here): answer
+    /// its leader and the reads that joined it.
     pub(crate) fn read_tail_done(
         &mut self,
         control: OpId,
@@ -4204,6 +4206,11 @@ impl Core {
         if self.rd.read_tail_open == Some(control) {
             self.rd.read_tail_open = None;
         }
+        let leader = self.tail_result(control, result.clone());
+        out.push(Action::ControlDone {
+            op: control,
+            result: leader,
+        });
         for op in self.rd.read_tails.remove(&control).unwrap_or_default() {
             let result = self.tail_result(op, result.clone());
             out.push(Action::ControlDone { op, result });

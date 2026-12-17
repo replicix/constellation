@@ -1052,11 +1052,6 @@ impl Core {
                         None => Ok(ControlOk::Done),
                         Some(error) => Err(error),
                     };
-                    let answer = self.tail_result(control, result.clone());
-                    out.push(Action::ControlDone {
-                        op: control,
-                        result: answer,
-                    });
                     self.read_tail_done(control, &result, out);
                 }
                 self.start_next_job(now, replica, out);
@@ -7244,10 +7239,6 @@ impl Core {
                     ..
                 }) = self.job.take()
                 {
-                    out.push(Action::ControlDone {
-                        op: control,
-                        result: Ok(ControlOk::Done),
-                    });
                     self.read_tail_done(control, &Ok(ControlOk::Done), out);
                 }
                 self.start_next_job(now, replica, out);
@@ -7352,11 +7343,6 @@ impl Core {
                 {
                     let result = Err(error);
                     self.read_tail_done(control, &result, out);
-                    let answer = self.tail_result(control, result);
-                    out.push(Action::ControlDone {
-                        op: control,
-                        result: answer,
-                    });
                 }
                 self.start_next_job(now, replica, out);
             }
