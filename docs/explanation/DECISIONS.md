@@ -9705,10 +9705,12 @@ close it, since a holder cut from the log never applies it.
    turns it into a read from the replica, which may trail what the holder
    acknowledged, as the Rejected list says. It ends `EIO` at the bound, the
    position it is answered with carries `eio_on_timeout` (the session wait
-   never degrades), and a failed tail to head ends it `EIO` too. Keys under
-   a stealable (placed) delegation or the root, never under such a stream
-   when the read began, end at the budget as every strict read does
-   (degraded from the reader's replica). With a read budget above `read_span` the first
+   never degrades), and a failed tail to head ends it `EIO` too. A read
+   that waits in a tail to head (no sequencer, or no P2P) keeps its bound:
+   its deadline stays armed for what is left of `read_span`. Keys that were
+   never under such a stream, when the read began or at one of its budgets
+   (a stealable (placed) delegation, the root), end at the budget as every
+   strict read does (degraded from the reader's replica). With a read budget above `read_span` the first
    deadline is `read_span`.
 
 **User decision (2026-12-12)**: with `--cto strict`, a holder past its read

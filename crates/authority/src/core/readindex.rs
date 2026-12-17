@@ -288,6 +288,8 @@ impl ReadState {
             ("rd_parked_rids", self.parked_rids.len()),
             ("rd_horizon_parked", self.horizon_parked.len()),
             ("rd_tail_refuse", self.tail_refuse.len()),
+            ("rd_tail_expired", self.tail_expired.len()),
+            ("rd_read_tails", self.read_tails.len()),
         ]
     }
 }
@@ -321,7 +323,11 @@ pub(crate) struct ReadState {
     /// Strict reads that went to a tail to head and that must end `EIO`,
     /// never degraded, if it fails: reads under a non-stealable stream (this
     /// node's, or one a peer's read waited for).
-    tail_refuse: BTreeSet<OpId>,
+    tail_refuse: BTreeMap<OpId, Option<TimerId>>,
+    /// Leaders of a tail whose own read ended at its bound while the tail was
+    /// still queued or running: answered, so the tail's end does not answer
+    /// them again.
+    tail_expired: BTreeSet<OpId>,
     quarantine_timer: Option<TimerId>,
     /// The write-ahead lanes of the read-grant horizons, by
     /// [`GrantHorizon::index`].
@@ -3668,6 +3674,11 @@ impl Core {
         let delegate = self
             .deleg_read_owner(now, ino, name.as_deref(), replica)
             .filter(|n| *n != self.cfg.node_id);
+        // Keys under another node's non-stealable stream: a read of them that
+        // no answer reaches ends `EIO`, never degraded, on every route. (Such
+        // keys have a peer delegate, `deleg_read_route`, so the first branch
+        // below is not taken for them; the refusal is kept there regardless.)
+        let covered = self.peer_stream_covers(ino, name.as_deref(), replica);
         if delegate.is_none() && self.lease.usable(now, &self.cfg) && !self.lease.fenced() {
             // Plan 30 §M9: a holder of a tenure that may be taken over
             // before its lease expires reads its own replica only with
@@ -3676,19 +3687,18 @@ impl Core {
             if self.strict_answer_allowed(now, out) {
                 self.read_answer(op, ReadAnswer::Holder, out);
             } else {
-                self.read_tail(now, op, replica, out);
+                self.read_tail_refusing(now, op, now.wait, covered, false, replica, out);
             }
             return;
         }
         if !self.cfg.p2p {
             // No ReadIndex without P2P: the log in S3 is the index.
-            self.read_tail(now, op, replica, out);
+            self.read_tail_refusing(now, op, now.wait, covered, false, replica, out);
             return;
         }
         // A read of keys under another node's non-stealable stream is owed
         // no longer than `read_span` (a configuration with a read budget
         // above it ends the read there).
-        let covered = self.peer_stream_covers(ino, name.as_deref(), replica);
         let budget = if covered {
             self.cfg.read_index_deadline_ms.min(self.dl_t().read_span)
         } else {
@@ -3869,10 +3879,15 @@ impl Core {
                     return;
                 };
                 self.cancel_timer(r.deadline, out);
-                if r.own_stream || r.peer_stream {
-                    self.rd.tail_refuse.insert(op);
-                }
-                self.read_tail(now, op, replica, out);
+                self.read_tail_refusing(
+                    now,
+                    op,
+                    r.began,
+                    r.peer_stream,
+                    r.own_stream,
+                    replica,
+                    out,
+                );
             }
         }
     }
@@ -4094,10 +4109,15 @@ impl Core {
             if self.strict_answer_allowed(now, out) {
                 self.read_answer(op, ReadAnswer::Holder, out);
             } else {
-                if r.own_stream || r.peer_stream {
-                    self.rd.tail_refuse.insert(op);
-                }
-                self.read_tail(now, op, replica, out);
+                self.read_tail_refusing(
+                    now,
+                    op,
+                    r.began,
+                    r.peer_stream,
+                    r.own_stream,
+                    replica,
+                    out,
+                );
             }
             return;
         }
@@ -4117,6 +4137,8 @@ impl Core {
         // ends and the root answers), which the retry timer asks for. It is
         // looked at again at each budget until the hold bound.
         let Some(r) = self.rd.reads.get(&op) else {
+            // A read in a tail: its bound.
+            self.tail_read_expired(op, out);
             return;
         };
         let covered = self.peer_stream_covers(r.ino, r.name.as_deref(), replica);
@@ -4195,8 +4217,65 @@ impl Core {
         );
     }
 
-    /// The tail job `control` ended (every exit of it comes here): answer
-    /// its leader and the reads that joined it.
+    /// Answer strict read `op`, which must end `EIO`, never degraded, if the
+    /// tail fails, with a tail to head. `peer`: the read is latched at another
+    /// node's non-stealable stream, so the tail is bounded by what is left of
+    /// `read_span` since `began` (the read's deadline stays armed; the bound
+    /// spent, the read ends `EIO` at once). `own`: the read's keys are under a
+    /// stream of this node's.
+    #[allow(clippy::too_many_arguments)]
+    fn read_tail_refusing(
+        &mut self,
+        now: Now,
+        op: OpId,
+        began: WaitMs,
+        peer: bool,
+        own: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if peer {
+            let left = self.peer_wait_left(now, began);
+            if left == 0 {
+                self.stats.read_index_unserved += 1;
+                self.read_answer(op, ReadAnswer::Unserved, out);
+                return;
+            }
+            let timer = self.set_timer_wait(now.wait.plus(left), Timer::ReadIndexDeadline(op), out);
+            self.rd.tail_refuse.insert(op, Some(timer));
+        } else if own {
+            self.rd.tail_refuse.insert(op, None);
+        }
+        self.read_tail(now, op, replica, out);
+    }
+
+    /// The bound of a latched read that waits in a tail passed: it ends `EIO`
+    /// and leaves the tail (a leader's tail still runs for its followers and
+    /// does not answer it again).
+    fn tail_read_expired(&mut self, op: OpId, out: &mut Vec<Action>) {
+        if !matches!(self.rd.tail_refuse.get(&op), Some(Some(_))) {
+            return;
+        }
+        self.rd.tail_refuse.remove(&op);
+        if self.rd.read_tails.contains_key(&op) {
+            self.rd.tail_expired.insert(op);
+        } else {
+            for followers in self.rd.read_tails.values_mut() {
+                followers.retain(|f| *f != op);
+            }
+        }
+        self.stats.read_index_unserved += 1;
+        tracing::warn!(
+            node = self.cfg.node_id,
+            "strict read under a non-stealable stream: no answer within the wait owed, \
+             the tail to head included; refused (EIO), not read from the replica"
+        );
+        self.read_answer(op, ReadAnswer::Unserved, out);
+    }
+
+    /// The tail job `control` ended (every exit of it comes here, and none
+    /// answers the leader itself): answer its leader and the reads that
+    /// joined it.
     pub(crate) fn read_tail_done(
         &mut self,
         control: OpId,
@@ -4206,26 +4285,35 @@ impl Core {
         if self.rd.read_tail_open == Some(control) {
             self.rd.read_tail_open = None;
         }
-        let leader = self.tail_result(control, result.clone());
-        out.push(Action::ControlDone {
-            op: control,
-            result: leader,
-        });
+        if !self.rd.tail_expired.remove(&control) {
+            let leader = self.tail_result(control, result.clone(), out);
+            out.push(Action::ControlDone {
+                op: control,
+                result: leader,
+            });
+        }
         for op in self.rd.read_tails.remove(&control).unwrap_or_default() {
-            let result = self.tail_result(op, result.clone());
+            let result = self.tail_result(op, result.clone(), out);
             out.push(Action::ControlDone { op, result });
         }
     }
 
     /// The answer of tail job `op` (or of the read that joined it): a failed
     /// tail ends a read that must not be degraded `EIO`, not as the failed
-    /// control the engine reads as degraded.
+    /// control the engine reads as degraded. Its bound's timer is cancelled.
     pub(crate) fn tail_result(
         &mut self,
         op: OpId,
         result: Result<ControlOk, String>,
+        out: &mut Vec<Action>,
     ) -> Result<ControlOk, String> {
-        if self.rd.tail_refuse.remove(&op) && result.is_err() {
+        let Some(timer) = self.rd.tail_refuse.remove(&op) else {
+            return result;
+        };
+        if let Some(timer) = timer {
+            self.cancel_timer(timer, out);
+        }
+        if result.is_err() {
             self.stats.read_index_unserved += 1;
             return Ok(ControlOk::ReadIndex(ReadAnswer::Unserved));
         }
