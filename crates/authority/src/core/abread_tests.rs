@@ -2397,6 +2397,11 @@ fn a_latched_reads_tail_that_succeeds_answers_tailed_and_leaves_no_refusal() {
         };
         let out = r.step(Event::S3 { op, result });
         if let Some(res) = control_result(&out, 103) {
+            let times = out
+                .iter()
+                .filter(|a| matches!(a, Action::ControlDone { op, .. } if *op == OpId(103)))
+                .count();
+            assert_eq!(times, 1, "the leader was answered {times} times: {out:?}");
             done = Some(res);
             break;
         }
@@ -2575,6 +2580,7 @@ fn a_latched_read_in_a_queued_tail_ends_unserved_at_the_bound() {
         "answered twice: {out:?}"
     );
     assert_eq!(container(&r, "rd_tail_refuse"), 0);
+    assert_eq!(container(&r, "rd_tail_expired"), 0);
     assert!(
         r.core.rd.read_tails.is_empty(),
         "{:?}",
@@ -2612,6 +2618,7 @@ fn a_latched_follower_in_a_queued_tail_ends_unserved_at_the_bound() {
     );
     assert!(matches!(control_result(&out, 112), Some(Err(_))), "{out:?}");
     assert_eq!(container(&r, "rd_tail_refuse"), 0);
+    assert_eq!(container(&r, "rd_tail_expired"), 0);
     assert!(
         r.core.rd.read_tails.is_empty(),
         "{:?}",
@@ -2713,4 +2720,74 @@ fn a_read_that_began_covered_is_answered_by_the_root_after_the_table_empties() {
     );
     let out = r.step(Event::Timer { id: deadline });
     assert!(answered(&out, 116).is_none(), "answered twice: {out:?}");
+}
+
+/// Runs the S3 requests of the tails until none is out, answering each as
+/// "at the head": every action of every step.
+fn tails_succeed(r: &mut Harness, mut next: Option<(OpId, S3Op)>) -> Vec<Action> {
+    let mut all = Vec::new();
+    for _ in 0..32 {
+        let Some((op, req)) = next.take() else {
+            return all;
+        };
+        let result = match req {
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            other => panic!("unexpected {other:?}"),
+        };
+        let out = r.step(Event::S3 { op, result });
+        next = out.iter().find_map(|a| match a {
+            Action::S3 { op, req } => Some((*op, req.clone())),
+            _ => None,
+        });
+        all.extend(out);
+    }
+    panic!("the tails never ended");
+}
+
+/// S1 (round 4): a leader that expired at its bound while its tail was
+/// queued is not answered again when that tail, and the one it queued behind,
+/// succeed; nothing of it is left behind.
+#[test]
+fn an_expired_leaders_tail_that_succeeds_does_not_answer_it_again() {
+    let (mut r, _dir, get_a, tail_0) = latched_read_beside_a_running_tail(117);
+    let out = r.step(Event::S3 {
+        op: get_a,
+        result: S3Result::LeaseGet(Ok(None)),
+    });
+    let armed = deadline_timers(&out);
+    assert_eq!(armed.len(), 1, "{out:?}");
+    r.advance(armed[0].1);
+    let out = r.step(Event::Timer { id: armed[0].0 });
+    assert_eq!(answered(&out, 117).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(container(&r, "rd_tail_expired"), 1);
+    let first = (tail_0, S3Op::SegmentRun { from: 1, width: 16 });
+    let all = tails_succeed(&mut r, Some(first));
+    assert!(
+        control_result(&all, 117).is_none(),
+        "answered twice: {all:?}"
+    );
+    assert_eq!(container(&r, "rd_tail_expired"), 0);
+    assert_eq!(container(&r, "rd_tail_refuse"), 0);
+    assert!(
+        r.core.rd.read_tails.is_empty(),
+        "{:?}",
+        r.core.rd.read_tails
+    );
+}
+
+/// SHOULD-2 (round 4): a read of keys under this node's own stream that tails
+/// without P2P (no ReadIndex route) ends `Unserved` when the tail fails, as
+/// the same read ends in the ReadIndex route, not as a failed control.
+/// Fails on the parent: the tail's failure is the engine's degraded read.
+#[test]
+fn an_own_stream_read_without_p2p_ends_unserved_when_its_tail_fails() {
+    let (mut h, dir, _renew) = holder(SubtreeKind::Sticky);
+    h.core.cfg.p2p = false;
+    let out = read(&mut h, 118, dir);
+    let (tail, req) = only_s3(&out);
+    assert!(matches!(req, S3Op::SegmentRun { .. }), "{req:?}");
+    let out = failing_tail(&mut h, tail);
+    assert_eq!(answered(&out, 118).as_deref(), Some("Unserved"), "{out:?}");
+    assert_eq!(container(&h, "rd_tail_refuse"), 0);
 }
