@@ -2171,7 +2171,10 @@ fn the_roots_wait_ends_when_a_newer_generation_owns_the_keys() {
     let at = sim.elapsed(&r);
     sim.run(&mut r, 2_500, &mut script);
     let late = sends_to_holder_after(&sim, at + 1);
-    assert!(late.len() <= 1, "asked on after the newer generation: {late:?}");
+    assert!(
+        late.len() <= 1,
+        "asked on after the newer generation: {late:?}"
+    );
     assert!(
         r.core
             .clients
@@ -2213,7 +2216,10 @@ fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
     sim.run(&mut r, back + 2_000, &mut ready);
     let Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), _)) = sim.told.clone()
     else {
-        panic!("the op did not end with the holder's answer: {:?}", sim.told);
+        panic!(
+            "the op did not end with the holder's answer: {:?}",
+            sim.told
+        );
     };
 }
 
