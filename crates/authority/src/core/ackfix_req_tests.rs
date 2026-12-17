@@ -1987,3 +1987,80 @@ fn forward_ever(
         },
     })
 }
+
+// ---- the root as the requester ----
+
+/// A root (node 1, holding the lease) whose table names node 3 the sticky
+/// holder of `/d1` (generation 7).
+fn root_world() -> (Harness, Ino) {
+    let mut r = Harness::new(1);
+    r.core.cfg.delegation = true;
+    r.core.cfg.p2p = true;
+    r.hold(1, None);
+    let ino = r.meta.allocate_ino(constellation_fs_core::types::ROOT_INO).unwrap();
+    let records = vec![
+        LogRecord::Mkdir {
+            parent: constellation_fs_core::types::ROOT_INO,
+            name: "d1".into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        },
+        LogRecord::DelegateNode {
+            node: 3,
+            gen: 7,
+            dirs: vec![constellation_meta::SubtreeGrant {
+                dir: ino,
+                kind: constellation_meta::SubtreeKind::Sticky,
+            }],
+        },
+    ];
+    Replica::install_streamed(&r.meta, 1, 1, 1, 2, &records, true, (0, 0)).unwrap();
+    let mut out = Vec::new();
+    r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+    (r, ino)
+}
+
+/// Q-RESTARTED-HOLDER-AWAITING-ARCHIVE (ADR-87 2.2.3): the root's own op was
+/// sent to the sticky holder, which answered `AwaitingArchive` (a restarted
+/// holder that has not yet had a renewal answered). The root, which could
+/// run the op itself, must neither execute it under the holder's designation
+/// (it refuses and parks for the holder's word, which nothing asks for) nor
+/// leave it: it asks the holder again, and ends the op with the holder's
+/// answer once the holder can give it. Fails on main: the op is sent to the
+/// holder once and waits for its client deadline.
+#[test]
+fn the_root_asks_a_holder_that_answered_awaiting_archive_again() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let ready_at = 1_000;
+    let mut script = |s: &Sent| match s.to {
+        3 if s.at < ready_at => Some((hold.clone(), 7)),
+        3 => Some((final_outcome(), 7)),
+        _ => None,
+    };
+    sim.run(&mut r, 5_000, &mut script);
+    assert_eq!(
+        sim.sent.first().map(|s| s.to),
+        Some(3),
+        "the op did not go to the holder first: {:?}",
+        sim.sent
+    );
+    let Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), at)) = sim.told.clone()
+    else {
+        panic!(
+            "the op did not end with the holder's answer: {:?} ({} sends)",
+            sim.told,
+            sim.sent.len()
+        );
+    };
+    let retry = r.core.cfg.delegation_stream_tick_ms.max(10);
+    assert!(
+        (ready_at..=ready_at + 4 * retry).contains(&at),
+        "ended at {at}, the holder was ready at {ready_at}"
+    );
+}
