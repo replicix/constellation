@@ -25794,6 +25794,12 @@ mod locks {
         h.advance(10);
         let out = request(&mut h, 3, 9, ino, X, true);
         assert!(lock_replies(&out).is_empty(), "parked: {out:?}");
+        assert!(
+            recalls(&out)
+                .iter()
+                .any(|(to, _, _, g)| *to == 2 && *g == new),
+            "the newer id is recalled: {out:?}"
+        );
         let out = h.step(Event::Peer {
             from: 2,
             msg: PeerMsg::LockReleased {
@@ -25964,7 +25970,9 @@ mod locks {
             vec![(1, 42, GrantId { node: 1, seq: 3 })]
         );
         assert_eq!(r.core.stats.lock_recalls_unheld_released, 1);
-        // An op waits on the inode now: id 4 may be its answer.
+        // An op waits on the inode now (sent after the release: a request
+        // sent at or before it is fenced): id 4 may be its answer.
+        r.advance(10);
         let req = lock_control(&mut r, 52, 42, true);
         assert!(recall(&mut r, 73, 42, 4).is_empty());
         r.advance(10);
@@ -34480,6 +34488,1069 @@ mod locks {
         assert!(out
             .iter()
             .any(|a| matches!(a, Action::LockFlush { ino: 42, .. })));
+    }
+
+    /// A request whose first copy timed out and was re-sent (the old
+    /// request id is only a "done" one now); returns its id.
+    fn timed_out_request(r: &mut Harness, op: u64, ino: Ino) -> OpId {
+        timed_out_request_pair(r, op, ino).0
+    }
+
+    /// As `timed_out_request`: `(the old request, its re-send)`.
+    fn timed_out_request_pair(r: &mut Harness, op: u64, ino: Ino) -> (OpId, OpId) {
+        let out = lock_control_out(r, op, ino, true);
+        let old = match sends(&out).as_slice() {
+            [(1, PeerMsg::LockRequest { req, .. })] => *req,
+            other => panic!("expected a LockRequest: {other:?}"),
+        };
+        let timeout = timer_of(&out, TimerKind::LockRequestTimeout);
+        r.advance(450);
+        let mut out = r.step(Event::Timer { id: timeout });
+        if !sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LockRequest { .. }))
+        {
+            let retry = timer_of(&out, TimerKind::LockRetry);
+            r.now = r.core.timer_ms(retry).unwrap();
+            out = r.step(Event::Timer { id: retry });
+        }
+        let resent = match sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::LockRequest { req, .. } => Some(*req),
+            _ => None,
+        }) {
+            Some(req) => req,
+            None => panic!("the request was not re-sent: {out:?}"),
+        };
+        (old, resent)
+    }
+
+    fn recall_of(r: &mut Harness, seq: u64) -> Vec<Action> {
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockRecall {
+                req: OpId(900 + seq),
+                ino: 42,
+                grant: GrantId { node: 1, seq },
+            },
+        })
+    }
+
+    fn releases_of(out: &[Action]) -> Vec<(NodeId, GrantId)> {
+        sends(out)
+            .into_iter()
+            .filter_map(|(to, m)| match m {
+                PeerMsg::LockReleased { grant, .. } => Some((to, *grant)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Q-LOCK-LATE-GRANT-OUTWAIT (sim `locks-delegated-production-ttl+nomove`
+    /// seed 86): the owner granted a request this node had given up on and
+    /// recalled that grant; the recall came first, and the late answer was
+    /// refused (nothing held), so the owner outwaited a grant nobody here
+    /// ever honoured. The late answer, matching the owner's own recall of
+    /// that id, is released (never installed), and the id is refused for
+    /// good (a copy or a push of it).
+    #[test]
+    fn a_late_grant_the_owner_already_recalled_is_released_not_installed() {
+        let mut r = requester();
+        let old = timed_out_request(&mut r, 50, 42);
+        let out = recall_of(&mut r, 3);
+        assert!(releases_of(&out).is_empty(), "nothing to release yet");
+        r.advance(10);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert_eq!(
+            releases_of(&out),
+            vec![(1, GrantId { node: 1, seq: 3 })],
+            "{out:?}"
+        );
+        assert!(r.meta.locks().held(42).is_none(), "never installed");
+        assert_eq!(r.core.stats.lock_late_replies_released, 1);
+        // The same answer again, and a push of the id: refused, no second
+        // release, nothing installed.
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        // A push of the id for an op created after the fence, echoing a
+        // send after it: the tombstone and the floor refuse it.
+        r.core.test_forget_lock_op(OpId(50));
+        r.advance(10);
+        lock_control_out(&mut r, 53, 42, true);
+        let sent = r.honour();
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none(), "the id stays refused");
+        assert_eq!(r.core.stats.lock_late_replies_released, 1);
+    }
+
+    /// The recall comes after the late answer (seed 86's order): the
+    /// answer is refused, remembered, and the recall of that very id is
+    /// answered with a release; the id is refused from then on.
+    #[test]
+    fn a_recall_of_a_refused_late_grant_is_answered_with_its_release() {
+        let mut r = requester();
+        let sent = r.honour();
+        let old = timed_out_request(&mut r, 50, 42);
+        r.advance(10);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(releases_of(&out).is_empty(), "no recall yet: {out:?}");
+        assert!(r.meta.locks().held(42).is_none(), "never installed");
+        // A recall of another id is not it.
+        let out = recall_of(&mut r, 2);
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        let out = recall_of(&mut r, 3);
+        assert_eq!(
+            releases_of(&out),
+            vec![(1, GrantId { node: 1, seq: 3 })],
+            "{out:?}"
+        );
+        assert_eq!(r.core.stats.lock_late_replies_released, 1);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none(), "the id stays refused");
+        // Negative control: refused, then installed by a push, then
+        // recalled: the recall is honoured as a held grant's, with no
+        // release of an unheld id.
+        let mut r = requester();
+        let sent = r.honour();
+        let old = timed_out_request(&mut r, 50, 42);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_some(), "the push installed it");
+        let out = recall_of(&mut r, 3);
+        assert_eq!(r.core.stats.lock_late_replies_released, 0, "{out:?}");
+        assert!(r.meta.locks().held(42).unwrap().recalled);
+    }
+
+    /// Sim `locks-core-stall-delegated` seed 232313: the owner answered a
+    /// shared request with id 3 and then the exclusive one with id 4 (its
+    /// record continues 3 into 4), and recalled 4. The exclusive request
+    /// had timed out, so 4 was refused and its recall released it; the
+    /// owner then granted another node the lock. The shared answer (id 3,
+    /// a live request's) came after: installed, it was honoured beside
+    /// that grant. Refused now (the release carries its minter's older
+    /// ids), whichever order the recall and the answers came in.
+    #[test]
+    fn an_older_id_of_a_released_late_grant_is_never_installed() {
+        for recall_first in [false, true] {
+            let mut r = requester();
+            let (old, live) = timed_out_request_pair(&mut r, 50, 42);
+            if recall_first {
+                recall_of(&mut r, 4);
+            }
+            r.advance(10);
+            let out = r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply {
+                    req: old,
+                    outcome: grant_msg(4),
+                },
+            });
+            let out = if recall_first {
+                out
+            } else {
+                recall_of(&mut r, 4)
+            };
+            assert_eq!(
+                releases_of(&out),
+                vec![(1, GrantId { node: 1, seq: 4 })],
+                "recall_first {recall_first}: {out:?}"
+            );
+            // The live request's answer, older id: refused, nothing held.
+            let out = r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply {
+                    req: live,
+                    outcome: grant_msg(3),
+                },
+            });
+            assert!(
+                r.meta.locks().held(42).is_none(),
+                "recall_first {recall_first}: installed {out:?}"
+            );
+            assert!(
+                !out.iter()
+                    .any(|a| matches!(a, Action::ControlDone { op: OpId(50), .. })),
+                "recall_first {recall_first}: the op was granted: {out:?}"
+            );
+            // A push of the older id is refused too.
+            r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockGranted {
+                    ino: 42,
+                    sent: r.honour(),
+                    outcome: grant_msg(3),
+                },
+            });
+            assert!(r.meta.locks().held(42).is_none());
+        }
+    }
+
+    /// Review S3: the release is owed to whoever recalled the id (a
+    /// failover moved the owner since the answer's sender minted it), and a
+    /// duplicate recall (the release was lost) is answered again.
+    #[test]
+    fn an_unheld_release_goes_to_the_recaller_and_is_repeated() {
+        let mut r = requester();
+        let old = timed_out_request(&mut r, 50, 42);
+        // Node 3 recalls id 4 first; the late answer came from node 1.
+        let out = r.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LockRecall {
+                req: OpId(950),
+                ino: 42,
+                grant: GrantId { node: 1, seq: 4 },
+            },
+        });
+        assert!(releases_of(&out).is_empty());
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(4),
+            },
+        });
+        assert_eq!(
+            releases_of(&out),
+            vec![(3, GrantId { node: 1, seq: 4 })],
+            "{out:?}"
+        );
+        // The same recall again: answered again, to its sender.
+        let out = r.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LockRecall {
+                req: OpId(951),
+                ino: 42,
+                grant: GrantId { node: 1, seq: 4 },
+            },
+        });
+        assert_eq!(
+            releases_of(&out),
+            vec![(3, GrantId { node: 1, seq: 4 })],
+            "{out:?}"
+        );
+        assert!(r.meta.locks().held(42).is_none());
+    }
+
+    /// Review M3: after an unheld release on the inode a request sent
+    /// before it is never installed, whoever minted the answer (a grant
+    /// continued across owners): the op asks again.
+    #[test]
+    fn a_request_sent_before_an_unheld_release_is_not_installed_from_any_minter() {
+        let mut r = requester();
+        let (old, live) = timed_out_request_pair(&mut r, 50, 42);
+        r.advance(5);
+        recall_of(&mut r, 4);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(4),
+            },
+        });
+        assert_eq!(releases_of(&out).len(), 1, "{out:?}");
+        // The live request's answer minted by another owner entirely.
+        let other = LockOutcome::Granted {
+            id: GrantId { node: 2, seq: 1 },
+            mode: X,
+            ttl_ms: 5_000,
+            position: Position::ZERO,
+        };
+        let out = r.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockReply {
+                req: live,
+                outcome: other.clone(),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none(), "{out:?}");
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::ControlDone { op: OpId(50), .. })),
+            "{out:?}"
+        );
+        // A push of it as well.
+        let sent = r.honour();
+        r.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent: HonourMs(sent.0 - 100),
+                outcome: other,
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none());
+    }
+
+    /// Review S5: the id released unheld stays refused far past the
+    /// tombstone set's size (513 other releases), a push of it included.
+    #[test]
+    fn a_released_late_grant_stays_refused_past_the_tombstone_bound() {
+        let mut r = requester();
+        let old = timed_out_request(&mut r, 50, 42);
+        recall_of(&mut r, 4);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(4),
+            },
+        });
+        assert_eq!(releases_of(&out).len(), 1);
+        let now = r.honour();
+        for k in 0..513u64 {
+            assert!(r.meta.locks().release_unheld_now(
+                1_000 + k,
+                GrantId {
+                    node: 9,
+                    seq: 10 + k
+                },
+                now,
+                60_000
+            ));
+        }
+        // A push of the id for an op created after the fence, echoing a
+        // send after it: only the tombstone (long flushed from its ring)
+        // and the floor refuse it now.
+        r.core.test_forget_lock_op(OpId(50));
+        r.advance(10);
+        lock_control_out(&mut r, 53, 42, true);
+        let sent = r.honour();
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(4),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none(), "the id stays refused");
+    }
+
+    /// Review S5: a request answered `Waiting` and then, delivered twice,
+    /// `Granted`: the second answer finds its request among the answered
+    /// ones and is treated as any late answer (released on the owner's
+    /// recall of its id, never installed).
+    #[test]
+    fn a_waiting_then_granted_double_delivery_is_released_not_installed() {
+        let mut r = requester();
+        let req = lock_control(&mut r, 50, 42, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: LockOutcome::Waiting {
+                    retry_ms: 9_500,
+                    grace: false,
+                },
+            },
+        });
+        recall_of(&mut r, 4);
+        r.advance(10);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(4),
+            },
+        });
+        assert_eq!(
+            releases_of(&out),
+            vec![(1, GrantId { node: 1, seq: 4 })],
+            "{out:?}"
+        );
+        assert!(r.meta.locks().held(42).is_none());
+    }
+
+    /// Review S4: a node that restarted has no memory of its requests: an
+    /// answer to a pre-restart request is dropped (nothing installed, no
+    /// release), not taken by a post-restart op on the inode. (A push is
+    /// never sent to a restarted node's older incarnation: the owner side
+    /// is `a_held_request_of_a_restarted_nodes_dropped_waiter_is_answered`, and
+    /// a connection of the old process delivers nothing to the new one.)
+    #[test]
+    fn a_restarted_node_installs_no_pre_restart_reply() {
+        let mut r = requester();
+        let out = lock_control_out(&mut r, 50, 42, true);
+        let pre_restart = OpId(1_000_000);
+        assert!(!sends(&out).is_empty());
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: pre_restart,
+                outcome: grant_msg(4),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none(), "{out:?}");
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::ControlDone { op: OpId(50), .. })),
+            "{out:?}"
+        );
+    }
+
+    /// Review S5 (`lock_recall_here`'s warning): two contenders whose
+    /// requests time out at the requester before the owner's answers come
+    /// answer the recalls with unheld releases. Each is served in turn,
+    /// one round trip after the other: no livelock.
+    #[test]
+    fn two_contenders_with_unheld_releases_are_served_in_turn() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "parked: {out:?}");
+        // Node 2 never installed g2 (its request timed out); its recall
+        // answer is an unheld release.
+        h.advance(10);
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockReleased {
+                ino,
+                grant: g2,
+                position: constellation_meta::Position::ZERO,
+            },
+        });
+        let replies = lock_replies(&out);
+        let [(3, OpId(8), LockOutcome::Granted { id: g3, .. })] = replies.as_slice() else {
+            panic!("node 3 is served at the release: {out:?}")
+        };
+        let g3 = *g3;
+        // Node 2 asks again: parked behind node 3, whose grant is recalled.
+        h.advance(10);
+        let out = request(&mut h, 2, 9, ino, X, true);
+        assert!(lock_replies(&out).is_empty(), "parked: {out:?}");
+        assert!(
+            recalls(&out)
+                .iter()
+                .any(|(to, _, _, g)| *to == 3 && *g == g3),
+            "node 3's grant is recalled: {out:?}"
+        );
+        // Node 3 (its answer was late too) releases unheld: node 2 served.
+        h.advance(10);
+        let out = h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LockReleased {
+                ino,
+                grant: g3,
+                position: constellation_meta::Position::ZERO,
+            },
+        });
+        let [(2, OpId(9), LockOutcome::Granted { .. })] = lock_replies(&out).as_slice() else {
+            panic!("node 2 is served in turn: {out:?}")
+        };
+    }
+
+    /// Review MUST-1: a grant held and lost here (lapsed, its I/O maybe
+    /// still in flight) has no clean release behind it, so the owner's
+    /// record continuing it into a newer id (the same minter's, or another
+    /// one's after a successor's rename) is never released unheld: the
+    /// owner outwaits, as it always did. Either order of recall and answer.
+    #[test]
+    fn a_newer_id_continuing_a_grant_lost_here_is_not_released() {
+        for (minter, recall_first) in [(1u64, false), (1, true), (2, false), (2, true)] {
+            let mut r = requester();
+            let sent = r.honour();
+            lock_control(&mut r, 50, 42, true);
+            // Id 3 is pushed, installed, and lapses with the I/O unsettled.
+            r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockGranted {
+                    ino: 42,
+                    sent,
+                    outcome: grant_msg(3),
+                },
+            });
+            assert!(r.meta.locks().held(42).is_some());
+            assert!(r.meta.locks().drop_held(42, GrantId { node: 1, seq: 3 }));
+            let old = timed_out_request(&mut r, 51, 42);
+            let newer = GrantId {
+                node: minter,
+                seq: 4,
+            };
+            let recall = |r: &mut Harness| {
+                r.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::LockRecall {
+                        req: OpId(960),
+                        ino: 42,
+                        grant: newer,
+                    },
+                })
+            };
+            let mut all = Vec::new();
+            if recall_first {
+                all.extend(recall(&mut r));
+            }
+            r.advance(10);
+            let outcome = LockOutcome::Granted {
+                id: newer,
+                mode: X,
+                ttl_ms: 5_000,
+                position: Position::ZERO,
+            };
+            all.extend(r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply { req: old, outcome },
+            }));
+            if !recall_first {
+                all.extend(recall(&mut r));
+            }
+            assert!(
+                releases_of(&all).is_empty(),
+                "minter {minter} recall_first {recall_first}: {all:?}"
+            );
+            assert!(r.meta.locks().held(42).is_none());
+        }
+    }
+
+    /// Review MUST-2: an op created after an unheld release does not take
+    /// a push (of any minter) that echoes a send from before it: the fence
+    /// is on the push's echoed send, not the op's own.
+    #[test]
+    fn a_push_echoing_a_pre_fence_send_is_refused_for_a_later_op() {
+        let mut r = requester();
+        let early = r.honour();
+        r.advance(100);
+        // An unheld release on the inode, nothing else waiting on it.
+        assert!(r.meta.locks().release_unheld_now(
+            42,
+            GrantId { node: 1, seq: 4 },
+            r.honour(),
+            60_000
+        ));
+        // Time passes; an op created after the fence waits on the inode.
+        r.advance(1_000);
+        let out = lock_control_out(&mut r, 52, 42, true);
+        assert!(!sends(&out).is_empty());
+        let other = LockOutcome::Granted {
+            id: GrantId { node: 2, seq: 1 },
+            mode: X,
+            ttl_ms: 5_000,
+            position: Position::ZERO,
+        };
+        let out = r.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent: early,
+                outcome: other.clone(),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_none(), "{out:?}");
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::ControlDone { op: OpId(52), .. })),
+            "{out:?}"
+        );
+        // Review round 3, S1: the refusal is not silent: the op asks again.
+        let retry = timer_of(&out, TimerKind::LockRetry);
+        r.now = r.core.timer_ms(retry).unwrap();
+        let out = r.step(Event::Timer { id: retry });
+        assert!(
+            sends(&out)
+                .iter()
+                .any(|(to, m)| *to == 1 && matches!(m, PeerMsg::LockRequest { .. })),
+            "the op asks the owner again: {out:?}"
+        );
+        // A push echoing a send after the fence is taken.
+        let out = r.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent: r.honour(),
+                outcome: other,
+            },
+        });
+        assert!(
+            matches!(lock_answer(&out, 52), LockAnswer::Granted { .. }),
+            "{out:?}"
+        );
+    }
+
+    /// Review MUST-3 (owner side, the release handler): a duplicate
+    /// release of an id already freed (and the inode granted on) frees
+    /// nothing and recalls nothing of another node's grant; and a duplicate
+    /// of an older id after the node was re-granted recalls the new id, it
+    /// does not free it.
+    #[test]
+    fn a_duplicate_release_after_free_and_regrant_frees_nothing() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let out = request(&mut h, 3, 8, ino, X, true);
+        assert!(lock_replies(&out).is_empty());
+        let release = |h: &mut Harness, from, grant| {
+            h.step(Event::Peer {
+                from,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant,
+                    position: constellation_meta::Position::ZERO,
+                },
+            })
+        };
+        h.advance(10);
+        let out = release(&mut h, 2, g2);
+        let replies = lock_replies(&out);
+        let [(3, OpId(8), LockOutcome::Granted { id: g3, .. })] = replies.as_slice() else {
+            panic!("{out:?}")
+        };
+        let g3 = *g3;
+        // The duplicate of node 2's release: node 3's grant stays.
+        h.advance(10);
+        let out = release(&mut h, 2, g2);
+        assert!(lock_replies(&out).is_empty(), "{out:?}");
+        assert!(h.meta.locks().get(g3).is_some(), "node 3's grant stands");
+        // Node 2 is granted again (newer id) after node 3; a duplicate of
+        // its first release then recalls the new id and frees nothing.
+        h.advance(10);
+        let out = request(&mut h, 2, 9, ino, X, true);
+        assert!(lock_replies(&out).is_empty());
+        h.advance(10);
+        let out = release(&mut h, 3, g3);
+        let replies = lock_replies(&out);
+        let [(2, OpId(9), LockOutcome::Granted { id: g2b, .. })] = replies.as_slice() else {
+            panic!("{out:?}")
+        };
+        let g2b = *g2b;
+        assert!(g2b.seq > g2.seq);
+        h.advance(10);
+        release(&mut h, 2, g2);
+        assert!(
+            h.meta.locks().get(g2b).is_some(),
+            "the new grant is not freed by a release of the old id"
+        );
+    }
+
+    /// Review MUST-3 (failover successor): a release naming an id this
+    /// owner never had (it minted nothing of it: the record died with the
+    /// old owner, or is another minter's) frees nothing of the grants it
+    /// does hold.
+    #[test]
+    fn a_release_of_an_unknown_id_at_a_successor_frees_nothing() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 3, 8, ino, X, true);
+        let (g3, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        for from in [2, 3] {
+            let out = h.step(Event::Peer {
+                from,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant: GrantId {
+                        node: g3.node + 5,
+                        seq: 1,
+                    },
+                    position: constellation_meta::Position::ZERO,
+                },
+            });
+            assert!(lock_replies(&out).is_empty(), "{out:?}");
+            assert!(h.meta.locks().get(g3).is_some(), "from {from}: still held");
+        }
+    }
+
+    /// Review S-2: the release of a refused late answer goes to whoever
+    /// recalled the id (an owner since replaced by a failover), however
+    /// many recalls of held grants came between: only recalls of
+    /// inodes held nothing on are remembered, oldest evicted first.
+    #[test]
+    fn the_release_reaches_the_recaller_after_failover_whatever_else_was_recalled() {
+        let mut r = requester();
+        let sent = r.honour();
+        // A held grant on a higher inode, recalled again and again.
+        lock_control(&mut r, 51, 10, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 10,
+                sent,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(r.meta.locks().held(10).is_some());
+        // The late answer's request, and node 4's recall of its id (node 4
+        // is the owner since a failover; the answer comes from node 1).
+        let old = timed_out_request(&mut r, 50, 5);
+        let x = GrantId { node: 1, seq: 7 };
+        r.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::LockRecall {
+                req: OpId(990),
+                ino: 5,
+                grant: x,
+            },
+        });
+        for k in 0..70u64 {
+            r.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::LockRecall {
+                    req: OpId(1_000 + k),
+                    ino: 10,
+                    grant: GrantId {
+                        node: 1,
+                        seq: 100 + k,
+                    },
+                },
+            });
+        }
+        r.advance(10);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: LockOutcome::Granted {
+                    id: x,
+                    mode: X,
+                    ttl_ms: 5_000,
+                    position: Position::ZERO,
+                },
+            },
+        });
+        assert_eq!(releases_of(&out), vec![(4, x)], "{out:?}");
+    }
+
+    /// Review round 3, S3: a grant is honoured for no longer than the
+    /// local ttl, whatever ttl the wire carries.
+    #[test]
+    fn a_wire_ttl_above_the_local_one_is_clamped_at_install() {
+        let mut r = requester();
+        let sent = r.honour();
+        lock_control(&mut r, 50, 42, true);
+        let local = r.core.cfg.lock_ttl_ms as i64;
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: LockOutcome::Granted {
+                    id: GrantId { node: 1, seq: 4 },
+                    mode: X,
+                    ttl_ms: (local * 10) as u64,
+                    position: Position::ZERO,
+                },
+            },
+        });
+        let h = r.meta.locks().held(42).expect("installed");
+        assert!(h.until.0 <= sent.0 + local, "{:?} vs {}", h.until, local);
+    }
+
+    /// Review round 3, S3: the same clamp on a late answer's install.
+    #[test]
+    fn a_late_answers_wire_ttl_above_the_local_one_is_clamped_at_install() {
+        let mut r = requester();
+        let sent = r.honour();
+        let old = timed_out_request(&mut r, 50, 42);
+        // A grant of the same minter is held (a push of id 3); the late
+        // answer carries the owner's re-affirmation as id 4.
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(r.meta.locks().held(42).is_some_and(|h| h.id.seq == 3));
+        let local = r.core.cfg.lock_ttl_ms as i64;
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: LockOutcome::Granted {
+                    id: GrantId { node: 1, seq: 4 },
+                    mode: X,
+                    ttl_ms: (local * 10) as u64,
+                    position: Position::ZERO,
+                },
+            },
+        });
+        let h = r.meta.locks().held(42).expect("held");
+        assert_eq!(h.id.seq, 4, "installed over the held one");
+        assert!(h.until.0 <= sent.0 + local, "{:?} vs {}", h.until, local);
+    }
+
+    /// Review round 3, S2: production code installs only through
+    /// `install_held_sent`, which checks the fence under the table lock.
+    #[test]
+    fn the_core_installs_grants_only_through_the_fenced_entry() {
+        let src = include_str!("locks.rs");
+        let code = src.rsplit_once("#[cfg(test)]").unwrap().0;
+        assert!(!code.contains(".install_held("), "use install_held_sent");
+        assert_eq!(code.matches(".install_held_sent(").count(), 2);
+        // And no other production file of the core installs plain.
+        for f in ["mod.rs", "delegate.rs"] {
+            if let Ok(src) =
+                std::fs::read_to_string(format!("{}/src/core/{f}", env!("CARGO_MANIFEST_DIR")))
+            {
+                let code = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+                assert!(!code.contains(".install_held("), "{f}");
+            }
+        }
+    }
+
+    /// Review round 3, S5: a release that is not exactly the grant (by
+    /// sender, inode and id) frees nothing.
+    #[test]
+    fn a_release_that_is_not_exactly_the_grant_frees_nothing() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        let cases = [
+            ("wrong sender", 3, ino, g2),
+            ("wrong inode", 2, ino + 1, g2),
+            (
+                "same minter, higher unknown seq",
+                2,
+                ino,
+                GrantId {
+                    node: g2.node,
+                    seq: g2.seq + 100,
+                },
+            ),
+        ];
+        for (what, from, i, grant) in cases {
+            h.advance(10);
+            let out = h.step(Event::Peer {
+                from,
+                msg: PeerMsg::LockReleased {
+                    ino: i,
+                    grant,
+                    position: constellation_meta::Position::ZERO,
+                },
+            });
+            assert!(h.meta.locks().get(g2).is_some(), "{what}: freed");
+            assert!(lock_replies(&out).is_empty(), "{what}: {out:?}");
+        }
+    }
+
+    /// Review round 3, S5: the two-contender case with the nodes' own
+    /// releases (nothing hand-fed): node 2's request timed out, the owner
+    /// recalls its grant for node 3, node 2's late answer is released by
+    /// node 2 itself, and node 3 is served by that release.
+    #[test]
+    fn two_contenders_are_served_in_turn_by_the_nodes_own_releases() {
+        let (mut owner, ino) = holder_with_file();
+        let mut n2 = requester();
+        let mut n3 = Harness::new(3);
+        n3.core.lease.cached_holder = Some(1);
+        n3.step(Event::Peers {
+            registry_complete: true,
+            links: (1..=4)
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: true,
+                    last_seen: None,
+                    rtt_ms: Some(1),
+                    since: None,
+                })
+                .collect(),
+            lapses: 0,
+        });
+        let to_owner = |owner: &mut Harness, from: NodeId, out: &[Action]| -> Vec<Action> {
+            let mut all = Vec::new();
+            for (dst, msg) in sends(out) {
+                if dst == 1 {
+                    all.extend(owner.step(Event::Peer {
+                        from,
+                        msg: msg.clone(),
+                    }));
+                }
+            }
+            all
+        };
+        // Node 2 asks; the owner grants; the reply is delayed past the
+        // node's request timeout, which re-sends (that copy is lost).
+        let out = lock_control_out(&mut n2, 50, ino, true);
+        let timeout = timer_of(&out, TimerKind::LockRequestTimeout);
+        let reply1 = to_owner(&mut owner, 2, &out);
+        let (_, req1, outcome) = lock_replies(&reply1).remove(0);
+        let (g2, _) = granted(&outcome);
+        n2.advance(450);
+        let out = n2.step(Event::Timer { id: timeout });
+        let _lost = if sends(&out)
+            .iter()
+            .any(|(_, m)| matches!(m, PeerMsg::LockRequest { .. }))
+        {
+            out
+        } else {
+            let retry = timer_of(&out, TimerKind::LockRetry);
+            n2.now = n2.core.timer_ms(retry).unwrap();
+            n2.step(Event::Timer { id: retry })
+        };
+        // Node 3 asks: parked; the owner recalls node 2's grant.
+        owner.advance(10);
+        let out = lock_control_out(&mut n3, 60, ino, true);
+        let out = to_owner(&mut owner, 3, &out);
+        let recall: Vec<_> = recalls(&out);
+        assert!(
+            recall
+                .iter()
+                .any(|(to, _, i, g)| *to == 2 && *i == ino && *g == g2),
+            "{out:?}"
+        );
+        let mut n2_out = Vec::new();
+        for (dst, msg) in sends(&out) {
+            if dst == 2 {
+                n2_out.extend(n2.step(Event::Peer {
+                    from: 1,
+                    msg: msg.clone(),
+                }));
+            }
+        }
+        // The late answer reaches node 2 after the recall.
+        let late = n2.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply { req: req1, outcome },
+        });
+        let released = releases_of(&late).len() + releases_of(&n2_out).len();
+        assert_eq!(released, 1, "{late:?} {n2_out:?}");
+        assert!(n2.meta.locks().held(ino).is_none());
+        // Node 2's own release serves node 3.
+        owner.advance(10);
+        let mut served = Vec::new();
+        for o in [&late, &n2_out] {
+            served.extend(to_owner(&mut owner, 2, o));
+        }
+        let [(3, OpId(_), LockOutcome::Granted { .. })] = lock_replies(&served).as_slice() else {
+            panic!("node 3 is served by node 2's own release: {served:?}")
+        };
+        let mut done = Vec::new();
+        for (dst, msg) in sends(&served) {
+            if dst == 3 {
+                done.extend(n3.step(Event::Peer {
+                    from: 1,
+                    msg: msg.clone(),
+                }));
+            }
+        }
+        assert!(n3.meta.locks().held(ino).is_some(), "{done:?}");
+    }
+
+    /// Negative controls: a late grant is never installed and never
+    /// released unless the owner recalled that very id first with nothing
+    /// installed from it here.
+    #[test]
+    fn a_late_grant_is_released_only_on_the_owners_recall_of_its_id() {
+        // No recall: dropped silently, as before.
+        let mut r = requester();
+        let old = timed_out_request(&mut r, 50, 42);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        assert!(r.meta.locks().held(42).is_none());
+        // A recall of another id: the answer is not that grant.
+        let mut r = requester();
+        let old = timed_out_request(&mut r, 50, 42);
+        recall_of(&mut r, 2);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        assert!(r.meta.locks().held(42).is_none());
+        // The recall came, then a push installed that same id: the late
+        // copy extends it, no release.
+        let mut r = requester();
+        let sent = r.honour();
+        let old = timed_out_request(&mut r, 50, 42);
+        recall_of(&mut r, 3);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(matches!(lock_answer(&out, 50), LockAnswer::Granted { .. }));
+        let before = r.core.stats.lock_late_replies_released;
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(3),
+            },
+        });
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        assert_eq!(r.core.stats.lock_late_replies_released, before);
+        // A newer id of the minter was installed meanwhile: an older late
+        // answer is neither installed nor released.
+        let mut r = requester();
+        let sent = r.honour();
+        let old = timed_out_request(&mut r, 50, 42);
+        recall_of(&mut r, 2);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockGranted {
+                ino: 42,
+                sent,
+                outcome: grant_msg(4),
+            },
+        });
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: old,
+                outcome: grant_msg(2),
+            },
+        });
+        assert!(releases_of(&out).is_empty(), "{out:?}");
+        assert_eq!(r.meta.locks().held(42).unwrap().id.seq, 4);
     }
 
     /// `Waiting` re-sends after `retry_ms`; a push with the echoed send

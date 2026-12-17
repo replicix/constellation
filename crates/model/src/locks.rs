@@ -310,6 +310,42 @@
 //! grace makes a fast takeover M8's floor argument. With every margin
 //! equal to the lease's `M`, all of it is `M > 2D`.
 //!
+//! # An unheld release (a refused late answer, released not installed)
+//!
+//! The model has no request ids and no replies in flight: a grant is
+//! installed at the requester or it is not, and a grant the requester
+//! never installs is, to the owner, a node that answers its recall with a
+//! `Released` while holding nothing (`Deliver(Recall)` at a node without a
+//! grant: the node answers at once). So the code's *unheld release* (a
+//! late answer refused with nothing held, released on the owner's recall
+//! of its id, `lock_late_reply`/`on_lock_recall`) is that existing
+//! action, and what it adds is a *requester-side* rule the owner's record
+//! relies on and the model cannot express, kept by the code and by its
+//! tests (`a_late_grant_is_released_only_on_the_owners_recall_of_its_id`
+//! and the sim's mutual-exclusion oracle):
+//!
+//! - a release made unheld is for an inode whose lineage here is clean
+//!   (no grant of any minter was installed, or the last ended in a clean
+//!   release; `lineage_clean`), so the owner's freeing of the record
+//!   cannot leave I/O under an older id of the same lineage in doubt;
+//! - after it, no id of that minter at or below it, and no request *sent*
+//!   before it (`unheld_floor`, `unheld_fence`, checked inside
+//!   `install_held_sent`), is installed on the inode, from any minter: a
+//!   reply or push of the old request may still be in flight when the
+//!   owner serves the next node. Both are kept for `2·lock_ttl + margin`
+//!   (every window such a message could open ends within `lock_ttl` of its
+//!   send; the grant's ttl is clamped to the local one at install), and
+//!   when the tables are full no release is made (fail closed);
+//! - the owner frees only on an exact (sender, inode, id) match
+//!   (`on_lock_released`); a release of a superseded id recalls the
+//!   newer one.
+//!
+//! The release answers the recall at once, which `lock_recall_here`
+//! warns can livelock two contenders; the unheld release is made once
+//! per late answer, and the next request of that node is a new request
+//! that is parked behind the contender it just served (the node-side test
+//! `two_contenders_are_served_in_turn_by_the_nodes_own_releases`).
+//!
 //! # Model action → code
 //!
 //! | Model | Code |

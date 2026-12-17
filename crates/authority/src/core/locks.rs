@@ -456,6 +456,13 @@ pub(crate) struct LockState {
     /// owner recalls. Bounded (`DONE_REQS_KEPT`). With the inode, when
     /// that RPC was sent: the reply's window counts from it.
     done_reqs: BTreeMap<OpId, (Ino, HonourMs)>,
+    /// Ids released unheld here (the last few): a duplicate recall of one
+    /// is answered with its release again.
+    unheld_released: std::collections::VecDeque<(Ino, GrantId)>,
+    /// Who recalled an id this node held nothing of (the last few): the
+    /// release of a refused late answer is owed to them.
+    /// (Oldest first, with when, `lock_unheld_keep_ms`.)
+    recallers: std::collections::VecDeque<(Ino, GrantId, NodeId, i64)>,
     /// ADR-89: requests answered (a copy delivered twice is served twice:
     /// its later answer is installed late too), kept apart from `done_reqs`
     /// so that a busy node's answers do not evict the given-up requests.
@@ -923,8 +930,42 @@ impl Core {
         }
     }
 
+    /// Tests: forget an op, so that one created later is the only one
+    /// a push can take.
+    #[cfg(test)]
+    pub(crate) fn test_forget_lock_op(&mut self, op: OpId) {
+        self.lk.ops.remove(&op);
+    }
+
     pub(crate) fn lock_ttl_ms(&self) -> i64 {
         self.cfg.lock_ttl_ms as i64
+    }
+
+    /// Review MUST-1/SHOULD: an unheld release is made only when nothing
+    /// waits on the inode's release and the grant's wire ttl is within the
+    /// local one the retention is sized by.
+    fn lock_unheld_ok(&self, ino: Ino, ttl_ms: Option<u64>) -> bool {
+        !self.lk.release_waiting.contains_key(&ino)
+            && ttl_ms.is_none_or(|t| t as i64 <= self.lock_ttl_ms())
+    }
+
+    fn lock_note_unheld_released(&mut self, ino: Ino, id: GrantId) {
+        if !self.lk.unheld_released.contains(&(ino, id)) {
+            if self.lk.unheld_released.len() >= 64 {
+                self.lk.unheld_released.pop_front();
+            }
+            self.lk.unheld_released.push_back((ino, id));
+        }
+    }
+
+    /// How long a release of an id never installed here is remembered
+    /// (`LockTables::note_late_unheld`): every window a reply carrying an
+    /// older id could still open ends within a lock TTL of its send, which
+    /// is before the release; twice that, and the margin, is generous.
+    /// (Wire ttls above the local one are never released for, see
+    /// `lock_unheld_ok`.)
+    fn lock_unheld_keep_ms(&self) -> i64 {
+        2 * self.lock_ttl_ms() + self.lock_margin_ms()
     }
 
     pub(crate) fn lock_margin_ms(&self) -> i64 {
@@ -5087,10 +5128,51 @@ impl Core {
         // in place by a takeover's successor keeps the owner it was
         // granted by, model test seed 6375.)
         if cur.is_none_or(|cur| cur.id.node != id.node || cur.id.seq > id.seq) {
+            // The owner recorded this grant for this node: it recalls it
+            // and waits for a release that would never come (outwaited,
+            // `ttl + margin`, then its barrier). This node never honoured
+            // the id and never will: when the owner's recall of this very
+            // id came first it is released now (`note_late_unheld`; a
+            // recall that comes after is answered the same way, in
+            // `on_lock_recall`). Never an install, and never for an id
+            // that was installed here.
+            if cur.is_none()
+                && self.lock_unheld_ok(ino, Some(ttl_ms))
+                && replica
+                    .locks()
+                    .note_late_unheld(ino, id, now.honour, self.lock_unheld_keep_ms())
+            {
+                self.stats.lock_late_replies_released += 1;
+                self.lock_note_unheld_released(ino, id);
+                // To whoever recalled it (a failover may have moved the
+                // owner since the answer's sender minted it).
+                let to = self
+                    .lk
+                    .recallers
+                    .iter()
+                    .position(|r| (r.0, r.1) == (ino, id))
+                    .and_then(|at| self.lk.recallers.remove(at))
+                    .map_or(from, |r| r.2);
+                out.push(Action::Send {
+                    to,
+                    msg: PeerMsg::LockReleased {
+                        ino,
+                        grant: id,
+                        position: Position::ZERO,
+                    },
+                });
+            }
+            return;
+        }
+        // A request sent before an unheld release on this inode is never
+        // installed, whoever minted the answer.
+        if replica.locks().unheld_fenced(ino, sent) {
             return;
         }
         let margin = self.lock_margin_ms();
-        let ttl = ttl_ms as i64;
+        // Never longer than the local ttl, whatever the wire says: the
+        // retention of the unheld guards is sized by it (review round 3, S3).
+        let ttl = (ttl_ms as i64).min(self.lock_ttl_ms());
         // The window counts from the RPC's send, as every grant's does
         // (`lock_op_outcome`), not from the reply's arrival: one handled
         // late (a stalled step, a reply slow in transit) was honoured
@@ -5143,7 +5225,7 @@ impl Core {
             relaunders: 0,
         };
         if matches!(
-            replica.locks().install_held(ino, held),
+            replica.locks().install_held_sent(ino, held, sent),
             Installed::Ok { .. }
         ) {
             self.stats.lock_late_replies_installed += 1;
@@ -5198,6 +5280,9 @@ impl Core {
             }
             return;
         }
+        // (A push echoing a request sent before an unheld release on the
+        // inode is refused by `install_held_sent` in `lock_op_outcome`,
+        // which asks again; `o.sent_at` is lowered to the echo below.)
         // The op is matched by inode and owner; the window counts from
         // the echoed send (this clock, the request the push answers) or
         // the op's current send, whichever is earlier — a push queued
@@ -5453,7 +5538,7 @@ impl Core {
                 ttl_ms,
                 position,
             } => {
-                let ttl = ttl_ms as i64;
+                let ttl = (ttl_ms as i64).min(self.cfg.lock_ttl_ms as i64);
                 if o.sent_at.0 + ttl - margin <= now.honour.0 + margin / 4 {
                     // Lapsed on arrival (a request held longer than the
                     // window), or all but: ask again rather than install
@@ -5490,12 +5575,13 @@ impl Core {
                     relaunders: 0,
                 };
                 let ino = o.ino;
+                let sent_at = o.sent_at;
                 let waited = now.wait.since(o.created).max(0) as u64;
                 // (An answer older than the grant installed here from the
                 // same minter, two answers of this op's requests reordered,
                 // is refused by `install_held`'s newest-id check: the op asks
                 // again. ADR-89.)
-                let recalled = match replica.locks().install_held(ino, held) {
+                let recalled = match replica.locks().install_held_sent(ino, held, sent_at) {
                     Installed::Ok { recalled } => recalled,
                     Installed::Released => {
                         // This node released that id already (the reply
@@ -6598,28 +6684,9 @@ impl Core {
             to: from,
             msg: PeerMsg::LockRecalled { req },
         });
-        // A newer id of the grant this node released last on the inode,
-        // with nothing held or installed there since and no op here
-        // waiting on it: the id that superseded the released one at the
-        // owner (`on_lock_released`). Nothing ran under it here, so it
-        // is released now rather than outwaited — and tombstoned: a push
-        // of it may still be in flight, and a push installs for any
-        // later op on the inode (sim `locks-failover` seed 5297: the
-        // recall overtook the push, a new op took the late push, two
-        // exclusive holders); refused, that op asks again. A grant this
-        // node held and lost (lapsed) is not: what ran under it may still
-        // be in flight, and its owner waits that out. With an op waiting, the
-        // grant may be its answer, in flight: the reply installs it
-        // recalled, as below.
-        if replica.locks().held(ino).is_none()
-            && replica
-                .locks()
-                .released_last(ino)
-                .is_some_and(|r| r.node == grant.node && r.seq < grant.seq)
-            && !self.lk.ops.values().any(|o| o.ino == ino)
-        {
-            self.stats.lock_recalls_unheld_released += 1;
-            replica.locks().tombstone_unheld(grant);
+        // The same recall again (the release was lost, or this recall is a
+        // duplicate): a grant released unheld here is released again.
+        if replica.locks().held(ino).is_none() && self.lk.unheld_released.contains(&(ino, grant)) {
             out.push(Action::Send {
                 to: from,
                 msg: PeerMsg::LockReleased {
@@ -6629,6 +6696,76 @@ impl Core {
                 },
             });
             return;
+        }
+        // A late answer carrying this very id was refused here, nothing
+        // of it was ever installed: release it at once (`lock_late_reply`).
+        if replica.locks().held(ino).is_none()
+            && self.lock_unheld_ok(ino, None)
+            && replica
+                .locks()
+                .take_late_unheld(ino, grant, now.honour, self.lock_unheld_keep_ms())
+        {
+            self.stats.lock_late_replies_released += 1;
+            self.lock_note_unheld_released(ino, grant);
+            out.push(Action::Send {
+                to: from,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant,
+                    position: Position::ZERO,
+                },
+            });
+            return;
+        }
+        // A newer id of the grant this node released last on the inode,
+        // with nothing held or installed there since and no op here
+        // waiting on it: the id that superseded the released one at the
+        // owner (`on_lock_released`). Nothing ran under it here, so it
+        // is released now rather than outwaited, and recorded like any
+        // unheld release (`release_unheld_now`): its older ids and the
+        // requests sent so far are refused from now on. A grant this
+        // node held and lost (lapsed) is not: what ran under it may still
+        // be in flight, and its owner waits that out. With an op waiting,
+        // the grant may be its answer, in flight: the reply installs it
+        // recalled, as below.
+        if replica.locks().held(ino).is_none()
+            && replica
+                .locks()
+                .released_last(ino)
+                .is_some_and(|r| r.node == grant.node && r.seq < grant.seq)
+            && !self.lk.ops.values().any(|o| o.ino == ino)
+            && self.lock_unheld_ok(ino, None)
+            && replica.locks().release_unheld_now(
+                ino,
+                grant,
+                now.honour,
+                self.lock_unheld_keep_ms(),
+            )
+        {
+            self.stats.lock_recalls_unheld_released += 1;
+            self.lock_note_unheld_released(ino, grant);
+            out.push(Action::Send {
+                to: from,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant,
+                    position: Position::ZERO,
+                },
+            });
+            return;
+        }
+        // Whoever recalled an id this node holds nothing of is who a later
+        // release (of a late answer carrying it) is owed to: the answer's
+        // sender may be an owner since replaced by a failover. Not for a
+        // held grant, whose release goes through the usual path.
+        if replica.locks().held(ino).is_none() {
+            let (keep, at) = (self.lock_unheld_keep_ms(), now.honour.0);
+            let rs = &mut self.lk.recallers;
+            rs.retain(|r| (r.0, r.1) != (ino, grant) && at.saturating_sub(r.3) < keep);
+            if rs.len() >= 64 {
+                rs.pop_front();
+            }
+            rs.push_back((ino, grant, from, at));
         }
         self.lock_recall_here(now, ino, grant, replica, out);
     }

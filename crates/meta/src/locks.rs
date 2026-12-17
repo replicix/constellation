@@ -1094,6 +1094,13 @@ pub struct LockStats {
     /// or past `lock_owner_wait_max_ms` with no answer (gave up). The
     /// longest park (ms, wait clock), and the ops that waited for one.
     pub lapse_parks: u64,
+    /// Unheld releases not made (the late grant is outwaited by its
+    /// owner as before), by why: the inode's lineage here is not clean
+    /// (`lineage_clean`), the minter's `newest` entries were evicted
+    /// (`maybe_evicted`, also on installs), the floor/fence tables are full.
+    pub unheld_refused_lineage: u64,
+    pub unheld_refused_evicted: u64,
+    pub unheld_refused_full: u64,
     pub lapse_parks_resumed: u64,
     pub lapse_parks_refused: u64,
     pub lapse_park_gave_up: u64,
@@ -1144,6 +1151,27 @@ struct Inner {
     held: BTreeMap<u64, HeldGrant>,
     local: BTreeMap<u64, Vec<LocalLock>>,
     pending_recalls: BTreeMap<u64, Vec<GrantId>>,
+    /// Ids of late answers refused here (nothing held, never installed),
+    /// the last few: the owner's recall of one that comes after is
+    /// answered with a release (`take_late_unheld`).
+    late_unheld: std::collections::VecDeque<(u64, GrantId, i64)>,
+    /// Per minter: the newest sequence among the `newest` entries evicted
+    /// (a minter's sequence is one monotonic counter across inodes, and
+    /// across restarts and failovers of its owner; a floor above a fresh
+    /// owner's ids would refuse every install on an inode without an
+    /// entry, which `evict_newest` therefore never raises past a seen id)
+    /// (fail closed: an id at or below it with no entry may have been
+    /// installed, and is refused; `never_installed` says so).
+    newest_evicted: BTreeMap<u64, u64>,
+    /// Per inode: the honour reading of the last unheld release (and when
+    /// it was made). A reply or push whose request was sent at or before it
+    /// is refused, whoever minted it (`unheld_fenced`).
+    unheld_fence: BTreeMap<u64, (i64, i64)>,
+    /// Per `(inode, minting owner)`: the newest id released unheld and
+    /// when (honour clock). An id at or below it is never installed until
+    /// the entry is pruned, once any reply carrying it is long over
+    /// (`release_unheld`).
+    unheld_floor: BTreeMap<(u64, u64), (u64, i64)>,
     /// Ids this node released or dropped (the last few hundred): a
     /// reply that crosses the release is refused.
     released: std::collections::VecDeque<GrantId>,
@@ -1494,6 +1522,12 @@ struct KqEntry {
 }
 
 const RELEASED_KEPT: usize = 512;
+/// Stashed refused late answers (a lost entry only loses the early release:
+/// the owner outwaits as before).
+const LATE_UNHELD_KEPT: usize = 64;
+/// Floors of ids released unheld, kept until their window is over; when
+/// full, no further unheld release is made (fail closed, never evicted).
+const UNHELD_FLOOR_KEPT: usize = 1024;
 
 /// Past this many ended grants the oldest go (an end forgotten early only
 /// leaves the token's window check, which a release cannot beat: the
@@ -1587,6 +1621,28 @@ impl Inner {
             }
         }
         out
+    }
+
+    /// Keep `newest` to `NEWEST_KEPT`: an evicted entry raises its minter's
+    /// floor (`newest_evicted`), so what it vouched for is refused, not
+    /// forgotten.
+    fn evict_newest(&mut self) {
+        while self.newest.len() > NEWEST_KEPT {
+            if let Some(((_, node), seq)) = self.newest.pop_first() {
+                let e = self.newest_evicted.entry(node).or_insert(0);
+                *e = (*e).max(seq);
+            }
+        }
+    }
+
+    /// `id` has no `newest` entry on `ino` and is at or below its minter's
+    /// evicted floor: it may have been installed here, and is treated so.
+    fn maybe_evicted(&self, ino: u64, id: GrantId) -> bool {
+        !self.newest.contains_key(&(ino, id.node))
+            && self
+                .newest_evicted
+                .get(&id.node)
+                .is_some_and(|s| *s >= id.seq)
     }
 
     fn tombstone(&mut self, id: GrantId) {
@@ -4740,9 +4796,47 @@ impl LockTables {
     /// owner re-affirmed it) merges — the mode never weakens under local
     /// locks, the recalled flag stays; an id this node already released
     /// is refused.
-    pub fn install_held(&self, ino: u64, mut held: HeldGrant) -> Installed {
+    ///
+    /// Without a send time, so no fence: for tables built by tests. (Not
+    /// compiler-enforced against production, whose crates enable
+    /// `test-util` for other seams; production installs through
+    /// `install_held_sent`, which takes the send time by value.)
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn install_held(&self, ino: u64, held: HeldGrant) -> Installed {
+        self.install_held_inner(ino, held, None)
+    }
+
+    /// `install_held` for a grant that answers a request sent at `sent`
+    /// (this node's clock): refused, under the table's own lock, when an
+    /// unheld release on the inode (`unheld_fence`) came after that send
+    /// (review round 3, S2: every production caller passes `Some`; `None`
+    /// is for tables built by tests).
+    pub fn install_held_sent(&self, ino: u64, held: HeldGrant, sent: HonourMs) -> Installed {
+        self.install_held_inner(ino, held, Some(sent))
+    }
+
+    fn install_held_inner(
+        &self,
+        ino: u64,
+        mut held: HeldGrant,
+        sent: Option<HonourMs>,
+    ) -> Installed {
         let mut g = self.lock();
         if g.released.contains(&held.id) {
+            return Installed::Released;
+        }
+        if sent.is_some_and(|s| g.unheld_fence.get(&ino).is_some_and(|(f, _)| s.0 <= *f)) {
+            return Installed::Released;
+        }
+        // A grant held of the same minter with a higher sequence is newer
+        // than this one, whether or not `newest` still remembers it (its
+        // entry may have been evicted); review round 3, S4. (Eviction
+        // costs availability only: the minter's floor, and `lineage_clean`
+        // falling back on `released_last`.)
+        if g.held
+            .get(&ino)
+            .is_some_and(|o| o.id.node == held.id.node && o.id.seq > held.id.seq)
+        {
             return Installed::Released;
         }
         let key = (ino, held.id.node);
@@ -4750,10 +4844,22 @@ impl LockTables {
             g.tombstone(held.id);
             return Installed::Released;
         }
-        g.newest.insert(key, held.id.seq);
-        while g.newest.len() > NEWEST_KEPT {
-            g.newest.pop_first();
+        // Refused by the unheld guards: not tombstoned, which would only
+        // churn the ring that vouches for cleanly released ids.
+        if !g.held.contains_key(&ino) && g.maybe_evicted(ino, held.id) {
+            g.stats.unheld_refused_evicted += 1;
+            return Installed::Released;
         }
+        if g.unheld_floor
+            .get(&key)
+            .is_some_and(|(seq, _)| *seq >= held.id.seq)
+        {
+            return Installed::Released;
+        }
+        g.newest.insert(key, held.id.seq);
+        g.evict_newest();
+        g.late_unheld
+            .retain(|(i, id, _)| !(*i == ino && *id == held.id));
         g.released_last.remove(&ino);
         if g.pending_recalls
             .remove(&ino)
@@ -5029,11 +5135,183 @@ impl LockTables {
         self.lock().released_last.get(&ino).copied()
     }
 
-    /// This node answered the recall of `id`, which it does not hold, with
-    /// a release: refuse it from now on. A push of it may still be in
-    /// flight, and a push installs for any later op on the inode.
-    pub fn tombstone_unheld(&self, id: GrantId) {
-        self.lock().tombstone(id);
+    /// Review MUST-1: whether nothing of `ino` could have run here under
+    /// a grant of any minter, or only under ones that ended in a clean
+    /// release (their flush done, nothing in doubt): the only inodes whose
+    /// owner's record an unheld release may free. A grant held and lost
+    /// leaves `newest` entries and no `released_last`; once any `newest`
+    /// entry has been evicted (`newest_evicted`), absence proves nothing,
+    /// and only `released_last` does. A tainted inode is never one.
+    fn lineage_clean(g: &Inner, ino: u64) -> bool {
+        if g.taint.contains(&ino) {
+            return false;
+        }
+        g.released_last.contains_key(&ino)
+            || (g.newest_evicted.is_empty()
+                && g.newest.range((ino, 0)..=(ino, u64::MAX)).next().is_none())
+    }
+
+    /// Whether `id` is an id this node never installed or released on
+    /// `ino`, and no newer id of its minter was installed (nothing is held
+    /// there, it is not tombstoned): the only kind a late answer's release
+    /// is sent for. A grant that was held here, lapsed or lost is never one
+    /// (`newest` keeps it): its owner waits out what ran under it.
+    fn never_installed(g: &mut Inner, ino: u64, id: GrantId) -> bool {
+        if !Self::lineage_clean(g, ino) {
+            g.stats.unheld_refused_lineage += 1;
+            return false;
+        }
+        if !g.held.contains_key(&ino) && !g.released.contains(&id) && g.maybe_evicted(ino, id) {
+            g.stats.unheld_refused_evicted += 1;
+            return false;
+        }
+        !g.held.contains_key(&ino)
+            && !g.released.contains(&id)
+            && !g
+                .newest
+                .get(&(ino, id.node))
+                .is_some_and(|seq| *seq >= id.seq)
+    }
+
+    /// Room to record a release of `id` unheld: entries whose window is
+    /// over (`keep_ms` since their release, past any reply's validity) are
+    /// pruned; if the table is still full and has no entry for this key
+    /// there is none, and the caller does not release (the owner outwaits,
+    /// as it always did). Entries are never evicted while they may matter.
+    fn unheld_room(g: &mut Inner, ino: u64, id: GrantId, now: i64, keep_ms: i64) -> bool {
+        g.unheld_floor
+            .retain(|_, (_, at)| now.saturating_sub(*at) < keep_ms);
+        g.unheld_fence
+            .retain(|_, (_, at)| now.saturating_sub(*at) < keep_ms);
+        g.late_unheld
+            .retain(|(_, _, at)| now.saturating_sub(*at) < keep_ms);
+        (g.unheld_floor.len() < UNHELD_FLOOR_KEPT || g.unheld_floor.contains_key(&(ino, id.node)))
+            && (g.unheld_fence.len() < UNHELD_FLOOR_KEPT || g.unheld_fence.contains_key(&ino))
+    }
+
+    /// `id` is released unheld: tombstoned, and no older id of its minter
+    /// on `ino` is installed here from now on (`unheld_floor`), as if it had
+    /// been held and released. The owner's record continued an older id
+    /// into this one, and a reply carrying the older id may still be on its
+    /// way to a live request: installed, it would be honoured beside the
+    /// grant the owner hands out once this release frees the record (two
+    /// holders; sim `locks-core-stall-delegated` seed 232313).
+    ///
+    /// The floor and fence entries are pruned by age only when a release
+    /// makes room (`unheld_room`), not on the checks: an expired one still
+    /// refuses an old send or id, which is harmless (sends only age, ids
+    /// only grow) and bounded by `UNHELD_FLOOR_KEPT` (review N-3).
+    fn release_unheld(g: &mut Inner, ino: u64, id: GrantId, now: i64) {
+        g.tombstone(id);
+        let e = g
+            .unheld_floor
+            .entry((ino, id.node))
+            .or_insert((id.seq, now));
+        if e.0 < id.seq {
+            e.0 = id.seq;
+        }
+        e.1 = now;
+        let f = g.unheld_fence.entry(ino).or_insert((now, now));
+        f.0 = f.0.max(now);
+        f.1 = now;
+    }
+
+    /// Whether a request sent at `sent` (honour clock) on `ino` is fenced
+    /// off by an unheld release: its answer, or a push echoing it, is not
+    /// installed (the op asks again), whoever minted the grant. A grant
+    /// continued across owners may still be on its way under another
+    /// minter's id (`locks-core-stall-delegated` seed 232313's family).
+    pub fn unheld_fenced(&self, ino: u64, sent: HonourMs) -> bool {
+        self.lock()
+            .unheld_fence
+            .get(&ino)
+            .is_some_and(|(f, _)| sent.0 <= *f)
+    }
+
+    /// The owner recalled `id` and this node holds nothing of it and
+    /// released it before (the recall of a grant that was never installed
+    /// here, no late answer needed): like a release of an unheld id,
+    /// recorded for the guards. `false` (no room, held, or installed
+    /// here): the caller does not release.
+    pub fn release_unheld_now(&self, ino: u64, id: GrantId, now: HonourMs, keep_ms: i64) -> bool {
+        let mut g = self.lock();
+        if !Self::unheld_room(&mut g, ino, id, now.0, keep_ms) {
+            g.stats.unheld_refused_full += 1;
+            return false;
+        }
+        if g.held.contains_key(&ino) {
+            return false;
+        }
+        if !Self::lineage_clean(&g, ino) {
+            g.stats.unheld_refused_lineage += 1;
+            return false;
+        }
+        Self::release_unheld(&mut g, ino, id, now.0);
+        true
+    }
+
+    /// A late answer carrying `id` was refused here and nothing is held on
+    /// `ino`. If the owner's recall of that very id came first
+    /// (`note_pending_recall`), the owner records the grant for this node
+    /// and waits for its release: the id is consumed and tombstoned and
+    /// `true` returned, the caller releases it (this node never honoured
+    /// it and never will). Otherwise the id is remembered, for a recall
+    /// that comes after (`take_late_unheld`); `false`. Nothing is installed.
+    pub fn note_late_unheld(&self, ino: u64, id: GrantId, now: HonourMs, keep_ms: i64) -> bool {
+        let mut g = self.lock();
+        if !Self::never_installed(&mut g, ino, id) {
+            return false;
+        }
+        let room = Self::unheld_room(&mut g, ino, id, now.0, keep_ms);
+        if !room {
+            g.stats.unheld_refused_full += 1;
+        }
+        let recalled = match g.pending_recalls.get_mut(&ino).filter(|_| room) {
+            Some(ids) => match ids.iter().position(|i| *i == id) {
+                Some(at) => {
+                    ids.remove(at);
+                    if ids.is_empty() {
+                        g.pending_recalls.remove(&ino);
+                    }
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if recalled {
+            Self::release_unheld(&mut g, ino, id, now.0);
+            return true;
+        }
+        if !g.late_unheld.iter().any(|e| (e.0, e.1) == (ino, id)) {
+            if g.late_unheld.len() >= LATE_UNHELD_KEPT {
+                g.late_unheld.pop_front();
+            }
+            g.late_unheld.push_back((ino, id, now.0));
+        }
+        false
+    }
+
+    /// The owner recalled `id` on `ino`, which this node holds nothing of:
+    /// whether a late answer carrying that very id was refused here and
+    /// the id was never installed (`note_late_unheld`). Then it is
+    /// tombstoned (a copy or a push of it is refused from now on) and the
+    /// caller answers the recall with a release.
+    pub fn take_late_unheld(&self, ino: u64, id: GrantId, now: HonourMs, keep_ms: i64) -> bool {
+        let mut g = self.lock();
+        if !Self::unheld_room(&mut g, ino, id, now.0, keep_ms) {
+            g.stats.unheld_refused_full += 1;
+            return false;
+        }
+        let Some(at) = g.late_unheld.iter().position(|e| (e.0, e.1) == (ino, id)) else {
+            return false;
+        };
+        g.late_unheld.remove(at);
+        if !Self::never_installed(&mut g, ino, id) {
+            return false;
+        }
+        Self::release_unheld(&mut g, ino, id, now.0);
+        true
     }
 
     /// The sequencer recalled `id` on `ino`: `Some(busy)` when this node
@@ -7300,8 +7578,10 @@ mod tests {
         assert!(t.lock().lineages.len() <= 2, "ended grants' lineages kept");
         // The grant ends: its lineage goes with the next renaming.
         assert!(t.drop_held(7, cur));
-        t.install_held(8, mk(3, i64::MAX));
-        t.install_held(8, mk(4, i64::MAX));
+        // (Ids above every one evicted from `newest` above: below them an
+        // install on an inode without an entry is refused, fail closed.)
+        t.install_held(8, mk(1 << 40, i64::MAX));
+        t.install_held(8, mk((1 << 40) + 1, i64::MAX));
         assert!(!t.lock().lineages.contains_key(&7));
         let _ = now;
     }
@@ -7746,6 +8026,341 @@ mod tests {
             t.fenced_owners(Now::same(5)).first().map(|f| f.pid),
             Some(40)
         );
+    }
+
+    /// `id` installed on `ino` and released cleanly (flush done).
+    fn clean_release(t: &LockTables, ino: u64, id: GrantId) {
+        t.note_pending_recall(ino, id);
+        t.install_held(
+            ino,
+            HeldGrant {
+                id,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        assert!(t.abandon_first_use(ino, Now::same(50)));
+        assert!(t.begin_release(ino).is_some());
+        assert_eq!(t.end_release_laundered(ino, id), EndHeld::Ended);
+    }
+
+    const NOW: HonourMs = HonourMs(1_000);
+    const KEEP: i64 = 5_000;
+
+    /// The floors of unheld releases are never evicted while they may
+    /// matter: past the bound no further release is made (the owner
+    /// outwaits as before), the floors held keep refusing older ids, and
+    /// they are pruned once their window is over.
+    #[test]
+    fn unheld_release_floors_fail_closed_at_the_bound() {
+        let t = LockTables::default();
+        let id = |ino: u64, seq: u64| GrantId {
+            node: 1,
+            seq: 1_000 * (ino + 1) + seq,
+        };
+        for ino in 0..UNHELD_FLOOR_KEPT as u64 {
+            t.note_pending_recall(ino, id(ino, 5));
+            assert!(t.note_late_unheld(ino, id(ino, 5), NOW, KEEP), "ino {ino}");
+        }
+        // Full: one more is not released, nor taken, and its recall stays
+        // pending (nothing lost, nothing installed).
+        let extra = UNHELD_FLOOR_KEPT as u64;
+        t.note_pending_recall(extra, id(extra, 5));
+        assert!(!t.note_late_unheld(extra, id(extra, 5), NOW, KEEP));
+        assert!(!t.take_late_unheld(extra, id(extra, 5), NOW, KEEP));
+        assert!(!t.release_unheld_now(extra, id(extra, 5), NOW, KEEP));
+        // Every floor held still refuses an older id (none was evicted),
+        // far more than RELEASED_KEPT tombstones later; and the fence
+        // refuses requests sent before the release, any minter's.
+        for ino in 0..UNHELD_FLOOR_KEPT as u64 {
+            assert_eq!(
+                t.install_held(
+                    ino,
+                    HeldGrant {
+                        id: id(ino, 4),
+                        ..held(LockMode::Shared, 10_000)
+                    }
+                ),
+                Installed::Released,
+                "ino {ino}"
+            );
+            assert!(t.unheld_fenced(ino, NOW) && !t.unheld_fenced(ino, HonourMs(NOW.0 + 1)));
+        }
+        // Past their window they are pruned and there is room again.
+        let later = HonourMs(NOW.0 + KEEP);
+        assert!(t.note_late_unheld(extra, id(extra, 5), later, KEEP));
+        assert!(!t.unheld_fenced(0, NOW), "pruned with its window");
+    }
+
+    /// Review M1: the older-id guard is not lost to `newest`'s eviction
+    /// (it evicts by smallest key): past 4096 pairs, an unheld release on
+    /// the lowest inode still refuses its older ids, and an id whose entry
+    /// was evicted counts as maybe installed.
+    #[test]
+    fn the_older_id_guard_survives_the_newest_maps_eviction() {
+        let t = LockTables::default();
+        let id = |seq| GrantId { node: 1, seq };
+        for ino in 1000..1000 + NEWEST_KEPT as u64 + 8 {
+            t.install_held(
+                ino,
+                HeldGrant {
+                    id: id(100 + ino - 1000),
+                    ..held(LockMode::Shared, 10_000)
+                },
+            );
+            assert!(t.drop_held(ino, id(100 + ino - 1000)));
+        }
+        // Ino 3 held id 5 once and released it cleanly (the only kind of
+        // inode an unheld release is made on once `newest` has evicted).
+        clean_release(&t, 3, id(9_000));
+        // Ino 3 (lower than every entry) released unheld: id 4, then the
+        // older id 3's reply to a live request: refused.
+        t.note_pending_recall(3, id(10_000));
+        assert!(t.note_late_unheld(3, id(10_000), NOW, KEEP));
+        assert_eq!(
+            t.install_held(
+                3,
+                HeldGrant {
+                    id: id(9_999),
+                    ..held(LockMode::Shared, 10_000)
+                }
+            ),
+            Installed::Released
+        );
+        // An id installed and lost on an inode whose entry was evicted
+        // is maybe installed: never released unheld.
+        t.note_pending_recall(1000, id(100));
+        assert!(!t.note_late_unheld(1000, id(100), NOW, KEEP));
+        // The released id itself, far past RELEASED_KEPT tombstones.
+        for k in 0..RELEASED_KEPT as u64 + 8 {
+            t.lock().tombstone(GrantId { node: 9, seq: k });
+        }
+        assert_eq!(
+            t.install_held(
+                3,
+                HeldGrant {
+                    id: id(10_000),
+                    ..held(LockMode::Shared, 10_000)
+                }
+            ),
+            Installed::Released
+        );
+    }
+
+    /// Review round 3, S4: a held grant is never replaced by an older id
+    /// of the same minter, even when `newest` has evicted its entry.
+    #[test]
+    fn a_held_grant_is_not_replaced_by_an_older_id_of_its_minter() {
+        let t = LockTables::default();
+        let id = |seq| GrantId { node: 1, seq };
+        t.install_held(
+            3,
+            HeldGrant {
+                id: id(5),
+                ..held(LockMode::Shared, 10_000)
+            },
+        );
+        for ino in 1000..1000 + NEWEST_KEPT as u64 + 8 {
+            t.install_held(
+                ino,
+                HeldGrant {
+                    id: id(100 + ino),
+                    ..held(LockMode::Shared, 10_000)
+                },
+            );
+        }
+        assert_eq!(
+            t.install_held(
+                3,
+                HeldGrant {
+                    id: id(4),
+                    ..held(LockMode::Shared, 10_000)
+                }
+            ),
+            Installed::Released
+        );
+        assert_eq!(t.held(3).map(|h| h.id), Some(id(5)));
+    }
+
+    /// Review round 3, S2: a send before the inode's fence is refused
+    /// inside the install; after it, taken.
+    #[test]
+    fn install_held_sent_refuses_a_send_before_the_fence() {
+        let t = LockTables::default();
+        let id = |seq| GrantId { node: 1, seq };
+        assert!(t.release_unheld_now(7, id(2), HonourMs(1_000), KEEP));
+        for (sent, ok) in [(900, false), (1_000, false), (1_001, true)] {
+            let r = t.install_held_sent(
+                7,
+                HeldGrant {
+                    id: id(10 + sent as u64),
+                    ..held(LockMode::Shared, 10_000)
+                },
+                HonourMs(sent),
+            );
+            assert_eq!(matches!(r, Installed::Ok { .. }), ok, "{sent}: {r:?}");
+        }
+    }
+
+    /// Review MUST-1: an unheld release is made only on an inode that
+    /// never had a grant installed here (provable only while `newest` has
+    /// evicted nothing) or whose last one ended in a clean release; a grant
+    /// held and lost, a newer id continuing it (any minter) and a tainted
+    /// inode are never released.
+    #[test]
+    fn an_unheld_release_needs_a_clean_lineage_on_the_inode() {
+        let t = LockTables::default();
+        let id = |node, seq| GrantId { node, seq };
+        // Never installed, nothing evicted: released.
+        t.note_pending_recall(1, id(1, 4));
+        assert!(t.note_late_unheld(1, id(1, 4), NOW, KEEP));
+        // Held and lost: neither the same minter's newer id nor another's.
+        t.install_held(
+            2,
+            HeldGrant {
+                id: id(1, 3),
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        assert!(t.drop_held(2, id(1, 3)));
+        for newer in [id(1, 4), id(2, 4)] {
+            t.note_pending_recall(2, newer);
+            assert!(!t.note_late_unheld(2, newer, NOW, KEEP), "{newer:?}");
+            assert!(!t.release_unheld_now(2, newer, NOW, KEEP));
+        }
+        // Released cleanly: released.
+        clean_release(&t, 3, id(1, 6));
+        t.note_pending_recall(3, id(2, 7));
+        assert!(t.note_late_unheld(3, id(2, 7), NOW, KEEP));
+    }
+
+    /// Review S2/S5: stashes past `LATE_UNHELD_KEPT` lose only the early
+    /// release; an install clears its stash entry; entries expire.
+    #[test]
+    fn stashed_late_answers_are_bounded_cleared_and_expire() {
+        let t = LockTables::default();
+        let id = |seq| GrantId { node: 1, seq };
+        for k in 0..LATE_UNHELD_KEPT as u64 + 1 {
+            assert!(!t.note_late_unheld(k, id(100 + k), NOW, KEEP));
+        }
+        assert!(
+            !t.take_late_unheld(0, id(100), NOW, KEEP),
+            "evicted: no release"
+        );
+        assert!(t.take_late_unheld(1, id(101), NOW, KEEP));
+        // Installed meanwhile: not released.
+        assert!(!t.note_late_unheld(500, id(300), NOW, KEEP));
+        t.install_held(
+            500,
+            HeldGrant {
+                id: id(300),
+                ..held(LockMode::Shared, 10_000)
+            },
+        );
+        assert!(t.drop_held(500, id(300)));
+        assert!(!t.take_late_unheld(500, id(300), NOW, KEEP));
+        // Expired.
+        assert!(!t.note_late_unheld(501, id(400), NOW, KEEP));
+        assert!(!t.take_late_unheld(501, id(400), HonourMs(NOW.0 + KEEP), KEEP));
+    }
+
+    /// A refused late answer's id is released (`note_late_unheld` with the
+    /// recall first, `take_late_unheld` with the recall after) only when
+    /// nothing was ever installed from it here: a grant that was held and
+    /// lost (its owner waits out what ran under it), one held now, a
+    /// released one and an older id than one seen are never taken.
+    #[test]
+    fn a_late_answers_id_is_released_only_if_never_installed() {
+        let t = LockTables::default();
+        let id = GrantId { node: 1, seq: 3 };
+        // The recall came first: taken once, then tombstoned.
+        t.note_pending_recall(7, id);
+        assert!(t.note_late_unheld(7, id, NOW, KEEP));
+        assert!(!t.take_late_unheld(7, id, NOW, KEEP), "nothing stashed");
+        t.note_pending_recall(7, id);
+        assert!(!t.note_late_unheld(7, id, NOW, KEEP), "a released id");
+        assert_eq!(
+            t.install_held(
+                7,
+                HeldGrant {
+                    id,
+                    ..held(LockMode::Exclusive, 10_000)
+                }
+            ),
+            Installed::Released,
+            "refused for good"
+        );
+        // Released unheld, an older id of the minter that is still on its
+        // way is refused too (two holders otherwise).
+        assert_eq!(
+            t.install_held(
+                7,
+                HeldGrant {
+                    id: GrantId { node: 1, seq: 2 },
+                    ..held(LockMode::Shared, 10_000)
+                }
+            ),
+            Installed::Released,
+            "an older id of the released one"
+        );
+        assert!(t.held(7).is_none());
+        // The recall comes after: stashed, taken once.
+        let ida = GrantId { node: 1, seq: 20 };
+        assert!(!t.note_late_unheld(8, ida, NOW, KEEP));
+        assert!(
+            !t.take_late_unheld(8, GrantId { node: 1, seq: 2 }, NOW, KEEP),
+            "another id"
+        );
+        assert!(!t.take_late_unheld(9, ida, NOW, KEEP), "another inode");
+        assert!(t.take_late_unheld(8, ida, NOW, KEEP));
+        assert!(!t.take_late_unheld(8, ida, NOW, KEEP), "once");
+        // No recall at all, or another id recalled.
+        let id2 = GrantId { node: 1, seq: 2 };
+        t.note_pending_recall(11, id2);
+        assert!(!t.note_late_unheld(11, ida, NOW, KEEP));
+        // Installed, lost, and only then recalled or answered late: never.
+        let id4 = GrantId { node: 1, seq: 4 };
+        t.install_held(
+            12,
+            HeldGrant {
+                id: id4,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        t.note_pending_recall(12, id4);
+        assert!(!t.note_late_unheld(12, id4, NOW, KEEP), "held now");
+        assert!(t.drop_held(12, id4));
+        t.note_pending_recall(12, id4);
+        assert!(
+            !t.note_late_unheld(12, id4, NOW, KEEP),
+            "installed here once"
+        );
+        assert!(!t.take_late_unheld(12, id4, NOW, KEEP));
+        // Stashed, then installed and lost: not taken.
+        let id5 = GrantId { node: 1, seq: 5 };
+        assert!(!t.note_late_unheld(13, id5, NOW, KEEP));
+        t.install_held(
+            13,
+            HeldGrant {
+                id: id5,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        assert!(t.drop_held(13, id5));
+        assert!(!t.take_late_unheld(13, id5, NOW, KEEP));
+        // A newer id of the minter was installed: an older one is not taken.
+        let id7 = GrantId { node: 1, seq: 7 };
+        t.install_held(
+            14,
+            HeldGrant {
+                id: id7,
+                ..held(LockMode::Exclusive, 10_000)
+            },
+        );
+        assert!(t.drop_held(14, id7));
+        let id6 = GrantId { node: 1, seq: 6 };
+        t.note_pending_recall(14, id6);
+        assert!(!t.note_late_unheld(14, id6, NOW, KEEP));
+        assert!(!t.take_late_unheld(14, id6, NOW, KEEP));
     }
 
     /// The carried review item: a recalled grant waiting for its first

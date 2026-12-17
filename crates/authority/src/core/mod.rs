@@ -2265,6 +2265,10 @@ pub struct Stats {
     pub lock_released_superseded: u64,
     pub lock_pushes_from_other_owner: u64,
     pub lock_late_replies_installed: u64,
+    /// Late answers refused because nothing was held, whose id the owner
+    /// recalled (before or after they came): answered with a release (no
+    /// install), not left to the owner's outwait.
+    pub lock_late_replies_released: u64,
     pub lock_recalls_unheld_released: u64,
     pub lock_waiters_parked: u64,
     pub lock_waiting_replies: u64,
