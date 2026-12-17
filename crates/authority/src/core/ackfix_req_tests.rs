@@ -2173,3 +2173,79 @@ fn the_roots_wait_ends_when_a_newer_generation_owns_the_keys() {
     let late = sends_to_holder_after(&sim, at + 1);
     assert!(late.len() <= 1, "asked on after the newer generation: {late:?}");
 }
+
+/// The holder is out of reach for a while inside the wait: the op stays in
+/// backoff (it does not run under the holder's designation and park), and
+/// the holder's answer ends it once the holder is reachable again.
+#[test]
+fn the_roots_wait_survives_an_unreachable_holder_for_a_while() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
+    sim.run(&mut r, 100, &mut script);
+    assert!(!sends_to_holder_after(&sim, 0).is_empty());
+    r.core.note_p2p_result(r.clk(), 3, false);
+    let grace = r.core.cfg.inbox_p2p_grace_ms;
+    sim.run(&mut r, 100 + grace + 300, &mut script);
+    let now = r.clk();
+    assert!(!r.core.reaches(now, 3), "the holder is still reachable");
+    r.core.note_p2p_result(r.clk(), 3, true);
+    let back = sim.elapsed(&r);
+    let mut ready = |s: &Sent| (s.to == 3).then(|| (final_outcome(), 7));
+    sim.run(&mut r, back + 2_000, &mut ready);
+    let Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), _)) = sim.told.clone()
+    else {
+        panic!("the op did not end with the holder's answer: {:?}", sim.told);
+    };
+}
+
+/// A holder that answers `AwaitingArchive` for ever is asked a bounded number
+/// of times (`settle_cap_span` at the resend interval); the op is never run
+/// by the root's retry path meanwhile.
+#[test]
+fn the_roots_resends_to_a_holder_that_never_answers_finally_are_bounded() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = |s: &Sent| (s.to == 3).then(|| (hold.clone(), 7));
+    let (deadline, _, cap) = windows(&r);
+    let tick = r.core.cfg.delegation_stream_tick_ms.max(10);
+    sim.run(&mut r, deadline + cap + 5_000, &mut script);
+    let bound = usize::try_from(cap / tick).unwrap() + 3;
+    assert!(
+        sim.sent.len() <= bound,
+        "{} sends, bound {bound}",
+        sim.sent.len()
+    );
+    assert_eq!(r.core.stats.deleg_retry_executed, 0, "the root ran the op");
+    assert!(
+        r.core.stats.archive_wait_resends > 0,
+        "no resend was counted"
+    );
+}
+
+/// The holder says its generation ended (`NotHolder`): the wait is dropped
+/// and the root asks it no more.
+#[test]
+fn the_roots_wait_ends_on_not_holder_from_the_holder() {
+    let (mut r, d1) = root_world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let end_at = 400;
+    let mut script = |s: &Sent| {
+        (s.to == 3).then(|| {
+            if s.at < end_at {
+                (hold.clone(), 7)
+            } else {
+                (MutateOutcome::NotHolder { holder: 1 }, 7)
+            }
+        })
+    };
+    sim.run(&mut r, 3_000, &mut script);
+    let late = sends_to_holder_after(&sim, end_at + 200);
+    assert!(late.is_empty(), "asked on after NotHolder: {late:?}");
+}

@@ -4033,10 +4033,13 @@ impl Core {
     /// it, while the table still lists that holder's generation as owning the
     /// op's keys. The root is the lease holder, so the probe of
     /// [`Self::archive_resend`] has nobody to ask; the holder is asked alone.
-    /// The wait ends as ever: the holder answers `NotHolder` or `Fenced`
-    /// (the generation ended), the table names a newer generation or a void
-    /// cut, or the wait goes stale (the holder is silent). Whether the op was
-    /// sent.
+    /// A holder this node does not reach keeps the op in backoff (the wait
+    /// goes stale if it stays silent). The resend is bounded by
+    /// `settle_cap_span` at the resend interval, and the wait ends as ever:
+    /// the holder answers `NotHolder` or `Fenced`, a void cut or a newer
+    /// generation drops it, or it goes stale. Whenever this returns `false`
+    /// the op takes the old path (local execution). Whether the op was sent
+    /// or kept in backoff.
     fn root_archive_resend(
         &mut self,
         now: Now,
@@ -4047,7 +4050,11 @@ impl Core {
         let Some(aw) = self.archive_wait_fresh(now, rid) else {
             return false;
         };
-        if aw.decided || aw.gen == 0 || !self.reaches(now, aw.node) {
+        let tick = self.cfg.delegation_stream_tick_ms.max(10);
+        if aw.decided
+            || aw.gen == 0
+            || u64::from(aw.sends) >= self.dl_t().settle_cap_span / tick
+        {
             return false;
         }
         if replica.void_cut(aw.gen).is_some() {
@@ -4067,7 +4074,17 @@ impl Core {
                 self.drop_archive_wait(rid);
                 return false;
             }
+            // (An older generation, another owner or the root: the wait is
+            // kept, the op takes the old path, which judges the ownership.)
             _ => return false,
+        }
+        if !self.reaches(now, aw.node) {
+            let timer = self.set_timer_wait(now.wait.plus(tick), Timer::ForwardBackoff(rid), out);
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.phase = Phase::Backoff;
+                c.timer = Some(timer);
+            }
+            return true;
         }
         if let Some(a) = self
             .clients
@@ -4344,15 +4361,17 @@ impl Core {
         // other requester does. Executing here would refuse the op under the
         // holder's designation and park it for the holder's word, which
         // nothing asks for, until the client's deadline.
-        if self.lease.new_mutation_epoch(now, &self.cfg).is_some()
-            && self.root_archive_resend(now, rid, replica, out)
-        {
+        let open_epoch = self.lease.new_mutation_epoch(now, &self.cfg);
+        if open_epoch.is_some() && self.root_archive_resend(now, rid, replica, out) {
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.held_by = held_by;
+            }
             return;
         }
         // The view may have opened meanwhile (another op's acquisition
         // landed the lease here, tailed to head). The op was forwarded,
         // so it is in doubt: the coverage rule applies before executing.
-        if let Some(epoch) = self.lease.new_mutation_epoch(now, &self.cfg) {
+        if let Some(epoch) = open_epoch {
             let outcome = self.resolve_in_doubt_then_execute(now, rid, epoch, replica, out);
             self.finish(now, rid, outcome, replica, out);
             return;
