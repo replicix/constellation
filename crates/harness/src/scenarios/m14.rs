@@ -4766,6 +4766,68 @@ impl Mapped {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len()) };
     }
 
+    /// A store made by a forked child, so that a refused page fault (SIGBUS)
+    /// kills only the child. `Ok(true)`: the store was made; `Ok(false)`: the
+    /// kernel refused it with SIGBUS.
+    fn store_in_child(&self, off: usize, data: &[u8]) -> Result<bool> {
+        assert!(off + data.len() <= self.len);
+        // SAFETY: the child only copies into the shared mapping and leaves
+        // with `_exit` (async-signal-safe); the parent waits for it.
+        unsafe {
+            let pid = libc::fork();
+            anyhow::ensure!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+            if pid == 0 {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(off), data.len());
+                libc::_exit(0);
+            }
+            let mut st = 0;
+            anyhow::ensure!(
+                libc::waitpid(pid, &mut st, 0) == pid,
+                "waitpid: {}",
+                std::io::Error::last_os_error()
+            );
+            if libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0 {
+                Ok(true)
+            } else if libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGBUS {
+                Ok(false)
+            } else {
+                bail!("the storing child ended with status {st:#x}")
+            }
+        }
+    }
+
+    /// KiB of this mapping the kernel still holds dirty (`smaps`).
+    fn dirty_kb(&self) -> Result<u64> {
+        let head = format!("{:x}-", self.ptr as usize);
+        let smaps = std::fs::read_to_string("/proc/self/smaps")?;
+        let mut inside = false;
+        let mut kb = 0;
+        for line in smaps.lines() {
+            if line.starts_with(&head) {
+                inside = true;
+            } else if inside
+                && line
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_hexdigit())
+                && line.contains('-')
+                && line.split_whitespace().nth(1).is_some_and(|m| m.len() == 4)
+            {
+                break;
+            } else if inside
+                && (line.starts_with("Shared_Dirty:") || line.starts_with("Private_Dirty:"))
+            {
+                kb += line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+        }
+        anyhow::ensure!(inside, "no smaps entry for the mapping at {head}");
+        Ok(kb)
+    }
+
     fn msync(&self) -> std::result::Result<(), Code> {
         // SAFETY: the whole mapping.
         if unsafe { libc::msync(self.ptr.cast(), self.len, libc::MS_SYNC) } == 0 {
@@ -5076,6 +5138,402 @@ fn mmap_big() -> Result<()> {
         }
         fcntl_lock(&qb, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0).ok();
         drop(map);
+        for c in &clients {
+            print_locks(NAME, c);
+        }
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
+/// A small deterministic generator for a scenario's seeded choices.
+struct Pick(u64);
+
+impl Pick {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// The 3-node, short-ttl cluster the lapse scenarios share.
+const LAPSE_TTL_MS: &str = "3000";
+
+fn lapse_env() -> [(&'static str, &'static str); 3] {
+    [
+        ("CONSTELLATION_LOCK_TTL_MS", LAPSE_TTL_MS),
+        ("CONSTELLATION_BACKUP_RTT_BUDGET_MS", "0"),
+        ("CONSTELLATION_DELEGATION_STICKY_PLACEMENT", "off"),
+    ]
+}
+
+/// Cuts `victim` from `owner` in both directions (its grant lapses), or
+/// heals it.
+fn cut_pair(root: &Path, owner: &Client, victim: &Client, cut: bool) -> Result<()> {
+    let (o, v) = (
+        super::m9::c_deny_path(root, &owner.name),
+        super::m9::c_deny_path(root, &victim.name),
+    );
+    if cut {
+        std::fs::write(o, format!("{}\n", node_id(victim)?))?;
+        std::fs::write(v, format!("{}\n", node_id(owner)?))?;
+    } else {
+        let _ = std::fs::remove_file(o);
+        let _ = std::fs::remove_file(v);
+    }
+    Ok(())
+}
+
+/// Every node reads `want_at` (offset, byte) and `absent` offsets as zero.
+fn expect_file(
+    clients: &[Client],
+    what: &str,
+    want_at: &[(usize, u8)],
+    zero_at: &[usize],
+) -> Result<()> {
+    for n in clients {
+        let path = n.mnt.join("f");
+        eventually(what, Duration::from_secs(30), || {
+            let got = std::fs::read(&path)?;
+            for &(off, b) in want_at {
+                anyhow::ensure!(
+                    got.get(off) == Some(&b),
+                    "{}: byte {off} is {:?}, expected {b:?}",
+                    n.name,
+                    got.get(off)
+                );
+            }
+            for &off in zero_at {
+                anyhow::ensure!(
+                    got.get(off).copied().unwrap_or(0) == 0,
+                    "{}: byte {off} is {:?}, expected none of the fenced holder's stores",
+                    n.name,
+                    got.get(off)
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// S-live: see [`mmap_live`].
+pub fn lock_mmap_live(seed: u64) -> Result<()> {
+    mmap_live(seed)
+}
+
+/// S-flusher: see [`mmap_flusher`].
+pub fn lock_mmap_flusher(seed: u64) -> Result<()> {
+    mmap_flusher(seed)
+}
+
+/// S-relock: see [`mmap_relock`].
+pub fn lock_mmap_relock(seed: u64) -> Result<()> {
+    mmap_relock(seed)
+}
+
+/// S-live: B's grant lapses while P still holds its lock and keeps storing
+/// through its mapping. Every writeback of P's pages is refused (`EIO`), also
+/// after the network heals and while P's lock is still held, and nothing of P
+/// reaches the file; C's write stays. The seed picks the number of stores,
+/// their offsets and the pauses.
+fn mmap_live(seed: u64) -> Result<()> {
+    const NAME: &str = "lock-mmap-live";
+    let mut pick = Pick::new(seed);
+    let (_env, root, mut clients, _) = cluster(NAME, &["a", "b", "c"], &lapse_env(), 0)?;
+    let result = (|| -> Result<()> {
+        let (a, b, c) = (&clients[0], &clients[1], &clients[2]);
+        std::fs::write(a.mnt.join("f"), vec![0u8; PAGE_BYTES])?;
+        for n in [b, c] {
+            eventually("the file visible", Duration::from_secs(30), || {
+                anyhow::ensure!(std::fs::metadata(n.mnt.join("f"))?.len() == PAGE_BYTES as u64);
+                Ok(())
+            })?;
+        }
+        // P on B: lock, map, store "A", and keep the lock.
+        let p = open_rw(&b.mnt.join("f"))?;
+        fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's lock: {e}"))?;
+        let map = Mapped::new(&p, PAGE_BYTES)?;
+        map.store(0, b"A");
+        cut_pair(root.path(), a, b, true)?;
+        let mut fc = open_rw(&c.mnt.join("f"))?;
+        fcntl_lock(&fc, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("C's lock: {e}"))?;
+        write_at(&mut fc, 100, b"B")?;
+        fc.sync_all()?;
+        fcntl_lock(&fc, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0).ok();
+        drop(fc);
+        // P keeps storing under the lapsed grant: every writeback is refused,
+        // before and after the heal.
+        let rounds = 2 + pick.below(4);
+        let mut stored = vec![0usize];
+        for i in 0..rounds {
+            let off = 200 + pick.below(3500) as usize;
+            let made = map.store_in_child(off, b"L")?;
+            eprintln!(
+                "    {NAME}: round {i}: the store at {off} was {}",
+                if made { "made" } else { "refused (SIGBUS)" }
+            );
+            stored.push(off);
+            let late = map.msync();
+            anyhow::ensure!(
+                late == Err(Code::Io),
+                "round {i}: P's msync under its lapsed lock: {late:?}, expected EIO"
+            );
+            if i == 0 {
+                cut_pair(root.path(), a, b, false)?;
+            }
+            std::thread::sleep(Duration::from_millis(pick.below(300)));
+        }
+        // Long after: the lock is still held, so the quarantine's clear job
+        // (it does not clear while a fenced owner has a lock on the file) has
+        // had time to run, and P's stores and writebacks stay refused.
+        std::thread::sleep(Duration::from_secs(6 + pick.below(3)));
+        let off = 200 + pick.below(3500) as usize;
+        let made = map.store_in_child(off, b"L")?;
+        eprintln!(
+            "    {NAME}: the late store at {off} was {}",
+            if made { "made" } else { "refused (SIGBUS)" }
+        );
+        stored.push(off);
+        let late = map.msync();
+        anyhow::ensure!(
+            late == Err(Code::Io),
+            "P's msync long after the lapse, its lock still held: {late:?}, expected EIO"
+        );
+        let _ = fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0);
+        drop(map);
+        drop(p);
+        let what = "B at 100 and none of P's stores on every node";
+        expect_file(&clients, what, &[(100, b'B')], &stored)?;
+        std::thread::sleep(Duration::from_secs(3));
+        expect_file(&clients, what, &[(100, b'B')], &stored)?;
+        for n in &clients {
+            print_locks(NAME, n);
+        }
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
+/// A `vm.*` sysctl set for a scenario and restored when dropped.
+struct Sysctl {
+    key: &'static str,
+    old: String,
+}
+
+impl Sysctl {
+    fn set(key: &'static str, value: u64) -> Result<Self> {
+        let path = format!("/proc/sys/{}", key.replace('.', "/"));
+        let old = std::fs::read_to_string(&path)?.trim().to_string();
+        let st = std::process::Command::new("sudo")
+            .args(["-n", "sysctl", "-w", &format!("{key}={value}")])
+            .output()?;
+        anyhow::ensure!(
+            st.status.success(),
+            "sysctl {key}={value}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        Ok(Self { key, old })
+    }
+}
+
+impl Drop for Sysctl {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "sysctl", "-w", &format!("{}={}", self.key, self.old)])
+            .output();
+    }
+}
+
+/// Waits until the kernel has no dirty page of `map` left (the flusher has
+/// taken them: written back or refused).
+fn wait_flushed(map: &Mapped, within: Duration) -> Result<Duration> {
+    let began = Instant::now();
+    while map.dirty_kb()? != 0 {
+        anyhow::ensure!(
+            began.elapsed() < within,
+            "the kernel's flusher left {} KiB of the mapping dirty for {within:?}",
+            map.dirty_kb()?
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(began.elapsed())
+}
+
+/// S-flusher: no `msync`; the scenario shortens the kernel's dirty expiry
+/// (restored when it ends) and the flusher writes the page back.
+///
+/// - control: P stores "A" at 0 under a live grant and unlocks; the flusher
+///   writes it back and every node reads it;
+/// - lapse: P stores "F" under a lock and unlocks, B's grant lapses, C writes
+///   "B" at 100; the flusher then writes P's page back: refused, "F" never
+///   reaches the file, "A" and "B" stay.
+fn mmap_flusher(seed: u64) -> Result<()> {
+    const NAME: &str = "lock-mmap-flusher";
+    let mut pick = Pick::new(seed);
+    let expire = 100 + pick.below(150);
+    let (_env, root, mut clients, _) = cluster(NAME, &["a", "b", "c"], &lapse_env(), 0)?;
+    let result = (|| -> Result<()> {
+        let (a, b, c) = (&clients[0], &clients[1], &clients[2]);
+        std::fs::write(a.mnt.join("f"), vec![0u8; PAGE_BYTES])?;
+        for n in [b, c] {
+            eventually("the file visible", Duration::from_secs(30), || {
+                anyhow::ensure!(std::fs::metadata(n.mnt.join("f"))?.len() == PAGE_BYTES as u64);
+                Ok(())
+            })?;
+        }
+        let p = open_rw(&b.mnt.join("f"))?;
+        let map = Mapped::new(&p, PAGE_BYTES)?;
+        // Control: a store under a live grant, flushed by the kernel.
+        fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's lock: {e}"))?;
+        map.store(0, b"A");
+        fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's unlock: {e}"))?;
+        {
+            let _e = Sysctl::set("vm.dirty_expire_centisecs", expire)?;
+            let _w = Sysctl::set("vm.dirty_writeback_centisecs", 100)?;
+            let took = wait_flushed(&map, Duration::from_secs(60))?;
+            eprintln!("    {NAME}: the flusher took the live grant's page after {took:?}");
+        }
+        expect_file(&clients, "A at 0 on every node", &[(0, b'A')], &[])?;
+        // Lapse: the flusher is set to take a page at 25 to 30 s of age: long
+        // after B's grant (ttl 3 s) lapsed and C was granted the lock (a loaded
+        // host may take many seconds), before C writes and the heal.
+        let _e = Sysctl::set("vm.dirty_expire_centisecs", 2500 + pick.below(500))?;
+        let _w = Sysctl::set("vm.dirty_writeback_centisecs", 100)?;
+        fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's second lock: {e}"))?;
+        let foff = 300 + pick.below(3000) as usize;
+        map.store(foff, b"F");
+        fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("P's second unlock: {e}"))?;
+        cut_pair(root.path(), a, b, true)?;
+        let mut fc = open_rw(&c.mnt.join("f"))?;
+        fcntl_lock(&fc, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+            .map_err(|e| anyhow::anyhow!("C's lock: {e}"))?;
+        anyhow::ensure!(
+            map.dirty_kb()? != 0,
+            "P's page was written back before C's lock was granted: the kernel's own \
+             timing hid the scenario"
+        );
+        // C holds the lock and has written nothing yet (a write of C's would
+        // invalidate B's page through the daemon, not the flusher): the kernel's
+        // flusher takes P's page under the lapsed grant.
+        let took = wait_flushed(&map, Duration::from_secs(60))?;
+        eprintln!("    {NAME}: the flusher took the lapsed grant's page {took:?} after C's lock");
+        drop((_e, _w));
+        write_at(&mut fc, 100, b"B")?;
+        fc.sync_all()?;
+        fcntl_lock(&fc, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0).ok();
+        drop(fc);
+        cut_pair(root.path(), a, b, false)?;
+        std::thread::sleep(Duration::from_secs(3));
+        let what = "A at 0, B at 100 and no F on every node";
+        expect_file(&clients, what, &[(0, b'A'), (100, b'B')], &[foff])?;
+        drop(map);
+        drop(p);
+        std::thread::sleep(Duration::from_secs(2));
+        expect_file(&clients, what, &[(0, b'A'), (100, b'B')], &[foff])?;
+        for n in &clients {
+            print_locks(NAME, n);
+        }
+        Ok(())
+    })();
+    for c in clients.iter_mut().rev() {
+        let _ = c.unmount();
+    }
+    result
+}
+
+/// S-relock: P on A takes the same lock again and again (a turn of the
+/// grant's holder each time) while B's lock request recalls the grant. Every
+/// store P completed under a lock it had unlocked before B's lock was granted
+/// is read by B under its lock; B's write at 100 survives P's later
+/// `msync`; and every store lands. The seed picks the number of rounds and
+/// the pauses.
+fn mmap_relock(seed: u64) -> Result<()> {
+    const NAME: &str = "lock-mmap-relock";
+    let mut pick = Pick::new(seed);
+    let rounds = 4 + pick.below(12) as usize;
+    let (_env, _root, mut clients, _) = cluster(NAME, &["a", "b"], &[], 0)?;
+    let result = (|| -> Result<()> {
+        let (a, b) = (&clients[0], &clients[1]);
+        let (fa, fb) = (a.mnt.join("f"), b.mnt.join("f"));
+        std::fs::write(&fa, vec![0u8; PAGE_BYTES])?;
+        eventually("the file visible on B", Duration::from_secs(30), || {
+            anyhow::ensure!(std::fs::metadata(&fb)?.len() == PAGE_BYTES as u64);
+            Ok(())
+        })?;
+        let p = open_rw(&fa)?;
+        let map = Mapped::new(&p, PAGE_BYTES)?;
+        // Round i stores byte i + 1 at 200 + i.
+        let done = Arc::new(AtomicU64::new(0));
+        let pauses: Vec<u64> = (0..rounds).map(|_| pick.below(40)).collect();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Result<u64>>();
+        let b_thread = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let r = (|| -> Result<u64> {
+                    let mut qb = open_rw(&fb)?;
+                    fcntl_lock(&qb, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+                        .map_err(|e| anyhow::anyhow!("B's lock: {e}"))?;
+                    // P is blocked from here to B's unlock: `done` is stable.
+                    let n = done.load(Ordering::SeqCst);
+                    for i in 0..n {
+                        let got = read_at(&mut qb, 200 + i, 1)?;
+                        anyhow::ensure!(
+                            got == [(i + 1) as u8],
+                            "B under its lock read {got:?} at {}, P had stored {} and unlocked \
+                             before B's lock was granted",
+                            200 + i,
+                            i + 1
+                        );
+                    }
+                    write_at(&mut qb, 100, b"B")?;
+                    qb.sync_all()?;
+                    fcntl_lock(&qb, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+                        .map_err(|e| anyhow::anyhow!("B's unlock: {e}"))?;
+                    Ok(n)
+                })();
+                let _ = seen_tx.send(r);
+            })
+        };
+        for (i, pause) in pauses.iter().enumerate() {
+            fcntl_lock(&p, libc::F_SETLKW, libc::F_WRLCK as i16, 0, 0)
+                .map_err(|e| anyhow::anyhow!("P's lock in round {i}: {e}"))?;
+            map.store(200 + i, &[(i + 1) as u8]);
+            fcntl_lock(&p, libc::F_SETLK, libc::F_UNLCK as i16, 0, 0)
+                .map_err(|e| anyhow::anyhow!("P's unlock in round {i}: {e}"))?;
+            done.store((i + 1) as u64, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(*pause));
+        }
+        let seen = seen_rx
+            .recv_timeout(Duration::from_secs(120))
+            .map_err(|e| anyhow::anyhow!("B's lock thread: {e}"))??;
+        let _ = b_thread.join();
+        eprintln!("    {NAME}: B's lock came after {seen} of P's {rounds} rounds");
+        map.msync()
+            .map_err(|e| anyhow::anyhow!("P's msync after its rounds: {e}"))?;
+        drop(map);
+        let want: Vec<(usize, u8)> = std::iter::once((100, b'B'))
+            .chain((0..rounds).map(|i| (200 + i, (i + 1) as u8)))
+            .collect();
+        expect_file(&clients, "B at 100 and every store of P", &want, &[])?;
         for c in &clients {
             print_locks(NAME, c);
         }

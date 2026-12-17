@@ -596,6 +596,9 @@ pub const SKIPPED: &[(&str, Skip)] = &[
     ("lock-mmap-closed-fd", Skip::Local(&[MMAP])),
     ("lock-mmap-lapse-clear", Skip::Local(&[MMAP, P2P_CUT, NODES3])),
     ("lock-mmap-big", Skip::Local(&[MMAP])),
+    ("lock-mmap-live", Skip::Local(&[MMAP, P2P_CUT, NODES3])),
+    ("lock-mmap-flusher", Skip::Local(&[MMAP, P2P_CUT, NODES3])),
+    ("lock-mmap-relock", Skip::Local(&[MMAP])),
     (
         "lock-release-at-close",
         Skip::Local(&["compares against mounts with CONSTELLATION_LOCKS=local"]),

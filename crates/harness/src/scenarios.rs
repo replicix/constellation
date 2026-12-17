@@ -1613,6 +1613,27 @@ pub const SCENARIOS: &[Scenario] = &[
         run: m14::lock_mmap_big,
     },
     Scenario {
+        name: "lock-mmap-live",
+        desc: "ADR-92 (S-live): B's grant lapses while P still holds its lock and keeps storing through its shared mapping: every writeback is refused with EIO (before and after the network heals) and nothing P stored reaches the file; C's write at 100 stays. The seed picks the number of stores, their offsets and the pauses",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_live,
+    },
+    Scenario {
+        name: "lock-mmap-flusher",
+        desc: "ADR-92 (S-flusher): no msync; the scenario shortens the kernel's dirty expiry and writeback interval (restored at the end) and the flusher writes P's page back. Control: a store under a live grant reaches every node. Lapse: P's store under a lock, unlocked, then B's grant lapses and C writes at 100: the flusher's writeback is refused, the store never reaches the file, A and B stay. Needs passwordless sudo for sysctl",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_flusher,
+    },
+    Scenario {
+        name: "lock-mmap-relock",
+        desc: "ADR-92 (S-relock): P on A locks, stores one byte and unlocks again and again (a turn of the grant's holder each time) while B's lock request recalls the grant: B reads under its lock every byte P stored and unlocked before it was granted, writes at 100, and P's later msync answers 0 with every store and B's write on every node. The seed picks the number of rounds and the pauses",
+        requires: &[],
+        caps: &[Cap::ClusterLocks],
+        run: m14::lock_mmap_relock,
+    },
+    Scenario {
         name: "lock-release-at-close",
         desc: "the last close(2) of an open file description releases its OFD and flock locks before it returns: another description's non-blocking lock right after is granted and F_OFD_GETLK reports nothing, 500 rounds on a lone node under --locks cluster (over /dev/fuse, over the transport ladder, and with a single FUSE worker over /dev/fuse — the ring's single-worker case is not exercised; at most 1 % of rounds, for a RELEASE a loaded host holds back past the 100 ms wait) and --locks local (none) (was: EAGAIN in 40-80 % of rounds, the kernel's RELEASE served after the next request); a dup's close keeps the lock",
         requires: &[],
