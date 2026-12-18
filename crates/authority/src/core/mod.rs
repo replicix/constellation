@@ -1804,6 +1804,8 @@ pub struct Stats {
     /// violation), by an operator's abandon, or by anything else (a TTL
     /// end, which the oracle `sticky_ends_only_by_holder_or_operator`
     /// fails).
+    /// A whole rowless release's note offered to the root again.
+    pub deleg_release_note_resent: u64,
     pub deleg_sticky_ended_released: u64,
     /// Plan 46 M1.3 step 12 (claim = release): a claim of the lease by the
     /// holder of a non-stealable stream journaled the stream's release row

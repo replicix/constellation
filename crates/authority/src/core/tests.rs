@@ -111997,6 +111997,8 @@ mod lockspan_model;
 mod stale_root;
 #[path = "stickyleave_tests.rs"]
 mod stickyleave;
+#[path = "notholder_tests.rs"]
+mod notholder;
 
 #[path = "doubtfence_tests.rs"]
 mod doubtfence;

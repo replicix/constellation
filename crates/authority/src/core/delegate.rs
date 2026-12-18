@@ -8714,6 +8714,41 @@ impl Core {
             self.arm_stream_tick(now, out);
             return;
         };
+        // A whole rowless release (a stream that ends at its cut, no row to
+        // carry the note) is offered again to the root this node names until
+        // the root ends the generation: the note went to a node that was not
+        // the lease holder yet, or was lost. The root takes a repeated copy as
+        // it takes the first (idempotent, `release_subtrees`' repeated
+        // request).
+        let tick = self.cfg.delegation_stream_tick_ms.max(1);
+        let resend: Vec<u64> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(_, d)| {
+                d.stopped
+                    && d.inflight.is_none()
+                    && d.stream_after.is_none_or(|t| now.wait >= t)
+                    && d.release.as_ref().is_some_and(|r| {
+                        r.ends
+                            && r.row.is_none()
+                            && !r.held
+                            && now.wait.since(r.left_at) >= (tick * 4) as i64
+                    })
+            })
+            .map(|(g, _)| *g)
+            .collect();
+        for gen in resend {
+            let d = self.dl.mine.get_mut(&gen).expect("present");
+            let Some(note) = d.release.as_ref().map(|r| r.note_at(now.wait)) else {
+                continue;
+            };
+            d.refusal_backoff_ms = (d.refusal_backoff_ms * 2).clamp(tick * 4, 2_000);
+            d.stream_after = Some(now.wait.plus(d.refusal_backoff_ms));
+            self.stats.deleg_release_note_resent += 1;
+            self.send_release_cut(gen, root, note, out);
+            self.arm_stream_tick(now, out);
+        }
         let awaited = self.deleg_awaited_commits(replica);
         let gens: Vec<u64> = self.dl.mine.keys().copied().collect();
         for gen in gens {
@@ -18007,6 +18042,59 @@ impl Core {
         true
     }
 
+    /// A node deposed before its takeover gate opened holds its own
+    /// non-stealable stream stopped (`jobs.rs`, the gate's strand marks it): the
+    /// gate was to end it, and no other node may (the next root inherits it
+    /// live, held by this node). It releases the whole stream to the root,
+    /// once drained, as any holder does: rowless, at the cut its rows reach
+    /// ([`Self::sticky_part_progress`]). Nothing is ended by the root alone.
+    pub(crate) fn deleg_release_gate_stopped(&mut self, now: Now, replica: &dyn Replica) {
+        // (A queued release of part of the stream does not stand for the whole
+        // one: it waits as a part does, and the stream is held by what stays.)
+        let queued: BTreeSet<u64> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(gen, d)| {
+                let asked: BTreeSet<Ino> = self
+                    .dl
+                    .sticky_cmds
+                    .iter()
+                    .filter_map(|c| c.parts.get(gen))
+                    .flatten()
+                    .copied()
+                    .collect();
+                d.dirs.iter().all(|x| asked.contains(x))
+            })
+            .map(|(gen, _)| *gen)
+            .collect();
+        let mut parts: BTreeMap<u64, BTreeSet<Ino>> = BTreeMap::new();
+        for (gen, d) in &self.dl.mine {
+            if d.non_stealable
+                && d.stopped
+                && !d.dirs.is_empty()
+                && !queued.contains(gen)
+                && replica.deleg_ended_at_gate(*gen)
+            {
+                parts.insert(*gen, d.dirs.iter().copied().collect());
+            }
+        }
+        if parts.is_empty() {
+            return;
+        }
+        self.dl.sticky_cmds.push(StickyReleaseCmd {
+            op: None,
+            started: now.wait,
+            deadline: now.wait.plus(self.leave_wait_ms() as u64),
+            parts,
+            handover: false,
+            root: 0,
+            made_at: self.dl.step,
+            idle: 0,
+            why: StickyEnd::Claim,
+        });
+    }
+
     /// Every event and tick: release what has drained, answer the commands
     /// that are done, give up on the ones out of time.
     pub(crate) fn sticky_release_progress(
@@ -18165,7 +18253,13 @@ impl Core {
             self.deleg_learn_root(now, out);
             return false;
         };
-        if stopped || idx > cap || lost.is_some() {
+        // A stream this node's takeover gate stopped, once drained, ends at
+        // the cut its rows reach, whole (`release_subtrees` is rowless for a
+        // stopped stream): the holder's own release, the only end a
+        // non-stealable generation has when this node lost the lease before
+        // its gate opened (`Core::deleg_release_gate_stopped`).
+        let gate_whole = stopped && replica.deleg_ended_at_gate(gen);
+        if (stopped && !gate_whole) || idx > cap || lost.is_some() {
             tracing::debug!(
                 node = me,
                 gen = %constellation_meta::delegation::GenLabel::of(gen),
@@ -19544,6 +19638,7 @@ impl Core {
             );
             self.abort_parks_waiting_on(now, &ids, replica, out);
         }
+        self.deleg_release_gate_stopped(now, replica);
         // No window is this node's any more: closed and gone in this step.
         self.dw.close_all();
         self.dw.clear();
