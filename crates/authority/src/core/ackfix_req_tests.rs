@@ -2341,3 +2341,273 @@ fn the_roots_wait_ends_a_settle_window_after_the_holders_last_answer() {
         sim.op(&r).archive_wait
     );
 }
+
+/// Q-ARCHIVE-RESEND-ACQUIRE: an op in a fresh archive wait whose node then
+/// wins the lease asks the sticky holder again, as the root's backoff does,
+/// at each place the win resolves a waiting op: the acquisition's end, the
+/// acquisition retry's timer and the moot-wait pass. Executing it here
+/// refuses it under the holder's designation and parks it for the holder's
+/// word, which nothing asks for: it ended in doubt at the client deadline
+/// though the holder was ready. Fails on main: no send to the holder after the
+/// win.
+#[derive(Clone, Copy)]
+enum Win {
+    AcquireFinished,
+    RetryTimer,
+    MootPass,
+}
+
+/// The requester (node 2) with its op in a fresh archive wait (node 3 answered
+/// `AwaitingArchive`) on the lease path, in `WaitingLease` with the holder
+/// reachable, the lease not yet won. The op is `/d1/f`.
+fn archive_wait_on_the_lease_path() -> (Harness, Sim, Ino) {
+    let (mut r, d1) = world();
+    let op = create_in(&r, d1, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        _ => None,
+    });
+    sim.run(&mut r, 120, &mut script);
+    assert!(sim.op(&r).archive_wait.is_some(), "no archive wait");
+    r.core.note_p2p_result(r.clk(), 1, false);
+    let grace = r.core.cfg.inbox_p2p_grace_ms;
+    let mut at = 120 + grace + 200;
+    while !matches!(sim.op(&r).phase, Phase::WaitingLease) {
+        assert!(at < 120 + grace + 4_000, "the op never took the lease path");
+        sim.run(&mut r, at, &mut script);
+        at += 50;
+    }
+    r.core.note_p2p_result(r.clk(), 3, true);
+    (r, sim, d1)
+}
+
+/// The lease is won at `win`; returns how many sends there were before it.
+fn win_the_lease(r: &mut Harness, sim: &mut Sim, win: Win) -> usize {
+    let now = r.clk();
+    let mut out = Vec::new();
+    if matches!(win, Win::RetryTimer | Win::MootPass)
+        && matches!(sim.op(r).phase, Phase::WaitingLease)
+    {
+        r.core.on_acquire_finished(now, false, &r.meta, &mut out);
+        sim.feed(std::mem::take(&mut out));
+        assert!(
+            matches!(sim.op(r).phase, Phase::AcquireRetry),
+            "the op is not in the acquisition retry: {:?}",
+            sim.op(r).phase
+        );
+    }
+    r.hold(2, None);
+    let before = sim.sent.len();
+    let rid = sim.rid;
+    match win {
+        Win::AcquireFinished => r.core.on_acquire_finished(now, true, &r.meta, &mut out),
+        Win::RetryTimer => r.core.on_acquire_retry(now, rid, &r.meta, &mut out),
+        Win::MootPass => r.core.resolve_moot_waits(now, &r.meta, &mut out),
+    }
+    sim.feed(out);
+    before
+}
+
+fn archive_wait_then_lease_won(win: Win) {
+    let (mut r, mut sim, _d1) = archive_wait_on_the_lease_path();
+    let before = win_the_lease(&mut r, &mut sim, win);
+    let mut ready = |s: &Sent| (s.to == 3).then(|| (final_outcome(), 7));
+    let back = sim.elapsed(&r);
+    sim.run(&mut r, back + 2_000, &mut ready);
+    assert!(
+        sim.sent[before..].iter().any(|s| s.to == 3),
+        "the holder was not asked again after the win: {:?}",
+        sim.told
+    );
+    assert!(
+        matches!(
+            sim.told,
+            Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), _))
+        ),
+        "the op did not end with the holder's answer: {:?}",
+        sim.told
+    );
+}
+
+#[test]
+fn an_op_in_an_archive_wait_asks_the_holder_again_when_its_acquisition_ends() {
+    archive_wait_then_lease_won(Win::AcquireFinished);
+}
+
+#[test]
+fn an_op_in_an_archive_wait_asks_the_holder_again_at_the_acquisition_retry() {
+    archive_wait_then_lease_won(Win::RetryTimer);
+}
+
+#[test]
+fn an_op_in_an_archive_wait_asks_the_holder_again_in_the_moot_wait_pass() {
+    archive_wait_then_lease_won(Win::MootPass);
+}
+
+/// Sends to node 3 and the op's answer after a win, the holder ready.
+fn run_after_win(r: &mut Harness, sim: &mut Sim, before: usize, ms: u64) -> usize {
+    let mut ready = |s: &Sent| (s.to == 3).then(|| (final_outcome(), 7));
+    let back = sim.elapsed(r);
+    sim.run(r, back + ms, &mut ready);
+    sim.sent[before..].iter().filter(|s| s.to == 3).count()
+}
+
+/// The op is behind this node's own replays (its lost deps are pending): the
+/// win holds it, as `on_forward_backoff` does, instead of sending it to the
+/// holder ahead of them. Fails without the hold before the resend.
+#[test]
+fn an_op_behind_its_nodes_own_replays_is_held_not_sent_to_the_archive_holder() {
+    let (mut r, mut sim, _d1) = archive_wait_on_the_lease_path();
+    r.core.replay.in_flight = Some(0);
+    let before = win_the_lease(&mut r, &mut sim, Win::AcquireFinished);
+    let sent = run_after_win(&mut r, &mut sim, before, 1_000);
+    assert_eq!(sent, 0, "the op was sent ahead of the replays");
+    let ticks = sim.pending.len();
+    assert!(
+        r.core
+            .clients
+            .get(&sim.rid)
+            .is_some_and(|c| c.timer.is_some()),
+        "the held op has no tick"
+    );
+    let sent_later = run_after_win(&mut r, &mut sim, before, 1_000);
+    assert_eq!(sent_later, 0, "the op was sent later");
+    assert_eq!(sim.pending.len(), ticks, "the hold's timers multiplied");
+    assert!(sim.told.is_none(), "the op ended: {:?}", sim.told);
+    assert!(
+        r.core.clients.get(&sim.rid).is_some_and(|c| c.deps_held),
+        "the op was not held for the replays"
+    );
+}
+
+/// The rid's row is already in this node's log (an earlier epoch's wait that
+/// was sequenced): the win answers from the row. It must not forward the op
+/// to the holder, which would apply it again. Fails without the completed-row
+/// check before the resend.
+#[test]
+fn an_op_whose_row_is_in_the_log_is_answered_from_it_not_sent_again() {
+    let (mut r, mut sim, d1) = archive_wait_on_the_lease_path();
+    r.hold(2, None);
+    let op = create_in(&r, d1, "f");
+    exec_as(&r, RowCommit::ARCHIVE, sim.rid, &op);
+    let now = r.clk();
+    let before = sim.sent.len();
+    let mut out = Vec::new();
+    r.core.on_acquire_finished(now, true, &r.meta, &mut out);
+    sim.feed(out);
+    let sent = run_after_win(&mut r, &mut sim, before, 2_000);
+    assert_eq!(sent, 0, "the op was sent to the holder again");
+    assert!(
+        matches!(
+            sim.told,
+            Some((ClientReply::Outcome(MutateOutcome::Accepted { .. }), _))
+        ),
+        "the op was not answered from its row: {:?}",
+        sim.told
+    );
+}
+
+/// The same from the moot-wait pass, for an op that waited in an older
+/// epoch's inbox.
+#[test]
+fn an_inbox_waiting_op_whose_row_is_in_the_log_is_answered_from_it() {
+    let (mut r, mut sim, d1) = archive_wait_on_the_lease_path();
+    r.hold(2, None);
+    let op = create_in(&r, d1, "f");
+    exec_as(&r, RowCommit::ARCHIVE, sim.rid, &op);
+    let rid = sim.rid;
+    r.core.clients.get_mut(&rid).expect("op").phase = Phase::InboxWaiting { epoch: 1 };
+    let now = r.clk();
+    let before = sim.sent.len();
+    let mut out = Vec::new();
+    r.core.resolve_moot_waits(now, &r.meta, &mut out);
+    sim.feed(out);
+    let sent = run_after_win(&mut r, &mut sim, before, 2_000);
+    assert_eq!(sent, 0, "the op was sent to the holder again");
+    assert!(
+        matches!(
+            sim.told,
+            Some((ClientReply::Outcome(MutateOutcome::Accepted { .. }), _))
+        ),
+        "the op was not answered from its row: {:?}",
+        sim.told
+    );
+}
+
+/// An op of an older epoch's inbox wait, the lease won: the holder is asked
+/// again from the moot-wait pass as from the lease path.
+#[test]
+fn an_inbox_waiting_op_in_an_archive_wait_asks_the_holder_again() {
+    let (mut r, mut sim, _d1) = archive_wait_on_the_lease_path();
+    let rid = sim.rid;
+    r.core.clients.get_mut(&rid).expect("op").phase = Phase::InboxWaiting { epoch: 1 };
+    let before = win_the_lease(&mut r, &mut sim, Win::MootPass);
+    let sent = run_after_win(&mut r, &mut sim, before, 2_000);
+    assert!(sent >= 1, "the holder was not asked again");
+    assert!(
+        matches!(
+            sim.told,
+            Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), _))
+        ),
+        "{:?}",
+        sim.told
+    );
+}
+
+/// The holder is out of reach at the win: the op is kept in backoff on one
+/// timer (the moot pass cancelled its own), not sent into silence.
+#[test]
+fn an_unreachable_archive_holder_at_the_win_keeps_one_backoff_timer() {
+    let (mut r, mut sim, _d1) = archive_wait_on_the_lease_path();
+    let grace = r.core.cfg.inbox_p2p_grace_ms;
+    r.core.note_p2p_result(r.clk(), 3, false);
+    r.advance(grace + 100);
+    let now = r.clk();
+    assert!(!r.core.reaches(now, 3), "the holder is still reachable");
+    let now = r.clk();
+    let mut out = Vec::new();
+    r.core.on_acquire_finished(now, false, &r.meta, &mut out);
+    sim.feed(out);
+    let timers = sim.pending.len();
+    let before = win_the_lease(&mut r, &mut sim, Win::MootPass);
+    assert!(
+        matches!(sim.op(&r).phase, Phase::Backoff),
+        "not in backoff: {:?}",
+        sim.op(&r).phase
+    );
+    assert_eq!(sim.pending.len(), timers, "a second timer chain");
+    assert_eq!(sim.sent.len(), before, "sent into silence");
+}
+
+/// A holder asked past the bound is not asked again at the win: the op takes
+/// the old path (refused under the holder's designation, never applied).
+#[test]
+fn an_exhausted_archive_resend_bound_is_not_reopened_by_the_win() {
+    let (mut r, mut sim, _d1) = archive_wait_on_the_lease_path();
+    let rid = sim.rid;
+    if let Some(a) = r
+        .core
+        .clients
+        .get_mut(&rid)
+        .and_then(|c| c.archive_wait.as_mut())
+    {
+        a.sends = u32::MAX;
+    }
+    let before = win_the_lease(&mut r, &mut sim, Win::AcquireFinished);
+    let sent = run_after_win(&mut r, &mut sim, before, 1_000);
+    assert_eq!(sent, 0, "the bound was reopened");
+    assert!(sim.told.is_none(), "the op ended: {:?}", sim.told);
+}
+
+/// A system op never waits for a holder: the win ends it as it always did.
+#[test]
+fn a_system_op_does_not_resend_to_the_archive_holder_at_the_win() {
+    let (mut r, mut sim, _d1) = archive_wait_on_the_lease_path();
+    let rid = sim.rid;
+    r.core.clients.get_mut(&rid).expect("op").policy = Policy::System;
+    let before = win_the_lease(&mut r, &mut sim, Win::AcquireFinished);
+    let sent = run_after_win(&mut r, &mut sim, before, 1_000);
+    assert_eq!(sent, 0, "a system op was sent to the holder");
+}
