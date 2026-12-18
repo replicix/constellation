@@ -4103,6 +4103,66 @@ impl Core {
         true
     }
 
+    /// An op that stood in a fresh archive wait while this node won the lease
+    /// asks the sticky holder that gave it again (the bounded, throttled
+    /// [`Self::root_archive_resend`]) before it executes here: executing
+    /// refuses it under the holder's designation and parks it for the
+    /// holder's word, which nothing asks for, until the client's deadline.
+    /// The checks that come before an execution come before the resend too,
+    /// in the order of `resolve_in_doubt_then_execute`: a row this node's log
+    /// already holds for the rid answers an op in doubt (it must not be
+    /// forwarded and applied again), and an op behind this node's own
+    /// replays is held, not sent ahead of them (a settle has none). A system
+    /// op never waits for a holder: it takes the old path. The op's timer
+    /// is cancelled when the resend takes over, so it leaves one timer chain. Every other
+    /// op takes the old path untouched.
+    fn resolve_after_acquire(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        epoch: Epoch,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let candidate = self.archive_wait_fresh(now, rid).is_some()
+            && self
+                .clients
+                .get(&rid)
+                .is_some_and(|c| c.policy != Policy::System);
+        if candidate {
+            // (A fresh archive wait means the op was forwarded: the row of
+            // the rid is looked for whatever the op's phase; a miss changes
+            // nothing.)
+            if let Some(outcome) = self.own_completed_answer(now, rid, epoch, replica, out) {
+                self.finish(now, rid, outcome, replica, out);
+                return;
+            }
+            let settle = self.clients.get(&rid).is_some_and(|c| c.settle);
+            if !settle && self.hold_for_lost_deps(now, rid, replica, out) {
+                // Held, as `resolve_in_doubt_then_execute` returns it
+                // (`finish` leaves a held op alone).
+                self.finish(now, rid, MutateOutcome::held(0), replica, out);
+                return;
+            }
+            let old_timer = self.clients.get_mut(&rid).and_then(|c| c.timer.take());
+            if self.root_archive_resend(now, rid, replica, out) {
+                if let Some(t) = old_timer {
+                    self.cancel_timer(t, out);
+                }
+                return;
+            }
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.timer = c.timer.or(old_timer);
+            }
+            // Both checks of the old path are behind this op: it executes.
+            let outcome = self.execute_local(now, rid, epoch, replica, out);
+            self.finish(now, rid, outcome, replica, out);
+            return;
+        }
+        let outcome = self.resolve_in_doubt_then_execute(now, rid, epoch, replica, out);
+        self.finish(now, rid, outcome, replica, out);
+    }
+
     /// ADR-87 (2.2.3): the peer a probe asks while no lease holder is cached:
     /// the directory's reachable peers other than the node waited for, in
     /// turn (each probe asks the next).
@@ -4694,8 +4754,7 @@ impl Core {
             };
             if acquired {
                 if let Some(epoch) = self.lease.new_mutation_epoch(now, &self.cfg) {
-                    let outcome = self.resolve_in_doubt_then_execute(now, rid, epoch, replica, out);
-                    self.finish(now, rid, outcome, replica, out);
+                    self.resolve_after_acquire(now, rid, epoch, replica, out);
                     continue;
                 }
             }
@@ -5082,8 +5141,7 @@ impl Core {
         }
         c.timer = None;
         if let Some(epoch) = self.lease.new_mutation_epoch(now, &self.cfg) {
-            let outcome = self.resolve_in_doubt_then_execute(now, rid, epoch, replica, out);
-            self.finish(now, rid, outcome, replica, out);
+            self.resolve_after_acquire(now, rid, epoch, replica, out);
             return;
         }
         // Plan 46 M1.3 step 3 (bucket A): a settle the gate answers.
@@ -6352,8 +6410,7 @@ impl Core {
                 epoch,
                 "this node holds: resolving a wait its acquisition made moot"
             );
-            let outcome = self.resolve_in_doubt_then_execute(now, rid, epoch, replica, out);
-            self.finish(now, rid, outcome, replica, out);
+            self.resolve_after_acquire(now, rid, epoch, replica, out);
             debug_assert!(
                 self.clients
                     .get(&rid)
