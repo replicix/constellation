@@ -283,6 +283,10 @@ pub struct ReadEvt {
     /// ADR-57: the read waited the read hold span and was refused (`EIO`):
     /// it answered nothing, and is left out of the histories.
     pub unserved: bool,
+    /// The read ran under `--cto strict`: a timed-out wait ends `EIO`
+    /// there (Q-STRICT-READ-EIO), so a read that still answered degraded
+    /// is a violation; a bounded mount's degraded read is the contract.
+    pub strict: bool,
     /// How the read's floor was obtained: a read delegation the node held,
     /// a ReadIndex answer, a degraded one, or none (a bounded mount).
     pub path: &'static str,

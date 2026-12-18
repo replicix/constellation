@@ -14,8 +14,8 @@
 //! event and no round trip, until it expires or is recalled. No live
 //! sequencer, or no P2P path to ask one: the core tails the log to its
 //! head in S3 instead (`ReadAnswer::Tailed`; M13's P2P-off mode — see the
-//! module doc's last section). No answer within the budget: `Degraded`,
-//! and the read is bounded, as M6's timed-out wait is.
+//! module doc's last section). No answer within the budget: `Unserved`
+//! (`EIO`), never read from the replica (Q-STRICT-READ-EIO).
 //!
 //! # The sequencer
 //!
@@ -3936,17 +3936,15 @@ impl Core {
                 self.cancel_timer(r.deadline, out);
                 // A read of keys under this node's own stream (live or ended
                 // with its rows still here) the replica may not reach the
-                // position of: the engine ends it `EIO` then, not degraded,
-                // and no read delegation is installed that a later read would
-                // serve from the same replica.
-                let eio_on_timeout = r.own_stream
+                // position of: no read delegation is installed (nor read-ahead
+                // grant) that a later read would serve from the same replica.
+                let stream = r.own_stream
                     || r.peer_stream
                     || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica);
-                let (grant, ahead) = if eio_on_timeout {
-                    (None, None)
-                } else {
-                    (grant, ahead)
-                };
+                // Q-STRICT-READ-EIO: every position's wait that times out
+                // ends `EIO`.
+                let eio_on_timeout = true;
+                let (grant, ahead) = if stream { (None, None) } else { (grant, ahead) };
                 let mut delegated = false;
                 if let Some(g) = grant {
                     let margin = self.cfg.expiry_margin_ms as i64;
@@ -4177,33 +4175,31 @@ impl Core {
             self.rd.by_req.remove(&req);
         }
         replica.read_delegations().renewal_done(r.ino);
-        // The keys are under a non-stealable stream this node holds (or held
-        // when the read began) and no answer reached the read (its read window
-        // ran out, its renewals are refused during an abandon, or the root and
-        // S3 are out of reach): the read ends `EIO`, never degraded. The
-        // replica it would read may be older than what the root has completed,
-        // or hold rows the log voided.
+        // No answer reached the read within the wait owed (its read window
+        // ran out, its renewals are refused during an abandon, the sequencer
+        // and S3 are out of reach): the read ends `EIO`, never degraded
+        // (Q-STRICT-READ-EIO; ADR-90 for the keys under a non-stealable
+        // stream). The replica it would read may be older than what the root
+        // has completed, or hold rows the log voided.
+        self.stats.read_index_unserved += 1;
         if r.own_stream
             || r.peer_stream
             || self.own_stream_refuses_stale(r.ino, r.name.as_deref(), replica)
         {
-            self.stats.read_index_unserved += 1;
             tracing::warn!(
                 node = self.cfg.node_id,
                 ino = r.ino,
-                "strict read under a non-stealable stream: no renewal or root answer came within the \
-                 wait owed; refused (EIO), not read from the replica"
+                "strict read under a non-stealable stream: no renewal or root answer came within \
+                 the wait owed; refused (EIO), not read from the replica"
             );
-            self.read_answer(op, ReadAnswer::Unserved, out);
-            return;
+        } else {
+            tracing::debug!(
+                node = self.cfg.node_id,
+                ino = r.ino,
+                "strict read: no sequencer answer within the budget; refused (EIO)"
+            );
         }
-        self.stats.read_index_degraded += 1;
-        tracing::debug!(
-            node = self.cfg.node_id,
-            ino = r.ino,
-            "strict read: no sequencer answer within the budget; reading the replica (degraded)"
-        );
-        self.read_answer(op, ReadAnswer::Degraded, out);
+        self.read_answer(op, ReadAnswer::Unserved, out);
     }
 
     /// Answer strict read `op` with a tail to head: joins a queued tail

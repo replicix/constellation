@@ -2957,6 +2957,9 @@ async fn client_read(
     // `EIO` if the session wait for it times out (the keys are under this
     // node's own stream).
     let mut eio_if_wait_times_out = false;
+    // The tree before Q-STRICT-READ-EIO answered `Degraded` at the budget:
+    // that answer stays a degraded read (the base of a comparison).
+    let mut degraded_answer = false;
     // Plan 30 §M8: a strict lookup — local under a delegation on the
     // directory, else a ReadIndex through the core (answered `Holder` on
     // the sequencer) — then the session wait at the answer's position.
@@ -3006,13 +3009,24 @@ async fn client_read(
                     // file also builds on the tree before the flag existed.
                     eio_if_wait_times_out = format!("{answer:?}").contains("eio_on_timeout: true");
                 }
-                Ok(Ok(constellation_authority::ControlOk::ReadIndex(
-                    constellation_authority::ReadAnswer::Degraded,
-                )))
-                | Ok(Err(_))
-                | Err(_) => {
+                // `ReadAnswer::Degraded` (the tree before Q-STRICT-READ-EIO
+                // answered a read that ran out of budget so), named by its
+                // `Debug` form so that this file also builds on the tree
+                // without the variant.
+                Ok(Ok(constellation_authority::ControlOk::ReadIndex(answer)))
+                    if format!("{answer:?}") == "Degraded" =>
+                {
                     path = "degraded ReadIndex";
-                    timed_out = true
+                    timed_out = true;
+                    degraded_answer = true
+                }
+                // A control that failed (`Ok(Err)`), or no answer at all
+                // (`Err`: the core's reply dropped): the read ends `EIO`, as
+                // the engine's driver maps a failed control (`Unserved`) and
+                // as `strict_read` ends a read the core never answered.
+                Ok(Err(_)) | Err(_) => {
+                    path = "unserved ReadIndex";
+                    refused = true
                 }
                 // Q-ABANDON-STALE-READ: `ReadAnswer::Unserved` (`EIO`), named by
                 // its `Debug` form so that this file also builds on the tree
@@ -3056,6 +3070,18 @@ async fn client_read(
     }
     if !unserved {
         if let Some(budget) = wait {
+            // Q-STRICT-READ-EIO: the engine's strict wait lasts up to the
+            // read span (never shorter than the session budget), and a
+            // timeout ends the read `EIO`. (A model of
+            // `Meta::session_wait_strict_cancellable`, not a call of it: keep
+            // the two in step.)
+            let budget = if strict && budget > 0 {
+                budget.max(
+                    u64::try_from(handle.meta.strict_wait_span().as_millis()).unwrap_or(u64::MAX),
+                )
+            } else {
+                budget
+            };
             let mut waited = 0;
             while !handle.meta.session_ready_at(&keys, &floor) {
                 if waited >= budget || !handle.alive() {
@@ -3066,7 +3092,11 @@ async fn client_read(
                 waited += 5;
             }
         }
-        if timed_out && eio_if_wait_times_out {
+        // Q-STRICT-READ-EIO: a strict read whose session wait times out ends
+        // `EIO` whatever gave its floor (a held delegation, a position, a
+        // sequencer's own replica). The product's engine does the same
+        // (`strict_served`).
+        if timed_out && (eio_if_wait_times_out || (strict && !degraded_answer)) {
             timed_out = false;
             unserved = true;
             path = "unserved after position";
@@ -3140,6 +3170,7 @@ async fn client_read(
         inv,
         ret: history.tick(),
         timed_out,
+        strict,
         held,
         held_served,
         unserved,

@@ -944,19 +944,23 @@ fn a_position_for_a_read_under_the_ended_stream_ends_eio_if_the_wait_times_out()
     );
 }
 
-/// The flag is for keys under this node's own stream only: a read elsewhere
-/// is an ordinary reader's, whose wait that times out is degraded (M6's rule).
+/// Q-STRICT-READ-EIO: every position answer carries the flag, an ordinary
+/// reader's too: its wait that times out ends `EIO`, never degraded. The read
+/// delegation the root granted is still installed (only a stream's reads are
+/// refused one).
 #[test]
-fn a_position_for_a_read_outside_the_own_stream_is_an_ordinary_readers() {
+fn a_position_for_a_read_outside_the_own_stream_carries_the_flag_and_its_grant() {
     let (mut h, _dir, renew) = holder(SubtreeKind::Sticky);
     h.step(renewed(&h, renew, GEN, 5_000));
     log_ended_the_stream(&h);
     let other = h.meta.allocate_ino(ROOT_INO).unwrap();
     let out = read(&mut h, 91, other);
-    let out = root_position(&mut h, read_index_req(&out), false);
+    let out = root_position(&mut h, read_index_req(&out), true);
     let answer = answered(&out, 91).expect("answered");
     assert!(
-        answer.starts_with("Position") && answer.contains("eio_on_timeout: false"),
+        answer.starts_with("Position")
+            && answer.contains("eio_on_timeout: true")
+            && answer.contains("delegated: true"),
         "{answer}"
     );
 }
@@ -1017,8 +1021,8 @@ fn a_read_after_the_logs_end_reached_this_node_ends_unserved_without_an_answer()
 }
 
 /// Once the strand ran and the state is gone, a read of the keys is an
-/// ordinary reader's: degraded at its deadline (the replica no longer holds
-/// the stream's rows).
+/// ordinary reader's: refused at its deadline (Q-STRICT-READ-EIO; the replica
+/// no longer holds the stream's rows).
 #[test]
 fn a_read_after_the_stream_was_dropped_is_an_ordinary_readers() {
     let (mut h, dir, renew) = holder(SubtreeKind::Sticky);
@@ -1028,7 +1032,7 @@ fn a_read_after_the_stream_was_dropped_is_an_ordinary_readers() {
     let out = read(&mut h, 95, dir);
     let deadline = deadline_timer(&out);
     let out = deadline_fires(&mut h, deadline);
-    assert_eq!(answered(&out, 95).as_deref(), Some("Degraded"), "{out:?}");
+    assert_eq!(answered(&out, 95).as_deref(), Some("Unserved"), "{out:?}");
 }
 
 /// S5: request ids carry the incarnation in their high bits, so an answer to
@@ -2053,9 +2057,9 @@ fn a_read_that_began_covered_ends_unserved_when_the_table_empties_before_the_fir
 }
 
 /// Control: keys under a stealable (placed) delegation are not covered: the
-/// read degrades at its budget as before.
+/// read ends at its budget (Q-STRICT-READ-EIO: refused, as every strict read).
 #[test]
-fn a_peers_read_at_a_placed_delegation_degrades_at_the_budget() {
+fn a_peers_read_at_a_placed_delegation_is_refused_at_the_budget() {
     let (mut r, dir) = peer_reader(SubtreeKind::Placed);
     let out = read(&mut r, 94, dir);
     let (to, req) = sent_read_index(&out);
@@ -2063,7 +2067,7 @@ fn a_peers_read_at_a_placed_delegation_degrades_at_the_budget() {
     let deadline = timers(&out, TimerKind::ReadIndexDeadline)[0];
     reply_to(&mut r, 3, req, ReadIndexOutcome::Busy);
     let (out, _) = budget_passes(&mut r, deadline);
-    assert_eq!(answered(&out, 94).as_deref(), Some("Degraded"), "{out:?}");
+    assert_eq!(answered(&out, 94).as_deref(), Some("Unserved"), "{out:?}");
 }
 
 /// M1: a read that waited past the budget is never answered degraded: the

@@ -148,6 +148,15 @@ The wait (`Meta::session_wait`) goes like this:
 4. Otherwise wait for the replica to advance, up to
    `CONSTELLATION_SESSION_WAIT_MS` (2 s). On timeout, answer anyway,
    log a warning once per daemon, and count it. (Not for a held key: step 0.)
+   Under `--cto strict` the wait is longer, up to `read_span` (row `read_span`
+   of the derived timings, 8 s at the defaults; never shorter than the
+   session wait), and a timeout ends the read `EIO` instead
+   ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window)
+   item 6). This holds for every read of the table above, `readdir`'s later
+   chunks and the attributes a lookup returns included. With
+   `CONSTELLATION_SESSION_WAIT_MS=0` the wait is disabled, also under strict:
+   the read is served at once from the replica, so strict plus a zero session
+   wait gives up the no-stale guarantee of the position wait.
 
 A watermark can name what the replica will never hold: a lock grant's
 floor is the join of every releaser's frontier since the lock was first
@@ -227,8 +236,12 @@ In strict mode, a node that is not the sequencer asks before it reads:
    - a **position**: wait until the replica reaches it, then read;
    - **tailed**: there is no live sequencer or no P2P path; the node
      tailed S3 to head and reads;
-   - no answer within `CONSTELLATION_READ_INDEX_BUDGET_MS` (2 s):
-     degraded, then an ordinary session wait.
+   - no answer within `CONSTELLATION_READ_INDEX_BUDGET_MS` (2 s): the
+     read fails with `EIO`, counted in `cto.unserved`. A strict read is
+     never answered from a replica that has not reached the position it
+     is owed; the session wait that times out ends `EIO` too
+     ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window)
+     item 6).
 
 The sequencer answers only while its lease is usable and its view is
 open (not in a takeover gate, not releasing): a usable lease is
@@ -455,8 +468,10 @@ the margin (6 s at the defaults).
 
 - A directory listing is satisfied only by the applied position, so an
   `ls` after a refusal waits even when speculation covers the entry.
-- A degraded strict read can take the ReadIndex budget plus a session
-  wait.
+- A strict read that gets no answer takes the ReadIndex budget, then
+  fails with `EIO`; a position whose session wait (up to `read_span`) times
+  out fails with `EIO` after that wait. Under `--cto strict` a sequencer that is
+  unreachable makes reads fail, not answer from the replica.
 - Under `--cto strict`, a node that holds a sticky or designated stream and
   cannot reach its root for longer than the stream's last renewal's window
   (the root's ttl less the margin, renewed every half ttl) can no longer
@@ -473,8 +488,7 @@ the margin (6 s at the defaults).
   them, the sequencer) can read them until they are. A strict `open`
   elsewhere gets a position covering the close, but its replica reaches
   it only when the manifest ships, after the upload: the open waits up to
-  `CONSTELLATION_SESSION_WAIT_MS` and then answers degraded, from the file
-  as it was. Strict close-to-open for content holds for `through` writers
+  `read_span` (8 s at the defaults) and then fails with `EIO`. Strict close-to-open for content holds for `through` writers
   (and after an `fsync`); see [When to use `--write-mode back`](durability-and-failover.md#when-to-use---write-mode-back).
 
 ## Configuration
@@ -537,15 +551,18 @@ strict reader holds a delegation on what the write touched and does not
 answer the recall (suspended, partitioned). The write waits up to the
 delegation's TTL plus the margin.
 
-### `cto.degraded` rises
+### `cto.degraded` is not raised
 
-The sequencer did not answer within the budget: it is overloaded,
-unreachable, or in a takeover gate. Degraded reads are bounded-mode
-reads.
+Since a strict read never answers degraded, nothing raises it. A read whose
+session wait ran out (a bounded mount's) raises `session.timeouts`; a read
+of a strict mount whose wait timed out and ends `EIO` raises `cto.unserved`
+(`View::strict_done`) and `session.timeouts`.
 
 ### `cto.unserved` rises, strict reads fail with `EIO`
 
-This node holds a sticky or designated stream and its root has not
+Either the sequencer did not answer a strict read within the budget (it
+is overloaded, unreachable, or in a takeover gate), or a position's
+session wait timed out. Or this node holds a sticky or designated stream and its root has not
 granted it a renewal for longer than the renewal's window (the root is
 unreachable, down, in a takeover, or the operator is abandoning the
 stream). Reads under the stream's subtree fail rather than answer from a

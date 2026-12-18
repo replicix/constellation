@@ -29,7 +29,9 @@ pub struct CtoReport {
     pub degraded: usize,
     /// Stale reads explained by a tentative op on the name.
     pub tentative: usize,
-    /// Stale reads that answered degraded.
+    /// Stale reads of a bounded mount that answered degraded (the contract,
+    /// not a failure). A strict read has no such exemption
+    /// (Q-STRICT-READ-EIO).
     pub degraded_violations: usize,
     pub violations: Vec<String>,
 }
@@ -136,7 +138,10 @@ pub fn check_cto(
             report.tentative += 1;
             continue;
         }
-        if r.timed_out {
+        // A bounded mount's degraded read (its session wait timed out) is the
+        // contract; under strict none is exempt (Q-STRICT-READ-EIO): it ends
+        // `EIO`, and one that answered anyway is a violation.
+        if r.timed_out && !r.strict {
             report.degraded_violations += 1;
             continue;
         }

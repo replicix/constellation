@@ -2305,7 +2305,7 @@ impl SessionState {
         refresh: impl FnMut() -> (u64, bool, bool),
         held: impl Fn() -> bool,
     ) -> SessionWait {
-        self.wait_with_holds(keys, floor, refresh, held, None)
+        self.wait_with_holds(keys, floor, refresh, held, None, None)
     }
 
     /// [`Self::wait`] with the hold phase of ADR-57 in front.
@@ -2316,6 +2316,7 @@ impl SessionState {
         mut refresh: impl FnMut() -> (u64, bool, bool),
         held: impl Fn() -> bool,
         phase: Option<&HoldPhase<'_>>,
+        budget: Option<Duration>,
     ) -> SessionWait {
         // ADR-57 (R): a pending acknowledged row touching the keys holds the
         // read whatever the session budget, `Disabled` included: the state
@@ -2370,7 +2371,9 @@ impl SessionState {
             let mut s = self.stats.lock().unwrap();
             s.hold_waited += 1;
         }
-        let budget = self.budget();
+        // The caller's budget (a strict read's longer wait), else the session's.
+        let strict_budget = budget.is_some();
+        let budget = budget.unwrap_or_else(|| self.budget());
         if budget.is_zero() {
             return SessionWait::Disabled;
         }
@@ -2402,6 +2405,13 @@ impl SessionState {
                 continue;
             }
             let waited = started.elapsed();
+            // A strict read's wait (the caller gave its own, longer budget)
+            // ends with the op's interrupt too, as the hold phase does: the
+            // wait is `read_span` long and must not hold the dispatch thread
+            // and the admission slot for all of it. Not answered: `EINTR`.
+            if strict_budget && phase.is_some_and(|p| (p.cancelled)()) {
+                break SessionWait::Interrupted(waited);
+            }
             if waited >= budget {
                 break SessionWait::TimedOut(waited);
             }
@@ -2482,7 +2492,27 @@ impl crate::store::Meta {
         floor: &Position,
         cancelled: &dyn Fn() -> bool,
     ) -> SessionWait {
-        self.session_wait_inner(keys, floor, Some(cancelled))
+        self.session_wait_inner(keys, floor, Some(cancelled), None)
+    }
+
+    /// [`Self::session_wait_cancellable`] for a strict read (`--cto strict`,
+    /// Q-STRICT-READ-EIO): its budget is the longer of the session's and the
+    /// strict wait span ([`Self::strict_wait_span`], the daemon's
+    /// `read_span`), since a timeout ends the read `EIO` and not
+    /// degraded. A disabled session wait (budget 0) stays disabled.
+    pub fn session_wait_strict_cancellable(
+        &self,
+        keys: &[ReadKey],
+        floor: &Position,
+        cancelled: &dyn Fn() -> bool,
+    ) -> SessionWait {
+        let budget = self.session.budget();
+        let strict = if budget.is_zero() {
+            budget
+        } else {
+            budget.max(self.strict_wait_span())
+        };
+        self.session_wait_inner(keys, floor, Some(cancelled), Some(strict))
     }
 
     /// The floor wait alone, without the hold phase: a lock grant's
@@ -2490,7 +2520,7 @@ impl crate::store::Meta {
     /// the keys it reads; a grant that waited out a hold would starve the
     /// other lockers of the cluster lock it holds for nothing.
     pub fn session_wait_floor(&self, keys: &[ReadKey], floor: &Position) -> SessionWait {
-        self.session_wait_inner(keys, floor, None)
+        self.session_wait_inner(keys, floor, None, None)
     }
 
     fn session_wait_inner(
@@ -2498,6 +2528,7 @@ impl crate::store::Meta {
         keys: &[ReadKey],
         floor: &Position,
         cancelled: Option<&dyn Fn() -> bool>,
+        budget: Option<Duration>,
     ) -> SessionWait {
         self.void_ended_generations();
         let holds = || self.member_copy_touches(keys);
@@ -2523,6 +2554,7 @@ impl crate::store::Meta {
             },
             || self.held_any.load(Ordering::Relaxed),
             phase.as_ref(),
+            budget,
         );
         // Holds of rows that came back, seen by the check above.
         self.reap_completed_holds();

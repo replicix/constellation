@@ -221,7 +221,7 @@ impl Vfs for View {
                     // The attributes of the directory itself or of its
                     // parent are waited for as `getattr` waits for its
                     // own (plan 30 §M6: a lookup returns attributes).
-                    if let Err(code) = self.session_wait(&[ReadKey::Ino(ino)]) {
+                    if let Err(code) = self.read_wait(&[ReadKey::Ino(ino)]) {
                         r.done(err(code));
                         return;
                     }
@@ -332,7 +332,7 @@ impl Vfs for View {
                     // open's read stops at that size: `""`). The child is read
                     // strictly then.
                     let child_wait = if child_covered {
-                        self.session_wait(&[ReadKey::Ino(attr.ino)])
+                        self.read_wait(&[ReadKey::Ino(attr.ino)])
                     } else {
                         self.strict_child_read(parent, &name, attr.ino, attr.kind == InodeKind::Dir)
                     };
@@ -394,9 +394,11 @@ impl Vfs for View {
         //
         // Plan 30 §M6: the session wait comes first — never block while
         // holding a write shard.
+        // (Each retry of a hold race waits again, up to `read_span` under
+        // strict; the retries are bounded by hold churn.)
         let attr = loop {
             let epoch = self.meta.hold_epoch();
-            if let Err(code) = self.session_wait(&[ReadKey::Ino(ino)]) {
+            if let Err(code) = self.read_wait(&[ReadKey::Ino(ino)]) {
                 r.done(err(code));
                 return;
             }
@@ -608,7 +610,7 @@ impl Vfs for View {
         }
         let target = loop {
             let epoch = self.meta.hold_epoch();
-            if let Err(code) = self.session_wait(&[ReadKey::Ino(ino)]) {
+            if let Err(code) = self.read_wait(&[ReadKey::Ino(ino)]) {
                 r.done(err(code));
                 return;
             }
@@ -2411,7 +2413,7 @@ impl Vfs for View {
             // ADR-57: a hold indexed since the wait: wait and read again.
             let epoch = self.meta.hold_epoch();
             if !View::is_synthetic(ino) {
-                if let Err(code) = self.session_wait(&[ReadKey::Ino(ino)]) {
+                if let Err(code) = self.read_wait(&[ReadKey::Ino(ino)]) {
                     return r.done(self.ino_err(ino, code));
                 }
             }
@@ -2600,7 +2602,7 @@ impl Vfs for View {
             // ADR-57: a hold indexed since the wait: wait and read again.
             let epoch = self.meta.hold_epoch();
             if !View::is_synthetic(ino) {
-                if let Err(code) = self.session_wait(&[ReadKey::Ino(ino)]) {
+                if let Err(code) = self.read_wait(&[ReadKey::Ino(ino)]) {
                     return r.done(self.ino_err(ino, code));
                 }
             }

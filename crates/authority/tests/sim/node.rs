@@ -845,6 +845,15 @@ impl NodeHandle {
             )))
             .read_hold_span,
         ));
+        // Q-STRICT-READ-EIO: a strict read's session wait lasts up to the
+        // read span (the daemon sets the same from its own configuration).
+        meta.set_strict_wait_span(std::time::Duration::from_millis(
+            constellation_authority::deadlines::Deadlines::new(&driver_config((env.config)(
+                id,
+                incarnation,
+            )))
+            .read_span,
+        ));
         // One clock for the incarnation: the driver, the meta's token check,
         // the beat and lane threads and the handle all read it.
         let clock = env.clock_of(id, incarnation);

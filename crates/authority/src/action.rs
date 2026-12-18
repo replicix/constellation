@@ -426,17 +426,15 @@ pub enum ReadAnswer {
     Position {
         position: constellation_meta::Position,
         delegated: bool,
-        /// Q-ABANDON-STALE-READ: the keys are under a stream of this node's
-        /// (live, or ended with its rows still in this replica): a wait for
-        /// `position` that times out ends the read `EIO`, not degraded.
+        /// Q-STRICT-READ-EIO: always set: a wait for `position` that times
+        /// out ends the read `EIO`, never degraded. (Under a stream of this
+        /// node's, live or ended with its rows still in this replica,
+        /// Q-ABANDON-STALE-READ, no read delegation comes with it.)
         eio_on_timeout: bool,
     },
     /// No live sequencer (or no P2P path to ask one): the replica tailed
     /// the log to its head in S3; read it.
     Tailed,
-    /// No answer within the budget: read the replica as bounded mode
-    /// would (degraded, not an error — M6's rule).
-    Degraded,
     /// Q-ABANDON-STALE-READ: no answer was possible and none may be read
     /// from the replica: this node holds the keys' non-stealable stream, its
     /// read window has run out (no renewal granted lately) and the root did

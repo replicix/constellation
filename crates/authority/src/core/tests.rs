@@ -13630,9 +13630,10 @@ mod cto {
         assert_eq!(r.meta.read_delegations().stats().delegations_raced, 1);
     }
 
-    /// No answer within the budget: degraded, not an error.
+    /// No answer within the budget: refused (`EIO`), never degraded
+    /// (Q-STRICT-READ-EIO).
     #[test]
-    fn an_unanswered_read_index_degrades() {
+    fn an_unanswered_read_index_is_refused() {
         let mut r = reader();
         let out = r.step(Event::Control {
             op: OpId(60),
@@ -13646,7 +13647,7 @@ mod cto {
         let deadline = timer_of(&out, TimerKind::ReadIndexDeadline);
         r.advance(2_000);
         let out = r.step(Event::Timer { id: deadline });
-        assert_eq!(answer(&out, 60), ReadAnswer::Degraded);
+        assert_eq!(answer(&out, 60), ReadAnswer::Unserved);
     }
 
     /// Job c2o35: a strict read on the root of a name in a delegated
@@ -13709,7 +13710,7 @@ mod cto {
         );
         h.advance(h.core.cfg.read_index_deadline_ms);
         let out = h.step(Event::Timer { id: deadline });
-        assert_eq!(answer(&out, 70), ReadAnswer::Degraded);
+        assert_eq!(answer(&out, 70), ReadAnswer::Unserved);
     }
 
     /// Job c2o-fix: the retry's other side. A read first sent to the lease

@@ -140,6 +140,18 @@ impl LateSlot {
     }
 }
 
+/// The answer a strict read's `Control::ReadIndex` ends with. A control that
+/// failed ends the read `EIO` (`Unserved`), never degraded
+/// (Q-STRICT-READ-EIO); the S3 path (no live sequencer, or no P2P) was
+/// answered by a tail-to-head job.
+fn read_index_answer(result: std::result::Result<ControlOk, String>) -> ReadAnswer {
+    match result {
+        Ok(ControlOk::ReadIndex(answer)) => answer,
+        Ok(_) => ReadAnswer::Tailed,
+        Err(_) => ReadAnswer::Unserved,
+    }
+}
+
 /// The transport's bound for one forward RPC: a settle's is the whole late
 /// window (the forward timeout and `MAX_LATE_REQS` more); `None`: the
 /// transport's own bound (`request_to_node`), as for every request that is not
@@ -7359,13 +7371,7 @@ impl Driver {
                 }
             }
             ControlReply::ReadIndex(tx) => {
-                let _ = tx.send(match result {
-                    Ok(ControlOk::ReadIndex(answer)) => answer,
-                    // The S3 path (no live sequencer, or no P2P): a
-                    // tail-to-head job answered it.
-                    Ok(_) => ReadAnswer::Tailed,
-                    Err(_) => ReadAnswer::Degraded,
-                });
+                let _ = tx.send(read_index_answer(result));
             }
             ControlReply::Recall(tx) => {
                 let _ = tx.send(());
@@ -9011,10 +9017,31 @@ impl Standalone {
 #[cfg(test)]
 mod tests {
     use super::{
-        barrier_failure, forward_rpc, late_window, rpc_bound, rpc_with_late_window, RpcEnd,
+        barrier_failure, forward_rpc, late_window, read_index_answer, rpc_bound,
+        rpc_with_late_window, RpcEnd,
     };
     use constellation_net::Payload;
     use std::collections::HashMap;
+
+    /// Q-STRICT-READ-EIO: a failed ReadIndex control ends the read `EIO`
+    /// (`Unserved`), never degraded; the sequencer's answer and the S3 path
+    /// are passed on.
+    #[test]
+    fn a_failed_read_index_control_is_unserved() {
+        use constellation_authority::{ControlOk, ReadAnswer};
+        assert_eq!(
+            read_index_answer(Err("no sequencer".to_string())),
+            ReadAnswer::Unserved
+        );
+        assert_eq!(
+            read_index_answer(Ok(ControlOk::ReadIndex(ReadAnswer::Holder))),
+            ReadAnswer::Holder
+        );
+        assert_eq!(
+            read_index_answer(Ok(ControlOk::Text(String::new()))),
+            ReadAnswer::Tailed
+        );
+    }
 
     fn heartbeat(n: u64) -> constellation_net::LogEvent {
         constellation_net::LogEvent::Frame {

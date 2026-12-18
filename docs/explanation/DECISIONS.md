@@ -9742,8 +9742,45 @@ close it, since a holder cut from the log never applies it.
    its deadline stays armed for what is left of `read_span`. Keys that were
    never under such a stream, when the read began or at one of its budgets
    (a stealable (placed) delegation, the root), end at the budget as every
-   strict read does (degraded from the reader's replica). With a read budget above `read_span` the first
+   strict read does (since item 6: `EIO`). With a read budget above `read_span` the first
    deadline is `read_span`.
+6. (Q-STRICT-READ-EIO.) Every strict read
+   (`--cto strict`) that gets no answer within the ReadIndex budget ends
+   `EIO` (`Unserved`), never degraded, whatever its keys are under, and
+   every position answer carries `eio_on_timeout`: its session wait that
+   times out ends `EIO` too, as does the session wait of a strict read the
+   sequencer answered for itself or a held delegation covered. A strict
+   read the core never answers (the request cannot be sent, or its reply is
+   dropped) ends `EIO` as well: nothing proves the replica fresh. A strict
+   read is never answered from a replica that has not reached the position
+   it is owed, so the close-to-open promise has no exemption for timed-out
+   reads; the sim oracles (`cto`, `session`) exempt a timed-out read of a
+   bounded mount only. The read delegation and read-ahead of a position are
+   still installed for a read outside a non-stealable stream. The rule is
+   about the daemon's answers, and covers the other metadata reads of a
+   `strict` mount too (user decision of 2026-12-18): `getattr`, `readlink`,
+   the attributes a lookup returns (`.`, `..`, the child), the extended
+   attributes and the later chunks of a listing wait as a strict read does
+   and end `EIO` when the wait times out. The waits that are not reads (an
+   unlink's replay, a lock grant's floor) keep the session wait. The kernel's
+   own caches are as before (entries have a zero TTL under `strict`).
+   A strict wait is longer than the session wait (user decision of
+   2026-12-18): it lasts up to `read_span` (the daemon's derived value, no
+   new constant; at least `CONSTELLATION_SESSION_WAIT_MS`), so that a replica
+   that is only slow (the sequencer's own read while its replica applies a
+   backlog, a strict `open` elsewhere while a `--write-mode back` upload
+   runs: the position covers the close, the manifest ships after the upload)
+   is waited for and served, and ends `EIO` only past the span, never
+   stale. The cost is availability for a node cut from the sequencer or whose
+   replica is stuck, and latency up to `read_span` for such a read (a read
+   that would have degraded at the session wait now waits longer first).
+   `bounded` mounts are unaffected. The status counter `cto.degraded` is no
+   longer raised. A strict wait ends with the op's interrupt (`EINTR`), not
+   only a held row's. `CONSTELLATION_SESSION_WAIT_MS=0` disables the session
+   wait, and a strict read then does not wait: strict plus a zero session wait
+   gives up the no-stale guarantee of the replica-position wait (the
+   ReadIndex round still runs; the read is served at once from the replica,
+   whatever its position).
 
 **User decision (2026-12-12)**: with `--cto strict`, a holder past its read
 window that cannot reach its root answers strict reads with `EIO`, never

@@ -84,7 +84,8 @@ pub struct SessionReport {
     pub degraded: usize,
     /// Violations explained by a tentative op on the name.
     pub tentative: usize,
-    /// Violations of reads that timed out.
+    /// Violations of bounded-mount reads that timed out (not counted as
+    /// failures: the mount's contract).
     pub degraded_violations: usize,
     /// ADR-57: reads a pending acknowledged row (a read hold) touched, and
     /// of those the ones answered without it (each a `held_read_served`
@@ -672,6 +673,9 @@ pub fn check_sessions(
                 // whatever the replica has; it binds no later read — it
                 // would otherwise be "explained" by a far-future state and
                 // make the next, fresh read look non-monotonic.
+                // (Reached under strict only on a tree before
+                // Q-STRICT-READ-EIO: nothing under strict ends timed out
+                // now.)
                 Some(_) if r.timed_out => {}
                 Some(k) => {
                     // The latest state the read can have seen: before
@@ -727,7 +731,10 @@ pub fn check_sessions(
                     );
                     if tentative_name {
                         report.tentative += 1;
-                    } else if r.timed_out {
+                    } else if r.timed_out && !r.strict {
+                        // A bounded mount's degraded read (its session wait
+                        // timed out) is the contract; under strict it is a
+                        // violation like any other (Q-STRICT-READ-EIO).
                         report.degraded_violations += 1;
                     } else {
                         let checker = match kind {
@@ -770,6 +777,7 @@ mod tests {
             inv,
             ret,
             timed_out: false,
+            strict: false,
             held: false,
             held_served: false,
             unserved: false,

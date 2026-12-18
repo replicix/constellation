@@ -141,6 +141,26 @@ impl View {
         served(waited)
     }
 
+    /// The session wait of a metadata read that is not itself a strict read
+    /// (`getattr`, `readlink`, the attributes a lookup returns, the later
+    /// chunks of a listing): [`Self::session_wait`] on a bounded mount; on a
+    /// `--cto strict` mount the strict wait, which ends `EIO` when it times
+    /// out (Q-STRICT-READ-EIO). (A replay's and a lock grant's waits are not
+    /// reads and keep the session wait.)
+    #[must_use = "a refused read must fail with EIO"]
+    pub(crate) fn read_wait(&self, keys: &[ReadKey]) -> Result<(), Code> {
+        // No sync handle (a single-node mount) or a bounded mount: the
+        // session wait, which is itself a no-op without a sync handle.
+        let strict = self.sync.as_ref().is_some_and(|h| h.cto_strict);
+        if !strict {
+            return self.session_wait(keys);
+        }
+        constellation_vfs::watch::stage("session wait (strict)");
+        let waited = self.strict_wait_for_op(keys);
+        constellation_vfs::watch::stage("running");
+        self.strict_done(waited)
+    }
+
     /// Plan 30 §M8: the read wait of a `cto=strict` open (`dir: false`)
     /// or lookup (`dir: true`, `name`) of `ino`, reading `keys`. Bounded
     /// mode, and a mount without a sync handle, is M6's session wait.
@@ -150,8 +170,10 @@ impl View {
     /// replica has reached the grant's position (renewing it in the
     /// background past half its lifetime); anyone else asks the sequencer
     /// (`SyncRequest::ReadIndex`) and waits for the position it answers.
-    /// Every path ends in the session wait, bounded as M6's is: a
-    /// sequencer that does not answer degrades the read, never fails it.
+    /// Every path ends in the session wait, bounded as M6's is, and a wait
+    /// that times out ends the read `EIO` (Q-STRICT-READ-EIO), as does a
+    /// sequencer that does not answer: a strict read is never answered from
+    /// a replica without the proof of its position.
     ///
     /// `false`: the read was served under `ino`'s own read delegation,
     /// which covers `ino` (and, for a directory, its entries) but not the
@@ -201,7 +223,7 @@ impl View {
         // `Core::deleg_read_owner`).
         if h.lease.reads_locally() && !self.meta.read_delegated(ino, name) {
             deleg.count(|s| s.holder_local += 1);
-            served(self.wait_for_op(keys))?;
+            self.strict_done(self.strict_wait_for_op(keys))?;
             return Ok(true);
         }
         // On the honour clock, the delegation's (plan 43 C7-H1).
@@ -221,7 +243,7 @@ impl View {
                     reply,
                 });
             }
-            let waited = self.wait_for_op_at(keys, &held.position);
+            let waited = self.strict_wait_for_op_at(keys, &held.position);
             tracing::debug!(
                 target: "constellation::cto",
                 ino,
@@ -231,7 +253,7 @@ impl View {
                 ?waited,
                 "strict read under a delegation"
             );
-            served(waited)?;
+            self.strict_done(waited)?;
             return Ok(false);
         }
         // The ReadIndex is the plain one for `ino`. A directory read (the
@@ -272,8 +294,8 @@ impl View {
     }
 
     /// One ReadIndex round trip for a strict read and the wait for the
-    /// position it answers (every outcome ends in the session wait,
-    /// bounded as M6's is).
+    /// position it answers (every answer ends in the session wait, bounded
+    /// as M6's is, and ends `EIO` if it times out; no answer ends `EIO`).
     fn read_index_round(
         &self,
         h: &SyncHandle,
@@ -305,14 +327,14 @@ impl View {
         let waited = match answer {
             Some(constellation_authority::ReadAnswer::Holder) => {
                 deleg.count(|s| s.holder_local += 1);
-                self.wait_for_op(keys)
+                self.strict_wait_for_op(keys)
             }
             Some(constellation_authority::ReadAnswer::Position {
                 position,
                 delegated,
                 eio_on_timeout,
             }) => {
-                let waited = self.wait_for_op_at(keys, &position);
+                let waited = self.strict_wait_for_op_at(keys, &position);
                 if position_wait_refused(&waited, eio_on_timeout) {
                     deleg.count(|s| s.unserved += 1);
                     return Err(Code::Io);
@@ -334,18 +356,35 @@ impl View {
             Some(constellation_authority::ReadAnswer::Tailed) => {
                 tracing::debug!(target: "constellation::cto", ino, dir, name, "strict read: tailed S3");
                 deleg.count(|s| s.s3_tail += 1);
-                self.wait_for_op(keys)
+                self.strict_wait_for_op(keys)
             }
             Some(constellation_authority::ReadAnswer::Unserved) => {
                 deleg.count(|s| s.unserved += 1);
                 return Err(Code::Io);
             }
-            Some(constellation_authority::ReadAnswer::Degraded) | None => {
-                deleg.count(|s| s.degraded += 1);
-                self.wait_for_op(keys)
+            // No answer (the core is gone): the read waits as a strict read
+            // does, and ends `EIO` if the wait times out.
+            // No answer: the request could not be sent, or the core dropped
+            // the reply (it is gone, or restarted). (The engine has no timer
+            // of its own: the ReadIndex budget is the core's, answered
+            // `Unserved`.) Nothing proves the replica fresh, whatever its
+            // local wait says: the read ends `EIO`.
+            None => {
+                deleg.count(|s| s.unserved += 1);
+                return Err(Code::Io);
             }
         };
-        served(waited)
+        self.strict_done(waited)
+    }
+
+    /// [`strict_served`], counting a refused wait in `cto.unserved`.
+    fn strict_done(&self, waited: constellation_meta::SessionWait) -> Result<(), Code> {
+        let refused = matches!(waited, constellation_meta::SessionWait::TimedOut(_));
+        let done = strict_served(waited);
+        if refused {
+            self.meta.read_delegations().count(|s| s.unserved += 1);
+        }
+        done
     }
 
     /// Plan 30 §M8: a write this node's FUSE fast path executed as the
@@ -1101,8 +1140,23 @@ impl View {
 /// when the core said the keys are under a stream of this node's
 /// (`ReadAnswer::Position::eio_on_timeout`): its replica may hold rows the
 /// log voided, or miss what the root completed since.
+///
+/// Since Q-STRICT-READ-EIO the core sets the flag on every position, and the
+/// round's end (`strict_served`) refuses every timed-out wait, so this check
+/// is redundant by design: it counts the refusal where the flag says so, and
+/// keeps the stream rule explicit if the flag is ever narrowed again.
 fn position_wait_refused(waited: &constellation_meta::SessionWait, eio_on_timeout: bool) -> bool {
     eio_on_timeout && matches!(waited, constellation_meta::SessionWait::TimedOut(_))
+}
+
+/// [`served`] for a strict read (`--cto strict`): a session wait that timed
+/// out ends `EIO` too (Q-STRICT-READ-EIO), never answered from a replica that
+/// has not reached the position the read is owed.
+pub(crate) fn strict_served(waited: constellation_meta::SessionWait) -> Result<(), Code> {
+    if matches!(waited, constellation_meta::SessionWait::TimedOut(_)) {
+        return Err(Code::Io);
+    }
+    served(waited)
 }
 
 pub(crate) fn served(waited: constellation_meta::SessionWait) -> Result<(), Code> {
@@ -1152,22 +1206,41 @@ impl View {
             .session_wait_cancellable(keys, &constellation_meta::Position::ZERO, &op_cancelled)
     }
 
-    /// [`Meta::session_wait_at`] for the op this thread runs.
-    fn wait_for_op_at(
+    /// [`Self::wait_for_op`] of a strict read: up to the strict wait span
+    /// (`read_span`), then `TimedOut`, which ends the read `EIO`.
+    fn strict_wait_for_op(&self, keys: &[ReadKey]) -> constellation_meta::SessionWait {
+        self.strict_wait_for_op_at(keys, &constellation_meta::Position::ZERO)
+    }
+
+    /// [`Self::wait_for_op_at`] of a strict read.
+    fn strict_wait_for_op_at(
         &self,
         keys: &[ReadKey],
         position: &constellation_meta::Position,
     ) -> constellation_meta::SessionWait {
         self.meta
-            .session_wait_cancellable(keys, position, &op_cancelled)
+            .session_wait_strict_cancellable(keys, position, &op_cancelled)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{jitter_fraction, position_wait_refused};
+    use super::Code;
+    use super::{jitter_fraction, position_wait_refused, served, strict_served};
     use constellation_meta::SessionWait;
     use std::time::Duration;
+
+    /// Q-STRICT-READ-EIO: a strict read whose session wait timed out ends
+    /// `EIO`; an ordinary (bounded) read's still answers from the replica.
+    #[test]
+    fn a_strict_wait_that_timed_out_is_refused_and_a_bounded_one_is_not() {
+        let d = Duration::from_millis(1);
+        assert_eq!(strict_served(SessionWait::TimedOut(d)), Err(Code::Io));
+        assert_eq!(served(SessionWait::TimedOut(d)), Ok(()));
+        assert_eq!(strict_served(SessionWait::Waited(d)), Ok(()));
+        assert_eq!(strict_served(SessionWait::Fast), Ok(()));
+        assert_eq!(strict_served(SessionWait::Unserved(d)), Err(Code::Io));
+    }
 
     #[test]
     fn a_position_wait_that_timed_out_is_refused_only_under_the_own_stream() {

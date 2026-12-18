@@ -173,6 +173,8 @@ mod qos_tests;
 mod quota_tests;
 #[cfg(test)]
 mod staging_code_tests;
+#[cfg(test)]
+mod strict_sites_tests;
 mod subtree_quota;
 #[cfg(test)]
 mod vfs_tests;

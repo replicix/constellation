@@ -1188,6 +1188,23 @@ impl Meta {
         )
     }
 
+    /// How long a strict read's session wait may last before it ends `EIO`
+    /// (Q-STRICT-READ-EIO): the derived `read_span`, set by the daemon. Zero
+    /// (unset): the session wait's own budget.
+    pub fn strict_wait_span(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            self.strict_wait_span_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_strict_wait_span(&self, span: std::time::Duration) {
+        self.strict_wait_span_ms.store(
+            u64::try_from(span.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     pub fn set_read_hold_span(&self, span: std::time::Duration) {
         self.read_hold_span_ms.store(
             u64::try_from(span.as_millis()).unwrap_or(u64::MAX),

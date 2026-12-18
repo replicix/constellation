@@ -27473,7 +27473,7 @@ fn s4_fix_pin(label: &str, config: fn() -> SimConfig, seed: u64) {
 
 /// Finder for the seed-pinned S4 tests (a re-pin scans for the seeds that
 /// still reach the path after a change moved the schedules):
-/// `AUTHORITY_SIM_FIND=merge-cut-row|w2|root-restart-tag`, seeds
+/// `AUTHORITY_SIM_FIND=merge-cut-row|w2|root-restart-tag|root-restart-alive`, seeds
 /// `AUTHORITY_SIM_START..+AUTHORITY_SIM_SEEDS`. Prints `FOUND <name> seed N`.
 #[test]
 #[ignore = "a finder, run by hand"]
@@ -27580,6 +27580,29 @@ fn s4_pin_finder() {
                 );
                 if a + w + l > 0 {
                     println!("FOUND {name} seed {seed} applied {a} woken {w} learn {l}");
+                }
+            }
+            "root-restart-alive" => {
+                // The 772 half of
+                // `s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle`:
+                // the control arm fails by the tag, the fix arm is clean and
+                // forwards a settle alive after a resume.
+                let Ok(fix) = std::panic::catch_unwind(|| {
+                    s4_pin_with(
+                        "sticky-s4-root-restart",
+                        || old_holder_reads(sticky_s4_root_restart_config()),
+                        seed,
+                        false,
+                    )
+                }) else {
+                    continue;
+                };
+                let sum = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
+                    fix.stats.values().map(f).sum()
+                };
+                if sum(|s| s.deleg_stream_resumes) > 0 && sum(|s| s.settles_cut_forwarded_alive) > 0
+                {
+                    println!("FOUND {name} seed {seed}");
                 }
             }
             "root-restart-tag" => {
@@ -27837,7 +27860,11 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // (ADR-79: a gated root holds a settle until it opens, which answers 8's and
     // 853's in the control arm too; of seeds 0..1,499 the finder gives 364 (with
     // 439, 475, 535, 689) for 8's half and 1037 for 853's.)
-    for seed in [772u64, 259, 1147] {
+    // (Q-STRICT-READ-EIO: a strict wait lasts up to the read span, which
+    // moved every strict schedule; 772's control arm no longer fails by the
+    // tag. Of seeds 0..1,999 the finder `root-restart-alive` (control fails by
+    // the tag, fix arm clean, a resume and a settle forwarded alive) gives 1864.)
+    for seed in [1864u64, 259, 1147] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             || old_holder_reads(sticky_s4_root_restart_config()),
@@ -27848,9 +27875,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            772 => assert!(
+            1864 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 772: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 1864: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
             259 => assert!(
                 phase > 0,
@@ -30388,13 +30415,21 @@ fn a_probe_to_a_root_lost_for_good_takes_the_lease_in_the_sim() {
 /// `EIO` when none comes in its budget, never degraded. The oracles exempt a
 /// degraded read, so a green run proves nothing by itself: the reads are counted
 /// per seed. No read of node 2 under `a/` ends degraded by the core's answer
-/// (path `degraded ReadIndex`), and none by the session wait but the pinned
-/// post-strand ones; some are refused by the core. A read the root answered with a position that this node's replica, cut
+/// (path `degraded ReadIndex`), and none by the session wait; some are refused
+/// by the core. A read the root answered with a position that this node's replica, cut
 /// from S3, does not reach within the session wait ends `EIO` too (the answer's
 /// `eio_on_timeout`: the keys are under this node's own stream), and so does a
 /// read that began after the log's end reached node 2 while it still holds the
-/// stream's state. A read after the state was dropped is an ordinary reader's
-/// (`post_strand_slow_replica_reads`).
+/// stream's state. A read after the state was dropped is an ordinary reader's,
+/// whose position wait that times out ends `EIO` too (Q-STRICT-READ-EIO).
+///
+/// Limits: the sim's `client_read` models the engine's rule itself (a strict
+/// wait that times out is recorded as unserved) and does not run the engine's
+/// `strict_read`, so `degraded_by_session_wait == 0` holds by that model.
+/// What proves the engine ends `EIO` at each of its call sites is the engine's
+/// `strict_sites_tests`; what the sim proves is the core's answers (`Unserved`
+/// at the budget, a position that carries the flag) and that no strict read
+/// is exempt from the oracles.
 #[test]
 fn an_abandoned_holder_serves_no_strict_read_past_its_last_renewal() {
     let mut refused = 0;
@@ -30418,10 +30453,10 @@ fn an_abandoned_holder_serves_no_strict_read_past_its_last_renewal() {
             "seed {seed}: node 2 answered a read of a/ degraded"
         );
         // The root's position that this S3-cut replica never reaches ends the
-        // read `EIO` as well (`ReadAnswer::Position::eio_on_timeout`).
+        // read `EIO` as well (`ReadAnswer::Position::eio_on_timeout`), also
+        // after the stream's state was dropped (Q-STRICT-READ-EIO).
         assert_eq!(
-            c.degraded_by_session_wait,
-            post_strand_slow_replica_reads(seed),
+            c.degraded_by_session_wait, 0,
             "seed {seed}: node 2 answered a read of a/ degraded by the session wait"
         );
         refused += c.refused;
@@ -30466,19 +30501,6 @@ fn an_abandoned_holder_that_reaches_its_root_answers_no_read_degraded() {
         answered += report.stats[&2].read_index_answered;
     }
     assert!(answered > 0, "the root answered none of node 2's reads");
-}
-
-/// The reads of node 2 under `a/` that end degraded by the session wait on a
-/// dense seed, after the stream's state was dropped (the log's end applied, the
-/// strand run): an ordinary reader's, whose replica, cut from S3 until a few
-/// seconds before, has not caught up to the root's position inside the wait
-/// (seed 89: one, at t=76.9 s, the stream dropped at 72.9 s, six stranded ops
-/// still to replay). Not the holder's authority: no stream of node 2's covers
-/// the keys then, and every strict reader of a slow replica degrades so (a
-/// strict read whose wait for the position times out ends `EIO` for every node
-/// is a separate, product-wide decision). Pinned exactly: any other is red.
-fn post_strand_slow_replica_reads(seed: u64) -> usize {
-    usize::from(seed == 89)
 }
 
 /// What became of node 2's strict reads under `a/` (the holder's directory):

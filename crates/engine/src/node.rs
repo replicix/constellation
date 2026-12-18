@@ -1282,9 +1282,14 @@ impl Engine {
         // wakes its FUSE threads before its driver).
         // ADR-57: how long a read of a key a pending acknowledged row touches
         // waits for the row before it fails with `EIO`.
+        let read_deadlines = constellation_authority::deadlines::Deadlines::new(&core_config);
         meta.set_read_hold_span(std::time::Duration::from_millis(
-            constellation_authority::deadlines::Deadlines::new(&core_config).read_hold_span,
+            read_deadlines.read_hold_span,
         ));
+        // Q-STRICT-READ-EIO: a strict read waits for its replica up to the
+        // read span (what a read grant or a restart quarantine can outlive),
+        // then ends `EIO`.
+        meta.set_strict_wait_span(std::time::Duration::from_millis(read_deadlines.read_span));
         {
             let off_core = off_core.clone();
             meta.session().set_lone_guard(Arc::new(move || {

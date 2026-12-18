@@ -834,6 +834,8 @@ pub struct Meta {
     /// How long a read of a held key waits before it is refused, ms
     /// ([`Meta::set_read_hold_span`]).
     pub(crate) read_hold_span_ms: AtomicU64,
+    /// [`Meta::strict_wait_span`], in milliseconds.
+    pub(crate) strict_wait_span_ms: AtomicU64,
     /// Reads refused after the span, and holds an operator's abandon
     /// released, since the process start.
     pub(crate) read_holds_refused: AtomicU64,
@@ -1627,6 +1629,7 @@ impl Meta {
             held_copies: std::sync::Mutex::new(Vec::new()),
             any_held_copy: std::sync::atomic::AtomicBool::new(false),
             read_hold_span_ms: AtomicU64::new(member::DEFAULT_READ_HOLD_SPAN_MS),
+            strict_wait_span_ms: AtomicU64::new(0),
             read_holds_refused: AtomicU64::new(0),
             read_holds_abandoned: AtomicU64::new(0),
             held_copy_last_warn_ms: std::sync::atomic::AtomicI64::new(i64::MIN),

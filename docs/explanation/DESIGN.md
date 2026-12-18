@@ -1845,7 +1845,12 @@ keys. Every FUSE read path (`lookup`, `getattr`, `readlink`, `open`, the
 first `readdir` chunk, `getxattr`, `listxattr`) waits until the replica
 reaches `observed`, unless speculation already covers the keys it reads.
 The wait is bounded by `CONSTELLATION_SESSION_WAIT_MS` (2 s); on timeout
-the read answers from the replica and is counted as degraded. The result
+a read answers from the replica and is counted as degraded; under
+`--cto strict` every read (not an unlink's replay or a lock grant's floor, and
+not with a zero session wait, which disables the wait) waits up to `read_span`
+and then fails with `EIO`
+([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window)
+item 6). The result
 is read-your-writes and monotonic reads for every client of a node, at no
 cost when the node is idle
 ([Close-to-open modes](../reference/features/cto-modes.md#session-guarantees)).

@@ -185,7 +185,7 @@ impl PlusPage<'_> {
         }
         if !keys.is_empty() {
             self.hold_epoch.set(self.view.meta.hold_epoch());
-            self.view.session_wait(&keys)?;
+            self.view.read_wait(&keys)?;
         }
         Ok(())
     }
