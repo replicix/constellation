@@ -43727,6 +43727,33 @@ mod s3_no_loops {
         assert!(h.meta.lookup(dir, "n9").unwrap().is_some());
     }
 
+    /// V2 (notholder review), the root's side of a rowless end past what it
+    /// holds: a release note that ends the stream at a cut above the root's
+    /// cursor does not end it. The root drains to the cut first
+    /// (`RecallPhase::Drained(cut)` ends at `cursor >= cut`), so a holder's
+    /// release never makes the root drop a row it does not have.
+    #[test]
+    fn a_rowless_end_above_the_roots_cursor_does_not_end_the_generation() {
+        let (mut h, dir, gen) = delegated_root();
+        h.core.dl.gens.get_mut(&gen).unwrap().delegate_heard = Some(w(h.now));
+        let cursor = h.core.dl.gens[&gen].cursor;
+        let dirs = h.core.dl.gens[&gen].dirs.keys().copied().collect();
+        let note = constellation_meta::locks::ReleaseNote {
+            dirs,
+            end_at: Some(cursor + 5),
+            locks: Default::default(),
+            leaving: false,
+            seal: false,
+            no_stream: false,
+        };
+        deliver_stream(&mut h, 3, gen, Vec::new(), Some(note));
+        h.archive_lands();
+        let g = &h.core.dl.gens[&gen];
+        assert!(!g.ended, "the generation ended past the root's cursor");
+        assert_eq!(g.recall, RecallPhase::Drained(cursor + 5));
+        assert!(h.meta.delegation_table().get(dir).is_some());
+    }
+
     /// W2 C4 (`sticky-s4-merge` with slow lease reads; seeds 576, 1367,
     /// 1710, 2111 on main, 1111, 2002, 3229, 3950 on the C3 prototype): the
     /// root redirected node 2's settle to the delegate of its subtree (a
@@ -87125,10 +87152,11 @@ mod step9_one_stream_per_node {
                 E::Undelegate => 12,
                 E::Epoch => 13,
                 E::LeaveOperator => 14,
+                E::Deposed => 15,
             }
         };
         assert_eq!(E::ALL.len(), E::COUNT);
-        assert_eq!(E::COUNT, place(E::LeaveOperator) + 1);
+        assert_eq!(E::COUNT, place(E::Deposed) + 1);
         for (i, e) in E::ALL.iter().enumerate() {
             assert_eq!(e.index(), i, "{e:?}");
             assert_eq!(place(*e), i, "{e:?}");
@@ -111993,12 +112021,12 @@ mod ackfix_mut;
 mod ackfix_req;
 #[path = "lockspan_model_tests.rs"]
 mod lockspan_model;
+#[path = "notholder_tests.rs"]
+mod notholder;
 #[path = "stale_root_tests.rs"]
 mod stale_root;
 #[path = "stickyleave_tests.rs"]
 mod stickyleave;
-#[path = "notholder_tests.rs"]
-mod notholder;
 
 #[path = "doubtfence_tests.rs"]
 mod doubtfence;

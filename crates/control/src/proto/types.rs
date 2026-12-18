@@ -273,7 +273,7 @@ pub struct StickyStreamStatus {
 pub struct StickyEndStatus {
     /// Why (`idle`, `unmount`, `suspend`, `command`, `handover`, `leave`,
     /// `claim`, `cross-own`, `dwell`, `singleton`, `unhonoured`, `abandon`,
-    /// `undelegate`, `epoch`, `leave-operator`).
+    /// `undelegate`, `epoch`, `leave-operator`, `deposed`).
     pub reason: String,
     pub gen: u64,
     pub dirs: Vec<u64>,

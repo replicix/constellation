@@ -10611,7 +10611,7 @@
           "type": "integer"
         },
         "reason": {
-          "description": "Why (`idle`, `unmount`, `suspend`, `command`, `handover`, `leave`,\n`claim`, `cross-own`, `dwell`, `singleton`, `unhonoured`, `abandon`,\n`undelegate`, `epoch`, `leave-operator`).",
+          "description": "Why (`idle`, `unmount`, `suspend`, `command`, `handover`, `leave`,\n`claim`, `cross-own`, `dwell`, `singleton`, `unhonoured`, `abandon`,\n`undelegate`, `epoch`, `leave-operator`, `deposed`).",
           "type": "string"
         }
       },

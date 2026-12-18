@@ -1804,8 +1804,6 @@ pub struct Stats {
     /// violation), by an operator's abandon, or by anything else (a TTL
     /// end, which the oracle `sticky_ends_only_by_holder_or_operator`
     /// fails).
-    /// A whole rowless release's note offered to the root again.
-    pub deleg_release_note_resent: u64,
     pub deleg_sticky_ended_released: u64,
     /// Plan 46 M1.3 step 12 (claim = release): a claim of the lease by the
     /// holder of a non-stealable stream journaled the stream's release row
@@ -1882,6 +1880,11 @@ pub struct Stats {
     /// when the holder's release row is journaled, or by the root when it ends
     /// the generation). Every other counter of the releases stays.
     pub sticky_ended: [u64; StickyEnd::COUNT],
+    /// A whole rowless release's note offered to the root again (a holder
+    /// deposed before its takeover gate opened).
+    pub deleg_release_note_resent: u64,
+    /// Whole releases queued for a stream the takeover gate stopped.
+    pub deleg_gate_stopped_releases: u64,
     /// ... requested (the command made) and given up (out of time: a drop the
     /// holder decided, or a drain that did not finish).
     pub deleg_sticky_idle_requested: u64,

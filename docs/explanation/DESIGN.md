@@ -926,7 +926,8 @@ settle instead of fencing it. The
 client hears the unsettled `EIO` at the deadlines, counted apart
 (`unsettled_nonstealable_holder`;
 [ADR-47](DECISIONS.md#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by),
-which replaced the requester's marks of
+whose amendment has a holder that was deposed before its takeover gate opened
+release its stopped stream to the next root, which replaced the requester's marks of
 [ADR-45](DECISIONS.md#adr-45-an-op-sent-to-a-non-stealable-holder-is-never-refused-for-good)). The
 settle window is the least (under `ack=s3` an op that a non-stealable holder
 may have run is held while the root answers it as alive and undecided, until

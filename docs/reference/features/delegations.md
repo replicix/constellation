@@ -1554,8 +1554,9 @@ row is journaled: `idle` (the idle release), `unmount`, `suspend`, `command`
 (`sticky.release`, also the network dispatcher's), `handover` (ADR-56),
 `leave` (the holder's own leave), `claim` (ADR-60), `cross-own` (the root's own
 grant released for an op across its boundary), `dwell` (the placement's release
-of it), `singleton` (the root is a singleton again) and `unhonoured` (the
-root's own grant was never honoured); and by the root when it ends the
+of it), `singleton` (the root is a singleton again) `unhonoured` (the
+root's own grant was never honoured) and `deposed` (the holder was deposed before
+its takeover gate opened and released the stream the gate stopped, ADR-47); and by the root when it ends the
 generation: `abandon` (`repair abandon`), `undelegate`, `epoch` (a
 continuation epoch's recall) and `leave-operator` (an operator's leave of the
 holder). Nothing is recorded for a release that gave up or still waits.

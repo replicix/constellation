@@ -4130,6 +4130,38 @@ longer pins it. The core tests (T1, and T7 with two cores, the lease holder
 and its successor; its control half shows the contradiction with the knob) carry the case
 itself.
 
+**Amendment (the gate-stopped holder).** A node that holds a non-stealable
+stream as a delegate and then takes the lease runs a takeover gate, which marks
+the stream ended at the gate (`deleg_ended_at_gate`) and stops it: the counter
+is the log's index of the stream, the rows above it leave the journal and
+replay by rid as root rows, and the gate ends the generation once it opens
+(after the read-delegation quarantine). The old comment that "the next root"
+ends it holds for a stealable stream only: a node deposed before its gate
+opened leaves the next root a live non-stealable generation that only its
+holder may end, so an op of another node under it was held for ever
+(`HolderUnreachable` answers, each refreshing ADR-77's hold; sim
+`sticky-s4-root-restart+s3ack` at the lease-reads arm, seeds 166, 215, 1128).
+The holder ends it, by the existing release: a node that does not hold the
+lease, whose stream is non-stealable, stopped, marked ended at the gate
+(the mark read failing closed) and still holds subtrees, queues a whole
+release of it (every event, level-triggered on the durable mark: a restart
+installs the stream stopped again, a command that ran out of time is made
+again; reason `deposed`). It goes once the stream is drained as any release's
+is (nothing in flight, not refused, `streamed_through` at the counter, no cap
+or lost dependency), rowless at the cut the counter names, to the lease holder
+it learned; a stopped stream's release is rowless and whole. The note is
+offered again, with a back-off, to the root the holder names until the root
+ends the generation (the first note may reach a node that is not the lease
+holder yet), never to the node itself: on its own tenure the gate is the only
+end, so a node that regained the lease does not release. The root takes a
+note as it takes any rowless release: it ends the generation only once its
+cursor has reached the cut (`Drained(cut)`), never past a row it lacks; the
+rows the strand took out of the stream are not in it, so the cut cannot end
+the generation past a row the holder still owes (they replay by rid, and the
+dedup by rid makes a retried op of the requester run once). The root does not
+end, abandon or expire a live non-stealable generation by itself, and ADR-77's
+hold is unchanged: the op is answered once the generation ends.
+
 See: `crates/authority/src/core/delegate.rs` (`delegate_try_execute`),
 `crates/authority/src/core/holder.rs` (`mutate_request`),
 `crates/authority/src/core/client.rs` (`send_forward`, `on_mutate_reply`),
