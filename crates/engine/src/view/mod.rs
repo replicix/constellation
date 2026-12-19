@@ -322,6 +322,9 @@ pub struct SyncHandle {
     /// driver into the core's ack tracker so `acked_through` has no gaps
     /// for the holder to stall behind.
     pub acked: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// The node's shutdown (or handoff) has begun: a strict read wait
+    /// ends `EIO` at once instead of running out its span.
+    pub stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SyncHandle {

@@ -530,3 +530,27 @@ fn an_interrupt_ends_a_strict_wait_before_the_span() {
     assert_eq!(got.map(|_| ()).map_err(|e| e.code()), Err(Code::Intr));
     assert!(started.elapsed() < Duration::from_millis(3_000));
 }
+
+/// The node's shutdown ends a strict wait that has run past the session
+/// budget with `EIO` at once, not after the whole span (and never as a
+/// served read).
+#[test]
+fn a_shutdown_ends_a_strict_wait_before_the_span() {
+    let (meta, fs, _tmp, _core, file) = lagging(true, true);
+    meta.session().set_budget_ms(50);
+    meta.set_strict_wait_span(Duration::from_millis(8_000));
+    let stopping = fs.sync.as_ref().expect("a sync handle").stopping.clone();
+    let started = std::time::Instant::now();
+    let got = std::thread::scope(|scope| {
+        let read = scope.spawn(|| strict_read_of(&fs, file));
+        std::thread::sleep(Duration::from_millis(300));
+        stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        read.join().unwrap()
+    });
+    assert_eq!(got, Err(Code::Io));
+    assert!(
+        started.elapsed() < Duration::from_millis(3_000),
+        "ended after {:?}",
+        started.elapsed()
+    );
+}

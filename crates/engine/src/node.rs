@@ -2120,6 +2120,7 @@ impl Engine {
                     incarnation: self.incarnation,
                     next_rid_seq: self.next_rid_seq.clone(),
                     acked: self.pending_acks.clone(),
+                    stopping: self.stop.clone(),
                 }),
                 coop: Some(self.coop.clone()),
                 staging_dir: self.staging_dir.clone(),
