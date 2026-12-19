@@ -322,9 +322,10 @@ pub struct SyncHandle {
     /// driver into the core's ack tracker so `acked_through` has no gaps
     /// for the holder to stall behind.
     pub acked: Arc<std::sync::Mutex<Vec<u64>>>,
-    /// The node's shutdown (or handoff) has begun: a strict read wait
-    /// ends `EIO` at once instead of running out its span.
-    pub stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// The replica can no longer advance (the drain's core shutdown was
+    /// answered, or a handoff closed P2P): a strict read wait ends `EIO`
+    /// at once instead of running out its span. Monotonic.
+    pub reads_abort: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SyncHandle {

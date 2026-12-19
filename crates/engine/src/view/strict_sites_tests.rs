@@ -539,12 +539,12 @@ fn a_shutdown_ends_a_strict_wait_before_the_span() {
     let (meta, fs, _tmp, _core, file) = lagging(true, true);
     meta.session().set_budget_ms(50);
     meta.set_strict_wait_span(Duration::from_millis(8_000));
-    let stopping = fs.sync.as_ref().expect("a sync handle").stopping.clone();
+    let abort = fs.sync.as_ref().expect("a sync handle").reads_abort.clone();
     let started = std::time::Instant::now();
     let got = std::thread::scope(|scope| {
         let read = scope.spawn(|| strict_read_of(&fs, file));
         std::thread::sleep(Duration::from_millis(300));
-        stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        abort.store(true, std::sync::atomic::Ordering::Relaxed);
         read.join().unwrap()
     });
     assert_eq!(got, Err(Code::Io));
@@ -553,4 +553,42 @@ fn a_shutdown_ends_a_strict_wait_before_the_span() {
         "ended after {:?}",
         started.elapsed()
     );
+}
+
+/// The abort flag only ends a wait: a read whose replica is already at the
+/// position it is owed is served, flag or not.
+#[test]
+fn an_abort_does_not_refuse_a_read_the_replica_already_satisfies() {
+    let (_meta, fs, _tmp, _core, file) = lagging(true, false);
+    fs.sync
+        .as_ref()
+        .expect("a sync handle")
+        .reads_abort
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(strict_read_of(&fs, file), Ok(true));
+}
+
+/// A caller's interrupt that came with the abort stays `EINTR`, not `EIO`.
+#[test]
+fn an_interrupt_with_an_abort_ends_eintr() {
+    let (meta, fs, _tmp, _core, file) = lagging(true, true);
+    meta.session().set_budget_ms(50);
+    meta.set_strict_wait_span(Duration::from_millis(8_000));
+    fs.sync
+        .as_ref()
+        .expect("a sync handle")
+        .reads_abort
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let caller = Caller::root();
+    let cancel = constellation_vfs::CancelToken::new();
+    cancel.cancel();
+    let got = Blocking::run(|r| {
+        fs.getattr(
+            &ctx(OpKind::Getattr, &caller).with_cancel(&cancel),
+            file,
+            None,
+            r,
+        )
+    });
+    assert_eq!(got.map(|_| ()).map_err(|e| e.code()), Err(Code::Intr));
 }

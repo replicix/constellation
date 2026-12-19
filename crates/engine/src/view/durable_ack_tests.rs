@@ -91,7 +91,7 @@ pub(super) fn holder_fs(
                 locks: None,
                 next_rid_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 acked: Arc::new(std::sync::Mutex::new(Vec::new())),
-                stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                reads_abort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
             coop: None,
             staging_dir: dir.path().join("staging"),

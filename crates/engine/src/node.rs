@@ -377,6 +377,11 @@ pub struct Engine {
     pins: Arc<pin::PinManager>,
     reintegration: Arc<reintegrate::ReintegrationState>,
     stop: Arc<AtomicBool>,
+    /// The replica can no longer advance (a handoff closed P2P, or the
+    /// drain's `Control::Shutdown` was answered): a strict read wait ends
+    /// `EIO` at once instead of running out its span. Set once, never
+    /// cleared; not derived from `stop`, which the drain sets first.
+    reads_abort: Arc<AtomicBool>,
     /// [`Self::stop_for_local_handoff`] started: the snapshot batcher
     /// starts no more batches (`EngineBatchHost::handing_off`).
     handing_off: Arc<AtomicBool>,
@@ -1942,6 +1947,7 @@ impl Engine {
             pins,
             reintegration,
             stop,
+            reads_abort: Arc::new(AtomicBool::new(false)),
             handing_off,
             rt,
             started: Instant::now(),
@@ -2120,7 +2126,7 @@ impl Engine {
                     incarnation: self.incarnation,
                     next_rid_seq: self.next_rid_seq.clone(),
                     acked: self.pending_acks.clone(),
-                    stopping: self.stop.clone(),
+                    reads_abort: self.reads_abort.clone(),
                 }),
                 coop: Some(self.coop.clone()),
                 staging_dir: self.staging_dir.clone(),
@@ -2519,6 +2525,10 @@ impl Engine {
         // other peer drop this incarnation now, so the successor's first
         // request is answered at once.
         self.close_p2p_for_successor();
+        // From here the replica takes no new log; the successor serves. Fresh
+        // dispatch is already stopped (the views were detached before the
+        // commit), so only waits in flight are ended.
+        self.reads_abort.store(true, Ordering::SeqCst);
         synced?;
         Ok(held)
     }
@@ -2675,11 +2685,18 @@ impl Engine {
             // `Control::Shutdown` — a release like any other (nothing new
             // executes locally from here on), after which the core stops.
             let (reply, receive) = tokio::sync::oneshot::channel();
-            self.sync_tx
+            if self
+                .sync_tx
                 .send(crate::sync::SyncRequest::Shutdown { reply })
-                .map_err(|_| anyhow::anyhow!("sync task is not running"))?;
-            receive
-                .await
+                .is_err()
+            {
+                self.reads_abort.store(true, Ordering::SeqCst);
+                return Err(anyhow::anyhow!("sync task is not running"));
+            }
+            let answered = receive.await;
+            // The core is answered or gone: it applies nothing more.
+            self.reads_abort.store(true, Ordering::SeqCst);
+            answered
                 .map_err(|_| anyhow::anyhow!("sync task stopped before the final flush"))?
                 .map_err(anyhow::Error::msg)
         };
