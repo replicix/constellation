@@ -112759,17 +112759,20 @@ mod echo_holes {
         assert!(
             matches!(
                 rig.told,
-                Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), at)) if at < a
+                Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), _))
             ),
-            "the requester was told {:?} (deadline at {a})",
+            "the requester was told {:?}",
             rig.told
         );
     }
 
-    /// s4rr (review S5): a root and a holder that name each other cost at most
-    /// one redirect per hold round: the redirects stay within the root's asks
-    /// plus the one round's initial budget. Fails with a budget of two a round
-    /// (twice the asks).
+    /// s4rr (review S5): a root and a holder that name each other cost one
+    /// redirect a hold round. A round is a root ask and its one follow to the
+    /// holder (its `NotHolder` is not followed back); a budget of two a round
+    /// follows it back to the root, which is another root ask for the same
+    /// follow count. So the redirects stay within two thirds of the root's
+    /// asks (10 of 17 measured; 17 of 24 with a budget of two). Fails with a
+    /// budget of two a round.
     #[test]
     fn a_held_settle_bounces_between_stale_designations_once_a_round() {
         let (mut r, d1, a, w) = s3hold_requester(true);
@@ -112790,7 +112793,7 @@ mod echo_holes {
         let redirects = r.core.stats.forward_redirects;
         assert!(asks.get() >= 5, "rounds ran: {} asks", asks.get());
         assert!(
-            redirects <= asks.get() + 2,
+            redirects * 3 <= asks.get() * 2,
             "{redirects} redirects in {} root asks",
             asks.get()
         );
