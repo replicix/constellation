@@ -1218,8 +1218,22 @@ impl View {
         keys: &[ReadKey],
         position: &constellation_meta::Position,
     ) -> constellation_meta::SessionWait {
-        self.meta
-            .session_wait_strict_cancellable(keys, position, &op_cancelled)
+        let stopping = || {
+            self.sync
+                .as_ref()
+                .is_some_and(|h| h.stopping.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let waited = self
+            .meta
+            .session_wait_strict_cancellable(keys, position, &|| op_cancelled() || stopping());
+        // Ended by the shutdown, not by the caller's interrupt: `EIO`,
+        // never an answer from a replica that has not reached the read.
+        match waited {
+            constellation_meta::SessionWait::Interrupted(d) if !op_cancelled() && stopping() => {
+                constellation_meta::SessionWait::Unserved(d)
+            }
+            other => other,
+        }
     }
 }
 
