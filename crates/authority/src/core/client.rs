@@ -7957,9 +7957,7 @@ impl Core {
         };
         c.hold_final_asked = true;
         c.hold_final_until = Some(at);
-        if let Some(t) = c.timer.take() {
-            self.cancel_timer(t, out);
-        }
+        self.open_hold_round(rid, out);
         self.extend_settle_deadline(rid, at, fired, out);
         self.stats.unsettled_hold_final_asks += 1;
         self.send_forward(now, rid, to, routed, replica, out);
@@ -8001,6 +7999,27 @@ impl Core {
             .map(|n| (n, touched))
     }
 
+    /// ADR-77: a hold ask (the idle re-ask, the final ask) is a round of its
+    /// own: its timer is dropped and one redirect is left for the root's
+    /// `NotHolder` naming the delegate that holds the op's row, which one
+    /// follow reaches. A budget spent while that delegate was cut off (every
+    /// follow lost) would never be refilled and the hold would ask the root
+    /// alone, which answers `NotHolder` for ever (`sticky-s4-root-restart` lr
+    /// seeds 494, 736, 1989). At most one follow per round, so a ping-pong
+    /// between two stale designations costs 2 sends a round, not 3. Only a
+    /// settle is held (`hold_applies`).
+    pub(crate) fn open_hold_round(&mut self, rid: Rid, out: &mut Vec<Action>) {
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return;
+        };
+        if c.settle {
+            c.redirected = c.redirected.min(1);
+        }
+        if let Some(t) = c.timer.take() {
+            self.cancel_timer(t, out);
+        }
+    }
+
     /// ADR-77: a held op that waits with no timer armed (or on the lease
     /// path, which spends attempts the hold does not have) asks the root
     /// routed 0 again, spending no attempt.
@@ -8033,18 +8052,7 @@ impl Core {
         let (to, routed) = self
             .hold_ask_target(now, rid, Some(root), replica)
             .unwrap_or((root, 0));
-        if let Some(t) = self.clients.get_mut(&rid).and_then(|c| c.timer.take()) {
-            self.cancel_timer(t, out);
-        }
-        // Each idle re-ask is a round of its own: the root's `NotHolder`
-        // naming the delegate that holds the op's row is followed once more.
-        // A budget spent while that delegate was cut off (every follow lost)
-        // would never be refilled and the hold would re-ask the root alone,
-        // which answers `NotHolder` for ever (`sticky-s4-root-restart` lr
-        // seeds 494, 736, 1989).
-        if let Some(c) = self.clients.get_mut(&rid) {
-            c.redirected = 0;
-        }
+        self.open_hold_round(rid, out);
         self.send_forward(now, rid, to, routed, replica, out);
     }
 

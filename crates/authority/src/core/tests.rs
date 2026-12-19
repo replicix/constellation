@@ -112716,6 +112716,103 @@ mod echo_holes {
         assert_eq!(r.core.stats.unsettled_hold_final_asks, 1);
     }
 
+    /// The requester's links to the root (1) and the holder (3) are up.
+    fn link_root_and_holder(r: &mut Harness) {
+        let now = WaitMs(r.now.0);
+        r.step(Event::Peers {
+            registry_complete: true,
+            links: [1, 3]
+                .into_iter()
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: true,
+                    last_seen: Some(now),
+                    rtt_ms: Some(1),
+                    since: Some(now),
+                })
+                .collect(),
+            lapses: 0,
+        });
+    }
+
+    /// s4rr: a held settle whose redirect budget the root's `NotHolder` spent
+    /// while the holder was cut off (every follow lost) follows the root's
+    /// redirect again in the next hold round, and the holder's answer ends
+    /// it. Fails without the refill: the hold asks the root alone, which names
+    /// the holder for ever, and the op is told in doubt at its deadline.
+    #[test]
+    fn a_held_settle_follows_the_roots_redirect_again_once_the_cut_holder_answers() {
+        let (mut r, d1, a, w) = s3hold_requester(true);
+        link_root_and_holder(&mut r);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let settling = a - w + 500;
+        let back = settling + 5_000;
+        let mut root = move |at: u64| {
+            Some(if at < settling {
+                unreachable_outcome()
+            } else {
+                (MutateOutcome::NotHolder { holder: 3 }, 7)
+            })
+        };
+        let mut holder = move |at: u64| (at >= back).then(|| (final_outcome(), 7));
+        rig.run(&mut r, NEVER, &mut root, &mut holder);
+        assert!(
+            matches!(
+                rig.told,
+                Some((ClientReply::Outcome(MutateOutcome::Errno(Code::Exists)), at)) if at < a
+            ),
+            "the requester was told {:?} (deadline at {a})",
+            rig.told
+        );
+    }
+
+    /// s4rr (review S5): a root and a holder that name each other cost at most
+    /// one redirect per hold round: the redirects stay within the root's asks
+    /// plus the one round's initial budget. Fails with a budget of two a round
+    /// (twice the asks).
+    #[test]
+    fn a_held_settle_bounces_between_stale_designations_once_a_round() {
+        let (mut r, d1, a, w) = s3hold_requester(true);
+        link_root_and_holder(&mut r);
+        let mut rig = Rig::start(&mut r, d1, 1, false);
+        let settling = a - w + 500;
+        let asks = std::cell::Cell::new(0u64);
+        let mut root = |at: u64| {
+            Some(if at < settling {
+                unreachable_outcome()
+            } else {
+                asks.set(asks.get() + 1);
+                (MutateOutcome::NotHolder { holder: 3 }, 7)
+            })
+        };
+        let mut holder = |_| Some((MutateOutcome::NotHolder { holder: 1 }, 7));
+        rig.run(&mut r, settling + 20_000, &mut root, &mut holder);
+        let redirects = r.core.stats.forward_redirects;
+        assert!(asks.get() >= 5, "rounds ran: {} asks", asks.get());
+        assert!(
+            redirects <= asks.get() + 2,
+            "{redirects} redirects in {} root asks",
+            asks.get()
+        );
+    }
+
+    /// s4rr (review S4): the refill is a settle's; any other op keeps its
+    /// budget.
+    #[test]
+    fn a_hold_round_refills_only_a_settles_redirect_budget() {
+        let (mut r, d1, _, _) = s3hold_requester(true);
+        let rig = Rig::start(&mut r, d1, 1, false);
+        let mut out = Vec::new();
+        for (settle, want) in [(false, 2), (true, 1)] {
+            let c = r.core.clients.get_mut(&rig.rid).expect("the op runs");
+            c.settle = settle;
+            c.redirected = 2;
+            r.core.open_hold_round(rig.rid, &mut out);
+            let c = r.core.clients.get(&rig.rid).expect("the op runs");
+            assert_eq!(c.redirected, want, "settle {settle}");
+        }
+    }
+
     /// s3hold (review S1), `ack=s3`: a `Held` that says the row is held
     /// behind a lost chunk (and does not say its hold ends) does not hold the
     /// op: ADR-58 C5's labelled end stands.
