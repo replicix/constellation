@@ -3818,15 +3818,12 @@ fn a_held_settle_follows_the_roots_redirect_to_the_holder_once_it_is_reached_in_
 /// unsettled `EIO` came while the root was reachable (I4).
 #[test]
 fn a_settle_cut_off_from_the_roots_designee_asks_the_root_again_in_the_sim() {
-    let cells: [(&str, fn() -> SimConfig, &[u64]); 2] = [
-        ("sticky-s4-merge", sticky_s4_merge_config, &[1313, 716]),
-        (
-            "sticky-s4-root-restart",
-            sticky_s4_root_restart_config,
-            &[1230],
-        ),
+    let cells: [(&str, fn() -> SimConfig, u64); 3] = [
+        ("sticky-s4-merge", sticky_s4_merge_config, 1313),
+        ("sticky-s4-merge", sticky_s4_merge_config, 716),
+        ("sticky-s4-root-restart", sticky_s4_root_restart_config, 1230),
     ];
-    for (label, config, seeds) in cells {
+    for (label, config, seed) in cells {
         let config = strict(
             SimConfig {
                 lease_reads: SLOW_LEASE_READS,
@@ -3834,15 +3831,13 @@ fn a_settle_cut_off_from_the_roots_designee_asks_the_root_again_in_the_sim() {
             },
             "unsettled",
         );
-        for &seed in seeds {
-            run_seed(seed, config.clone()).unwrap_or_else(|e| {
-                panic!(
-                    "{label}+unsettled seed {seed}: {e}\n  replay with \
-                     AUTHORITY_SIM_CONFIG={label}+unsettled \
-                     AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
-                )
-            });
-        }
+        run_seed(seed, config).unwrap_or_else(|e| {
+            panic!(
+                "{label}+unsettled seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG={label}+unsettled \
+                 AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+            )
+        });
     }
 }
 
@@ -27830,18 +27825,18 @@ fn s4_merge_the_cut_row_does_not_wait_out_the_roots_backoff() {
     // 7% and 38% of the seeds). The finder `s4_pin_finder` (`merge-cut-row`)
     // finds 633 and 689 of seeds 0..2,499 with the start-latched wait; 633 is
     // the original pin.)
+    // (A settle cut off from the root's designee asks the root again instead
+    // of taking the lease path: no seed of 0..7,499 has the control arm fail
+    // by the tag, a resume sent and a settle woken from an acquire wait on
+    // this configuration any more. 633 keeps the first two; the woken settle
+    // is pinned by seed 259 of
+    // `s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle`.)
     let fix = s4_pin_with("sticky-s4-merge", sticky_s4_merge_config, 633, false);
-    // The path the pin is chosen for: a stream resume, and a settle woken
-    // from its acquire wait.
+    // The path the pin is chosen for: a stream resume.
     let [sent, ..] = fix.resume_counts;
-    let phase: u64 = fix
-        .stats
-        .values()
-        .map(|s| s.settles_woken_at_cut_phase)
-        .sum();
     assert!(
-        sent > 0 && phase > 0,
-        "seed 633: resumes sent {sent}, settles woken from the acquire waits {phase}: the seed no longer exercises the path"
+        sent > 0,
+        "seed 633: resumes sent {sent}: the seed no longer exercises the path"
     );
 }
 
@@ -27927,7 +27922,10 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // moved every strict schedule; 772's control arm no longer fails by the
     // tag. Of seeds 0..1,999 the finder `root-restart-alive` (control fails by
     // the tag, fix arm clean, a resume and a settle forwarded alive) gives 1864.)
-    for seed in [1864u64, 259, 1147] {
+    // (A settle cut off from the root's designee asks the root again instead
+    // of taking the lease path, which moved 1864's control arm off the tag; of
+    // seeds 0..1,999 the same finder gives 145, 576, 746 and 1288.)
+    for seed in [576u64, 259, 1147] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             || old_holder_reads(sticky_s4_root_restart_config()),
@@ -27938,9 +27936,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            1864 => assert!(
+            576 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 1864: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 576: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
             259 => assert!(
                 phase > 0,
