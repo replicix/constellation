@@ -27953,8 +27953,8 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // the tag, fix arm clean, a resume and a settle forwarded alive) gives 1864.)
     // (A settle cut off from the root's designee asks the root again instead
     // of taking the lease path, which moved 1864's control arm off the tag; of
-    // seeds 0..1,999 the same finder gives 145, 576, 746 and 1288.)
-    for seed in [576u64, 259, 1147] {
+    // seeds 0..1,999 the same finder gives 145, 576, 746 and 1288, which replace 1864 and 1147.)
+    for seed in [576u64, 259, 1288] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             || old_holder_reads(sticky_s4_root_restart_config()),
