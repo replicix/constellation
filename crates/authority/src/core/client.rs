@@ -3681,6 +3681,21 @@ impl Core {
                     }
                     return;
                 }
+                // A settle's root names a designee this node cannot reach
+                // (cut off from it): the root is the one that answers, once
+                // the designee's stream is released, so ask it again after
+                // a backoff. Following would spend the redirect budget on
+                // lost sends, and the lease path that follows takes more
+                // than a root run may last (`sticky-s4-merge+unsettled` lr
+                // seed 1313, `sticky-s4-root-restart+unsettled` lr 1230).
+                if names_delegate
+                    && holder != self.cfg.node_id
+                    && self.clients.get(&rid).is_some_and(|c| c.settle)
+                    && !self.reaches(now, holder)
+                {
+                    self.settle_hold_backoff(now, rid, false, out);
+                    return;
+                }
                 let c = self.clients.get_mut(&rid).expect("present");
                 // (Fence C9.3: an inbox-ever rid follows the redirect too. No
                 // designee runs one under a non-stealable generation, and a
