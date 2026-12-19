@@ -204,6 +204,9 @@ pub(crate) struct ArchiveWait {
     pub(crate) gen: u64,
     /// When it was last heard (the wait clock).
     pub(crate) heard: WaitMs,
+    /// When this node was first heard for this wait: the start of the span
+    /// within which a stale wait may be revived (`archive_wait_revives`).
+    pub(crate) since: WaitMs,
     /// `Held { Archive }`: the op ran there.
     pub(crate) decided: bool,
     /// The sends since: the probe alternation.
@@ -3500,14 +3503,13 @@ impl Core {
                     // op has no budget to wait with: it is held as a plain
                     // `Held` holds it.)
                     if c.policy != Policy::BestEffort {
-                        let sends = c
-                            .archive_wait
-                            .filter(|a| a.node == from && a.decided)
-                            .map_or(0, |a| a.sends);
+                        let same = c.archive_wait.filter(|a| a.node == from && a.decided);
+                        let sends = same.map_or(0, |a| a.sends);
                         c.archive_wait = Some(ArchiveWait {
                             node: from,
                             gen: 0,
                             heard: now.wait,
+                            since: same.map_or(now.wait, |a| a.since),
                             decided: true,
                             sends,
                         });
@@ -3819,6 +3821,7 @@ impl Core {
             node: from,
             gen,
             heard: now.wait,
+            since: same.map_or(now.wait, |a| a.since),
             decided: same.is_some_and(|a| a.decided),
             sends: same.map_or(0, |a| a.sends),
         });
@@ -3846,37 +3849,93 @@ impl Core {
             .map(|aw| aw.heard.plus(self.dl_t().settle_window))
     }
 
-    /// ADR-87 (2.2.3, amended, seed 1671): a kept wait that has gone stale
+    /// A `Held` that says its sender is alive and has not decided the op: a
+    /// plain, gate or releasing one (a decided one is `HoldKind::Archive`).
+    fn holds_undecided(outcome: &MutateOutcome) -> bool {
+        matches!(
+            outcome,
+            MutateOutcome::Held {
+                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Releasing,
+                ..
+            }
+        )
+    }
+
+    /// `rid`'s archive wait was heard at `now` (never earlier than before).
+    fn refresh_archive_wait(&mut self, rid: Rid, now: Now) {
+        if let Some(a) = self
+            .clients
+            .get_mut(&rid)
+            .and_then(|c| c.archive_wait.as_mut())
+        {
+            a.heard = a.heard.max(now.wait);
+        }
+    }
+
+    /// ADR-87 (2.2.3, amendment B, seed 1671): a kept wait that has gone stale
     /// (its node said nothing for a settle window, e.g. it crashed) is
-    /// refreshed by an open, current `Held` of the node waited for, at the
-    /// generation it was kept under: the node is alive again and has not let
-    /// go of the op. Only `heard` moves, so the op asks that node again by the
-    /// existing resend; nothing is executed or settled here. The request is
-    /// open (`on_mutate_reply` unmapped it for this very answer). Any other
-    /// node, generation or outcome leaves the wait as it was.
+    /// revived by an undecided `Held` of the node waited for, at the
+    /// generation the wait was kept under: the node is alive again and has not
+    /// let go of the op. Only `heard` moves, so the op's next backoff asks
+    /// that node again by the path its node's role has (`archive_resend`, or
+    /// `root_archive_resend` for an open root); nothing is executed or settled
+    /// here. Called only for the reply to the op's current send (the phase is
+    /// `Forwarded` with that request: `on_mutate_reply` returns before this
+    /// otherwise, and a late request never gets here). Not revived: another
+    /// node or generation, a decided wait or the root's own epoch hold (the
+    /// generation 0: nothing re-asks them), a generation the table shows
+    /// ended (a void cut, a newer owner, or no longer owned by the node) or
+    /// a wait first heard more than `settle_cap_span` ago, so that a node
+    /// that comes and goes cannot hold the op for ever. A `NotHolder` or
+    /// `Fenced` from the node drops the wait, as it drops a fresh one.
     fn archive_wait_revives(
         &mut self,
         now: Now,
         rid: Rid,
         from: NodeId,
         (outcome, gen): (&MutateOutcome, u64),
+        replica: &dyn Replica,
     ) {
-        if !matches!(
-            outcome,
-            MutateOutcome::Held {
-                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Releasing,
-                ..
-            }
-        ) {
+        let Some(aw) = self.clients.get(&rid).and_then(|c| c.archive_wait) else {
+            return;
+        };
+        if aw.node != from {
             return;
         }
-        if let Some(aw) = self
-            .clients
-            .get_mut(&rid)
-            .and_then(|c| c.archive_wait.as_mut())
-            .filter(|aw| aw.node == from && aw.gen == gen)
+        if matches!(
+            outcome,
+            MutateOutcome::NotHolder { .. } | MutateOutcome::Fenced { .. }
+        ) {
+            self.drop_archive_wait(rid);
+            return;
+        }
+        if !Self::holds_undecided(outcome)
+            || aw.decided
+            || aw.gen == 0
+            || aw.gen != gen
+            || now.wait >= aw.since.plus(self.dl_t().settle_cap_span)
         {
-            aw.heard = aw.heard.max(now.wait);
+            return;
+        }
+        if replica.void_cut(aw.gen).is_some() {
+            self.drop_archive_wait(rid);
+            return;
+        }
+        let Some(keys) = self
+            .clients
+            .get(&rid)
+            .map(|c| super::holder::keys_of_op_in(&c.op, replica))
+        else {
+            return;
+        };
+        match replica.resolve_ownership(&keys) {
+            Ownership::Delegated(d) if d.gen == aw.gen && d.node == aw.node => {
+                self.refresh_archive_wait(rid, now);
+            }
+            Ownership::Delegated(d) if d.gen > aw.gen => self.drop_archive_wait(rid),
+            // (Another owner or the root: nothing says the node still holds
+            // the op's keys: not revived, kept as it was.)
+            _ => {}
         }
     }
 
@@ -3899,7 +3958,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> bool {
         let Some(aw) = self.archive_wait_fresh(now, rid) else {
-            self.archive_wait_revives(now, rid, from, (outcome, gen));
+            self.archive_wait_revives(now, rid, from, (outcome, gen), replica);
             return false;
         };
         if from == aw.node {
@@ -3910,26 +3969,17 @@ impl Core {
                 if let Some(c) = self.clients.get_mut(&rid) {
                     c.archive_wait = None;
                 }
-            } else if matches!(
-                outcome,
-                MutateOutcome::Held {
-                    kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Releasing,
-                    ..
-                }
-            ) {
+            } else if Self::holds_undecided(outcome) {
                 // (N-2 amended, sweep seeds 113 and 160: the node waited for ran
                 // the op and holds its answer, or holds it for another reason,
                 // and says so with a `Held` of any kind. It is alive and has not
                 // let go: the wait is refreshed, for a settle as for any op, as
                 // a `Held` of kind `Archive` refreshes it. The generation stays
                 // the route; every outer bound is unchanged.)
-                if let Some(a) = self
-                    .clients
-                    .get_mut(&rid)
-                    .and_then(|c| c.archive_wait.as_mut())
-                {
-                    a.heard = now.wait;
-                }
+                // (No generation check, unlike the revival of a stale wait: a
+                // fresh wait is the route in use, and the reply's generation
+                // is whatever route it was answered on.)
+                self.refresh_archive_wait(rid, now);
             }
             return false;
         }

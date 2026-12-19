@@ -686,12 +686,13 @@ fn plain_held(retry_ms: u64) -> MutateOutcome {
     }
 }
 
-/// A requester whose wait for node 3 (generation 7) went stale while node 3
-/// was down and the root it has cached is cut off: both stay silent for a
-/// settle window and a half. Returns the world and its driver, the clock at
-/// the stale moment.
-fn stale_wait_world() -> (Harness, Sim, u64) {
-    let (mut r, d1) = world();
+/// An op whose wait for node 3 (generation 7) went stale while node 3 was
+/// down: it stayed silent for a settle window and a half (and, for the
+/// requester node 2, the root it has cached was cut off). `root` makes the op
+/// the root's own (node 1), else it is node 2's. Returns the world, its
+/// driver, and the clock at the stale moment.
+fn stale_wait_world_of(root: bool) -> (Harness, Sim, u64) {
+    let (mut r, d1) = if root { root_world() } else { world() };
     let op = create_in(&r, d1, "f");
     let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
     let hold = awaiting(&r, 7);
@@ -701,14 +702,18 @@ fn stale_wait_world() -> (Harness, Sim, u64) {
         3 if s.at < 120 => Some((hold.clone(), 7)),
         _ => None,
     });
-    sim.run(&mut r, 120, &mut script);
+    let mut root_script = |s: &Sent| (s.to == 3 && s.at < 120).then(|| (hold.clone(), 7));
+    let script: Script<'_> = if root { &mut root_script } else { &mut script };
+    sim.run(&mut r, 120, &mut *script);
     assert!(
         sim.op(&r).archive_wait.is_some_and(|aw| aw.node == 3),
         "the wait did not start: {:?}",
         sim.op(&r).archive_wait
     );
-    r.core.note_p2p_result(r.clk(), 1, false);
-    sim.run(&mut r, down_until, &mut script);
+    if !root {
+        r.core.note_p2p_result(r.clk(), 1, false);
+    }
+    sim.run(&mut r, down_until, script);
     assert!(sim.told.is_none(), "ended while silent: {:?}", sim.told);
     let aw = sim.op(&r).archive_wait.expect("a stale wait is kept");
     assert!(
@@ -718,13 +723,17 @@ fn stale_wait_world() -> (Harness, Sim, u64) {
     (r, sim, down_until)
 }
 
+fn stale_wait_world() -> (Harness, Sim, u64) {
+    stale_wait_world_of(false)
+}
+
 /// U12r (sweep seed 1671, `sticky-holder-root-cut-requester-too`): the node
 /// waited for crashed and came back; its wait had gone stale. Its open,
-/// current `Held` revives the wait, so the op asks it again, not the cached
-/// root that is cut off, and is not ended in doubt while it answers. Fails
-/// on main: the stale wait is not refreshed by the `Held`, the backoff
-/// prefers the cached root and asks the node only once more, near the
-/// deadline.
+/// current `Held` revives the wait, so the op asks it again (a non-root
+/// requester by `archive_resend`), not only the cached root that is cut off,
+/// and is not ended in doubt while it answers. Fails on main: the stale wait
+/// is not refreshed by the `Held`, the backoff prefers the cached root and
+/// asks the node only once more, near the deadline.
 #[test]
 fn u12r_a_held_from_the_node_of_a_stale_wait_revives_it() {
     let (mut r, mut sim, back) = stale_wait_world();
@@ -734,6 +743,7 @@ fn u12r_a_held_from_the_node_of_a_stale_wait_revives_it() {
         _ => None,
     };
     let after = sim.sent.len();
+    let stale_heard = sim.op(&r).archive_wait.expect("stale wait").heard;
     sim.run(&mut r, back + 3 * w, &mut script);
     assert!(
         sim.told.is_none(),
@@ -743,59 +753,181 @@ fn u12r_a_held_from_the_node_of_a_stale_wait_revives_it() {
     let asked = sim.sent[after..].iter().filter(|s| s.to == 3).count();
     assert!(asked >= 4, "the node was asked {asked} times in 3 windows");
     let aw = sim.op(&r).archive_wait.expect("the wait stays");
-    let age = r.clk().wait.since(aw.heard);
-    assert!(age >= 0 && (age as u64) < w, "refreshed {age} ms ago");
+    assert!(aw.heard > stale_heard, "not revived: {aw:?}");
+}
+
+/// U12r for the root's own op: the re-ask is `root_archive_resend`, routed by
+/// the wait's generation. The `Held` answers an open send set up by hand
+/// (approximation, stated: `open_send`; the root sends nothing to a node whose
+/// wait is stale, so no timer-driven send exists to answer).
+#[test]
+fn u12r_root_a_held_from_the_node_of_a_stale_wait_revives_it() {
+    let (mut r, mut sim, back) = stale_wait_world_of(true);
+    let (_, w, _) = windows(&r);
+    open_send(&mut r, &sim, OpId(9_100));
+    let before = sim.op(&r).archive_wait.expect("stale wait").heard;
+    let out = r.step(answer_event(3, OpId(9_100), plain_held(400), 7));
+    sim.feed(out);
+    let aw = sim.op(&r).archive_wait.expect("the wait stays");
+    assert!(aw.heard > before, "not revived: {aw:?}");
+    let mut script = |s: &Sent| (s.to == 3).then(|| (plain_held(400), 7));
+    let after = sim.sent.len();
+    sim.run(&mut r, back + w, &mut script);
+    assert!(sim.told.is_none(), "ended: {:?}", sim.told);
+    let asked: Vec<_> = sim.sent[after..].iter().filter(|s| s.to == 3).collect();
+    assert!(asked.len() >= 2, "asked {} times", asked.len());
+    assert!(asked.iter().all(|s| s.routed_gen == 7), "{asked:?}");
 }
 
 /// Opens a send of the stale-wait op to node 3 by hand (approximation,
-/// stated: the phase and the request map are set, not driven by a timer) and
-/// returns its request id.
+/// stated: the phase and the request map are set, not driven by a timer).
 fn open_send(r: &mut Harness, sim: &Sim, req: OpId) {
     r.core.by_req.insert(req, sim.rid);
     let c = r.core.clients.get_mut(&sim.rid).expect("op");
     c.phase = Phase::Forwarded { req, holder: 3 };
 }
 
+/// The stale wait of [`stale_wait_world`] after `node`'s `outcome` at `gen`
+/// answered an open send: `Some(heard)` while the wait is kept, `None` once
+/// dropped; with the `heard` it had before.
+fn answer_stale(
+    r: &mut Harness,
+    sim: &Sim,
+    (node, gen): (NodeId, u64),
+    outcome: MutateOutcome,
+) -> (WaitMs, Option<WaitMs>) {
+    let before = sim.op(r).archive_wait.expect("stale wait").heard;
+    open_send(r, sim, OpId(9_001));
+    r.step(answer_event(node, OpId(9_001), outcome, gen));
+    (before, sim.op(r).archive_wait.map(|a| a.heard))
+}
+
 /// U12s: a `Held` of another node than the wait's, or of another generation,
-/// answering an open send, leaves a stale wait as it was. Approximation,
-/// stated: the open send is set up by hand (`open_send`). The control shows
+/// answering an open send, leaves a stale wait as it was. The control shows
 /// the same answer from the wait's node and generation does revive it.
 #[test]
 fn u12s_a_held_from_another_node_or_generation_does_not_revive_a_stale_wait() {
     let (mut r, sim, _) = stale_wait_world();
-    let before = sim.op(&r).archive_wait.expect("stale wait").heard;
-    open_send(&mut r, &sim, OpId(9_000));
-    r.step(answer_event(3, OpId(9_000), plain_held(400), 7));
-    let after = sim.op(&r).archive_wait.expect("the wait stays").heard;
-    assert!(after > before, "the control did not revive: {before:?}");
+    let (before, after) = answer_stale(&mut r, &sim, (3, 7), plain_held(400));
+    assert!(after > Some(before), "the control did not revive");
     for (from, gen) in [(1, 7), (3, 8), (3, 0)] {
         let (mut r, sim, _) = stale_wait_world();
-        let before = sim.op(&r).archive_wait.expect("stale wait");
-        open_send(&mut r, &sim, OpId(9_001));
-        r.step(answer_event(from, OpId(9_001), plain_held(400), gen));
-        assert_eq!(
-            sim.op(&r).archive_wait.map(|a| a.heard),
-            Some(before.heard),
-            "a Held from node {from} gen {gen} refreshed the wait"
-        );
+        let (before, after) = answer_stale(&mut r, &sim, (from, gen), plain_held(400));
+        assert_eq!(after, Some(before), "node {from} gen {gen} refreshed it");
     }
 }
 
 /// U12t: a `Held` that answers a request no longer open (not mapped: it was
-/// answered already, or the op's send was superseded) refreshes nothing.
+/// answered already, or the op's send was superseded) refreshes nothing, and
+/// nor does one that is mapped but is not the op's current send.
 #[test]
-fn u12t_a_held_for_a_closed_request_does_not_revive_a_stale_wait() {
+fn u12t_a_held_for_a_closed_or_superseded_request_does_not_revive_a_stale_wait() {
     let (mut r, sim, _) = stale_wait_world();
-    let before = sim.op(&r).archive_wait.expect("stale wait");
+    let before = sim.op(&r).archive_wait.expect("stale wait").heard;
     open_send(&mut r, &sim, OpId(9_002));
-    let closed = OpId(9_003);
-    assert!(!r.core.by_req.contains_key(&closed));
-    r.step(answer_event(3, closed, plain_held(400), 7));
+    r.step(answer_event(3, OpId(9_003), plain_held(400), 7));
+    r.core.by_req.insert(OpId(9_004), sim.rid);
+    r.step(answer_event(3, OpId(9_004), plain_held(400), 7));
     assert_eq!(
         sim.op(&r).archive_wait.map(|a| a.heard),
-        Some(before.heard),
-        "a Held for a closed request refreshed the wait"
+        Some(before),
+        "a Held for a closed or superseded request refreshed the wait"
     );
+}
+
+/// U12u (review S1): a stale wait whose generation was voided meanwhile is not
+/// revived by the node's `Held` (it may not know yet): it is dropped.
+#[test]
+fn u12u_a_held_for_a_voided_generation_drops_the_stale_wait() {
+    let (mut r, sim, _) = stale_wait_world();
+    Replica::void_stream(&r.meta, 7, 1);
+    let (_, after) = answer_stale(&mut r, &sim, (3, 7), plain_held(400));
+    assert_eq!(after, None, "the wait of a voided generation was kept");
+}
+
+/// U12v (review S1): nor when a newer generation owns the op's keys.
+#[test]
+fn u12v_a_held_when_a_newer_generation_owns_the_keys_drops_the_stale_wait() {
+    let (mut r, sim, _) = stale_wait_world();
+    let MutateOp::Create { parent: d1, .. } = r.core.clients[&sim.rid].op else {
+        panic!("not a create");
+    };
+    let records = vec![LogRecord::delegate_one(
+        4,
+        8,
+        d1,
+        constellation_meta::SubtreeKind::Sticky,
+    )];
+    Replica::install_streamed(&r.meta, 1, 1, 3, 4, &records, true, (0, 0)).unwrap();
+    let (_, after) = answer_stale(&mut r, &sim, (3, 7), plain_held(400));
+    assert_eq!(after, None, "the wait of an ended generation was kept");
+}
+
+/// U12w (review S2): a `NotHolder` or `Fenced` from the node of a stale wait
+/// drops it, as it drops a fresh one.
+#[test]
+fn u12w_a_not_holder_from_the_node_of_a_stale_wait_drops_it() {
+    for outcome in [
+        MutateOutcome::NotHolder { holder: 1 },
+        MutateOutcome::Fenced { gen: 7 },
+    ] {
+        let (mut r, sim, _) = stale_wait_world();
+        let (_, after) = answer_stale(&mut r, &sim, (3, 7), outcome.clone());
+        assert_eq!(after, None, "{outcome:?} kept the wait");
+    }
+}
+
+/// U12x (review S3): a decided wait (generation 0: nothing re-asks it) and a
+/// wait of the root's own epoch hold are not revived by a generation 0 `Held`.
+#[test]
+fn u12x_a_generation_zero_or_decided_stale_wait_is_not_revived() {
+    for decided in [true, false] {
+        let (mut r, sim, _) = stale_wait_world();
+        let c = r.core.clients.get_mut(&sim.rid).expect("op");
+        let aw = c.archive_wait.as_mut().expect("wait");
+        aw.gen = 0;
+        aw.decided = decided;
+        let (before, after) = answer_stale(&mut r, &sim, (3, 0), plain_held(400));
+        assert_eq!(after, Some(before), "decided {decided}: revived");
+    }
+}
+
+/// U12y (review S4): a wait first heard more than a settle cap span ago is not
+/// revived, so a node that comes and goes cannot hold the op for ever; one
+/// heard within it is.
+#[test]
+fn u12y_a_stale_wait_is_revived_only_within_the_cap_span_of_its_first_hearing() {
+    let (mut r, sim, _) = stale_wait_world();
+    let (_, _, cap) = windows(&r);
+    let now = r.clk().wait;
+    let c = r.core.clients.get_mut(&sim.rid).expect("op");
+    let aw = c.archive_wait.as_mut().expect("wait");
+    aw.since = WaitMs(now.0 - i64::try_from(cap).expect("cap") - 1);
+    let (before, after) = answer_stale(&mut r, &sim, (3, 7), plain_held(400));
+    assert_eq!(after, Some(before), "revived past the cap span");
+    let (mut r, sim, _) = stale_wait_world();
+    let (_, _, cap) = windows(&r);
+    let now = r.clk().wait;
+    let c = r.core.clients.get_mut(&sim.rid).expect("op");
+    c.archive_wait.as_mut().expect("wait").since =
+        WaitMs(now.0 - i64::try_from(cap).expect("cap") + 1);
+    let (before, after) = answer_stale(&mut r, &sim, (3, 7), plain_held(400));
+    assert!(after > Some(before), "not revived within the cap span");
+}
+
+/// U12z (review S6): a revive does not reset the sends count the resend cap
+/// reads.
+#[test]
+fn u12z_a_revive_keeps_the_sends_count() {
+    let (mut r, sim, _) = stale_wait_world();
+    r.core
+        .clients
+        .get_mut(&sim.rid)
+        .and_then(|c| c.archive_wait.as_mut())
+        .expect("wait")
+        .sends = 11;
+    answer_stale(&mut r, &sim, (3, 7), plain_held(400));
+    assert_eq!(sim.op(&r).archive_wait.expect("wait").sends, 11);
 }
 
 /// U12q (review MUST-1): an op with a fresh archive wait, behind one of its
@@ -819,6 +951,7 @@ fn u12q_an_acquisition_retry_does_not_resend_ahead_of_an_own_replay() {
             node: 2,
             gen: 7,
             heard: now,
+            since: now,
             decided: false,
             sends: 0,
         });

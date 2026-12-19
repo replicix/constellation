@@ -9569,33 +9569,6 @@ See: `crates/authority/src/core/delegate.rs` (`ns_rows_wait_for_root`,
 `crates/authority/src/core/ackfix_barrier_tests.rs`,
 `crates/authority/tests/sim/ackfix.rs`.
 
-### ADR-87 amendment B: an open `Held` from the node of a stale archive wait revives it
-
-**Status**: decided on 2026-12-19 (Q-STALE-WAIT-HELD, sweep seed 1671,
-`sticky-holder-root-cut-requester-too`). An amendment to 2.2.3 ("Answers while
-`archive_wait` is fresh"): a wait goes stale a settle window after its node was
-last heard (the node crashed), and was then refreshed by nothing but
-`AwaitingArchive`. A node that came back and answered `Held` (plain, gate or
-releasing) to the op's open send left `heard` where it was: the backoff went on
-preferring the cached lease holder, which was cut off, asked the node again
-only once before the deadline, and told the op in doubt while a live holder
-answered.
-
-**Decision**: an open, current `Held` of kind plain, gate or releasing from
-`archive_wait.node`, carrying `archive_wait.gen`, refreshes a stale kept wait
-as it refreshes a fresh one (the late-answer rule of 3.1 already does it for a
-settle). Open: the request is still mapped and is the op's current send.
-Nothing from another node or generation, and nothing after the op ended, moves
-the wait. Only `heard` moves.
-
-**Consequences**: the wait is fresh again, so the existing bounded resend
-(`root_archive_resend`) asks the node again; the op is never executed here
-because of it, and the settle, execution and deadline paths are unchanged
-(deadlines move only to one settle window after the last hearing, as for a
-fresh wait). A node that stays silent lets the wait go stale again.
-
-**Verification**: `ackfix_req_tests.rs` (`u12r`, `u12s`, `u12t`).
-
 ### ADR-87 amendment A: a dedup answer from a root row of the node's own journal waits for that row's commit
 
 **Status**: decided on 2026-12-11 (Q-STALE-ROOT-ANSWER). An amendment, not a new
@@ -9689,6 +9662,51 @@ See: `crates/authority/src/core/delegate.rs` (`answer_from_own_root_row`),
 `crates/authority/src/core/client.rs` (`own_completed_answer`),
 `crates/authority/src/core/backup.rs` (`root_row_hold`),
 `crates/authority/src/core/replay.rs` (the drain's forget).
+
+### ADR-87 amendment B: an open `Held` from the node of a stale archive wait revives it
+
+**Status**: decided on 2026-12-19 (Q-STALE-WAIT-HELD, sweep seed 1671,
+`sticky-holder-root-cut-requester-too`). An amendment to 2.2.3 ("Answers while
+`archive_wait` is fresh"): a wait goes stale a settle window after its node was
+last heard (the node crashed), and was then refreshed by nothing but
+`AwaitingArchive`. A node that came back and answered `Held` (plain, gate or
+releasing) to the op's open send left `heard` where it was: the backoff went on
+preferring the cached lease holder, which was cut off, asked the node again
+only once before the deadline, and told the op in doubt while a live holder
+answered.
+
+**Decision**: an open, current `Held` of kind plain, gate or releasing from
+`archive_wait.node`, carrying `archive_wait.gen`, refreshes a stale kept wait
+as it refreshes a fresh one (the late-answer rule of 3.1 already does it for a
+settle). Open and current: the reply is to the op's current send (a late or
+superseded request never gets here). Only `heard` moves, and only when all of
+these hold:
+- the wait is undecided and has a generation (a decided wait, recorded at
+  generation 0, and the root's epoch hold are asked by nothing, so reviving
+  them would only move deadlines);
+- the generation is still the one that owns the op's keys: no void cut, no
+  newer owner, and the table still names the node (a void or a newer owner
+  drops the wait);
+- the wait was first heard (`since`) less than `settle_cap_span` ago, so that a
+  node that comes and goes cannot hold the op for ever. This bounds only the
+  revival of a wait that went stale; a wait that stays fresh is as ever (no
+  cap, 2.2.3). The first hearing is kept while the same node and generation
+  keep answering.
+A `NotHolder` or `Fenced` from the node drops the stale wait, as it drops a
+fresh one. Nothing from another node or generation moves the wait.
+
+**Consequences**: the wait is fresh again, so the next backoff asks the node
+again by the path its role has: `archive_resend` for a requester that is not
+the open root (the seed's requester; it alternates with a probe of the cached
+lease holder, bounded by the wait's freshness), `root_archive_resend` for the
+open root (bounded by `settle_cap_span` at the resend interval). Both judge the
+void cut and the generation again at send time, and neither executes the op
+here. The settle, execution and deadline paths are unchanged (deadlines move
+only to one settle window after the last hearing, as for a fresh wait). A node
+that stays silent lets the wait go stale again.
+
+**Verification**: `ackfix_req_tests.rs` (`u12r`, root and non-root, `u12s` to
+`u12z`: each guard has a test that fails without it).
 
 ## ADR-90: A non-stealable holder reads only inside its last renewal's window
 
