@@ -1949,6 +1949,11 @@ pub struct Stats {
     /// this node's table still named it the owner (its grant not yet
     /// installed there), retried instead of executed here.
     pub deleg_grant_lag_retries: u64,
+    /// A settle's root named a designee this node cannot reach: asked the
+    /// root again (backoff) instead of following.
+    pub settle_root_reasks_unreached: u64,
+    /// The same, every few rounds followed anyway (`reaches` may be stale).
+    pub settle_unreached_probes: u64,
     /// Phase 2b round 2: drain ticks that held a delegate-accepted
     /// shadow's replay while its generation was live.
     pub replays_held_for_stream: u64,

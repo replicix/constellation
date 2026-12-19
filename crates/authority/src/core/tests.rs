@@ -94036,6 +94036,284 @@ mod step5_sticky_release {
         assert_eq!(h.core.stats.designation_refusals_held, 0);
     }
 
+    /// A settle of node 2's op, sent to the root (node 1), with the root's
+    /// designee (node 3) out of this node's reach. `other_grant`: node 3
+    /// holds a delegation of an unrelated subtree (the table names it).
+    fn cut_settle(other_grant: bool) -> (Harness, Rid, OpId) {
+        let mut h = Harness::new(2);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.lease.cached_holder = Some(1);
+        h.step(links_event(&[1, 3]));
+        let (dir, rec) = mkdir(&h, "a");
+        let mut records = vec![rec];
+        if other_grant {
+            let (other, rec) = mkdir(&h, "b");
+            records.push(rec);
+            records.push(LogRecord::DelegateNode {
+                node: 3,
+                gen: 7,
+                dirs: vec![constellation_meta::SubtreeGrant {
+                    dir: other,
+                    kind: SubtreeKind::Sticky,
+                }],
+            });
+        }
+        let last = records.len() as u64;
+        Replica::install_streamed(&h.meta, 1, 1, 1, last, &records, true, (0, 0)).unwrap();
+        let rid = h.rid(1);
+        let op = MutateOp::Create {
+            parent: dir,
+            name: "f".into(),
+            ino: h.meta.allocate_ino(dir).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let out = h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        assert!(
+            sends(&out).iter().any(|(to, _)| *to == 1),
+            "not sent to the root: {out:?}"
+        );
+        h.core.note_p2p_result(h.clk(), 3, false);
+        h.advance(h.core.cfg.inbox_p2p_grace_ms + 1);
+        assert!(!h.core.reaches(h.clk(), 3), "node 3 is out of reach");
+        h.advance(h.core.dl_t().attempts + 1);
+        let mut out = Vec::new();
+        h.core
+            .client_deadline(h.clk(), rid, false, &h.meta, &mut out);
+        let req =
+            settle_ask_to(&out, 1).unwrap_or_else(|| panic!("no settle to the root: {out:?}"));
+        (h, rid, req)
+    }
+
+    fn settle_ask_to(out: &[Action], node: NodeId) -> Option<OpId> {
+        sends(out).into_iter().find_map(|(to, m)| match m {
+            PeerMsg::MutateRequest {
+                req, settle: true, ..
+            } if to == node => Some(*req),
+            _ => None,
+        })
+    }
+
+    /// `from` answers `req` `NotHolder` naming node 3 with its generation
+    /// (`gen`).
+    fn not_holder_3(h: &mut Harness, from: NodeId, req: OpId, gen: u64) -> Vec<Action> {
+        h.step(Event::Peer {
+            from,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome: MutateOutcome::NotHolder { holder: 3 },
+                base: None,
+                position: Position::ZERO,
+                gen,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp: None,
+            },
+        })
+    }
+
+    /// Fire every timer due; the actions of each step.
+    fn fire_due(h: &mut Harness) -> Vec<Action> {
+        let due: Vec<TimerId> = h
+            .core
+            .timers
+            .iter()
+            .filter(|(_, (_, at))| matches!(at, TimerAt::Wait(w) if *w <= h.clk().wait))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut all = Vec::new();
+        for id in due {
+            all.extend(h.step(Event::Timer { id }));
+        }
+        all
+    }
+
+    /// Node 3 stays out of reach and the root answers every settle ask
+    /// `NotHolder` naming it: asks to the root, sends to node 3 and whether
+    /// the op was told in doubt, with the time it took.
+    struct PermanentCut {
+        root_asks: u64,
+        sends_to_3: u64,
+        told_after: Option<u64>,
+    }
+
+    fn permanent_cut(h: &mut Harness, rid: Rid, first: OpId) -> PermanentCut {
+        let mut cut = PermanentCut {
+            root_asks: 1,
+            sends_to_3: 0,
+            told_after: None,
+        };
+        let limit = h.core.dl_t().client_deadline + 100;
+        let mut waited = 0u64;
+        let mut pending = not_holder_3(h, 1, first, 7);
+        while cut.told_after.is_none() && waited <= limit {
+            let mut work = std::mem::take(&mut pending);
+            while !work.is_empty() {
+                let mut next = Vec::new();
+                for (to, m) in sends(&work) {
+                    match m {
+                        PeerMsg::MutateRequest {
+                            req, settle: true, ..
+                        } if to == 1 => {
+                            cut.root_asks += 1;
+                            next.extend(not_holder_3(h, 1, *req, 7));
+                        }
+                        PeerMsg::MutateRequest { .. } if to == 3 => cut.sends_to_3 += 1,
+                        _ => {}
+                    }
+                }
+                if replies(&work)
+                    .iter()
+                    .any(|(r, rep)| *r == rid && matches!(rep, ClientReply::InDoubt))
+                {
+                    cut.told_after = Some(waited);
+                }
+                work = next;
+            }
+            h.advance(10);
+            waited += 10;
+            pending = fire_due(h);
+        }
+        cut
+    }
+
+    /// A settle cut off from the designee the root names asks the root again
+    /// after a backoff, not the designee (`sticky-s4-merge+unsettled` lr seed
+    /// 1313). Fails without the branch: the redirect is followed to node 3.
+    #[test]
+    fn a_settle_cut_off_from_the_roots_designee_asks_the_root_again() {
+        let (mut h, rid, req) = cut_settle(false);
+        let out = not_holder_3(&mut h, 1, req, 7);
+        assert!(
+            !sends(&out).iter().any(|(to, _)| *to == 3),
+            "the redirect was followed to the cut-off designee: {out:?}"
+        );
+        let timer = timers(&out, TimerKind::ForwardBackoff)
+            .into_iter()
+            .next_back()
+            .unwrap_or_else(|| panic!("no backoff armed: {out:?}"));
+        assert_eq!(h.core.stats.settle_root_reasks_unreached, 1);
+        h.advance(h.core.cfg.forward_backoff_ms + 1);
+        let out = h.step(Event::Timer { id: timer });
+        assert!(
+            settle_ask_to(&out, 1).is_some(),
+            "the settle did not go to the root again: {out:?}"
+        );
+        assert!(h.core.clients.contains_key(&rid));
+    }
+
+    /// The root's redirect to a node that is not a designee of a generation
+    /// (`gen` 0: a lease holder, whatever else the table holds of it) is
+    /// followed. Fails without `gen != 0`: it asks the root again for good.
+    #[test]
+    fn a_settle_follows_a_redirect_without_a_generation_to_a_node_the_table_names() {
+        let (mut h, _rid, req) = cut_settle(true);
+        let out = not_holder_3(&mut h, 1, req, 0);
+        assert_eq!(h.core.stats.settle_root_reasks_unreached, 0);
+        assert!(
+            sends(&out).iter().any(|(to, _)| *to == 3),
+            "the redirect was not followed: {out:?}"
+        );
+    }
+
+    /// The wait before the next ask doubles from 50 ms to the forward
+    /// backoff and never passes it, less a spread by the rid.
+    #[test]
+    fn a_settle_asking_the_root_again_backs_off_up_to_the_forward_backoff() {
+        let cap = Harness::new(2).core.cfg.forward_backoff_ms.max(50);
+        for (done, step) in [(0u32, 50u64), (2, 200), (10, cap), (40, cap)] {
+            let (mut h, rid, req) = cut_settle(false);
+            h.core.clients.get_mut(&rid).unwrap().settle_unreached = done;
+            let out = not_holder_3(&mut h, 1, req, 7);
+            let id = timers(&out, TimerKind::ForwardBackoff)
+                .into_iter()
+                .next_back()
+                .unwrap_or_else(|| panic!("no backoff armed after {done} rounds: {out:?}"));
+            let (_, TimerAt::Wait(at)) = &h.core.timers[&id] else {
+                panic!("not a wait timer");
+            };
+            let step = step.min(cap);
+            let expected = step - rid.seq % (step / 4 + 1);
+            assert_eq!(
+                at.since(h.clk().wait),
+                expected as i64,
+                "wait after {done} rounds"
+            );
+        }
+    }
+
+    /// A final ask stays final: its `NotHolder` naming an unreached designee
+    /// is not asked again, the hold's (within the wait it set) or the
+    /// settle's. Fails without the guards.
+    #[test]
+    fn a_final_ask_is_not_asked_again_for_an_unreached_designee() {
+        let (mut h, rid, req) = cut_settle(false);
+        let until = h.clk().wait.plus(h.core.cfg.forward_timeout_ms);
+        h.core.clients.get_mut(&rid).unwrap().hold_final_until = Some(until);
+        not_holder_3(&mut h, 1, req, 7);
+        assert_eq!(h.core.stats.settle_root_reasks_unreached, 0, "hold");
+        let (mut h, rid, req) = cut_settle(false);
+        h.core.clients.get_mut(&rid).unwrap().final_ask = true;
+        not_holder_3(&mut h, 1, req, 7);
+        assert_eq!(h.core.stats.settle_root_reasks_unreached, 0, "settle");
+    }
+
+    /// `reaches` may be stale: every few rounds the settle follows the
+    /// redirect anyway. Fails without the probe: node 3 is never asked.
+    #[test]
+    fn a_settle_probes_the_designee_every_few_rounds() {
+        let (mut h, _rid, req) = cut_settle(false);
+        let mut out = not_holder_3(&mut h, 1, req, 7);
+        let mut probed = false;
+        for _ in 0..8 {
+            if sends(&out).iter().any(|(to, _)| *to == 3) {
+                probed = true;
+                break;
+            }
+            h.advance(h.core.cfg.forward_backoff_ms + 1);
+            let again = fire_due(&mut h);
+            let Some(ask) = settle_ask_to(&again, 1) else {
+                continue;
+            };
+            out = not_holder_3(&mut h, 1, ask, 7);
+        }
+        assert!(probed, "node 3 was never asked");
+        assert_eq!(h.core.stats.settle_unreached_probes, 1);
+    }
+
+    /// A designee cut off for good: the root's `NotHolder` never stops, and
+    /// the settle still ends (in doubt) at its deadline with a bounded
+    /// number of asks, the probes spending the redirect budget.
+    #[test]
+    fn a_settle_cut_off_from_the_designee_for_good_ends_with_bounded_asks() {
+        let (mut h, rid, req) = cut_settle(false);
+        let cut = permanent_cut(&mut h, rid, req);
+        let told = cut.told_after.expect("the settle never ended");
+        let cap = h.core.cfg.forward_backoff_ms.max(50);
+        let window = h.core.dl_t().settle_window + h.core.cfg.forward_timeout_ms;
+        assert!(
+            cut.root_asks > 4,
+            "the settle did not ask the root again: {}",
+            cut.root_asks
+        );
+        assert!(
+            cut.root_asks <= window / (cap * 3 / 4) + 8,
+            "{} asks in {told} ms",
+            cut.root_asks
+        );
+        assert!(cut.sends_to_3 >= 1, "no probe of the designee");
+        assert!(h.core.stats.settle_unreached_probes >= 1);
+    }
+
     /// A refusal held for a designee counts as I4's exception only when the
     /// op ended in an unsettled `EIO`, and the core names the rid: an op in
     /// doubt without a settle (the policy does not settle) leaves no mark

@@ -10174,6 +10174,13 @@ fn sweep_config() {
                         hist.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
                         report.stats.values().map(|s| s.settle_dur_ms_max).max().unwrap_or(0)
                     );
+                    // A settle's asks of the root again while its designee was
+                    // out of reach, and the follows that probed the link.
+                    eprintln!(
+                        "SWEEP-UNREACHED {label} seed {seed}: reasks {} probes {}",
+                        report.stats.values().map(|s| s.settle_root_reasks_unreached).sum::<u64>(),
+                        report.stats.values().map(|s| s.settle_unreached_probes).sum::<u64>()
+                    );
                     // ADR-84: asks beside a live inbox batch, and outcomes
                     // adopted from them while the batch was live.
                     eprintln!(
@@ -27954,7 +27961,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
     // (A settle cut off from the root's designee asks the root again instead
     // of taking the lease path, which moved 1864's control arm off the tag; of
     // seeds 0..1,999 the same finder gives 145, 576, 746 and 1288, which replace 1864 and 1147.)
-    for seed in [576u64, 259, 1288] {
+    // (The settle's asks of the root back off and probe the designee: of
+    // seeds 0..1,999 the finder gives 985 and 1288, 985 for 576.)
+    for seed in [985u64, 259, 1288] {
         let fix = s4_pin_with(
             "sticky-s4-root-restart",
             || old_holder_reads(sticky_s4_root_restart_config()),
@@ -27964,9 +27973,9 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
         let resumes = sum(&fix, |s| s.deleg_stream_resumes);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
-            576 => assert!(
+            985 => assert!(
                 resumes > 0 && alive > 0,
-                "seed 576: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
+                "seed 985: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
             // (No seed of 0..1,999 has a settle woken from the acquire waits
             // now that a settle cut off from the root's designee asks the
@@ -29181,8 +29190,14 @@ fn the_s4_tag_fires_on_the_fix_arm_with_either_negative_control_root_restart() {
     // (ADR-76: 772 for 23, after the echo moved the schedules. A peer's strict
     // read waiting for a non-stealable holder moved them again: 23 for 772;
     // of seeds 0..399 the finder `s4_pin_finder` (`root-restart-tag`) gives
-    // only 23, where both controls fire the tag.)
-    s4_knob_fires("sticky-s4-root-restart", sticky_s4_root_restart_config, 23);
+    // only 23, where both controls fire the tag. The settle's asks of the root
+    // back off and probe the designee, which moved 23; of seeds 0..1,999 the
+    // finder gives 1186, 1915 and 1963.)
+    s4_knob_fires(
+        "sticky-s4-root-restart",
+        sticky_s4_root_restart_config,
+        1186,
+    );
 }
 
 /// Plan 46 M1.3 step 15a, S4 (review MUST-2), now the control arm

@@ -180,6 +180,13 @@ pub(crate) enum Sent {
 /// late answers it can still use come from its last few requests; the bound
 /// keeps `by_req` at most this much larger per in-flight settle.
 pub const MAX_LATE_REQS: usize = 4;
+
+/// A settle whose root keeps naming a designee this node cannot reach asks
+/// the root again; every this many rounds it follows the redirect instead,
+/// in case the node's view of the link is stale (the follow spends the
+/// redirect budget, so a designee that is cut for good ends on the lease
+/// path).
+const SETTLE_UNREACHED_PROBE_EVERY: u32 = 4;
 // (The driver caps the open RPCs per peer at the same number, the core the kept
 // requests per op: under one slow root with many settles most kept requests
 // have no open RPC left. Harmless: they are never answered and are unmapped
@@ -294,6 +301,10 @@ pub(crate) struct ClientOp {
     /// still reached is asked once more and the end waits one forward
     /// timeout); an answer clears it.
     pub hold_final_asked: bool,
+    /// The settle's rounds in which the root named a designee this node
+    /// cannot reach and the settle asked the root again instead of following
+    /// (`MutateOutcome::NotHolder`); drives the backoff and the probes.
+    pub settle_unreached: u32,
     /// ADR-77: the node that gave the last non-final answer that counted (a
     /// root, not the holder): whom a final ask goes to when no holder is
     /// cached.
@@ -1376,6 +1387,7 @@ impl Core {
                 ns_counted_req: None,
                 archive_wait: None,
                 hold_final_asked: false,
+                settle_unreached: 0,
                 undecided_from: None,
                 hold_final_until: None,
                 hold_since: None,
@@ -3681,20 +3693,40 @@ impl Core {
                     }
                     return;
                 }
-                // A settle's root names a designee this node cannot reach
-                // (cut off from it): the root is the one that answers, once
-                // the designee's stream is released, so ask it again after
-                // a backoff. Following would spend the redirect budget on
-                // lost sends, and the lease path that follows takes more
-                // than a root run may last (`sticky-s4-merge+unsettled` lr
-                // seed 1313, `sticky-s4-root-restart+unsettled` lr 1230).
+                // A settle's root names a designee (a generation) this node
+                // cannot reach (cut off from it): the root is the one that
+                // answers, once the designee's stream is released, so ask it
+                // again after a backoff. Following would spend the redirect
+                // budget on lost sends, and the lease path that follows takes
+                // more than a root run may last (`sticky-s4-merge+unsettled`
+                // lr seed 1313, `sticky-s4-root-restart+unsettled` lr 1230).
+                // Bounded by the settle's own deadline (nothing here moves
+                // it); every `SETTLE_UNREACHED_PROBE_EVERY`th round follows
+                // anyway in case `reaches` is stale, which spends the
+                // redirect budget and ends on the lease path. Not while a
+                // final ask (the hold's, within the wait it set, or the
+                // settle's) is out: it stays final. (`hold_final_asked` is
+                // already cleared by this very answer, `note_undecided`.)
                 if names_delegate
+                    && gen != 0
                     && holder != self.cfg.node_id
-                    && self.clients.get(&rid).is_some_and(|c| c.settle)
                     && !self.reaches(now, holder)
                 {
-                    self.settle_hold_backoff(now, rid, false, out);
-                    return;
+                    let settle = self.clients.get_mut(&rid).filter(|c| {
+                        c.settle
+                            && !c.final_ask
+                            && !c.hold_final_until.is_some_and(|until| now.wait <= until)
+                    });
+                    if let Some(c) = settle {
+                        c.settle_unreached = c.settle_unreached.saturating_add(1);
+                        let round = c.settle_unreached;
+                        if round % SETTLE_UNREACHED_PROBE_EVERY != 0 {
+                            self.stats.settle_root_reasks_unreached += 1;
+                            self.settle_unreached_backoff(now, rid, round, out);
+                            return;
+                        }
+                        self.stats.settle_unreached_probes += 1;
+                    }
                 }
                 let c = self.clients.get_mut(&rid).expect("present");
                 // (Fence C9.3: an inbox-ever rid follows the redirect too. No
@@ -5113,6 +5145,30 @@ impl Core {
         if let Some(c) = self.clients.get_mut(&rid) {
             c.phase = Phase::Backoff;
             c.gate_recall_wait = gate;
+            if let Some(t) = c.timer.replace(timer) {
+                self.cancel_timer(t, out);
+            }
+        }
+    }
+
+    /// A settle that asks the root again because its designee is out of
+    /// reach: the wait doubles from the floor of [`Self::settle_hold_backoff`]
+    /// up to `forward_backoff_ms` (a root run is about that long: a longer
+    /// wait may miss it), less a spread by rid so cut-off settles do not ask
+    /// in step.
+    fn settle_unreached_backoff(&mut self, now: Now, rid: Rid, round: u32, out: &mut Vec<Action>) {
+        let cap = self.cfg.forward_backoff_ms.max(50);
+        let step = 50u64
+            .checked_shl(round.saturating_sub(1))
+            .unwrap_or(cap)
+            .min(cap);
+        // (A quarter of the step at most, taken off: never past the cap.)
+        let spread = rid.seq % (step / 4 + 1);
+        let delay = step - spread;
+        let timer = self.set_timer_wait(now.wait.plus(delay), Timer::ForwardBackoff(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.phase = Phase::Backoff;
+            c.gate_recall_wait = false;
             if let Some(t) = c.timer.replace(timer) {
                 self.cancel_timer(t, out);
             }
