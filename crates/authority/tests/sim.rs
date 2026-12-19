@@ -3783,6 +3783,31 @@ fn settles_asked_again_behind_the_roots_own_grant_do_not_storm_in_the_sim() {
     }
 }
 
+/// Seeds 494, 736 and 1989 of `sticky-s4-root-restart` under slow lease reads
+/// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): a requester's op touched the
+/// sticky holder's generation while the two were cut off from each other; its
+/// settle was held, and every re-ask went to the root, which answered
+/// `NotHolder` naming the holder. The redirect budget of the op was spent
+/// while the holder was unreachable and never refilled, so after the link
+/// returned the hold re-asked the root alone for ever and the op was never
+/// answered (540 s).
+#[test]
+fn a_held_settle_follows_the_roots_redirect_to_the_holder_once_it_is_reached_in_the_sim() {
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..sticky_s4_root_restart_config()
+    };
+    for seed in [736u64, 494, 1989] {
+        run_seed(seed, config.clone()).unwrap_or_else(|e| {
+            panic!(
+                "sticky-s4-root-restart seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=sticky-s4-root-restart \
+                 AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+            )
+        });
+    }
+}
+
 /// W3c, seeds 340, 610 and 1532 of `delegated-epoch` under slow lease reads
 /// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): the root, cut from S3, held
 /// its lease through a continuation epoch; at its close a slow read of an
