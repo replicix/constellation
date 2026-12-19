@@ -3808,6 +3808,44 @@ fn a_held_settle_follows_the_roots_redirect_to_the_holder_once_it_is_reached_in_
     }
 }
 
+/// Seeds 1313 and 716 of `sticky-s4-merge+unsettled` and 1230 of
+/// `sticky-s4-root-restart+unsettled` under slow lease reads
+/// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): a requester cut off from the
+/// sticky holder settles an op the holder's stream owns, and the root answers
+/// `NotHolder` naming the holder until the holder's release completes. The
+/// settle followed the redirect to the unreachable holder twice, then took
+/// the lease path, which turned round after the root's run had ended: the
+/// unsettled `EIO` came while the root was reachable (I4).
+#[test]
+fn a_settle_cut_off_from_the_roots_designee_asks_the_root_again_in_the_sim() {
+    let cells: [(&str, fn() -> SimConfig, &[u64]); 2] = [
+        ("sticky-s4-merge", sticky_s4_merge_config, &[1313, 716]),
+        (
+            "sticky-s4-root-restart",
+            sticky_s4_root_restart_config,
+            &[1230],
+        ),
+    ];
+    for (label, config, seeds) in cells {
+        let config = strict(
+            SimConfig {
+                lease_reads: SLOW_LEASE_READS,
+                ..config()
+            },
+            "unsettled",
+        );
+        for &seed in seeds {
+            run_seed(seed, config.clone()).unwrap_or_else(|e| {
+                panic!(
+                    "{label}+unsettled seed {seed}: {e}\n  replay with \
+                     AUTHORITY_SIM_CONFIG={label}+unsettled \
+                     AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+                )
+            });
+        }
+    }
+}
+
 /// W3c, seeds 340, 610 and 1532 of `delegated-epoch` under slow lease reads
 /// (`AUTHORITY_SIM_LEASE_READS=0:0:800:1000`): the root, cut from S3, held
 /// its lease through a continuation epoch; at its close a slow read of an
