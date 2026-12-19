@@ -3818,10 +3818,15 @@ fn a_held_settle_follows_the_roots_redirect_to_the_holder_once_it_is_reached_in_
 /// unsettled `EIO` came while the root was reachable (I4).
 #[test]
 fn a_settle_cut_off_from_the_roots_designee_asks_the_root_again_in_the_sim() {
-    let cells: [(&str, fn() -> SimConfig, u64); 3] = [
+    type Cell = (&'static str, fn() -> SimConfig, u64);
+    let cells: [Cell; 3] = [
         ("sticky-s4-merge", sticky_s4_merge_config, 1313),
         ("sticky-s4-merge", sticky_s4_merge_config, 716),
-        ("sticky-s4-root-restart", sticky_s4_root_restart_config, 1230),
+        (
+            "sticky-s4-root-restart",
+            sticky_s4_root_restart_config,
+            1230,
+        ),
     ];
     for (label, config, seed) in cells {
         let config = strict(
@@ -27531,7 +27536,7 @@ fn s4_fix_pin(label: &str, config: fn() -> SimConfig, seed: u64) {
 
 /// Finder for the seed-pinned S4 tests (a re-pin scans for the seeds that
 /// still reach the path after a change moved the schedules):
-/// `AUTHORITY_SIM_FIND=merge-cut-row|w2|root-restart-tag|root-restart-alive`, seeds
+/// `AUTHORITY_SIM_FIND=merge-cut-row|w2|root-restart-tag|root-restart-alive|root-restart-phase`, seeds
 /// `AUTHORITY_SIM_START..+AUTHORITY_SIM_SEEDS`. Prints `FOUND <name> seed N`.
 #[test]
 #[ignore = "a finder, run by hand"]
@@ -27660,6 +27665,30 @@ fn s4_pin_finder() {
                 };
                 if sum(|s| s.deleg_stream_resumes) > 0 && sum(|s| s.settles_cut_forwarded_alive) > 0
                 {
+                    println!("FOUND {name} seed {seed}");
+                }
+            }
+            "root-restart-phase" => {
+                // The 259 half of
+                // `s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle`:
+                // the control arm fails by the tag, the fix arm is clean and a
+                // settle is woken from the acquire waits.
+                let Ok(fix) = std::panic::catch_unwind(|| {
+                    s4_pin_with(
+                        "sticky-s4-root-restart",
+                        || old_holder_reads(sticky_s4_root_restart_config()),
+                        seed,
+                        false,
+                    )
+                }) else {
+                    continue;
+                };
+                let phase: u64 = fix
+                    .stats
+                    .values()
+                    .map(|s| s.settles_woken_at_cut_phase)
+                    .sum();
+                if phase > 0 {
                     println!("FOUND {name} seed {seed}");
                 }
             }
@@ -27933,17 +27962,18 @@ fn s4_root_restart_the_returned_root_wakes_the_delegate_and_the_settle() {
             false,
         );
         let resumes = sum(&fix, |s| s.deleg_stream_resumes);
-        let phase = sum(&fix, |s| s.settles_woken_at_cut_phase);
         let alive = sum(&fix, |s| s.settles_cut_forwarded_alive);
         match seed {
             576 => assert!(
                 resumes > 0 && alive > 0,
                 "seed 576: resumes {resumes}, forwarded alive {alive}: the seed no longer exercises the path"
             ),
-            259 => assert!(
-                phase > 0,
-                "seed 259: no settle woken from the acquire waits: the seed no longer exercises the path"
-            ),
+            // (No seed of 0..1,999 has a settle woken from the acquire waits
+            // now that a settle cut off from the root's designee asks the
+            // root again rather than taking the lease path: the wake is
+            // pinned by the core test `a_settle_waiting_out_a_retry_is_routed_again_when_its_cut_row_is_applied`;
+            // seed 259 stays a control-tags/fix-clean pin.)
+            259 => {}
             _ => assert!(
                 alive > 0,
                 "seed {seed}: no settle forwarded to the root alive: the seed no longer exercises the path"
