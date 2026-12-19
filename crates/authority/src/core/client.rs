@@ -8036,6 +8036,15 @@ impl Core {
         if let Some(t) = self.clients.get_mut(&rid).and_then(|c| c.timer.take()) {
             self.cancel_timer(t, out);
         }
+        // Each idle re-ask is a round of its own: the root's `NotHolder`
+        // naming the delegate that holds the op's row is followed once more.
+        // A budget spent while that delegate was cut off (every follow lost)
+        // would never be refilled and the hold would re-ask the root alone,
+        // which answers `NotHolder` for ever (`sticky-s4-root-restart` lr
+        // seeds 494, 736, 1989).
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.redirected = 0;
+        }
         self.send_forward(now, rid, to, routed, replica, out);
     }
 
