@@ -3846,6 +3846,40 @@ impl Core {
             .map(|aw| aw.heard.plus(self.dl_t().settle_window))
     }
 
+    /// ADR-87 (2.2.3, amended, seed 1671): a kept wait that has gone stale
+    /// (its node said nothing for a settle window, e.g. it crashed) is
+    /// refreshed by an open, current `Held` of the node waited for, at the
+    /// generation it was kept under: the node is alive again and has not let
+    /// go of the op. Only `heard` moves, so the op asks that node again by the
+    /// existing resend; nothing is executed or settled here. The request is
+    /// open (`on_mutate_reply` unmapped it for this very answer). Any other
+    /// node, generation or outcome leaves the wait as it was.
+    fn archive_wait_revives(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        from: NodeId,
+        (outcome, gen): (&MutateOutcome, u64),
+    ) {
+        if !matches!(
+            outcome,
+            MutateOutcome::Held {
+                kind: HoldKind::Plain | HoldKind::Gate | HoldKind::Releasing,
+                ..
+            }
+        ) {
+            return;
+        }
+        if let Some(aw) = self
+            .clients
+            .get_mut(&rid)
+            .and_then(|c| c.archive_wait.as_mut())
+            .filter(|aw| aw.node == from && aw.gen == gen)
+        {
+            aw.heard = aw.heard.max(now.wait);
+        }
+    }
+
     /// ADR-87 (2.2.3, "Answers while `archive_wait` is fresh"): an answer of
     /// another node than the one waited for says only that it is alive and has
     /// not decided the op. `NotHolder`, `Busy`, `HolderUnreachable` and a
@@ -3865,6 +3899,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> bool {
         let Some(aw) = self.archive_wait_fresh(now, rid) else {
+            self.archive_wait_revives(now, rid, from, (outcome, gen));
             return false;
         };
         if from == aw.node {
