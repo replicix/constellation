@@ -18,6 +18,11 @@
 //! the next version has read. What cannot be covered here is two live
 //! processes of one node id, and a process resumed from a memory snapshot:
 //! neither mounts (an identity lease would cover them, ADR-93).
+//!
+//! TODO(option D, ADR-93): a node-identity lease on this record, renewed by
+//! compare-and-swap, fenced before any mint, and a mount that waits a lease
+//! term. It closes the two-live-copies and memory-snapshot cases, and is the
+//! same mechanism the doubtfence admission fence needs (its P4b).
 
 use crate::error::StoreError;
 use object_store::{ObjectStore, PutMode, UpdateVersion};
