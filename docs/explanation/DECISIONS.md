@@ -8145,9 +8145,12 @@ delay beside the lease path, and its second deadline asks once more.
   excluded for an earlier `NotHolder { 0 }` (a node mid-takeover answers it and
   is the root a second later) and none is written off as dead (a healed
   partition is the case).
-- The tick does not run where the settle is ADR-77's (`hold_applies`: that hold
-  keeps its own retry rule and final ask, and a peer's `Busy` must not refresh
-  its `undecided_at`), in an epoch that refuses writes (ADR-58 C2's own path),
+- The tick does not probe peers where the settle is ADR-77's (`hold_applies`:
+  that hold keeps its own retry rule and final ask, and a peer's `Busy` must not
+  refresh its `undecided_at`); it asks such a settle on the lease path the root
+  only, as the hold's idle ask does (a hold that ran out before the settle began
+  left it silent for the whole window while the root came back). The tick does
+  not run in an epoch that refuses writes (ADR-58 C2's own path),
   for a settle with an inbox batch, on a node that holds the lease or the epoch
   hold (`lease.held`, `epoch_held()`: its own acquisition resolves the op), with
   peer-to-peer or forwarding off, or for `System`, replay and best-effort ops.
