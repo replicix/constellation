@@ -625,8 +625,17 @@ pub(crate) fn start_once(recorder: MountRecorder) {
     });
 }
 
-/// The mount, both probes, the unmount: `(0001, 0003)`.
+/// The mount, both probes, the unmount.
 fn run(recorder: &MountRecorder) -> (Verdict, Verdict) {
+    run_with(recorder, &|_| {}).unwrap_or((Verdict::Unknown, Verdict::Unknown))
+}
+
+/// [`run`], calling `while_up` with the mountpoint once the mount exists
+/// and before the probes touch it, on this thread. `None`: the mount was
+/// never up (a refused mount, or no scratch directory), which a caller
+/// that wants to look at the live mount cannot otherwise tell from a
+/// recording that is broken.
+fn run_with(recorder: &MountRecorder, while_up: &dyn Fn(&Path)) -> Option<(Verdict, Verdict)> {
     // A fresh directory of our own: `create` (not `create_dir_all`) fails
     // on anything already at the path — a directory or a symlink planted
     // in the shared temp directory, which a daemon running as root would
@@ -641,7 +650,7 @@ fn run(recorder: &MountRecorder) -> (Verdict, Verdict) {
     {
         use std::os::unix::fs::DirBuilderExt;
         if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
-            return (Verdict::Unknown, Verdict::Unknown);
+            return None;
         }
     }
     let vfs = Arc::new(ProbeVfs::default());
@@ -675,9 +684,10 @@ fn run(recorder: &MountRecorder) -> (Verdict, Verdict) {
             (recorder.forget)();
             let _ = std::fs::remove_dir(&dir);
             *ACTIVE.lock().unwrap() = None;
-            return (Verdict::Unknown, Verdict::Unknown);
+            return None;
         }
     };
+    while_up(&dir);
     let sink = session.notifier();
     let control = session.control();
     let served = std::thread::spawn(move || session.run());
@@ -690,9 +700,9 @@ fn run(recorder: &MountRecorder) -> (Verdict, Verdict) {
     let _ = std::fs::remove_dir(&dir);
     *ACTIVE.lock().unwrap() = None;
     if ABORTED.load(Ordering::SeqCst) {
-        return (Verdict::Unknown, Verdict::Unknown);
+        return Some((Verdict::Unknown, Verdict::Unknown));
     }
-    (w, d)
+    Some((w, d))
 }
 
 /// 0001, twice (`super`'s module doc).
@@ -897,51 +907,38 @@ mod tests {
             return;
         }
         let events = Arc::new(Mutex::new(Vec::<String>::new()));
-        let ended = Arc::new(AtomicBool::new(false));
-        let seen = Arc::new(AtomicBool::new(false));
-        let sampler = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
         let recorder = MountRecorder {
             record: {
-                let (events, ended, seen) = (events.clone(), ended.clone(), seen.clone());
-                let sampler = sampler.clone();
+                let events = events.clone();
                 Box::new(move |dir, name| {
                     events
                         .lock()
                         .unwrap()
                         .push(format!("record {} {name}", dir.display()));
-                    let (dir, name) = (dir.to_path_buf(), name.to_string());
-                    let (ended, seen) = (ended.clone(), seen.clone());
-                    let handle = std::thread::spawn(move || {
-                        while !ended.load(Ordering::SeqCst) {
-                            let table =
-                                std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-                            let listed = table.lines().any(|l| {
-                                let f: Vec<&str> = l.split(' ').collect();
-                                f.get(4) == Some(&dir.to_str().unwrap())
-                                    && l.contains(&format!(" - fuse {name} "))
-                            });
-                            if listed {
-                                seen.store(true, Ordering::SeqCst);
-                            }
-                            std::thread::sleep(Duration::from_micros(200));
-                        }
-                    });
-                    *sampler.lock().unwrap() = Some(handle);
                 })
             },
             forget: {
-                let (events, ended) = (events.clone(), ended.clone());
-                Box::new(move || {
-                    events.lock().unwrap().push("forget".into());
-                    ended.store(true, Ordering::SeqCst);
-                })
+                let events = events.clone();
+                Box::new(move || events.lock().unwrap().push("forget".into()))
             },
         };
-        let _ = run(&recorder);
-        ended.store(true, Ordering::SeqCst);
-        if let Some(h) = sampler.lock().unwrap().take() {
-            h.join().unwrap();
-        }
+        // Read the kernel's table on the probe's own thread once the mount
+        // is up, so a starved sampler cannot make the mount look missing.
+        let seen = AtomicBool::new(false);
+        let ran = run_with(&recorder, &|dir| {
+            let name = events
+                .lock()
+                .unwrap()
+                .first()
+                .and_then(|e| e.rsplit(' ').next().map(str::to_string))
+                .expect("the mount is recorded before it is up");
+            let table = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+            let listed = table.lines().any(|l| {
+                let f: Vec<&str> = l.split(' ').collect();
+                f.get(4) == dir.to_str().as_ref() && l.contains(&format!(" - fuse {name} "))
+            });
+            seen.store(listed, Ordering::SeqCst);
+        });
         let events = events.lock().unwrap().clone();
         assert_eq!(events.len(), 2, "{events:?}");
         assert!(
@@ -949,6 +946,12 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(events[1], "forget");
+        if ran.is_none() {
+            // A refused mount (no permission, a busy host) says nothing
+            // about the recording; only a mount that was up can be checked.
+            eprintln!("skipping: the probe could not mount here: {events:?}");
+            return;
+        }
         assert!(
             seen.load(Ordering::SeqCst),
             "the kernel never listed a mount for the recorded pair: {events:?}"
