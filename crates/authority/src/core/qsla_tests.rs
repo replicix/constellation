@@ -1228,3 +1228,140 @@ fn qsla_k15_without_p2p_or_forwarding_nothing_is_probed() {
         assert!(told_in_doubt(&out, s.rid), "p2p {p2p}: {out:?}");
     }
 }
+
+/// Run the clock on in 10 ms steps for `ms`, answering every settle ask
+/// `Busy` when `busy` (so the probe is out of flight again); returns each ask
+/// as `(ms since the call, node)`.
+fn timed_asks(s: &mut Settling, mut out: Vec<Action>, ms: u64, busy: bool) -> Vec<(u64, NodeId)> {
+    let mut seen = Vec::new();
+    let mut elapsed = 0;
+    loop {
+        for (to, req) in settle_asks(&out) {
+            seen.push((elapsed, to));
+            if busy {
+                answer(&mut s.r, to, req, MutateOutcome::Busy);
+            }
+        }
+        if elapsed >= ms || !s.r.core.clients.contains_key(&s.rid) {
+            return seen;
+        }
+        s.r.advance(10);
+        elapsed += 10;
+        out = fire_due(&mut s.r);
+    }
+}
+
+fn gaps(seen: &[(u64, NodeId)]) -> Vec<u64> {
+    seen.windows(2).map(|w| w[1].0 - w[0].0).collect()
+}
+
+/// Q-SETTLE-ASK-CAP (ADR-78): while the root is reachable the tick asks the
+/// root only, one forward backoff apart, however long the settle has gone on
+/// (it neither rotates to a peer nor backs off). Fails on the parent: the
+/// second ask goes to a peer and the gaps grow.
+#[test]
+fn askcap_a_reachable_root_is_asked_every_backoff_and_only_it() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks(&mut s, out, 6 * backoff, true);
+    assert!(seen.len() >= 5, "too few asks: {seen:?}");
+    assert!(seen.iter().all(|(_, to)| *to == 1), "rotated: {seen:?}");
+    assert!(
+        gaps(&seen).iter().all(|g| *g == backoff),
+        "not one backoff apart: {seen:?}"
+    );
+}
+
+/// Q-SETTLE-ASK-CAP: with the root out of reach the tick is as before: it
+/// asks the reachable peer only, and backs off between asks.
+#[test]
+fn askcap_b_an_unreachable_root_keeps_the_rotation_and_the_backoff() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    s.r.step(Event::Peers {
+        registry_complete: true,
+        links: [(1, false), (3, true)]
+            .into_iter()
+            .map(|(node, connected)| crate::event::PeerLink {
+                node,
+                connected,
+                last_seen: None,
+                rtt_ms: Some(1),
+                since: Some(WaitMs(0)),
+            })
+            .collect(),
+        lapses: 0,
+    });
+    s.r.core.note_p2p_result(s.r.clk(), 1, false);
+    s.r.advance(s.r.core.cfg.inbox_p2p_grace_ms + 1);
+    assert!(!s.r.core.reaches(s.r.clk(), 1));
+    assert!(s.r.core.reaches(s.r.clk(), 3));
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks(&mut s, out, 8 * backoff, true);
+    assert!(seen.len() >= 3, "too few asks: {seen:?}");
+    assert!(seen.iter().all(|(_, to)| *to == 3), "{seen:?}");
+    let g = gaps(&seen);
+    assert_eq!(g[0], backoff, "{seen:?}");
+    assert!(g[1] > g[0], "no backoff: {seen:?}");
+}
+
+/// Q-SETTLE-ASK-CAP: the in-flight guard holds with the root reachable: an
+/// ask that is not answered stands in for the next ones for a forward
+/// timeout.
+#[test]
+fn askcap_c_an_unanswered_root_ask_is_not_repeated_within_a_forward_timeout() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks(&mut s, out, fwd + fwd / 2, false);
+    assert!(!seen.is_empty(), "no ask");
+    assert!(
+        gaps(&seen).iter().all(|g| *g >= fwd),
+        "asked again while in flight: {seen:?}"
+    );
+}
+
+/// Q-SETTLE-ASK-CAP: a root that comes back after the tick had backed off
+/// (no root reached) is asked a backoff apart again at once, not at the
+/// grown delay.
+#[test]
+fn askcap_d_a_root_that_returns_resets_the_delay_to_a_backoff() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let links = |one_up: bool| Event::Peers {
+        registry_complete: true,
+        links: [(1, one_up), (3, true)]
+            .into_iter()
+            .map(|(node, connected)| crate::event::PeerLink {
+                node,
+                connected,
+                last_seen: None,
+                rtt_ms: Some(1),
+                since: Some(WaitMs(0)),
+            })
+            .collect(),
+        lapses: 0,
+    };
+    s.r.step(links(false));
+    s.r.core.note_p2p_result(s.r.clk(), 1, false);
+    s.r.advance(s.r.core.cfg.inbox_p2p_grace_ms + 1);
+    assert!(!s.r.core.reaches(s.r.clk(), 1));
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let out = fire_due(&mut s.r);
+    let away = timed_asks(&mut s, out, 8 * backoff, true);
+    assert!(away.len() >= 3, "{away:?}");
+    assert!(s.r.core.clients[&s.rid].ask_k >= 3);
+    s.r.step(links(true));
+    assert!(s.r.core.reaches(s.r.clk(), 1));
+    let seen = timed_asks(&mut s, Vec::new(), 10 * backoff, true);
+    let to_root: Vec<_> = seen.into_iter().filter(|(_, to)| *to == 1).collect();
+    assert!(to_root.len() >= 4, "{to_root:?}");
+    assert!(
+        gaps(&to_root).iter().skip(1).all(|g| *g == backoff),
+        "the delay stayed grown: {to_root:?}"
+    );
+}

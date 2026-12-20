@@ -939,3 +939,90 @@ fn inbask_i_held_a_held_withdrawing_settle_asks_the_root_only() {
     );
     assert!(!s.h.core.clients[&s.rid].inbox_keys.is_empty());
 }
+
+/// Q-SETTLE-ASK-CAP on ADR-77's held settle: the tick asks the root every
+/// forward backoff while it is reached, as the rotation's does. Fails on the
+/// parent: the gaps grow.
+#[test]
+fn inbask_i_held_the_held_settle_asks_the_root_every_backoff() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    assert_eq!(phase(&s.h, s.rid), Phase::WaitingLease);
+    s.h.core.cfg.ack_s3 = true;
+    s.h.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    let backoff = s.h.core.cfg.forward_backoff_ms.max(10);
+    let mut seen: Vec<(u64, NodeId)> = Vec::new();
+    for t in 0..=(6 * backoff / 10) {
+        let out = fire_due(&mut s.h);
+        for (to, req) in settle_asks(&out) {
+            seen.push((t * 10, to));
+            answer(&mut s.h, to, req, MutateOutcome::Busy);
+        }
+        s.h.advance(10);
+    }
+    assert!(seen.len() >= 5, "too few asks: {seen:?}");
+    assert!(seen.iter().all(|(_, to)| *to == 1), "{seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[1].0 - w[0].0 == backoff),
+        "not one backoff apart: {seen:?}"
+    );
+}
+
+/// Q-SETTLE-ASK-CAP: the held settle's root ask keeps the in-flight guard:
+/// an ask not answered is not repeated within a forward timeout.
+#[test]
+fn inbask_i_held_an_unanswered_root_ask_is_not_repeated_within_a_forward_timeout() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    s.h.core.cfg.ack_s3 = true;
+    s.h.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    let timeout = s.h.core.cfg.forward_timeout_ms;
+    let mut at = Vec::new();
+    for t in 0..(timeout / 10) {
+        let out = fire_due(&mut s.h);
+        at.extend(settle_asks(&out).into_iter().map(|_| t * 10));
+        s.h.advance(10);
+    }
+    assert_eq!(at.len(), 1, "asked again while in flight: {at:?}");
+}
+
+/// Q-SETTLE-ASK-CAP: a held settle whose root comes back after the tick had
+/// backed off (none reached) is asked a backoff apart again, not at the
+/// grown delay.
+#[test]
+fn inbask_i_held_a_returning_root_resets_the_delay_to_a_backoff() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    s.h.core.cfg.ack_s3 = true;
+    s.h.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    cut_links(&mut s.h);
+    let backoff = s.h.core.cfg.forward_backoff_ms.max(10);
+    let out = run_for(&mut s.h, 8 * backoff);
+    assert!(
+        settle_asks(&out).is_empty(),
+        "asked a node out of reach: {out:?}"
+    );
+    assert!(
+        s.h.core.clients[&s.rid].ask_k >= 3,
+        "the tick did not back off"
+    );
+    s.h.step(links(true));
+    let mut seen: Vec<(u64, NodeId)> = Vec::new();
+    for t in 0..(12 * backoff / 10) {
+        let out = fire_due(&mut s.h);
+        for (to, req) in settle_asks(&out) {
+            seen.push((t * 10, to));
+            answer(&mut s.h, to, req, MutateOutcome::Busy);
+        }
+        s.h.advance(10);
+    }
+    assert!(seen.len() >= 4, "{seen:?}");
+    assert!(seen.iter().all(|(_, to)| *to == 1), "{seen:?}");
+    assert!(
+        seen.windows(2).skip(1).all(|w| w[1].0 - w[0].0 == backoff),
+        "the delay stayed grown: {seen:?}"
+    );
+}
