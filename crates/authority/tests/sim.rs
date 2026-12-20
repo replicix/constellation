@@ -28678,7 +28678,9 @@ fn find_fenced_root_lease_path_seeds() {
                     lease_reads: SLOW_LEASE_READS,
                     ..label_config("flex-tight-late-applied+unsettled")
                 };
-                let Err(e) = run_seed(seed, config) else { continue };
+                let Err(e) = run_seed(seed, config) else {
+                    continue;
+                };
                 if e.contains("although a sequencer was reachable")
                     && e.contains("LeasePath during")
                     && e.contains("main's judgement: Some(Root(")
