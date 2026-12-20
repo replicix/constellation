@@ -5310,7 +5310,8 @@ mod tests {
         assert!(why.contains("held back"), "{why}");
         let v = build(&[(3_900, 1, 200)], 4_440);
         assert!(v.no_sequencer_in_time(), "{v:?}");
-        // The run long enough for the delay and the ask cycle (200 + 320).
+        // The run long enough for the delay, the ask cycle and the commit
+        // (200 + 320 + 40).
         let v = build(&[(3_900, 1, 200)], 4_600);
         assert!(reachable(&v), "a long enough run: {v:?}");
         // Another node's slow replies are no excuse.
@@ -5325,13 +5326,14 @@ mod tests {
         // The cap: a delay of 900 ms that lifts at 4 050 holds the first ask
         // back, but the next, one forward timeout (500 ms, the defaults')
         // later, is not: the credit is 500 ms, not 900. The run of ask cycle
-        // (320 ms) plus 500 is a violation's, one ms shorter is not.
-        let v = build(&[(3_900, 1, 900), (4_050, 1, 0)], 4_820);
+        // (320 ms), 500 and one S3 request to commit (40 ms) is a
+        // violation's, one ms shorter is not.
+        let v = build(&[(3_900, 1, 900), (4_050, 1, 0)], 4_860);
         assert!(reachable(&v), "a delay that lifts: {v:?}");
-        let v = build(&[(3_900, 1, 900), (4_050, 1, 0)], 4_819);
+        let v = build(&[(3_900, 1, 900), (4_050, 1, 0)], 4_859);
         assert!(v.no_sequencer_in_time(), "{v:?}");
         // Without the lift the whole delay is held back.
-        let v = build(&[(3_900, 1, 900)], 4_820);
+        let v = build(&[(3_900, 1, 900)], 4_860);
         assert!(v.no_sequencer_in_time(), "{v:?}");
     }
 
