@@ -965,6 +965,80 @@ fn k10_a_resumed_views_write_handles_hold_a_quarantine_until_released() {
     assert_eq!(e.kernel.calls(), vec![LaunderPurpose::Clear]);
 }
 
+/// A snapshot with one write handle (`fh` 7) on `file`, naming `locked`.
+fn narrow_snapshot(file: Ino, locked: Option<Vec<Ino>>) -> crate::view::HandleTableSnapshot {
+    let mut snapshot = crate::view::HandleTableSnapshot::default();
+    snapshot.opens = vec![(file, 1)];
+    snapshot.handles = vec![(
+        7,
+        crate::view::OpenHandle {
+            ino: file,
+            seen: 0,
+            write: true,
+            sync: false,
+        },
+    )];
+    snapshot.handles_next = 8;
+    snapshot.writers = vec![(file, 1)];
+    snapshot.locked = locked;
+    snapshot
+}
+
+/// K10n: a write handle on an inode no lock was ever granted on in the old
+/// process is not quarantined by the resume: its dirty pages are non-holder
+/// stores, published as a process without a handover would.
+#[test]
+fn k10n_a_write_handle_on_a_never_locked_inode_is_not_quarantined() {
+    let e = env();
+    e.fs.import_handles(&narrow_snapshot(e.file, Some(vec![])));
+    assert!(!e.kq(), "no quarantine");
+    assert_eq!(e.locks().stats().kq_set, 0);
+    // Its release is no pre-handover release, and sets nothing.
+    e.fs.note_pre_handover_release(e.file, constellation_vfs::Fh(7));
+    assert!(!e.kq());
+}
+
+/// K10s: the stale-page cases stay quarantined: the inode is named in
+/// `locked`, or the snapshot names nothing (`None`: all).
+#[test]
+fn k10s_a_locked_or_unnamed_inode_stays_quarantined() {
+    let e = env();
+    let other = e.file + 1000;
+    e.fs.import_handles(&narrow_snapshot(e.file, Some(vec![other, e.file])));
+    assert!(e.kq(), "named: quarantined");
+    let e = env();
+    e.fs.import_handles(&narrow_snapshot(e.file, None));
+    assert!(e.kq(), "all: quarantined");
+    let e = env();
+    e.fs.import_handles(&narrow_snapshot(e.file, Some(vec![e.file + 1000])));
+    assert!(!e.kq(), "another inode named only");
+}
+
+/// K10e: what the old process exports names every inode a stale holder page
+/// can be on: a lock granted and released clean, a grant held with no local
+/// lock, a lapsed grant; and not one never locked.
+#[test]
+fn k10e_the_export_names_the_inodes_a_grant_touched() {
+    let e = env();
+    let named = |e: &Env| {
+        e.fs.export_handles()
+            .locked
+            .expect("a set")
+            .contains(&e.file)
+    };
+    assert!(!named(&e), "never locked");
+    e.hold(GF, 20_000);
+    assert!(named(&e), "a grant held, no local lock");
+    let e = env();
+    e.hold(GF, 20_000);
+    e.lapse(GF);
+    assert!(named(&e), "a lapsed grant");
+    let e = env();
+    e.hold(GF, 20_000);
+    e.turn();
+    assert!(named(&e), "a lock granted and released");
+}
+
 /// K19: an unlocked `write(2)` of the file (no lock owner: not a writeback,
 /// so not exempt from the view's staging admission) takes the folio the walk
 /// reaches next and waits in admission for the staging the release's own

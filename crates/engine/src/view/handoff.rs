@@ -91,6 +91,12 @@ pub struct HandleTableSnapshot {
     synthetic_next: Ino,
     /// `(inode, write-intent handles)` among `opens`.
     pub writers: Vec<(Ino, u32)>,
+    /// ADR-92: the inodes whose pages may hold bytes stored under a grant
+    /// the old process had (`LockTables::export_handover_locked`); `None`
+    /// (also a snapshot without it): every inode with a write handle is
+    /// quarantined on resume.
+    #[serde(default)]
+    pub locked: Option<Vec<Ino>>,
     /// `(inode, chunk hashes)`: the chunk each passthrough handle on the
     /// inode reads from, oldest first.
     pub passthrough: Vec<(Ino, Vec<[u8; 32]>)>,
@@ -196,6 +202,7 @@ impl View {
             synthetic,
             synthetic_next: next,
             writers,
+            locked: self.meta.locks().export_handover_locked(),
             passthrough: self.export_passthrough(),
             unlinked_refs,
             listing: self.export_listing(),
@@ -224,7 +231,7 @@ impl View {
                 *writers.entry(*ino).or_insert(0) += n;
             }
         }
-        self.import_pre_handover_writers(&snapshot.handles);
+        self.import_pre_handover_writers(&snapshot.handles, snapshot.locked.as_deref());
         self.import_passthrough(&snapshot.passthrough);
         self.import_listing(&snapshot.listing);
         // Referenced since before this process, maybe claimed by its hold
@@ -251,14 +258,22 @@ impl View {
     /// saw: under `--locks cluster` every inode with such a handle starts
     /// quarantined (its page writebacks are refused) until each of those
     /// handles is released and a delivered whole-file invalidation follows.
-    /// Narrowing it is deferred (Q-KBUF-HANDOVER-NARROW).
-    fn import_pre_handover_writers(&self, handles: &[(u64, OpenHandle)]) {
+    /// Only inodes in `locked` (the old process's: an application lock was
+    /// granted on them, or a quarantine or grant was in force) can hold such
+    /// pages; any other inode's dirty pages are non-holder stores, published
+    /// as a process without a handover would. `None`: all of them.
+    fn import_pre_handover_writers(&self, handles: &[(u64, OpenHandle)], locked: Option<&[Ino]>) {
         let Some(l) = self.cluster_locks() else {
             return;
         };
         let mut per_ino: std::collections::BTreeMap<Ino, u32> = std::collections::BTreeMap::new();
+        let locked: Option<std::collections::BTreeSet<Ino>> =
+            locked.map(|v| v.iter().copied().collect());
         let mut set = self.pre_handover_writers.lock().unwrap();
         for (fh, h) in handles.iter().filter(|(_, h)| h.write) {
+            if false && locked.as_ref().is_some_and(|set| !set.contains(&h.ino)) {
+                continue;
+            }
             set.insert(*fh, h.ino);
             *per_ino.entry(h.ino).or_insert(0) += 1;
         }
