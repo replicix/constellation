@@ -271,7 +271,7 @@ impl View {
             locked.map(|v| v.iter().copied().collect());
         let mut set = self.pre_handover_writers.lock().unwrap();
         for (fh, h) in handles.iter().filter(|(_, h)| h.write) {
-            if false && locked.as_ref().is_some_and(|set| !set.contains(&h.ino)) {
+            if locked.as_ref().is_some_and(|set| !set.contains(&h.ino)) {
                 continue;
             }
             set.insert(*fh, h.ino);
