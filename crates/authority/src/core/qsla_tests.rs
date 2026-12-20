@@ -1793,3 +1793,44 @@ fn rearm_c_the_rearmed_tick_keeps_the_in_flight_guard() {
     let out = run_for(&mut s.r, fwd / 2);
     assert!(settle_asks(&out).is_empty(), "{out:?}");
 }
+
+/// Q-SETTLE-REARM: a tick that is due within a forward backoff is left alone
+/// when a root becomes reachable (it meets the root's window as it is): its
+/// timer and `ask_k` stay. Fails when every grown tick is re-armed.
+#[test]
+fn rearm_d_a_tick_due_within_a_backoff_is_left_alone() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    only_reaching(&mut s.r, &[3], true);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    for _ in 0..3 {
+        assert!(until_the_tick_fires(&mut s, 2 * fwd));
+    }
+    let remaining = |s: &Settling| {
+        let id = s.r.core.clients[&s.rid].ask_timer.expect("an armed tick");
+        let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+            panic!("no tick timer");
+        };
+        at.since(s.r.clk().wait)
+    };
+    let b = i64::try_from(backoff).expect("small");
+    assert!(remaining(&s) > b, "the delay did not grow past a backoff");
+    while remaining(&s) > b - 20 {
+        s.r.advance(10);
+    }
+    let left = remaining(&s);
+    assert!(left > 0 && left <= b, "{left}");
+    let before = (
+        s.r.core.clients[&s.rid].ask_timer,
+        s.r.core.clients[&s.rid].ask_k,
+    );
+    assert!(before.1 >= 2);
+    s.r.core.pr.carried = Some(carrier(3));
+    only_reaching(&mut s.r, &[3], false);
+    let after = (
+        s.r.core.clients[&s.rid].ask_timer,
+        s.r.core.clients[&s.rid].ask_k,
+    );
+    assert_eq!(before, after, "a tick due within a backoff was re-armed");
+}
