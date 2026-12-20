@@ -1064,3 +1064,24 @@ fn inbask_i_held_a_denied_candidate_gives_way_to_another_reached_one() {
     assert!(seen.len() >= 3, "{seen:?}");
     assert!(seen.iter().skip(1).all(|(_, to)| *to == 1), "{seen:?}");
 }
+
+/// Review S4 on a held settle: a probe in flight to a node that is no longer
+/// the root is dropped for the root's ask.
+#[test]
+fn inbask_i_held_an_in_flight_probe_to_another_node_is_superseded() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    s.h.core.cfg.ack_s3 = true;
+    let c = s.h.core.clients.get_mut(&s.rid).expect("op");
+    c.ns_open_sends = 1;
+    c.held_by = Some((3, 0));
+    c.not_root.clear();
+    s.h.core.lease.cached_holder = Some(1);
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    let out = fire_due(&mut s.h);
+    assert_eq!(settle_asks(&out).first().map(|a| a.0), Some(3), "{out:?}");
+    s.h.core.clients.get_mut(&s.rid).expect("op").held_by = None;
+    let two = 2 * s.h.core.cfg.forward_backoff_ms.max(10);
+    let out = run_for(&mut s.h, two);
+    assert_eq!(settle_asks(&out).first().map(|a| a.0), Some(1), "{out:?}");
+}
