@@ -1023,4 +1023,37 @@ mod tests {
         assert_eq!(noted, vec![record(&store).await.nonce]);
         assert_ne!(noted[0], a.nonce);
     }
+
+    /// The plain-PUT fallback is the local file backend's alone: a store that
+    /// answers `NotImplemented` to a conditional update fails the write on any
+    /// other backend setting (red with the fallback on the error alone).
+    #[tokio::test]
+    async fn no_conditional_update_fails_a_write_unless_the_backend_is_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let rec = MountRecord {
+            incarnation: 1,
+            ino_hwm: 1,
+            nonce: "n".into(),
+            updated_unix: 0,
+        };
+        let version = UpdateVersion {
+            e_tag: Some("\"x\"".into()),
+            version: None,
+        };
+        let err = write_record(&store, 1, Backend::Conditional, Some(version.clone()), &rec).await;
+        assert!(
+            matches!(err, Err(StoreError::NoConditionalUpdate { node: 1 })),
+            "{err:?}"
+        );
+        assert!(
+            read_record(&store, 1).await.unwrap().is_none(),
+            "nothing written"
+        );
+        assert!(
+            write_record(&store, 1, Backend::LocalFile, Some(version), &rec)
+                .await
+                .unwrap()
+        );
+    }
 }
