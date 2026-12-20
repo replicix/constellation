@@ -90,6 +90,7 @@ pub use store::member::{
     tail_identity, Admission, MemberCopyInfo, MemberOutcome, MemberTx, ReadHoldStats,
     DEFAULT_READ_HOLD_SPAN_MS,
 };
+pub use store::mount::InoExtender;
 pub use store::remote::RemoteBlockers;
 pub use store::spec::{
     created_ino_of, AwaitRetry, BeyondGapTx, FwdKind, HintInstall, OrphanProof, QueueSnapshot,
@@ -105,8 +106,6 @@ pub use store::spec::{
     fail_next_strand_appended_on_this_thread_for_tests,
     fail_shadow_installs_on_this_thread_for_tests,
 };
-pub use store::mount::InoExtender;
-pub use store::{INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 pub use store::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,
 };
@@ -114,6 +113,7 @@ pub use store::{
     BootstrapIndexBuilder, DelegateTx, ForeignApplyHook, JournalBatch, LogPrefixView, Meta,
     PrimaryRun, PublishBasis, RollbackHook, RolledBack, SnapshotChangeHook, SCRATCH_XATTR,
 };
+pub use store::{INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 
 use constellation_fs_core::{FileAttr, Ino};
 

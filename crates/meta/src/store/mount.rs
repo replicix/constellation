@@ -26,16 +26,55 @@ impl Meta {
         Ok(kv_get_u64(&r, &self.local, KV_NEXT_INO)?.unwrap_or(0))
     }
 
-    /// Adopt the incarnation and ino range the registry granted this mount
-    /// (skeleton: the incarnation only).
-    pub fn adopt_mount(
-        &self,
-        incarnation: u32,
-        _ino_lo: u64,
-        _ino_hi: u64,
-    ) -> Result<(), MetaError> {
+    /// Adopt the incarnation and ino range the registry granted this mount,
+    /// in one synced transaction: the incarnation, the ino counter at the
+    /// range's start, the range's top, and no per-directory cursors (those of
+    /// an older copy of this directory point into blocks another process drew
+    /// from). Synced before anything is minted under them: the lock table's
+    /// grant ids are seeded above `incarnation << 40` (at most 2^40 grants per
+    /// incarnation), so a value lost to a power cut would repeat the ids of
+    /// the incarnation before.
+    ///
+    /// Refused whole when the grant is not above this directory: an
+    /// incarnation at or below its own, past [`crate::INC_LIMIT`], a range
+    /// that starts below its counter or holds no block. The registry's value
+    /// is `max(registry, local) + 1`, so a refusal means a caller bug or a
+    /// registry that is not the one this directory belongs to.
+    pub fn adopt_mount(&self, incarnation: u32, ino_lo: u64, ino_hi: u64) -> Result<(), MetaError> {
+        if incarnation > crate::INC_LIMIT {
+            return Err(MetaError::Invalid(format!(
+                "incarnation {incarnation} is past the limit {}",
+                crate::INC_LIMIT
+            )));
+        }
         let mut tx = self.db.write_tx();
-        kv_set_tx(&mut tx, &self.local, KV_INCARNATION, &incarnation.to_string());
+        let current = kv_get_u64(&tx, &self.local, KV_INCARNATION)?.unwrap_or(0);
+        if u64::from(incarnation) <= current {
+            return Err(MetaError::Invalid(format!(
+                "incarnation {incarnation} is not above this directory's {current}"
+            )));
+        }
+        let next_ino = kv_get_u64(&tx, &self.local, KV_NEXT_INO)?.unwrap_or(0);
+        if ino_lo < next_ino || ino_hi < ino_lo.saturating_add(INO_BLOCK_SIZE) {
+            return Err(MetaError::Invalid(format!(
+                "ino range [{ino_lo}, {ino_hi}) is below this directory's counter {next_ino} \
+                 or holds no block"
+            )));
+        }
+        kv_set_tx(
+            &mut tx,
+            &self.local,
+            KV_INCARNATION,
+            &incarnation.to_string(),
+        );
+        kv_set_tx(&mut tx, &self.local, KV_NEXT_INO, &ino_lo.to_string());
+        kv_set_tx(
+            &mut tx,
+            &self.local,
+            KV_INO_RESERVED_HI,
+            &ino_hi.to_string(),
+        );
+        clear_ino_cursors(&mut tx, &self.ino_alloc)?;
         tx.commit()?;
         self.db.persist(fjall::PersistMode::SyncAll)?;
         Ok(())
@@ -51,12 +90,63 @@ impl Meta {
     /// write that draws them inside its own transaction (a tree clone): the
     /// registry is asked for the range first, with no store lock held
     /// (skeleton: nothing).
-    pub(crate) fn ensure_ino_room(&self, _blocks: u64) -> Result<(), MetaError> {
-        Ok(())
+    pub(crate) fn ensure_ino_room(&self, blocks: u64) -> Result<(), MetaError> {
+        let (hi, wanted) = {
+            let r = self.db.read_tx();
+            let Some(hi) = kv_get_u64(&r, &self.local, KV_INO_RESERVED_HI)? else {
+                return Ok(());
+            };
+            let next = kv_get_u64(&r, &self.local, KV_NEXT_INO)?.unwrap_or(0);
+            let wanted = next
+                .div_ceil(INO_BLOCK_SIZE)
+                .saturating_add(blocks)
+                .saturating_mul(INO_BLOCK_SIZE);
+            (hi, wanted)
+        };
+        if wanted <= hi {
+            return Ok(());
+        }
+        self.extend_through_registry(hi, wanted)
     }
 
-    /// Raise the reserved range's top to `new_hi` (skeleton: nothing).
-    pub fn extend_ino_reserve(&self, _new_hi: u64) -> Result<(), MetaError> {
+    /// Ask the registry (the mount's extender) for a range up to at least
+    /// `wanted`, and take it. With no extender (a store no mount ran on) or an
+    /// answer below `wanted`, nothing is taken and the caller fails.
+    pub(crate) fn extend_through_registry(&self, hi: u64, wanted: u64) -> Result<(), MetaError> {
+        let extender = self
+            .ino_extender
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(MetaError::InoReserveExhausted { hi })?;
+        let new_hi = extender(hi, wanted)?;
+        if new_hi < wanted {
+            return Err(MetaError::InoExtension(format!(
+                "the registry answered {new_hi}, below the {wanted} asked for"
+            )));
+        }
+        self.extend_ino_reserve(new_hi)
+    }
+
+    /// Raise the reserved range's top to `new_hi` (never lower it). The
+    /// registry's record already holds the range: nothing to sync here, a
+    /// restart adopts a new range anyway.
+    pub fn extend_ino_reserve(&self, new_hi: u64) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(hi) = kv_get_u64(&tx, &self.local, KV_INO_RESERVED_HI)? else {
+            return Err(MetaError::Invalid(
+                "no ino range to extend: no mount adopted one".into(),
+            ));
+        };
+        if new_hi > hi {
+            kv_set_tx(
+                &mut tx,
+                &self.local,
+                KV_INO_RESERVED_HI,
+                &new_hi.to_string(),
+            );
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -67,10 +157,70 @@ impl Meta {
     /// mount, after [`Self::adopt_mount`]: a mount's extender is the registry's
     /// answer for that mount's incarnation only.
     pub fn set_ino_extender(&self, extender: InoExtender) {
-        *self
-            .ino_extender
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(extender);
+        *self.ino_extender.write().unwrap_or_else(|e| e.into_inner()) = Some(extender);
+    }
+
+    /// Whether this directory holds work under node id `old` that a new id
+    /// would strand: an unshipped journal row, a queued replay or a pending
+    /// upload names the old node.
+    pub fn check_can_reenroll(&self, old: u64) -> Result<(), MetaError> {
+        if self.unmarked_journal_len()? > 0
+            || !self.pending_replays()?.is_empty()
+            || self.pending_upload_count()? > 0
+        {
+            return Err(MetaError::Invalid(format!(
+                "node {old} holds unshipped work (journal rows, queued replays or pending \
+                 uploads); it cannot take a new node id until they are shipped"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Replace this directory's node identity after the registry retired the
+    /// old id for want of incarnations or inos, in one synced transaction: the
+    /// new id and prefix, an ino counter at the start of the new prefix, no
+    /// incarnation, range or cursors. `retire` is the old id, kept until the
+    /// registry's tombstone for it is confirmed
+    /// ([`Self::pending_retirement`]).
+    ///
+    /// Refused while this directory holds work under the old id: an unshipped
+    /// journal row, a queued replay or a pending upload names the old node.
+    pub fn reenroll_as(&self, old: u64, new: u64) -> Result<(), MetaError> {
+        self.check_can_reenroll(old)?;
+        if new >= 1u64 << (64 - INO_PREFIX_SHIFT) {
+            return Err(MetaError::Invalid("node prefix out of range".into()));
+        }
+        let mut tx = self.db.write_tx();
+        kv_set_tx(&mut tx, &self.local, "node_id", &new.to_string());
+        kv_set_tx(&mut tx, &self.local, KV_NODE_PREFIX, &new.to_string());
+        kv_set_tx(&mut tx, &self.local, KV_NEXT_INO, "1");
+        kv_set_tx(&mut tx, &self.local, KV_INCARNATION, "0");
+        tx.remove(&self.local, KV_INO_RESERVED_HI.as_bytes().to_vec());
+        kv_set_tx(
+            &mut tx,
+            &self.local,
+            KV_RETIRE_AFTER_REENROLL,
+            &old.to_string(),
+        );
+        clear_ino_cursors(&mut tx, &self.ino_alloc)?;
+        tx.commit()?;
+        self.db.persist(fjall::PersistMode::SyncAll)?;
+        Ok(())
+    }
+
+    /// The old node id a re-enrollment replaced, until the registry's
+    /// tombstone for it is confirmed ([`Self::retirement_confirmed`]).
+    pub fn pending_retirement(&self) -> Result<Option<u64>, MetaError> {
+        let r = self.db.read_tx();
+        kv_get_u64(&r, &self.local, KV_RETIRE_AFTER_REENROLL)
+    }
+
+    pub fn retirement_confirmed(&self) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        tx.remove(&self.local, KV_RETIRE_AFTER_REENROLL.as_bytes().to_vec());
+        tx.commit()?;
+        self.db.persist(fjall::PersistMode::SyncAll)?;
+        Ok(())
     }
 
     /// Tests only: a second store opened over a copy of this one's files
@@ -86,6 +236,21 @@ impl Meta {
         copy_dir(&self.dir, &dst)?;
         Meta::open(&dst)
     }
+}
+
+/// Drop every per-directory block cursor.
+fn clear_ino_cursors(
+    tx: &mut SingleWriterWriteTx,
+    ino_alloc: &SingleWriterTxKeyspace,
+) -> Result<(), MetaError> {
+    let keys: Vec<Vec<u8>> = tx
+        .iter(ino_alloc)
+        .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
+        .collect::<Result<_, _>>()?;
+    for k in keys {
+        tx.remove(ino_alloc, k);
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -142,7 +307,8 @@ mod tests {
         assert_eq!(d0.local_incarnation().unwrap(), 1);
         assert!(cursors(&d0) > 0, "the copy holds cursors");
         used.extend(draw(&m, 5));
-        m.adopt_mount(2, 1024 + RESERVE, 1024 + 2 * RESERVE).unwrap();
+        m.adopt_mount(2, 1024 + RESERVE, 1024 + 2 * RESERVE)
+            .unwrap();
         used.extend(draw(&m, 5));
         m.adopt_mount(3, 1024 + 2 * RESERVE, 1024 + 3 * RESERVE)
             .unwrap();
@@ -169,6 +335,7 @@ mod tests {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
         m.adopt_mount(5, 1024, 1024 + RESERVE).unwrap();
+        m.allocate_ino(10).unwrap();
         for (inc, lo, hi) in [
             (5, 1024 + RESERVE, 1024 + 2 * RESERVE),
             (4, 1024 + RESERVE, 1024 + 2 * RESERVE),
@@ -236,7 +403,10 @@ mod tests {
         m.ensure_ino_room(1).unwrap();
         assert!(wanted.lock().unwrap().is_empty(), "a block fits");
         m.ensure_ino_room(5).unwrap();
-        assert_eq!(*wanted.lock().unwrap(), vec![(hi, 1024 + 5 * INO_BLOCK_SIZE)]);
+        assert_eq!(
+            *wanted.lock().unwrap(),
+            vec![(hi, 1024 + 5 * INO_BLOCK_SIZE)]
+        );
         assert_eq!(
             m.ino_reserved_hi().unwrap(),
             Some(1024 + 6 * INO_BLOCK_SIZE)

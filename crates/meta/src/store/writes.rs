@@ -1604,6 +1604,7 @@ impl MetaStore for Meta {
         uid: u32,
         gid: u32,
     ) -> Result<FileAttr, MetaError> {
+        self.ensure_ino_room(1)?;
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
@@ -1661,6 +1662,7 @@ impl MetaStore for Meta {
         uid: u32,
         gid: u32,
     ) -> Result<FileAttr, MetaError> {
+        self.ensure_ino_room(1)?;
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
@@ -1720,6 +1722,7 @@ impl MetaStore for Meta {
         uid: u32,
         gid: u32,
     ) -> Result<FileAttr, MetaError> {
+        self.ensure_ino_room(1)?;
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
@@ -1782,6 +1785,7 @@ impl MetaStore for Meta {
         if !kind.is_special() {
             return Err(MetaError::Invalid("mknod kind".into()));
         }
+        self.ensure_ino_room(1)?;
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);

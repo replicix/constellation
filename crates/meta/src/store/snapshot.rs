@@ -11,7 +11,7 @@
 
 use crate::error::MetaError;
 use crate::record::{CloneNode, LogRecord};
-use crate::store::{alloc_ino_tx, journal, misc, ns, Meta};
+use crate::store::{alloc_ino_tx, journal, misc, ns, Meta, INO_BLOCK_SIZE};
 use crate::{CloneSpec, SnapshotRow};
 use constellation_fs_core::{Ino, InodeKind};
 use constellation_mtree::keys::{self, Subsystem};
@@ -400,6 +400,22 @@ impl Meta {
             .pop()
             .ok_or_else(|| MetaError::Invalid("empty clone destination".into()))?;
 
+        // The inos this clone draws: a block per directory it makes and
+        // one for the destination's, at most, and the overflow blocks of a
+        // wide one; asked of the registry before the transaction starts.
+        let dirs = specs
+            .iter()
+            .filter_map(|s| s.parent_index)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let too_large = || MetaError::Invalid("clone too large".into());
+        let blocks = u64::try_from(specs.len())
+            .map_err(|_| too_large())?
+            .div_ceil(INO_BLOCK_SIZE)
+            .checked_add(u64::try_from(dirs).map_err(|_| too_large())?)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(too_large)?;
+        self.ensure_ino_room(blocks)?;
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);

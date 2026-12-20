@@ -210,6 +210,9 @@ pub(crate) const KV_NEXT_INO: &str = "next_ino";
 /// before a mount adopted one: a store no mount ever ran on (unit tests)
 /// owns its whole ino space.
 pub(crate) const KV_INO_RESERVED_HI: &str = "ino_reserved_hi";
+/// The node id a re-enrollment replaced, until the registry's tombstone for
+/// it is confirmed ([`Meta::pending_retirement`]).
+pub(crate) const KV_RETIRE_AFTER_REENROLL: &str = "retire_after_reenroll";
 pub(crate) const KV_APPLIED_SEQ: &str = "applied_seq";
 /// The journal position (`epoch:jseq`) the last applied or shipped
 /// segment reached (`SessionState::advance`'s `through`), so a restarted
@@ -222,13 +225,12 @@ pub(crate) const KV_NEXT_JOURNAL_SEQ: &str = "next_journal_seq";
 /// big-endian bytes like `KV_NEXT_JOURNAL_SEQ`. Never rolled back, so a
 /// `spec_seq` is never reused.
 pub(crate) const KV_NEXT_SPEC_SEQ: &str = "next_spec_seq";
-/// Plan 30 §M2: this node's mount counter, set once at every mount
-/// before serving any mutation ([`Meta::adopt_mount`]); the registry's
-/// record is its authority, this is the local half (`max(registry, local)
-/// + 1`). Persisted so it
-/// survives a crash — the volatile per-incarnation rid `seq` counter
-/// does not need to, since the incarnation bump alone is what keeps a
-/// post-restart rid from ever colliding with a pre-crash one.
+/// Plan 30 §M2: this node's mount counter, set once at every mount before
+/// serving any mutation ([`Meta::adopt_mount`]). The registry's mount record
+/// is its authority; this is the local half (the next one is the larger of
+/// the two, plus one). Persisted so it survives a crash. The volatile
+/// per-incarnation rid `seq` counter does not need to be: the incarnation
+/// alone keeps a post-restart rid from colliding with a pre-crash one.
 pub(crate) const KV_INCARNATION: &str = "incarnation";
 /// ADR-91 (M6): the first incarnation of this node whose own ops carry
 /// file tokens ([`Meta::file_tokens_since`]).
@@ -2009,6 +2011,21 @@ impl Meta {
         &self,
         dir: constellation_fs_core::Ino,
     ) -> Result<constellation_fs_core::Ino, MetaError> {
+        match self.allocate_ino_once(dir) {
+            // The mount's range is used up: take the next one from the
+            // registry (no store lock is held here) and draw again.
+            Err(MetaError::InoReserveExhausted { hi }) => {
+                self.extend_through_registry(hi, hi.saturating_add(INO_BLOCK_SIZE))?;
+                self.allocate_ino_once(dir)
+            }
+            other => other,
+        }
+    }
+
+    fn allocate_ino_once(
+        &self,
+        dir: constellation_fs_core::Ino,
+    ) -> Result<constellation_fs_core::Ino, MetaError> {
         let mut tx = self.db.write_tx();
         let ino = alloc_ino_tx(&mut tx, &self.local, &self.ino_alloc, dir)?;
         tx.commit()?;
@@ -2893,6 +2910,19 @@ pub(crate) fn alloc_ino_tx(
             let next = kv_get_u64(tx, local, KV_NEXT_INO)?
                 .ok_or_else(|| MetaError::Invalid("next_ino missing".into()))?;
             let block_start = next.div_ceil(INO_BLOCK_SIZE) * INO_BLOCK_SIZE;
+            // A block never crosses the top of the range this mount reserved
+            // in the registry: past it another process of this node id may
+            // draw (`constellation_store_s3::mount`). Checked before anything
+            // is written; no range at all (a store no mount ran on) owns the
+            // whole space.
+            if let Some(hi) = kv_get_u64(tx, local, KV_INO_RESERVED_HI)? {
+                if block_start
+                    .checked_add(INO_BLOCK_SIZE)
+                    .is_none_or(|end| end > hi)
+                {
+                    return Err(MetaError::InoReserveExhausted { hi });
+                }
+            }
             kv_set_tx(
                 tx,
                 local,
