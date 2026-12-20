@@ -110,22 +110,22 @@
 //! ADR-58's settle-commit amendment (the user's decision of 2026-12-20, seed
 //! 865): a root answers a settle only after it commits its decision, so a
 //! `Via::Root` run counts only if it lasts the ask-cycle floor, the held-back
-//! replies' delay and the slowest S3 request (`ReachConfig::s3_latency_hi_ms`
-//! plus `lease_read_extra_ms`: 1.04 s at lr, a conservative proxy for the
-//! archive commit's write, no new constant), and a second such request when
-//! the root's core shows `BUSY_JOB` in its latest view since its last attach
-//! (so the current incarnation's; none yet counts as idle) at the run's
-//! start: the commit queues behind that job's S3 round. At lr a run is
-//! dropped under about 1.3 s, or about 2.3 s with a job; a busy root alive
-//! 1.4 to 2.4 s that never answers is therefore unflagged (the job may have
-//! lasted the run). Safe because it only drops runs too short for the
-//! product to commit a settle answer; an unsettled `EIO` is availability
-//! only, and the journaled refusal (the `Abandoned` row) dedups later
-//! copies. Such a run is `no_sequencer_in_time` under the cause "root run
-//! under one settle commit". A window with such a drop and a release in
-//! doubt is still judged again with the fence (`classify_unsettled`), as it
-//! was when the run counted, so a lease path only the fence uncovers stays a
-//! violation.
+//! replies' delay and the slowest S3 request (`ReachConfig::s3_latency_hi_ms`,
+//! a write: the slow lease reads add nothing to it), and, when the root's
+//! core shows `BUSY_JOB` in its latest view since its last attach (so the
+//! current incarnation's; none yet counts as idle) at the run's start, that
+//! job's slowest request too (`s3_latency_hi_ms` plus `lease_read_extra_ms`:
+//! the job may be a lease read or renewal): the commit queues behind that
+//! job's S3 round. At lr a run is dropped under 0.36 s, or under 1.4 s with a
+//! job; a busy root alive 0.4 to 1.4 s that never answers is therefore
+//! unflagged (the job may have lasted the run). No new constant. Safe because
+//! it only drops runs too short for the product to commit a settle answer; an
+//! unsettled `EIO` is availability only, and the journaled refusal (the
+//! `Abandoned` row) dedups later copies. Such a run is `no_sequencer_in_time`
+//! under the cause "root run under one settle commit". A window with such a
+//! drop and a release in doubt is still judged again with the fence
+//! (`classify_unsettled`), as it was when the run counted, so a lease path
+//! only the fence uncovers stays a violation.
 //!
 //! ADR-58's in-doubt amendment (the user's decision of 2026-12-08,
 //! Q-ORACLE-DOUBT-ROOT, counted in a column of its own): a lease holder whose
@@ -463,8 +463,9 @@ struct Inner {
     doubt_retry_ms: u64,
     /// The slowest S3 request (`ReachConfig::s3_latency_hi_ms`).
     s3_hi_ms: u64,
-    /// The slowest S3 request a root's commit can wait on: the slowest
-    /// request plus what the slow lease reads add (`ReachConfig`).
+    /// The slowest S3 request a root's running job can be waiting on: a
+    /// lease read, the slowest request plus what the slow lease reads add
+    /// (`ReachConfig`).
     slow_s3_ms: u64,
     /// `(at, node)`: a view that said both a continuation epoch and a
     /// release in doubt, a state the product forbids (an epoch hold gives up
@@ -2655,13 +2656,18 @@ fn judge_runs(
             }
         }
         // ADR-58's settle-commit amendment (2026-12-20): a root answers a
-        // settle only once its decision is committed: one S3 request, and a
-        // second when its core is running a job (a renewal round in flight)
-        // that the commit queues behind. A run shorter than the ask cycle
-        // plus that is one the product could not have answered inside.
+        // settle only once its decision is committed: one S3 write (the
+        // slowest request, `s3_hi_ms`; the slow lease reads add nothing to
+        // it), and, when its core is running a job (a renewal round in
+        // flight) that the commit queues behind, that job's worst request
+        // too (`slow_s3_ms`: it may be a lease read). A run shorter than the
+        // ask cycle plus that is one the product could not have answered
+        // inside.
         if let Via::Root(n) = via {
             let job_ahead = view_at(g, from, n).is_some_and(|v| v.busy & BUSY_JOB != 0);
-            let commit = g.slow_s3_ms.saturating_mul(if job_ahead { 2 } else { 1 });
+            let commit = g
+                .s3_hi_ms
+                .saturating_add(if job_ahead { g.slow_s3_ms } else { 0 });
             let needed = g
                 .root_floor_ms
                 .saturating_add(held_back)
@@ -3271,13 +3277,12 @@ mod tests {
         );
     }
 
-    /// The commit rule at `SLOW_LEASE_READS` scale (a request of 40 ms plus
-    /// 1 000 ms of slow lease reads; the ask cycle 320 ms): an idle root alive
-    /// 1.5 s that never answers is a violation (the rule needs 1 360 ms); a
-    /// root running a job at the run's start needs two requests: 2 400 ms,
-    /// and a run of one ms less is none in time. (At this scale a root busy
-    /// at the start and alive 1.4 to 2.4 s that never answers is unflagged:
-    /// the job may have lasted the run; the approved trade-off.)
+    /// The commit rule at `SLOW_LEASE_READS` scale (a request of 40 ms, the
+    /// slow lease reads adding 1 000 ms to a lease read only; the ask cycle
+    /// 320 ms): an idle root needs one write, 360 ms, and a root running a job
+    /// at the run's start the job's slowest request too, a lease read of
+    /// 1 040 ms: 1 400 ms; a run of one ms less is none in time. A root alive
+    /// 1.5 s that never answers is a violation either way.
     #[test]
     fn the_commit_rule_at_slow_lease_read_scale() {
         let run = |ms: u64, busy: u8| {
@@ -3293,17 +3298,22 @@ mod tests {
             r.classify(Question::new(3, 4_000, 12_000))
         };
         assert!(!run(1_500, 0).no_sequencer_in_time(), "{:?}", run(1_500, 0));
-        assert!(run(1_359, 0).no_sequencer_in_time(), "{:?}", run(1_359, 0));
-        assert!(!run(1_360, 0).no_sequencer_in_time(), "{:?}", run(1_360, 0));
         assert!(
-            run(2_399, BUSY_JOB).no_sequencer_in_time(),
+            !run(1_500, BUSY_JOB).no_sequencer_in_time(),
             "{:?}",
-            run(2_399, BUSY_JOB)
+            run(1_500, BUSY_JOB)
+        );
+        assert!(run(359, 0).no_sequencer_in_time(), "{:?}", run(359, 0));
+        assert!(!run(360, 0).no_sequencer_in_time(), "{:?}", run(360, 0));
+        assert!(
+            run(1_399, BUSY_JOB).no_sequencer_in_time(),
+            "{:?}",
+            run(1_399, BUSY_JOB)
         );
         assert!(
-            !run(2_400, BUSY_JOB).no_sequencer_in_time(),
+            !run(1_400, BUSY_JOB).no_sequencer_in_time(),
             "{:?}",
-            run(2_400, BUSY_JOB)
+            run(1_400, BUSY_JOB)
         );
     }
 

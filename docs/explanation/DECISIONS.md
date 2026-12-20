@@ -5823,24 +5823,23 @@ into the run the oracle counted (floor 230 ms: the ask cycle only). The rule
 (`judge_runs`, `crates/authority/tests/sim/reach.rs`): a `Via::Root(n)` run
 `[from, to]` counts toward "a sequencer was reachable" only if `to - from` is
 at least the ask-cycle floor, the slow-replies hold-back, and the slowest S3
-request of the run's configuration (`s3_latency_hi_ms + lease_read_extra_ms`,
-1.04 s at lr: a conservative proxy for the archive commit's write, no new
-constant), twice when `n`'s latest view since its last attach (the current
-incarnation's; none yet counts as idle) has `BUSY_JOB` at `from`. At lr that
-drops root runs under about 1.3 s, or about 2.3 s with a job. A shorter run is
-`no_sequencer_in_time` (cause "root run under one settle commit"; the ratchet
-counts it with the floor causes). Safety: the rule only drops runs too short
-for the product to commit a settle answer; an unsettled `EIO` is availability
-only, and the journaled `Abandoned` row dedups any later copy, so the op
-cannot take effect twice. Consequence, stated: a busy root alive about 1.4 to
-2.4 s at lr that never answers is unflagged (the job may have lasted the run);
-an idle root alive 1.4 s or more, and a busy one alive 2.4 s or more, still
-are flagged. A window with a dropped root run and a release in doubt is judged
-again with the fence, as before, so a lease path only the fence uncovers (seed
-634) stays a violation. The doubt fence's relabelling no longer fires in the
-sims at lr: the root runs it relabelled are shorter than the new bound, and
-its rules are pinned by unit tests. Delegates, lease-path and `Itself` runs,
-and the ceilings are unchanged.
+request of the run's configuration (`s3_latency_hi_ms`: the answer's commit is
+a write, which the slow lease reads do not slow), plus, when `n`'s latest view
+since its last attach (the current incarnation's; none yet counts as idle) has
+`BUSY_JOB` at `from`, that job's slowest request (`s3_latency_hi_ms +
+lease_read_extra_ms`: it may be a lease read or renewal). No new constant. At
+lr that drops root runs under 0.36 s, or under 1.4 s with a job. A shorter run
+is `no_sequencer_in_time` (cause "root run under one settle commit"; the
+ratchet counts it with the floor causes). Safety: the rule only drops runs too
+short for the product to commit a settle answer; an unsettled `EIO` is
+availability only, and the journaled `Abandoned` row dedups any later copy, so
+the op cannot take effect twice. Consequence, stated: a busy root alive about
+0.4 to 1.4 s at lr that never answers is unflagged (the job may have lasted
+the run); an idle root alive 0.36 s or more, and a busy one alive 1.4 s or
+more, still are flagged. A window with a dropped root run and a release in
+doubt is judged again with the fence, as before, so a lease path only the
+fence uncovers (seed 634) stays a violation. Delegates, lease-path and
+`Itself` runs, and the ceilings are unchanged.
 
 **May revert**: no.
 
