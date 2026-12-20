@@ -24870,9 +24870,10 @@ fn a_crowded_history_is_checked_in_bounded_time() {
 
 /// The causes (`Unsettled::cause`) of ADR-58's classifier floor of
 /// 2026-11-13, counted in a column of their own by the ratchet below.
-const FLOOR_CAUSES: [&str; 2] = [
+const FLOOR_CAUSES: [&str; 3] = [
     sim::reach::CAUSE_UNDER_ASK_CYCLE,
     sim::reach::CAUSE_NO_LEASE_READ_RETRY,
+    sim::reach::CAUSE_UNDER_SETTLE_COMMIT,
 ];
 
 /// `sticky-s4-merge+unsettled`, as the sweep label builds it.
@@ -28565,64 +28566,35 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
     assert!(held > 0, "the pin is vacuous");
 }
 
-/// ADR-58's in-doubt amendment (Q-ORACLE-DOUBT-ROOT, the user's decision of
-/// 2026-12-08): at lr, each of these seeds told one unsettled `EIO` that the
-/// classifier blamed on a root reachable only over [its S3 heal, its give-up]
-/// while the root was fenced in release doubt, a span shorter than one lease
-/// read (0.8 to 1 s at lr): it could not have resolved its doubt in it. The
-/// `EIO` is `no_sequencer_in_time` now, under its own cause. Non-vacuous: the
-/// cause is counted in each seed; no late landing.
-/// (ADR-88's stamps before the first forward moved `locks-unlinked-delegated-
-/// blips-late-applied` 641 off the path (nothing relabelled): 106 of 0 to 999
-/// takes its place.)
-/// (the rebase onto ADR-87's answers and ADR-88 moved `locks-unlinked-
-/// delegated-blips-late-applied` 106 off the path (nothing relabelled): 168 of
-/// 0 to 2,999 takes its place.)
-/// (ADR-91's file tokens and its replaced-id note moved
-/// `locks-unlinked-delegated-blips-late-applied` 168 off the path (nothing
-/// relabelled): 5,406 of 0 to 11,999 takes its place; none of 0 to 2,999 is
-/// left.)
-/// (The settle-ask root cadence of Q-SETTLE-ASK-CAP moved 356 and 404 of
-/// `flex-tight-late-applied-all+unsettled` off the path: 477 and 872 take their
-/// place.)
-/// (The settle-ask re-arm of Q-SETTLE-REARM moved
-/// `locks-unlinked-delegated-blips-late-applied` 5,406 off the path (nothing
-/// relabelled): 893 of 0 to 11,999 takes its place.)
-/// (ADR-58's settle-commit amendment of 2026-12-20 drops a root run of under
-/// 1.3 s at lr (the ask cycle and one slow request, twice with a job running)
-/// before the fence is asked: main's judgement no longer blames these `EIO`s
-/// on a root, so the fence relabels nothing, and no seed of the fenced labels
-/// at lr (flex-tight-late-applied-all 0 to 5,999,
-/// locks-unlinked-delegated-blips-late-applied 0 to 2,999) is left to
-/// relabel. The pin holds seeds 477 and 872 under the root-run causes that
-/// replace the fence's; seeds 5406 and 893 have none left and are dropped. The fence's own
-/// rules stay pinned by `sim/reach.rs`'s unit tests.)
+/// ADR-58's settle-commit amendment (the user's decision of 2026-12-20): a
+/// root run too short for the root to commit its settle answer is no sequencer
+/// in time. Seed 865 of `sticky-s4-root-restart+unsettled` at lr: the
+/// restarted root decided and journaled the refusal in 6 ms, its answer waited
+/// for the commit behind a renewal round on a slow S3, and it crashed 436 ms
+/// into the run (the ask-cycle floor was 230 ms). The in-doubt fence's
+/// relabelling (ADR-58, 2026-12-08; plain seed 319 of
+/// `flex-tight-late-applied+unsettled`, and the lr seeds before) is gone from
+/// the sims: its root spans are all shorter than the new bound (a holder in
+/// doubt runs a job, as seed 893's 1.75 s span, dropped, shows: about 2.3 s
+/// at lr against the fence's allowance plus floor of 1.8 s); its rules and its wiring into `judge_runs` are pinned by
+/// `sim/reach.rs`'s unit tests. Non-vacuous: the settle-commit cause is
+/// counted; the doubt cause is not; no late landing.
 #[test]
-fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
-    let (mut failed, mut relabelled) = (Vec::new(), 0);
-    for (label, seed) in [
-        ("flex-tight-late-applied-all+unsettled", 477),
-        ("flex-tight-late-applied-all+unsettled", 872),
-    ] {
-        let config = SimConfig {
-            lease_reads: SLOW_LEASE_READS,
-            ..label_config(label)
-        };
-        match run_seed(seed, config) {
-            Ok(report) => {
-                assert_eq!(report.late_landings, 0, "{label} seed {seed}");
-                let cause = |c: &str| report.unsettled_causes.get(c).copied().unwrap_or(0);
-                assert_eq!(cause(sim::reach::CAUSE_HOLDER_IN_DOUBT), 0);
-                let n = cause(sim::reach::CAUSE_UNDER_ASK_CYCLE)
-                    + cause(sim::reach::CAUSE_UNDER_SETTLE_COMMIT);
-                assert!(n > 0, "{label} seed {seed}: nothing relabelled (vacuous)");
-                relabelled += n;
-            }
-            Err(e) => failed.push(format!("{label} seed {seed}: {e}")),
-        }
-    }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(relabelled > 0, "the pin is vacuous");
+fn i4_a_root_run_too_short_to_commit_is_none_in_time_not_a_violation() {
+    let label = "sticky-s4-root-restart+unsettled";
+    let config = SimConfig {
+        lease_reads: SLOW_LEASE_READS,
+        ..label_config(label)
+    };
+    let report = run_seed(865, config).unwrap_or_else(|e| panic!("{label} seed 865: {e}"));
+    assert_eq!(report.late_landings, 0);
+    let cause = |c: &str| report.unsettled_causes.get(c).copied().unwrap_or(0);
+    assert_eq!(cause(sim::reach::CAUSE_HOLDER_IN_DOUBT), 0);
+    assert!(
+        cause(sim::reach::CAUSE_UNDER_SETTLE_COMMIT) > 0,
+        "nothing counted (vacuous): {:?}",
+        report.unsettled_causes
+    );
 }
 
 /// ADR-58's in-doubt amendment, the control (review N6): seed 1204 of
@@ -28640,9 +28612,10 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
 /// 1331 and 1345, each blamed first on a root (main's judgement, named in the
 /// message) and left with the lease path once the fence takes the root out;
 /// the pin runs 634, `LeasePath` during [33590, 34691].)
-/// (The settle-commit amendment of 2026-12-20 drops that root span, so the
-/// finder gives no seed of 0 to 5,999 any more: seed 634 passes, its `EIO`s
-/// none in time, and the pin says so.)
+/// (The settle-commit amendment of 2026-12-20 drops the root span in main's
+/// judgement (a root run of about 1.1 s at lr is under one slow commit), so
+/// "main's judgement" is `None` now; the fence is still asked, as the dropped
+/// run was a sequencer before, and finds the lease path: the violation stays.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -28650,23 +28623,17 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    // Settle-commit amendment (2026-12-20): the root span the fence took out
-    // (about 1.1 s at lr) is under one ask cycle and one slow request, so
-    // main's judgement already finds no root there and the fence is not asked.
-    let report = run_seed(634, config).expect("seed 634 tells no violation");
+    let e = run_seed(634, config).expect_err("seed 634 still tells a violation");
     assert!(
-        report.unsettled_no_sequencer_in_time > 0,
-        "no `EIO` judged none in time (vacuous): {:?}",
-        report.unsettled_causes
+        e.contains("although a sequencer was reachable")
+            && e.contains("LeasePath during [33590, 34691]")
+            && e.contains("(1 I4 "),
+        "{e}"
     );
-    assert_eq!(
-        report
-            .unsettled_causes
-            .get(sim::reach::CAUSE_HOLDER_IN_DOUBT)
-            .copied()
-            .unwrap_or(0),
-        0
-    );
+    // Non-vacuous: main's judgement found none (the root run was dropped by
+    // the commit rule), the fence's re-judgement found the lease path.
+    assert!(e.contains("main's judgement: None"), "{e}");
+    assert!(!e.contains(sim::reach::WHY_HOLDER_IN_DOUBT), "{e}");
 }
 
 /// Re-pin helper for `oradoubt_the_fence_hides_no_other_reachable_span`: lists

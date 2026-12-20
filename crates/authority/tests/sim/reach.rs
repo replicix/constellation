@@ -109,15 +109,23 @@
 //!
 //! ADR-58's settle-commit amendment (the user's decision of 2026-12-20, seed
 //! 865): a root answers a settle only after it commits its decision, so a
-//! `Via::Root` run counts only if it lasts the ask-cycle floor plus the
-//! slowest S3 request (`ReachConfig::s3_latency_hi_ms` plus
-//! `lease_read_extra_ms`, no new constant), and a second such request when
-//! the root's core is running a job (`BUSY_JOB`) in its view at the run's
-//! start: the commit queues behind that job's S3 round. Safe because it only
-//! drops runs too short for the product to commit a settle answer; an
-//! unsettled `EIO` is availability only, and the journaled refusal (the
-//! `Abandoned` row) dedups later copies. Such a run is `no_sequencer_in_time`
-//! under the cause "root run under one settle commit".
+//! `Via::Root` run counts only if it lasts the ask-cycle floor, the held-back
+//! replies' delay and the slowest S3 request (`ReachConfig::s3_latency_hi_ms`
+//! plus `lease_read_extra_ms`: 1.04 s at lr, a conservative proxy for the
+//! archive commit's write, no new constant), and a second such request when
+//! the root's core shows `BUSY_JOB` in its latest view since its last attach
+//! (so the current incarnation's; none yet counts as idle) at the run's
+//! start: the commit queues behind that job's S3 round. At lr a run is
+//! dropped under about 1.3 s, or about 2.3 s with a job; a busy root alive
+//! 1.4 to 2.4 s that never answers is therefore unflagged (the job may have
+//! lasted the run). Safe because it only drops runs too short for the
+//! product to commit a settle answer; an unsettled `EIO` is availability
+//! only, and the journaled refusal (the `Abandoned` row) dedups later
+//! copies. Such a run is `no_sequencer_in_time` under the cause "root run
+//! under one settle commit". A window with such a drop and a release in
+//! doubt is still judged again with the fence (`classify_unsettled`), as it
+//! was when the run counted, so a lease path only the fence uncovers stays a
+//! violation.
 //!
 //! ADR-58's in-doubt amendment (the user's decision of 2026-12-08,
 //! Q-ORACLE-DOUBT-ROOT, counted in a column of its own): a lease holder whose
@@ -443,6 +451,9 @@ struct Inner {
     /// did before 2026-11-13: set only while [`classify`] asks whether a
     /// verdict was a violation then.
     lapsed_as_root: std::cell::Cell<bool>,
+    /// Set when the settle-commit rule dropped a root run (main's judgement
+    /// of [`classify_unsettled`] reads it: the run was a sequencer before).
+    commit_dropped: std::cell::Cell<bool>,
     /// ADR-58's in-doubt amendment: fence a lease holder in release doubt
     /// until it could have resolved it. Off (main's judgement) everywhere but
     /// inside the one fenced judgement of [`Reach::classify_unsettled`].
@@ -1173,18 +1184,27 @@ fn doubt_allowance(g: &Inner) -> u64 {
 /// cause. Only former violations are relabelled, and every one of them under
 /// that cause.
 fn classify_unsettled(g: &Inner, q: Question) -> Verdict {
+    g.commit_dropped.set(false);
     let main = classify(g, q.clone());
-    if !matches!(main, Verdict::Reachable { .. }) || !doubt_in_window(g, &q) {
+    // A root run the settle-commit rule dropped was a sequencer before it
+    // (2026-12-20): the window is judged again with the fence then too, so
+    // that a sequencer only the fence uncovers (the lease path) stays found.
+    let was_reachable =
+        g.commit_dropped.replace(false) && matches!(main, Verdict::NoSequencerInTime { .. });
+    if !(matches!(main, Verdict::Reachable { .. }) || was_reachable) || !doubt_in_window(g, &q) {
         return main;
     }
     g.doubt_fence.set(true);
     let fenced = judge(g, &q);
     g.doubt_fence.set(false);
-    fenced
-        .reachable
-        .unwrap_or_else(|| Verdict::NoSequencerInTime {
+    match fenced.reachable {
+        Some(v) => v,
+        // Main found none either (the dropped run): its cause stands.
+        None if was_reachable => main,
+        None => Verdict::NoSequencerInTime {
             why: why_in_doubt(g, &q),
-        })
+        },
+    }
 }
 
 /// Whether `n`'s view at `at` says its release is in doubt.
@@ -2642,11 +2662,16 @@ fn judge_runs(
         if let Via::Root(n) = via {
             let job_ahead = view_at(g, from, n).is_some_and(|v| v.busy & BUSY_JOB != 0);
             let commit = g.slow_s3_ms.saturating_mul(if job_ahead { 2 } else { 1 });
-            if to - from < g.root_floor_ms + held_back + commit {
+            let needed = g
+                .root_floor_ms
+                .saturating_add(held_back)
+                .saturating_add(commit);
+            if to - from < needed {
+                g.commit_dropped.set(true);
                 under_floor.get_or_insert(format!(
                     "root {n} was reachable only over [{from}, {to}] ms, {WHY_UNDER_SETTLE_COMMIT} \
-                     ({} ms: the ask cycle, {held_back} ms of held-back replies and {commit} ms \
-                     for the commit of its answer{})",
+                     ({needed} ms: {} ms of ask cycle, {held_back} ms of held-back replies and \
+                     {commit} ms for the commit of its answer{})",
                     g.root_floor_ms,
                     if job_ahead { ", behind a running job" } else { "" }
                 ));
@@ -3235,10 +3260,67 @@ mod tests {
         assert!(why.contains(WHY_UNDER_SETTLE_COMMIT), "{why}");
         assert!(why.contains("behind a running job"), "{why}");
         assert!(
+            run(399, BUSY_JOB).no_sequencer_in_time(),
+            "{:?}",
+            run(399, BUSY_JOB)
+        );
+        assert!(
             matches!(run(400, BUSY_JOB), Verdict::Reachable { .. }),
             "{:?}",
             run(400, BUSY_JOB)
         );
+    }
+
+    /// The commit rule at `SLOW_LEASE_READS` scale (a request of 40 ms plus
+    /// 1 000 ms of slow lease reads; the ask cycle 320 ms): an idle root alive
+    /// 1.5 s that never answers is a violation (the rule needs 1 360 ms); a
+    /// root running a job at the run's start needs two requests: 2 400 ms,
+    /// and a run of one ms less is none in time. (At this scale a root busy
+    /// at the start and alive 1.4 to 2.4 s that never answers is unflagged:
+    /// the job may have lasted the run; the approved trade-off.)
+    #[test]
+    fn the_commit_rule_at_slow_lease_read_scale() {
+        let run = |ms: u64, busy: u8| {
+            let r = Reach::default();
+            r.configure(cfg(0, 1_000));
+            for n in 1..=3 {
+                r.attached_at(0, n, true);
+            }
+            r.lease_landed_at(0, 1, 1_000, false);
+            r.lease_landed_at(3_500, 1, 90_000, false);
+            r.note_view_at(3_800, 1, Held::Lease, vec![], vec![], busy);
+            r.stopped_at(1, 3_900, 12_000 - ms);
+            r.classify(Question::new(3, 4_000, 12_000))
+        };
+        assert!(!run(1_500, 0).no_sequencer_in_time(), "{:?}", run(1_500, 0));
+        assert!(run(1_359, 0).no_sequencer_in_time(), "{:?}", run(1_359, 0));
+        assert!(!run(1_360, 0).no_sequencer_in_time(), "{:?}", run(1_360, 0));
+        assert!(
+            run(2_399, BUSY_JOB).no_sequencer_in_time(),
+            "{:?}",
+            run(2_399, BUSY_JOB)
+        );
+        assert!(
+            !run(2_400, BUSY_JOB).no_sequencer_in_time(),
+            "{:?}",
+            run(2_400, BUSY_JOB)
+        );
+    }
+
+    /// A run the commit rule drops keeps its own cause when a holder's
+    /// release was in doubt in the window and the fence finds no other
+    /// sequencer: not relabelled as the fence's (2026-12-20).
+    #[test]
+    fn a_dropped_run_in_a_window_with_a_doubt_keeps_its_cause() {
+        let r = doubt_world();
+        doubt_view(&r, 3_600, 1, true);
+        r.stopped_at(1, 3_900, 7_000 - 340);
+        let v = r.classify_unsettled(q(3)).0;
+        let Verdict::NoSequencerInTime { why } = &v else {
+            panic!("{v:?}")
+        };
+        assert!(why.contains(WHY_UNDER_SETTLE_COMMIT), "{why}");
+        assert!(!why.contains(WHY_HOLDER_IN_DOUBT), "{why}");
     }
 
     /// The oracle keeps its teeth: a root reachable for seconds, busy with a
