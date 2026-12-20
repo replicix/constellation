@@ -587,9 +587,13 @@ impl Core {
     pub(crate) fn reaches(&mut self, now: Now, holder: NodeId) -> bool {
         let (reached, link_up) = self.reach_verdict(now, holder);
         if link_up {
+            let link = self.roster.links().get(&holder).copied();
             tracing::debug!(
                 node = self.cfg.node_id,
                 holder,
+                connected = link.as_ref().map(|l| l.connected),
+                last_seen = ?link.as_ref().and_then(|l| l.last_seen),
+                since = ?self.inbox.down_since.get(&holder),
                 "reaches: the link is up again"
             );
             self.inbox.down_since.remove(&holder);

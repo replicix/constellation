@@ -8162,26 +8162,33 @@ delay beside the lease path, and its second deadline asks once more.
   node is dropped for the root's ask, its late answer unadopted). Seed 716 of
   `sticky-s4-merge+unsettled` at lr: the delay had grown to about 400 ms and
   the ask went to a peer.
-  - A tick armed at a grown delay while no root was reached is re-armed when
-    a root becomes reachable (Q-SETTLE-REARM, 2026-12-20; seed 512 of
-    `sticky-s4-root-restart+unsettled` at lr: a tick armed at about 360 ms
-    fired 190 ms after the new root's gate had opened, and the `EIO` came
-    before the refusal committed). After every event the core compares the
-    reached ones of the epoch's carrier and the cached holder (not this node)
-    with those it last saw; when one is new, every settle on the tick's path
-    (`settle_tick_base_fits`, held or not) whose armed tick is due more than a
-    backoff from now (a delay grown while no root was reached; one due sooner
-    is left alone) restarts at a backoff: `ask_k` 0, due a backoff after its last
-    ask less its rid spread, and no sooner than that spread from now, so
-    settles that learn the root together do not ask in step. The in-flight
-    guard and the young-probe guard of the tick are unchanged, and the final
-    ask and the deadlines are untouched. A held-by node (generation 0) is not
-    a trigger (it is set as the settle leaves the lease path, where the tick
-    is armed anew on the way back). The check reads the links and takes no
-    outage mark off (`reach_verdict`; `reaches` does, and called after every
-    event it moved the whole simulation). Cost: one such check of two nodes
-    per event, a scan of the ops when a root is newly reached, and at most one
-    extra ask per grown settle at that moment.
+  - A tick due more than a backoff away (a delay grown while no root
+    answered) is re-armed when a root becomes reachable (Q-SETTLE-REARM,
+    2026-12-20; seed 512 of `sticky-s4-root-restart+unsettled` at lr: a tick
+    armed at about 360 ms fired 190 ms after the new root's gate had opened,
+    and the `EIO` came before the refusal committed). After every event the
+    core compares the reached ones of the epoch's carrier and the cached
+    holder (not this node) with those it last saw; when one is new, every
+    settle on the tick's path (`settle_tick_base_fits`, held or not) whose
+    armed tick is due more than a backoff from now (one due sooner is left
+    alone) restarts at a backoff: `ask_k` 0, due a backoff after its last ask
+    less its rid spread (the tick's own formula), and no sooner than that
+    spread from now. The in-flight guard and the young-probe guard of the
+    tick are unchanged (the tick re-checks `settle_tick_base_fits` and the
+    hold when it fires), and the final ask and the deadlines are untouched. A
+    held-by node (generation 0) is not a trigger (it is set as the settle
+    leaves the lease path, where the tick is armed anew on the way back). The
+    check reads the links and takes no outage mark off (`reach_verdict`;
+    `reaches` does, and called after every event it moved the whole
+    simulation). Cost: one such check of two nodes per event and a scan of the
+    ops when a root is newly reached. A node triggers the re-arm at most once
+    per forward timeout (`settle_rearmed`), so a root that flaps keeps the
+    delays growing between triggers; the extra asks are bounded by one per
+    grown settle per node per forward timeout. Burst: the settles that were
+    re-armed together ask within a quarter of a backoff of one another (their
+    rid spread, `rid.seq` modulo a quarter of a backoff plus one; equal
+    sequence numbers of different nodes coincide), where their grown delays
+    had spread them wider; the in-flight guard keeps each to one ask.
   - A node a probe's `NotHolder { h }` named, when reachable, is asked next
     instead of the root (`ask_hint`), so a stale root is not asked alone.
   - A node that answered a settle's routed-0 ask `NotHolder { 0 }` (a probe's,

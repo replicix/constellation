@@ -8787,20 +8787,23 @@ impl Core {
         }
     }
 
-    /// ADR-78 (Q-SETTLE-REARM): a tick armed at a grown delay, while no root
-    /// was reached, is re-armed when a root becomes reachable: the epoch's
-    /// carrier or the cached holder is a node that is not this one and is
-    /// reached, and it was not before (the level `settle_roots_seen` holds,
-    /// checked after every event, by [`Self::reach_verdict`]: a check that
-    /// takes no outage mark off, as `reaches` does). Each such settle on the tick's path
-    /// (`settle_tick_base_fits`, held or not) restarts its delay at a backoff
-    /// (`ask_k` 0): due a backoff after its last ask less its rid spread, and
-    /// no sooner than that spread from now, so settles that learn the root
-    /// together do not ask in step. The tick keeps its guards (the probe in
-    /// flight, the young probe), and the final ask and the deadlines are
-    /// untouched. A held-by node (generation 0) is not a trigger: it is set
-    /// when the settle leaves the lease path, where the tick is re-armed on
-    /// the way back.
+    /// ADR-78 (Q-SETTLE-REARM): a settle tick that is due more than a backoff
+    /// away (a delay grown while no root answered) is re-armed when a root
+    /// becomes reachable: the epoch's carrier or the cached holder is a node
+    /// that is not this one and is reached, and it was not before (the level
+    /// `settle_roots_seen` holds, checked after every event by
+    /// [`Self::reach_verdict`], which takes no outage mark off as `reaches`
+    /// does). A node triggers it at most once per forward timeout
+    /// (`settle_rearmed`), so a root that flaps does not hold the delays at a
+    /// backoff. Each settle on the tick's path (`settle_tick_base_fits`, held
+    /// or not) restarts its delay at a backoff (`ask_k` 0): due a backoff
+    /// after its last ask less its rid spread (the tick's own formula), and no
+    /// sooner than that spread from now, so settles that learn the root
+    /// together do not ask in step (they spread over a quarter of a backoff).
+    /// The tick keeps its guards (the probe in flight, the young probe), and
+    /// the final ask and the deadlines are untouched. A held-by node
+    /// (generation 0) is not a trigger: it is set when the settle leaves the
+    /// lease path, where the tick is re-armed on the way back.
     pub(crate) fn rearm_settle_asks(&mut self, now: Now, out: &mut Vec<Action>) {
         let me = self.cfg.node_id;
         let candidates = [self.pr.carried.map(|c| c.node), self.lease.cached_holder];
@@ -8811,19 +8814,30 @@ impl Core {
         if seen == self.settle_roots_seen {
             return;
         }
-        let new = seen
+        let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
+        let triggers: Vec<NodeId> = seen
             .iter()
             .flatten()
-            .any(|n| !self.settle_roots_seen.contains(&Some(*n)));
+            .copied()
+            .filter(|n| !self.settle_roots_seen.contains(&Some(*n)))
+            .filter(|n| {
+                self.settle_rearmed
+                    .get(n)
+                    .is_none_or(|at| now.wait.since(*at) >= timeout)
+            })
+            .collect();
         self.settle_roots_seen = seen;
-        if !new {
+        if triggers.is_empty() {
             return;
+        }
+        for n in triggers {
+            self.settle_rearmed.insert(n, now.wait);
         }
         let backoff = self.cfg.forward_backoff_ms.max(10);
         let late = i64::try_from(backoff).unwrap_or(i64::MAX);
-        // Only a tick that would fire more than a backoff from now (a delay
-        // grown while no root was reached) misses the root's window; one due
-        // within a backoff is left as it is.
+        // Only a tick that would fire more than a backoff from now misses the
+        // root's window; one due within a backoff is left as it is. (The
+        // settle ticks are `set_timer_wait` timers: always `Wait`.)
         let grown: Vec<Rid> = self
             .clients
             .iter()

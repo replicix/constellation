@@ -1854,3 +1854,92 @@ fn rearm_e_the_check_leaves_the_outage_marks_alone() {
         "the check took the outage mark off"
     );
 }
+
+/// Put the op's tick back at a grown delay (as a root's absence leaves it).
+fn regrow_the_tick(s: &mut Settling) {
+    let rid = s.rid;
+    let at = s.r.clk().wait.plus(400);
+    let mut out = Vec::new();
+    if let Some(t) =
+        s.r.core
+            .clients
+            .get_mut(&rid)
+            .and_then(|c| c.ask_timer.take())
+    {
+        s.r.core.cancel_timer(t, &mut out);
+    }
+    let timer =
+        s.r.core
+            .set_timer_wait(at, crate::core::Timer::SettleAsk(rid), &mut out);
+    let c = s.r.core.clients.get_mut(&rid).expect("op");
+    c.ask_timer = Some(timer);
+    c.ask_k = 3;
+}
+
+/// Q-SETTLE-REARM: a root that flaps re-arms the ticks at most once per
+/// forward timeout; after one it does again. Fails without the rate limit.
+#[test]
+fn rearm_f_a_flapping_root_re_arms_once_per_forward_timeout() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    only_reaching(&mut s.r, &[3], true);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let timer_k = |s: &Settling| {
+        let c = &s.r.core.clients[&s.rid];
+        (c.ask_timer, c.ask_k)
+    };
+    regrow_the_tick(&mut s);
+    s.r.core.pr.carried = Some(carrier(3));
+    only_reaching(&mut s.r, &[3], false);
+    assert_eq!(timer_k(&s).1, 0, "the first root was not re-armed for");
+    // The root goes and comes back within a forward timeout.
+    s.r.core.pr.carried = None;
+    only_reaching(&mut s.r, &[3], false);
+    regrow_the_tick(&mut s);
+    let grown = timer_k(&s);
+    s.r.core.pr.carried = Some(carrier(3));
+    only_reaching(&mut s.r, &[3], false);
+    assert_eq!(
+        timer_k(&s),
+        grown,
+        "a flap within a forward timeout re-armed"
+    );
+    // After a forward timeout it does.
+    s.r.core.pr.carried = None;
+    only_reaching(&mut s.r, &[3], false);
+    s.r.advance(fwd + 10);
+    regrow_the_tick(&mut s);
+    s.r.core.pr.carried = Some(carrier(3));
+    only_reaching(&mut s.r, &[3], false);
+    assert_eq!(
+        timer_k(&s).1,
+        0,
+        "a flap after a forward timeout did not re-arm"
+    );
+}
+
+/// Q-SETTLE-REARM: the re-armed tick is due a backoff after its last ask less
+/// the tick's own rid spread, and no sooner than the spread from now.
+#[test]
+fn rearm_g_the_rearmed_due_is_a_backoff_less_the_rid_spread() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    only_reaching(&mut s.r, &[3], true);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    for _ in 0..4 {
+        assert!(until_the_tick_fires(&mut s, 2 * fwd));
+    }
+    s.r.core.pr.carried = Some(carrier(3));
+    only_reaching(&mut s.r, &[3], false);
+    let c = &s.r.core.clients[&s.rid];
+    let spread = s.rid.seq % (backoff / 4 + 1);
+    let last = c.last_settle_ask.expect("the tick has asked");
+    let now = s.r.clk().wait;
+    let expected = last.plus(backoff - spread).max(now.plus(spread));
+    let id = c.ask_timer.expect("a re-armed tick");
+    let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+        panic!("no tick timer");
+    };
+    assert_eq!(at, expected);
+}

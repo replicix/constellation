@@ -3968,6 +3968,10 @@ pub struct Core {
     /// ADR-78: the reached root candidates (carrier, cached holder) the settle
     /// ticks were last re-armed for (`rearm_settle_asks`).
     settle_roots_seen: [Option<NodeId>; 2],
+    /// ADR-78: when each node last made the settle ticks re-arm (at most once
+    /// per forward timeout per node, so a flapping root does not hold the
+    /// delays at a backoff).
+    settle_rearmed: BTreeMap<NodeId, WaitMs>,
     /// EC2 campaign 8 A-1: this node's own S3 path (`Event::OwnS3`).
     pub(crate) own_s3: OwnS3,
     /// A-1: no re-adoption of this node's own lease for a forward before
@@ -4118,6 +4122,7 @@ impl Core {
             rtt_recent: BTreeMap::new(),
             peer_heard: BTreeMap::new(),
             settle_roots_seen: [None; 2],
+            settle_rearmed: BTreeMap::new(),
             own_s3: OwnS3::default(),
             readopt_refused_until: WaitMs(0),
             demand_p2p: BTreeMap::new(),
