@@ -1704,3 +1704,92 @@ fn askcap_q_a_young_probe_to_a_reached_node_is_not_superseded() {
     assert!(settle_asks(&out).is_empty(), "{out:?}");
     assert_eq!(s.r.core.clients[&s.rid].probe.map(|p| p.0), Some(req));
 }
+
+/// Run on in 10 ms steps until the tick has just fired (`ask_k` moved, or a
+/// settle ask went out, which a `Busy` then answers); false when it did not
+/// within `ms`.
+fn until_the_tick_fires(s: &mut Settling, ms: u64) -> bool {
+    let k0 = s.r.core.clients[&s.rid].ask_k;
+    for _ in 0..ms / 10 {
+        s.r.advance(10);
+        let out = fire_due(&mut s.r);
+        for (to, req) in settle_asks(&out) {
+            answer(&mut s.r, to, req, MutateOutcome::Busy);
+        }
+        if s.r.core.clients[&s.rid].ask_k != k0 || !settle_asks(&out).is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Q-SETTLE-REARM (ADR-78): a tick armed at a grown delay while no root was
+/// reached is re-armed when the epoch's carrier becomes a reachable root: the
+/// root is asked within about a backoff, not at the grown delay (seed 512 of
+/// `sticky-s4-root-restart+unsettled` at lr). Fails on the parent: the next
+/// ask comes at the grown delay.
+#[test]
+fn rearm_a_a_carrier_that_becomes_the_root_is_asked_within_a_backoff() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    only_reaching(&mut s.r, &[3], true);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    for _ in 0..4 {
+        assert!(until_the_tick_fires(&mut s, 2 * fwd));
+    }
+    assert!(
+        s.r.core.clients[&s.rid].ask_k >= 3,
+        "the delay did not grow"
+    );
+    s.r.core.pr.carried = Some(carrier(3));
+    // Any event runs the check: the daemon's next one.
+    only_reaching(&mut s.r, &[3], false);
+    let seen = timed_asks(&mut s, Vec::new(), 2 * backoff, true);
+    assert!(!seen.is_empty(), "no ask within two backoffs");
+    assert_eq!(seen[0].1, 3, "{seen:?}");
+    assert!(seen[0].0 <= backoff + 10, "asked late: {seen:?}");
+}
+
+/// Q-SETTLE-REARM (ADR-78): the same for a held settle's tick, which
+/// asks the root only: the cached holder becomes reached again (a `reaches`
+/// flip) after the delay had grown, and it is asked within a backoff.
+#[test]
+fn rearm_b_a_held_settles_root_that_is_reached_again_is_asked_within_a_backoff() {
+    let mut s = held_on_the_lease_path(Some(1));
+    only_reaching(&mut s.r, &[], true);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    for _ in 0..3 {
+        assert!(until_the_tick_fires(&mut s, 2 * fwd));
+    }
+    assert!(
+        s.r.core.clients[&s.rid].ask_k >= 3,
+        "the delay did not grow"
+    );
+    only_reaching(&mut s.r, &[1], false);
+    let seen = timed_asks(&mut s, Vec::new(), 2 * backoff, true);
+    assert!(!seen.is_empty(), "no ask within two backoffs");
+    assert_eq!(seen[0].1, 1, "{seen:?}");
+    assert!(seen[0].0 <= backoff + 10, "asked late: {seen:?}");
+}
+
+/// Q-SETTLE-REARM: the re-armed tick keeps the in-flight guard: the root's
+/// ask, unanswered, stands in for the next ones for a forward timeout.
+#[test]
+fn rearm_c_the_rearmed_tick_keeps_the_in_flight_guard() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    only_reaching(&mut s.r, &[3], true);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    for _ in 0..4 {
+        assert!(until_the_tick_fires(&mut s, 2 * fwd));
+    }
+    s.r.core.pr.carried = Some(carrier(3));
+    only_reaching(&mut s.r, &[3], false);
+    let out = run_for(&mut s.r, 2 * backoff);
+    assert_eq!(settle_asks(&out).len(), 1, "{out:?}");
+    let out = run_for(&mut s.r, fwd / 2);
+    assert!(settle_asks(&out).is_empty(), "{out:?}");
+}
