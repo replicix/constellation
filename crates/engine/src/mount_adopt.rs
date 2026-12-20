@@ -2,11 +2,9 @@
 //! (`constellation_store_s3::mount`), adopted into the state directory
 //! before anything is minted (Q-INCARNATION-REUSE, ADR-93).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
-use constellation_store_s3::mount::{
-    adopt_mount, blocking_extender, MountGrant, MountParams,
-};
+use constellation_store_s3::mount::{adopt_mount, blocking_extender, MountGrant, MountParams};
 use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
 use std::sync::Arc;
@@ -47,14 +45,16 @@ pub(crate) async fn adopt(
     read_only_member: bool,
     handle: &tokio::runtime::Handle,
 ) -> Result<Adopted> {
+    finish_retirement(store.clone(), meta).await?;
     let mut node_id = node_id;
     let mut reenrolled = false;
     let grant = loop {
         match adopt_mount(store.clone(), node_id, &params(meta)?).await {
             Ok(grant) => break grant,
-            Err(e @ (StoreError::IncarnationExhausted { .. } | StoreError::InoSpaceExhausted { .. }))
-                if !reenrolled =>
-            {
+            Err(
+                e
+                @ (StoreError::IncarnationExhausted { .. } | StoreError::InoSpaceExhausted { .. }),
+            ) if !reenrolled => {
                 tracing::error!(node_id, error = %e, "re-enrolling under a new node id");
                 node_id = reenroll(store.clone(), meta, node_id, read_only_member)
                     .await
@@ -104,15 +104,54 @@ fn install(
     Ok(())
 }
 
-/// Replace `old`, which has no incarnations or inos left, by a new node id
-/// (skeleton).
+/// Replace `old`, which has no incarnations or inos left, by a new node id.
+///
+/// Refused (nothing changes) while the directory holds work under `old`:
+/// the mount cannot flush it, and a new id would strand it. Otherwise: claim
+/// the new id, publish its membership, move the directory to it in one synced
+/// transaction (which records the old id as still to retire), then tombstone
+/// the old id. A crash anywhere leaves the directory on a registered id, and
+/// [`finish_retirement`] completes the tombstone at the next mount.
 pub(crate) async fn reenroll(
-    _store: Arc<dyn ObjectStore>,
-    _meta: &Meta,
+    store: Arc<dyn ObjectStore>,
+    meta: &Meta,
     old: u64,
-    _read_only_member: bool,
+    read_only_member: bool,
 ) -> Result<u64> {
-    bail!("node {old} cannot re-enroll")
+    meta.check_can_reenroll(old)?;
+    let new = constellation_store_s3::claim_node_id(store.clone())
+        .await
+        .context("claiming a new node id")?;
+    constellation_store_s3::publish_ro(store.clone(), new, read_only_member)
+        .await
+        .context("publishing the new node id's membership")?;
+    meta.reenroll_as(old, new)
+        .context("moving the state directory to the new node id")?;
+    tracing::warn!(
+        old,
+        new,
+        "this node id used up its incarnations; enrolled under a new one"
+    );
+    finish_retirement(store, meta).await?;
+    Ok(new)
+}
+
+/// Tombstone the node id a re-enrollment replaced, if one is still pending
+/// (idempotent: a crash after the move and before the tombstone lands here
+/// at the next mount).
+pub(crate) async fn finish_retirement(store: Arc<dyn ObjectStore>, meta: &Meta) -> Result<()> {
+    let Some(old) = meta
+        .pending_retirement()
+        .context("reading the pending retirement")?
+    else {
+        return Ok(());
+    };
+    constellation_store_s3::leave_node(store, old)
+        .await
+        .with_context(|| format!("retiring node {old}"))?;
+    meta.retirement_confirmed()
+        .context("recording the retirement")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -123,10 +162,7 @@ mod tests {
 
     /// A state directory enrolled as node `id` of `store`, whose mounts stand
     /// at `incarnation` (the registry's record and the directory's counter).
-    async fn enrolled_at(
-        store: &Arc<dyn ObjectStore>,
-        incarnation: u32,
-    ) -> (Meta, u64) {
+    async fn enrolled_at(store: &Arc<dyn ObjectStore>, incarnation: u32) -> (Meta, u64) {
         let id = claim_node_id(store.clone()).await.unwrap();
         publish_ro(store.clone(), id, false).await.unwrap();
         let meta = Meta::open_in_memory().unwrap();
@@ -170,7 +206,9 @@ mod tests {
             Some(adopted.node_id.to_string())
         );
         assert_eq!(meta.local_incarnation().unwrap(), 1);
-        let ino = meta.allocate_ino(constellation_fs_core::types::ROOT_INO).unwrap();
+        let ino = meta
+            .allocate_ino(constellation_fs_core::types::ROOT_INO)
+            .unwrap();
         assert_eq!(ino >> INO_PREFIX_SHIFT, adopted.node_id);
     }
 
@@ -200,7 +238,9 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (meta, id) = enrolled_at(&store, 3).await;
         let handle = tokio::runtime::Handle::current();
-        let adopted = adopt(store.clone(), &meta, id, false, &handle).await.unwrap();
+        let adopted = adopt(store.clone(), &meta, id, false, &handle)
+            .await
+            .unwrap();
         assert!(!adopted.reenrolled);
         assert_eq!((adopted.node_id, adopted.incarnation), (id, 4));
         let hi = meta.ino_reserved_hi().unwrap().unwrap();

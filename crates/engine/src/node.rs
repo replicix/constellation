@@ -695,7 +695,10 @@ impl Engine {
         // grants it (and an ino range), above both its own record and this
         // state directory's counter, so a directory restored from an older
         // copy cannot repeat what an earlier process minted (ADR-93).
-        phase(&on_phase, "adopting the mount's incarnation from the registry");
+        phase(
+            &on_phase,
+            "adopting the mount's incarnation from the registry",
+        );
         let adopted = rt.block_on(crate::mount_adopt::adopt(
             store.inner().clone(),
             &meta,

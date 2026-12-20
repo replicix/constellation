@@ -34,34 +34,30 @@ pub fn forwarding_enabled() -> bool {
     })
 }
 
-/// The `Rid::incarnation` every [`ForwardState::next_system_rid`]
-/// carries: a reserved namespace no mount incarnation reaches.
-pub const SYSTEM_RID_INCARNATION: u32 = u32::MAX;
-
-/// This mount issued every system rid its counter has: nothing more may
-/// be issued under this incarnation, or a rid would repeat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("this mount has used up its system request ids")]
-pub struct SystemRidsExhausted;
+/// Set in the `Rid::incarnation` of every [`ForwardState::next_system_rid`]:
+/// a namespace no mount incarnation reaches (they stay below
+/// `constellation_meta::INC_LIMIT`, 22 bits), one per mount.
+pub const SYSTEM_RID_FLAG: u32 = 1 << 31;
 
 /// Forward round-trip counters for `status`, and the system-rid allocator.
 pub struct ForwardState {
     pub ok: AtomicU64,
     pub err: AtomicU64,
     pub latencies_us: Mutex<Vec<u64>>,
-    /// This mount's persisted incarnation (`Meta::bump_incarnation`),
-    /// folded into every [`ForwardState::next_system_rid`] so system
-    /// rids never repeat across mounts.
+    /// This mount's incarnation (`Meta::adopt_mount`), folded into every
+    /// [`ForwardState::next_system_rid`] so system rids never repeat across
+    /// mounts.
     mount_incarnation: u32,
     /// Per-mount counter behind [`ForwardState::next_system_rid`];
-    /// restarts at 0 on every mount (only its low 32 bits are used).
+    /// restarts at 0 on every mount.
     system_rid_seq: AtomicU64,
 }
 
 impl ForwardState {
-    /// `mount_incarnation` is the value this mount's
-    /// `Meta::bump_incarnation` returned.
+    /// `mount_incarnation` is the value this mount adopted
+    /// (`Meta::adopt_mount`), at most `constellation_meta::INC_LIMIT`.
     pub fn new(mount_incarnation: u32) -> Arc<Self> {
+        debug_assert!(mount_incarnation <= constellation_meta::INC_LIMIT);
         Arc::new(Self {
             ok: AtomicU64::new(0),
             err: AtomicU64::new(0),
@@ -76,32 +72,22 @@ impl ForwardState {
     /// pruning's forwarded unlinks, conflict-copy steps and best-effort
     /// atime batches.
     ///
-    /// `incarnation` is the reserved [`SYSTEM_RID_INCARNATION`]
-    /// (`u32::MAX`), which no real mount incarnation (bumped by one per
-    /// mount) can ever reach, so these never collide with — or share a
-    /// holder `recent` bucket with — a genuine FUSE-issued rid from the
-    /// same node. `seq` is `mount_incarnation << 32 | counter`: the
-    /// counter is volatile and restarts at 0 every mount, so the mount's
-    /// persisted incarnation in the high bits is what keeps a system rid
-    /// from being reissued after a restart and answered as "already
-    /// done" from a `completed` row (or a holder's `recent` entry) the
-    /// previous mount left behind within the retention window.
+    /// `incarnation` is this mount's incarnation with [`SYSTEM_RID_FLAG`]
+    /// set: a namespace no genuine FUSE-issued rid of the node reaches, so
+    /// these never collide with — or share a holder `recent` bucket with —
+    /// one, and one per mount, so a restart cannot reissue them (a `completed`
+    /// row or a holder's `recent` entry the previous mount left would answer
+    /// them as already done). `seq` is the mount's counter, all 64 bits of
+    /// it: it restarts at 0 every mount, and the incarnation (the registry's,
+    /// never repeated, `constellation_store_s3::mount`) keeps the pair
+    /// unique. (It was `mount_incarnation << 32 | counter & u32::MAX`, which
+    /// repeated its first rid after 2^32 system ops in one mount.)
     pub fn next_system_rid(&self, node: u64) -> constellation_meta::Rid {
-        let counter = self.system_rid_seq.fetch_add(1, Ordering::Relaxed) & u64::from(u32::MAX);
         constellation_meta::Rid {
             node,
-            incarnation: SYSTEM_RID_INCARNATION,
-            seq: (u64::from(self.mount_incarnation) << 32) | counter,
+            incarnation: SYSTEM_RID_FLAG | self.mount_incarnation,
+            seq: self.system_rid_seq.fetch_add(1, Ordering::Relaxed),
         }
-    }
-
-    /// [`Self::next_system_rid`] that refuses, instead of repeating a rid,
-    /// once this mount's counter has no value left (skeleton: it wraps).
-    pub fn try_next_system_rid(
-        &self,
-        node: u64,
-    ) -> Result<constellation_meta::Rid, SystemRidsExhausted> {
-        Ok(self.next_system_rid(node))
     }
 
     /// Tests only: where this mount's system-rid counter stands.
@@ -146,33 +132,30 @@ mod tests {
         let second = ForwardState::new(2);
         let a = first.next_system_rid(9);
         let b = second.next_system_rid(9);
-        assert_eq!(a.incarnation, SYSTEM_RID_INCARNATION);
+        assert_ne!(a.incarnation & SYSTEM_RID_FLAG, 0);
+        assert_eq!(a.incarnation & !SYSTEM_RID_FLAG, 1);
         assert_ne!(a, b);
         assert_ne!(first.next_system_rid(9), a);
     }
 
     /// T6 (W): the counter of one mount does not wrap onto the mount's first
-    /// rid, past 2^32 or at its own end: it refuses. Red before: `& u32::MAX`
-    /// issued the first rid again after 2^32 ids.
+    /// rid, past 2^32. Red before: `& u32::MAX` issued the first rid again
+    /// after 2^32 ids.
     #[test]
     fn system_rids_never_repeat_within_a_mount() {
         let state = ForwardState::new(5);
-        let first = state.try_next_system_rid(9).unwrap();
+        let first = state.next_system_rid(9);
         state.set_system_rid_counter_for_tests(u64::from(u32::MAX));
-        let at_u32 = state.try_next_system_rid(9).unwrap();
-        let past_u32 = state.try_next_system_rid(9).unwrap();
+        let at_u32 = state.next_system_rid(9);
+        let past_u32 = state.next_system_rid(9);
         assert_ne!(first, past_u32, "2^32 ids on, the first rid came again");
         assert_ne!(at_u32, past_u32);
         assert_eq!(first.node, 9);
-        state.set_system_rid_counter_for_tests((1u64 << 40) - 1);
-        let last = state.try_next_system_rid(9).unwrap();
-        assert_ne!(last, first);
         assert_eq!(
-            state.try_next_system_rid(9),
-            Err(SystemRidsExhausted),
-            "the end of the counter refuses"
+            first.incarnation, past_u32.incarnation,
+            "one namespace per mount"
         );
-        assert_eq!(state.try_next_system_rid(9), Err(SystemRidsExhausted));
+        assert!(past_u32.seq > at_u32.seq, "ids keep rising");
     }
 
     /// Rids of two mounts never meet, wherever their counters are.
@@ -181,8 +164,8 @@ mod tests {
         let a = ForwardState::new(5);
         let b = ForwardState::new(6);
         b.set_system_rid_counter_for_tests(1 << 33);
-        let ra: Vec<_> = (0..4).map(|_| a.try_next_system_rid(9).unwrap()).collect();
-        let rb: Vec<_> = (0..4).map(|_| b.try_next_system_rid(9).unwrap()).collect();
+        let ra: Vec<_> = (0..4).map(|_| a.next_system_rid(9)).collect();
+        let rb: Vec<_> = (0..4).map(|_| b.next_system_rid(9)).collect();
         for x in &ra {
             assert!(!rb.contains(x));
         }
