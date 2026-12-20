@@ -618,16 +618,23 @@ fn qsla_k3_probes_leave_the_acquisition_alone_and_a_won_lease_resolves() {
     assert!(!told_in_doubt(&out, s.rid), "{out:?}");
 }
 
-/// qsla K4 (passes on the parent): an `ack=s3` settle that an ADR-77 hold
-/// applies to is not probed by the tick, whoever answers.
+/// qsla K4 (`sticky-s4-merge+unsettled` lr seed 1622: a held settle, its
+/// hold run out before the settle began, sat on the lease path and asked
+/// nobody while the root came back): an `ack=s3` settle that an ADR-77 hold
+/// applies to is asked by the tick, the root only, never a peer; the ask
+/// spends no attempt. Fails on the parent: nothing is sent.
 #[test]
-fn qsla_k4_a_held_ack_s3_settle_is_not_probed() {
+fn qsla_k4_a_held_ack_s3_settle_asks_the_root_only() {
     let mut s = settling(Policy::Client, Some(1));
     s.r.core.cfg.ack_s3 = true;
     s.r.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
     onto_the_lease_path(&mut s);
+    assert!(s.r.core.hold_applies(s.rid, &s.r.meta), "the settle is not held");
     let out = run_for(&mut s.r, 1_500);
-    assert!(forwards(&out).is_empty(), "{out:?}");
+    let asked: Vec<NodeId> = forwards(&out).iter().map(|(n, _)| *n).collect();
+    assert!(!asked.is_empty(), "the held settle asked nobody: {out:?}");
+    assert!(asked.iter().all(|n| *n == 1), "asked a peer: {asked:?}");
+    assert_eq!(s.r.core.clients[&s.rid].attempts, 0);
 }
 
 /// qsla K6 (passes on the parent): a settle that already took a final ask,
