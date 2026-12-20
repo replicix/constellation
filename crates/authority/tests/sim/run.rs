@@ -5080,8 +5080,11 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             // it, and the acknowledged writes it stands for are the lost
             // process's, in its (lost) journal or already in the log.
             match super::node::adopt_mount_in_registry(&cluster.env, node, &copy) {
-                Ok(_) => {}
+                Ok(incarnation) => {
+                    println!("SWEEP-RESTORE node {node}: mounted at incarnation {incarnation}")
+                }
                 Err(constellation_store_s3::StoreError::RestoredWithWork { work, .. }) => {
+                    println!("SWEEP-RESTORE node {node}: refused");
                     note(format!(
                         "t={} node {node} refuses its restored state directory ({work}): retired",
                         fault.at_ms
@@ -5137,6 +5140,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                             .map(|q| q.len())
                             .unwrap_or(usize::MAX),
                     );
+                    println!("SWEEP-RESTORE node {node}: retired after refusing its own segment, holding {rows} rows {replays} replays");
                     note(format!(
                         "t={} node {node} refuses its own segment {} (state dir older than its journal): retired holding {rows} journal rows and {replays} replays",
                         fault.at_ms,
