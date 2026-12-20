@@ -8656,6 +8656,12 @@ impl Core {
     /// withdrawal owns, once the inbox reroute sent it to the lease path:
     /// `inbox_ask_ok`), where nodes can be asked and the epoch takes writes.
     fn settle_ask_fits(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        self.settle_ask_fits_held_ok(rid) && !self.hold_applies(rid, replica)
+    }
+
+    /// [`Self::settle_ask_fits`] without its ADR-77 clause: the tick's other
+    /// conditions, which a held settle must meet as well.
+    fn settle_ask_fits_held_ok(&self, rid: Rid) -> bool {
         self.clients.get(&rid).is_some_and(|c| {
             c.settle
                 && matches!(c.origin, Origin::Client)
@@ -8667,7 +8673,6 @@ impl Core {
             && !self.epoch_refuses_writes()
             && self.lease.held.is_none()
             && !self.lease.epoch_held()
-            && !self.hold_applies(rid, replica)
     }
 
     /// ADR-78: arm the settle-ask tick when a settle enters the lease path
@@ -8712,6 +8717,20 @@ impl Core {
         c.ask_timer = None;
         if !Self::lease_ish(&c.phase) {
             c.ask_k = 0;
+            return;
+        }
+        if self.settle_ask_fits_held_ok(rid) && self.hold_applies(rid, replica) {
+            // ADR-77's hold keeps the tick from probing peers (their `Busy`
+            // must not refresh `undecided_at`), but a held settle that sits
+            // on the lease path asks the root, whose answers are the hold's,
+            // as the hold's own idle ask does: a hold that ran out before the
+            // settle began left it silent for the whole window while the
+            // root came back (`sticky-s4-merge+unsettled` lr seed 1622).
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.last_settle_ask = Some(now.wait);
+            }
+            self.rearm_hold_ask(now, rid, replica, out);
+            self.arm_settle_ask(now, rid, out);
             return;
         }
         if !self.settle_ask_fits(rid, replica) {
