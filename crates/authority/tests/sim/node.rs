@@ -822,16 +822,16 @@ fn adopt_mount_in_registry(env: &NodeEnv, id: NodeId, meta: &Meta) -> u32 {
         .expect("adopt the mount");
     let incarnation = grant.incarnation;
     meta.set_ino_extender(std::sync::Arc::new(move |hi, wanted| {
-            futures::executor::block_on(extend_ino_reserve(
-                raw.clone(),
-                id,
-                incarnation,
-                hi,
-                wanted,
-                INO_RESERVE,
-                space,
-            ))
-            .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
+        futures::executor::block_on(extend_ino_reserve(
+            raw.clone(),
+            id,
+            incarnation,
+            hi,
+            wanted,
+            INO_RESERVE,
+            space,
+        ))
+        .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
     }));
     incarnation
 }

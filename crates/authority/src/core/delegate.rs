@@ -8222,7 +8222,7 @@ impl Core {
         // bits are the counter.)
         let op = self.op_id().0 & ((1 << OP_BITS) - 1);
         debug_assert!(
-            u64::from(self.cfg.incarnation) < 1 << (64 - OP_BITS),
+            self.cfg.incarnation <= constellation_meta::INC_LIMIT,
             "incarnation {} overflows a round",
             self.cfg.incarnation
         );

@@ -8927,15 +8927,17 @@ impl Core {
 
     pub(crate) fn locks_start(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         self.lk.tenure_floor_due = true;
-        // (At most 2^40 grants per incarnation, and 2^24 incarnations; the
-        // incarnation is synced to disk at every mount,
-        // `Meta::bump_incarnation`, before any grant. A store restored from
-        // an older copy repeats an incarnation: not detectable here.)
+        // (At most 2^40 grants per incarnation. The incarnation is the
+        // registry's, `constellation_store_s3::mount`: above every one any
+        // process of this node id used, even from a state directory restored
+        // from an older copy, and never past `INC_LIMIT`, which a mount
+        // refuses to pass, so the seed neither repeats nor saturates.)
         let incarnation = u64::from(self.cfg.incarnation);
-        debug_assert!(incarnation < (1 << 24), "grant ids: incarnation past 2^24");
-        replica
-            .locks()
-            .seed_ids(incarnation.min((1 << 24) - 1) << 40);
+        debug_assert!(
+            self.cfg.incarnation <= constellation_meta::INC_LIMIT,
+            "grant ids: incarnation past the limit"
+        );
+        replica.locks().seed_ids(incarnation << 40);
         // Phase 2: an ended grant's id is refused for as long as a token
         // naming it could still be within its window somewhere.
         replica

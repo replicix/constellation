@@ -1192,7 +1192,7 @@ fn a_slot_inserted_after_the_fallback_floor_trips_nothing_and_the_fallback_stand
 
 /// S5: request ids carry the incarnation in their high bits (`Core::new`:
 /// `incarnation << 40`), and the engine hands every start a bumped one
-/// (`Meta::bump_incarnation`, durable), so a restart's first renewal request
+/// (`Meta::adopt_mount`, durable), so a restart's first renewal request
 /// differs from the previous process's in those bits.
 #[test]
 fn a_restarted_cores_first_renewal_request_differs_in_the_incarnation_bits() {

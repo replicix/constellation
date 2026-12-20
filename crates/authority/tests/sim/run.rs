@@ -5038,7 +5038,10 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
                 return;
             }
-            note(format!("t={} copy node {node}'s state directory", fault.at_ms));
+            note(format!(
+                "t={} copy node {node}'s state directory",
+                fault.at_ms
+            ));
             let copy = cluster
                 .get(node)
                 .meta
@@ -5069,6 +5072,51 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             tokio::time::sleep(Duration::from_millis(restart_ms)).await;
             cluster.host_resumed(node).await;
             cluster.restart(node, Some(copy));
+            // The refusal production has for a directory older than what
+            // its node shipped (`Core::apply_incoming`: "segment N claims
+            // our node id but does not match the journal: state dir reuse
+            // or id collision"): the node applies nothing past its copy,
+            // for good. The operator's answer is to retire the node and
+            // enrol a new one, which is this run taking it down for good
+            // once the log's next segment is its own and it has not moved
+            // for several seconds (a segment the journal matches is
+            // recovered at once). Counted in the fault note; the
+            // identities and inos its first life minted stay judged.
+            let log = constellation_store_s3::LogStore::new(cluster.env.bucket.raw());
+            let mut stalled_ms = 0u64;
+            let mut last = None;
+            for _ in 0..120 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                // (Down for another fault: waits for it to be back.)
+                if !cluster.get(node).alive() {
+                    stalled_ms = 0;
+                    continue;
+                }
+                let meta = cluster.get(node).meta.clone();
+                let applied = constellation_authority::Replica::applied_seq(&*meta).unwrap_or(0);
+                let next_is_own = match log.get_segment(applied + 1).await {
+                    Ok(payload) => constellation_authority::segment::decode(&payload)
+                        .map(|seg| seg.node == node)
+                        .unwrap_or(false),
+                    Err(_) => false,
+                };
+                if next_is_own && last == Some(applied) {
+                    stalled_ms += 500;
+                } else {
+                    stalled_ms = 0;
+                }
+                last = Some(applied);
+                if stalled_ms >= 4_000 {
+                    note(format!(
+                        "t={} node {node} refuses its own segment {} (state dir older than its journal): retired",
+                        fault.at_ms,
+                        applied + 1
+                    ));
+                    cluster.note_takedown(node, None, fault.at_ms).await;
+                    cluster.crash(node);
+                    return;
+                }
+            }
         }
         FaultKind::AbandonAfterLoss { node, within_ms } => {
             let until = cluster.env.clock.elapsed_ms() + within_ms;

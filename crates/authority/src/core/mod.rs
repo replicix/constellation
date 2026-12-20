@@ -4045,7 +4045,10 @@ impl Core {
         // released after the requester rebooted, now that answers wait for a
         // group — names no request of this one (locks-unlinked-delegated
         // seed 494, -hcrash seed 438).
-        let next_op = (u64::from(cfg.incarnation) & 0x3f_ffff) << 40 | 1;
+        // (The incarnation is below `INC_LIMIT`, 22 bits, which a mount
+        // refuses to pass: nothing here masks or saturates.)
+        debug_assert!(cfg.incarnation <= constellation_meta::INC_LIMIT);
+        let next_op = u64::from(cfg.incarnation) << 40 | 1;
         Self {
             lease: {
                 let mut lease = LeaseState::default();
