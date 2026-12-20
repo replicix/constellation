@@ -15883,19 +15883,22 @@ fn assert_rehold_carried_a_gate(label: &str, seed: u64, report: &Report) {
 /// directed test is `a_closed_carried_rehold_keeps_the_pending_takeover_gate`.
 #[test]
 fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
-    for label in [
-        "flex-tight",
-        "flex-tight-late-applied",
-        "flex-tight-late-applied-nocut",
-        "flex-tight-late-applied-shortcut",
+    // (Seed 418 is the class's first seed; the settle-ask root cadence of
+    // Q-SETTLE-ASK-CAP moved it off the path on every label, so each label
+    // pins the first seed of 0..400 that reaches it.)
+    for (label, seed) in [
+        ("flex-tight", 233),
+        ("flex-tight-late-applied", 227),
+        ("flex-tight-late-applied-nocut", 63),
+        ("flex-tight-late-applied-shortcut", 213),
     ] {
-        let report = run_seed(418, lr_config(label)).unwrap_or_else(|e| {
+        let report = run_seed(seed, lr_config(label)).unwrap_or_else(|e| {
             panic!(
-                "{label} lr 418: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+                "{label} lr {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
                  AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
             )
         });
-        assert_rehold_carried_a_gate(label, 418, &report);
+        assert_rehold_carried_a_gate(label, seed, &report);
     }
 }
 
@@ -15905,13 +15908,13 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
 #[test]
 fn flex_tight_late_applied_nocut_lr_seed_63_a_rehold_does_not_drop_its_gate() {
     let label = "flex-tight-late-applied-nocut";
-    let report = run_seed(107, lr_config(label)).unwrap_or_else(|e| {
+    let report = run_seed(63, lr_config(label)).unwrap_or_else(|e| {
         panic!(
-            "{label} lr 107: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+            "{label} lr 63: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
              AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
         )
     });
-    assert_rehold_carried_a_gate(label, 107, &report);
+    assert_rehold_carried_a_gate(label, 63, &report);
 }
 
 /// Brehold, `flex-tight-late-applied-shortcut` lr seed 1812: rows of the
@@ -28579,12 +28582,15 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
 /// `locks-unlinked-delegated-blips-late-applied` 168 off the path (nothing
 /// relabelled): 5,406 of 0 to 11,999 takes its place; none of 0 to 2,999 is
 /// left.)
+/// (The settle-ask root cadence of Q-SETTLE-ASK-CAP moved 356 and 404 of
+/// `flex-tight-late-applied-all+unsettled` off the path: 477 and 872 take their
+/// place.)
 #[test]
 fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
     let (mut failed, mut relabelled) = (Vec::new(), 0);
     for (label, seed) in [
-        ("flex-tight-late-applied-all+unsettled", 356),
-        ("flex-tight-late-applied-all+unsettled", 404),
+        ("flex-tight-late-applied-all+unsettled", 477),
+        ("flex-tight-late-applied-all+unsettled", 872),
         (
             "locks-unlinked-delegated-blips-late-applied+unsettled",
             5406,
@@ -28620,6 +28626,9 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
 /// (ADR-88's stamps before the first forward moved the violation of seed 1204
 /// to rid 1.1.21's `EIO` at 37,431 ms, `LeasePath` during [34431, 34626]; the
 /// fenced re-judgement still finds the lease path reachable.)
+/// (The settle-ask root cadence of Q-SETTLE-ASK-CAP moved seed 1204 off the
+/// path, its run passing: seed 704 of the same label tells one `EIO` with a
+/// `LeasePath` span, during [21915, 22025], the message the pin reads.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -28627,10 +28636,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(1204, config).expect_err("seed 1204 still tells a violation");
+    let e = run_seed(704, config).expect_err("seed 704 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [34431, 34626]")
+            && e.contains("LeasePath during [21915, 22025]")
             && e.contains("(1 I4 "),
         "{e}"
     );
