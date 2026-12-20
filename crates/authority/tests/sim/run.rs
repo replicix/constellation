@@ -103,6 +103,14 @@ pub enum FaultKind {
         restart_ms: Option<u64>,
         keep_journal: bool,
     },
+    /// Q-INCARNATION-REUSE: a copy of `node`'s state directory as it is now,
+    /// aside (a backup, or a volume snapshot, taken now). Nothing stops.
+    SnapshotState { node: NodeId },
+    /// Q-INCARNATION-REUSE: crash `node` and, after `restart_ms`, start it
+    /// over the copy [`FaultKind::SnapshotState`] took: the state directory
+    /// restored from an older backup, under the same node id, while the
+    /// process that ran after the copy was taken is gone with what it minted.
+    RestoreState { node: NodeId, restart_ms: u64 },
     /// Cut P2P between two nodes for `for_ms`.
     Partition { a: NodeId, b: NodeId, for_ms: u64 },
     /// Cut one node's path to S3 for `for_ms`.
@@ -2323,6 +2331,9 @@ pub struct Cluster {
     /// `no_live_grant_off_roster` violations: a node was retired (or stayed
     /// retired) while the log lists a live stream of it.
     pub leave_violations: Mutex<Vec<String>>,
+    /// Q-INCARNATION-REUSE: the copies of a node's state directory
+    /// [`FaultKind::SnapshotState`] took, for [`FaultKind::RestoreState`].
+    pub state_copies: Mutex<BTreeMap<NodeId, Arc<Meta>>>,
     /// The leave driver's counters: leaves refused at once naming the
     /// abandon, abandons the operator ran for a leave, nodes retired by their
     /// own leave, nodes retired by the admin form.
@@ -5023,6 +5034,42 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 cluster.restart(node, keep_journal.then_some(meta));
             }
         }
+        FaultKind::SnapshotState { node } => {
+            if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
+                return;
+            }
+            note(format!("t={} copy node {node}'s state directory", fault.at_ms));
+            let copy = cluster
+                .get(node)
+                .meta
+                .fork_for_tests()
+                .expect("copy a state directory");
+            cluster
+                .state_copies
+                .lock()
+                .unwrap()
+                .insert(node, Arc::new(copy));
+        }
+        FaultKind::RestoreState { node, restart_ms } => {
+            let Some(copy) = cluster.state_copies.lock().unwrap().remove(&node) else {
+                return;
+            };
+            if !cluster.get(node).alive() {
+                return;
+            }
+            note(format!(
+                "t={} crash node {node}, restart over the older copy of its state directory ({restart_ms} ms)",
+                fault.at_ms
+            ));
+            let now = cluster.env.clock.wall().0;
+            cluster
+                .note_takedown(node, Some(now + restart_ms as i64), fault.at_ms)
+                .await;
+            cluster.crash(node);
+            tokio::time::sleep(Duration::from_millis(restart_ms)).await;
+            cluster.host_resumed(node).await;
+            cluster.restart(node, Some(copy));
+        }
         FaultKind::AbandonAfterLoss { node, within_ms } => {
             let until = cluster.env.clock.elapsed_ms() + within_ms;
             while cluster.ids().contains(&node)
@@ -7110,6 +7157,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         operator_failures: Mutex::new(Vec::new()),
         retired: Mutex::new(BTreeMap::new()),
         leave_violations: Mutex::new(Vec::new()),
+        state_copies: Mutex::new(BTreeMap::new()),
         leave_driver: Mutex::new(LeaveDriver::default()),
         leave_keeps_grants: cfg.leave_keeps_grants,
         retire_delay_ms: cfg.retire_delay_ms,

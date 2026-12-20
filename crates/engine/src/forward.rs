@@ -38,6 +38,12 @@ pub fn forwarding_enabled() -> bool {
 /// carries: a reserved namespace no mount incarnation reaches.
 pub const SYSTEM_RID_INCARNATION: u32 = u32::MAX;
 
+/// This mount issued every system rid its counter has: nothing more may
+/// be issued under this incarnation, or a rid would repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("this mount has used up its system request ids")]
+pub struct SystemRidsExhausted;
+
 /// Forward round-trip counters for `status`, and the system-rid allocator.
 pub struct ForwardState {
     pub ok: AtomicU64,
@@ -89,6 +95,21 @@ impl ForwardState {
         }
     }
 
+    /// [`Self::next_system_rid`] that refuses, instead of repeating a rid,
+    /// once this mount's counter has no value left (skeleton: it wraps).
+    pub fn try_next_system_rid(
+        &self,
+        node: u64,
+    ) -> Result<constellation_meta::Rid, SystemRidsExhausted> {
+        Ok(self.next_system_rid(node))
+    }
+
+    /// Tests only: where this mount's system-rid counter stands.
+    #[cfg(test)]
+    pub fn set_system_rid_counter_for_tests(&self, value: u64) {
+        self.system_rid_seq.store(value, Ordering::Relaxed);
+    }
+
     pub fn record_ok(&self, took: Duration) {
         self.ok.fetch_add(1, Ordering::Relaxed);
         let mut v = self.latencies_us.lock().unwrap();
@@ -128,5 +149,42 @@ mod tests {
         assert_eq!(a.incarnation, SYSTEM_RID_INCARNATION);
         assert_ne!(a, b);
         assert_ne!(first.next_system_rid(9), a);
+    }
+
+    /// T6 (W): the counter of one mount does not wrap onto the mount's first
+    /// rid, past 2^32 or at its own end: it refuses. Red before: `& u32::MAX`
+    /// issued the first rid again after 2^32 ids.
+    #[test]
+    fn system_rids_never_repeat_within_a_mount() {
+        let state = ForwardState::new(5);
+        let first = state.try_next_system_rid(9).unwrap();
+        state.set_system_rid_counter_for_tests(u64::from(u32::MAX));
+        let at_u32 = state.try_next_system_rid(9).unwrap();
+        let past_u32 = state.try_next_system_rid(9).unwrap();
+        assert_ne!(first, past_u32, "2^32 ids on, the first rid came again");
+        assert_ne!(at_u32, past_u32);
+        assert_eq!(first.node, 9);
+        state.set_system_rid_counter_for_tests((1u64 << 40) - 1);
+        let last = state.try_next_system_rid(9).unwrap();
+        assert_ne!(last, first);
+        assert_eq!(
+            state.try_next_system_rid(9),
+            Err(SystemRidsExhausted),
+            "the end of the counter refuses"
+        );
+        assert_eq!(state.try_next_system_rid(9), Err(SystemRidsExhausted));
+    }
+
+    /// Rids of two mounts never meet, wherever their counters are.
+    #[test]
+    fn system_rids_of_two_mounts_never_meet() {
+        let a = ForwardState::new(5);
+        let b = ForwardState::new(6);
+        b.set_system_rid_counter_for_tests(1 << 33);
+        let ra: Vec<_> = (0..4).map(|_| a.try_next_system_rid(9).unwrap()).collect();
+        let rb: Vec<_> = (0..4).map(|_| b.try_next_system_rid(9).unwrap()).collect();
+        for x in &ra {
+            assert!(!rb.contains(x));
+        }
     }
 }

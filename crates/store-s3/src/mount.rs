@@ -1,0 +1,408 @@
+//! Mount records (Q-INCARNATION-REUSE): the registry half of a node's
+//! incarnation and ino reservation.
+//!
+//! A node's incarnation and the inos it hands out were once remembered by
+//! its state directory alone. A directory restored from an older copy (a
+//! backup, a snapshot, a volume that failed over to a lagging replica)
+//! repeated an incarnation an earlier process of the same node id had
+//! already minted request ids, op ids and lock grant ids under, and handed
+//! out inos that process had already used.
+//!
+//! `mounts/<node:016x>.json` closes that. At every mount the node reads the
+//! record and replaces it, by a conditional PUT, with one whose incarnation
+//! is above both the record's and its own state directory's, and whose
+//! `ino_hwm` reserves a fresh range above both. The PUT lands **before**
+//! anything is minted under the new values, and a conditional PUT is
+//! linearizable, so each mount sees every earlier mount's record: whatever
+//! a lost process minted came from a version of this record the winner of
+//! the next version has read. What cannot be covered here is two live
+//! processes of one node id, and a process resumed from a memory snapshot:
+//! neither mounts (an identity lease would cover them, ADR-93).
+
+use crate::error::StoreError;
+use object_store::{ObjectStore, PutMode, UpdateVersion};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+fn mount_key(node: u64) -> object_store::path::Path {
+    object_store::path::Path::from(format!("mounts/{node:016x}.json"))
+}
+
+/// The registry's record of a node id's mounts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountRecord {
+    /// The incarnation of the latest mount of this node id.
+    pub incarnation: u32,
+    /// The ino counter below which this node id may have handed out inos:
+    /// every range any mount drew from lies below it.
+    pub ino_hwm: u64,
+    /// Unique to the writing process and write: lets a PUT whose answer was
+    /// lost be recognised as our own.
+    pub nonce: String,
+    pub updated_unix: i64,
+}
+
+/// What a mount brings to [`adopt_mount`]: its state directory's half, and
+/// the numeric bounds of the embedding (the caller's, so that this crate
+/// does not duplicate the meta crate's constants).
+#[derive(Debug, Clone, Copy)]
+pub struct MountParams {
+    /// The state directory's own incarnation counter (0: none yet).
+    pub local_incarnation: u32,
+    /// The state directory's own ino counter.
+    pub local_next_ino: u64,
+    /// The highest incarnation a node id may reach.
+    pub inc_limit: u32,
+    /// Ranges are aligned to this many inos (the ino block size).
+    pub ino_align: u64,
+    /// The size of the range one mount, or one extension, reserves.
+    pub ino_reserve: u64,
+    /// Exclusive top of a node's ino counter (`1 << 40`).
+    pub ino_space: u64,
+}
+
+/// What a mount may mint under: an incarnation, and inos in `[ino_lo, ino_hi)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountGrant {
+    pub incarnation: u32,
+    pub ino_lo: u64,
+    pub ino_hi: u64,
+    /// The registry's incarnation was above the state directory's: this
+    /// directory is older than a process that ran under this node id (a
+    /// restored copy, or a mount that died between the registry's write and
+    /// its own). The grant is safe either way; the caller says so.
+    pub state_behind: bool,
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn version_of(meta: &object_store::ObjectMeta) -> UpdateVersion {
+    UpdateVersion {
+        e_tag: meta.e_tag.clone(),
+        version: meta.version.clone(),
+    }
+}
+
+async fn read_record(
+    store: &dyn ObjectStore,
+    node: u64,
+) -> Result<Option<(MountRecord, UpdateVersion)>, StoreError> {
+    Ok(
+        replicix_objcas::control::get_json::<MountRecord>(store, &mount_key(node))
+            .await?
+            .map(|(r, m)| (r, version_of(&m))),
+    )
+}
+
+/// One conditional write of `next` over `expected` (`None`: create).
+/// `Ok(true)`: the record now holds `next` (a lost reply included).
+async fn write_record(
+    store: &dyn ObjectStore,
+    node: u64,
+    expected: Option<UpdateVersion>,
+    next: &MountRecord,
+) -> Result<bool, StoreError> {
+    let mode = match expected {
+        Some(v) => PutMode::Update(v),
+        None => PutMode::Create,
+    };
+    match replicix_objcas::cas::put_conditional(
+        store,
+        &mount_key(node),
+        serde_json::to_vec(next)?.into(),
+        mode,
+        replicix_objcas::cas::Verify::Body,
+    )
+    .await?
+    {
+        replicix_objcas::cas::CasPut::Won(_) => Ok(true),
+        replicix_objcas::cas::CasPut::Lost | replicix_objcas::cas::CasPut::Missing => Ok(false),
+    }
+}
+
+/// Round `n` up to a multiple of `align`.
+fn align_up(n: u64, align: u64) -> Option<u64> {
+    n.div_ceil(align).checked_mul(align)
+}
+
+/// Take this mount's incarnation and ino range from the registry:
+/// `incarnation = max(record, local) + 1`, and a range of `ino_reserve`
+/// above `max(record.ino_hwm, local_next_ino)`, written to the record before
+/// it is returned. Retries a lost race (another adopter of the same node id)
+/// from a fresh read.
+///
+/// # Errors
+/// [`StoreError::IncarnationExhausted`] when the new incarnation would pass
+/// `inc_limit`: nothing is written and nothing may be minted; the node
+/// re-enrolls under a new id. [`StoreError::InoSpaceExhausted`] likewise for
+/// the ino space. [`StoreError::CasConflict`] when the record kept moving
+/// past the retry budget.
+pub async fn adopt_mount(
+    _store: Arc<dyn ObjectStore>,
+    _node: u64,
+    p: &MountParams,
+) -> Result<MountGrant, StoreError> {
+    // Skeleton of the tests' commit: the state directory's counters alone,
+    // as `Meta::bump_incarnation` was.
+    Ok(MountGrant {
+        incarnation: p.local_incarnation + 1,
+        ino_lo: p.local_next_ino,
+        ino_hi: p.ino_space,
+        state_behind: false,
+    })
+}
+
+/// Reserve more inos for the mount running under `incarnation`, whose range
+/// ends at `current_hi`: `ino_reserve` of them, or up to `wanted_hi` if that
+/// is more (a clone of a large tree draws many blocks at once). Returns the
+/// new top.
+/// A record already above `current_hi` (our own earlier extension, whose
+/// reply was lost) is adopted as it is: a range recorded and not used is
+/// harmless.
+///
+/// # Errors
+/// [`StoreError::MountSuperseded`] when the record's incarnation is not
+/// `incarnation`: another process mounted this node id, and this one must
+/// not draw more inos.
+pub async fn extend_ino_reserve(
+    _store: Arc<dyn ObjectStore>,
+    _node: u64,
+    _incarnation: u32,
+    current_hi: u64,
+    _wanted_hi: u64,
+    _ino_reserve: u64,
+    _ino_space: u64,
+) -> Result<u64, StoreError> {
+    Ok(current_hi)
+}
+
+/// The ino extension of a running mount ([`extend_ino_reserve`]) as a plain
+/// blocking call: `meta` asks for it on the thread that needs the inos, from
+/// inside or outside the runtime, so the future runs on a thread of its own.
+pub fn blocking_extender(
+    store: Arc<dyn ObjectStore>,
+    node: u64,
+    incarnation: u32,
+    ino_reserve: u64,
+    ino_space: u64,
+    handle: tokio::runtime::Handle,
+) -> impl Fn(u64, u64) -> Result<u64, StoreError> + Send + Sync + 'static {
+    move |current_hi, wanted_hi| {
+        let (store, handle) = (store.clone(), handle.clone());
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    handle.block_on(extend_ino_reserve(
+                        store,
+                        node,
+                        incarnation,
+                        current_hi,
+                        wanted_hi,
+                        ino_reserve,
+                        ino_space,
+                    ))
+                })
+                .join()
+                .unwrap_or_else(|_| {
+                    Err(StoreError::Parallel("the ino extension thread panicked".into()))
+                })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::faulty::{Calls, Fault, FaultyStore, OpKind};
+    use object_store::memory::InMemory;
+
+    const ALIGN: u64 = 1024;
+    const RESERVE: u64 = 1 << 20;
+    const SPACE: u64 = 1 << 40;
+    const LIMIT: u32 = (1 << 22) - 1;
+
+    fn params(local_incarnation: u32, local_next_ino: u64) -> MountParams {
+        MountParams {
+            local_incarnation,
+            local_next_ino,
+            inc_limit: LIMIT,
+            ino_align: ALIGN,
+            ino_reserve: RESERVE,
+            ino_space: SPACE,
+        }
+    }
+
+    fn mem() -> Arc<dyn ObjectStore> {
+        Arc::new(InMemory::new())
+    }
+
+    /// T1: a state directory put back to an older copy mounts above what the
+    /// registry saw, not above its own counter. Red before: the local counter
+    /// alone gave 2.
+    #[tokio::test]
+    async fn a_restored_state_dir_mounts_above_the_registry() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let b = adopt_mount(store.clone(), 1, &params(a.incarnation, a.ino_lo))
+            .await
+            .unwrap();
+        let c = adopt_mount(store.clone(), 1, &params(b.incarnation, b.ino_lo))
+            .await
+            .unwrap();
+        assert_eq!([a.incarnation, b.incarnation, c.incarnation], [1, 2, 3]);
+        // The directory goes back to its copy taken after the first mount.
+        let d = adopt_mount(store, 1, &params(a.incarnation, a.ino_lo))
+            .await
+            .unwrap();
+        assert_eq!(d.incarnation, 4, "above every incarnation any process used");
+        assert!(d.state_behind);
+        assert!(
+            d.ino_lo >= c.ino_hi,
+            "the restored directory's inos start above every range handed out: {} < {}",
+            d.ino_lo,
+            c.ino_hi
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_starts_at_one_and_a_current_directory_is_not_behind() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 7, &params(0, 1)).await.unwrap();
+        assert_eq!(a.incarnation, 1);
+        assert!(!a.state_behind);
+        assert_eq!(a.ino_lo % ALIGN, 0);
+        assert_eq!(a.ino_hi - a.ino_lo, RESERVE);
+        let b = adopt_mount(store, 7, &params(1, a.ino_lo + 5)).await.unwrap();
+        assert_eq!(b.incarnation, 2);
+        assert!(!b.state_behind);
+    }
+
+    /// The registry is per node id: another node's record does not move ours.
+    #[tokio::test]
+    async fn node_ids_do_not_share_a_record() {
+        let store = mem();
+        adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let b = adopt_mount(store, 2, &params(0, 1)).await.unwrap();
+        assert_eq!(b.incarnation, 1);
+    }
+
+    /// A request larger than the usual range is met whole.
+    #[tokio::test]
+    async fn an_extension_covers_what_a_large_request_wants() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let wanted = a.ino_hi + 5 * RESERVE;
+        let hi = extend_ino_reserve(store, 1, a.incarnation, a.ino_hi, wanted, RESERVE, SPACE)
+            .await
+            .unwrap();
+        assert_eq!(hi, wanted);
+    }
+
+    /// A PUT that landed behind a lost reply is our own write: no second
+    /// bump.
+    #[tokio::test]
+    async fn a_put_whose_reply_was_lost_is_adopted_not_repeated() {
+        let faulty = FaultyStore::new();
+        faulty.script(OpKind::Put, "mounts/", Calls::Nth(2), Fault::AppliedThen(412));
+        let store: Arc<dyn ObjectStore> = faulty;
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let b = adopt_mount(store.clone(), 1, &params(1, a.ino_lo)).await.unwrap();
+        assert_eq!(b.incarnation, 2, "the lost-reply PUT is adopted, not bumped again");
+        let c = adopt_mount(store, 1, &params(2, b.ino_lo)).await.unwrap();
+        assert_eq!(c.incarnation, 3);
+        assert!(c.ino_lo >= b.ino_hi);
+    }
+
+    /// Two mounts of one node id at once: each version of the record has
+    /// one winner, and the incarnations and ranges are distinct.
+    #[tokio::test]
+    async fn concurrent_adopters_get_distinct_incarnations_and_ranges() {
+        let store = mem();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                adopt_mount(store, 1, &params(0, 1)).await.unwrap()
+            }));
+        }
+        let mut grants = Vec::new();
+        for t in tasks {
+            grants.push(t.await.unwrap());
+        }
+        grants.sort_by_key(|g| g.incarnation);
+        let incs: Vec<u32> = grants.iter().map(|g| g.incarnation).collect();
+        assert_eq!(incs, vec![1, 2, 3, 4]);
+        for w in grants.windows(2) {
+            assert!(w[0].ino_hi <= w[1].ino_lo, "ranges overlap: {w:?}");
+        }
+    }
+
+    /// T6 (W): at the limit nothing is written and nothing may be minted.
+    #[tokio::test]
+    async fn the_incarnation_limit_refuses_and_writes_nothing() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(LIMIT - 1, 1)).await.unwrap();
+        assert_eq!(a.incarnation, LIMIT);
+        let before = read_record(store.as_ref(), 1).await.unwrap().unwrap().0;
+        let err = adopt_mount(store.clone(), 1, &params(LIMIT, a.ino_lo)).await;
+        assert!(
+            matches!(err, Err(StoreError::IncarnationExhausted { node: 1 })),
+            "{err:?}"
+        );
+        // A restored (older) directory is refused by the registry's value too.
+        let err = adopt_mount(store.clone(), 1, &params(0, 1)).await;
+        assert!(matches!(err, Err(StoreError::IncarnationExhausted { .. })), "{err:?}");
+        let after = read_record(store.as_ref(), 1).await.unwrap().unwrap().0;
+        assert_eq!(before, after, "a refused mount leaves the record alone");
+    }
+
+    #[tokio::test]
+    async fn the_ino_space_is_a_limit_too() {
+        let store = mem();
+        let near_top = params(0, SPACE - RESERVE / 2);
+        let err = adopt_mount(store, 1, &near_top).await;
+        assert!(matches!(err, Err(StoreError::InoSpaceExhausted { node: 1 })), "{err:?}");
+    }
+
+    /// The extension reserves the next range above the mount's own, and is
+    /// refused once another process mounted the node id.
+    #[tokio::test]
+    async fn an_extension_follows_the_mount_and_stops_when_superseded() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let hi = extend_ino_reserve(store.clone(), 1, a.incarnation, a.ino_hi, 0, RESERVE, SPACE)
+            .await
+            .unwrap();
+        assert_eq!(hi, a.ino_hi + RESERVE);
+        // A later mount starts above the extension.
+        let b = adopt_mount(store.clone(), 1, &params(a.incarnation, a.ino_lo))
+            .await
+            .unwrap();
+        assert!(b.ino_lo >= hi);
+        // The first process may not draw more.
+        let err = extend_ino_reserve(store, 1, a.incarnation, hi, 0, RESERVE, SPACE).await;
+        assert!(matches!(err, Err(StoreError::MountSuperseded { node: 1 })), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_extension_whose_reply_was_lost_is_adopted() {
+        let faulty = FaultyStore::new();
+        faulty.script(OpKind::Put, "mounts/", Calls::Nth(2), Fault::AppliedThen(412));
+        let store: Arc<dyn ObjectStore> = faulty;
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let hi = extend_ino_reserve(store.clone(), 1, a.incarnation, a.ino_hi, 0, RESERVE, SPACE)
+            .await
+            .unwrap();
+        assert_eq!(hi, a.ino_hi + RESERVE);
+        let again = extend_ino_reserve(store, 1, a.incarnation, a.ino_hi, 0, RESERVE, SPACE)
+            .await
+            .unwrap();
+        assert_eq!(again, hi, "a range already recorded is taken, not doubled");
+    }
+}

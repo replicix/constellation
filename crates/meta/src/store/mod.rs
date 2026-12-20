@@ -126,6 +126,7 @@ mod lock_bench;
 #[cfg(test)]
 mod merge_tests;
 pub(crate) mod misc;
+pub mod mount;
 pub(crate) mod ns;
 pub(crate) mod primaries;
 #[cfg(test)]
@@ -187,6 +188,13 @@ pub const INO_PREFIX_SHIFT: u32 = 40;
 /// *policy*: an ino never moves once assigned, nothing migrates when a
 /// block fills, and existing (pre-locality) inos are unaffected.
 pub const INO_BLOCK_SIZE: u64 = 1024;
+
+/// How many inos one mount, and each extension of it, reserves in the
+/// registry (`constellation_store_s3::mount`): 1024 blocks. A node id has
+/// 2^40 / 2^20 = about a million of them, one per mount and per extension,
+/// before it re-enrolls under a new id. Larger spends the ino space faster;
+/// smaller asks the registry for an extension more often.
+pub const INO_RESERVE: u64 = 1 << 20;
 pub const SCRATCH_XATTR: &str = "user.constellation.scratch";
 pub const QUOTA_KV_KEY: &str = "quota_max_bytes";
 /// Node-local mirror of `meta.json`'s creation-time cap. Never journaled:
@@ -197,6 +205,11 @@ pub const QUOTA_CREATION_KV_KEY: &str = "quota_creation_bytes";
 
 pub(crate) const KV_NODE_PREFIX: &str = "node_prefix";
 pub(crate) const KV_NEXT_INO: &str = "next_ino";
+/// The top (exclusive) of the ino range the registry reserved for this
+/// mount ([`Meta::adopt_mount`]); a block draw never crosses it. Absent
+/// before a mount adopted one: a store no mount ever ran on (unit tests)
+/// owns its whole ino space.
+pub(crate) const KV_INO_RESERVED_HI: &str = "ino_reserved_hi";
 pub(crate) const KV_APPLIED_SEQ: &str = "applied_seq";
 /// The journal position (`epoch:jseq`) the last applied or shipped
 /// segment reached (`SessionState::advance`'s `through`), so a restarted
@@ -209,8 +222,10 @@ pub(crate) const KV_NEXT_JOURNAL_SEQ: &str = "next_journal_seq";
 /// big-endian bytes like `KV_NEXT_JOURNAL_SEQ`. Never rolled back, so a
 /// `spec_seq` is never reused.
 pub(crate) const KV_NEXT_SPEC_SEQ: &str = "next_spec_seq";
-/// Plan 30 §M2: this node's mount counter, bumped once at every mount
-/// before serving any mutation (`bump_incarnation`). Persisted so it
+/// Plan 30 §M2: this node's mount counter, set once at every mount
+/// before serving any mutation ([`Meta::adopt_mount`]); the registry's
+/// record is its authority, this is the local half (`max(registry, local)
+/// + 1`). Persisted so it
 /// survives a crash — the volatile per-incarnation rid `seq` counter
 /// does not need to, since the incarnation bump alone is what keeps a
 /// post-restart rid from ever colliding with a pre-crash one.
@@ -1012,6 +1027,11 @@ pub struct Meta {
     sync_group: sync_group::SyncGroup,
     #[allow(dead_code)]
     path: Option<PathBuf>,
+    /// How the mount extends its reserved ino range ([`Meta::set_ino_extender`]).
+    ino_extender: std::sync::RwLock<Option<mount::InoExtender>>,
+    /// The directory the files live in (a temporary store's too).
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
+    dir: PathBuf,
     /// [`Meta::close`] has run, or the open has not finished: `Drop` does
     /// not flush. An open that refuses the store (another format, a failed
     /// check) leaves it as it found it, its journals included.
@@ -1506,7 +1526,7 @@ impl Meta {
             .worker_threads(worker_threads())
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .open()?;
-        Self::init(db, Some(path.to_path_buf()))
+        Self::init(db, Some(path.to_path_buf()), path.to_path_buf())
     }
 
     /// A `temporary(true)` database in a fresh tempdir, cleaned up on
@@ -1523,10 +1543,14 @@ impl Meta {
             .max_journaling_size(MAX_JOURNALING_SIZE)
             .temporary(true)
             .open()?;
-        Self::init(db, None)
+        Self::init(db, None, dir)
     }
 
-    fn init(db: SingleWriterTxDatabase, path: Option<PathBuf>) -> Result<Self, MetaError> {
+    fn init(
+        db: SingleWriterTxDatabase,
+        path: Option<PathBuf>,
+        dir: PathBuf,
+    ) -> Result<Self, MetaError> {
         let ns = db.keyspace("ns", ns_options)?;
         let atime = db.keyspace("atime", KeyspaceCreateOptions::default)?;
         let orphans = db.keyspace("orphans", KeyspaceCreateOptions::default)?;
@@ -1681,6 +1705,8 @@ impl Meta {
             syncs: AtomicU64::new(0),
             sync_group: Default::default(),
             path,
+            dir,
+            ino_extender: std::sync::RwLock::new(None),
             closed: AtomicBool::new(true),
             #[cfg(any(test, feature = "test-util"))]
             synced_journals: std::sync::Mutex::default(),
@@ -2160,26 +2186,6 @@ impl Meta {
     }
 
     // ---- incarnation (plan 30 §M2) ----
-
-    /// Bump and persist this node's incarnation, returning the new
-    /// value. Called once per mount, before serving any mutation
-    /// (`node_runtime.rs`), so every rid this mount allocates carries an
-    /// incarnation strictly greater than any previous mount's — the
-    /// property that keeps a rid from ever being reused even though the
-    /// per-incarnation `seq` counter itself restarts at 0 every time.
-    pub fn bump_incarnation(&self) -> Result<u32, MetaError> {
-        let mut tx = self.db.write_tx();
-        let current: u32 = kv_get_u64(&tx, &self.local, KV_INCARNATION)?.unwrap_or(0) as u32;
-        let next = current + 1;
-        kv_set_tx(&mut tx, &self.local, KV_INCARNATION, &next.to_string());
-        tx.commit()?;
-        // Synced before anything is minted under it: the lock table's grant
-        // ids are seeded above `incarnation << 40` (at most 2^40 grants per
-        // incarnation), so a bump lost to a power cut would repeat the ids
-        // of the incarnation before.
-        self.db.persist(fjall::PersistMode::SyncAll)?;
-        Ok(next)
-    }
 
     /// ADR-91 (M6): the first incarnation of this node whose own ops carry
     /// a file token (R2), recorded at the first start of a binary that mints
@@ -3150,32 +3156,34 @@ mod tests {
     /// `SyncHandle`, not `Meta`) restarts at 0 every mount, so the
     /// persisted incarnation must strictly increase, never repeat or
     /// reset, across a simulated "kill9-remount" (re-opening the same
-    /// on-disk state and bumping again).
+    /// on-disk state and adopting again). The registry grants the values
+    /// (`constellation_store_s3::mount`); the store refuses one that is not
+    /// above its own.
     #[test]
-    fn bump_incarnation_survives_a_simulated_restart_and_never_repeats() {
+    fn adopt_mount_survives_a_simulated_restart_and_never_repeats() {
         let dir = tempfile::Builder::new()
             .prefix("constellation-meta-incarnation-")
             .tempdir()
             .unwrap();
         let first = {
             let meta = Meta::open(dir.path()).unwrap();
-            let a = meta.bump_incarnation().unwrap();
-            let b = meta.bump_incarnation().unwrap();
+            meta.adopt_mount(1, 1024, 1024 + INO_RESERVE).unwrap();
+            meta.adopt_mount(2, 1024 + INO_RESERVE, 1024 + 2 * INO_RESERVE)
+                .unwrap();
             assert!(
-                b > a,
-                "incarnation must strictly increase within one process too"
+                meta.adopt_mount(2, 1024 + 2 * INO_RESERVE, 1024 + 3 * INO_RESERVE)
+                    .is_err(),
+                "the incarnation must strictly increase within one process too"
             );
-            b
+            meta.local_incarnation().unwrap()
         };
         // Simulate a crash + remount: fresh `Meta` handle over the same
         // on-disk state.
         let meta = Meta::open(dir.path()).unwrap();
-        let after_restart = meta.bump_incarnation().unwrap();
-        assert!(
-            after_restart > first,
-            "incarnation must never repeat or reset across a restart \
-             (first={first}, after_restart={after_restart})"
-        );
+        assert_eq!(meta.local_incarnation().unwrap(), first);
+        meta.adopt_mount(first + 1, 1024 + 2 * INO_RESERVE, 1024 + 3 * INO_RESERVE)
+            .unwrap();
+        assert_eq!(meta.local_incarnation().unwrap(), first + 1);
     }
 
     /// Plan 30 §M2 GC: a `completed` row older than the retention window

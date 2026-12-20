@@ -10,6 +10,12 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The highest incarnation a node id may reach. The narrowest place an
+/// incarnation is embedded is the 22 bits an op id keeps
+/// (`Core::new`), so a mount whose incarnation would pass this refuses and
+/// the node re-enrolls under a new id (`constellation_store_s3::mount`).
+pub const INC_LIMIT: u32 = (1 << 22) - 1;
+
 /// `(node, incarnation, seq)`. `incarnation` is this node's mount
 /// counter — persisted in the `local` keyspace
 /// (`store::KV_INCARNATION`) and bumped once, at every mount, before the

@@ -27,6 +27,18 @@ pub enum MetaError {
     #[error("invalid argument: {0}")]
     Invalid(String),
 
+    /// The ino range this mount reserved in the registry
+    /// ([`crate::store::Meta::adopt_mount`]) has no room for another block.
+    /// Never an allocation outside the range: the caller extends the
+    /// reservation (`Meta::allocate_ino` does) or the create fails.
+    #[error("the reserved ino range is used up (reserved up to {hi})")]
+    InoReserveExhausted { hi: u64 },
+
+    /// The registry refused, or could not be asked for, a larger ino range.
+    /// Nothing was allocated; the create fails and may be retried.
+    #[error("could not reserve more inos: {0}")]
+    InoExtension(String),
+
     /// Optimistic concurrency failure: the caller composed its update on
     /// a base that is no longer current, so applying it would silently
     /// drop whatever landed in between. The caller must rebase and retry.
@@ -112,7 +124,12 @@ impl MetaError {
             NoData => Code::NoData,
             Invalid(_) => Code::Invalid,
             Conflict => Code::Again,
-            LockLapsed | NotAdmitted | BootstrapInterrupted | TailDiverged { .. } => Code::Io,
+            LockLapsed
+            | NotAdmitted
+            | BootstrapInterrupted
+            | InoReserveExhausted { .. }
+            | InoExtension(_)
+            | TailDiverged { .. } => Code::Io,
             Fjall(_) | Io(_) | Record(_) | Key(_) | Json(_) | Postcard(_) => Code::Io,
         }
     }

@@ -41,6 +41,20 @@ pub enum StoreError {
     #[error("node registry: {0}")]
     Registry(String),
 
+    /// A mount of `node` would pass the highest incarnation a node id may
+    /// reach: nothing was written, and nothing may be minted under this id.
+    #[error("node {node} has used up its incarnations; it must re-enroll under a new node id")]
+    IncarnationExhausted { node: u64 },
+
+    /// The ino space of `node` has no room for another reserved range.
+    #[error("node {node} has used up its ino space; it must re-enroll under a new node id")]
+    InoSpaceExhausted { node: u64 },
+
+    /// Another process mounted `node` since this one did: it must not draw
+    /// more inos.
+    #[error("node {node} was mounted by another process since this mount")]
+    MountSuperseded { node: u64 },
+
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
 

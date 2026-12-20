@@ -52,7 +52,7 @@ pub use readdeleg::{
 pub use record::{from_bytes_exact, CloneNode, LogRecord, SubtreeGrant, SubtreeKind};
 pub use reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 pub use replay::{NamePrefix, TouchSet};
-pub use rid::Rid;
+pub use rid::{Rid, INC_LIMIT};
 pub use session::{
     deps_cap, set_deps_cap_for_sim, DelegDurable, DepsCapForSim, DurableWait, JournalPos, KeySet,
     Position, ReadKey, SessionStats, SessionWait, Streams, WideDeps, WideStep, STREAMS_CAP,
@@ -105,6 +105,8 @@ pub use store::spec::{
     fail_next_strand_appended_on_this_thread_for_tests,
     fail_shadow_installs_on_this_thread_for_tests,
 };
+pub use store::mount::InoExtender;
+pub use store::{INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 pub use store::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,
 };

@@ -50,6 +50,7 @@ mod lock_lane;
 pub mod locks;
 pub mod log_buffer;
 pub mod manager;
+mod mount_adopt;
 mod mtree_gc;
 pub mod mtree_publish;
 mod mtree_read;

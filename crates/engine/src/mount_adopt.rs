@@ -1,0 +1,224 @@
+//! A mount's incarnation and ino range come from the registry
+//! (`constellation_store_s3::mount`), adopted into the state directory
+//! before anything is minted (Q-INCARNATION-REUSE, ADR-93).
+
+use anyhow::{bail, Context, Result};
+use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
+use constellation_store_s3::mount::{
+    adopt_mount, blocking_extender, MountGrant, MountParams,
+};
+use constellation_store_s3::StoreError;
+use object_store::ObjectStore;
+use std::sync::Arc;
+
+/// The numbers `meta`'s state directory brings to the registry.
+fn params(meta: &Meta) -> Result<MountParams> {
+    Ok(MountParams {
+        local_incarnation: meta
+            .local_incarnation()
+            .context("reading the state directory's incarnation")?,
+        local_next_ino: meta
+            .local_next_ino()
+            .context("reading the state directory's ino counter")?,
+        inc_limit: INC_LIMIT,
+        ino_align: INO_BLOCK_SIZE,
+        ino_reserve: INO_RESERVE,
+        ino_space: 1u64 << INO_PREFIX_SHIFT,
+    })
+}
+
+/// What a mount runs under.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Adopted {
+    pub node_id: u64,
+    pub incarnation: u32,
+    /// The node id was replaced because the old one ran out of incarnations
+    /// or inos: the id has granted nothing and has no history.
+    pub reenrolled: bool,
+}
+
+/// Adopt this mount's incarnation and ino range for `node_id`, in the
+/// registry first and in `meta` second. A node id with no incarnations or
+/// inos left re-enrolls under a new one ([`reenroll`]).
+pub(crate) async fn adopt(
+    store: Arc<dyn ObjectStore>,
+    meta: &Meta,
+    node_id: u64,
+    read_only_member: bool,
+    handle: &tokio::runtime::Handle,
+) -> Result<Adopted> {
+    let mut node_id = node_id;
+    let mut reenrolled = false;
+    let grant = loop {
+        match adopt_mount(store.clone(), node_id, &params(meta)?).await {
+            Ok(grant) => break grant,
+            Err(e @ (StoreError::IncarnationExhausted { .. } | StoreError::InoSpaceExhausted { .. }))
+                if !reenrolled =>
+            {
+                tracing::error!(node_id, error = %e, "re-enrolling under a new node id");
+                node_id = reenroll(store.clone(), meta, node_id, read_only_member)
+                    .await
+                    .context("re-enrolling a node id that ran out of incarnations")?;
+                reenrolled = true;
+            }
+            Err(e) => return Err(e).context("adopting the mount record"),
+        }
+    };
+    install(meta, store, node_id, grant, handle)?;
+    Ok(Adopted {
+        node_id,
+        incarnation: grant.incarnation,
+        reenrolled,
+    })
+}
+
+fn install(
+    meta: &Meta,
+    store: Arc<dyn ObjectStore>,
+    node_id: u64,
+    grant: MountGrant,
+    handle: &tokio::runtime::Handle,
+) -> Result<()> {
+    if grant.state_behind {
+        tracing::error!(
+            node_id,
+            incarnation = grant.incarnation,
+            "this state directory is older than the registry's record of the node: it was \
+             restored from a copy, or a mount died between the registry and the directory; \
+             mounting above everything the registry has seen"
+        );
+    }
+    meta.adopt_mount(grant.incarnation, grant.ino_lo, grant.ino_hi)
+        .context("adopting the mount into the state directory")?;
+    let extender = blocking_extender(
+        store,
+        node_id,
+        grant.incarnation,
+        INO_RESERVE,
+        1u64 << INO_PREFIX_SHIFT,
+        handle.clone(),
+    );
+    meta.set_ino_extender(Arc::new(move |hi, wanted| {
+        extender(hi, wanted).map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
+    }));
+    Ok(())
+}
+
+/// Replace `old`, which has no incarnations or inos left, by a new node id
+/// (skeleton).
+pub(crate) async fn reenroll(
+    _store: Arc<dyn ObjectStore>,
+    _meta: &Meta,
+    old: u64,
+    _read_only_member: bool,
+) -> Result<u64> {
+    bail!("node {old} cannot re-enroll")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use constellation_store_s3::{claim_node_id, get_node, publish_ro};
+    use object_store::memory::InMemory;
+
+    /// A state directory enrolled as node `id` of `store`, whose mounts stand
+    /// at `incarnation` (the registry's record and the directory's counter).
+    async fn enrolled_at(
+        store: &Arc<dyn ObjectStore>,
+        incarnation: u32,
+    ) -> (Meta, u64) {
+        let id = claim_node_id(store.clone()).await.unwrap();
+        publish_ro(store.clone(), id, false).await.unwrap();
+        let meta = Meta::open_in_memory().unwrap();
+        meta.kv_set("node_id", &id.to_string()).unwrap();
+        meta.set_node_prefix(id).unwrap();
+        if incarnation > 0 {
+            let p = MountParams {
+                local_incarnation: incarnation - 1,
+                ..params(&meta).unwrap()
+            };
+            let g = adopt_mount(store.clone(), id, &p).await.unwrap();
+            assert_eq!(g.incarnation, incarnation);
+            meta.adopt_mount(g.incarnation, g.ino_lo, g.ino_hi).unwrap();
+        }
+        (meta, id)
+    }
+
+    /// T6 (W): a mount at the incarnation limit refuses it, mints nothing
+    /// under the old id, and re-enrolls under a new one: the old id is
+    /// retired, the new one is live with incarnation 1, and the directory's
+    /// inos carry the new prefix.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_at_the_incarnation_limit_re_enrolls_under_a_new_id() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (meta, id) = enrolled_at(&store, INC_LIMIT).await;
+        let handle = tokio::runtime::Handle::current();
+        let adopted = adopt(store.clone(), &meta, id, false, &handle)
+            .await
+            .unwrap();
+        assert!(adopted.reenrolled);
+        assert_ne!(adopted.node_id, id);
+        assert_eq!(adopted.incarnation, 1);
+        assert!(get_node(store.clone(), id).await.unwrap().unwrap().retired);
+        let fresh = get_node(store.clone(), adopted.node_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!fresh.retired);
+        assert_eq!(
+            meta.kv_get("node_id").unwrap(),
+            Some(adopted.node_id.to_string())
+        );
+        assert_eq!(meta.local_incarnation().unwrap(), 1);
+        let ino = meta.allocate_ino(constellation_fs_core::types::ROOT_INO).unwrap();
+        assert_eq!(ino >> INO_PREFIX_SHIFT, adopted.node_id);
+    }
+
+    /// A directory that still holds this node's unshipped work is not moved
+    /// to another id by a mount: it refuses, and nothing in the registry
+    /// changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn re_enrolling_refuses_a_directory_with_unshipped_work() {
+        use constellation_meta::MetaStore;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (meta, id) = enrolled_at(&store, INC_LIMIT).await;
+        meta.create(constellation_fs_core::types::ROOT_INO, "f", 0o644, 0, 0)
+            .unwrap();
+        assert!(meta.unmarked_journal_len().unwrap() > 0, "premise");
+        let handle = tokio::runtime::Handle::current();
+        let err = adopt(store.clone(), &meta, id, false, &handle).await;
+        assert!(err.is_err());
+        assert!(!get_node(store.clone(), id).await.unwrap().unwrap().retired);
+        assert!(get_node(store.clone(), id + 1).await.unwrap().is_none());
+        assert_eq!(meta.kv_get("node_id").unwrap(), Some(id.to_string()));
+    }
+
+    /// A mount that is not at a limit takes the registry's next incarnation
+    /// and installs an extender that follows the mount.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ordinary_mount_adopts_and_extends() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (meta, id) = enrolled_at(&store, 3).await;
+        let handle = tokio::runtime::Handle::current();
+        let adopted = adopt(store.clone(), &meta, id, false, &handle).await.unwrap();
+        assert!(!adopted.reenrolled);
+        assert_eq!((adopted.node_id, adopted.incarnation), (id, 4));
+        let hi = meta.ino_reserved_hi().unwrap().unwrap();
+        // The registry grows the range on the meta's request (from a thread
+        // that is not the runtime's).
+        let m = std::sync::Arc::new(meta);
+        let m2 = m.clone();
+        let grown = tokio::task::spawn_blocking(move || {
+            let mut last = 0;
+            // Draw blocks until the first range is used up.
+            for dir in 0..(INO_RESERVE / INO_BLOCK_SIZE + 2) {
+                last = m2.allocate_ino(1000 + dir).unwrap();
+            }
+            last
+        })
+        .await
+        .unwrap();
+        assert!(m.ino_reserved_hi().unwrap().unwrap() > hi);
+        assert!((grown & ((1 << INO_PREFIX_SHIFT) - 1)) >= hi - INO_RESERVE);
+    }
+}

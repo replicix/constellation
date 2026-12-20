@@ -2985,6 +2985,46 @@ fn sticky_abandon_holder_restart_config() -> SimConfig {
     config
 }
 
+/// `restore-old-state-dir` (Q-INCARNATION-REUSE, O1): node 2's state directory
+/// is copied aside at 4 s, node 2 runs on (a write workload with P2P drops, so
+/// some of its ops go through the inbox and some forwards are late: it mints
+/// rids, inos and floors the copy does not know), and at 12 s it crashes and
+/// restarts over the copy: the directory restored from a backup, under the
+/// same node id. Every acknowledged write must be in the final tree, no op may
+/// be answered with another's outcome, no two creates may share an ino, and
+/// no replica may diverge. `b` (`restore-old-state-dir-b`): the copy is older
+/// still, two incarnations behind (node 2 restarts once, at 7 s, after it).
+fn restore_old_state_dir_config(b: bool) -> SimConfig {
+    let mut faults = vec![ScheduledFault {
+        at_ms: if b { 3_000 } else { 4_000 },
+        kind: FaultKind::SnapshotState { node: 2 },
+    }];
+    if b {
+        faults.push(ScheduledFault {
+            at_ms: 7_000,
+            kind: FaultKind::CrashNode {
+                node: 2,
+                restart_ms: Some(800),
+                keep_journal: true,
+            },
+        });
+    }
+    faults.push(ScheduledFault {
+        at_ms: 12_000,
+        kind: FaultKind::RestoreState {
+            node: 2,
+            restart_ms: 1_500,
+        },
+    });
+    SimConfig {
+        ops_per_client: 40,
+        p2p_drop: 0.1,
+        random_faults: 0,
+        faults,
+        ..SimConfig::default()
+    }
+}
+
 /// `designated-holder-abandoned`: `sticky-holder-abandoned` with `a` an
 /// offline designation of node 2 (the other non-stealable kind).
 fn designated_holder_abandoned_config() -> SimConfig {
@@ -9130,6 +9170,9 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-abandon-root-failover-fast" => sticky_abandon_root_failover_config(800),
         "sticky-abandon-root-failover-slow" => sticky_abandon_root_failover_config(8_000),
         "sticky-abandon-holder-restart" => sticky_abandon_holder_restart_config(),
+        // Q-INCARNATION-REUSE.
+        "restore-old-state-dir" => restore_old_state_dir_config(false),
+        "restore-old-state-dir-b" => restore_old_state_dir_config(true),
         "designated-holder-abandoned" => designated_holder_abandoned_config(),
         "designated-holder-abandoned-s3less" => designated_holder_abandoned_s3less_config(),
         "sticky-holder-root-cut-requester-too" => sticky_holder_root_cut_requester_too_config(),

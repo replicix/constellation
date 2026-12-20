@@ -687,12 +687,25 @@ impl Engine {
             bail!("--read-only-member is fixed on first mount for this state directory");
         }
         meta.set_node_prefix(node_id)?;
-        // Plan 30 §M2: bump this node's incarnation before serving any
-        // mutation. This is what keeps a rid unique across a crash: the
+        // Plan 30 §M2: this node's incarnation is set before serving any
+        // mutation. It is what keeps a rid unique across a crash: the
         // volatile per-incarnation seq counter (`ForwardState`'s
-        // `next_rid_seq`) restarts at 0 every mount, but the persisted
-        // incarnation never repeats, so the pair never does either.
-        let incarnation = meta.bump_incarnation()?;
+        // `next_rid_seq`) restarts at 0 every mount, but the incarnation
+        // never repeats, so the pair never does either. The registry
+        // grants it (and an ino range), above both its own record and this
+        // state directory's counter, so a directory restored from an older
+        // copy cannot repeat what an earlier process minted (ADR-93).
+        phase(&on_phase, "adopting the mount's incarnation from the registry");
+        let adopted = rt.block_on(crate::mount_adopt::adopt(
+            store.inner().clone(),
+            &meta,
+            node_id,
+            read_only_member,
+            &rt,
+        ))?;
+        let node_id = adopted.node_id;
+        let incarnation = adopted.incarnation;
+        let first_mount = first_mount || adopted.reenrolled;
         tracing::info!(node_id, incarnation, "node incarnation");
         if first_mount {
             // A node id claimed by this very process has granted nothing:

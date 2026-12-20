@@ -24,6 +24,7 @@ pub mod inbox;
 pub mod layout;
 pub mod log;
 pub mod mark;
+pub mod mount;
 pub mod node_cache;
 pub mod nodes;
 pub mod packs;
