@@ -625,6 +625,12 @@ impl Core {
         now.wait.since(since) < self.cfg.inbox_p2p_grace_ms as i64
     }
 
+    /// Whether an outage mark of `holder` is set (tests).
+    #[cfg(test)]
+    pub(crate) fn has_outage_mark(&self, holder: NodeId) -> bool {
+        self.inbox.down_since.contains_key(&holder)
+    }
+
     /// EC2 finding 2: a mutation of `node`'s executed here, over P2P
     /// (`p2p`) or through the S3 inbox.
     pub(crate) fn note_demand(&mut self, now: Now, node: NodeId, p2p: bool) {

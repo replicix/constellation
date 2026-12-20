@@ -1834,3 +1834,23 @@ fn rearm_d_a_tick_due_within_a_backoff_is_left_alone() {
     );
     assert_eq!(before, after, "a tick due within a backoff was re-armed");
 }
+
+/// Q-SETTLE-REARM: the check after every event does not take an outage mark
+/// off (`reaches` does when the link is up again, and the check ran it for
+/// every event of every node). Fails when the check calls `reaches`.
+#[test]
+fn rearm_e_the_check_leaves_the_outage_marks_alone() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    only_reaching(&mut s.r, &[3], true);
+    let at = s.r.clk();
+    s.r.core.note_p2p_result(at, 3, false);
+    assert!(s.r.core.has_outage_mark(3), "no outage mark to keep");
+    s.r.core.pr.carried = Some(carrier(3));
+    let now = s.r.clk();
+    s.r.core.rearm_settle_asks(now, &mut Vec::new());
+    assert!(
+        s.r.core.has_outage_mark(3),
+        "the check took the outage mark off"
+    );
+}
