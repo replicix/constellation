@@ -69,11 +69,29 @@
 //! - I7: the core's file token guard never refuses a tag the fixed builder
 //!   has just built (default mode only: a guard that refuses every holder's
 //!   write keeps I5′ vacuous);
+//! - I8 (Q-LOCK-MODEL-INFLIGHT): while the owner has a grant live for node
+//!   4, node 2 holds no live conflicting grant on the file (two writers),
+//!   except one lost in a takeover (the new owner's table never saw it);
+//! - I9: an id node 2 sent a `LockReleased` for, or any older id of its
+//!   minter on that file, is never installed afterwards (a late answer or
+//!   a push of a request sent before the release);
+//! - I10: a late grant is released, not outwaited: see `late_grant`;
 //! - I3: once the queue stops dropping messages and no new op comes, every
 //!   held write leaves, every op ends by its answer and its scope with it,
 //!   every rotation and confirmation ends, every release ends, no recalled
 //!   idle grant stays held, no gate and no registration is left, within a
 //!   bound.
+//!
+//! In-flight grants (`late_grant`, a random step on fresh files, no
+//! message lost inside it): node 2 asks the owner for a file, the owner
+//! records the grant and the answer stays in flight, node 2 gives the
+//! request up (its retry is served or not), node 4 asks for the file (the
+//! owner recalls), and the answers, the recall (twice) and the releases are
+//! delivered in the order each of six variants names, so that a late answer
+//! comes before or after the recall, a retry's newer id is installed first
+//! or the recall of the older id is answered while the retry is on its way.
+//! (The refusals of a push or an older id after an unheld release, and the
+//! release of an id of a lineage that is not clean, are the unit tests'.)
 //!
 //! Seeds: `LOCKSPAN_MODEL_SEEDS` (default 20), first `LOCKSPAN_MODEL_START`,
 //! `LOCKSPAN_MODEL_STEPS` (default 600). `LOCKSPAN_MODEL_I4_ONLY=1` checks I4
@@ -393,6 +411,13 @@ struct World {
     /// grant it held last.
     turn: BTreeMap<u64, u64>,
     had: BTreeMap<u64, GrantId>,
+    /// Fresh inodes used by `late_grant` (one per scenario).
+    late_n: u64,
+    /// I9: per `(inode, minter)`, the newest id node 2 sent a
+    /// `LockReleased` for (held or not), and what it held at the last
+    /// look (a hold new since is checked against it).
+    released_floor: BTreeMap<(u64, u64), u64>,
+    held_seen: BTreeSet<(u64, GrantId)>,
     /// Faults exercised (reported).
     faults: BTreeMap<&'static str, u64>,
     /// Invariant hits (`LOCKSPAN_MODEL_REPORT=1`), and a first message each.
@@ -523,6 +548,9 @@ impl World {
             lin: BTreeMap::new(),
             turn: BTreeMap::new(),
             had: BTreeMap::new(),
+            late_n: 0,
+            released_floor: BTreeMap::new(),
+            held_seen: BTreeSet::new(),
             faults: BTreeMap::new(),
             hits: BTreeMap::new(),
             first_hit: BTreeMap::new(),
@@ -832,6 +860,10 @@ impl World {
         for (_, m) in sends(&out) {
             if let PeerMsg::LockRequest { req, sent, ino, .. } = m {
                 self.req_sent.insert(*req, (*sent, *ino));
+            }
+            if let PeerMsg::LockReleased { ino, grant, .. } = m {
+                let e = self.released_floor.entry((*ino, grant.node)).or_insert(0);
+                *e = (*e).max(grant.seq);
             }
         }
         for a in &out {
@@ -2438,7 +2470,7 @@ impl World {
 
     fn step(&mut self, quiet: bool) {
         self.steps += 1;
-        let pick = if quiet { 0 } else { self.rng.below(23) };
+        let pick = if quiet { 0 } else { self.rng.below(24) };
         match pick {
             0..=2 => {
                 let ms = 10 + self.rng.below(400);
@@ -2548,24 +2580,7 @@ impl World {
                 // Node 4 wants a file: the owner recalls node 2's grant.
                 self.fault("node4_request");
                 let ino = 7 + self.rng.below(2);
-                self.note(format!("node 4 asks for {ino}"));
-                sync(&self.hcell, &self.holder);
-                let sent = self.holder.clk().honour;
-                self.node4_reqs.insert(OpId(4_000_000 + self.steps), ino);
-                let out = self.holder.step(Event::Peer {
-                    from: 4,
-                    msg: PeerMsg::LockRequest {
-                        req: OpId(4_000_000 + self.steps),
-                        ino,
-                        mode: LockMode::Exclusive,
-                        blocking: true,
-                        sent,
-                        clock: 1,
-                        incarnation: 1,
-                        waited_ms: 0,
-                    },
-                });
-                self.take_holder(out);
+                self.node4_asks(ino);
             }
             13 => {
                 // The lane looks for due renewals.
@@ -2604,12 +2619,389 @@ impl World {
             19 => self.deliver_submit(),
             20 if self.rng.chance(30) => self.lapse_in_transit(),
             21 if self.rng.chance(2) => self.full_restart(),
+            23 if self.rng.chance(40) => self.late_grant(),
             _ => self.deliver_one(),
         }
         self.after_step();
     }
 
+    /// Node 4 asks the owner for `ino` exclusively (blocking): the owner
+    /// recalls node 2's grant, if it has one recorded.
+    fn node4_asks(&mut self, ino: u64) {
+        self.note(format!("node 4 asks for {ino}"));
+        sync(&self.hcell, &self.holder);
+        let sent = self.holder.clk().honour;
+        self.node4_reqs.insert(OpId(4_000_000 + self.steps), ino);
+        let out = self.holder.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::LockRequest {
+                req: OpId(4_000_000 + self.steps),
+                ino,
+                mode: LockMode::Exclusive,
+                blocking: true,
+                sent,
+                clock: 1,
+                incarnation: 1,
+                waited_ms: 0,
+            },
+        });
+        self.take_holder(out);
+    }
+
+    /// Takes the queued messages `pick` selects out of the queue.
+    fn take_msgs(&mut self, pick: impl Fn(&Msg) -> bool) -> Vec<Msg> {
+        let mut taken = Vec::new();
+        let mut i = 0;
+        while i < self.queue.len() {
+            if pick(&self.queue[i]) {
+                taken.push(self.queue.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        taken
+    }
+
+    /// Delivers `m` now, whatever the queue's loss (the scenario decides
+    /// what is lost by not delivering it), then checks I8 and I9.
+    fn deliver_msg(&mut self, m: Msg) {
+        self.queue.insert(0, m);
+        let lossy = std::mem::replace(&mut self.lossy, false);
+        self.deliver_at(0);
+        self.lossy = lossy;
+        self.check_inflight();
+        self.report_flushes();
+    }
+
+    /// I8 and I9, after every step and every delivery of a scenario.
+    ///
+    /// - I8: while the owner has a live exclusive grant recorded for node 4
+    ///   (or any grant, when node 2's is exclusive) on a file, node 2 holds
+    ///   no live grant on it that conflicts (two writers). The owner frees
+    ///   node 2's record only on its release or after its outwait; node 2's
+    ///   window ends before that.
+    /// - I9: an id node 2 sent a release for, or any older id of its minter
+    ///   on the file, is never installed afterwards (a late answer or a
+    ///   push of an in-flight request, once released): a hold new since the
+    ///   last look is no older than the newest release of its minter's ids.
+    fn check_inflight(&mut self) {
+        let now_h = self.r.clk().honour;
+        let now_w = self.holder.clk().wait;
+        let held = self.r.meta.locks().held_all();
+        for g in self.holder.meta.locks().grants_snapshot() {
+            if g.node == 2 || g.until <= now_w {
+                continue;
+            }
+            if let Some((_, h)) = held.iter().find(|(i, _)| *i == g.ino) {
+                // (A takeover's table never saw what the one before it granted.)
+                if h.until > now_h
+                    && !self.lost_in_takeover.contains(&h.id)
+                    && !self
+                        .lineage_of(h.id)
+                        .iter()
+                        .any(|i| self.lost_in_takeover.contains(i))
+                    && (h.mode == LockMode::Exclusive || g.mode == LockMode::Exclusive)
+                {
+                    self.hit(
+                        "I8",
+                        format!(
+                            "node 2 holds {:?} on {} (until {:?}, now {now_h:?}) while the owner \
+                             has {:?} live for node 4 ({:?})",
+                            h.id, g.ino, h.until, g.id, g.mode
+                        ),
+                    );
+                }
+            }
+        }
+        let seen: BTreeSet<(u64, GrantId)> = held.iter().map(|(i, h)| (*i, h.id)).collect();
+        for (ino, id) in seen
+            .difference(&self.held_seen)
+            .copied()
+            .collect::<Vec<_>>()
+        {
+            if let Some(floor) = self.released_floor.get(&(ino, id.node)).copied() {
+                if id.seq <= floor {
+                    self.hit(
+                        "I9",
+                        format!(
+                            "node 2 installed {id:?} on {ino} after it released {} of its \
+                             minter's ids on it",
+                            floor
+                        ),
+                    );
+                }
+            }
+        }
+        self.held_seen = seen;
+    }
+
+    /// Delivers the traffic of a scenario's file, in a random order.
+    fn drain_file(&mut self, ino: u64, reqs: &[OpId]) {
+        for _ in 0..60 {
+            let at: Vec<usize> = self
+                .queue
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| self.about(m, ino, reqs))
+                .map(|(i, _)| i)
+                .collect();
+            if at.is_empty() {
+                break;
+            }
+            let i = at[self.rng.below(at.len() as u64) as usize];
+            let m = self.queue.remove(i);
+            self.deliver_msg(m);
+        }
+    }
+
+    /// Whether `m` concerns the lock traffic of a scenario's file: its
+    /// recalls, releases, requests and answers, and the writes of its
+    /// grant's release flush.
+    fn about(&self, m: &Msg, ino: u64, reqs: &[OpId]) -> bool {
+        let flush_of = |rid: &Rid| {
+            self.scopes
+                .get(rid)
+                .is_some_and(|sc| matches!(sc.kind, Kind::ReleaseFlush { ino: i, .. } if i == ino))
+        };
+        match &m.msg {
+            PeerMsg::LockRecall { ino: i, .. }
+            | PeerMsg::LockReleased { ino: i, .. }
+            | PeerMsg::LockGranted { ino: i, .. }
+            | PeerMsg::LockRequest { ino: i, .. } => *i == ino,
+            PeerMsg::LockReply { req, .. } => reqs.contains(req),
+            PeerMsg::MutateRequest { rid, .. } => flush_of(rid),
+            // (An answer names no rid: any, while the file's flush is open.)
+            PeerMsg::MutateReply { .. } => self.scopes.keys().any(flush_of),
+            _ => false,
+        }
+    }
+
+    /// In-flight lock grants (Q-LOCK-LATE-GRANT-OUTWAIT, ADR-89): node 2
+    /// asks the owner for a fresh file and its request is served (the
+    /// owner records the grant), but the answer stays in flight; node 2
+    /// gives the request up (a transport failure: delivery unknown; its
+    /// retry is a second request, served or not); then node 4 asks for the
+    /// file, so the owner recalls the grant; the answer(s), the recall, a
+    /// duplicate of it and the releases are delivered in the order the
+    /// variant names, none lost, no time passing. I8 and I9 hold at every
+    /// delivery, and (I10) the owner has freed node 2's record and granted
+    /// node 4 by the end of it: a late grant is released, not outwaited
+    /// (the file is fresh: nothing was ever held there, so nothing may keep
+    /// the release back).
+    fn late_grant(&mut self) {
+        // (Nothing is lost inside it: what it checks is the order.)
+        let lossy = std::mem::replace(&mut self.lossy, false);
+        self.late_grant_in_order();
+        self.lossy = lossy;
+    }
+
+    fn late_grant_in_order(&mut self) {
+        let ino = 100 + self.late_n;
+        self.late_n += 1;
+        let variant = self.rng.below(6);
+        self.note(format!("late grant scenario {variant} on {ino}"));
+        let owner = self.owner;
+        let op = OpId(5_000_000 + self.steps);
+        let out = self.rstep(Event::Control {
+            op,
+            req: Control::Lock {
+                ino,
+                mode: LockMode::Exclusive,
+                blocking: false,
+                waited_ms: 0,
+            },
+        });
+        self.take_r(out);
+        let is_req = move |m: &Msg| {
+            m.to == owner && matches!(&m.msg, PeerMsg::LockRequest { ino: i, .. } if *i == ino)
+        };
+        let Some(m1) = self.take_msgs(is_req).into_iter().next() else {
+            self.fault("late_grant_no_request");
+            return;
+        };
+        let PeerMsg::LockRequest { req: req1, .. } = m1.msg else {
+            return;
+        };
+        self.deliver_msg(m1);
+        let answers_of = move |reqs: Vec<OpId>| {
+            move |m: &Msg| {
+                m.to == 2
+                    && match &m.msg {
+                        PeerMsg::LockReply { req, .. } => reqs.contains(req),
+                        PeerMsg::LockGranted { ino: i, .. } => *i == ino,
+                        _ => false,
+                    }
+            }
+        };
+        let reply1 = self.take_msgs(answers_of(vec![req1]));
+        let granted = reply1.iter().any(|m| {
+            matches!(
+                &m.msg,
+                PeerMsg::LockReply {
+                    outcome: crate::event::LockOutcome::Granted { .. },
+                    ..
+                } | PeerMsg::LockGranted {
+                    outcome: crate::event::LockOutcome::Granted { .. },
+                    ..
+                }
+            )
+        });
+        if !granted {
+            self.fault("late_grant_not_granted");
+            self.queue.extend(reply1);
+            return;
+        }
+        // The request is given up: delivery unknown, a retry is sent.
+        let out = self.rstep(Event::PeerFailed {
+            req: req1,
+            to: owner,
+            outage: true,
+        });
+        self.take_r(out);
+        let mut m2 = self.take_msgs(is_req).into_iter().next();
+        // (The retry waits for its backoff: time passes, nothing is
+        // delivered, and the owner's record outlasts it.)
+        for _ in 0..30 {
+            if m2.is_some() || variant < 3 {
+                break;
+            }
+            self.tick(100);
+            m2 = self.take_msgs(is_req).into_iter().next();
+        }
+        let mut reqs = vec![req1];
+        if let Some(Msg {
+            msg: PeerMsg::LockRequest { req, .. },
+            ..
+        }) = &m2
+        {
+            reqs.push(*req);
+        }
+        let recalls = |w: &mut World| {
+            w.take_msgs(move |m| {
+                m.to == 2 && matches!(&m.msg, PeerMsg::LockRecall { ino: i, .. } if *i == ino)
+            })
+        };
+        // (Which of the variants find their second request.)
+        let variant = if m2.is_none() && variant >= 3 {
+            self.fault("late_grant_no_retry");
+            variant % 3
+        } else {
+            variant
+        };
+        self.fault("late_grant");
+        match variant {
+            // The answer first, then the recall.
+            0 => {
+                for m in reply1 {
+                    self.deliver_msg(m);
+                }
+                self.node4_asks(ino);
+            }
+            // The recall first (and again), then the answer.
+            1 | 2 => {
+                self.node4_asks(ino);
+                for m in recalls(self) {
+                    if variant == 2 {
+                        self.deliver_msg(m.clone());
+                    }
+                    self.deliver_msg(m);
+                }
+                for m in reply1 {
+                    self.deliver_msg(m);
+                }
+            }
+            // The retry is served too: its answer installs, the older
+            // one comes after (or the other way round).
+            3 => {
+                let m2 = m2.expect("variant 3 has its retry");
+                self.deliver_msg(m2);
+                let reply2 = self.take_msgs(answers_of(reqs.clone()));
+                let (first, second) = if self.rng.chance(50) {
+                    (reply2, reply1)
+                } else {
+                    (reply1, reply2)
+                };
+                for m in first.into_iter().chain(second) {
+                    self.deliver_msg(m);
+                }
+                self.node4_asks(ino);
+            }
+            // The retry is served; the recall (naming the newer id) comes
+            // before either answer.
+            4 => {
+                let m2 = m2.expect("variant 4 has its retry");
+                self.deliver_msg(m2);
+                let reply2 = self.take_msgs(answers_of(reqs.clone()));
+                self.node4_asks(ino);
+                for m in recalls(self) {
+                    self.deliver_msg(m);
+                }
+                let (first, second) = if self.rng.chance(50) {
+                    (reply2, reply1)
+                } else {
+                    (reply1, reply2)
+                };
+                for m in first.into_iter().chain(second) {
+                    self.deliver_msg(m);
+                }
+            }
+            // The recall of the first id and its answer: released unheld.
+            // The retry (sent before that) is served after, but before the
+            // release reaches the owner: its answer comes to a node that
+            // has released since.
+            _ => {
+                let m2 = m2.expect("variant 5 has its retry");
+                self.node4_asks(ino);
+                for m in recalls(self) {
+                    self.deliver_msg(m);
+                }
+                for m in reply1 {
+                    self.deliver_msg(m);
+                }
+                let releases = self.take_msgs(move |m| {
+                    m.to == owner
+                        && matches!(&m.msg, PeerMsg::LockReleased { ino: i, .. } if *i == ino)
+                });
+                self.deliver_msg(m2);
+                let reply2 = self.take_msgs(answers_of(reqs.clone()));
+                for m in releases {
+                    self.deliver_msg(m);
+                }
+                for m in reply2 {
+                    self.deliver_msg(m);
+                }
+            }
+        }
+        // Everything else of the file's traffic (the releases, their
+        // flushes, the grant to node 4), in a random order, none lost.
+        self.drain_file(ino, &reqs);
+        if (3..=4).contains(&variant) {
+            // An answer that installed (its request was alive) is released
+            // by the node's own flush and release, which wait for the
+            // lease read the model does not time (I3 covers that): only
+            // I8 and I9 judge what follows.
+            self.fault("late_grant_installed");
+            return;
+        }
+        let grants = self.holder.meta.locks().grants_snapshot();
+        let node2 = grants.iter().any(|g| g.ino == ino && g.node == 2);
+        let node4 = grants.iter().any(|g| g.ino == ino && g.node == 4);
+        if node4 && !node2 {
+            self.fault("late_grant_prompt");
+        } else {
+            self.hit(
+                "I10",
+                format!(
+                    "variant {variant}: after the answers, the recall and the releases of {ino} \
+                     were delivered with no time passing, the owner still records node 2's grant \
+                     ({node2}) or has none for node 4 ({node4}): {grants:?}"
+                ),
+            );
+        }
+    }
+
     fn after_step(&mut self) {
+        self.check_inflight();
         self.report_flushes();
         self.check_registered();
         self.note_lineage();
@@ -2758,10 +3150,12 @@ fn run_seed(seed: u64, steps: u64) -> World {
 
 /// The invariant a failed seed's panic names.
 fn invariant_of(msg: &str) -> &'static str {
-    ["I1:", "I2:", "I3:", "I4(", "I5'", "I6", "I7"]
-        .into_iter()
-        .find(|k| msg.contains(k))
-        .unwrap_or("panic")
+    [
+        "I1:", "I2:", "I3:", "I4(", "I5'", "I6", "I7", "I8", "I9", "I10",
+    ]
+    .into_iter()
+    .find(|k| msg.contains(k))
+    .unwrap_or("panic")
 }
 
 #[test]
