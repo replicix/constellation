@@ -8170,7 +8170,13 @@ delay beside the lease path, and its second deadline asks once more.
     or the settle's own forward's, not a delegate's miss) is not the root for
     a forward timeout (`not_root`, one entry per node) while another candidate
     is reached, so a stale cached or held-by node does not hold the tick. The
-    carrier is never denied (a takeover answers it so, mid-way). When all the
+    carrier is exempt from `NotHolder { 0 }` (a takeover answers it so,
+    mid-way) until that has gone on for a forward timeout: then it is denied,
+    and asked once per forward timeout, the rotation between, so a carrier
+    that is no root cannot pin the tick. A carrier that names another node
+    (`NotHolder { h }`) is denied at once: no takeover answers so. A probe to
+    a reached node younger than a backoff is not dropped for another target:
+    its answer is heard. When all the
     candidates are denied the rotation below runs; a held settle, which has no
     rotation, asks the denied candidate when it is the only one reached.
   - Cost: about 22 more asks (probes, not counting replies) per 3 s window

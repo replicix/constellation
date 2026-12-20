@@ -1447,15 +1447,15 @@ fn askcap_f_two_stale_candidates_fall_to_the_rotation() {
     );
 }
 
-/// Review S1: the carrier is never denied: a mid-takeover carrier that
-/// answers `NotHolder { 0 }` is asked again a backoff later.
+/// Review S1: the carrier is not denied for its `NotHolder { 0 }` inside a
+/// forward timeout: a mid-takeover carrier is asked again a backoff later.
 #[test]
 fn askcap_g_a_carrier_answering_not_holder_zero_is_asked_again_in_a_backoff() {
     let mut s = settling(Policy::Client, Some(3));
     s.r.core.pr.carried = Some(carrier(1));
     onto_the_lease_path(&mut s);
     let out = fire_due(&mut s.r);
-    let seen = timed_asks_with(&mut s, out, 5 * 100, |_, _| {
+    let seen = timed_asks_with(&mut s, out, 4 * 100, |_, _| {
         Some(MutateOutcome::NotHolder { holder: 0 })
     });
     assert!(seen.len() >= 4, "{seen:?}");
@@ -1564,4 +1564,138 @@ fn askcap_l_the_root_cadence_is_spread_by_rid() {
     );
     let want = backoff - seq % (backoff / 4 + 1);
     assert_eq!(due.0 - last.0, i64::try_from(want).expect("ms"));
+}
+
+/// Review MUST-1, case A: a carrier that is no root and answers `NotHolder
+/// { 0 }` for longer than a forward timeout is denied: the rotation reaches
+/// the real root, a peer of the roster, before the deadline. Fails when the
+/// carrier is exempt for ever (it alone is asked until the deadline).
+#[test]
+fn askcap_m_a_stale_carrier_answering_not_holder_zero_does_not_pin_the_tick() {
+    let mut s = settling(Policy::Client, None);
+    s.r.core.pr.carried = Some(carrier(1));
+    onto_the_lease_path(&mut s);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, fwd + 600, |to, _| {
+        Some(if to == 1 {
+            MutateOutcome::NotHolder { holder: 0 }
+        } else {
+            MutateOutcome::Busy
+        })
+    });
+    assert!(
+        seen.iter()
+            .take_while(|(t, _)| *t < fwd)
+            .all(|(_, to)| *to == 1)
+            && seen.len() >= 3,
+        "the carrier is asked, a takeover's answer being as this: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|(_, to)| *to == 3),
+        "the root was never asked: {seen:?}"
+    );
+}
+
+/// Review MUST-1, case B: a carrier that names another node is denied at
+/// once: the named node is asked next, the carrier not alternating with it
+/// within a forward timeout.
+#[test]
+fn askcap_n_a_carrier_naming_another_node_is_not_asked_between_its_asks() {
+    let mut s = settling(Policy::Client, None);
+    s.r.core.pr.carried = Some(carrier(1));
+    onto_the_lease_path(&mut s);
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, 4 * 100, |to, _| {
+        Some(if to == 1 {
+            MutateOutcome::NotHolder { holder: 3 }
+        } else {
+            MutateOutcome::Busy
+        })
+    });
+    assert!(
+        seen[0] == (0, 1) && seen[1].1 == 3 && seen[1].0 <= 100,
+        "{seen:?}"
+    );
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(
+        seen.iter().filter(|(_, to)| *to == 1).count() <= 2,
+        "the carrier alternates with the named node: {seen:?}"
+    );
+}
+
+/// Review SHOULD-3: with both candidates denied the rotation runs, and each
+/// is asked again once its denial ends, a forward timeout after its answer.
+#[test]
+fn askcap_o_a_denial_expiring_during_the_rotation_asks_the_node_again() {
+    let mut s = settling(Policy::Client, Some(3));
+    s.r.core.clients.get_mut(&s.rid).expect("op").held_by = Some((1, 0));
+    onto_the_lease_path(&mut s);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, fwd + 400, |_, _| {
+        Some(MutateOutcome::NotHolder { holder: 0 })
+    });
+    for node in [1, 3] {
+        assert!(
+            seen.iter().any(|(t, to)| *to == node && *t >= fwd),
+            "node {node} not asked after its denial: {seen:?}"
+        );
+    }
+    assert!(
+        gaps(&seen).iter().all(|g| *g <= fwd),
+        "the ticks stopped: {seen:?}"
+    );
+}
+
+/// Review SHOULD-3: only a generation-0 routed-0 miss of the settle's own
+/// forward is a denial: a delegate's (a generation on the reply) is not.
+#[test]
+fn askcap_p_a_generation_miss_on_the_settles_forward_is_no_denial() {
+    for (gen, denied) in [(0, true), (1, false)] {
+        let s = settling(Policy::Client, Some(1));
+        let (mut r, rid) = (s.r, s.rid);
+        let (to, req) = forwards(&s.start)[0];
+        assert_eq!(to, 1, "{:?}", s.start);
+        r.step(Event::Peer {
+            from: to,
+            msg: PeerMsg::MutateReply {
+                req,
+                outcome: MutateOutcome::NotHolder { holder: 0 },
+                base: None,
+                position: constellation_meta::Position::ZERO,
+                gen,
+                own_chunks: OwnChunks::None,
+                own_rows: None,
+                committed: false,
+                non_stealable: false,
+                stamp: None,
+            },
+        });
+        assert_eq!(
+            r.core.clients[&rid].not_root.iter().any(|e| e.node == 1),
+            denied,
+            "gen {gen}"
+        );
+    }
+}
+
+/// Review SHOULD-1: a probe to a reached node younger than a backoff is not
+/// dropped for the root's ask: its answer is heard.
+#[test]
+fn askcap_q_a_young_probe_to_a_reached_node_is_not_superseded() {
+    let mut s = settling(Policy::Client, Some(3));
+    onto_the_lease_path(&mut s);
+    let out = fire_due(&mut s.r);
+    assert_eq!(settle_asks(&out).first().map(|a| a.0), Some(3), "{out:?}");
+    let req = s.r.core.clients[&s.rid].probe.expect("a probe").0;
+    // The root becomes known at once, and a tick comes before a backoff has
+    // passed since the probe.
+    s.r.core.lease.cached_holder = Some(1);
+    s.r.advance(10);
+    let mut out = Vec::new();
+    let now = s.r.clk();
+    s.r.core.on_settle_ask(now, s.rid, &s.r.meta, &mut out);
+    assert!(settle_asks(&out).is_empty(), "{out:?}");
+    assert_eq!(s.r.core.clients[&s.rid].probe.map(|p| p.0), Some(req));
 }

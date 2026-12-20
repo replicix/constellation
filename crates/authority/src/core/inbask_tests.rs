@@ -1085,3 +1085,28 @@ fn inbask_i_held_an_in_flight_probe_to_another_node_is_superseded() {
     let out = run_for(&mut s.h, two);
     assert_eq!(settle_asks(&out).first().map(|a| a.0), Some(1), "{out:?}");
 }
+
+/// Review SHOULD-1 on a held settle: a probe younger than a backoff to a
+/// reached node is not dropped for the root's ask.
+#[test]
+fn inbask_i_held_a_young_probe_to_a_reached_node_is_not_superseded() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    s.h.core.cfg.ack_s3 = true;
+    let c = s.h.core.clients.get_mut(&s.rid).expect("op");
+    c.ns_open_sends = 1;
+    c.held_by = Some((3, 0));
+    c.not_root.clear();
+    s.h.core.lease.cached_holder = Some(1);
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    let out = fire_due(&mut s.h);
+    assert_eq!(settle_asks(&out).first().map(|a| a.0), Some(3), "{out:?}");
+    let req = s.h.core.clients[&s.rid].probe.expect("a probe").0;
+    s.h.core.clients.get_mut(&s.rid).expect("op").held_by = None;
+    s.h.advance(10);
+    let mut out = Vec::new();
+    let now = s.h.clk();
+    s.h.core.on_settle_ask(now, s.rid, &s.h.meta, &mut out);
+    assert!(settle_asks(&out).is_empty(), "{out:?}");
+    assert_eq!(s.h.core.clients[&s.rid].probe.map(|p| p.0), Some(req));
+}

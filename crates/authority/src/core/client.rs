@@ -220,6 +220,21 @@ pub(crate) struct ArchiveWait {
     pub(crate) sends: u32,
 }
 
+/// ADR-78: a node that answered a settle's routed-0 ask `NotHolder` (see
+/// `ClientOp::not_root`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NotRoot {
+    pub node: NodeId,
+    /// Its latest such answer.
+    pub at: WaitMs,
+    /// Where its unbroken run of `NotHolder { 0 }` answers began (a gap of
+    /// two forward timeouts or any other answer breaks the run).
+    pub since: WaitMs,
+    /// It named another node as the holder: proof it is not the root, not a
+    /// takeover's answer.
+    pub names_other: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct ClientOp {
     pub op: MutateOp,
@@ -253,14 +268,18 @@ pub(crate) struct ClientOp {
     /// outcome are only heard, so the op stays in its lease-ish phase).
     pub probe_tick: bool,
     /// ADR-78: the node a tick probe's `NotHolder { h }` named, or that
-    /// answered it `Held`: the next ask goes there first (when reachable).
+    /// answered it `Held`: the next ask of the rotation's or the root's tick
+    /// goes there first (when reachable); a held settle's tick ignores it.
     pub ask_hint: Option<NodeId>,
     /// ADR-78: the nodes that answered the settle's routed-0 ask
-    /// `NotHolder { 0 }` (a stale cached or held-by node, not the root now)
-    /// and when. The tick does not take one for the root for a forward
-    /// timeout, unless it is the only one reached (a held settle's) or the
-    /// epoch's carrier (never denied: a takeover answers it so).
-    pub not_root: Vec<(NodeId, WaitMs)>,
+    /// `NotHolder` (a stale cached or held-by node, not the root now) and
+    /// when. The tick does not take one for the root for a forward timeout,
+    /// unless it is the only one reached (a held settle's). The epoch's
+    /// carrier is denied only for an answer naming another node, or once its
+    /// `NotHolder { 0 }` (what a takeover answers) has gone on for a forward
+    /// timeout: then it is asked once per forward timeout, the rotation
+    /// between.
+    pub not_root: Vec<NotRoot>,
     /// ADR-78: the settle-ask tick of a settle waiting on the lease path.
     pub ask_timer: Option<crate::ids::TimerId>,
     /// ADR-78: when the tick last probed a node (a re-entry never probes
@@ -530,6 +549,23 @@ pub(crate) struct ClientOp {
 }
 
 impl ClientOp {
+    /// ADR-78: record that `from` answered the settle's routed-0 ask
+    /// `NotHolder` (`names_other`: it named another node as the holder).
+    pub(crate) fn deny_root(&mut self, from: NodeId, now: WaitMs, names_other: bool, timeout: i64) {
+        let since = self
+            .not_root
+            .iter()
+            .find(|e| e.node == from && now.since(e.at) <= timeout.saturating_mul(2))
+            .map_or(now, |e| e.since);
+        self.not_root.retain(|e| e.node != from);
+        self.not_root.push(NotRoot {
+            node: from,
+            at: now,
+            since,
+            names_other,
+        });
+    }
+
     /// A settle whose own withdrawal owns the rid's inbox batches: its
     /// forwards leave beside them, with no tombstone first (`send_forward`),
     /// and ADR-84's probes may too.
@@ -2959,6 +2995,8 @@ impl Core {
                 self.cancel_timer(t, out);
             }
         }
+        let carrier = self.pr.carried.map(|c| c.node);
+        let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
@@ -2977,9 +3015,10 @@ impl Core {
             ) {
                 // A probe is routed 0: a `NotHolder { 0 }` to it says `from` is
                 // not the root now (`not_root`); any other answer lifts that.
-                c.not_root.retain(|(n, _)| *n != from);
                 if matches!(outcome, MutateOutcome::NotHolder { .. }) {
-                    c.not_root.push((from, now.wait));
+                    c.deny_root(from, now.wait, false, timeout);
+                } else {
+                    c.not_root.retain(|e| e.node != from);
                 }
                 // ADR-79, ADR-83: a takeover gate's or a releasing root's
                 // `Held` is heard as a `Busy` is (no adoption, no hint: the
@@ -3012,13 +3051,24 @@ impl Core {
                         | MutateOutcome::Abandoned
                 )
             {
-                c.not_root.retain(|(n, _)| *n != from);
                 match outcome {
-                    MutateOutcome::NotHolder { holder } if holder != self.cfg.node_id => {
-                        c.ask_hint = Some(holder);
+                    // (A node that names another is no root; the carrier
+                    // that does is denied too, as no takeover answers so.)
+                    MutateOutcome::NotHolder { holder } if holder != 0 && holder != from => {
+                        if Some(from) == carrier {
+                            c.deny_root(from, now.wait, true, timeout);
+                        } else {
+                            c.not_root.retain(|e| e.node != from);
+                        }
+                        if holder != self.cfg.node_id {
+                            c.ask_hint = Some(holder);
+                        }
                     }
-                    MutateOutcome::Held { .. } => c.ask_hint = Some(from),
-                    _ => {}
+                    MutateOutcome::Held { .. } => {
+                        c.not_root.retain(|e| e.node != from);
+                        c.ask_hint = Some(from);
+                    }
+                    _ => c.not_root.retain(|e| e.node != from),
                 }
                 // ADR-82: a sequencer's own `Held` that says how long it holds
                 // the op (step 13's, a commit wait's) holds the second
@@ -3686,8 +3736,9 @@ impl Core {
                     && !replica.delegation_table().iter().any(|e| e.node == from)
                 {
                     if let Some(c) = self.clients.get_mut(&rid).filter(|c| c.settle) {
-                        c.not_root.retain(|(n, _)| *n != from);
-                        c.not_root.push((from, now.wait));
+                        let timeout =
+                            i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
+                        c.deny_root(from, now.wait, false, timeout);
                     }
                 }
                 // M12 round 2: this node's table names `from` the owner of
@@ -8717,8 +8768,9 @@ impl Core {
         }
         let mut delay = self.settle_ask_delay(c.ask_k);
         if c.ask_k == 0 {
-            // The root's cadence (`settle_root`): a quarter at most is taken
-            // off, by rid, so settles that entered together do not ask in step.
+            // After a reset (the first tick, a root ask): a quarter at most is
+            // taken off, by rid, so settles that entered together do not ask
+            // in step.
             delay -= rid.seq % (delay / 4 + 1);
         }
         let due = c
@@ -8794,8 +8846,9 @@ impl Core {
     /// tick asks it alone, every forward backoff (Q-SETTLE-ASK-CAP: a rotation
     /// over peers with a growing delay missed the short window in which the
     /// root answered, sim seed 716). A node that answered the settle's ask
-    /// `NotHolder { 0 }` within a forward timeout (`not_root`; never the
-    /// carrier) comes after the others; when it is the only one reached it is
+    /// `NotHolder` within a forward timeout (`not_root`) comes after the
+    /// others (the carrier only when it named another node, or once its
+    /// `NotHolder { 0 }` has gone on for a forward timeout); when it is the only one reached it is
     /// the root for a held settle (`rotating` false: it has no rotation to
     /// fall back on) and none for the rotation's tick.
     fn settle_root(&mut self, now: Now, rid: Rid, rotating: bool) -> Option<NodeId> {
@@ -8804,11 +8857,16 @@ impl Core {
         let c = self.clients.get(&rid)?;
         let carrier = self.pr.carried.map(|c| c.node);
         let held = c.held_by.filter(|(_, gen)| *gen == 0).map(|(node, _)| node);
+        // (The carrier is exempt from a plain `NotHolder { 0 }`, which a
+        // takeover answers, until the run has gone on for a forward timeout.)
         let denied: Vec<NodeId> = c
             .not_root
             .iter()
-            .filter(|(node, at)| Some(*node) != carrier && now.wait.since(*at) < timeout)
-            .map(|(node, _)| *node)
+            .filter(|e| now.wait.since(e.at) < timeout)
+            .filter(|e| {
+                Some(e.node) != carrier || e.names_other || now.wait.since(e.since) >= timeout
+            })
+            .map(|e| e.node)
             .collect();
         let mut reached: Vec<NodeId> = Vec::new();
         for node in [carrier, held, self.lease.cached_holder]
@@ -8843,6 +8901,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> SettleAsk {
         let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
+        let backoff = i64::try_from(self.cfg.forward_backoff_ms.max(10)).unwrap_or(i64::MAX);
         let Some(c) = self.clients.get_mut(&rid) else {
             return SettleAsk::None;
         };
@@ -8860,13 +8919,24 @@ impl Core {
         };
         if let Some((req, node, at)) = c.probe {
             // (A probe to another node is the root's no more: dropped, its
-            // late answer is not adopted.)
-            if node == root && now.wait.since(at) < timeout {
+            // late answer is not adopted, unless it went to a reached node
+            // not a backoff ago.)
+            let age = now.wait.since(at);
+            if (node == root && age < timeout) || (age < backoff && self.reaches(now, node)) {
+                if let Some(c) = self.clients.get_mut(&rid) {
+                    c.ask_k = 0;
+                }
                 return SettleAsk::InFlight;
             }
+            let Some(c) = self.clients.get_mut(&rid) else {
+                return SettleAsk::None;
+            };
             c.probe = None;
             self.by_req.remove(&req);
         }
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return SettleAsk::None;
+        };
         // (Back to a backoff: while the root is reached that is the delay.)
         c.ask_k = 0;
         self.settle_probe_to(now, rid, root, true, replica, out);
@@ -8889,6 +8959,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) -> SettleAsk {
         let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
+        let backoff = i64::try_from(self.cfg.forward_backoff_ms.max(10)).unwrap_or(i64::MAX);
         let me = self.cfg.node_id;
         let Some(c) = self.clients.get_mut(&rid) else {
             return SettleAsk::None;
@@ -8917,12 +8988,19 @@ impl Core {
         let Some(c) = self.clients.get_mut(&rid) else {
             return SettleAsk::None;
         };
-        let hint = c.ask_hint.filter(|h| order.contains(h));
+        let hint = c.ask_hint.filter(|h| *h != 0 && order.contains(h));
         let target = root.map(|r| hint.filter(|h| *h != r).unwrap_or(r));
         if let Some((req, node, at)) = c.probe {
             // (A probe to a node that is not the target is dropped in root
-            // mode, its late answer with it.)
-            if target.is_none_or(|t| t == node) && now.wait.since(at) < timeout {
+            // mode, its late answer with it, unless it went to a reached node
+            // not a backoff ago: a hinted node's answer is heard.)
+            let age = now.wait.since(at);
+            if (target.is_none_or(|t| t == node) && age < timeout)
+                || (target.is_some() && age < backoff && order.contains(&node))
+            {
+                if target.is_some() {
+                    c.ask_k = 0;
+                }
                 return SettleAsk::InFlight;
             }
             c.probe = None;
