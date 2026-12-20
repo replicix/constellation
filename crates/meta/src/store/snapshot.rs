@@ -415,8 +415,7 @@ impl Meta {
             .checked_add(u64::try_from(dirs).map_err(|_| too_large())?)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(too_large)?;
-        self.ensure_ino_room(blocks)?;
-        let mut tx = self.db.write_tx();
+        let mut tx = self.write_tx_with_ino_room(blocks)?;
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);
         let mut parent = constellation_fs_core::types::ROOT_INO;

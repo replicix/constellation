@@ -5071,6 +5071,26 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             cluster.crash(node);
             tokio::time::sleep(Duration::from_millis(restart_ms)).await;
             cluster.host_resumed(node).await;
+            // The mount judges the directory before it starts: behind the
+            // registry's record and holding unshipped work, it is refused
+            // (nothing is written), and the operator's answer is a fresh
+            // state directory under a new node id: this run takes the node
+            // down for good. What the copy held is then not replayed by
+            // anyone, which is the point: the lost process may have executed
+            // it, and the acknowledged writes it stands for are the lost
+            // process's, in its (lost) journal or already in the log.
+            match super::node::adopt_mount_in_registry(&cluster.env, node, &copy) {
+                Ok(_) => {}
+                Err(constellation_store_s3::StoreError::RestoredWithWork { work, .. }) => {
+                    note(format!(
+                        "t={} node {node} refuses its restored state directory ({work}): retired",
+                        fault.at_ms
+                    ));
+                    cluster.note_takedown(node, None, fault.at_ms).await;
+                    return;
+                }
+                Err(e) => panic!("mounting the restored state directory: {e}"),
+            }
             cluster.restart(node, Some(copy));
             // The refusal production has for a directory older than what
             // its node shipped (`Core::apply_incoming`: "segment N claims
@@ -5107,8 +5127,18 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                 }
                 last = Some(applied);
                 if stalled_ms >= 4_000 {
+                    // What the retirement drops: the rows it took in while it
+                    // stalled. The acknowledged writes among them are judged
+                    // by the final-tree oracle, unless `note_takedown`'s
+                    // failure budget waives them; the counts are in the note.
+                    let (rows, replays) = (
+                        constellation_authority::Replica::journal_len(&*meta).unwrap_or(u64::MAX),
+                        meta.pending_replays()
+                            .map(|q| q.len())
+                            .unwrap_or(usize::MAX),
+                    );
                     note(format!(
-                        "t={} node {node} refuses its own segment {} (state dir older than its journal): retired",
+                        "t={} node {node} refuses its own segment {} (state dir older than its journal): retired holding {rows} journal rows and {replays} replays",
                         fault.at_ms,
                         applied + 1
                     ));

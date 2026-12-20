@@ -16,16 +16,20 @@ use serde::{Deserialize, Serialize};
 /// the node re-enrolls under a new id (`constellation_store_s3::mount`).
 pub const INC_LIMIT: u32 = (1 << 22) - 1;
 
-/// `(node, incarnation, seq)`. `incarnation` is this node's mount
-/// counter — persisted in the `local` keyspace
-/// (`store::KV_INCARNATION`) and bumped once, at every mount, before the
+/// The highest incarnation a node id may reach is [`INC_LIMIT`], inclusive:
+/// the mount that would pass it refuses.
+///
+/// `(node, incarnation, seq)`. `incarnation` is this node's mount counter,
+/// granted by the registry at every mount (above every incarnation any
+/// process of the node id used, whatever the state directory holds, ADR-93),
+/// adopted into the `local` keyspace (`store::KV_INCARNATION`) before the
 /// node serves any mutation. `seq` is a per-incarnation counter,
 /// allocated once per client op and never reallocated for a retry of
 /// that same op (a `SetManifest` rebase is a new op with a new rid, per
 /// plan 30 §M2). The pair `(incarnation, seq)` is what actually keeps a
 /// rid from ever being reused after a crash: `seq` itself resets to 0 on
 /// every mount (the in-memory counter does not survive a crash), but the
-/// incarnation bump means the *pair* never repeats.
+/// incarnation never repeats, so the *pair* never does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Rid {
     pub node: u64,

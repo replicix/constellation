@@ -82,6 +82,10 @@ pub enum Fault {
     /// response — the torn read an emulator serving a file mid-overwrite
     /// produces (real S3 GETs are atomic). No effect on a PUT.
     Truncated(usize),
+    /// PUT only: the write is made unconditionally, whatever its mode asked:
+    /// a store that accepts an `If-Match` header and ignores it. No effect on
+    /// a GET.
+    IgnoreCondition,
 }
 
 struct Rule {
@@ -308,6 +312,11 @@ impl ObjectStore for FaultyStore {
         let mode = opts.mode.clone();
         match self.fault_for(OpKind::Put, location) {
             None | Some(Fault::Truncated(_)) => self.inner.put_opts(location, payload, opts).await,
+            Some(Fault::IgnoreCondition) => {
+                let mut opts = opts;
+                opts.mode = PutMode::Overwrite;
+                self.inner.put_opts(location, payload, opts).await
+            }
             Some(Fault::Status(status) | Fault::Bodiless(status)) => {
                 Err(s3_error(location.as_ref(), status, &mode))
             }
@@ -342,9 +351,10 @@ impl ObjectStore for FaultyStore {
             OpKind::Get
         };
         match self.fault_for(kind, location) {
-            None | Some(Fault::AppliedThen(_)) | Some(Fault::AppliedThenTimeout) => {
-                self.inner.get_opts(location, options).await
-            }
+            None
+            | Some(Fault::AppliedThen(_))
+            | Some(Fault::AppliedThenTimeout)
+            | Some(Fault::IgnoreCondition) => self.inner.get_opts(location, options).await,
             Some(Fault::Status(404)) => Err(object_store::Error::NotFound {
                 path: location.to_string(),
                 source: Box::new(HttpStatus(404)),

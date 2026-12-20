@@ -55,6 +55,32 @@ pub enum StoreError {
     #[error("node {node} was mounted by another process since this mount")]
     MountSuperseded { node: u64 },
 
+    /// The store does not enforce conditional updates (`If-Match`), so the
+    /// registry's mount record cannot arbitrate between mounts of `node`.
+    #[error(
+        "the bucket's store does not enforce conditional updates (If-Match): node {node}'s \
+         mount record cannot protect it; refusing to mount"
+    )]
+    NoConditionalUpdate { node: u64 },
+
+    /// `node`'s state directory is older than the registry's record of it
+    /// (restored from a copy, or another process mounted the node id since)
+    /// and holds work a mount would run again or strand: refused before
+    /// anything is written, with the salvage path in the how-to.
+    #[error(
+        "node {node}'s state directory is older than the registry's record of the node (a \
+         restored copy, or another process mounted it) and holds {work}; refusing to mount it, \
+         because replaying that work could repeat writes the lost process already executed. \
+         Save the directory aside and mount with a fresh --state-dir (see the how-to guide on \
+         restoring a state directory, section Salvage)"
+    )]
+    RestoredWithWork { node: u64, work: String },
+
+    /// The mount's state directory refused or failed a write the registry
+    /// protocol needs from it.
+    #[error("state directory: {0}")]
+    LocalState(String),
+
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
 

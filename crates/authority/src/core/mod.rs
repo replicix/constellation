@@ -6263,6 +6263,16 @@ impl Core {
     // ---- ids, timers, the poll ----
 
     pub(crate) fn op_id(&mut self) -> OpId {
+        // The low 40 bits count this incarnation's ids; one more would carry
+        // into the incarnation's own bits (and a delegate round, which keeps
+        // 40 bits of an op id, would repeat). Refusing to mint is the only
+        // fail-closed answer: the process dies and its next mount takes a
+        // new incarnation. (Not reachable in less than years at any op rate
+        // the core sustains.)
+        assert!(
+            self.next_op & ((1 << 40) - 1) != (1 << 40) - 1,
+            "op ids: this incarnation's 2^40 ids are used up"
+        );
         let id = OpId(self.next_op);
         self.next_op += 1;
         id

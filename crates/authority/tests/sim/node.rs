@@ -796,44 +796,54 @@ pub fn driver_config(mut cfg: Config) -> Config {
 }
 
 /// Take node `id`'s incarnation and ino range from the bucket's mount
-/// record (as the daemon does at mount, `constellation_engine`'s
-/// `mount_adopt`), above both the record and `meta`'s own counters, so a
-/// restart over an older copy of `meta` never repeats what an earlier run
-/// of the node minted. The bucket's backing store answers it: never faulted.
-fn adopt_mount_in_registry(env: &NodeEnv, id: NodeId, meta: &Meta) -> u32 {
-    use constellation_meta::{INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
-    use constellation_store_s3::mount::{adopt_mount, extend_ino_reserve, MountParams};
+/// record, as the daemon does at mount (`constellation_authority::mount`, the
+/// code `constellation_engine`'s `mount_adopt` runs), above both the record
+/// and `meta`'s own counters, so a restart over an older copy of `meta` never
+/// repeats what an earlier run of the node minted. The bucket's backing store
+/// answers it: never faulted. A directory the registry refuses (behind it,
+/// with unshipped work) is the caller's to handle: see `RestoreState`.
+pub fn adopt_mount_in_registry(
+    env: &NodeEnv,
+    id: NodeId,
+    meta: &Meta,
+) -> Result<u32, constellation_store_s3::StoreError> {
+    use constellation_meta::{INO_PREFIX_SHIFT, INO_RESERVE};
+    use constellation_store_s3::mount::{extend_ino_reserve, Backend};
     let space = 1u64 << INO_PREFIX_SHIFT;
     let raw = env.bucket.raw();
-    let grant = futures::executor::block_on(adopt_mount(
+    let grant = futures::executor::block_on(constellation_authority::mount::adopt_in_registry(
         raw.clone(),
+        meta,
         id,
-        &MountParams {
-            local_incarnation: meta.local_incarnation().expect("local incarnation"),
-            local_next_ino: meta.local_next_ino().expect("local ino counter"),
-            inc_limit: INC_LIMIT,
-            ino_align: INO_BLOCK_SIZE,
-            ino_reserve: INO_RESERVE,
-            ino_space: space,
-        },
-    ))
-    .expect("mount record");
-    meta.adopt_mount(grant.incarnation, grant.ino_lo, grant.ino_hi)
-        .expect("adopt the mount");
+        Backend::Conditional,
+    ))?;
     let incarnation = grant.incarnation;
-    meta.set_ino_extender(std::sync::Arc::new(move |hi, wanted| {
-        futures::executor::block_on(extend_ino_reserve(
-            raw.clone(),
-            id,
-            incarnation,
-            hi,
-            wanted,
-            INO_RESERVE,
-            space,
-        ))
-        .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
-    }));
-    incarnation
+    meta.set_ino_extender(
+        std::sync::Arc::new(
+            move |hi: u64,
+                  wanted: u64,
+                  will_write: &(dyn Fn(&str) -> Result<(), constellation_meta::MetaError>
+                        + Sync)| {
+                futures::executor::block_on(extend_ino_reserve(
+                    raw.clone(),
+                    id,
+                    Backend::Conditional,
+                    incarnation,
+                    hi,
+                    wanted,
+                    INO_RESERVE,
+                    space,
+                    &|nonce: &str| {
+                        will_write(nonce).map_err(|e| {
+                            constellation_store_s3::StoreError::LocalState(e.to_string())
+                        })
+                    },
+                ))
+                .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
+            },
+        ),
+    );
+    Ok(incarnation)
 }
 
 impl NodeHandle {
@@ -876,7 +886,8 @@ impl NodeHandle {
             }
         };
         meta.set_hold_lifetime_sink(env.hold_lifetimes.clone());
-        let incarnation = adopt_mount_in_registry(env, id, &meta);
+        let incarnation = adopt_mount_in_registry(env, id, &meta)
+            .expect("the registry's grant (a restored directory is judged before it starts)");
         // ADR-57: the read hold span of the configuration this incarnation
         // runs (the daemon sets the same from its own).
         meta.set_read_hold_span(std::time::Duration::from_millis(

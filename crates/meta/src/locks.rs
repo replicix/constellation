@@ -3082,6 +3082,16 @@ impl LockTables {
             node: me,
             seq: self.next_seq.fetch_add(1, Ordering::Relaxed) + 1,
         };
+        // A seeded table (a mount's) counts inside its incarnation's 40 low
+        // bits: one more would carry into the incarnation's own bits and
+        // repeat an earlier incarnation's ids. Refusing to mint is the only
+        // fail-closed answer: the process dies and its next mount takes a
+        // new incarnation.
+        let base = self.seed_base.load(Ordering::Relaxed);
+        assert!(
+            base == 0 || id.seq >> 40 == base >> 40,
+            "grant ids: this incarnation's 2^40 ids are used up"
+        );
         let mut g = self.lock();
         let mut until = until;
         let mut replaced = Vec::new();

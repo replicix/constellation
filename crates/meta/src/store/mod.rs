@@ -210,6 +210,12 @@ pub(crate) const KV_NEXT_INO: &str = "next_ino";
 /// before a mount adopted one: a store no mount ever ran on (unit tests)
 /// owns its whole ino space.
 pub(crate) const KV_INO_RESERVED_HI: &str = "ino_reserved_hi";
+/// The nonce of the last write of the registry's mount record this directory
+/// saw land, and of the last one it began ([`Meta::note_mount_write`]): what
+/// tells a restored copy (the record moved on without it) from a mount that
+/// died between the registry's write and its own.
+pub(crate) const KV_MOUNT_NONCE: &str = "mount_nonce";
+pub(crate) const KV_MOUNT_PENDING: &str = "mount_nonce_pending";
 /// The node id a re-enrollment replaced, until the registry's tombstone for
 /// it is confirmed ([`Meta::pending_retirement`]).
 pub(crate) const KV_RETIRE_AFTER_REENROLL: &str = "retire_after_reenroll";
@@ -2011,15 +2017,25 @@ impl Meta {
         &self,
         dir: constellation_fs_core::Ino,
     ) -> Result<constellation_fs_core::Ino, MetaError> {
-        match self.allocate_ino_once(dir) {
-            // The mount's range is used up: take the next one from the
-            // registry (no store lock is held here) and draw again.
-            Err(MetaError::InoReserveExhausted { hi }) => {
-                self.extend_through_registry(hi, hi.saturating_add(INO_BLOCK_SIZE))?;
-                self.allocate_ino_once(dir)
-            }
-            other => other,
+        // The mount's range may be used up: take the next one from the
+        // registry (no store lock is held here) and draw again. A writer that
+        // went first can take the new block too, so this asks again, a
+        // bounded number of times, for what the counter now needs.
+        const PASSES: u32 = 8;
+        let mut result = self.allocate_ino_once(dir);
+        for _ in 0..PASSES {
+            let Err(MetaError::InoReserveExhausted { hi }) = result else {
+                break;
+            };
+            let missing = {
+                let r = self.db.read_tx();
+                self.ino_room_missing(&r, 1)?
+            };
+            let (hi, wanted) = missing.unwrap_or((hi, hi.saturating_add(INO_BLOCK_SIZE)));
+            self.extend_through_registry(hi, wanted)?;
+            result = self.allocate_ino_once(dir);
         }
+        result
     }
 
     fn allocate_ino_once(
@@ -3191,18 +3207,21 @@ mod tests {
     /// above its own.
     #[test]
     fn adopt_mount_survives_a_simulated_restart_and_never_repeats() {
+        fn adopt(m: &Meta, inc: u32, lo: u64, hi: u64) -> Result<(), MetaError> {
+            let nonce = format!("test-{inc}-{lo}");
+            m.note_mount_write(&nonce)?;
+            m.adopt_mount(inc, lo, hi, &nonce)
+        }
         let dir = tempfile::Builder::new()
             .prefix("constellation-meta-incarnation-")
             .tempdir()
             .unwrap();
         let first = {
             let meta = Meta::open(dir.path()).unwrap();
-            meta.adopt_mount(1, 1024, 1024 + INO_RESERVE).unwrap();
-            meta.adopt_mount(2, 1024 + INO_RESERVE, 1024 + 2 * INO_RESERVE)
-                .unwrap();
+            adopt(&meta, 1, 1024, 1024 + INO_RESERVE).unwrap();
+            adopt(&meta, 2, 1024 + INO_RESERVE, 1024 + 2 * INO_RESERVE).unwrap();
             assert!(
-                meta.adopt_mount(2, 1024 + 2 * INO_RESERVE, 1024 + 3 * INO_RESERVE)
-                    .is_err(),
+                adopt(&meta, 2, 1024 + 2 * INO_RESERVE, 1024 + 3 * INO_RESERVE).is_err(),
                 "the incarnation must strictly increase within one process too"
             );
             meta.local_incarnation().unwrap()
@@ -3211,8 +3230,13 @@ mod tests {
         // on-disk state.
         let meta = Meta::open(dir.path()).unwrap();
         assert_eq!(meta.local_incarnation().unwrap(), first);
-        meta.adopt_mount(first + 1, 1024 + 2 * INO_RESERVE, 1024 + 3 * INO_RESERVE)
-            .unwrap();
+        adopt(
+            &meta,
+            first + 1,
+            1024 + 2 * INO_RESERVE,
+            1024 + 3 * INO_RESERVE,
+        )
+        .unwrap();
         assert_eq!(meta.local_incarnation().unwrap(), first + 1);
     }
 

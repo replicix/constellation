@@ -5,10 +5,15 @@
 
 use super::*;
 
-/// See [`Meta::set_ino_extender`]: `(current_hi, wanted_hi)` to the new top, at
-/// least `wanted_hi`. Blocking: called from the thread that needs the inos,
-/// with no store lock held.
-pub type InoExtender = std::sync::Arc<dyn Fn(u64, u64) -> Result<u64, MetaError> + Send + Sync>;
+/// See [`Meta::set_ino_extender`]: `(current_hi, wanted_hi, will_write)` to the
+/// new top, at least `wanted_hi`; `will_write` is given the nonce of the
+/// registry write about to be sent ([`Meta::note_mount_write`]). Blocking:
+/// called from the thread that needs the inos, with no store lock held.
+pub type InoExtender = std::sync::Arc<
+    dyn Fn(u64, u64, &(dyn Fn(&str) -> Result<(), MetaError> + Sync)) -> Result<u64, MetaError>
+        + Send
+        + Sync,
+>;
 
 impl Meta {
     /// This state directory's own incarnation counter (0 before the first
@@ -26,6 +31,29 @@ impl Meta {
         Ok(kv_get_u64(&r, &self.local, KV_NEXT_INO)?.unwrap_or(0))
     }
 
+    /// The nonces of this directory's registry record writes: `(confirmed,
+    /// pending)`, see [`Self::note_mount_write`].
+    pub fn mount_nonces(&self) -> Result<(Option<String>, Option<String>), MetaError> {
+        let r = self.db.read_tx();
+        Ok((
+            kv_get_tx(&r, &self.local, KV_MOUNT_NONCE)?,
+            kv_get_tx(&r, &self.local, KV_MOUNT_PENDING)?,
+        ))
+    }
+
+    /// Record, synced, that a write of the registry's mount record with
+    /// `nonce` is about to be sent. Before the write: a crash after it lands
+    /// leaves the record's nonce here as pending, which is how the next mount
+    /// knows the record is this directory's own and not a later writer's (a
+    /// restored copy has neither).
+    pub fn note_mount_write(&self, nonce: &str) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, nonce);
+        tx.commit()?;
+        self.db.persist(fjall::PersistMode::SyncAll)?;
+        Ok(())
+    }
+
     /// Adopt the incarnation and ino range the registry granted this mount,
     /// in one synced transaction: the incarnation, the ino counter at the
     /// range's start, the range's top, and no per-directory cursors (those of
@@ -39,8 +67,16 @@ impl Meta {
     /// incarnation at or below its own, past [`crate::INC_LIMIT`], a range
     /// that starts below its counter or holds no block. The registry's value
     /// is `max(registry, local) + 1`, so a refusal means a caller bug or a
-    /// registry that is not the one this directory belongs to.
-    pub fn adopt_mount(&self, incarnation: u32, ino_lo: u64, ino_hi: u64) -> Result<(), MetaError> {
+    /// registry that is not the one this directory belongs to. It is refused
+    /// too unless the write it came from was noted first
+    /// ([`Self::note_mount_write`] with `nonce`), which it then confirms.
+    pub fn adopt_mount(
+        &self,
+        incarnation: u32,
+        ino_lo: u64,
+        ino_hi: u64,
+        nonce: &str,
+    ) -> Result<(), MetaError> {
         if incarnation > crate::INC_LIMIT {
             return Err(MetaError::Invalid(format!(
                 "incarnation {incarnation} is past the limit {}",
@@ -53,6 +89,11 @@ impl Meta {
             return Err(MetaError::Invalid(format!(
                 "incarnation {incarnation} is not above this directory's {current}"
             )));
+        }
+        if kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?.as_deref() != Some(nonce) {
+            return Err(MetaError::Invalid(
+                "the registry write this grant came from was not noted first".into(),
+            ));
         }
         let next_ino = kv_get_u64(&tx, &self.local, KV_NEXT_INO)?.unwrap_or(0);
         if ino_lo < next_ino || ino_hi < ino_lo.saturating_add(INO_BLOCK_SIZE) {
@@ -74,6 +115,8 @@ impl Meta {
             KV_INO_RESERVED_HI,
             &ino_hi.to_string(),
         );
+        kv_set_tx(&mut tx, &self.local, KV_MOUNT_NONCE, nonce);
+        tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
         clear_ino_cursors(&mut tx, &self.ino_alloc)?;
         tx.commit()?;
         self.db.persist(fjall::PersistMode::SyncAll)?;
@@ -86,27 +129,67 @@ impl Meta {
         kv_get_u64(&r, &self.local, KV_INO_RESERVED_HI)
     }
 
+    /// What `blocks` more ino blocks above the counter need from the
+    /// registry: `None` when the reserved range has room (or no range was
+    /// ever adopted), else `(current top, wanted top)`.
+    pub(crate) fn ino_room_missing(
+        &self,
+        r: &impl Readable,
+        blocks: u64,
+    ) -> Result<Option<(u64, u64)>, MetaError> {
+        let Some(hi) = kv_get_u64(r, &self.local, KV_INO_RESERVED_HI)? else {
+            return Ok(None);
+        };
+        let next = kv_get_u64(r, &self.local, KV_NEXT_INO)?.unwrap_or(0);
+        let wanted = next
+            .div_ceil(INO_BLOCK_SIZE)
+            .saturating_add(blocks)
+            .saturating_mul(INO_BLOCK_SIZE);
+        Ok((wanted > hi).then_some((hi, wanted)))
+    }
+
     /// Make room for `blocks` more ino blocks above the counter before a
     /// write that draws them inside its own transaction (a tree clone): the
     /// registry is asked for the range first, with no store lock held
     /// (skeleton: nothing).
     pub(crate) fn ensure_ino_room(&self, blocks: u64) -> Result<(), MetaError> {
-        let (hi, wanted) = {
+        let missing = {
             let r = self.db.read_tx();
-            let Some(hi) = kv_get_u64(&r, &self.local, KV_INO_RESERVED_HI)? else {
-                return Ok(());
-            };
-            let next = kv_get_u64(&r, &self.local, KV_NEXT_INO)?.unwrap_or(0);
-            let wanted = next
-                .div_ceil(INO_BLOCK_SIZE)
-                .saturating_add(blocks)
-                .saturating_mul(INO_BLOCK_SIZE);
-            (hi, wanted)
+            self.ino_room_missing(&r, blocks)?
         };
-        if wanted <= hi {
-            return Ok(());
+        match missing {
+            Some((hi, wanted)) => self.extend_through_registry(hi, wanted),
+            None => Ok(()),
         }
-        self.extend_through_registry(hi, wanted)
+    }
+
+    /// The write transaction of a write that draws `blocks` ino blocks, with
+    /// the room for them checked **under the writer lock**: the room is
+    /// asked of the registry first (no store lock held), and once the
+    /// transaction is open it is checked again, since a writer that went
+    /// first may have drawn the last block. If so the transaction is dropped
+    /// and the registry asked again, a bounded number of times: the draw
+    /// inside the transaction then cannot meet the top of the range, and an
+    /// operation never fails at a range boundary another operation crossed
+    /// first.
+    pub(crate) fn write_tx_with_ino_room(
+        &self,
+        blocks: u64,
+    ) -> Result<SingleWriterWriteTx<'_>, MetaError> {
+        // Each pass either finds room or adds a range; more passes than
+        // concurrent writers could take it away would be a registry that
+        // keeps answering below what was asked.
+        const PASSES: u32 = 8;
+        let mut top = 0;
+        for _ in 0..PASSES {
+            self.ensure_ino_room(blocks)?;
+            let tx = self.db.write_tx();
+            match self.ino_room_missing(&tx, blocks)? {
+                None => return Ok(tx),
+                Some((hi, _)) => top = hi,
+            }
+        }
+        Err(MetaError::InoReserveExhausted { hi: top })
     }
 
     /// Ask the registry (the mount's extender) for a range up to at least
@@ -119,7 +202,8 @@ impl Meta {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(MetaError::InoReserveExhausted { hi })?;
-        let new_hi = extender(hi, wanted)?;
+        let will_write = |nonce: &str| self.note_mount_write(nonce);
+        let new_hi = extender(hi, wanted, &will_write)?;
         if new_hi < wanted {
             return Err(MetaError::InoExtension(format!(
                 "the registry answered {new_hi}, below the {wanted} asked for"
@@ -128,11 +212,16 @@ impl Meta {
         self.extend_ino_reserve(new_hi)
     }
 
-    /// Raise the reserved range's top to `new_hi` (never lower it). The
-    /// registry's record already holds the range: nothing to sync here, a
-    /// restart adopts a new range anyway.
+    /// Raise the reserved range's top to `new_hi` (never lower it), and
+    /// confirm the registry write that recorded it. The registry's record
+    /// already holds the range: nothing to sync here (a restart adopts a new
+    /// range anyway, and the nonce was synced when it was noted).
     pub fn extend_ino_reserve(&self, new_hi: u64) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
+        if let Some(pending) = kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)? {
+            kv_set_tx(&mut tx, &self.local, KV_MOUNT_NONCE, &pending);
+            tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
+        }
         let Some(hi) = kv_get_u64(&tx, &self.local, KV_INO_RESERVED_HI)? else {
             return Err(MetaError::Invalid(
                 "no ino range to extend: no mount adopted one".into(),
@@ -145,8 +234,8 @@ impl Meta {
                 KV_INO_RESERVED_HI,
                 &new_hi.to_string(),
             );
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -160,17 +249,31 @@ impl Meta {
         *self.ino_extender.write().unwrap_or_else(|e| e.into_inner()) = Some(extender);
     }
 
+    /// What this directory holds that a mount can neither flush nor safely
+    /// run again, as a short description (`None`: nothing): unshipped journal
+    /// rows, queued replays, speculation applied ahead of the log, pending
+    /// uploads. Each names the node that wrote it, and all of it may already
+    /// have been executed by a process whose state this directory is not.
+    pub fn unshipped_work(&self) -> Result<Option<String>, MetaError> {
+        let journal = self.unmarked_journal_len()?;
+        let replays = self.pending_replays()?.len();
+        let speculation = self.speculation_counts()?.outstanding;
+        let uploads = self.pending_upload_count()?;
+        if journal == 0 && replays == 0 && speculation == 0 && uploads == 0 {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "unshipped work ({journal} journal rows, {replays} queued replays, \
+             {speculation} speculative effects, {uploads} pending uploads)"
+        )))
+    }
+
     /// Whether this directory holds work under node id `old` that a new id
-    /// would strand: an unshipped journal row, a queued replay or a pending
-    /// upload names the old node.
+    /// would strand ([`Self::unshipped_work`]).
     pub fn check_can_reenroll(&self, old: u64) -> Result<(), MetaError> {
-        if self.unmarked_journal_len()? > 0
-            || !self.pending_replays()?.is_empty()
-            || self.pending_upload_count()? > 0
-        {
+        if let Some(work) = self.unshipped_work()? {
             return Err(MetaError::Invalid(format!(
-                "node {old} holds unshipped work (journal rows, queued replays or pending \
-                 uploads); it cannot take a new node id until they are shipped"
+                "node {old} holds {work}; it cannot take a new node id until they are shipped"
             )));
         }
         Ok(())
@@ -196,6 +299,14 @@ impl Meta {
         kv_set_tx(&mut tx, &self.local, KV_NEXT_INO, "1");
         kv_set_tx(&mut tx, &self.local, KV_INCARNATION, "0");
         tx.remove(&self.local, KV_INO_RESERVED_HI.as_bytes().to_vec());
+        // Everything keyed by incarnation without a node id restarts with the
+        // new id: the new id's record is its own (no nonce of the old one),
+        // and the first incarnation that mints file tokens is recorded again
+        // at its first start (ADR-91 R2), so incarnations 1.. of the new id
+        // are not read as older than the old id's.
+        tx.remove(&self.local, KV_MOUNT_NONCE.as_bytes().to_vec());
+        tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
+        tx.remove(&self.local, KV_FILE_TOKENS_SINCE.as_bytes().to_vec());
         kv_set_tx(
             &mut tx,
             &self.local,
@@ -289,6 +400,24 @@ mod tests {
             .collect()
     }
 
+    /// Adopt a grant the way a mount does: its registry write noted first.
+    fn adopt(m: &Meta, inc: u32, lo: u64, hi: u64) -> Result<(), MetaError> {
+        let nonce = format!("test-{inc}-{lo}");
+        m.note_mount_write(&nonce)?;
+        m.adopt_mount(inc, lo, hi, &nonce)
+    }
+
+    /// An extender from a plain function of the range.
+    fn ext(f: impl Fn(u64, u64) -> Result<u64, MetaError> + Send + Sync + 'static) -> InoExtender {
+        std::sync::Arc::new(
+            move |hi: u64,
+                  wanted: u64,
+                  _will_write: &(dyn Fn(&str) -> Result<(), MetaError> + Sync)| {
+                f(hi, wanted)
+            },
+        )
+    }
+
     fn cursors(m: &Meta) -> usize {
         m.db.read_tx().iter(&m.ino_alloc).count()
     }
@@ -301,22 +430,20 @@ mod tests {
     fn a_restored_directory_adopts_above_the_registry_and_drops_its_cursors() {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
-        m.adopt_mount(1, 1024, 1024 + RESERVE).unwrap();
+        adopt(&m, 1, 1024, 1024 + RESERVE).unwrap();
         let mut used: BTreeSet<u64> = draw(&m, 3).into_iter().collect();
         let d0 = m.fork_for_tests().unwrap();
         assert_eq!(d0.local_incarnation().unwrap(), 1);
         assert!(cursors(&d0) > 0, "the copy holds cursors");
         used.extend(draw(&m, 5));
-        m.adopt_mount(2, 1024 + RESERVE, 1024 + 2 * RESERVE)
-            .unwrap();
+        adopt(&m, 2, 1024 + RESERVE, 1024 + 2 * RESERVE).unwrap();
         used.extend(draw(&m, 5));
-        m.adopt_mount(3, 1024 + 2 * RESERVE, 1024 + 3 * RESERVE)
-            .unwrap();
+        adopt(&m, 3, 1024 + 2 * RESERVE, 1024 + 3 * RESERVE).unwrap();
         used.extend(draw(&m, 5));
         assert!(used.len() > 10, "premise: the lost process handed out inos");
 
         let lo = 1024 + 3 * RESERVE;
-        d0.adopt_mount(4, lo, lo + RESERVE).unwrap();
+        adopt(&d0, 4, lo, lo + RESERVE).unwrap();
         assert_eq!(d0.local_incarnation().unwrap(), 4);
         assert_eq!(cursors(&d0), 0, "cursors from the copy are dropped");
         assert_eq!(d0.ino_reserved_hi().unwrap(), Some(lo + RESERVE));
@@ -334,7 +461,7 @@ mod tests {
     fn an_adoption_below_the_directory_or_past_the_limit_is_refused() {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
-        m.adopt_mount(5, 1024, 1024 + RESERVE).unwrap();
+        adopt(&m, 5, 1024, 1024 + RESERVE).unwrap();
         m.allocate_ino(10).unwrap();
         for (inc, lo, hi) in [
             (5, 1024 + RESERVE, 1024 + 2 * RESERVE),
@@ -343,7 +470,7 @@ mod tests {
             (6, 1024, 1024 + RESERVE),
             (6, 1024 + RESERVE, 1024 + RESERVE),
         ] {
-            assert!(m.adopt_mount(inc, lo, hi).is_err(), "{inc} {lo} {hi}");
+            assert!(adopt(&m, inc, lo, hi).is_err(), "{inc} {lo} {hi}");
         }
         assert_eq!(m.local_incarnation().unwrap(), 5);
     }
@@ -355,7 +482,7 @@ mod tests {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
         let lo = 1024;
-        m.adopt_mount(1, lo, lo + 2 * INO_BLOCK_SIZE).unwrap();
+        adopt(&m, 1, lo, lo + 2 * INO_BLOCK_SIZE).unwrap();
         // Three directories, each wants its own block.
         m.allocate_ino(10).unwrap();
         m.allocate_ino(11).unwrap();
@@ -375,8 +502,8 @@ mod tests {
         m.set_node_prefix(3).unwrap();
         let lo = 1024;
         let hi = lo + 2 * INO_BLOCK_SIZE;
-        m.adopt_mount(1, lo, hi).unwrap();
-        m.set_ino_extender(std::sync::Arc::new(move |cur, _| {
+        adopt(&m, 1, lo, hi).unwrap();
+        m.set_ino_extender(ext(move |cur, _| {
             assert_eq!(cur, hi, "the extender is given the current top");
             Ok(cur + RESERVE)
         }));
@@ -393,10 +520,10 @@ mod tests {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
         let hi = 1024 + 2 * INO_BLOCK_SIZE;
-        m.adopt_mount(1, 1024, hi).unwrap();
+        adopt(&m, 1, 1024, hi).unwrap();
         let wanted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = wanted.clone();
-        m.set_ino_extender(std::sync::Arc::new(move |cur, want| {
+        m.set_ino_extender(ext(move |cur, want| {
             seen.lock().unwrap().push((cur, want));
             Ok(want + INO_BLOCK_SIZE)
         }));
@@ -418,8 +545,8 @@ mod tests {
     fn a_refused_extension_fails_the_allocation() {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
-        m.adopt_mount(1, 1024, 1024 + INO_BLOCK_SIZE).unwrap();
-        m.set_ino_extender(std::sync::Arc::new(|_, _| {
+        adopt(&m, 1, 1024, 1024 + INO_BLOCK_SIZE).unwrap();
+        m.set_ino_extender(ext(|_, _| {
             Err(MetaError::InoExtension("superseded".into()))
         }));
         m.allocate_ino(10).unwrap();
@@ -450,5 +577,107 @@ mod tests {
             r.lookup(ROOT_INO, "b").unwrap().is_none(),
             "the second file never appears: the replica holds one file for two creates"
         );
+    }
+
+    /// M3: a re-enrolled directory starts the new id's incarnations from 1
+    /// with nothing keyed by the old id's: the ADR-91 first-file-token
+    /// incarnation is recorded again (not kept at the old id's value, which
+    /// would read the new id's first incarnations as older than it), and the
+    /// registry-write nonces of the old record are gone. Red before: the
+    /// value 5 survived.
+    #[test]
+    fn re_enrolling_forgets_what_is_keyed_by_the_old_ids_incarnations() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        adopt(&m, 5, 1024, 1024 + RESERVE).unwrap();
+        assert_eq!(m.file_tokens_since(5).unwrap(), 5, "premise: recorded");
+        assert!(m.mount_nonces().unwrap().0.is_some(), "premise: a nonce");
+        m.reenroll_as(3, 4).unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (None, None));
+        assert_eq!(
+            m.file_tokens_since(1).unwrap(),
+            1,
+            "the new id's first incarnation is the first with file tokens"
+        );
+    }
+
+    /// The nonce chain: noted before the write, confirmed by the adoption or
+    /// the extension, and a grant whose write was not noted is refused.
+    #[test]
+    fn a_grant_is_confirmed_only_for_the_write_that_was_noted() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        assert!(m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").is_err());
+        m.note_mount_write("n1").unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (None, Some("n1".into())));
+        assert!(m.adopt_mount(1, 1024, 1024 + RESERVE, "other").is_err());
+        m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (Some("n1".into()), None));
+        // An extension notes its write too, and confirms it.
+        m.set_ino_extender(std::sync::Arc::new(
+            move |cur: u64,
+                  _wanted: u64,
+                  will_write: &(dyn Fn(&str) -> Result<(), MetaError> + Sync)| {
+                will_write("n2")?;
+                Ok(cur + RESERVE)
+            },
+        ));
+        m.extend_through_registry(1024 + RESERVE, 1024 + RESERVE + 1)
+            .unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), None));
+    }
+
+    /// M1: what a mount cannot safely run again is named: unshipped rows.
+    #[test]
+    fn unshipped_work_is_named_and_a_clean_directory_has_none() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        assert_eq!(m.unshipped_work().unwrap(), None);
+        m.create(ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        let work = m.unshipped_work().unwrap().expect("a journal row");
+        assert!(work.contains("journal rows"), "{work}");
+    }
+
+    /// SHOULD (range-boundary race): creators that all pass the room check
+    /// before any of them draws a block do not fail when the range has room
+    /// for fewer blocks than there are creators: each re-checks under the
+    /// writer lock and asks the registry again. Red before: the last ones
+    /// failed with `InoReserveExhausted`.
+    #[test]
+    fn creators_racing_for_the_last_block_all_succeed() {
+        use crate::MetaStore;
+        for _ in 0..20 {
+            let m = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+            m.set_node_prefix(3).unwrap();
+            // Parents first (their own block), then a range of one block.
+            let parents: Vec<_> = (0..8)
+                .map(|i| {
+                    m.mkdir(ROOT_INO, &format!("d{i}"), 0o755, 0, 0)
+                        .unwrap()
+                        .ino
+                })
+                .collect();
+            let next = m.local_next_ino().unwrap().div_ceil(INO_BLOCK_SIZE) * INO_BLOCK_SIZE;
+            adopt(&m, 1, next, next + INO_BLOCK_SIZE).unwrap();
+            // Only one more block at a time: every creator crosses a top.
+            m.set_ino_extender(ext(move |cur, _| Ok(cur + INO_BLOCK_SIZE)));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(parents.len()));
+            let handles: Vec<_> = parents
+                .into_iter()
+                .map(|p| {
+                    let (m, b) = (m.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        b.wait();
+                        m.create(p, "f", 0o644, 0, 0).map(|a| a.ino)
+                    })
+                })
+                .collect();
+            let mut inos = BTreeSet::new();
+            for h in handles {
+                let ino = h.join().unwrap().expect("a create at a range boundary");
+                assert!(inos.insert(ino), "ino {ino} handed out twice");
+            }
+            assert_eq!(inos.len(), 8, "premise: every creator created");
+        }
     }
 }

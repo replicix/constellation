@@ -3,27 +3,12 @@
 //! before anything is minted (Q-INCARNATION-REUSE, ADR-93).
 
 use anyhow::{Context, Result};
-use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
-use constellation_store_s3::mount::{adopt_mount, blocking_extender, MountGrant, MountParams};
+use constellation_authority::mount::adopt_in_registry;
+use constellation_meta::{Meta, INO_PREFIX_SHIFT, INO_RESERVE};
+use constellation_store_s3::mount::{blocking_extender, Backend, MountGrant};
 use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
 use std::sync::Arc;
-
-/// The numbers `meta`'s state directory brings to the registry.
-fn params(meta: &Meta) -> Result<MountParams> {
-    Ok(MountParams {
-        local_incarnation: meta
-            .local_incarnation()
-            .context("reading the state directory's incarnation")?,
-        local_next_ino: meta
-            .local_next_ino()
-            .context("reading the state directory's ino counter")?,
-        inc_limit: INC_LIMIT,
-        ino_align: INO_BLOCK_SIZE,
-        ino_reserve: INO_RESERVE,
-        ino_space: 1u64 << INO_PREFIX_SHIFT,
-    })
-}
 
 /// What a mount runs under.
 #[derive(Debug, Clone, Copy)]
@@ -37,20 +22,54 @@ pub(crate) struct Adopted {
 
 /// Adopt this mount's incarnation and ino range for `node_id`, in the
 /// registry first and in `meta` second. A node id with no incarnations or
-/// inos left re-enrolls under a new one ([`reenroll`]).
+/// inos left re-enrolls under a new one ([`reenroll`]). `backend` says what
+/// the bucket's store can arbitrate: only the engine's local file backend may
+/// lack conditional updates.
+///
+/// A state directory behind the registry's record that holds unshipped work
+/// is refused ([`StoreError::RestoredWithWork`]), and nothing is written.
 pub(crate) async fn adopt(
     store: Arc<dyn ObjectStore>,
     meta: &Meta,
     node_id: u64,
     read_only_member: bool,
+    backend: Backend,
     handle: &tokio::runtime::Handle,
 ) -> Result<Adopted> {
     finish_retirement(store.clone(), meta).await?;
     let mut node_id = node_id;
     let mut reenrolled = false;
     let grant = loop {
-        match adopt_mount(store.clone(), node_id, &params(meta)?).await {
-            Ok(grant) => break grant,
+        match adopt_in_registry(store.clone(), meta, node_id, backend).await {
+            // Near the end of the id's incarnations or inos, with nothing
+            // unshipped: leave now, while the directory can. At the limit
+            // itself a directory holding unshipped work could not.
+            Ok(grant)
+                if grant.near_limit
+                    && !reenrolled
+                    && meta
+                        .unshipped_work()
+                        .context("looking for unshipped work")?
+                        .is_none() =>
+            {
+                tracing::warn!(node_id, "this node id is near the end of its incarnations or inos; enrolling under a new one while nothing is unshipped");
+                node_id = reenroll(store.clone(), meta, node_id, read_only_member)
+                    .await
+                    .context("re-enrolling a node id near its limit")?;
+                reenrolled = true;
+            }
+            Ok(grant) => {
+                if grant.near_limit {
+                    tracing::warn!(
+                        node_id,
+                        incarnation = grant.incarnation,
+                        "this node id is near the end of its incarnations or inos and the \
+                         directory holds unshipped work: let it ship (stay mounted until the \
+                         journal is empty), then restart: the next mount enrolls a new id"
+                    );
+                }
+                break grant;
+            }
             Err(
                 e
                 @ (StoreError::IncarnationExhausted { .. } | StoreError::InoSpaceExhausted { .. }),
@@ -64,7 +83,7 @@ pub(crate) async fn adopt(
             Err(e) => return Err(e).context("adopting the mount record"),
         }
     };
-    install(meta, store, node_id, grant, handle)?;
+    install_extender(meta, store, node_id, backend, &grant, handle);
     Ok(Adopted {
         node_id,
         incarnation: grant.incarnation,
@@ -72,36 +91,38 @@ pub(crate) async fn adopt(
     })
 }
 
-fn install(
+/// How the running mount gets more inos: through the registry's record, for
+/// this incarnation only.
+fn install_extender(
     meta: &Meta,
     store: Arc<dyn ObjectStore>,
     node_id: u64,
-    grant: MountGrant,
+    backend: Backend,
+    grant: &MountGrant,
     handle: &tokio::runtime::Handle,
-) -> Result<()> {
-    if grant.state_behind {
-        tracing::error!(
-            node_id,
-            incarnation = grant.incarnation,
-            "this state directory is older than the registry's record of the node: it was \
-             restored from a copy, or a mount died between the registry and the directory; \
-             mounting above everything the registry has seen"
-        );
-    }
-    meta.adopt_mount(grant.incarnation, grant.ino_lo, grant.ino_hi)
-        .context("adopting the mount into the state directory")?;
+) {
     let extender = blocking_extender(
         store,
         node_id,
+        backend,
         grant.incarnation,
         INO_RESERVE,
         1u64 << INO_PREFIX_SHIFT,
         handle.clone(),
     );
-    meta.set_ino_extender(Arc::new(move |hi, wanted| {
-        extender(hi, wanted).map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
-    }));
-    Ok(())
+    meta.set_ino_extender(
+        Arc::new(
+            move |hi: u64,
+                  wanted: u64,
+                  will_write: &(dyn Fn(&str) -> Result<(), constellation_meta::MetaError>
+                        + Sync)| {
+                extender(hi, wanted, &|nonce: &str| {
+                    will_write(nonce).map_err(|e| StoreError::LocalState(e.to_string()))
+                })
+                .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
+            },
+        ),
+    );
 }
 
 /// Replace `old`, which has no incarnations or inos left, by a new node id.
@@ -157,6 +178,9 @@ pub(crate) async fn finish_retirement(store: Arc<dyn ObjectStore>, meta: &Meta) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use constellation_authority::mount::mount_params;
+    use constellation_meta::INO_BLOCK_SIZE;
+    use constellation_store_s3::mount::{adopt_mount, LocalNonces, MountHooks, MountParams};
     use constellation_store_s3::{claim_node_id, get_node, publish_ro};
     use object_store::memory::InMemory;
 
@@ -169,13 +193,31 @@ mod tests {
         meta.kv_set("node_id", &id.to_string()).unwrap();
         meta.set_node_prefix(id).unwrap();
         if incarnation > 0 {
+            // As if `incarnation - 1` mounts came before: a registry grant at
+            // that height, adopted the way a mount does.
             let p = MountParams {
                 local_incarnation: incarnation - 1,
-                ..params(&meta).unwrap()
+                ..mount_params(&meta, Backend::Conditional).unwrap()
             };
-            let g = adopt_mount(store.clone(), id, &p).await.unwrap();
+            let will_write = |n: &str| {
+                meta.note_mount_write(n)
+                    .map_err(|e| StoreError::LocalState(e.to_string()))
+            };
+            let g = adopt_mount(
+                store.clone(),
+                id,
+                &p,
+                &MountHooks {
+                    known: LocalNonces::default(),
+                    restored: &|| Ok(()),
+                    will_write: &will_write,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(g.incarnation, incarnation);
-            meta.adopt_mount(g.incarnation, g.ino_lo, g.ino_hi).unwrap();
+            meta.adopt_mount(g.incarnation, g.ino_lo, g.ino_hi, &g.nonce)
+                .unwrap();
         }
         (meta, id)
     }
@@ -187,11 +229,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_at_the_incarnation_limit_re_enrolls_under_a_new_id() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let (meta, id) = enrolled_at(&store, INC_LIMIT).await;
+        let (meta, id) = enrolled_at(&store, constellation_meta::INC_LIMIT).await;
         let handle = tokio::runtime::Handle::current();
-        let adopted = adopt(store.clone(), &meta, id, false, &handle)
-            .await
-            .unwrap();
+        let adopted = adopt(
+            store.clone(),
+            &meta,
+            id,
+            false,
+            Backend::Conditional,
+            &handle,
+        )
+        .await
+        .unwrap();
         assert!(adopted.reenrolled);
         assert_ne!(adopted.node_id, id);
         assert_eq!(adopted.incarnation, 1);
@@ -219,12 +268,20 @@ mod tests {
     async fn re_enrolling_refuses_a_directory_with_unshipped_work() {
         use constellation_meta::MetaStore;
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let (meta, id) = enrolled_at(&store, INC_LIMIT).await;
+        let (meta, id) = enrolled_at(&store, constellation_meta::INC_LIMIT).await;
         meta.create(constellation_fs_core::types::ROOT_INO, "f", 0o644, 0, 0)
             .unwrap();
         assert!(meta.unmarked_journal_len().unwrap() > 0, "premise");
         let handle = tokio::runtime::Handle::current();
-        let err = adopt(store.clone(), &meta, id, false, &handle).await;
+        let err = adopt(
+            store.clone(),
+            &meta,
+            id,
+            false,
+            Backend::Conditional,
+            &handle,
+        )
+        .await;
         assert!(err.is_err());
         assert!(!get_node(store.clone(), id).await.unwrap().unwrap().retired);
         assert!(get_node(store.clone(), id + 1).await.unwrap().is_none());
@@ -238,9 +295,16 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (meta, id) = enrolled_at(&store, 3).await;
         let handle = tokio::runtime::Handle::current();
-        let adopted = adopt(store.clone(), &meta, id, false, &handle)
-            .await
-            .unwrap();
+        let adopted = adopt(
+            store.clone(),
+            &meta,
+            id,
+            false,
+            Backend::Conditional,
+            &handle,
+        )
+        .await
+        .unwrap();
         assert!(!adopted.reenrolled);
         assert_eq!((adopted.node_id, adopted.incarnation), (id, 4));
         let hi = meta.ino_reserved_hi().unwrap().unwrap();
@@ -260,5 +324,47 @@ mod tests {
         .unwrap();
         assert!(m.ino_reserved_hi().unwrap().unwrap() > hi);
         assert!((grown & ((1 << INO_PREFIX_SHIFT) - 1)) >= hi - INO_RESERVE);
+    }
+
+    /// SHOULD (proactive re-enrolment): a node id in the last stretch of its
+    /// incarnations with nothing unshipped moves to a new id at this mount,
+    /// not at the limit; with unshipped work it keeps mounting (and warns), so
+    /// the directory can ship before the limit forces the move.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_near_its_limit_leaves_while_it_has_nothing_unshipped() {
+        use constellation_meta::MetaStore;
+        let near = constellation_meta::INC_LIMIT - constellation_meta::INC_LIMIT / 16;
+        let handle = tokio::runtime::Handle::current();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (meta, id) = enrolled_at(&store, near).await;
+        let adopted = adopt(
+            store.clone(),
+            &meta,
+            id,
+            false,
+            Backend::Conditional,
+            &handle,
+        )
+        .await
+        .unwrap();
+        assert!(adopted.reenrolled, "clean and near the limit");
+        assert_ne!(adopted.node_id, id);
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (meta, id) = enrolled_at(&store, near).await;
+        meta.create(constellation_fs_core::types::ROOT_INO, "f", 0o644, 0, 0)
+            .unwrap();
+        let adopted = adopt(
+            store.clone(),
+            &meta,
+            id,
+            false,
+            Backend::Conditional,
+            &handle,
+        )
+        .await
+        .unwrap();
+        assert!(!adopted.reenrolled, "unshipped work keeps the id");
+        assert_eq!((adopted.node_id, adopted.incarnation), (id, near + 1));
     }
 }

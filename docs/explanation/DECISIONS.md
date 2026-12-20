@@ -10528,15 +10528,73 @@ repeated its inos:
   mount's incarnation with a flag bit in `Rid::incarnation` and the full 64-bit
   counter in `seq`, so they neither wrap inside a mount nor meet across mounts
   (they keep their own `recent` bucket, one per mount).
-- The mount logs, at error level, that its directory is older than the
-  registry's record. Mounting is safe either way; the message is for the
-  operator.
+- **Every write of the record carries a nonce** the state directory stores
+  (synced) before the write is sent and keeps after it (`Meta::note_mount_write`,
+  confirmed by `adopt_mount` or an extension). A record whose nonce the
+  directory neither wrote nor began to write is a later writer's: the
+  directory was restored from a copy, or another process mounted the node id
+  since. The directory's own crash between the PUT and its local write
+  leaves the record's nonce as *pending*, so it is not taken for a restore.
+  A directory with no nonce and no incarnation (new or wiped) is not behind.
+- **A directory behind the record that holds unshipped work is refused**
+  (`StoreError::RestoredWithWork`, before anything is written): unshipped
+  journal rows, queued replays, speculative effects or pending uploads
+  (`Meta::unshipped_work`), because the lost process may have executed them
+  (H7). The operator's way out is the salvage procedure in the how-to (a fresh
+  state directory). The alternative, quarantining those rows into conflict
+  copies, was not built: a journal row names inos, parents and before-images
+  of the lost tree, and turning it into a conflict copy needs a new record
+  kind and its own oracle; refusing is the same safety at no new mechanism.
+- **A directory behind the record without such work mounts, at a fresh holder
+  epoch**: the node seals the epoch of the lease that still names it
+  (`Meta::backup_seal`, before the registry is written), so its claim is a
+  takeover at the next epoch (the path a sealed own epoch already takes) and no
+  position `(epoch, jseq)` the lost process shipped or handed to a backup is
+  minted again for other records. This holds for a **detected** restore only:
+  an ordinary restart still re-adopts its own lease at its epoch (plan 37 §8's
+  successor on the same state dir depends on it), see "Not built, and open".
+- The mount logs, at error level, when it mounts a directory that is behind.
+- **The record needs a store that enforces `If-Match`.** A backend that returns
+  `NotImplemented` for a conditional update fails the mount, except the
+  engine's local file backend (`Backend::LocalFile`, explicit), which records
+  unconditionally; and the mount probes at start that the store refuses an
+  update over a version that is not the object's
+  (`probe_conditional_update`), failing closed otherwise. A reply that never
+  came (5xx, timeout) is resolved by reading the record back: ours is adopted,
+  anything else fails the mount and costs at most an incarnation.
+- **Range boundaries.** The room for a block is checked again under the writer
+  lock (`Meta::write_tx_with_ino_room`) and `allocate_ino` asks again for what
+  the counter now needs, a bounded number of times, so an operation never fails
+  because a writer that went first took the last block. A node id within the
+  last sixteenth of its incarnations or ino space with nothing unshipped
+  re-enrolls at that mount; with unshipped work it warns and keeps mounting,
+  so the directory can ship before the limit.
+- **40-bit counters.** The per-incarnation op id and grant id counters assert
+  (release builds too) that they do not carry into the incarnation's bits; the
+  incarnation itself is bounded at mount (`INC_LIMIT`, inclusive) by the
+  registry and by `Meta::adopt_mount`, so the `debug_assert`s on it are defence
+  in depth.
+- **Audits.** System rids (`SYSTEM_RID_FLAG | incarnation`) publish no floor,
+  before and after (`forward_floor` publishes for the node's own incarnation
+  only), so their `completed` rows were never prunable and still are not: the
+  per-mount key adds no row. Pack and object names are content addresses
+  (blake3 of the body, `Create`-only), inbox batch numbers come from a LIST plus
+  create-if-absent, and the dirty-sequence counter is local ordering only, so no
+  name in the bucket derives from a counter a restored directory repeats.
+  `reclaim_ino_counter` only raises `next_ino` for inos under the node's own
+  prefix that were handed out below the range's start. A re-enrolled
+  directory forgets everything keyed by the old id's incarnations that is not
+  also keyed by node id (`file_tokens_since`, the record nonces); the lock table
+  and requester floors are in memory or keyed by node id. Re-enrolment
+  tombstones the old id with `leave_node`, without the leave driver's checks
+  (a lease still naming the old id lapses by its TTL as for any dead holder).
 
 **Rejected**:
 
-- *Refuse a mount whose directory is behind the registry* (option B): the same
-  safety, a manual step after every restore, and a salvage path for the old
-  journal. It buys defense only against counters not yet found.
+- *Refuse every mount whose directory is behind the registry* (option B whole):
+  the same safety, a manual step after every restore, and a salvage path for the
+  old journal. Taken only for a directory that holds unshipped work; one without
+  mounts above everything the registry saw.
 - *A wide random mount nonce in every id* (option C): about 3,000 lines for
   no more coverage; it leaves inos and the journal untouched.
 - *Recover from detected rollback only*: a copy taken after the lost process
@@ -10553,12 +10611,19 @@ repeated its inos:
   which for an acknowledged stranded op is before the replay, so a legitimate
   queued replay has exactly that shape. Fencing it would lose an acknowledged
   write, which ADR-88's rule ("a journal replay of an executed or acknowledged
-  row is never fenced", oracle O7) forbids. What remains: a directory restored
-  from a copy older than the completion retention whose journal still queues a
-  replay the lost process executed and pruned runs it again. A sound fix needs
-  a durable witness that a replay executed that outlives the `completed` row,
-  or a restore-time quarantine of the copy's queue into conflict copies: a
-  separate decision.
+  row is never fenced", oracle O7) forbids.
+- **A copy taken within the current incarnation (the record's last write is the
+  copy's own nonce) is not recognised as a copy.** This is the usual backup of
+  a node that has been up since its last mount, restored after a failure: no
+  mount or range extension of the lost process followed the copy, so the record
+  shows nothing newer. The new mount is still granted a fresh incarnation and
+  range (H1-H6 closed), but H7 (a queued replay the lost process executed after
+  the copy and whose `completed` row was pruned) and the holder-epoch position
+  reuse (the restart re-adopts its own lease epoch) are not covered for it. The
+  safe options, with their costs, are written up in the plan's triage
+  (mount-time log witness: the log's own-node segments past the copy's journal;
+  a node-identity lease; a fresh holder epoch at every mount; restore only by
+  fresh state directory); none is decided.
 - **Two live processes of one node id, and a process resumed from a VM memory
   snapshot.** Neither mounts, so nothing at mount covers them. A node-identity
   lease (the mount record renewed by CAS, a renewal that fails aborts the

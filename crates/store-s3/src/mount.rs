@@ -19,6 +19,16 @@
 //! processes of one node id, and a process resumed from a memory snapshot:
 //! neither mounts (an identity lease would cover them, ADR-93).
 //!
+//! Every write of the record carries a nonce the state directory persists
+//! **before** the PUT and keeps after it ([`LocalNonces`]). A directory whose
+//! last nonce is not the record's was left behind by a later writer: a restore
+//! (or a second live process), which the caller may refuse
+//! ([`MountHooks::restored`]) before anything is written. A directory that
+//! died between the PUT and its own write holds the record's nonce as
+//! *pending*, so its own crash is not mistaken for a restore. What no nonce
+//! can show is a copy taken after the record's last write, with the process
+//! that ran after it gone: the residual of ADR-93.
+//!
 //! TODO(option D, ADR-93): a node-identity lease on this record, renewed by
 //! compare-and-swap, fenced before any mint, and a mount that waits a lease
 //! term. It closes the two-live-copies and memory-snapshot cases, and is the
@@ -48,6 +58,40 @@ pub struct MountRecord {
     pub updated_unix: i64,
 }
 
+/// The nonces of the record writes a state directory made, as it holds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalNonces {
+    /// The nonce of the last record write the directory saw land.
+    pub confirmed: Option<String>,
+    /// The nonce of the last write it began: persisted before the PUT, so a
+    /// PUT that landed and was not confirmed (a crash) is still recognised.
+    pub pending: Option<String>,
+}
+
+impl LocalNonces {
+    fn owns(&self, nonce: &str) -> bool {
+        self.confirmed.as_deref() == Some(nonce) || self.pending.as_deref() == Some(nonce)
+    }
+}
+
+/// The hook that records a registry write before it is sent
+/// ([`MountHooks::will_write`]).
+pub type WillWrite<'a> = &'a (dyn Fn(&str) -> Result<(), StoreError> + Sync);
+
+/// What a mount's state directory does for the registry.
+pub struct MountHooks<'a> {
+    /// The directory's nonces, read before anything is written.
+    pub known: LocalNonces,
+    /// Called, before any write, when the record is not one this directory
+    /// wrote (it was restored from a copy, or another process mounted the
+    /// node id since): the caller refuses by returning an error, and nothing
+    /// is written.
+    pub restored: &'a (dyn Fn() -> Result<(), StoreError> + Sync),
+    /// Called with the nonce of the write about to be sent, which the
+    /// directory must have on stable storage before this returns.
+    pub will_write: &'a (dyn Fn(&str) -> Result<(), StoreError> + Sync),
+}
+
 /// What a mount brings to [`adopt_mount`]: its state directory's half, and
 /// the numeric bounds of the embedding (the caller's, so that this crate
 /// does not duplicate the meta crate's constants).
@@ -65,20 +109,35 @@ pub struct MountParams {
     pub ino_reserve: u64,
     /// Exclusive top of a node's ino counter (`1 << 40`).
     pub ino_space: u64,
+    /// What the store can arbitrate.
+    pub backend: Backend,
 }
 
 /// What a mount may mint under: an incarnation, and inos in `[ino_lo, ino_hi)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountGrant {
     pub incarnation: u32,
     pub ino_lo: u64,
     pub ino_hi: u64,
-    /// The registry's incarnation was above the state directory's: this
-    /// directory is older than a process that ran under this node id (a
-    /// restored copy, or a mount that died between the registry's write and
-    /// its own). The grant is safe either way; the caller says so.
+    /// The record's last write is not one this directory made or began: it
+    /// is older than a process that ran under this node id (a restored copy,
+    /// or a second process of the node id). The caller's
+    /// [`MountHooks::restored`] has judged it before the grant.
     pub state_behind: bool,
+    /// The nonce the record now carries: the directory adopts it with the
+    /// grant.
+    pub nonce: String,
+    /// The grant is within [`NEAR_LIMIT_DIVISOR`]'s share of the end of the
+    /// incarnations or of the ino space: a node with nothing unshipped
+    /// re-enrolls now, while it can, rather than at the limit, where a
+    /// directory holding unshipped work could not.
+    pub near_limit: bool,
 }
+
+/// A grant is "near the limit" in the last `1 / NEAR_LIMIT_DIVISOR` of the
+/// incarnations or of the ino space (about 6 %: a quarter million mounts of
+/// a node id, at the incarnation limit's width).
+pub const NEAR_LIMIT_DIVISOR: u64 = 16;
 
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
@@ -105,11 +164,24 @@ async fn read_record(
     )
 }
 
+/// How a mount's registry writes are made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// A store that must enforce conditional updates (`If-Match`): S3 and
+    /// compatible. A write that cannot be made conditional fails the mount.
+    Conditional,
+    /// The engine's local file backend: one machine, no conditional update,
+    /// and no lease either. Records are written unconditionally; two
+    /// processes of one node id on it are not arbitrated (ADR-93).
+    LocalFile,
+}
+
 /// One conditional write of `next` over `expected` (`None`: create).
 /// `Ok(true)`: the record now holds `next` (a lost reply included).
 async fn write_record(
     store: &dyn ObjectStore,
     node: u64,
+    backend: Backend,
     expected: Option<UpdateVersion>,
     next: &MountRecord,
 ) -> Result<bool, StoreError> {
@@ -130,14 +202,67 @@ async fn write_record(
     {
         Ok(replicix_objcas::cas::CasPut::Won(_)) => Ok(true),
         Ok(replicix_objcas::cas::CasPut::Lost | replicix_objcas::cas::CasPut::Missing) => Ok(false),
-        // A backend with no conditional update (the engine's local file
-        // backend: one machine, and no lease either) cannot arbitrate between
-        // two processes of a node id. The record is still the high-water mark
-        // of every mount that went through it, so a restored state directory
-        // is covered; the two-live-copies case is the open one (ADR-93).
-        Err(object_store::Error::NotImplemented { .. }) if expected_update => {
+        Err(object_store::Error::NotImplemented { .. })
+            if expected_update && backend == Backend::LocalFile =>
+        {
             object_store::ObjectStoreExt::put(store, &mount_key(node), body.into()).await?;
             Ok(true)
+        }
+        Err(object_store::Error::NotImplemented { .. }) => {
+            Err(StoreError::NoConditionalUpdate { node })
+        }
+        // A reply that never came (a 5xx, a timeout): the write may have
+        // landed. If the record is ours it is our write, and if it is not,
+        // either ours never landed or another mount replaced it; the mount
+        // fails either way and starts over from a fresh read, which burns
+        // at most one incarnation.
+        Err(e) => match read_record(store, node).await {
+            Ok(Some((now, _))) if now == *next => Ok(true),
+            _ => Err(e.into()),
+        },
+    }
+}
+
+/// Whether `store` enforces `If-Match`: a conditional update over a version
+/// that is not the object's must be refused. A store that accepts it
+/// arbitrates nothing, and a mount record on it protects nothing, so the
+/// mount fails closed. Leaves nothing behind.
+///
+/// # Errors
+/// [`StoreError::NoConditionalUpdate`] when the update is accepted (or the
+/// store has no conditional update).
+pub async fn probe_conditional_update(
+    store: &dyn ObjectStore,
+    node: u64,
+) -> Result<(), StoreError> {
+    let key = object_store::path::Path::from(format!(
+        "mounts/probe-{node:016x}-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    let first: bytes::Bytes = b"{}".to_vec().into();
+    let second: bytes::Bytes = b"{\"probe\":true}".to_vec().into();
+    object_store::ObjectStoreExt::put(store, &key, first.into()).await?;
+    let bogus = UpdateVersion {
+        e_tag: Some("\"no-such-version\"".to_string()),
+        version: None,
+    };
+    let outcome = replicix_objcas::cas::put_conditional(
+        store,
+        &key,
+        second,
+        PutMode::Update(bogus),
+        replicix_objcas::cas::Verify::Caller,
+    )
+    .await;
+    // Best effort: a probe object left behind is harmless (never read).
+    if let Err(e) = object_store::ObjectStoreExt::delete(store, &key).await {
+        tracing::warn!(error = %e, "removing the conditional-update probe object failed");
+    }
+    match outcome {
+        Ok(replicix_objcas::cas::CasPut::Lost | replicix_objcas::cas::CasPut::Missing) => Ok(()),
+        Ok(replicix_objcas::cas::CasPut::Won(_))
+        | Err(object_store::Error::NotImplemented { .. }) => {
+            Err(StoreError::NoConditionalUpdate { node })
         }
         Err(e) => Err(e.into()),
     }
@@ -154,23 +279,47 @@ fn align_up(n: u64, align: u64) -> Option<u64> {
 /// it is returned. Retries a lost race (another adopter of the same node id)
 /// from a fresh read.
 ///
+/// A record whose nonce this directory neither wrote nor began to write
+/// ([`MountHooks::known`]) is a directory left behind: `hooks.restored` is
+/// asked before anything is written, and may refuse.
+///
 /// # Errors
 /// [`StoreError::IncarnationExhausted`] when the new incarnation would pass
 /// `inc_limit`: nothing is written and nothing may be minted; the node
 /// re-enrolls under a new id. [`StoreError::InoSpaceExhausted`] likewise for
-/// the ino space. [`StoreError::CasConflict`] when the record kept moving
-/// past the retry budget.
+/// the ino space. [`StoreError::NoConditionalUpdate`] when the store does not
+/// enforce `If-Match` (and is not the local file backend).
+/// [`StoreError::CasConflict`] when the record kept moving past the retry
+/// budget. Whatever `hooks` return.
 pub async fn adopt_mount(
     store: Arc<dyn ObjectStore>,
     node: u64,
     p: &MountParams,
+    hooks: &MountHooks<'_>,
 ) -> Result<MountGrant, StoreError> {
+    if p.backend == Backend::Conditional {
+        probe_conditional_update(store.as_ref(), node).await?;
+    }
+    let nonce = uuid::Uuid::new_v4().to_string();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let current = read_record(store.as_ref(), node).await?;
         let (rec_inc, rec_hwm, expected) = match &current {
             Some((r, v)) => (r.incarnation, r.ino_hwm, Some(v.clone())),
             None => (0, 0, None),
         };
+        // A record this directory never saw is a later writer's; a record
+        // that is gone, when the directory remembers one, is a registry
+        // that is not the one it belonged to.
+        let state_behind = match &current {
+            // A directory with no nonce at all and no incarnation is a new
+            // or wiped one: it holds nothing a restore could repeat.
+            Some(_) if hooks.known == LocalNonces::default() && p.local_incarnation == 0 => false,
+            Some((r, _)) => !hooks.known.owns(&r.nonce),
+            None => hooks.known.confirmed.is_some(),
+        };
+        if state_behind {
+            (hooks.restored)()?;
+        }
         let incarnation = rec_inc
             .max(p.local_incarnation)
             .checked_add(1)
@@ -185,15 +334,21 @@ pub async fn adopt_mount(
         let next = MountRecord {
             incarnation,
             ino_hwm: ino_hi,
-            nonce: uuid::Uuid::new_v4().to_string(),
+            nonce: nonce.clone(),
             updated_unix: now_unix(),
         };
-        if write_record(store.as_ref(), node, expected, &next).await? {
+        (hooks.will_write)(&nonce)?;
+        if write_record(store.as_ref(), node, p.backend, expected, &next).await? {
+            let near_limit = u64::from(incarnation)
+                > u64::from(p.inc_limit) - u64::from(p.inc_limit) / NEAR_LIMIT_DIVISOR
+                || ino_hi > p.ino_space - p.ino_space / NEAR_LIMIT_DIVISOR;
             return Ok(MountGrant {
                 incarnation,
                 ino_lo,
                 ino_hi,
-                state_behind: rec_inc > p.local_incarnation,
+                state_behind,
+                nonce,
+                near_limit,
             });
         }
     }
@@ -208,19 +363,26 @@ pub async fn adopt_mount(
 /// extension, whose reply was lost) is adopted as it is: a range recorded and
 /// not used is harmless.
 ///
+/// `will_write` gets the nonce of the write about to be sent and must have it
+/// on stable storage before it returns (see [`MountHooks::will_write`]).
+///
 /// # Errors
 /// [`StoreError::MountSuperseded`] when the record's incarnation is not
 /// `incarnation`: another process mounted this node id, and this one must
 /// not draw more inos.
+#[allow(clippy::too_many_arguments)] // one request: the mount, the range, the bounds, the hook
 pub async fn extend_ino_reserve(
     store: Arc<dyn ObjectStore>,
     node: u64,
+    backend: Backend,
     incarnation: u32,
     current_hi: u64,
     wanted_hi: u64,
     ino_reserve: u64,
     ino_space: u64,
+    will_write: &(dyn Fn(&str) -> Result<(), StoreError> + Sync),
 ) -> Result<u64, StoreError> {
+    let nonce = uuid::Uuid::new_v4().to_string();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let Some((rec, version)) = read_record(store.as_ref(), node).await? else {
             return Err(StoreError::MountSuperseded { node });
@@ -240,10 +402,11 @@ pub async fn extend_ino_reserve(
         let next = MountRecord {
             incarnation,
             ino_hwm: new_hi,
-            nonce: uuid::Uuid::new_v4().to_string(),
+            nonce: nonce.clone(),
             updated_unix: now_unix(),
         };
-        if write_record(store.as_ref(), node, Some(version), &next).await? {
+        will_write(&nonce)?;
+        if write_record(store.as_ref(), node, backend, Some(version), &next).await? {
             return Ok(new_hi);
         }
     }
@@ -256,12 +419,13 @@ pub async fn extend_ino_reserve(
 pub fn blocking_extender(
     store: Arc<dyn ObjectStore>,
     node: u64,
+    backend: Backend,
     incarnation: u32,
     ino_reserve: u64,
     ino_space: u64,
     handle: tokio::runtime::Handle,
-) -> impl Fn(u64, u64) -> Result<u64, StoreError> + Send + Sync + 'static {
-    move |current_hi, wanted_hi| {
+) -> impl Fn(u64, u64, WillWrite<'_>) -> Result<u64, StoreError> + Send + Sync + 'static {
+    move |current_hi, wanted_hi, will_write| {
         let (store, handle) = (store.clone(), handle.clone());
         std::thread::scope(|scope| {
             scope
@@ -269,11 +433,13 @@ pub fn blocking_extender(
                     handle.block_on(extend_ino_reserve(
                         store,
                         node,
+                        backend,
                         incarnation,
                         current_hi,
                         wanted_hi,
                         ino_reserve,
                         ino_space,
+                        will_write,
                     ))
                 })
                 .join()
@@ -305,7 +471,61 @@ mod tests {
             ino_align: ALIGN,
             ino_reserve: RESERVE,
             ino_space: SPACE,
+            backend: Backend::Conditional,
         }
+    }
+
+    /// `adopt_mount` for a directory that stands at `p.local_incarnation`: it
+    /// holds the record's nonce when its counter is at or above the record's
+    /// (it wrote the record last), and none otherwise (a copy left behind).
+    async fn adopt_mount(
+        store: Arc<dyn ObjectStore>,
+        node: u64,
+        p: &MountParams,
+    ) -> Result<MountGrant, StoreError> {
+        let rec = read_record(store.as_ref(), node).await?.map(|(r, _)| r);
+        let known = match rec {
+            Some(r) if p.local_incarnation >= r.incarnation => LocalNonces {
+                confirmed: Some(r.nonce),
+                pending: None,
+            },
+            _ => LocalNonces::default(),
+        };
+        super::adopt_mount(
+            store,
+            node,
+            p,
+            &MountHooks {
+                known,
+                restored: &|| Ok(()),
+                will_write: &|_| Ok(()),
+            },
+        )
+        .await
+    }
+
+    /// The extension, with the hook that records nothing.
+    async fn extend_ino_reserve(
+        store: Arc<dyn ObjectStore>,
+        node: u64,
+        incarnation: u32,
+        current_hi: u64,
+        wanted_hi: u64,
+        ino_reserve: u64,
+        ino_space: u64,
+    ) -> Result<u64, StoreError> {
+        super::extend_ino_reserve(
+            store,
+            node,
+            Backend::Conditional,
+            incarnation,
+            current_hi,
+            wanted_hi,
+            ino_reserve,
+            ino_space,
+            &|_| Ok(()),
+        )
+        .await
     }
 
     fn mem() -> Arc<dyn ObjectStore> {
@@ -371,22 +591,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn ObjectStore> =
             Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
-        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
-        let b = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let p = MountParams {
+            backend: Backend::LocalFile,
+            ..params(0, 1)
+        };
+        let a = adopt_mount(store.clone(), 1, &p).await.unwrap();
+        let b = adopt_mount(store.clone(), 1, &p).await.unwrap();
         assert!(b.incarnation > a.incarnation);
         assert!(b.ino_lo >= a.ino_hi);
-        let hi = extend_ino_reserve(
-            store,
+        let hi = super::extend_ino_reserve(
+            store.clone(),
             1,
+            Backend::LocalFile,
             b.incarnation,
             b.ino_hi,
             b.ino_hi + 1,
             RESERVE,
             SPACE,
+            &|_| Ok(()),
         )
         .await
         .unwrap();
         assert!(hi > b.ino_hi);
+        // Anywhere else the same store is refused: no plain-PUT fallback.
+        let err = adopt_mount(store, 1, &params(b.incarnation, b.ino_lo)).await;
+        assert!(
+            matches!(err, Err(StoreError::NoConditionalUpdate { node: 1 })),
+            "{err:?}"
+        );
     }
 
     /// A request larger than the usual range is met whole.
@@ -408,7 +640,7 @@ mod tests {
         let faulty = FaultyStore::new();
         faulty.script(
             OpKind::Put,
-            "mounts/",
+            "mounts/0",
             Calls::Nth(2),
             Fault::AppliedThen(412),
         );
@@ -513,7 +745,7 @@ mod tests {
         let faulty = FaultyStore::new();
         faulty.script(
             OpKind::Put,
-            "mounts/",
+            "mounts/0",
             Calls::Nth(2),
             Fault::AppliedThen(412),
         );
@@ -527,5 +759,207 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again, hi, "a range already recorded is taken, not doubled");
+    }
+
+    /// What a state directory holds, as the registry protocol sees it.
+    struct Dir {
+        nonces: std::sync::Mutex<LocalNonces>,
+        refused: std::sync::atomic::AtomicBool,
+        judged: std::sync::atomic::AtomicU32,
+    }
+
+    impl Dir {
+        fn new(confirmed: Option<&str>, pending: Option<&str>) -> Self {
+            Dir {
+                nonces: std::sync::Mutex::new(LocalNonces {
+                    confirmed: confirmed.map(str::to_string),
+                    pending: pending.map(str::to_string),
+                }),
+                refused: std::sync::atomic::AtomicBool::new(false),
+                judged: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+
+        fn refusing(self) -> Self {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self
+        }
+
+        async fn adopt(
+            &self,
+            store: &Arc<dyn ObjectStore>,
+            local_incarnation: u32,
+        ) -> Result<MountGrant, StoreError> {
+            let known = self.nonces.lock().unwrap().clone();
+            let grant = super::adopt_mount(
+                store.clone(),
+                1,
+                &params(local_incarnation, 1),
+                &MountHooks {
+                    known,
+                    restored: &|| {
+                        self.judged
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if self.refused.load(std::sync::atomic::Ordering::SeqCst) {
+                            Err(StoreError::RestoredWithWork {
+                                node: 1,
+                                work: "test".into(),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    will_write: &|n| {
+                        self.nonces.lock().unwrap().pending = Some(n.to_string());
+                        Ok(())
+                    },
+                },
+            )
+            .await?;
+            let mut n = self.nonces.lock().unwrap();
+            n.confirmed = Some(grant.nonce.clone());
+            n.pending = None;
+            Ok(grant)
+        }
+    }
+
+    async fn record(store: &Arc<dyn ObjectStore>) -> MountRecord {
+        read_record(store.as_ref(), 1).await.unwrap().unwrap().0
+    }
+
+    /// M1: a copy of a directory taken after one mount, put back after the
+    /// record moved on, is judged before anything is written; a refusal
+    /// leaves the record alone. A directory that wrote the record last is not
+    /// judged at all.
+    #[tokio::test]
+    async fn a_directory_behind_the_record_is_judged_before_any_write() {
+        let store = mem();
+        let live = Dir::new(None, None);
+        live.adopt(&store, 0).await.unwrap();
+        let copy = Dir::new(live.nonces.lock().unwrap().confirmed.as_deref(), None);
+        live.adopt(&store, 1).await.unwrap();
+        live.adopt(&store, 2).await.unwrap();
+        assert_eq!(live.judged.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let before = record(&store).await;
+        assert_eq!(before.incarnation, 3);
+        let copy = copy.refusing();
+        let err = copy.adopt(&store, 1).await;
+        assert!(
+            matches!(err, Err(StoreError::RestoredWithWork { node: 1, .. })),
+            "{err:?}"
+        );
+        assert_eq!(copy.judged.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            record(&store).await,
+            before,
+            "a refused mount writes nothing"
+        );
+        assert_eq!(
+            copy.nonces.lock().unwrap().pending,
+            None,
+            "nor does it record a write it never made"
+        );
+    }
+
+    /// M1: the mount's own crash between the PUT and its local write is not a
+    /// restore: the directory holds the record's nonce as pending.
+    #[tokio::test]
+    async fn a_mount_that_died_after_its_put_is_not_taken_for_a_restore() {
+        let store = mem();
+        let dir = Dir::new(None, None);
+        let a = dir.adopt(&store, 0).await.unwrap();
+        // The next mount's PUT lands and the process dies before it confirms:
+        // the directory still holds the older nonce, and the new one pending.
+        let landed = dir.adopt(&store, 1).await.unwrap();
+        let crashed = Dir::new(Some(&a.nonce), Some(&landed.nonce)).refusing();
+        let again = crashed.adopt(&store, 1).await.unwrap();
+        assert!(
+            !again.state_behind,
+            "its own pending write is not a restore"
+        );
+        assert_eq!(crashed.judged.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(again.incarnation, landed.incarnation + 1);
+        // The same directory without the pending nonce is a restore.
+        let copy = Dir::new(Some(&a.nonce), None).refusing();
+        assert!(copy.adopt(&store, 1).await.is_err());
+    }
+
+    /// M1: an extension made after the copy was taken (same incarnation) moves
+    /// the record's nonce too, so the copy is behind.
+    #[tokio::test]
+    async fn a_copy_taken_before_an_extension_is_behind() {
+        let store = mem();
+        let live = Dir::new(None, None);
+        let a = live.adopt(&store, 0).await.unwrap();
+        let copy = Dir::new(Some(&a.nonce), None);
+        extend_ino_reserve(store.clone(), 1, a.incarnation, a.ino_hi, 0, RESERVE, SPACE)
+            .await
+            .unwrap();
+        let b = copy.adopt(&store, 1).await.unwrap();
+        assert!(b.state_behind);
+        assert_eq!(b.incarnation, 2);
+    }
+
+    /// M1: what no nonce can show: a copy taken after the record's last write,
+    /// whose process went on to mint under the same incarnation, looks current.
+    /// Pinned so the residual is a decision, not an accident (ADR-93).
+    #[tokio::test]
+    async fn a_copy_taken_after_the_last_record_write_is_not_detectable() {
+        let store = mem();
+        let live = Dir::new(None, None);
+        let a = live.adopt(&store, 0).await.unwrap();
+        let copy = Dir::new(Some(&a.nonce), None);
+        let b = copy.adopt(&store, 1).await.unwrap();
+        assert!(!b.state_behind, "the record is the copy's own last write");
+    }
+
+    /// A reply that never came (5xx, timeout) after the write landed is
+    /// our write: adopted, the incarnation not bumped again.
+    #[tokio::test]
+    async fn a_put_answered_5xx_or_timeout_after_it_landed_is_adopted() {
+        for fault in [Fault::AppliedThen(500), Fault::AppliedThenTimeout] {
+            let faulty = FaultyStore::new();
+            faulty.script(OpKind::Put, "mounts/0", Calls::Nth(1), fault);
+            let store: Arc<dyn ObjectStore> = faulty;
+            let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+            assert_eq!(a.incarnation, 1, "{fault:?}");
+            assert_eq!(record(&store).await.incarnation, 1, "{fault:?}");
+        }
+    }
+
+    /// A reply that never came and a write that did not land (or was replaced
+    /// before the read-back): the mount fails, and a fresh mount goes above
+    /// whatever is there.
+    #[tokio::test]
+    async fn a_put_that_failed_or_was_overwritten_burns_at_most_a_value() {
+        let faulty = FaultyStore::new();
+        faulty.script(OpKind::Put, "mounts/0", Calls::Nth(1), Fault::Status(500));
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let err = adopt_mount(store.clone(), 1, &params(0, 1)).await;
+        assert!(err.is_err(), "{err:?}");
+        // Another mount replaced the record behind the first one's lost reply.
+        let rival = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let after = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        assert!(after.incarnation > rival.incarnation);
+        assert!(after.ino_lo >= rival.ino_hi);
+    }
+
+    /// SHOULD: a store that accepts `If-Match` and ignores it arbitrates
+    /// nothing: the mount fails closed rather than record on it.
+    #[tokio::test]
+    async fn a_store_that_ignores_if_match_is_refused() {
+        let faulty = FaultyStore::new();
+        faulty.script(OpKind::Put, "mounts/", Calls::Every, Fault::IgnoreCondition);
+        let store: Arc<dyn ObjectStore> = faulty;
+        let err = adopt_mount(store.clone(), 1, &params(0, 1)).await;
+        assert!(
+            matches!(err, Err(StoreError::NoConditionalUpdate { node: 1 })),
+            "{err:?}"
+        );
+        assert!(
+            read_record(store.as_ref(), 1).await.unwrap().is_none(),
+            "nothing was recorded"
+        );
     }
 }

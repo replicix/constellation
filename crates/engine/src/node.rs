@@ -704,6 +704,13 @@ impl Engine {
             &meta,
             node_id,
             read_only_member,
+            // Only the local file backend lacks conditional updates; S3 and
+            // anything else must enforce them or the mount fails closed.
+            if backend_info.s3.is_none() {
+                constellation_store_s3::mount::Backend::LocalFile
+            } else {
+                constellation_store_s3::mount::Backend::Conditional
+            },
             &rt,
         ))?;
         let node_id = adopted.node_id;
