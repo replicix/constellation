@@ -144,42 +144,93 @@ fn align_up(n: u64, align: u64) -> Option<u64> {
 /// the ino space. [`StoreError::CasConflict`] when the record kept moving
 /// past the retry budget.
 pub async fn adopt_mount(
-    _store: Arc<dyn ObjectStore>,
-    _node: u64,
+    store: Arc<dyn ObjectStore>,
+    node: u64,
     p: &MountParams,
 ) -> Result<MountGrant, StoreError> {
-    // Skeleton of the tests' commit: the state directory's counters alone,
-    // as `Meta::bump_incarnation` was.
-    Ok(MountGrant {
-        incarnation: p.local_incarnation + 1,
-        ino_lo: p.local_next_ino,
-        ino_hi: p.ino_space,
-        state_behind: false,
-    })
+    for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
+        let current = read_record(store.as_ref(), node).await?;
+        let (rec_inc, rec_hwm, expected) = match &current {
+            Some((r, v)) => (r.incarnation, r.ino_hwm, Some(v.clone())),
+            None => (0, 0, None),
+        };
+        let incarnation = rec_inc
+            .max(p.local_incarnation)
+            .checked_add(1)
+            .filter(|i| *i <= p.inc_limit)
+            .ok_or(StoreError::IncarnationExhausted { node })?;
+        let ino_lo = align_up(rec_hwm.max(p.local_next_ino), p.ino_align)
+            .ok_or(StoreError::InoSpaceExhausted { node })?;
+        let ino_hi = ino_lo
+            .checked_add(p.ino_reserve)
+            .filter(|hi| *hi <= p.ino_space)
+            .ok_or(StoreError::InoSpaceExhausted { node })?;
+        let next = MountRecord {
+            incarnation,
+            ino_hwm: ino_hi,
+            nonce: uuid::Uuid::new_v4().to_string(),
+            updated_unix: now_unix(),
+        };
+        if write_record(store.as_ref(), node, expected, &next).await? {
+            return Ok(MountGrant {
+                incarnation,
+                ino_lo,
+                ino_hi,
+                state_behind: rec_inc > p.local_incarnation,
+            });
+        }
+    }
+    Err(StoreError::CasConflict)
 }
 
 /// Reserve more inos for the mount running under `incarnation`, whose range
 /// ends at `current_hi`: `ino_reserve` of them, or up to `wanted_hi` if that
 /// is more (a clone of a large tree draws many blocks at once). Returns the
 /// new top.
-/// A record already above `current_hi` (our own earlier extension, whose
-/// reply was lost) is adopted as it is: a range recorded and not used is
-/// harmless.
+/// A record already above `current_hi` and at `wanted_hi` (our own earlier
+/// extension, whose reply was lost) is adopted as it is: a range recorded and
+/// not used is harmless.
 ///
 /// # Errors
 /// [`StoreError::MountSuperseded`] when the record's incarnation is not
 /// `incarnation`: another process mounted this node id, and this one must
 /// not draw more inos.
 pub async fn extend_ino_reserve(
-    _store: Arc<dyn ObjectStore>,
-    _node: u64,
-    _incarnation: u32,
+    store: Arc<dyn ObjectStore>,
+    node: u64,
+    incarnation: u32,
     current_hi: u64,
-    _wanted_hi: u64,
-    _ino_reserve: u64,
-    _ino_space: u64,
+    wanted_hi: u64,
+    ino_reserve: u64,
+    ino_space: u64,
 ) -> Result<u64, StoreError> {
-    Ok(current_hi)
+    for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
+        let Some((rec, version)) = read_record(store.as_ref(), node).await? else {
+            return Err(StoreError::MountSuperseded { node });
+        };
+        if rec.incarnation != incarnation || rec.ino_hwm < current_hi {
+            return Err(StoreError::MountSuperseded { node });
+        }
+        if rec.ino_hwm > current_hi && rec.ino_hwm >= wanted_hi {
+            return Ok(rec.ino_hwm);
+        }
+        let new_hi = rec
+            .ino_hwm
+            .checked_add(ino_reserve)
+            .map(|hi| hi.max(wanted_hi))
+            .filter(|hi| *hi <= ino_space)
+            .ok_or(StoreError::InoSpaceExhausted { node })?;
+        let next = MountRecord {
+            incarnation,
+            ino_hwm: new_hi,
+            nonce: uuid::Uuid::new_v4().to_string(),
+            updated_unix: now_unix(),
+        };
+        if write_record(store.as_ref(), node, Some(version), &next).await? {
+            return Ok(new_hi);
+        }
+    }
+    Err(StoreError::CasConflict)
 }
 
 /// The ino extension of a running mount ([`extend_ino_reserve`]) as a plain
