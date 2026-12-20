@@ -854,8 +854,11 @@ delegations over the one log instead, below.)
 
 Every mutation carries a request id `Rid { node, incarnation, seq }`,
 assigned once per FUSE operation and kept across every retry, redirect,
-replay and path (P2P, inbox, lease). The incarnation is bumped at every
-mount. Executing an op appends `Completed { rid }` in the same
+replay and path (P2P, inbox, lease). The incarnation is set at every
+mount, above every incarnation any earlier process of the node id used: the
+registry's mount record (`mounts/<node>.json`, conditional PUT) holds it, so a
+state directory restored from an older copy cannot repeat one
+([ADR-93](DECISIONS.md#adr-93-a-mounts-incarnation-and-ino-range-come-from-the-registry-q-incarnation-reuse)). Executing an op appends `Completed { rid }` in the same
 transaction; a definitive refusal appends `Refused { rid, errno }`. Every
 replica folds these into `completed`, and a sequencer answers a rid it
 already executed from there (or from an in-memory map of recent

@@ -10,6 +10,7 @@ Goal-oriented directions for a specific task or problem.
 - [Use a custom S3 endpoint](operations/use-custom-s3-endpoint.md) — floci / Localstack-style daemon on another host, create bucket, mount
 - [Run a shared cache workload](operations/shared-cache-workload.md) — node-local staging and atomic Publish
 - [Diagnose lease thrash](operations/diagnose-lease-thrash.md) — forwarding counters, handoff logs, placement
+- [Restore a node's state directory](operations/restore-a-state-directory.md) — what a restored copy keeps and loses, and what never to do (two live copies, memory snapshots)
 - [Enable remote support](operations/enable-remote-support.md) — arm a node for a support session, choose `ro`/`rw`, end it
 
 ## Development

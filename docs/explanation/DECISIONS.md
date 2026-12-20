@@ -10461,3 +10461,135 @@ See: `crates/vfs/src/events.rs` (`FrontendEvents::launder`),
 `writeback_quarantine`), `crates/meta/src/locks.rs` (`mark_launder`,
 `end_held`, `kq_*`), `crates/authority/src/core/locks.rs` (`on_lock_flushed`),
 `crates/frontend-fuse/src/notify.rs` (`launder_outcome`).
+
+## ADR-93: A mount's incarnation and ino range come from the registry (Q-INCARNATION-REUSE)
+
+**Status**: decided by the maintainer in December 2026. Option A (a registry
+mount record) with W (the width fixes); the replay fence R of the same
+spec was not built (see "Not built"). Amends the incarnation rule of plan 30
+§M2 and the incarnation sentence of ADR-88.
+
+**Context**: the incarnation (the second field of every `Rid`, and the seed
+of op ids, delegate rounds and lock grant ids) was the state directory's own
+counter, bumped once per mount (`Meta::bump_incarnation`). Everything keyed
+on the rid relied on "the pair (incarnation, seq) never repeats", which holds
+only while the directory never goes backwards. A directory put back to an
+older copy (a backup, a volume snapshot, a PV that failed over to a lagging
+replica; the process that ran after the copy was taken is gone with what it
+minted) repeated the incarnations of that lost process, and the ino counter
+repeated its inos:
+
+- H1/H2: a new write with a rid the lost process had used was answered with
+  the old outcome (`completed`, `recent`, the inbox drain all dedup by rid
+  alone): an acknowledged write that never ran, or one that ran twice.
+- H3: the lost process's requester floors killed the new process's rids.
+- H4/H5: op ids, delegate rounds, lock grant ids and "older incarnation"
+  tests read the lost process's values as current.
+- H6: the per-directory ino cursors and the node counter handed out inos the
+  lost process had used. A durable create of an ino a replica holds is skipped
+  as the same record applied again (`replay.rs`), so the second file silently
+  does not exist there.
+- H8/H9: narrower limits inside one directory. System rids wrapped their
+  counter (`& u32::MAX`) after 2^32 ops in one mount; op ids keep 22 bits of
+  the incarnation, grant ids saturated at 2^24 (a `debug_assert` guarded it).
+
+**Decision**:
+
+- **A mount record** `mounts/<node>.json` per node id holds the latest
+  incarnation and `ino_hwm`, the counter below which that id may have handed
+  out inos. A mount reads it and replaces it by a conditional PUT (create, or
+  `If-Match`) with `incarnation = max(record, local) + 1` and a range
+  `[lo, lo + INO_RESERVE)` where `lo` is the larger of `ino_hwm` and the local
+  counter, rounded up to the ino block size. The PUT lands before anything is
+  minted under the new values; a lost reply is recognised by the record's
+  nonce (`Verify::Body`), a lost race re-reads. A conditional PUT is
+  linearizable, so each mount sees every earlier mount's record: its
+  incarnation is above every one any earlier process of the node id minted
+  under, and its range is disjoint from every range any of them drew from,
+  whatever the state directory holds. A crash between the PUT and the local
+  write burns an incarnation and a range, never repeats one.
+- The state directory adopts the grant in one synced transaction
+  (`Meta::adopt_mount`): the incarnation, the ino counter at `lo`, the range's
+  top, and **no per-directory cursors** (the copy's cursors point into blocks
+  the lost process used). It refuses a grant that is not above the directory's
+  own. A block draw never crosses the top (`InoReserveExhausted`); a running
+  mount extends the range through the same record (`INO_RESERVE` inos each
+  time, more for a tree clone that draws many blocks at once), ahead of the
+  draw that would cross it. An extension fails, and the create with it, when
+  the record shows another process mounted the node id.
+- **W.** An incarnation is refused at `INC_LIMIT` (2^22 - 1, the width an op
+  id keeps); the grant-seed saturation and the masks are gone, so nothing
+  saturates below the limit. A mount that cannot be granted an incarnation
+  or an ino range re-enrolls under a new node id automatically: the old id is
+  tombstoned (`leave_node`), the directory moves to a freshly claimed id, and
+  its counters restart. The mount refuses instead (nothing changes) while the
+  directory holds work under the old id (an unshipped journal row, a queued
+  replay, a pending upload), which a mount cannot flush. System rids carry the
+  mount's incarnation with a flag bit in `Rid::incarnation` and the full 64-bit
+  counter in `seq`, so they neither wrap inside a mount nor meet across mounts
+  (they keep their own `recent` bucket, one per mount).
+- The mount logs, at error level, that its directory is older than the
+  registry's record. Mounting is safe either way; the message is for the
+  operator.
+
+**Rejected**:
+
+- *Refuse a mount whose directory is behind the registry* (option B): the same
+  safety, a manual step after every restore, and a salvage path for the old
+  journal. It buys defense only against counters not yet found.
+- *A wide random mount nonce in every id* (option C): about 3,000 lines for
+  no more coverage; it leaves inos and the journal untouched.
+- *Recover from detected rollback only*: a copy taken after the lost process
+  persisted its counter and before it minted is undetectable; the registry
+  record needs no detection.
+
+**Not built, and open** (listed for the operator and in the plan's triage):
+
+- **R, a floor fence on journal replays (H7), is not built.** The spec's R
+  fenced a queued replay of an earlier incarnation whose rid is at or below
+  the logged floor and has no `completed` row. That cannot tell an op the lost
+  process executed (row pruned after the retention) from an acknowledged op
+  that never ran: the requester decides (floors) a rid when it answers it,
+  which for an acknowledged stranded op is before the replay, so a legitimate
+  queued replay has exactly that shape. Fencing it would lose an acknowledged
+  write, which ADR-88's rule ("a journal replay of an executed or acknowledged
+  row is never fenced", oracle O7) forbids. What remains: a directory restored
+  from a copy older than the completion retention whose journal still queues a
+  replay the lost process executed and pruned runs it again. A sound fix needs
+  a durable witness that a replay executed that outlives the `completed` row,
+  or a restore-time quarantine of the copy's queue into conflict copies: a
+  separate decision.
+- **Two live processes of one node id, and a process resumed from a VM memory
+  snapshot.** Neither mounts, so nothing at mount covers them. A node-identity
+  lease (the mount record renewed by CAS, a renewal that fails aborts the
+  process, a new mount waits a lease term before minting) would; it has an
+  availability cost (a mount wait, and writes pause when S3 is unreachable for
+  longer than the term) and is deferred with the doubtfence admission fence
+  that needs the same mechanism. Until then: never run two copies of a state
+  directory, and do not resume a node from a memory snapshot (see the
+  operator note on restoring a state directory).
+- A mount record deleted by hand is read as a first mount: the incarnation
+  then follows the directory alone. The registry is the authority; the bucket
+  must not be edited.
+
+**Consequences**: a mount reads and writes one more S3 object (a GET and a
+conditional PUT, one round trip each; a mount already needs S3 for the
+registry). Ino locality restarts per mount: each directory's first child after
+a mount draws a fresh block, bounded as before. One node id spends about 2^20
+inos of its 2^40 space per mount, so about a million mounts and extensions
+before it re-enrolls. A node that wipes its state directory and re-mounts
+under the same id (the sim does; the daemon claims a new id) now gets a
+higher incarnation than before, not 1.
+
+**Verification**: `crates/store-s3/src/mount.rs` (T1: restored directory,
+lost reply, concurrent adopters, limits, extension), `crates/meta/src/store/mount.rs`
+(T2: restored directory, cursors dropped, reservation bound, extension; T4's
+premise), `crates/engine/src/mount_adopt.rs` and `forward.rs` (T6: re-enrol at
+the limit, system-rid counter), the sim labels `restore-old-state-dir` and
+`restore-old-state-dir-b` (node 2 restarts over an older copy of its state
+directory; the existing `inode_numbers_unique` oracle and the acknowledged-write
+oracles judge it). Mutation rows in TESTING.md.
+
+See: `crates/store-s3/src/mount.rs`, `crates/meta/src/store/mount.rs`,
+`crates/engine/src/mount_adopt.rs`, `crates/engine/src/forward.rs`
+(`next_system_rid`), `crates/meta/src/rid.rs` (`INC_LIMIT`).
