@@ -3632,6 +3632,99 @@ mod tests {
         assert_closed_by_goodbye(closed, "handoff");
     }
 
+    /// A strict read (`--cto strict`) of a replica that never reaches what
+    /// it is owed, blocked in its wait while `end` runs on the engine: how
+    /// the read ended and how long it took. The wait span is far longer
+    /// than the bound the callers assert, so only the node's abort flag
+    /// ends it early.
+    fn strict_wait_ended_by(
+        end: fn(&Engine),
+    ) -> (Result<bool, constellation_types::Code>, Duration) {
+        use constellation_meta::{Position, ReadKey};
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let mut cfg = config(&rt, &backend, root.path().join("state"));
+        cfg.cto_strict = true;
+        let engine = Engine::start(cfg, HostServices::native(), offline()).expect("Engine::start");
+        let caps = FrontendCaps::linux_fuse(engine.locks_cluster());
+        let view = engine
+            .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+            .unwrap();
+        let caller = Caller::root();
+        let cx = |kind| OpCtx::new(kind, &caller);
+        let (file, _opened) = Blocking::run(|r| {
+            view.create(
+                &cx(OpKind::Create),
+                ROOT_INO,
+                Name::new("f"),
+                0o644,
+                OpenFlags::WRITE,
+                OpenOwner::NONE,
+                r,
+            )
+        })
+        .unwrap();
+        let ino = file.attr.ino;
+        let polled = std::time::Instant::now();
+        while !engine.lease().reads_locally() {
+            assert!(
+                polled.elapsed() < Duration::from_secs(60),
+                "this node never became the sequencer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A position the replica never applies: every strict wait runs to
+        // the span unless something ends it.
+        engine.meta().session().raise_observed(Position {
+            seq: 1 << 40,
+            ..Position::ZERO
+        });
+        engine.meta().session().set_budget_ms(50);
+        engine.meta().set_strict_wait_span(Duration::from_secs(120));
+        let started = std::time::Instant::now();
+        let got = std::thread::scope(|scope| {
+            let read = scope.spawn(|| view.strict_read(ino, false, None, &[ReadKey::Ino(ino)]));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!read.is_finished(), "the read did not wait");
+            end(&engine);
+            read.join().unwrap()
+        });
+        let took = started.elapsed();
+        drop(view);
+        drop(engine);
+        rt.shutdown_timeout(Duration::from_secs(5));
+        (got, took)
+    }
+
+    /// The handoff stop ends a strict wait in flight with `EIO` at once:
+    /// the replica takes no new log from there (the abort flag, set after
+    /// the peers' connections are closed).
+    #[test]
+    fn a_local_handoff_stop_ends_a_strict_wait() {
+        let (got, took) = strict_wait_ended_by(|engine| {
+            engine.stop_for_local_handoff().expect("the handoff stop");
+        });
+        assert_eq!(got, Err(constellation_types::Code::Io));
+        assert!(took < Duration::from_secs(60), "ended after {took:?}");
+    }
+
+    /// The drain's answered `Control::Shutdown` ends a strict wait in
+    /// flight with `EIO` at once: the core applies nothing more.
+    #[test]
+    fn a_shutdown_drain_ends_a_strict_wait() {
+        let (got, took) = strict_wait_ended_by(|engine| {
+            engine.shutdown().expect("the drain");
+        });
+        assert_eq!(got, Err(constellation_types::Code::Io));
+        assert!(took < Duration::from_secs(60), "ended after {took:?}");
+    }
+
     /// Plan 37 §8 (37-k5a): `stop_for_local_handoff` drains nothing, and a
     /// successor on the same state dir picks everything up. A write-back
     /// writer leaves chunks it cannot upload (the bucket's chunk prefix is
