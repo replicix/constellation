@@ -8149,33 +8149,52 @@ delay beside the lease path, and its second deadline asks once more.
   the probes sent since the last answer a probe adopted), and a re-entry never
   probes sooner than the delay after the last one. A probe younger than a
   forward timeout stands in for the next.
-- While a root is reached the tick asks it alone, every `forward_backoff_ms`
-  (amended 2026-12-20, Q-SETTLE-ASK-CAP): the root is the epoch's carrier, the
-  held-by node (generation 0) or the cached holder, the first one reached
-  (`settle_root`), except a node that answered the tick `NotHolder { 0 }`
-  within a forward timeout (a stale cached holder; it is the rotation's again
-  after that). The tick neither rotates to a peer nor grows `ask_k` then, and
-  the delay is a backoff however long the settle has gone on, so a root that
-  answers for only a short window (the oracle's floor is about 230 ms) meets an
-  ask within a backoff of it (`sticky-s4-merge+unsettled` lr seed 716: the
-  delay had grown to about 400 ms and the ask went to a peer). The cost is
-  about 22 more messages per 3 s settle window, one per backoff. The answer's
-  meaning is unchanged: a tick answer other than an outcome is only heard, so
-  the client never decides or executes from it while the holder may still
-  commit. With no root reached the rotation below and the growing delay are as
-  before, and nothing is ever sent to a node out of reach.
+- While a root is reached the tick asks it alone, a forward backoff apart
+  (amended 2026-12-20, Q-SETTLE-ASK-CAP): the root is the first reached of
+  the epoch's carrier, the held-by node (generation 0) and the cached holder
+  (`settle_root`). The tick neither rotates to a peer nor grows `ask_k` then
+  (it is reset to 0 at each such ask), the delay is a backoff however long the
+  settle has gone on, less a spread by rid of a quarter at most, so settles
+  that entered together do not ask in step, and the final ask goes to the root
+  too. A root that answers for only a short window (the oracle's floor is
+  about 230 ms) meets an ask within about a backoff of it, but for a tick
+  armed at a grown delay while no root was reached (it is not re-armed when a
+  root becomes reachable: up to a forward timeout) and a probe in flight to
+  the root (up to a forward timeout; a probe in flight to another node is
+  dropped for the root's ask, its late answer unadopted). Seed 716 of
+  `sticky-s4-merge+unsettled` at lr: the delay had grown to about 400 ms and
+  the ask went to a peer.
+  - A node a probe's `NotHolder { h }` named, when reachable, is asked next
+    instead of the root (`ask_hint`), so a stale root is not asked alone.
+  - A node that answered a settle's routed-0 ask `NotHolder { 0 }` (a probe's,
+    or the settle's own forward's, not a delegate's miss) is not the root for
+    a forward timeout (`not_root`, one entry per node) while another candidate
+    is reached, so a stale cached or held-by node does not hold the tick. The
+    carrier is never denied (a takeover answers it so, mid-way). When all the
+    candidates are denied the rotation below runs; a held settle, which has no
+    rotation, asks the denied candidate when it is the only one reached.
+  - Cost: about 22 more asks (probes, not counting replies) per 3 s window
+    for each settle, and per node one ask per settling op per backoff, spread
+    by rid within a quarter of a backoff but not capped; a held settle that
+    runs to `settle_cap` asks the root for its whole length. The answer's
+    meaning is unchanged: a tick answer other than an outcome is only heard,
+    so the client never decides or executes from it while the holder may
+    still commit. With no root reached the rotation below and the growing
+    delay are as before, and nothing is sent to a node out of reach.
 - The rotation is the carrier, the cached holder, then the roster's peers, each
   filtered by `reaches` at the time and asked once before any again. No node is
-  excluded for an earlier `NotHolder { 0 }` (a node mid-takeover answers it and
-  is the root a second later) and none is written off as dead (a healed
+  excluded from the rotation for an earlier `NotHolder { 0 }` (a node
+  mid-takeover answers it and is the root a second later; as the root it is
+  denied for a forward timeout unless it is the carrier, see above) and none is written off as dead (a healed
   partition is the case).
 - The tick does not probe peers where the settle is ADR-77's (`hold_applies`:
   that hold keeps its own retry rule and final ask, and a peer's `Busy` must not
   refresh its `undecided_at`); it asks such a settle on the lease path the root
   only, routed 0, by the same probe (in-flight guard, cadence, phase, retry
   timer and attempts as above): the root is the epoch's carrier, the held-by
-  node (generation 0) or the cached holder, the first one reached (a root a
-  takeover demoted is asked only when the carrier is out of reach), and none is
+  node (generation 0) or the cached holder, the first one reached and not denied
+  (a root a takeover demoted is asked when the carrier is out of reach, and
+  while the carrier is reached it is the root), and none is
   asked while no root is reached (the holder of the touched generation, and a
   node that only answered undecided, are not asked in its place); with no root
   reached the tick's delay still grows, and with one reached it is a backoff,
@@ -8199,8 +8218,8 @@ delay beside the lease path, and its second deadline asks once more.
 defaults, 3.5 s in the sim), or up to `settle_cap` when the last ask is
 answered `Held`. A root that stays `Busy` ends the settle there. An isolated
 requester sends nothing (every send checks `reaches`). Messages: at most one
-probe per delay, about 60 per settle at the defaults (about 22 more per 3 s
-window while a root is reached: a backoff apart, not a growing delay).
+probe per delay, about 60 per settle at the defaults (about 22 more asks per 3 s
+window and settle while a root is reached: a backoff apart, not a growing delay).
 
 **Consequences**: a settle that can reach a sequencer is answered by it, or
 asks it again at the end, before the application hears `EIO`; the lease path
@@ -8217,7 +8236,8 @@ and its acquisition run as before (no extra lease reads or acquire jobs).
   inbox settles on the lease path are still not probed.
 - *A sequencer reachable for less than the tick's delay*: the tick can miss
   it (since Q-SETTLE-ASK-CAP the delay is one backoff while a root is reached,
-  so only a root reached for less than that); the final ask only asks the
+  so only a root reached for less than that, or just after a tick armed at a
+  grown delay); the final ask asks the root when one is reached, else the
   rotation's next node. Seed 2052 of
   `locks-unlinked-delegated-blips+unsettled` (strict) is one: the lease path
   could answer for 190 ms, and the settle ended with an unsettled EIO. The base

@@ -1026,3 +1026,41 @@ fn inbask_i_held_a_returning_root_resets_the_delay_to_a_backoff() {
         "the delay stayed grown: {seen:?}"
     );
 }
+
+/// Review S5: a held settle whose first candidate (held-by) answers
+/// `NotHolder { 0 }` asks the other reached one (the cached holder) until the
+/// denial ends, not the first at a flat backoff.
+#[test]
+fn inbask_i_held_a_denied_candidate_gives_way_to_another_reached_one() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    s.h.core.cfg.ack_s3 = true;
+    s.h.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    s.h.core.clients.get_mut(&s.rid).expect("op").held_by = Some((3, 0));
+    s.h.core.lease.cached_holder = Some(1);
+    s.h.core
+        .clients
+        .get_mut(&s.rid)
+        .expect("op")
+        .not_root
+        .clear();
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    let fwd_ms = s.h.core.cfg.forward_timeout_ms;
+    let mut seen: Vec<(u64, NodeId)> = Vec::new();
+    for t in 0..(fwd_ms / 10) {
+        let out = fire_due(&mut s.h);
+        for (to, req) in settle_asks(&out) {
+            seen.push((t * 10, to));
+            let outcome = if to == 3 {
+                MutateOutcome::NotHolder { holder: 0 }
+            } else {
+                MutateOutcome::Busy
+            };
+            answer(&mut s.h, to, req, outcome);
+        }
+        s.h.advance(10);
+    }
+    assert_eq!(seen.first().map(|a| a.1), Some(3), "{seen:?}");
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen.iter().skip(1).all(|(_, to)| *to == 1), "{seen:?}");
+}

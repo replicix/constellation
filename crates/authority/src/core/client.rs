@@ -255,10 +255,12 @@ pub(crate) struct ClientOp {
     /// ADR-78: the node a tick probe's `NotHolder { h }` named, or that
     /// answered it `Held`: the next ask goes there first (when reachable).
     pub ask_hint: Option<NodeId>,
-    /// ADR-78: a node that answered the tick `NotHolder { 0 }` (not the root
-    /// now: a stale cached holder, or a node mid-takeover) and when. The tick
-    /// does not take it for the root for a forward timeout.
-    pub not_root: Option<(NodeId, WaitMs)>,
+    /// ADR-78: the nodes that answered the settle's routed-0 ask
+    /// `NotHolder { 0 }` (a stale cached or held-by node, not the root now)
+    /// and when. The tick does not take one for the root for a forward
+    /// timeout, unless it is the only one reached (a held settle's) or the
+    /// epoch's carrier (never denied: a takeover answers it so).
+    pub not_root: Vec<(NodeId, WaitMs)>,
     /// ADR-78: the settle-ask tick of a settle waiting on the lease path.
     pub ask_timer: Option<crate::ids::TimerId>,
     /// ADR-78: when the tick last probed a node (a re-entry never probes
@@ -1333,7 +1335,7 @@ impl Core {
                 probe_settle: false,
                 probe_tick: false,
                 ask_hint: None,
-                not_root: None,
+                not_root: Vec::new(),
                 ask_timer: None,
                 last_settle_ask: None,
                 settle_asked: Vec::new(),
@@ -2973,6 +2975,12 @@ impl Core {
                         ..
                     }
             ) {
+                // A probe is routed 0: a `NotHolder { 0 }` to it says `from` is
+                // not the root now (`not_root`); any other answer lifts that.
+                c.not_root.retain(|(n, _)| *n != from);
+                if matches!(outcome, MutateOutcome::NotHolder { .. }) {
+                    c.not_root.push((from, now.wait));
+                }
                 // ADR-79, ADR-83: a takeover gate's or a releasing root's
                 // `Held` is heard as a `Busy` is (no adoption, no hint: the
                 // rotation moves on), but its outwait holds the second
@@ -3004,15 +3012,10 @@ impl Core {
                         | MutateOutcome::Abandoned
                 )
             {
-                if c.not_root.is_some_and(|(n, _)| n == from) {
-                    c.not_root = None;
-                }
+                c.not_root.retain(|(n, _)| *n != from);
                 match outcome {
                     MutateOutcome::NotHolder { holder } if holder != self.cfg.node_id => {
                         c.ask_hint = Some(holder);
-                        if holder == 0 {
-                            c.not_root = Some((from, now.wait));
-                        }
                     }
                     MutateOutcome::Held { .. } => c.ask_hint = Some(from),
                     _ => {}
@@ -3676,9 +3679,15 @@ impl Core {
                 if holder != 0 && !names_delegate {
                     self.lease.name_holder(holder, self.clk.honour);
                 }
-                if holder == 0 {
-                    if let Some(c) = self.clients.get_mut(&rid) {
-                        c.not_root = Some((from, now.wait));
+                // (Only a settle's routed-0 ask says anything about whether
+                // `from` is the root: not a delegate's miss.)
+                if holder == 0
+                    && gen == 0
+                    && !replica.delegation_table().iter().any(|e| e.node == from)
+                {
+                    if let Some(c) = self.clients.get_mut(&rid).filter(|c| c.settle) {
+                        c.not_root.retain(|(n, _)| *n != from);
+                        c.not_root.push((from, now.wait));
                     }
                 }
                 // M12 round 2: this node's table names `from` the owner of
@@ -8706,9 +8715,15 @@ impl Core {
         {
             return;
         }
-        let due = c.last_settle_ask.map_or(now.wait, |at| {
-            at.plus(self.settle_ask_delay(c.ask_k)).max(now.wait)
-        });
+        let mut delay = self.settle_ask_delay(c.ask_k);
+        if c.ask_k == 0 {
+            // The root's cadence (`settle_root`): a quarter at most is taken
+            // off, by rid, so settles that entered together do not ask in step.
+            delay -= rid.seq % (delay / 4 + 1);
+        }
+        let due = c
+            .last_settle_ask
+            .map_or(now.wait, |at| at.plus(delay).max(now.wait));
         let timer = self.set_timer_wait(due, Timer::SettleAsk(rid), out);
         if let Some(c) = self.clients.get_mut(&rid) {
             c.ask_timer = Some(timer);
@@ -8773,33 +8788,42 @@ impl Core {
         self.arm_settle_ask(now, rid, out);
     }
 
-    /// ADR-78: the root the tick asks, when one is reached: the epoch's
-    /// carrier (the current root, as the rotation puts it first), else the
-    /// node the op was last held by at generation 0, else the cached holder:
-    /// the first one reached. `rotating` (the tick has a rotation to fall back
-    /// on, which a held settle's does not): but for a node that answered
-    /// `NotHolder { 0 }` within a forward timeout. While there is one the tick asks it alone,
-    /// every forward backoff (Q-SETTLE-ASK-CAP: a rotation over peers with a
-    /// growing delay missed the short window in which the root answered,
-    /// sim seed 716).
+    /// ADR-78: the root the tick asks, when one is reached: the first reached
+    /// of the epoch's carrier (the current root), the node the op was last
+    /// held by at generation 0 and the cached holder. While there is one the
+    /// tick asks it alone, every forward backoff (Q-SETTLE-ASK-CAP: a rotation
+    /// over peers with a growing delay missed the short window in which the
+    /// root answered, sim seed 716). A node that answered the settle's ask
+    /// `NotHolder { 0 }` within a forward timeout (`not_root`; never the
+    /// carrier) comes after the others; when it is the only one reached it is
+    /// the root for a held settle (`rotating` false: it has no rotation to
+    /// fall back on) and none for the rotation's tick.
     fn settle_root(&mut self, now: Now, rid: Rid, rotating: bool) -> Option<NodeId> {
         let me = self.cfg.node_id;
         let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
         let c = self.clients.get(&rid)?;
+        let carrier = self.pr.carried.map(|c| c.node);
         let held = c.held_by.filter(|(_, gen)| *gen == 0).map(|(node, _)| node);
-        let denied = c
+        let denied: Vec<NodeId> = c
             .not_root
-            .filter(|(_, at)| rotating && now.wait.since(*at) < timeout)
-            .map(|(node, _)| node);
-        [
-            self.pr.carried.map(|c| c.node),
-            held,
-            self.lease.cached_holder,
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|node| *node != 0 && *node != me && Some(*node) != denied)
-        .find(|node| self.reaches(now, *node))
+            .iter()
+            .filter(|(node, at)| Some(*node) != carrier && now.wait.since(*at) < timeout)
+            .map(|(node, _)| *node)
+            .collect();
+        let mut reached: Vec<NodeId> = Vec::new();
+        for node in [carrier, held, self.lease.cached_holder]
+            .into_iter()
+            .flatten()
+        {
+            if node != 0 && node != me && !reached.contains(&node) && self.reaches(now, node) {
+                reached.push(node);
+            }
+        }
+        reached
+            .iter()
+            .copied()
+            .find(|n| !denied.contains(n))
+            .or_else(|| reached.first().copied().filter(|_| !rotating))
     }
 
     /// ADR-78 on a held settle (ADR-77): the tick's probe, pinned to the root
@@ -8834,8 +8858,10 @@ impl Core {
         let Some(c) = self.clients.get_mut(&rid) else {
             return SettleAsk::None;
         };
-        if let Some((req, _, at)) = c.probe {
-            if now.wait.since(at) < timeout {
+        if let Some((req, node, at)) = c.probe {
+            // (A probe to another node is the root's no more: dropped, its
+            // late answer is not adopted.)
+            if node == root && now.wait.since(at) < timeout {
                 return SettleAsk::InFlight;
             }
             c.probe = None;
@@ -8847,7 +8873,9 @@ impl Core {
         SettleAsk::Sent
     }
 
-    /// ADR-78: probe the next reachable node of the rotation (the epoch's
+    /// ADR-78: the tick's (or the final ask's) one node. While a root is
+    /// reached (`settle_root`) it is that, or the reachable node a probe's
+    /// `NotHolder` named; else the next reachable node of the rotation (the epoch's
     /// carrier, the cached holder, then the roster's peers; each once before
     /// any again; none excluded for its earlier `NotHolder { 0 }`, which a
     /// node answers mid-takeover). A probe younger than a forward timeout
@@ -8868,13 +8896,6 @@ impl Core {
         // (A tick that sends nothing still counts as the last: the next one
         // is a delay away, not at this instant.)
         c.last_settle_ask = Some(now.wait);
-        if let Some((req, _, at)) = c.probe {
-            if now.wait.since(at) < timeout {
-                return SettleAsk::InFlight;
-            }
-            c.probe = None;
-            self.by_req.remove(&req);
-        }
         let mut order: Vec<NodeId> = Vec::new();
         let peers: Vec<NodeId> = self.roster.links().keys().copied().collect();
         for n in self
@@ -8890,27 +8911,39 @@ impl Core {
             }
         }
         order.retain(|n| self.reaches(now, *n));
-        let root = if tick {
-            self.settle_root(now, rid, true)
-        } else {
-            None
-        };
+        // While a root is reached it is asked alone (the final ask too), but
+        // for a reachable node a probe's `NotHolder { h }` named: that wins.
+        let root = self.settle_root(now, rid, true);
         let Some(c) = self.clients.get_mut(&rid) else {
             return SettleAsk::None;
         };
-        let hinted = c.ask_hint.take().filter(|h| order.contains(h));
-        if let Some(root) = root {
-            // The tick's root ask: no rotation, and the delay is a backoff.
+        let hint = c.ask_hint.filter(|h| order.contains(h));
+        let target = root.map(|r| hint.filter(|h| *h != r).unwrap_or(r));
+        if let Some((req, node, at)) = c.probe {
+            // (A probe to a node that is not the target is dropped in root
+            // mode, its late answer with it.)
+            if target.is_none_or(|t| t == node) && now.wait.since(at) < timeout {
+                return SettleAsk::InFlight;
+            }
+            c.probe = None;
+            self.by_req.remove(&req);
+        }
+        if let Some(target) = target {
+            if hint.is_some() {
+                c.ask_hint = None;
+            }
+            // The root ask: no rotation, and the delay is a backoff.
             c.ask_k = 0;
             tracing::debug!(
                 node = me,
                 ?rid,
-                asks = root,
+                asks = target,
                 "settle: asking the reachable root beside the lease path"
             );
-            self.settle_probe_to(now, rid, root, tick, replica, out);
+            self.settle_probe_to(now, rid, target, tick, replica, out);
             return SettleAsk::Sent;
         }
+        let hinted = c.ask_hint.take().filter(|h| order.contains(h));
         let rotated = || order.iter().copied().find(|n| !c.settle_asked.contains(n));
         let node = match hinted.or_else(rotated) {
             Some(node) => node,

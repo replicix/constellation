@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::core::client::Phase;
+use crate::Carrier;
 
 pub(super) fn deadline_timer(h: &Harness, out: &[Action]) -> TimerId {
     let ids = timers(out, TimerKind::ClientDeadline);
@@ -1232,14 +1233,26 @@ fn qsla_k15_without_p2p_or_forwarding_nothing_is_probed() {
 /// Run the clock on in 10 ms steps for `ms`, answering every settle ask
 /// `Busy` when `busy` (so the probe is out of flight again); returns each ask
 /// as `(ms since the call, node)`.
-fn timed_asks(s: &mut Settling, mut out: Vec<Action>, ms: u64, busy: bool) -> Vec<(u64, NodeId)> {
-    let mut seen = Vec::new();
+fn timed_asks(s: &mut Settling, out: Vec<Action>, ms: u64, busy: bool) -> Vec<(u64, NodeId)> {
+    timed_asks_with(s, out, ms, |_, _| busy.then_some(MutateOutcome::Busy))
+}
+
+/// [`timed_asks`], each ask answered by `f(node, nth ask of it)` (none: not
+/// answered).
+fn timed_asks_with(
+    s: &mut Settling,
+    mut out: Vec<Action>,
+    ms: u64,
+    mut f: impl FnMut(NodeId, usize) -> Option<MutateOutcome>,
+) -> Vec<(u64, NodeId)> {
+    let mut seen: Vec<(u64, NodeId)> = Vec::new();
     let mut elapsed = 0;
     loop {
         for (to, req) in settle_asks(&out) {
+            let nth = seen.iter().filter(|(_, n)| *n == to).count();
             seen.push((elapsed, to));
-            if busy {
-                answer(&mut s.r, to, req, MutateOutcome::Busy);
+            if let Some(outcome) = f(to, nth) {
+                answer(&mut s.r, to, req, outcome);
             }
         }
         if elapsed >= ms || !s.r.core.clients.contains_key(&s.rid) {
@@ -1364,4 +1377,191 @@ fn askcap_d_a_root_that_returns_resets_the_delay_to_a_backoff() {
         gaps(&to_root).iter().skip(1).all(|g| *g == backoff),
         "the delay stayed grown: {to_root:?}"
     );
+}
+
+fn carrier(node: NodeId) -> Carrier {
+    Carrier {
+        node,
+        epoch: 1,
+        expires_unix_ms: 0,
+    }
+}
+
+fn add_peer(s: &mut Settling, node: NodeId) {
+    let mut links: Vec<crate::event::PeerLink> =
+        s.r.core.roster.links().values().cloned().collect();
+    links.push(crate::event::PeerLink {
+        node,
+        connected: true,
+        last_seen: None,
+        rtt_ms: Some(1),
+        since: Some(WaitMs(0)),
+    });
+    s.r.step(Event::Peers {
+        registry_complete: true,
+        links,
+        lapses: 0,
+    });
+}
+
+/// Q-SETTLE-ASK-CAP (review M1): a stale carrier that answers the tick
+/// `NotHolder { 3 }` is not asked alone for ever: the next ask goes to the
+/// node it named. Fails when root mode drops the hint.
+#[test]
+fn askcap_e_a_root_naming_another_node_sends_the_next_ask_there() {
+    let mut s = settling(Policy::Client, Some(1));
+    s.r.core.pr.carried = Some(carrier(1));
+    onto_the_lease_path(&mut s);
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, 4 * 100, |to, nth| {
+        Some(if to == 1 && nth == 0 {
+            MutateOutcome::NotHolder { holder: 3 }
+        } else {
+            MutateOutcome::Busy
+        })
+    });
+    assert_eq!(seen.first().map(|a| a.1), Some(1), "{seen:?}");
+    assert_eq!(seen.get(1).map(|a| a.1), Some(3), "{seen:?}");
+}
+
+/// Review M2: two stale candidates (held-by and cached holder), both
+/// answering `NotHolder { 0 }`, do not keep the tick between them: the
+/// rotation reaches the roster's other peer, the root.
+#[test]
+fn askcap_f_two_stale_candidates_fall_to_the_rotation() {
+    let mut s = settling(Policy::Client, Some(3));
+    add_peer(&mut s, 4);
+    s.r.core.clients.get_mut(&s.rid).expect("op").held_by = Some((4, 0));
+    onto_the_lease_path(&mut s);
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, 6 * 100, |to, _| {
+        Some(if to == 1 {
+            MutateOutcome::Busy
+        } else {
+            MutateOutcome::NotHolder { holder: 0 }
+        })
+    });
+    assert!(
+        seen.iter().any(|(_, to)| *to == 1),
+        "the root was never asked: {seen:?}"
+    );
+}
+
+/// Review S1: the carrier is never denied: a mid-takeover carrier that
+/// answers `NotHolder { 0 }` is asked again a backoff later.
+#[test]
+fn askcap_g_a_carrier_answering_not_holder_zero_is_asked_again_in_a_backoff() {
+    let mut s = settling(Policy::Client, Some(3));
+    s.r.core.pr.carried = Some(carrier(1));
+    onto_the_lease_path(&mut s);
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, 5 * 100, |_, _| {
+        Some(MutateOutcome::NotHolder { holder: 0 })
+    });
+    assert!(seen.len() >= 4, "{seen:?}");
+    assert!(seen.iter().all(|(_, to)| *to == 1), "{seen:?}");
+    assert!(gaps(&seen).iter().all(|g| *g <= 100), "{seen:?}");
+}
+
+/// Review S8: a denied candidate is not asked while another is reached,
+/// and is again after a forward timeout.
+#[test]
+fn askcap_h_a_denial_lasts_a_forward_timeout() {
+    let mut s = settling(Policy::Client, Some(3));
+    s.r.core.clients.get_mut(&s.rid).expect("op").held_by = Some((1, 0));
+    onto_the_lease_path(&mut s);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let out = fire_due(&mut s.r);
+    let seen = timed_asks_with(&mut s, out, fwd + 300, |to, nth| {
+        Some(if to == 1 && nth == 0 {
+            MutateOutcome::NotHolder { holder: 0 }
+        } else {
+            MutateOutcome::Busy
+        })
+    });
+    assert_eq!(seen.first(), Some(&(0, 1)), "{seen:?}");
+    assert!(
+        seen.iter()
+            .filter(|(t, _)| *t > 0 && *t < fwd)
+            .all(|(_, to)| *to == 3),
+        "the denied node was asked inside its denial: {seen:?}"
+    );
+    assert!(seen.iter().any(|(t, to)| *t >= fwd && *to == 1), "{seen:?}");
+}
+
+/// Review S2: only a settle's own routed-0 ask records a denial: a plain
+/// op's `NotHolder { 0 }` does not.
+#[test]
+fn askcap_i_a_plain_forwards_not_holder_zero_is_no_denial() {
+    let (_holder, mut r) = pair();
+    let rid = r.rid(1);
+    let op = r.create("x");
+    let out = r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    let ask = forwards(&out)[0];
+    answer(&mut r, ask.0, ask.1, MutateOutcome::NotHolder { holder: 0 });
+    assert!(!r.core.clients[&rid].settle);
+    assert!(r.core.clients[&rid].not_root.is_empty());
+}
+
+/// Review S4: a probe in flight to a node that is no longer the root does not
+/// hold the root's ask back for a forward timeout.
+#[test]
+fn askcap_j_an_in_flight_probe_to_another_node_is_superseded_by_the_root_ask() {
+    let mut s = settling(Policy::Client, Some(3));
+    onto_the_lease_path(&mut s);
+    let out = fire_due(&mut s.r);
+    assert_eq!(settle_asks(&out).first().map(|a| a.0), Some(3), "{out:?}");
+    s.r.core.lease.cached_holder = Some(1);
+    let seen = timed_asks(&mut s, Vec::new(), 3 * 100, false);
+    assert_eq!(seen.first().map(|a| a.1), Some(1), "{seen:?}");
+}
+
+/// Review S7: the final ask goes to the reachable root, not to the
+/// rotation's next node.
+#[test]
+fn askcap_k_the_final_ask_goes_to_the_root() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    s.r.core
+        .clients
+        .get_mut(&s.rid)
+        .expect("op")
+        .settle_asked
+        .push(1);
+    let id = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+        panic!("no deadline timer");
+    };
+    s.r.advance(u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead"));
+    let out = s.r.step(Event::Timer { id });
+    let asks = settle_asks(&out);
+    assert_eq!(asks.len(), 1, "{out:?}");
+    assert_eq!(asks[0].0, 1, "{out:?}");
+}
+
+/// Review S6: the root's cadence is spread by rid: a quarter of a backoff at
+/// most is taken off.
+#[test]
+fn askcap_l_the_root_cadence_is_spread_by_rid() {
+    let mut s = settling(Policy::Client, Some(1));
+    onto_the_lease_path(&mut s);
+    let backoff = s.r.core.cfg.forward_backoff_ms.max(10);
+    fire_due(&mut s.r);
+    let c = &s.r.core.clients[&s.rid];
+    let last = c.last_settle_ask.expect("a tick ran");
+    let Some(TimerAt::Wait(due)) = c.ask_timer.and_then(|t| s.r.core.timer_at(t)) else {
+        panic!("no tick armed");
+    };
+    let seq = s.rid.seq;
+    assert!(
+        !seq.is_multiple_of(backoff / 4 + 1),
+        "the rid has no spread"
+    );
+    let want = backoff - seq % (backoff / 4 + 1);
+    assert_eq!(due.0 - last.0, i64::try_from(want).expect("ms"));
 }
