@@ -8149,6 +8149,21 @@ delay beside the lease path, and its second deadline asks once more.
   the probes sent since the last answer a probe adopted), and a re-entry never
   probes sooner than the delay after the last one. A probe younger than a
   forward timeout stands in for the next.
+- While a root is reached the tick asks it alone, every `forward_backoff_ms`
+  (amended 2026-12-20, Q-SETTLE-ASK-CAP): the root is the epoch's carrier, the
+  held-by node (generation 0) or the cached holder, the first one reached
+  (`settle_root`), except a node that answered the tick `NotHolder { 0 }`
+  within a forward timeout (a stale cached holder; it is the rotation's again
+  after that). The tick neither rotates to a peer nor grows `ask_k` then, and
+  the delay is a backoff however long the settle has gone on, so a root that
+  answers for only a short window (the oracle's floor is about 230 ms) meets an
+  ask within a backoff of it (`sticky-s4-merge+unsettled` lr seed 716: the
+  delay had grown to about 400 ms and the ask went to a peer). The cost is
+  about 22 more messages per 3 s settle window, one per backoff. The answer's
+  meaning is unchanged: a tick answer other than an outcome is only heard, so
+  the client never decides or executes from it while the holder may still
+  commit. With no root reached the rotation below and the growing delay are as
+  before, and nothing is ever sent to a node out of reach.
 - The rotation is the carrier, the cached holder, then the roster's peers, each
   filtered by `reaches` at the time and asked once before any again. No node is
   excluded for an earlier `NotHolder { 0 }` (a node mid-takeover answers it and
@@ -8163,7 +8178,8 @@ delay beside the lease path, and its second deadline asks once more.
   takeover demoted is asked only when the carrier is out of reach), and none is
   asked while no root is reached (the holder of the touched generation, and a
   node that only answered undecided, are not asked in its place); with no root
-  reached the tick's delay still grows. A hold's own ask moves the settle off
+  reached the tick's delay still grows, and with one reached it is a backoff,
+  as above. A hold's own ask moves the settle off
   the lease path, where the tick does not run. A hold that ran out before
   the settle began left it silent for the whole window while the root came back.
   The tick does not run in an epoch that refuses writes (ADR-58 C2's own path),
@@ -8183,7 +8199,8 @@ delay beside the lease path, and its second deadline asks once more.
 defaults, 3.5 s in the sim), or up to `settle_cap` when the last ask is
 answered `Held`. A root that stays `Busy` ends the settle there. An isolated
 requester sends nothing (every send checks `reaches`). Messages: at most one
-probe per delay, about 60 per settle at the defaults.
+probe per delay, about 60 per settle at the defaults (about 22 more per 3 s
+window while a root is reached: a backoff apart, not a growing delay).
 
 **Consequences**: a settle that can reach a sequencer is answered by it, or
 asks it again at the end, before the application hears `EIO`; the lease path
@@ -8199,7 +8216,9 @@ and its acquisition run as before (no extra lease reads or acquire jobs).
   seed 1381 of `sticky-s4-idle+unsettled+part2-1_4000_12000` at lr). Other
   inbox settles on the lease path are still not probed.
 - *A sequencer reachable for less than the tick's delay*: the tick can miss
-  it, and the final ask only asks the rotation's next node. Seed 2052 of
+  it (since Q-SETTLE-ASK-CAP the delay is one backoff while a root is reached,
+  so only a root reached for less than that); the final ask only asks the
+  rotation's next node. Seed 2052 of
   `locks-unlinked-delegated-blips+unsettled` (strict) is one: the lease path
   could answer for 190 ms, and the settle ended with an unsettled EIO. The base
   has the class on 5 of seeds 0..1,499 of that configuration, this tree on 2.
@@ -8212,7 +8231,7 @@ and its acquisition run as before (no extra lease reads or acquire jobs).
   path's probes too.
 
 See: `crates/authority/src/core/client.rs` (`on_settle_ask`, `arm_settle_ask`,
-`settle_ask_next`, `settle_probe_to`, `settle_final_ask_general`,
+`settle_ask_next`, `settle_root`, `settle_probe_to`, `settle_final_ask_general`,
 `on_mutate_reply`'s probe arm), `crates/authority/src/core/qsla_tests.rs`.
 
 ## ADR-79: A takeover gate holds a settle it cannot answer yet
