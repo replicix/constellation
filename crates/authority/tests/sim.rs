@@ -28588,13 +28588,21 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
 /// (The settle-ask re-arm of Q-SETTLE-REARM moved
 /// `locks-unlinked-delegated-blips-late-applied` 5,406 off the path (nothing
 /// relabelled): 893 of 0 to 11,999 takes its place.)
+/// (ADR-58's settle-commit amendment of 2026-12-20 drops a root run of under
+/// 1.3 s at lr (the ask cycle and one slow request, twice with a job running)
+/// before the fence is asked: main's judgement no longer blames these `EIO`s
+/// on a root, so the fence relabels nothing, and no seed of the fenced labels
+/// at lr (flex-tight-late-applied-all 0 to 5,999,
+/// locks-unlinked-delegated-blips-late-applied 0 to 2,999) is left to
+/// relabel. The pin holds seeds 477 and 872 under the root-run causes that
+/// replace the fence's; seeds 5406 and 893 have none left and are dropped. The fence's own
+/// rules stay pinned by `sim/reach.rs`'s unit tests.)
 #[test]
 fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
     let (mut failed, mut relabelled) = (Vec::new(), 0);
     for (label, seed) in [
         ("flex-tight-late-applied-all+unsettled", 477),
         ("flex-tight-late-applied-all+unsettled", 872),
-        ("locks-unlinked-delegated-blips-late-applied+unsettled", 893),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
@@ -28603,11 +28611,10 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
         match run_seed(seed, config) {
             Ok(report) => {
                 assert_eq!(report.late_landings, 0, "{label} seed {seed}");
-                let n = report
-                    .unsettled_causes
-                    .get(sim::reach::CAUSE_HOLDER_IN_DOUBT)
-                    .copied()
-                    .unwrap_or(0);
+                let cause = |c: &str| report.unsettled_causes.get(c).copied().unwrap_or(0);
+                assert_eq!(cause(sim::reach::CAUSE_HOLDER_IN_DOUBT), 0);
+                let n = cause(sim::reach::CAUSE_UNDER_ASK_CYCLE)
+                    + cause(sim::reach::CAUSE_UNDER_SETTLE_COMMIT);
                 assert!(n > 0, "{label} seed {seed}: nothing relabelled (vacuous)");
                 relabelled += n;
             }
@@ -28633,6 +28640,9 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
 /// 1331 and 1345, each blamed first on a root (main's judgement, named in the
 /// message) and left with the lease path once the fence takes the root out;
 /// the pin runs 634, `LeasePath` during [33590, 34691].)
+/// (The settle-commit amendment of 2026-12-20 drops that root span, so the
+/// finder gives no seed of 0 to 5,999 any more: seed 634 passes, its `EIO`s
+/// none in time, and the pin says so.)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -28640,16 +28650,23 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(634, config).expect_err("seed 634 still tells a violation");
+    // Settle-commit amendment (2026-12-20): the root span the fence took out
+    // (about 1.1 s at lr) is under one ask cycle and one slow request, so
+    // main's judgement already finds no root there and the fence is not asked.
+    let report = run_seed(634, config).expect("seed 634 tells no violation");
     assert!(
-        e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [33590, 34691]")
-            && e.contains("(1 I4 "),
-        "{e}"
+        report.unsettled_no_sequencer_in_time > 0,
+        "no `EIO` judged none in time (vacuous): {:?}",
+        report.unsettled_causes
     );
-    // Non-vacuous: main's judgement had found a root, the one the fence took out.
-    assert!(e.contains("main's judgement: Some(Root("), "{e}");
-    assert!(!e.contains(sim::reach::WHY_HOLDER_IN_DOUBT), "{e}");
+    assert_eq!(
+        report
+            .unsettled_causes
+            .get(sim::reach::CAUSE_HOLDER_IN_DOUBT)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
 }
 
 /// Re-pin helper for `oradoubt_the_fence_hides_no_other_reachable_span`: lists
