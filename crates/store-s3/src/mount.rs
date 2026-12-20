@@ -108,21 +108,33 @@ async fn write_record(
     expected: Option<UpdateVersion>,
     next: &MountRecord,
 ) -> Result<bool, StoreError> {
+    let expected_update = expected.is_some();
     let mode = match expected {
         Some(v) => PutMode::Update(v),
         None => PutMode::Create,
     };
+    let body: bytes::Bytes = serde_json::to_vec(next)?.into();
     match replicix_objcas::cas::put_conditional(
         store,
         &mount_key(node),
-        serde_json::to_vec(next)?.into(),
+        body.clone(),
         mode,
         replicix_objcas::cas::Verify::Body,
     )
-    .await?
+    .await
     {
-        replicix_objcas::cas::CasPut::Won(_) => Ok(true),
-        replicix_objcas::cas::CasPut::Lost | replicix_objcas::cas::CasPut::Missing => Ok(false),
+        Ok(replicix_objcas::cas::CasPut::Won(_)) => Ok(true),
+        Ok(replicix_objcas::cas::CasPut::Lost | replicix_objcas::cas::CasPut::Missing) => Ok(false),
+        // A backend with no conditional update (the engine's local file
+        // backend: one machine, and no lease either) cannot arbitrate between
+        // two processes of a node id. The record is still the high-water mark
+        // of every mount that went through it, so a restored state directory
+        // is covered; the two-live-copies case is the open one (ADR-93).
+        Err(object_store::Error::NotImplemented { .. }) if expected_update => {
+            object_store::ObjectStoreExt::put(store, &mount_key(node), body.into()).await?;
+            Ok(true)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -261,7 +273,9 @@ pub fn blocking_extender(
                 })
                 .join()
                 .unwrap_or_else(|_| {
-                    Err(StoreError::Parallel("the ino extension thread panicked".into()))
+                    Err(StoreError::Parallel(
+                        "the ino extension thread panicked".into(),
+                    ))
                 })
         })
     }
@@ -329,7 +343,9 @@ mod tests {
         assert!(!a.state_behind);
         assert_eq!(a.ino_lo % ALIGN, 0);
         assert_eq!(a.ino_hi - a.ino_lo, RESERVE);
-        let b = adopt_mount(store, 7, &params(1, a.ino_lo + 5)).await.unwrap();
+        let b = adopt_mount(store, 7, &params(1, a.ino_lo + 5))
+            .await
+            .unwrap();
         assert_eq!(b.incarnation, 2);
         assert!(!b.state_behind);
     }
@@ -341,6 +357,31 @@ mod tests {
         adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
         let b = adopt_mount(store, 2, &params(0, 1)).await.unwrap();
         assert_eq!(b.incarnation, 1);
+    }
+
+    /// The local file backend has no conditional update: a node id mounting
+    /// again on it still gets a higher incarnation and a disjoint range.
+    #[tokio::test]
+    async fn a_backend_without_conditional_update_still_records_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let b = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        assert!(b.incarnation > a.incarnation);
+        assert!(b.ino_lo >= a.ino_hi);
+        let hi = extend_ino_reserve(
+            store,
+            1,
+            b.incarnation,
+            b.ino_hi,
+            b.ino_hi + 1,
+            RESERVE,
+            SPACE,
+        )
+        .await
+        .unwrap();
+        assert!(hi > b.ino_hi);
     }
 
     /// A request larger than the usual range is met whole.
@@ -360,11 +401,21 @@ mod tests {
     #[tokio::test]
     async fn a_put_whose_reply_was_lost_is_adopted_not_repeated() {
         let faulty = FaultyStore::new();
-        faulty.script(OpKind::Put, "mounts/", Calls::Nth(2), Fault::AppliedThen(412));
+        faulty.script(
+            OpKind::Put,
+            "mounts/",
+            Calls::Nth(2),
+            Fault::AppliedThen(412),
+        );
         let store: Arc<dyn ObjectStore> = faulty;
         let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
-        let b = adopt_mount(store.clone(), 1, &params(1, a.ino_lo)).await.unwrap();
-        assert_eq!(b.incarnation, 2, "the lost-reply PUT is adopted, not bumped again");
+        let b = adopt_mount(store.clone(), 1, &params(1, a.ino_lo))
+            .await
+            .unwrap();
+        assert_eq!(
+            b.incarnation, 2,
+            "the lost-reply PUT is adopted, not bumped again"
+        );
         let c = adopt_mount(store, 1, &params(2, b.ino_lo)).await.unwrap();
         assert_eq!(c.incarnation, 3);
         assert!(c.ino_lo >= b.ino_hi);
@@ -398,7 +449,9 @@ mod tests {
     #[tokio::test]
     async fn the_incarnation_limit_refuses_and_writes_nothing() {
         let store = mem();
-        let a = adopt_mount(store.clone(), 1, &params(LIMIT - 1, 1)).await.unwrap();
+        let a = adopt_mount(store.clone(), 1, &params(LIMIT - 1, 1))
+            .await
+            .unwrap();
         assert_eq!(a.incarnation, LIMIT);
         let before = read_record(store.as_ref(), 1).await.unwrap().unwrap().0;
         let err = adopt_mount(store.clone(), 1, &params(LIMIT, a.ino_lo)).await;
@@ -408,7 +461,10 @@ mod tests {
         );
         // A restored (older) directory is refused by the registry's value too.
         let err = adopt_mount(store.clone(), 1, &params(0, 1)).await;
-        assert!(matches!(err, Err(StoreError::IncarnationExhausted { .. })), "{err:?}");
+        assert!(
+            matches!(err, Err(StoreError::IncarnationExhausted { .. })),
+            "{err:?}"
+        );
         let after = read_record(store.as_ref(), 1).await.unwrap().unwrap().0;
         assert_eq!(before, after, "a refused mount leaves the record alone");
     }
@@ -418,7 +474,10 @@ mod tests {
         let store = mem();
         let near_top = params(0, SPACE - RESERVE / 2);
         let err = adopt_mount(store, 1, &near_top).await;
-        assert!(matches!(err, Err(StoreError::InoSpaceExhausted { node: 1 })), "{err:?}");
+        assert!(
+            matches!(err, Err(StoreError::InoSpaceExhausted { node: 1 })),
+            "{err:?}"
+        );
     }
 
     /// The extension reserves the next range above the mount's own, and is
@@ -438,13 +497,21 @@ mod tests {
         assert!(b.ino_lo >= hi);
         // The first process may not draw more.
         let err = extend_ino_reserve(store, 1, a.incarnation, hi, 0, RESERVE, SPACE).await;
-        assert!(matches!(err, Err(StoreError::MountSuperseded { node: 1 })), "{err:?}");
+        assert!(
+            matches!(err, Err(StoreError::MountSuperseded { node: 1 })),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
     async fn an_extension_whose_reply_was_lost_is_adopted() {
         let faulty = FaultyStore::new();
-        faulty.script(OpKind::Put, "mounts/", Calls::Nth(2), Fault::AppliedThen(412));
+        faulty.script(
+            OpKind::Put,
+            "mounts/",
+            Calls::Nth(2),
+            Fault::AppliedThen(412),
+        );
         let store: Arc<dyn ObjectStore> = faulty;
         let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
         let hi = extend_ino_reserve(store.clone(), 1, a.incarnation, a.ino_hi, 0, RESERVE, SPACE)
