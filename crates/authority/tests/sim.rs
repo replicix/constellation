@@ -28394,7 +28394,7 @@ fn gbusy_a_gated_root_holds_its_own_settle() {
 fn gbusy_a_gate_hold_keeps_the_lease_waits_claim_extension() {
     let (mut failed, mut kept) = (Vec::new(), 0);
     for (label, seed) in [
-        ("flex-tight+unsettled", 26),
+        ("flex-tight+unsettled", 35),
         ("flex-tight-late-applied-shortcut+unsettled", 700),
     ] {
         let config = SimConfig {
@@ -28585,16 +28585,16 @@ fn relunr_a_release_in_doubt_holds_the_settle() {
 /// (The settle-ask root cadence of Q-SETTLE-ASK-CAP moved 356 and 404 of
 /// `flex-tight-late-applied-all+unsettled` off the path: 477 and 872 take their
 /// place.)
+/// (The settle-ask re-arm of Q-SETTLE-REARM moved
+/// `locks-unlinked-delegated-blips-late-applied` 5,406 off the path (nothing
+/// relabelled): 893 of 0 to 11,999 takes its place.)
 #[test]
 fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolve() {
     let (mut failed, mut relabelled) = (Vec::new(), 0);
     for (label, seed) in [
         ("flex-tight-late-applied-all+unsettled", 477),
         ("flex-tight-late-applied-all+unsettled", 872),
-        (
-            "locks-unlinked-delegated-blips-late-applied+unsettled",
-            5406,
-        ),
+        ("locks-unlinked-delegated-blips-late-applied+unsettled", 893),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
