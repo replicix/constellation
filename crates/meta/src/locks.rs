@@ -1063,6 +1063,14 @@ pub struct LockStats {
     /// unfinished in the core but past its doubt hold.
     #[serde(default)]
     pub doubt_hold_lapsed_turns: u64,
+    /// ADR-92 (handover): lock requests parked because a handover's export
+    /// sealed the table.
+    #[serde(default)]
+    pub handover_sealed_parks: u64,
+    /// ADR-92 (handover): 1 once more inodes were locked than the export
+    /// tracks: every handover quarantines all write handles.
+    #[serde(default)]
+    pub handover_overflow: u64,
     /// ADR-86: lock requests of new owners answered `Predecessor` because
     /// an op in doubt mutates the inode (while the core has it) or names a
     /// grant not yet rotated.
@@ -1138,6 +1146,94 @@ pub struct LockStats {
     pub late_refused: u64,
 }
 
+/// The node's local (application) locks, and the record a handover needs of
+/// which inodes one was ever inserted on. In a module of its own so that
+/// the map is private: [`LocalTable::insert_ino`] is the only way an inode
+/// gains a lock, and it records the inode first. The table is built once,
+/// with [`LockTables`] (nothing replaces or rebuilds it in a live process:
+/// a rebuilt table would lose the record, so it would have to start in
+/// overflow).
+mod local_table {
+    use super::LocalLock;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// The most inodes the record keeps; past it every inode counts as
+    /// locked (the broad handover quarantine).
+    pub(super) const EVER_LOCKED_KEPT: usize = 1 << 16;
+
+    #[derive(Debug)]
+    pub(super) struct LocalTable {
+        map: BTreeMap<u64, Vec<LocalLock>>,
+        /// Every inode a local lock was inserted on in this process's life.
+        ever: BTreeSet<u64>,
+        /// `ever` outgrew `kept`: every inode counts as locked (fail
+        /// closed, never cleared).
+        overflow: bool,
+        kept: usize,
+    }
+
+    impl Default for LocalTable {
+        fn default() -> Self {
+            Self {
+                map: BTreeMap::new(),
+                ever: BTreeSet::new(),
+                overflow: false,
+                kept: EVER_LOCKED_KEPT,
+            }
+        }
+    }
+
+    /// Reads go through the map; no `DerefMut`.
+    impl std::ops::Deref for LocalTable {
+        type Target = BTreeMap<u64, Vec<LocalLock>>;
+        fn deref(&self) -> &Self::Target {
+            &self.map
+        }
+    }
+
+    impl LocalTable {
+        /// The lock list of `ino`, created if absent: the one insertion
+        /// path, which records `ino` as locked first.
+        pub(super) fn insert_ino(&mut self, ino: u64) -> &mut Vec<LocalLock> {
+            if !self.overflow {
+                self.ever.insert(ino);
+                if self.ever.len() > self.kept {
+                    self.overflow = true;
+                    self.ever.clear();
+                    tracing::warn!(
+                        kept = self.kept,
+                        "more inodes locked than a handover tracks: it quarantines every write handle"
+                    );
+                }
+            }
+            self.map.entry(ino).or_default()
+        }
+
+        pub(super) fn get_mut(&mut self, ino: &u64) -> Option<&mut Vec<LocalLock>> {
+            self.map.get_mut(ino)
+        }
+
+        pub(super) fn remove(&mut self, ino: &u64) -> Option<Vec<LocalLock>> {
+            self.map.remove(ino)
+        }
+
+        pub(super) fn overflowed(&self) -> bool {
+            self.overflow
+        }
+
+        /// Every inode a lock was inserted on; `None` once that outgrew
+        /// the bound.
+        pub(super) fn ever_locked(&self) -> Option<&BTreeSet<u64>> {
+            (!self.overflow).then_some(&self.ever)
+        }
+
+        #[cfg(any(test, feature = "test-util"))]
+        pub(super) fn set_kept(&mut self, kept: usize) {
+            self.kept = kept;
+        }
+    }
+}
+
 /// `BTreeMap`s throughout: the renewal tick and the idle sweep iterate
 /// these, and the simulation replays a seed only if that order is the
 /// same in every process (a `HashMap` made seed 196252 fail one run in
@@ -1149,7 +1245,7 @@ struct Inner {
     grants: OwnerTable,
     /// Node side, by inode.
     held: BTreeMap<u64, HeldGrant>,
-    local: BTreeMap<u64, Vec<LocalLock>>,
+    local: local_table::LocalTable,
     pending_recalls: BTreeMap<u64, Vec<GrantId>>,
     /// Ids of late answers refused here (nothing held, never installed),
     /// the last few: the owner's recall of one that comes after is
@@ -1193,13 +1289,10 @@ struct Inner {
     taint: std::collections::BTreeSet<u64>,
     /// ADR-92 quarantine, by inode; never evicted.
     kq: BTreeMap<u64, KqEntry>,
-    /// ADR-92 (handover): every inode an application lock was granted on
-    /// in this process's life (what a handover must quarantine, see
-    /// [`LockTables::export_handover_locked`]).
-    ever_locked: std::collections::BTreeSet<u64>,
-    /// `ever_locked` outgrew [`EVER_LOCKED_KEPT`]: every inode counts as
-    /// locked (fail closed, never cleared).
-    ever_locked_overflow: bool,
+    /// ADR-92 (handover): set by [`LockTables::export_handover_locked`]:
+    /// the exported set is final, so no local lock may enter any more
+    /// (`local_set` parks) until [`LockTables::unseal_handover`].
+    handover_sealed: bool,
     /// ADR-92: per inode, the `kq_seq` of its last set or clear (never evicted
     /// with it: a clear removes the entry, not this).
     kq_changed: BTreeMap<u64, u64>,
@@ -1528,13 +1621,6 @@ struct KqEntry {
     handover_writers: u32,
 }
 
-/// The most inodes `Inner::ever_locked` keeps; past it every inode counts
-/// as locked (the broad handover quarantine).
-#[cfg(not(test))]
-const EVER_LOCKED_KEPT: usize = 1 << 20;
-#[cfg(test)]
-const EVER_LOCKED_KEPT: usize = 8;
-
 const RELEASED_KEPT: usize = 512;
 /// Stashed refused late answers (a lost entry only loses the early release:
 /// the owner outwaits as before).
@@ -1690,18 +1776,6 @@ impl Inner {
             };
             self.kq_changed.remove(&old);
             self.kq_changed_floor = self.kq_changed_floor.max(at);
-        }
-    }
-
-    /// ADR-92 (handover): an application lock is being granted on `ino`.
-    fn note_ever_locked(&mut self, ino: u64) {
-        if self.ever_locked_overflow {
-            return;
-        }
-        self.ever_locked.insert(ino);
-        if self.ever_locked.len() > EVER_LOCKED_KEPT {
-            self.ever_locked_overflow = true;
-            self.ever_locked.clear();
         }
     }
 
@@ -2916,7 +2990,10 @@ impl LockTables {
     }
 
     pub fn stats(&self) -> LockStats {
-        self.lock().stats
+        let g = self.lock();
+        let mut stats = g.stats;
+        stats.handover_overflow = u64::from(g.local.overflowed());
+        stats
     }
 
     pub fn with_stats(&self, f: impl FnOnce(&mut LockStats)) {
@@ -3867,7 +3944,7 @@ impl LockTables {
                     inos.push(*ino);
                 }
             }
-            for (ino, v) in &g.local {
+            for (ino, v) in g.local.iter() {
                 if v.iter().any(|l| owners.contains(&l.owner)) {
                     inos.push(*ino);
                 }
@@ -6192,7 +6269,7 @@ impl LockTables {
         };
         let mut g = self.lock();
         let mut per_minter: BTreeMap<u64, LockToken> = BTreeMap::new();
-        for (ino, v) in &g.local {
+        for (ino, v) in g.local.iter() {
             for l in v.iter().filter(|l| mine(&l.owner)) {
                 let h = g
                     .held
@@ -6724,22 +6801,45 @@ impl LockTables {
     }
 
     /// ADR-92 (handover): the inodes whose kernel pages may hold bytes
-    /// stored under a grant this process holds or held: every inode an
-    /// application lock was granted on in its life, and every quarantined,
-    /// tainted or granted one (a quarantine inherited from the previous
-    /// handover). `None`: all of them (the set outgrew its bound). A page of
-    /// any other inode was stored by a non-holder, which a process without a
-    /// handover would publish as is.
+    /// stored under a grant this process holds or held: every inode a local
+    /// lock was inserted on in its life, and every quarantined, tainted or
+    /// granted one (a quarantine inherited from the previous handover).
+    /// `None`: all of them (the record outgrew its bound, or the table was
+    /// poisoned by a panic). A page of any other inode was stored by a
+    /// non-holder, which a process without a handover would publish as is.
+    ///
+    /// Seals the table in the same critical section: the set is the final
+    /// one, so `local_set` refuses (parks) every new local lock until
+    /// [`Self::unseal_handover`] (the handover was abandoned). Without the
+    /// seal a lock inserted after the export would leave stores under it
+    /// out of the set.
     pub fn export_handover_locked(&self) -> Option<Vec<u64>> {
-        let g = self.lock();
-        if g.ever_locked_overflow {
+        let poisoned = self.inner.is_poisoned();
+        let mut g = self.lock();
+        g.handover_sealed = true;
+        if poisoned {
             return None;
         }
-        let mut all: std::collections::BTreeSet<u64> = g.ever_locked.clone();
+        let mut all: Vec<u64> = g.local.ever_locked()?.iter().copied().collect();
         all.extend(g.kq.keys().copied());
         all.extend(g.held.keys().copied());
         all.extend(g.taint.iter().copied());
-        Some(all.into_iter().collect())
+        all.sort_unstable();
+        all.dedup();
+        Some(all)
+    }
+
+    /// The handover whose export sealed the table was abandoned (its
+    /// sessions are served again in this process): local locks may enter
+    /// again, and a later export is computed afresh.
+    pub fn unseal_handover(&self) {
+        self.lock().handover_sealed = false;
+    }
+
+    /// Test seam: the bound past which the export says "all".
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_ever_locked_kept(&self, kept: usize) {
+        self.lock().local.set_kept(kept);
     }
 
     /// ADR-92 (handover): `ino` had `writers` write handles in the
@@ -6856,6 +6956,14 @@ impl LockTables {
     pub fn local_set(&self, ino: u64, lock: LocalLock, now: Now) -> LocalOutcome {
         let need = lock.mode();
         let mut g = self.lock();
+        // A handover's export is final (`export_handover_locked`): no lock
+        // enters; the caller waits (non-blocking: from the wait pool) and
+        // asks again, until the exec ends the process or the handover is
+        // abandoned.
+        if g.handover_sealed {
+            g.stats.handover_sealed_parks += 1;
+            return LocalOutcome::Parked;
+        }
         let conflict = g.local.get(&ino).and_then(|v| {
             v.iter()
                 .find(|l| {
@@ -6981,8 +7089,7 @@ impl LockTables {
             h.turns += 1;
         }
         let was_empty = g.local.get(&ino).is_none_or(|v| v.is_empty());
-        g.note_ever_locked(ino);
-        let v = g.local.entry(ino).or_default();
+        let v = g.local.insert_ino(ino);
         // POSIX merges an owner's locks of one type that overlap or touch
         // into one: `F_GETLK` then reports the whole lock, not the piece
         // set last (xcheckfs saw ext4 answer 4+24 where this said 4+8).
@@ -11277,6 +11384,21 @@ mod token_tests {
         assert_eq!(t.take_discard(7, Now::same(126), false), Discard::Parked);
     }
 
+    /// ADR-92 (handover): the quiet drop leaves no held grant, no taint and
+    /// no quarantine, yet stores made under the lock (mmap, not yet written
+    /// back) may be dirty: the inode stays exported, by the record of the
+    /// lock's insertion alone.
+    #[test]
+    fn a_quiet_drop_of_a_lapsing_grant_leaves_the_inode_exported() {
+        let t = locked();
+        assert_eq!(t.fenced(7, Now::same(120)), Fence::Parked);
+        assert!(!t.held(7).unwrap().written);
+        assert!(t.local_unlock(7, 10, 0, u64::MAX, Now::same(125)));
+        assert!(t.held(7).is_none(), "quietly dropped");
+        assert!(t.lock().kq.is_empty() && t.lock().taint.is_empty());
+        assert_eq!(t.export_handover_locked(), Some(vec![7]));
+    }
+
     /// A recall of a lapsing grant marks it recalled and the release waits
     /// for the verdict (`begin_release`); an idle cache is not released.
     #[test]
@@ -12702,7 +12824,8 @@ mod kq_tests {
     fn the_handover_export_names_the_inodes_a_lock_was_granted_on() {
         let t = LockTables::default();
         assert_eq!(t.export_handover_locked(), Some(vec![]));
-        // A grant with no local lock, a quarantine, a taint.
+        t.unseal_handover();
+        // A grant with no local lock, a quarantine.
         t.install_held(3, held(i64::MAX));
         t.kq_seed_handover(5, 1);
         // A local lock granted and released again (the grant ended clean).
@@ -12715,24 +12838,77 @@ mod kq_tests {
         assert_eq!(t.export_handover_locked(), Some(vec![3, 5, 7]));
     }
 
-    /// A lapsing grant dropped quietly (no write under it, no local lock
-    /// left) leaves no taint and no quarantine, but mmap stores under it
-    /// may be dirty: the inode stays exported.
+    /// A taint with no quarantine (never produced by `taint`, which sets
+    /// both: the leg is listed so that it stays covered) is exported.
     #[test]
-    fn a_quietly_dropped_lapsing_grant_stays_exported() {
-        let t = table(i64::MAX);
-        assert!(!t.kq_has(7));
-        assert_eq!(t.export_handover_locked(), Some(vec![7]));
+    fn the_handover_export_names_a_tainted_inode() {
+        let t = LockTables::default();
+        t.lock().taint.insert(11);
+        assert!(!t.kq_has(11));
+        assert_eq!(t.export_handover_locked(), Some(vec![11]));
     }
 
-    /// Past its bound the set says "all" (the broad quarantine).
+    /// Past its bound the set says "all" (the broad quarantine), and says
+    /// so in the stats; it is never reset.
     #[test]
     fn the_handover_export_says_all_past_its_bound() {
         let t = LockTables::default();
-        for ino in 1..=(super::EVER_LOCKED_KEPT as u64 + 1) {
+        t.set_ever_locked_kept(8);
+        assert_eq!(t.stats().handover_overflow, 0);
+        for ino in 1..=9u64 {
             t.install_held(ino, held(i64::MAX));
             assert_eq!(t.local_set(ino, lk(4), Now::same(0)), LocalOutcome::Done);
+            if ino <= 8 {
+                assert_eq!(t.stats().handover_overflow, 0);
+            }
         }
+        assert_eq!(t.export_handover_locked(), None);
+        assert_eq!(t.stats().handover_overflow, 1);
+        t.unseal_handover();
+        for ino in 1..=9u64 {
+            assert!(t.local_unlock(ino, 4, 0, u64::MAX, Now::same(0)));
+        }
+        assert_eq!(t.export_handover_locked(), None, "never cleared");
+    }
+
+    /// M1: the export is final. A local lock asked for after it is parked
+    /// (never inserted), whichever inode and owner, so no store under it can
+    /// be missing from the set; the stats say so; once the handover is
+    /// abandoned the lock enters and a later export names it.
+    #[test]
+    fn a_local_lock_after_the_handover_export_is_parked_until_it_is_abandoned() {
+        let t = LockTables::default();
+        t.install_held(3, held(i64::MAX));
+        t.install_held(9, held(i64::MAX));
+        assert_eq!(t.local_set(3, lk(4), Now::same(0)), LocalOutcome::Done);
+        assert_eq!(t.export_handover_locked(), Some(vec![3, 9]));
+        // A new inode, the same inode with a new owner, a continuing owner.
+        for (ino, owner) in [(9, 4), (3, 5), (3, 4)] {
+            assert_eq!(
+                t.local_set(ino, lk(owner), Now::same(0)),
+                LocalOutcome::Parked
+            );
+        }
+        assert_eq!(t.stats().handover_sealed_parks, 3);
+        assert_eq!(t.local_locks(9), vec![], "nothing entered");
+        assert_eq!(t.local_locks(3).len(), 1);
+        // A second export (another view on the same table) is the same.
+        assert_eq!(t.export_handover_locked(), Some(vec![3, 9]));
+        t.unseal_handover();
+        assert_eq!(t.local_set(9, lk(4), Now::same(0)), LocalOutcome::Done);
+        assert_eq!(t.export_handover_locked(), Some(vec![3, 9]));
+    }
+
+    /// A table whose mutex a panic poisoned may be half updated: all.
+    #[test]
+    fn a_poisoned_table_exports_all() {
+        let t = LockTables::default();
+        t.install_held(3, held(i64::MAX));
+        assert_eq!(t.local_set(3, lk(4), Now::same(0)), LocalOutcome::Done);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = t.lock();
+            panic!("a panic with the table locked");
+        }));
         assert_eq!(t.export_handover_locked(), None);
     }
 

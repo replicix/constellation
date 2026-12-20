@@ -91,12 +91,6 @@ pub struct HandleTableSnapshot {
     synthetic_next: Ino,
     /// `(inode, write-intent handles)` among `opens`.
     pub writers: Vec<(Ino, u32)>,
-    /// ADR-92: the inodes whose pages may hold bytes stored under a grant
-    /// the old process had (`LockTables::export_handover_locked`); `None`
-    /// (also a snapshot without it): every inode with a write handle is
-    /// quarantined on resume.
-    #[serde(default)]
-    pub locked: Option<Vec<Ino>>,
     /// `(inode, chunk hashes)`: the chunk each passthrough handle on the
     /// inode reads from, oldest first.
     pub passthrough: Vec<(Ino, Vec<[u8; 32]>)>,
@@ -105,6 +99,16 @@ pub struct HandleTableSnapshot {
     /// The open directory streams and the listing hints they pin (plan 40
     /// §4.9): a listing in progress stays exact across the handover.
     pub listing: ListingSnapshot,
+    /// ADR-92: the inodes a lock was ever taken on, or a grant or
+    /// quarantine was in force on, in the old process
+    /// (`LockTables::export_handover_locked`): only they can hold pages
+    /// stored under a grant. `None`: every inode with a write handle is
+    /// quarantined on resume; also what a snapshot without the field reads
+    /// as (JSON: the default) or fails to read as (postcard: the last
+    /// field, so an old one ends early and is refused). It is the last
+    /// field for that reason.
+    #[serde(default)]
+    pub locked: Option<Vec<Ino>>,
 }
 
 /// A synthetic node, opaquely (its type is the engine's own).
@@ -152,6 +156,12 @@ pub struct ViewHandoff {
 }
 
 impl View {
+    /// The handover whose export (`Self::export_handles`) sealed the lock
+    /// table was abandoned: the session is served again in this process.
+    pub fn handover_abandoned(&self) {
+        self.meta.locks().unseal_handover();
+    }
+
     /// This view's open handles and numbering (see the module doc). Take
     /// it once nothing reaches the view any more (after its session
     /// detached); `Engine::open_view_resumed` imports it.
@@ -202,7 +212,13 @@ impl View {
             synthetic,
             synthetic_next: next,
             writers,
-            locked: self.meta.locks().export_handover_locked(),
+            // Seals the lock table (no new local lock until the handover is
+            // abandoned, `Self::handover_abandoned`). Without cluster locks
+            // there is no table to ask: `None`, which a successor that does
+            // run them takes as "all".
+            locked: self
+                .cluster_locks()
+                .and_then(|_| self.meta.locks().export_handover_locked()),
             passthrough: self.export_passthrough(),
             unlinked_refs,
             listing: self.export_listing(),
@@ -259,7 +275,7 @@ impl View {
     /// quarantined (its page writebacks are refused) until each of those
     /// handles is released and a delivered whole-file invalidation follows.
     /// Only inodes in `locked` (the old process's: an application lock was
-    /// granted on them, or a quarantine or grant was in force) can hold such
+    /// inserted on them, or a quarantine, grant or taint was in force) can hold such
     /// pages; any other inode's dirty pages are non-holder stores, published
     /// as a process without a handover would. `None`: all of them.
     fn import_pre_handover_writers(&self, handles: &[(u64, OpenHandle)], locked: Option<&[Ino]>) {
@@ -271,7 +287,7 @@ impl View {
             locked.map(|v| v.iter().copied().collect());
         let mut set = self.pre_handover_writers.lock().unwrap();
         for (fh, h) in handles.iter().filter(|(_, h)| h.write) {
-            if locked.as_ref().is_some_and(|set| !set.contains(&h.ino)) {
+            if locked.as_ref().is_some_and(|named| !named.contains(&h.ino)) {
                 continue;
             }
             set.insert(*fh, h.ino);
@@ -344,6 +360,34 @@ mod tests {
 
     fn cx(caller: &Caller, kind: OpKind) -> OpCtx<'_> {
         OpCtx::new(kind, caller)
+    }
+
+    /// ADR-92: a snapshot written before `locked` existed reads as `None`
+    /// (every write handle quarantined), never as "nothing locked": JSON
+    /// takes the default; postcard, positional, refuses it (the field is the
+    /// last one, so the old bytes end early). Neither can read `Some(..)`.
+    #[test]
+    fn a_snapshot_without_locked_reads_as_none_or_is_refused() {
+        let mut snapshot = HandleTableSnapshot {
+            locked: Some(vec![4, 9]),
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("locked").is_some());
+        let old: HandleTableSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(old.locked, None);
+        assert_eq!(old, HandleTableSnapshot::default());
+
+        snapshot.locked = None;
+        let mut bytes = postcard::to_allocvec(&snapshot).unwrap();
+        assert_eq!(bytes.pop(), Some(0), "None is the one trailing byte");
+        assert!(postcard::from_bytes::<HandleTableSnapshot>(&bytes).is_err());
+        snapshot.locked = Some(vec![4, 9]);
+        let bytes = postcard::to_allocvec(&snapshot).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<HandleTableSnapshot>(&bytes).unwrap(),
+            snapshot
+        );
     }
 
     /// Two views of one replica: the first process's, and the next one's.

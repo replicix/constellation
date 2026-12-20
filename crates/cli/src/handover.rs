@@ -1294,6 +1294,9 @@ pub(crate) fn detach_targets(
         match result {
             Ok(handoff) if handoff.view.is_ok() => done.push((t, handoff)),
             other => {
+                // Whether or not the export ran: nothing is handed over, so
+                // the lock table it may have sealed is open again.
+                t.view.handover_abandoned();
                 let why = match &other {
                     Err(e) => e.to_string(),
                     Ok(h) => format!("{:#}", h.view.as_ref().expect_err("an export error")),
@@ -1317,6 +1320,8 @@ pub(crate) fn detach_targets(
 /// Serve a detached session again in this image (an abandoned upgrade).
 pub(crate) fn resume_in_place(node: &Arc<NodeRuntime>, t: Target, fuse: FuseHandoff) {
     let mountpoint = t.info.mountpoint.clone();
+    // The export sealed the lock table: this process serves locks again.
+    t.view.handover_abandoned();
     match FuseSession::resume(
         fuse,
         t.view.clone(),

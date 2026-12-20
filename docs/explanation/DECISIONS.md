@@ -10376,11 +10376,19 @@ process holding no local lock on F: ADR-91's accepted non-holder case.
   staging only its own flush frees. The overrun is bounded by the file's dirty
   kernel pages, already in RAM.
 - **Handover.** Under `--locks cluster`, every inode with write handles in the
-  predecessor's handle table starts quarantined with `handover_writers` set;
-  each release of such a handle decrements it, and the quarantine clears only
-  at zero and after a delivered invalidation. A predecessor-era lock holder's
-  later stores stay refused until its descriptors and mappings are gone.
-  Narrowing it is deferred (Q-KBUF-HANDOVER-NARROW). The seeding happens in
+  predecessor's handle table that the predecessor names as locked (a local
+  lock was ever inserted on it, or a grant, quarantine or taint is in force)
+  starts quarantined with `handover_writers` set; each release of such a
+  handle decrements it, and the quarantine clears only at zero and after a
+  delivered invalidation. A predecessor-era lock holder's later stores stay
+  refused until its descriptors and mappings are gone. Every other inode's
+  pages are non-holder stores, published as in a process without a handover.
+  The set is exported once, sealing the lock table (no local lock enters
+  until the handover is abandoned); past 65536 locked inodes, with cluster
+  locks off, with a poisoned table or in a snapshot without the field, the
+  predecessor names none and all write handles are quarantined. The record
+  of inserted inodes lives in the table of local locks, whose only insertion
+  path writes it. The seeding happens in
   `View::import_handles`, which the engine calls on the view it just built
   from the same dependencies as any other (`open_view`: cluster locks included
   when the node runs them), before any request.

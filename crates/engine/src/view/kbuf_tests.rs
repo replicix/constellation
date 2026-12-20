@@ -1039,6 +1039,17 @@ fn k10e_the_export_names_the_inodes_a_grant_touched() {
     assert!(named(&e), "a lock granted and released");
 }
 
+/// K10c: a view without cluster locks names no set (a successor that runs
+/// them quarantines every write handle) and seals nothing: its table is
+/// the one a process without locks never asks.
+#[test]
+fn k10c_a_view_without_cluster_locks_exports_no_set_and_seals_nothing() {
+    let e = env_with(false, None);
+    assert_eq!(e.fs.export_handles().locked, None);
+    e.hold(GF, 20_000);
+    e.lock(HOLDER);
+}
+
 /// K19: an unlocked `write(2)` of the file (no lock owner: not a writeback,
 /// so not exempt from the view's staging admission) takes the folio the walk
 /// reaches next and waits in admission for the staging the release's own

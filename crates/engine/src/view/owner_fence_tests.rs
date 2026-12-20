@@ -4760,3 +4760,60 @@ fn xfile_x7e_a_holders_write_after_its_files_grant_lapsed_at_the_minter_is_refus
         "file 7's token alone is not live at the minter"
     );
 }
+
+/// ADR-92 (handover), through the view's own lock entry (`lock_acquire`:
+/// what FUSE `SETLK`/`SETLKW` and `flock` and OFD requests all reach, the
+/// kernel naming the owner; the one caller of `LockTables::local_set` is
+/// `ClusterLocks::set_inner`): a fresh file locked through its handle is
+/// named by the export under the handle's own inode, so the next process
+/// quarantines it; another file written through its handle, never locked,
+/// is not named and is not quarantined. The export seals the lock table: a
+/// local lock asked for after it is parked until the handover is abandoned.
+#[test]
+fn a_handover_export_names_the_handles_inode_of_a_file_locked_through_it() {
+    let f = fenced_fs();
+    let caller = Caller::new(0, 0, Some(std::process::id()));
+    let (ino, a, _b) = two_descriptions(&f, &caller, "locked");
+    let (plain, _) = f.create(&caller, ROOT_INO, "plain").unwrap();
+    let plain = plain.attr.ino;
+    try_lock(&f, &caller, ino, a, 0xa).unwrap();
+
+    let snapshot = f.fs.export_handles();
+    let writes = |i: Ino| {
+        snapshot
+            .handles
+            .iter()
+            .filter(|(_, h)| h.write && h.ino == i)
+            .count()
+    };
+    assert_eq!((writes(ino), writes(plain)), (2, 1), "write handles");
+    assert_eq!(snapshot.locked.as_deref(), Some(&[ino][..]));
+
+    // Resumed: only the locked file's write handles are quarantined.
+    let next = fenced_fs();
+    next.fs.import_handles(&snapshot);
+    assert!(next.meta.locks().kq_has(ino), "the locked file");
+    assert!(!next.meta.locks().kq_has(plain), "the never locked one");
+
+    // The export was final: no lock enters until it is abandoned.
+    let lock = |owner| constellation_meta::locks::LocalLock {
+        owner,
+        pid: 1,
+        pid_start: 0,
+        write: true,
+        start: 20,
+        end: 29,
+    };
+    let now = crate::locks::now();
+    let t = f.meta.locks();
+    assert_eq!(
+        t.local_set(ino, lock(0xb), now),
+        constellation_meta::locks::LocalOutcome::Parked
+    );
+    assert_eq!(t.local_locks(ino).len(), 1);
+    f.fs.handover_abandoned();
+    assert_eq!(
+        t.local_set(ino, lock(0xb), now),
+        constellation_meta::locks::LocalOutcome::Done
+    );
+}
