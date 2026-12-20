@@ -5813,6 +5813,26 @@ violations relabelled, 41 seeds passing outright; at plain 2 of 58 (late-applied
 seed 319, nocut seed 1755: the holder's doubt covered most of the root's run, the
 rest was under the ask-cycle floor).
 
+**Amendment, 2026-12-20: a root run counts only if the root could commit its
+settle answer** (decided by the user 2026-12-20; a refinement of the oracle,
+no product change; seed 865, diagnosis in the job notes). A restarted root
+decided and journaled the `Abandoned` refusal of a settle in 6 ms, but its
+reply stayed `Held` for the archive commit, which queued behind a renewal
+round in flight on a slow S3 (0.8 to 1 s per request); the root crashed 436 ms
+into the run the oracle counted (floor 230 ms: the ask cycle only). The rule
+(`judge_runs`, `crates/authority/tests/sim/reach.rs`): a `Via::Root(n)` run
+`[from, to]` counts toward "a sequencer was reachable" only if `to - from` is
+at least the ask-cycle floor, the slow-replies hold-back, and the slowest S3
+request of the run's configuration (`s3_latency_hi_ms + lease_read_extra_ms`,
+no new constant), twice when `n`'s view at `from` has `BUSY_JOB`. A shorter
+run is `no_sequencer_in_time` (cause "root run under one settle commit").
+Safety: the rule only drops runs too short for the product to commit a settle
+answer; an unsettled `EIO` is availability only, and the journaled `Abandoned`
+row dedups any later copy, so the op cannot take effect twice. Runs the
+product can answer (a long run with the product never answering) stay
+violations. Delegates, lease-path and `Itself` runs, and the ceilings are
+unchanged.
+
 **May revert**: no.
 
 See: `crates/authority/src/core/holder.rs` (`settle_refusal`),

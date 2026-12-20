@@ -107,6 +107,18 @@
 //! `no_sequencer_in_time`, not a violation: the product could not have
 //! asked, been answered and heard the answer inside it.
 //!
+//! ADR-58's settle-commit amendment (the user's decision of 2026-12-20, seed
+//! 865): a root answers a settle only after it commits its decision, so a
+//! `Via::Root` run counts only if it lasts the ask-cycle floor plus the
+//! slowest S3 request (`ReachConfig::s3_latency_hi_ms` plus
+//! `lease_read_extra_ms`, no new constant), and a second such request when
+//! the root's core is running a job (`BUSY_JOB`) in its view at the run's
+//! start: the commit queues behind that job's S3 round. Safe because it only
+//! drops runs too short for the product to commit a settle answer; an
+//! unsettled `EIO` is availability only, and the journaled refusal (the
+//! `Abandoned` row) dedups later copies. Such a run is `no_sequencer_in_time`
+//! under the cause "root run under one settle commit".
+//!
 //! ADR-58's in-doubt amendment (the user's decision of 2026-12-08,
 //! Q-ORACLE-DOUBT-ROOT, counted in a column of its own): a lease holder whose
 //! release is in doubt (`Core::release_in_doubt`: its release CAS got no
@@ -215,6 +227,9 @@ fn busy_names(b: u8) -> String {
 pub const WHY_UNDER_ASK_CYCLE: &str = "less than one ask cycle";
 pub const WHY_NO_LEASE_READ_RETRY: &str = "less than one lease-read retry";
 pub const WHY_HOLDER_NOT_USABLE: &str = "its own lease is not usable";
+/// ADR-58's settle-commit amendment (2026-12-20): a root run too short for the
+/// root to commit a settle answer.
+pub const WHY_UNDER_SETTLE_COMMIT: &str = "less than one settle commit";
 
 /// The causes of those reasons, counted in a column of their own by the
 /// ratchet (`m03_the_configurations_at_zero_violations_stay_there`).
@@ -222,6 +237,7 @@ pub const CAUSE_UNDER_ASK_CYCLE: &str = "no-sequencer-in-time/root run under one
 pub const CAUSE_NO_LEASE_READ_RETRY: &str =
     "no-sequencer-in-time/claim, no room for a lease-read retry";
 pub const CAUSE_HOLDER_NOT_USABLE: &str = "no-sequencer-in-time/holder's lease not usable";
+pub const CAUSE_UNDER_SETTLE_COMMIT: &str = "no-sequencer-in-time/root run under one settle commit";
 
 /// ADR-58's in-doubt amendment (user decision 2026-12-08, Q-ORACLE-DOUBT-ROOT):
 /// the mark of the reason and its cause, counted in a ratchet column of its own.
@@ -436,6 +452,9 @@ struct Inner {
     doubt_retry_ms: u64,
     /// The slowest S3 request (`ReachConfig::s3_latency_hi_ms`).
     s3_hi_ms: u64,
+    /// The slowest S3 request a root's commit can wait on: the slowest
+    /// request plus what the slow lease reads add (`ReachConfig`).
+    slow_s3_ms: u64,
     /// `(at, node)`: a view that said both a continuation epoch and a
     /// release in doubt, a state the product forbids (an epoch hold gives up
     /// a release in doubt at once): the run fails on it.
@@ -584,6 +603,7 @@ impl Reach {
         g.recall_ms = 2 * c.p2p_delay_hi_ms + 2 * c.s3_latency_hi_ms;
         g.doubt_retry_ms = c.release_reread_retry_cap_ms;
         g.s3_hi_ms = c.s3_latency_hi_ms;
+        g.slow_s3_ms = c.s3_latency_hi_ms + c.lease_read_extra_ms;
     }
 
     /// ADR-58's in-doubt amendment: how long after its S3 path is up (and its
@@ -2614,6 +2634,25 @@ fn judge_runs(
                 continue;
             }
         }
+        // ADR-58's settle-commit amendment (2026-12-20): a root answers a
+        // settle only once its decision is committed: one S3 request, and a
+        // second when its core is running a job (a renewal round in flight)
+        // that the commit queues behind. A run shorter than the ask cycle
+        // plus that is one the product could not have answered inside.
+        if let Via::Root(n) = via {
+            let job_ahead = view_at(g, from, n).is_some_and(|v| v.busy & BUSY_JOB != 0);
+            let commit = g.slow_s3_ms.saturating_mul(if job_ahead { 2 } else { 1 });
+            if to - from < g.root_floor_ms + held_back + commit {
+                under_floor.get_or_insert(format!(
+                    "root {n} was reachable only over [{from}, {to}] ms, {WHY_UNDER_SETTLE_COMMIT} \
+                     ({} ms: the ask cycle, {held_back} ms of held-back replies and {commit} ms \
+                     for the commit of its answer{})",
+                    g.root_floor_ms,
+                    if job_ahead { ", behind a running job" } else { "" }
+                ));
+                continue;
+            }
+        }
         // (Deliberately conservative: the root's floor includes two P2P hops
         // that the requester as the sequencer does not make; the option the
         // user approved as written.)
@@ -3145,16 +3184,81 @@ mod tests {
             };
             assert!(why.contains("less than one ask cycle (320 ms"), "{why}");
         }
+        // From an ask cycle (320 ms) on, a root also needs one S3 request
+        // (40 ms here) to commit its answer (2026-12-20): 320 ms to 359 ms
+        // is none in time, 360 ms a sequencer.
+        for ms in [320, 359] {
+            let v = root_run(ms);
+            let Verdict::NoSequencerInTime { why } = &v else {
+                panic!("{ms} ms leaves no room to commit: {v:?}");
+            };
+            assert!(why.contains(WHY_UNDER_SETTLE_COMMIT), "{why}");
+        }
         assert!(
             matches!(
-                root_run(320),
+                root_run(360),
                 Verdict::Reachable {
                     via: Via::Root(1),
                     ..
                 }
             ),
-            "320 ms is an ask cycle: {:?}",
-            root_run(320)
+            "360 ms is an ask cycle and a commit: {:?}",
+            root_run(360)
+        );
+    }
+
+    /// The settle-commit amendment (2026-12-20, seed 865): a root whose core
+    /// runs a job when the run begins (a renewal round in flight, S3 slow)
+    /// commits its answer behind that round's S3 request: the run needs a
+    /// second one. 360 ms is a sequencer for an idle root, none in time for a
+    /// busy one; 400 ms is one for both.
+    #[test]
+    fn a_root_running_a_job_needs_a_second_s3_request_to_commit() {
+        let run = |ms: u64, busy: u8| {
+            let r = world();
+            r.lease_landed_at(3_500, 1, 8_000, false);
+            r.note_view_at(3_800, 1, Held::Lease, vec![], vec![], busy);
+            r.stopped_at(1, 3_900, 7_000 - ms);
+            r.classify(q(3))
+        };
+        for busy in [0, BUSY_GATE] {
+            assert!(
+                matches!(run(360, busy), Verdict::Reachable { .. }),
+                "{:?}",
+                run(360, busy)
+            );
+        }
+        let v = run(360, BUSY_JOB);
+        let Verdict::NoSequencerInTime { why } = &v else {
+            panic!("a busy root needs two requests: {v:?}");
+        };
+        assert!(why.contains(WHY_UNDER_SETTLE_COMMIT), "{why}");
+        assert!(why.contains("behind a running job"), "{why}");
+        assert!(
+            matches!(run(400, BUSY_JOB), Verdict::Reachable { .. }),
+            "{:?}",
+            run(400, BUSY_JOB)
+        );
+    }
+
+    /// The oracle keeps its teeth: a root reachable for seconds, busy with a
+    /// job at the start, is a sequencer, so an `EIO` told over such a run
+    /// (the product never answered) is still a violation.
+    #[test]
+    fn a_long_root_run_with_a_job_is_still_a_sequencer() {
+        let r = world();
+        r.lease_landed_at(3_500, 1, 9_000, false);
+        r.note_view_at(3_800, 1, Held::Lease, vec![], vec![], BUSY_JOB);
+        let v = r.classify(q(3));
+        assert!(
+            matches!(
+                v,
+                Verdict::Reachable {
+                    via: Via::Root(1),
+                    ..
+                }
+            ),
+            "{v:?}"
         );
     }
 

@@ -858,8 +858,8 @@ impl Unsettled {
             super::reach::Verdict::NoSequencerInTime { why } => {
                 use super::reach::{
                     CAUSE_HOLDER_IN_DOUBT, CAUSE_HOLDER_NOT_USABLE, CAUSE_NO_LEASE_READ_RETRY,
-                    CAUSE_UNDER_ASK_CYCLE, WHY_HOLDER_IN_DOUBT, WHY_HOLDER_NOT_USABLE,
-                    WHY_NO_LEASE_READ_RETRY, WHY_UNDER_ASK_CYCLE,
+                    CAUSE_UNDER_ASK_CYCLE, CAUSE_UNDER_SETTLE_COMMIT, WHY_HOLDER_IN_DOUBT, WHY_HOLDER_NOT_USABLE,
+                    WHY_NO_LEASE_READ_RETRY, WHY_UNDER_ASK_CYCLE, WHY_UNDER_SETTLE_COMMIT,
                 };
                 if why.contains(WHY_HOLDER_IN_DOUBT) {
                     CAUSE_HOLDER_IN_DOUBT.into()
@@ -867,6 +867,8 @@ impl Unsettled {
                     CAUSE_HOLDER_NOT_USABLE.into()
                 } else if why.contains(WHY_UNDER_ASK_CYCLE) {
                     CAUSE_UNDER_ASK_CYCLE.into()
+                } else if why.contains(WHY_UNDER_SETTLE_COMMIT) {
+                    CAUSE_UNDER_SETTLE_COMMIT.into()
                 } else if why.contains(WHY_NO_LEASE_READ_RETRY) {
                     CAUSE_NO_LEASE_READ_RETRY.into()
                 } else if why.contains("holds nothing") {
