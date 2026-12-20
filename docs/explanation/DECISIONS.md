@@ -8169,8 +8169,9 @@ delay beside the lease path, and its second deadline asks once more.
     before the refusal committed). After every event the core compares the
     reached ones of the epoch's carrier and the cached holder (not this node)
     with those it last saw; when one is new, every settle on the tick's path
-    (`settle_tick_base_fits`, held or not) whose tick is armed with `ask_k` of
-    2 or more restarts at a backoff: `ask_k` 0, due a backoff after its last
+    (`settle_tick_base_fits`, held or not) whose armed tick is due more than a
+    backoff from now (a delay grown while no root was reached; one due sooner
+    is left alone) restarts at a backoff: `ask_k` 0, due a backoff after its last
     ask less its rid spread, and no sooner than that spread from now, so
     settles that learn the root together do not ask in step. The in-flight
     guard and the young-probe guard of the tick are unchanged, and the final

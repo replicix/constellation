@@ -8819,10 +8819,18 @@ impl Core {
             return;
         }
         let backoff = self.cfg.forward_backoff_ms.max(10);
+        let late = i64::try_from(backoff).unwrap_or(i64::MAX);
+        // Only a tick that would fire more than a backoff from now (a delay
+        // grown while no root was reached) misses the root's window; one due
+        // within a backoff is left as it is.
         let grown: Vec<Rid> = self
             .clients
             .iter()
-            .filter(|(_, c)| c.ask_timer.is_some() && c.ask_k >= 2)
+            .filter(|(_, c)| {
+                c.ask_timer.and_then(|t| self.timer_at(t)).is_some_and(
+                    |at| matches!(at, super::TimerAt::Wait(at) if at.since(now.wait) > late),
+                )
+            })
             .map(|(rid, _)| *rid)
             .filter(|rid| self.settle_tick_base_fits(*rid))
             .collect();
