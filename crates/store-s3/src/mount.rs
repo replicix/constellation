@@ -962,4 +962,65 @@ mod tests {
             "nothing was recorded"
         );
     }
+
+    /// The nonce is handed to the directory before the record holds it, and it
+    /// is the record's: a crash after the PUT then leaves it pending.
+    #[tokio::test]
+    async fn the_nonce_is_noted_before_the_record_holds_it() {
+        let store = mem();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let grant = super::adopt_mount(
+            store.clone(),
+            1,
+            &params(0, 1),
+            &MountHooks {
+                known: LocalNonces::default(),
+                restored: &|| Ok(()),
+                will_write: &|n| {
+                    let held = read_record(store.as_ref(), 1);
+                    seen.lock()
+                        .unwrap()
+                        .push((n.to_string(), futures::executor::block_on(held)));
+                    Ok(())
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 1, "once per write");
+        assert!(
+            seen[0].1.as_ref().unwrap().is_none(),
+            "before the PUT landed"
+        );
+        assert_eq!(seen[0].0, grant.nonce);
+        assert_eq!(record(&store).await.nonce, grant.nonce);
+    }
+
+    /// An extension notes its nonce before its write too.
+    #[tokio::test]
+    async fn an_extension_notes_its_nonce_before_the_record_holds_it() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let noted = std::sync::Mutex::new(Vec::new());
+        super::extend_ino_reserve(
+            store.clone(),
+            1,
+            Backend::Conditional,
+            a.incarnation,
+            a.ino_hi,
+            0,
+            RESERVE,
+            SPACE,
+            &|n| {
+                noted.lock().unwrap().push(n.to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let noted = noted.into_inner().unwrap();
+        assert_eq!(noted, vec![record(&store).await.nonce]);
+        assert_ne!(noted[0], a.nonce);
+    }
 }

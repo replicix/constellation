@@ -7405,6 +7405,20 @@ impl crate::Meta {
 mod tests {
     use super::*;
 
+    /// A seeded table never carries its 40-bit counter into the incarnation's
+    /// bits: the grant that would is refused (the process dies; its next mount
+    /// has a new incarnation). Red before: the id repeated an earlier
+    /// incarnation's.
+    #[test]
+    #[should_panic(expected = "2^40 ids are used up")]
+    fn a_seeded_table_refuses_to_carry_into_the_incarnations_bits() {
+        let t = LockTables::default();
+        t.seed_ids((3u64 << 40) | ((1u64 << 40) - 2));
+        let g = |ino| t.grant(1, 2, ino, LockMode::Shared, WaitMs(1_000), 1);
+        g(10); // the last id of incarnation 3
+        g(11); // would be incarnation 4's first
+    }
+
     fn held(mode: LockMode, until: i64) -> HeldGrant {
         HeldGrant {
             id: GrantId { node: 1, seq: 1 },

@@ -115470,4 +115470,16 @@ mod echo_requester {
             }
         )));
     }
+
+    /// An incarnation's 2^40 op ids are its own: the one that would carry
+    /// into the incarnation's bits is refused (the process dies; its next
+    /// mount has a new incarnation).
+    #[test]
+    #[should_panic(expected = "2^40 ids are used up")]
+    fn op_ids_never_carry_into_the_incarnations_bits() {
+        let mut core = Core::new(Config::defaults(1, 3));
+        core.next_op = (3u64 << 40) | ((1 << 40) - 2);
+        core.op_id(); // the second to last
+        core.op_id(); // the last one is not handed out
+    }
 }
