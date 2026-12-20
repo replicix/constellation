@@ -907,3 +907,34 @@ fn inbask_i5c_without_the_reroute_there_is_no_final_ask() {
     assert_eq!(s.h.core.stats.settle_final_asks_inbox, 0, "{all:?}");
     assert_eq!(inbox_asks(&s.h), 0);
 }
+
+/// ADR-84 and ADR-77: a held settle that withdraws its batches and sits on
+/// the lease path is asked by the tick, the root only, beside the batches
+/// (with the inbox fence) and no tombstone is written for it.
+#[test]
+fn inbask_i_held_a_held_withdrawing_settle_asks_the_root_only() {
+    let (mut s, fwd) = rerouted();
+    answer(&mut s.h, 1, fwd, MutateOutcome::NotHolder { holder: 0 });
+    assert_eq!(phase(&s.h, s.rid), Phase::WaitingLease);
+    s.h.core.cfg.ack_s3 = true;
+    s.h.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    assert!(s.h.core.hold_applies(s.rid, &s.h.meta));
+    let (out, asks) = tick_on(&mut s);
+    assert!(!asks.is_empty(), "no ask: {out:?}");
+    assert!(asks.iter().all(|(to, _)| *to == 1), "{asks:?}");
+    assert!(sends(&out).iter().all(|(_, m)| !matches!(
+        m,
+        PeerMsg::MutateRequest {
+            inbox_ever: false,
+            ..
+        }
+    )));
+    assert!(s.h.core.stats.settle_held_asks >= 1);
+    assert!(
+        !s3_ops(&out)
+            .iter()
+            .any(|(_, op)| matches!(op, S3Op::InboxTombstone { .. })),
+        "{out:?}"
+    );
+    assert!(!s.h.core.clients[&s.rid].inbox_keys.is_empty());
+}

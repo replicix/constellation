@@ -618,6 +618,59 @@ fn qsla_k3_probes_leave_the_acquisition_alone_and_a_won_lease_resolves() {
     assert!(!told_in_doubt(&out, s.rid), "{out:?}");
 }
 
+/// A held (ADR-77, `ack=s3`) settle on the lease path, whose hold ran out
+/// before the settle began (`undecided_at` unset); `cached` is the cached
+/// holder.
+fn held_on_the_lease_path(cached: Option<NodeId>) -> Settling {
+    let mut s = settling(Policy::Client, cached);
+    s.r.core.cfg.ack_s3 = true;
+    s.r.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
+    onto_the_lease_path(&mut s);
+    assert!(
+        s.r.core.hold_applies(s.rid, &s.r.meta),
+        "the settle is not held"
+    );
+    assert!(s.r.core.clients[&s.rid].undecided_at.is_none());
+    s
+}
+
+/// Node 2 sees only the nodes in `up` linked and reached (a lost link counts
+/// once the P2P grace has passed: `grace`).
+fn only_reaching(h: &mut Harness, up: &[NodeId], grace: bool) {
+    h.step(Event::Peers {
+        registry_complete: true,
+        links: [1, 3]
+            .into_iter()
+            .map(|node| {
+                let on = up.contains(&node);
+                crate::event::PeerLink {
+                    node,
+                    connected: on,
+                    last_seen: None,
+                    rtt_ms: on.then_some(1),
+                    since: on.then_some(WaitMs(0)),
+                }
+            })
+            .collect(),
+        lapses: 0,
+    });
+    for node in [1, 3] {
+        h.core.note_p2p_result(h.clk(), node, up.contains(&node));
+    }
+    if grace {
+        h.advance(h.core.cfg.inbox_p2p_grace_ms + 1);
+    }
+    for node in [1, 3] {
+        assert_eq!(h.core.reaches(h.clk(), node), up.contains(&node));
+    }
+}
+
+/// What a tick must leave alone: the phase, the retry timer, the attempts.
+fn tick_state(s: &Settling) -> (Phase, Option<TimerId>, u32) {
+    let c = &s.r.core.clients[&s.rid];
+    (c.phase.clone(), c.timer, c.attempts)
+}
+
 /// qsla K4 (`sticky-s4-merge+unsettled` lr seed 1622: a held settle, its
 /// hold run out before the settle began, sat on the lease path and asked
 /// nobody while the root came back): an `ack=s3` settle that an ADR-77 hold
@@ -625,16 +678,170 @@ fn qsla_k3_probes_leave_the_acquisition_alone_and_a_won_lease_resolves() {
 /// spends no attempt. Fails on the parent: nothing is sent.
 #[test]
 fn qsla_k4_a_held_ack_s3_settle_asks_the_root_only() {
-    let mut s = settling(Policy::Client, Some(1));
-    s.r.core.cfg.ack_s3 = true;
-    s.r.core.clients.get_mut(&s.rid).expect("op").ns_open_sends = 1;
-    onto_the_lease_path(&mut s);
-    assert!(s.r.core.hold_applies(s.rid, &s.r.meta), "the settle is not held");
+    let mut s = held_on_the_lease_path(Some(1));
     let out = run_for(&mut s.r, 1_500);
     let asked: Vec<NodeId> = forwards(&out).iter().map(|(n, _)| *n).collect();
     assert!(!asked.is_empty(), "the held settle asked nobody: {out:?}");
     assert!(asked.iter().all(|n| *n == 1), "asked a peer: {asked:?}");
     assert_eq!(s.r.core.clients[&s.rid].attempts, 0);
+    assert!(s.r.core.stats.settle_held_asks >= 1);
+}
+
+/// qsla K4b (seed 1622's path): the root answers the held tick's ask `Busy`;
+/// that refreshes the hold (`undecided_at`), so the second deadline holds
+/// the end instead of telling the op in doubt. Fails on the parent: the tick
+/// asks nobody, the hold never starts and the op is in doubt.
+#[test]
+fn qsla_k4b_a_root_busy_to_the_held_tick_holds_the_end() {
+    let mut s = held_on_the_lease_path(Some(1));
+    let mut out = run_for(&mut s.r, 60);
+    let asks = settle_asks(&out);
+    let [(1, req)] = asks.as_slice() else {
+        panic!("expected one ask of the root: {out:?}");
+    };
+    out.extend(answer(&mut s.r, 1, *req, MutateOutcome::Busy));
+    assert!(s.r.core.clients[&s.rid].undecided_at.is_some());
+    let id = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+        panic!("no deadline timer");
+    };
+    s.r.advance(u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead"));
+    let out = s.r.step(Event::Timer { id });
+    assert!(!told_in_doubt(&out, s.rid), "{out:?}");
+    assert_eq!(s.r.core.stats.client_unsettled_eio, 0);
+    let id2 = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at2)) = s.r.core.timer_at(id2) else {
+        panic!("no moved deadline timer");
+    };
+    assert!(
+        at2.0 > at.0,
+        "the deadline did not move: {} {}",
+        at2.0,
+        at.0
+    );
+}
+
+/// qsla K4c: the held tick leaves the phase, the retry timer and the
+/// attempts as they are (it is a probe beside the lease path, not a hold
+/// round: `rearm_hold_ask` cancels the timer and moves the phase).
+#[test]
+fn qsla_k4c_the_held_tick_leaves_the_phase_and_the_timer() {
+    let mut s = held_on_the_lease_path(Some(1));
+    let mut asked = false;
+    for _ in 0..150 {
+        let before = tick_state(&s);
+        s.r.advance(10);
+        let out = fire_due(&mut s.r);
+        if !settle_asks(&out).is_empty() {
+            asked = true;
+            assert_eq!(tick_state(&s), before, "a tick moved the op: {out:?}");
+            break;
+        }
+    }
+    assert!(asked, "no tick asked");
+}
+
+/// qsla K4d: a probe that no answer reached stands in for the held tick's
+/// next asks until a forward timeout has passed.
+#[test]
+fn qsla_k4d_an_unanswered_held_ask_is_not_repeated_within_a_forward_timeout() {
+    let mut s = held_on_the_lease_path(Some(1));
+    let first = run_for(&mut s.r, 60);
+    assert_eq!(settle_asks(&first).len(), 1, "{first:?}");
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let early = run_for(&mut s.r, fwd - 120);
+    assert!(settle_asks(&early).is_empty(), "{early:?}");
+    let later = run_for(&mut s.r, 300);
+    assert_eq!(settle_asks(&later).len(), 1, "{later:?}");
+}
+
+/// qsla K4e: with the root out of reach the held tick sends nothing, to
+/// nobody (not even to the holder of the touched generation, which is
+/// reached), and leaves the lease retry timer and the attempts; once the
+/// root is reached again it is asked within a forward timeout.
+#[test]
+fn qsla_k4e_an_unreached_root_is_not_asked_and_no_holder_stands_in() {
+    let mut s = held_on_the_lease_path(Some(1));
+    let dir = s.r.meta.allocate_ino(ROOT_INO).unwrap();
+    let seq = s.r.meta.applied_seq().unwrap_or(0) + 1;
+    Replica::apply_segment(
+        &s.r.meta,
+        seq,
+        1,
+        0,
+        &[],
+        &[],
+        &[
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, 7, dir, constellation_meta::SubtreeKind::Sticky),
+        ],
+    )
+    .unwrap();
+    assert!(Replica::delegation_table(&s.r.meta)
+        .iter()
+        .any(|e| e.gen == 7 && e.node == 3));
+    s.r.core.clients.get_mut(&s.rid).expect("op").touched_gen = 7;
+    only_reaching(&mut s.r, &[3], true);
+    let id = s.r.core.clients[&s.rid].deadline;
+    let Some(TimerAt::Wait(at)) = s.r.core.timer_at(id) else {
+        panic!("no deadline timer");
+    };
+    let left = u64::try_from(at.0 - s.r.clk().wait.0).expect("ahead");
+    assert!(left > 400, "no room to run: {left}");
+    let before = tick_state(&s);
+    let out = run_for(&mut s.r, left / 3);
+    assert!(
+        forwards(&out).is_empty(),
+        "sent with the root out of reach: {out:?}"
+    );
+    assert_eq!(tick_state(&s), before);
+    only_reaching(&mut s.r, &[1, 3], false);
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let out = run_for(&mut s.r, (fwd + 10).min(left / 3));
+    let asked: Vec<NodeId> = forwards(&out).iter().map(|(n, _)| *n).collect();
+    assert_eq!(asked, vec![1], "{out:?}");
+}
+
+/// qsla K4f: the root is chosen as the normal tick chooses it: a node whose
+/// undecided answer the hold heard, or the epoch's carrier (a new root after
+/// a takeover), is asked when the cached holder is out of reach.
+#[test]
+fn qsla_k4f_a_new_root_is_asked_when_the_cached_holder_is_out_of_reach() {
+    for carried in [false, true] {
+        let mut s = held_on_the_lease_path(Some(1));
+        {
+            let c = s.r.core.clients.get_mut(&s.rid).expect("op");
+            if !carried {
+                c.undecided_from = Some(3);
+            }
+        }
+        if carried {
+            s.r.core.pr.carried = Some(crate::event::Carrier {
+                node: 3,
+                epoch: 5,
+                expires_unix_ms: i64::MAX,
+            });
+        }
+        only_reaching(&mut s.r, &[3], true);
+        let out = run_for(&mut s.r, 1_500);
+        let asked: Vec<NodeId> = forwards(&out).iter().map(|(n, _)| *n).collect();
+        assert!(
+            !asked.is_empty(),
+            "carried {carried}: nobody asked: {out:?}"
+        );
+        assert!(
+            asked.iter().all(|n| *n == 3),
+            "carried {carried}: {asked:?}"
+        );
+    }
 }
 
 /// qsla K6 (passes on the parent): a settle that already took a final ask,

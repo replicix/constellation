@@ -7994,6 +7994,15 @@ a sequencer is alive and has not decided the rid.
   cadence until its deadline and spends no attempt (`retry_or_lease`), so a
   silent forward, a lost reply or a `Busy` never sends it to the lease path,
   where nothing asks again before the hold ends with the root alive.
+- A held settle that is on the lease path nevertheless (its attempts were
+  spent before the hold applied, or the hold had run out when the settle
+  began) is asked by ADR-78's tick: the root only, routed 0, with ADR-78's
+  probe (the phase, the retry timer and the attempts stay, one in flight, the
+  tick's cadence); no node is asked while no root is reached. Its answers
+  refresh the hold as the idle re-ask's do. The tick does not read or set the
+  final ask's once-per-silence flag: the end still waits one settle window
+  past the root's last answer, and the tick asks for as long as the settle
+  waits on the lease path.
 - The final ask: before a silence-ended `EIO`, a root still reached is asked
   once more and the end waits one forward timeout (as ADR-58 C5 does); any
   answer refreshes the hold.
@@ -8148,9 +8157,13 @@ delay beside the lease path, and its second deadline asks once more.
 - The tick does not probe peers where the settle is ADR-77's (`hold_applies`:
   that hold keeps its own retry rule and final ask, and a peer's `Busy` must not
   refresh its `undecided_at`); it asks such a settle on the lease path the root
-  only, as the hold's idle ask does (a hold that ran out before the settle began
-  left it silent for the whole window while the root came back). The tick does
-  not run in an epoch that refuses writes (ADR-58 C2's own path),
+  only, routed 0, by the same probe (in-flight guard, cadence, phase, retry
+  timer and attempts as above): the root is the held-by node, the node whose
+  undecided answer was heard, the epoch's carrier or the cached holder, the
+  first one reached, and none is asked while no root is reached (the holder of
+  the touched generation is not asked in its place). A hold that ran out before
+  the settle began left it silent for the whole window while the root came back.
+  The tick does not run in an epoch that refuses writes (ADR-58 C2's own path),
   for a settle with an inbox batch, on a node that holds the lease or the epoch
   hold (`lease.held`, `epoch_held()`: its own acquisition resolves the op), with
   peer-to-peer or forwarding off, or for `System`, replay and best-effort ops.

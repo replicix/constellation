@@ -8656,12 +8656,12 @@ impl Core {
     /// withdrawal owns, once the inbox reroute sent it to the lease path:
     /// `inbox_ask_ok`), where nodes can be asked and the epoch takes writes.
     fn settle_ask_fits(&self, rid: Rid, replica: &dyn Replica) -> bool {
-        self.settle_ask_fits_held_ok(rid) && !self.hold_applies(rid, replica)
+        self.settle_tick_base_fits(rid) && !self.hold_applies(rid, replica)
     }
 
-    /// [`Self::settle_ask_fits`] without its ADR-77 clause: the tick's other
-    /// conditions, which a held settle must meet as well.
-    fn settle_ask_fits_held_ok(&self, rid: Rid) -> bool {
+    /// [`Self::settle_ask_fits`] without its ADR-77 clause: the conditions
+    /// the tick has whether the settle is held or not.
+    fn settle_tick_base_fits(&self, rid: Rid) -> bool {
         self.clients.get(&rid).is_some_and(|c| {
             c.settle
                 && matches!(c.origin, Origin::Client)
@@ -8702,7 +8702,8 @@ impl Core {
     /// ADR-78: the tick. A settle that still waits for the lease probes one
     /// reachable node beside the lease path (`settle_probe_to`: the phase,
     /// the retry timer and the attempts stay as they are) and arms the next
-    /// tick. A tick that finds the settle off the lease path, or no longer
+    /// tick; one that an ADR-77 hold applies to asks the root only
+    /// (`settle_ask_root`), the same way. A tick that finds the settle off the lease path, or no longer
     /// one the tick asks for, ends the chain: the next entry arms it again.
     pub(crate) fn on_settle_ask(
         &mut self,
@@ -8719,21 +8720,20 @@ impl Core {
             c.ask_k = 0;
             return;
         }
-        if self.settle_ask_fits_held_ok(rid) && self.hold_applies(rid, replica) {
-            // ADR-77's hold keeps the tick from probing peers (their `Busy`
-            // must not refresh `undecided_at`), but a held settle that sits
-            // on the lease path asks the root, whose answers are the hold's,
-            // as the hold's own idle ask does: a hold that ran out before the
-            // settle began left it silent for the whole window while the
-            // root came back (`sticky-s4-merge+unsettled` lr seed 1622).
-            if let Some(c) = self.clients.get_mut(&rid) {
-                c.last_settle_ask = Some(now.wait);
-            }
-            self.rearm_hold_ask(now, rid, replica, out);
-            self.arm_settle_ask(now, rid, out);
+        if !self.settle_tick_base_fits(rid) {
             return;
         }
-        if !self.settle_ask_fits(rid, replica) {
+        if self.hold_applies(rid, replica) {
+            // ADR-77's hold keeps the tick from probing peers (their `Busy`
+            // must not refresh `undecided_at`), but a held settle that sits
+            // on the lease path asks the root, whose answers are the hold's:
+            // a hold that ran out before the settle began left it silent for
+            // the whole window while the root came back
+            // (`sticky-s4-merge+unsettled` lr seed 1622).
+            if self.settle_ask_root(now, rid, replica, out) == SettleAsk::Sent {
+                self.stats.settle_held_asks += 1;
+            }
+            self.arm_settle_ask(now, rid, out);
             return;
         }
         let beside_batches = self
@@ -8747,6 +8747,57 @@ impl Core {
             }
         }
         self.arm_settle_ask(now, rid, out);
+    }
+
+    /// ADR-78 on a held settle (ADR-77): the tick's probe, pinned to the root
+    /// (routed 0), as it is a probe like any other: the in-flight guard, the
+    /// phase, the retry timer and the attempts stay as they are. The root is
+    /// the node whose word the hold waits for, chosen as the hold's final ask
+    /// chooses it plus the epoch's carrier (a new root after a takeover); it
+    /// must be reached now, else nothing is sent (no holder of a generation is
+    /// asked in its place, and nothing goes to a node that is out of reach).
+    fn settle_ask_root(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> SettleAsk {
+        let timeout = i64::try_from(self.cfg.forward_timeout_ms).unwrap_or(i64::MAX);
+        let me = self.cfg.node_id;
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return SettleAsk::None;
+        };
+        // (As the rotation's tick: one that sends nothing still counts as the
+        // last, so the next one is a delay away.)
+        c.last_settle_ask = Some(now.wait);
+        let candidates = [
+            c.held_by.filter(|(_, gen)| *gen == 0).map(|(node, _)| node),
+            c.undecided_from,
+            self.pr.carried.map(|c| c.node),
+            self.lease.cached_holder,
+        ];
+        let Some(root) = candidates
+            .into_iter()
+            .flatten()
+            .filter(|node| *node != 0 && *node != me)
+            .find(|node| self.reaches(now, *node))
+        else {
+            return SettleAsk::None;
+        };
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return SettleAsk::None;
+        };
+        if let Some((req, _, at)) = c.probe {
+            if now.wait.since(at) < timeout {
+                return SettleAsk::InFlight;
+            }
+            c.probe = None;
+            self.by_req.remove(&req);
+        }
+        c.ask_k = c.ask_k.saturating_add(1);
+        self.settle_probe_to(now, rid, root, true, replica, out);
+        SettleAsk::Sent
     }
 
     /// ADR-78: probe the next reachable node of the rotation (the epoch's
