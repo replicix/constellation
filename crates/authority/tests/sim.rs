@@ -8293,10 +8293,13 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// (the rebase onto ADR-87's answers and ADR-88 moved 2698, 545 and 831 off the
 /// path (no unresolved release): 1347, 1558 and 1791 of 0 to 1,999 took their
 /// places.)
+/// (ADR-78's held settle asking the root moved 1347 off the path; of seeds
+/// 0..2,999 the finder `find_release_in_doubt_wait_seeds` gives 1558, 1791,
+/// 2052, 2452 and 2956, and the pin runs 2052, 1558 and 1791.)
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [1347, 1558, 1791] {
+    for seed in [2052, 1558, 1791] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -8340,6 +8343,51 @@ fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
         renewals >= 1,
         "no renewal lifted a fence: the path of the fix is not exercised"
     );
+}
+
+/// Re-pin helper for `regression_a_release_in_doubt_waits_and_asks_the_peers`:
+/// lists the seeds of `locks-unlinked-delegated-blips+unsettled` that reach an
+/// unresolved release, lift a fence with a renewal and leave no unsettled `EIO`,
+/// on this tree's timing. `AUTHORITY_SIM_START`/`AUTHORITY_SIM_SEEDS` as for
+/// `long_random`; `AUTHORITY_SIM_THREADS` threads.
+#[test]
+#[ignore]
+fn find_release_in_doubt_wait_seeds() {
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(d)
+    };
+    let start = env("AUTHORITY_SIM_START", 0);
+    let seeds: Vec<u64> = (start..start + env("AUTHORITY_SIM_SEEDS", 2_000)).collect();
+    let threads = env("AUTHORITY_SIM_THREADS", 6).max(1) as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(&seed) = seeds.get(i) else { break };
+                let cfg = SimConfig {
+                    strict_unsettled: true,
+                    ..locks_unlinked_blips_config()
+                };
+                let Ok(r) = run_seed(seed, cfg) else { continue };
+                let left = r.unsettled_isolated
+                    + r.unsettled_no_sequencer_in_time
+                    + r.unsettled_generation_tail_unreachable
+                    + r.unsettled_violations;
+                let sum = |f: fn(&constellation_authority::Stats) -> u64| {
+                    r.stats.values().map(f).sum::<u64>()
+                };
+                let (unresolved, renewals) =
+                    (sum(|s| s.release_unresolved), sum(|s| s.release_unresolved_renewals));
+                if left == 0 && unresolved > 0 && renewals > 0 {
+                    eprintln!("release-in-doubt seed {seed}: unresolved {unresolved}, renewals {renewals}");
+                }
+            });
+        }
+    });
 }
 
 /// The release CAS a node timed out on is applied by S3 later
