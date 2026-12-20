@@ -28627,8 +28627,11 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
 /// to rid 1.1.21's `EIO` at 37,431 ms, `LeasePath` during [34431, 34626]; the
 /// fenced re-judgement still finds the lease path reachable.)
 /// (The settle-ask root cadence of Q-SETTLE-ASK-CAP moved seed 1204 off the
-/// path, its run passing: seed 704 of the same label tells one `EIO` with a
-/// `LeasePath` span, during [21915, 22025], the message the pin reads.)
+/// path, its run passing. Of seeds 0..1,499 the finder
+/// `find_fenced_root_lease_path_seeds` gives 619, 634, 1040, 1183, 1331 and
+/// 1345, each blamed first on a root (main's judgement, named in the message)
+/// and left with the lease path once the fence takes the root out; the pin
+/// runs 619, `LeasePath` during [40228, 41266].)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -28636,14 +28639,61 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(704, config).expect_err("seed 704 still tells a violation");
+    let e = run_seed(619, config).expect_err("seed 619 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [21915, 22025]")
+            && e.contains("LeasePath during [40228, 41266]")
             && e.contains("(1 I4 "),
         "{e}"
     );
+    // Non-vacuous: main's judgement had found a root, the one the fence took out.
+    assert!(e.contains("main's judgement: Some(Root("), "{e}");
     assert!(!e.contains(sim::reach::WHY_HOLDER_IN_DOUBT), "{e}");
+}
+
+/// Re-pin helper for `oradoubt_the_fence_hides_no_other_reachable_span`: lists
+/// the seeds of `flex-tight-late-applied+unsettled` at lr whose run tells one
+/// `LeasePath` violation after main's judgement had found a root reachable
+/// (the root the in-doubt fence took out). `AUTHORITY_SIM_START` /
+/// `AUTHORITY_SIM_SEEDS` as for `long_random`; `AUTHORITY_SIM_THREADS` threads.
+#[test]
+#[ignore]
+fn find_fenced_root_lease_path_seeds() {
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(d)
+    };
+    let start = env("AUTHORITY_SIM_START", 0);
+    let seeds: Vec<u64> = (start..start + env("AUTHORITY_SIM_SEEDS", 2_000)).collect();
+    let threads = env("AUTHORITY_SIM_THREADS", 6).max(1) as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(&seed) = seeds.get(i) else { break };
+                let config = SimConfig {
+                    lease_reads: SLOW_LEASE_READS,
+                    ..label_config("flex-tight-late-applied+unsettled")
+                };
+                let Err(e) = run_seed(seed, config) else { continue };
+                if e.contains("although a sequencer was reachable")
+                    && e.contains("LeasePath during")
+                    && e.contains("main's judgement: Some(Root(")
+                    && e.contains("(1 I4 ")
+                    && !e.contains(sim::reach::WHY_HOLDER_IN_DOUBT)
+                {
+                    let span = e.split("LeasePath during ").nth(1).unwrap_or("");
+                    eprintln!(
+                        "fenced-root lease-path seed {seed}: {}",
+                        &span[..span.find(']').map_or(0, |k| k + 1)]
+                    );
+                }
+            });
+        }
+    });
 }
 
 /// ADR-80 (late511): at lr, seed 511 of `flex-tight-late-applied` and its

@@ -747,6 +747,10 @@ pub struct Unsettled {
     /// Main's verdict (before ADR-58's in-doubt amendment) was allowed: the
     /// excuses isolated-from-S3 and held-behind-lost-chunk read this.
     pub main_allowed: bool,
+    /// How main's judgement (before the in-doubt fence) found a sequencer
+    /// reachable, `None` when it found none: a `Root` here with a final
+    /// `LeasePath` is a root the fence took out of the judgement.
+    pub main_via: Option<super::reach::Via>,
     pub node: NodeId,
     pub rid: Rid,
     /// The tick of the in-doubt answer this `EIO` is (`Driver`'s
@@ -935,8 +939,8 @@ impl Unsettled {
             } => format!(
                 "I4: rid {:?} told EIO unsettled by node {} at t={} ms although a sequencer was \
                  reachable over {span}: {via:?} during [{from_ms}, {to_ms}] ms (its core at the \
-                 end: {busy}; ever: {ever})",
-                self.rid, self.node, self.at_ms
+                 end: {busy}; ever: {ever}; main's judgement: {:?})",
+                self.rid, self.node, self.at_ms, self.main_via
             ),
         }
     }
@@ -1741,6 +1745,10 @@ impl Oracles {
             });
         let release_read_recall = s4_span.as_ref().is_some_and(S4Span::fires);
         let (verdict, main_allowed) = self.reach.classify_unsettled(question.clone());
+        let main_via = match self.reach.classify(question.clone()) {
+            super::reach::Verdict::Reachable { via, .. } => Some(via),
+            _ => None,
+        };
         let silence = self.reach.silence_class(&question, &verdict);
         // Late-landing U1(a): a settle that could not write its tombstones
         // for a whole window (`w` before it went on without the inbox) was
@@ -1768,6 +1776,7 @@ impl Oracles {
         }
         self.unsettled.lock().unwrap().push(Unsettled {
             main_allowed,
+            main_via,
             isolated_from_s3,
             node,
             rid,
