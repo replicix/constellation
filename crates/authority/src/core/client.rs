@@ -8755,6 +8755,11 @@ impl Core {
     /// (a no-op while armed). It is due at the delay after the last probe,
     /// at once for the first: a re-entry never probes sooner.
     fn arm_settle_ask(&mut self, now: Now, rid: Rid, out: &mut Vec<Action>) {
+        self.arm_settle_ask_from(rid, now.wait, out);
+    }
+
+    /// [`Self::arm_settle_ask`] with the tick due no sooner than `floor`.
+    fn arm_settle_ask_from(&mut self, rid: Rid, floor: WaitMs, out: &mut Vec<Action>) {
         let Some(c) = self.clients.get(&rid) else {
             return;
         };
@@ -8775,10 +8780,62 @@ impl Core {
         }
         let due = c
             .last_settle_ask
-            .map_or(now.wait, |at| at.plus(delay).max(now.wait));
+            .map_or(floor, |at| at.plus(delay).max(floor));
         let timer = self.set_timer_wait(due, Timer::SettleAsk(rid), out);
         if let Some(c) = self.clients.get_mut(&rid) {
             c.ask_timer = Some(timer);
+        }
+    }
+
+    /// ADR-78 (Q-SETTLE-REARM): a tick armed at a grown delay, while no root
+    /// was reached, is re-armed when a root becomes reachable: the epoch's
+    /// carrier or the cached holder is a node that is not this one and is
+    /// reached, and it was not before (the level `settle_roots_seen` holds,
+    /// checked after every event). Each such settle on the tick's path
+    /// (`settle_tick_base_fits`, held or not) restarts its delay at a backoff
+    /// (`ask_k` 0): due a backoff after its last ask less its rid spread, and
+    /// no sooner than that spread from now, so settles that learn the root
+    /// together do not ask in step. The tick keeps its guards (the probe in
+    /// flight, the young probe), and the final ask and the deadlines are
+    /// untouched. A held-by node (generation 0) is not a trigger: it is set
+    /// when the settle leaves the lease path, where the tick is re-armed on
+    /// the way back.
+    pub(crate) fn rearm_settle_asks(&mut self, now: Now, out: &mut Vec<Action>) {
+        let me = self.cfg.node_id;
+        let candidates = [self.pr.carried.map(|c| c.node), self.lease.cached_holder];
+        let mut seen = [None; 2];
+        for (slot, node) in seen.iter_mut().zip(candidates) {
+            *slot = node.filter(|n| *n != 0 && *n != me && self.reaches(now, *n));
+        }
+        if seen == self.settle_roots_seen {
+            return;
+        }
+        let new = seen
+            .iter()
+            .flatten()
+            .any(|n| !self.settle_roots_seen.contains(&Some(*n)));
+        self.settle_roots_seen = seen;
+        if !new {
+            return;
+        }
+        let backoff = self.cfg.forward_backoff_ms.max(10);
+        let grown: Vec<Rid> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.ask_timer.is_some() && c.ask_k >= 2)
+            .map(|(rid, _)| *rid)
+            .filter(|rid| self.settle_tick_base_fits(*rid))
+            .collect();
+        for rid in grown {
+            let Some(c) = self.clients.get_mut(&rid) else {
+                continue;
+            };
+            c.ask_k = 0;
+            if let Some(t) = c.ask_timer.take() {
+                self.cancel_timer(t, out);
+            }
+            let spread = rid.seq % (backoff / 4 + 1);
+            self.arm_settle_ask_from(rid, now.wait.plus(spread), out);
         }
     }
 

@@ -8157,13 +8157,28 @@ delay beside the lease path, and its second deadline asks once more.
   settle has gone on, less a spread by rid of a quarter at most, so settles
   that entered together do not ask in step, and the final ask goes to the root
   too. A root that answers for only a short window (the oracle's floor is
-  about 230 ms) meets an ask within about a backoff of it, but for a tick
-  armed at a grown delay while no root was reached (it is not re-armed when a
-  root becomes reachable: up to a forward timeout) and a probe in flight to
-  the root (up to a forward timeout; a probe in flight to another node is
-  dropped for the root's ask, its late answer unadopted). Seed 716 of
+  about 230 ms) meets an ask within about a backoff of it, but for a probe in
+  flight to the root (up to a forward timeout; a probe in flight to another
+  node is dropped for the root's ask, its late answer unadopted). Seed 716 of
   `sticky-s4-merge+unsettled` at lr: the delay had grown to about 400 ms and
   the ask went to a peer.
+  - A tick armed at a grown delay while no root was reached is re-armed when
+    a root becomes reachable (Q-SETTLE-REARM, 2026-12-20; seed 512 of
+    `sticky-s4-root-restart+unsettled` at lr: a tick armed at about 360 ms
+    fired 190 ms after the new root's gate had opened, and the `EIO` came
+    before the refusal committed). After every event the core compares the
+    reached ones of the epoch's carrier and the cached holder (not this node)
+    with those it last saw; when one is new, every settle on the tick's path
+    (`settle_tick_base_fits`, held or not) whose tick is armed with `ask_k` of
+    2 or more restarts at a backoff: `ask_k` 0, due a backoff after its last
+    ask less its rid spread, and no sooner than that spread from now, so
+    settles that learn the root together do not ask in step. The in-flight
+    guard and the young-probe guard of the tick are unchanged, and the final
+    ask and the deadlines are untouched. A held-by node (generation 0) is not
+    a trigger (it is set as the settle leaves the lease path, where the tick
+    is armed anew on the way back). Cost: one `reaches` check of two nodes
+    per event, a scan of the ops when a root is newly reached, and at most one
+    extra ask per grown settle at that moment.
   - A node a probe's `NotHolder { h }` named, when reachable, is asked next
     instead of the root (`ask_hint`), so a stale root is not asked alone.
   - A node that answered a settle's routed-0 ask `NotHolder { 0 }` (a probe's,

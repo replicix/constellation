@@ -3965,6 +3965,9 @@ pub struct Core {
     /// exchange once it disconnects: `repair abandon` weighs a node
     /// cut from this one only by it (plan 43 C2e review).
     peer_heard: BTreeMap<NodeId, WaitMs>,
+    /// ADR-78: the reached root candidates (carrier, cached holder) the settle
+    /// ticks were last re-armed for (`rearm_settle_asks`).
+    settle_roots_seen: [Option<NodeId>; 2],
     /// EC2 campaign 8 A-1: this node's own S3 path (`Event::OwnS3`).
     pub(crate) own_s3: OwnS3,
     /// A-1: no re-adoption of this node's own lease for a forward before
@@ -4114,6 +4117,7 @@ impl Core {
             roster: roster::Roster::new(),
             rtt_recent: BTreeMap::new(),
             peer_heard: BTreeMap::new(),
+            settle_roots_seen: [None; 2],
             own_s3: OwnS3::default(),
             readopt_refused_until: WaitMs(0),
             demand_p2p: BTreeMap::new(),
@@ -4403,6 +4407,7 @@ impl Core {
         // debug assertion for the tests and the simulation.
         let from_session = replica.class_from_session();
         let mut out = self.handle_event(now, event, replica);
+        self.rearm_settle_asks(now, &mut out);
         self.stamp_sends(now, &mut out);
         self.stats.recent_over_cap += replica.take_recent_over_cap();
         self.stats.deps_capped += self
