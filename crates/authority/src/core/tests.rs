@@ -94251,6 +94251,108 @@ mod step5_sticky_release {
         }
     }
 
+    /// The post-backoff ask goes to the root (not the cut-off designee) with
+    /// `held_by` naming the root or empty (the lease's cached holder being the
+    /// root), and with no holder known at all, where the route reads the lease
+    /// (never the designee). Fails without the branch: the redirect is followed to node 3.
+    #[test]
+    fn a_settle_asks_the_root_after_the_backoff_whatever_held_by_names() {
+        for held in [Some((1, 0)), None] {
+            let (mut h, rid, req) = cut_settle(false);
+            let out = not_holder_3(&mut h, 1, req, 7);
+            let timer = timers(&out, TimerKind::ForwardBackoff)
+                .into_iter()
+                .next_back()
+                .unwrap_or_else(|| panic!("no backoff armed: {out:?}"));
+            h.core.clients.get_mut(&rid).unwrap().held_by = held;
+            h.advance(h.core.cfg.forward_backoff_ms + 1);
+            let out = h.step(Event::Timer { id: timer });
+            assert!(
+                settle_ask_to(&out, 1).is_some(),
+                "held_by {held:?}: not the root: {out:?}"
+            );
+            assert!(
+                !sends(&out).iter().any(|(to, _)| *to == 3),
+                "held_by {held:?}: the designee was asked: {out:?}"
+            );
+        }
+        let (mut h, rid, req) = cut_settle(false);
+        let out = not_holder_3(&mut h, 1, req, 7);
+        let timer = timers(&out, TimerKind::ForwardBackoff)
+            .into_iter()
+            .next_back()
+            .expect("backoff armed");
+        h.core.clients.get_mut(&rid).unwrap().held_by = None;
+        h.core.lease.cached_holder = None;
+        h.advance(h.core.cfg.forward_backoff_ms + 1);
+        let out = h.step(Event::Timer { id: timer });
+        assert!(
+            !sends(&out).iter().any(|(to, _)| *to == 3),
+            "no holder known: the designee was asked: {out:?}"
+        );
+        // The route reads the lease (the acceptable terminal path), then asks.
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::S3 {
+                    req: S3Op::LeaseGet,
+                    ..
+                }
+            )),
+            "no holder known: not the lease path: {out:?}"
+        );
+    }
+
+    /// A round past 63 (a shift that drops every bit of 50) still waits the
+    /// capped step less the spread, never nothing. Fails without the clamp.
+    #[test]
+    fn a_settle_backoff_at_a_large_round_is_not_zero() {
+        let cap = Harness::new(2).core.cfg.forward_backoff_ms.max(50);
+        for round in [64u32, 65, 100, u32::MAX] {
+            let (mut h, rid, _req) = cut_settle(false);
+            let mut out = Vec::new();
+            let now = h.clk();
+            h.core.settle_unreached_backoff(now, rid, round, &mut out);
+            let id = timers(&out, TimerKind::ForwardBackoff)
+                .into_iter()
+                .next_back()
+                .unwrap_or_else(|| panic!("no backoff armed at {round}: {out:?}"));
+            let (_, TimerAt::Wait(at)) = &h.core.timers[&id] else {
+                panic!("not a wait timer");
+            };
+            let expected = cap - rid.seq % (cap / 4 + 1);
+            assert_eq!(at.since(h.clk().wait), expected as i64, "round {round}");
+        }
+    }
+
+    /// The hold's final ask stays final when `note_undecided` returns early
+    /// without clearing `hold_final_asked`, past the hold's wait. Fails
+    /// without `!hold_final_asked`.
+    #[test]
+    fn a_hold_final_ask_is_not_asked_again_when_note_undecided_leaves_it_set() {
+        let (mut h, rid, req) = cut_settle(false);
+        h.core.cfg.ack_s3 = false;
+        h.core.cfg.ns_remote_final = true;
+        h.core.clients.get_mut(&rid).unwrap().hold_final_asked = true;
+        not_holder_3(&mut h, 1, req, 7);
+        assert!(
+            h.core.clients[&rid].hold_final_asked,
+            "the flag was cleared"
+        );
+        assert_eq!(h.core.stats.settle_root_reasks_unreached, 0);
+    }
+
+    /// The last round counter value still probes (`u32::MAX % 4 != 0`).
+    /// Fails without the `u32::MAX` probe.
+    #[test]
+    fn a_settle_at_the_last_round_still_probes_the_designee() {
+        let (mut h, rid, req) = cut_settle(false);
+        h.core.clients.get_mut(&rid).unwrap().settle_unreached = u32::MAX - 1;
+        let out = not_holder_3(&mut h, 1, req, 7);
+        assert!(sends(&out).iter().any(|(to, _)| *to == 3), "{out:?}");
+        assert_eq!(h.core.stats.settle_unreached_probes, 1);
+    }
+
     /// A final ask stays final: its `NotHolder` naming an unreached designee
     /// is not asked again, the hold's (within the wait it set) or the
     /// settle's. Fails without the guards.

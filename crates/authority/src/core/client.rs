@@ -3705,8 +3705,9 @@ impl Core {
                 // anyway in case `reaches` is stale, which spends the
                 // redirect budget and ends on the lease path. Not while a
                 // final ask (the hold's, within the wait it set, or the
-                // settle's) is out: it stays final. (`hold_final_asked` is
-                // already cleared by this very answer, `note_undecided`.)
+                // settle's) is out: it stays final. (`note_undecided` runs
+                // first on this answer but returns early without clearing
+                // `hold_final_asked` for the table node's non-`Held` answer.)
                 if names_delegate
                     && gen != 0
                     && holder != self.cfg.node_id
@@ -3715,12 +3716,13 @@ impl Core {
                     let settle = self.clients.get_mut(&rid).filter(|c| {
                         c.settle
                             && !c.final_ask
+                            && !c.hold_final_asked
                             && !c.hold_final_until.is_some_and(|until| now.wait <= until)
                     });
                     if let Some(c) = settle {
                         c.settle_unreached = c.settle_unreached.saturating_add(1);
                         let round = c.settle_unreached;
-                        if round % SETTLE_UNREACHED_PROBE_EVERY != 0 {
+                        if round % SETTLE_UNREACHED_PROBE_EVERY != 0 && round != u32::MAX {
                             self.stats.settle_root_reasks_unreached += 1;
                             self.settle_unreached_backoff(now, rid, round, out);
                             return;
@@ -5156,12 +5158,17 @@ impl Core {
     /// up to `forward_backoff_ms` (a root run is about that long: a longer
     /// wait may miss it), less a spread by rid so cut-off settles do not ask
     /// in step.
-    fn settle_unreached_backoff(&mut self, now: Now, rid: Rid, round: u32, out: &mut Vec<Action>) {
+    pub(super) fn settle_unreached_backoff(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        round: u32,
+        out: &mut Vec<Action>,
+    ) {
         let cap = self.cfg.forward_backoff_ms.max(50);
-        let step = 50u64
-            .checked_shl(round.saturating_sub(1))
-            .unwrap_or(cap)
-            .min(cap);
+        // (The shift stays below 64: a wider one drops every set bit of 50,
+        // which would read as a zero wait.)
+        let step = (50u64 << round.saturating_sub(1).min(20)).min(cap);
         // (A quarter of the step at most, taken off: never past the cap.)
         let spread = rid.seq % (step / 4 + 1);
         let delay = step - spread;
