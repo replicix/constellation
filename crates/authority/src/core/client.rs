@@ -8791,7 +8791,8 @@ impl Core {
     /// was reached, is re-armed when a root becomes reachable: the epoch's
     /// carrier or the cached holder is a node that is not this one and is
     /// reached, and it was not before (the level `settle_roots_seen` holds,
-    /// checked after every event). Each such settle on the tick's path
+    /// checked after every event, by [`Self::reach_verdict`]: a check that
+    /// takes no outage mark off, as `reaches` does). Each such settle on the tick's path
     /// (`settle_tick_base_fits`, held or not) restarts its delay at a backoff
     /// (`ask_k` 0): due a backoff after its last ask less its rid spread, and
     /// no sooner than that spread from now, so settles that learn the root
@@ -8805,7 +8806,7 @@ impl Core {
         let candidates = [self.pr.carried.map(|c| c.node), self.lease.cached_holder];
         let mut seen = [None; 2];
         for (slot, node) in seen.iter_mut().zip(candidates) {
-            *slot = node.filter(|n| *n != 0 && *n != me && self.reaches(now, *n));
+            *slot = node.filter(|n| *n != 0 && *n != me && self.reach_verdict(now, *n).0);
         }
         if seen == self.settle_roots_seen {
             return;

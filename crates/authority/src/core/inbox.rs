@@ -585,8 +585,30 @@ impl Core {
     /// the directory does not list yet counts as reached while the epoch is
     /// active and no outage of it began after the report.
     pub(crate) fn reaches(&mut self, now: Now, holder: NodeId) -> bool {
+        let (reached, link_up) = self.reach_verdict(now, holder);
+        if link_up {
+            tracing::debug!(
+                node = self.cfg.node_id,
+                holder,
+                "reaches: the link is up again"
+            );
+            self.inbox.down_since.remove(&holder);
+        }
+        reached
+    }
+
+    /// Whether an outage mark of `holder` is set (tests).
+    #[cfg(test)]
+    pub(crate) fn has_outage_mark(&self, holder: NodeId) -> bool {
+        self.inbox.down_since.contains_key(&holder)
+    }
+
+    /// [`Self::reaches`] without its side effect: whether `holder` is reached,
+    /// and whether that is the link coming up again (which `reaches` takes the
+    /// outage mark off for).
+    pub(crate) fn reach_verdict(&self, now: Now, holder: NodeId) -> (bool, bool) {
         if !self.cfg.p2p {
-            return false;
+            return (false, false);
         }
         let Some(link) = self.roster.links().get(&holder).copied() else {
             // TFIX R1: a member of the active, unfrozen epoch this node is
@@ -597,38 +619,29 @@ impl Core {
             // at once: the rule costs one `PeerFailed` and helps nothing.)
             // A send to it is delivered or fails as a transport failure
             // (`PeerFailed`), which starts the outage and ends this rule.
-            return holder != self.cfg.node_id
-                && self.epoch.active
-                && !self.epoch.frozen
-                && self.pr.epoch_members.contains(&holder)
-                && !self.inbox.down_since.contains_key(&holder);
+            return (
+                holder != self.cfg.node_id
+                    && self.epoch.active
+                    && !self.epoch.frozen
+                    && self.pr.epoch_members.contains(&holder)
+                    && !self.inbox.down_since.contains_key(&holder),
+                false,
+            );
         };
         let Some(since) = self.inbox.down_since.get(&holder).copied() else {
-            return true;
+            return (true, false);
         };
         // FX-2: a message from the holder after the outage began is the
         // "heard from it since" the doc comment names, whatever the link
         // table (the driver's directory) says.
         let heard = self.peer_heard.get(&holder).is_some_and(|at| *at > since);
         if link.connected || link.last_seen.is_some_and(|at| at > since) || heard {
-            tracing::debug!(
-                node = self.cfg.node_id,
-                holder,
-                connected = link.connected,
-                last_seen = ?link.last_seen,
-                since = ?since,
-                "reaches: the link is up again"
-            );
-            self.inbox.down_since.remove(&holder);
-            return true;
+            return (true, true);
         }
-        now.wait.since(since) < self.cfg.inbox_p2p_grace_ms as i64
-    }
-
-    /// Whether an outage mark of `holder` is set (tests).
-    #[cfg(test)]
-    pub(crate) fn has_outage_mark(&self, holder: NodeId) -> bool {
-        self.inbox.down_since.contains_key(&holder)
+        (
+            now.wait.since(since) < self.cfg.inbox_p2p_grace_ms as i64,
+            false,
+        )
     }
 
     /// EC2 finding 2: a mutation of `node`'s executed here, over P2P

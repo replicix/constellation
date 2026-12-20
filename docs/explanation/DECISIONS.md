@@ -8177,7 +8177,9 @@ delay beside the lease path, and its second deadline asks once more.
     guard and the young-probe guard of the tick are unchanged, and the final
     ask and the deadlines are untouched. A held-by node (generation 0) is not
     a trigger (it is set as the settle leaves the lease path, where the tick
-    is armed anew on the way back). Cost: one `reaches` check of two nodes
+    is armed anew on the way back). The check reads the links and takes no
+    outage mark off (`reach_verdict`; `reaches` does, and called after every
+    event it moved the whole simulation). Cost: one such check of two nodes
     per event, a scan of the ops when a root is newly reached, and at most one
     extra ask per grown settle at that moment.
   - A node a probe's `NotHolder { h }` named, when reachable, is asked next
