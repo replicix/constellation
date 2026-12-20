@@ -28627,11 +28627,12 @@ fn oradoubt_a_root_fenced_in_release_doubt_is_no_sequencer_until_it_could_resolv
 /// to rid 1.1.21's `EIO` at 37,431 ms, `LeasePath` during [34431, 34626]; the
 /// fenced re-judgement still finds the lease path reachable.)
 /// (The settle-ask root cadence of Q-SETTLE-ASK-CAP moved seed 1204 off the
-/// path, its run passing. Of seeds 0..1,499 the finder
-/// `find_fenced_root_lease_path_seeds` gives 619, 634, 1040, 1183, 1331 and
-/// 1345, each blamed first on a root (main's judgement, named in the message)
-/// and left with the lease path once the fence takes the root out; the pin
-/// runs 619, `LeasePath` during [40228, 41266].)
+/// path, its run passing; the carrier-denial amendment of the same ADR moved
+/// the pin's next seed, 619, too. Of seeds 0..1,499 the finder
+/// `find_fenced_root_lease_path_seeds` gives 234, 634, 719, 1040, 1056, 1287,
+/// 1331 and 1345, each blamed first on a root (main's judgement, named in the
+/// message) and left with the lease path once the fence takes the root out;
+/// the pin runs 634, `LeasePath` during [33590, 34691].)
 #[test]
 fn oradoubt_the_fence_hides_no_other_reachable_span() {
     let label = "flex-tight-late-applied+unsettled";
@@ -28639,10 +28640,10 @@ fn oradoubt_the_fence_hides_no_other_reachable_span() {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
     };
-    let e = run_seed(619, config).expect_err("seed 619 still tells a violation");
+    let e = run_seed(634, config).expect_err("seed 634 still tells a violation");
     assert!(
         e.contains("although a sequencer was reachable")
-            && e.contains("LeasePath during [40228, 41266]")
+            && e.contains("LeasePath during [33590, 34691]")
             && e.contains("(1 I4 "),
         "{e}"
     );

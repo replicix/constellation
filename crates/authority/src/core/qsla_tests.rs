@@ -856,11 +856,16 @@ fn qsla_k4g_a_demoted_root_does_not_starve_the_carrier() {
         expires_unix_ms: i64::MAX,
     });
     assert!(s.r.core.reaches(s.r.clk(), 1) && s.r.core.reaches(s.r.clk(), 3));
+    let fwd = s.r.core.cfg.forward_timeout_ms;
     let mut asked = Vec::new();
     let mut out = Vec::new();
-    for _ in 0..60 {
+    for t in 0..60u64 {
         for (to, req) in settle_asks(&out) {
-            asked.push(to);
+            // (Only the asks inside a forward timeout: a carrier whose
+            // `NotHolder { 0 }` goes on longer is denied, askcap_m.)
+            if t * 10 < fwd {
+                asked.push(to);
+            }
             answer(&mut s.r, to, req, MutateOutcome::NotHolder { holder: 0 });
         }
         s.r.advance(10);
