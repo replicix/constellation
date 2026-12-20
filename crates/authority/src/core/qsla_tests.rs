@@ -803,6 +803,10 @@ fn qsla_k4e_an_unreached_root_is_not_asked_and_no_holder_stands_in() {
         "sent with the root out of reach: {out:?}"
     );
     assert_eq!(tick_state(&s), before);
+    assert!(
+        s.r.core.clients[&s.rid].ask_k >= 2,
+        "the wake-ups did not back off"
+    );
     only_reaching(&mut s.r, &[1, 3], false);
     let fwd = s.r.core.cfg.forward_timeout_ms;
     let out = run_for(&mut s.r, (fwd + 10).min(left / 3));
@@ -810,38 +814,80 @@ fn qsla_k4e_an_unreached_root_is_not_asked_and_no_holder_stands_in() {
     assert_eq!(asked, vec![1], "{out:?}");
 }
 
-/// qsla K4f: the root is chosen as the normal tick chooses it: a node whose
-/// undecided answer the hold heard, or the epoch's carrier (a new root after
-/// a takeover), is asked when the cached holder is out of reach.
+/// qsla K4f: the epoch's carrier (a new root after a takeover) is asked when
+/// the cached holder is out of reach, and a node that only answered
+/// undecided (`undecided_from`, which may be a generation's holder) is not
+/// asked in its place.
 #[test]
-fn qsla_k4f_a_new_root_is_asked_when_the_cached_holder_is_out_of_reach() {
-    for carried in [false, true] {
-        let mut s = held_on_the_lease_path(Some(1));
-        {
-            let c = s.r.core.clients.get_mut(&s.rid).expect("op");
-            if !carried {
-                c.undecided_from = Some(3);
-            }
+fn qsla_k4f_a_new_root_is_asked_and_an_undecided_node_is_not() {
+    let mut s = held_on_the_lease_path(Some(1));
+    s.r.core.pr.carried = Some(crate::event::Carrier {
+        node: 3,
+        epoch: 5,
+        expires_unix_ms: i64::MAX,
+    });
+    only_reaching(&mut s.r, &[3], true);
+    let out = run_for(&mut s.r, 400);
+    let asked: Vec<NodeId> = forwards(&out).iter().map(|(n, _)| *n).collect();
+    assert!(!asked.is_empty(), "nobody asked: {out:?}");
+    assert!(asked.iter().all(|n| *n == 3), "{asked:?}");
+
+    let mut s = held_on_the_lease_path(Some(1));
+    s.r.core.clients.get_mut(&s.rid).expect("op").undecided_from = Some(3);
+    only_reaching(&mut s.r, &[3], true);
+    let out = run_for(&mut s.r, 400);
+    assert!(
+        forwards(&out).is_empty(),
+        "an undecided node was asked: {out:?}"
+    );
+}
+
+/// qsla K4g: a root that a takeover demoted is still reached (and still the
+/// held-by node and the cached holder): the carrier is asked, and the
+/// demoted root's `NotHolder { 0 }` does not keep the tick on it.
+#[test]
+fn qsla_k4g_a_demoted_root_does_not_starve_the_carrier() {
+    let mut s = held_on_the_lease_path(Some(1));
+    s.r.core.clients.get_mut(&s.rid).expect("op").held_by = Some((1, 0));
+    s.r.core.pr.carried = Some(crate::event::Carrier {
+        node: 3,
+        epoch: 5,
+        expires_unix_ms: i64::MAX,
+    });
+    assert!(s.r.core.reaches(s.r.clk(), 1) && s.r.core.reaches(s.r.clk(), 3));
+    let mut asked = Vec::new();
+    let mut out = Vec::new();
+    for _ in 0..60 {
+        for (to, req) in settle_asks(&out) {
+            asked.push(to);
+            answer(&mut s.r, to, req, MutateOutcome::NotHolder { holder: 0 });
         }
-        if carried {
-            s.r.core.pr.carried = Some(crate::event::Carrier {
-                node: 3,
-                epoch: 5,
-                expires_unix_ms: i64::MAX,
-            });
-        }
-        only_reaching(&mut s.r, &[3], true);
-        let out = run_for(&mut s.r, 1_500);
-        let asked: Vec<NodeId> = forwards(&out).iter().map(|(n, _)| *n).collect();
-        assert!(
-            !asked.is_empty(),
-            "carried {carried}: nobody asked: {out:?}"
-        );
-        assert!(
-            asked.iter().all(|n| *n == 3),
-            "carried {carried}: {asked:?}"
-        );
+        s.r.advance(10);
+        out = fire_due(&mut s.r);
     }
+    assert!(asked.contains(&3), "the carrier was never asked: {asked:?}");
+    assert!(
+        asked.iter().all(|n| *n == 3),
+        "the demoted root was asked first: {asked:?}"
+    );
+}
+
+/// qsla K4h: a held settle that is off the lease path (a hold's own ask moved
+/// it to `Forwarded`) is not ticked.
+#[test]
+fn qsla_k4h_a_hold_ask_in_flight_stops_the_tick() {
+    let mut s = held_on_the_lease_path(Some(1));
+    let first = run_for(&mut s.r, 60);
+    assert_eq!(settle_asks(&first).len(), 1, "{first:?}");
+    let c = s.r.core.clients.get_mut(&s.rid).expect("op");
+    c.probe = None;
+    c.phase = Phase::Forwarded {
+        req: OpId(u64::MAX),
+        holder: 1,
+    };
+    let fwd = s.r.core.cfg.forward_timeout_ms;
+    let out = run_for(&mut s.r, fwd.min(300));
+    assert!(forwards(&out).is_empty(), "{out:?}");
 }
 
 /// qsla K6 (passes on the parent): a settle that already took a final ask,

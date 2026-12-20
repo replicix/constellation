@@ -8703,8 +8703,9 @@ impl Core {
     /// reachable node beside the lease path (`settle_probe_to`: the phase,
     /// the retry timer and the attempts stay as they are) and arms the next
     /// tick; one that an ADR-77 hold applies to asks the root only
-    /// (`settle_ask_root`), the same way. A tick that finds the settle off the lease path, or no longer
-    /// one the tick asks for, ends the chain: the next entry arms it again.
+    /// (`settle_ask_root`), the same way. A tick that finds the settle off the
+    /// lease path, or no longer one the tick asks for, ends the chain: the
+    /// next entry arms it again.
     pub(crate) fn on_settle_ask(
         &mut self,
         now: Now,
@@ -8730,8 +8731,15 @@ impl Core {
             // a hold that ran out before the settle began left it silent for
             // the whole window while the root came back
             // (`sticky-s4-merge+unsettled` lr seed 1622).
+            let beside_batches = self
+                .clients
+                .get(&rid)
+                .is_some_and(|c| !c.inbox_keys.is_empty());
             if self.settle_ask_root(now, rid, replica, out) == SettleAsk::Sent {
                 self.stats.settle_held_asks += 1;
+                if beside_batches {
+                    self.stats.settle_lease_asks_inbox += 1;
+                }
             }
             self.arm_settle_ask(now, rid, out);
             return;
@@ -8752,10 +8760,13 @@ impl Core {
     /// ADR-78 on a held settle (ADR-77): the tick's probe, pinned to the root
     /// (routed 0), as it is a probe like any other: the in-flight guard, the
     /// phase, the retry timer and the attempts stay as they are. The root is
-    /// the node whose word the hold waits for, chosen as the hold's final ask
-    /// chooses it plus the epoch's carrier (a new root after a takeover); it
-    /// must be reached now, else nothing is sent (no holder of a generation is
-    /// asked in its place, and nothing goes to a node that is out of reach).
+    /// the epoch's carrier (the current root, as the rotation puts it first),
+    /// else the node the op was last held by at generation 0, else the cached
+    /// holder: the first one reached. Nothing is sent while none is reached
+    /// (no holder of a generation is asked in its place, nor a node out of
+    /// reach), and `ask_k` grows then too, so the wake-ups back off. A hold's
+    /// own ask moves the phase off the lease path (`send_forward`), where the
+    /// tick does not run, and never touches `c.probe`.
     fn settle_ask_root(
         &mut self,
         now: Now,
@@ -8772,9 +8783,8 @@ impl Core {
         // last, so the next one is a delay away.)
         c.last_settle_ask = Some(now.wait);
         let candidates = [
-            c.held_by.filter(|(_, gen)| *gen == 0).map(|(node, _)| node),
-            c.undecided_from,
             self.pr.carried.map(|c| c.node),
+            c.held_by.filter(|(_, gen)| *gen == 0).map(|(node, _)| node),
             self.lease.cached_holder,
         ];
         let Some(root) = candidates
@@ -8783,6 +8793,9 @@ impl Core {
             .filter(|node| *node != 0 && *node != me)
             .find(|node| self.reaches(now, *node))
         else {
+            if let Some(c) = self.clients.get_mut(&rid) {
+                c.ask_k = c.ask_k.saturating_add(1);
+            }
             return SettleAsk::None;
         };
         let Some(c) = self.clients.get_mut(&rid) else {

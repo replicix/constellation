@@ -2674,8 +2674,9 @@ pub struct Stats {
     /// and the second deadlines that asked once more and waited a forward
     /// timeout for it.
     pub settle_lease_asks: u64,
-    /// ADR-78: of the tick's asks, those of a settle an ADR-77 hold applies
-    /// to (the root only).
+    /// ADR-78: the tick's asks of a settle an ADR-77 hold applies to (the
+    /// root only), counted apart from `settle_lease_asks` (with batches, they
+    /// count in `settle_lease_asks_inbox` as well).
     pub settle_held_asks: u64,
     pub settle_final_asks_general: u64,
     /// ADR-84: of those, the tick probes and final asks of a settle with an

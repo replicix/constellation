@@ -930,6 +930,7 @@ fn inbask_i_held_a_held_withdrawing_settle_asks_the_root_only() {
         }
     )));
     assert!(s.h.core.stats.settle_held_asks >= 1);
+    assert!(inbox_asks(&s.h) >= 1);
     assert!(
         !s3_ops(&out)
             .iter()
