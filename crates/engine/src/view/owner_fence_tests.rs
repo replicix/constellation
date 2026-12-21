@@ -4817,3 +4817,40 @@ fn a_handover_export_names_the_handles_inode_of_a_file_locked_through_it() {
         constellation_meta::locks::LocalOutcome::Done
     );
 }
+
+/// ADR-92 (handover): a blocking lock request that looks again while a
+/// handover's export seals the table is parked, and goes on by itself once
+/// the handover is abandoned (the park is a timed poll: nothing is woken).
+#[test]
+fn a_blocking_lock_parked_by_the_seal_goes_on_when_the_handover_is_abandoned() {
+    let f = fenced_fs();
+    let caller = Caller::new(0, 0, Some(std::process::id()));
+    let (ino, a, _b) = two_descriptions(&f, &caller, "sealed");
+    let _ = f.fs.export_handles();
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|s| {
+        s.spawn(|| {
+            until_seen(|| f.meta.locks().stats().handover_sealed_polls >= 2);
+            f.fs.handover_abandoned();
+        });
+        Blocking::run(|r| {
+            f.fs.lock_acquire(
+                &OpCtx::new(OpKind::LockAcquire, &caller)
+                    .with_deadline(started + std::time::Duration::from_secs(20)),
+                ino,
+                a,
+                LockSpec {
+                    owner: LockOwner(0xa),
+                    range: LockRange { start: 0, end: 9 },
+                    kind: LockKind::Write,
+                    pid: 0,
+                },
+                true,
+                r,
+            )
+        })
+    });
+    result.expect("the parked request took its lock once the seal was lifted");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(f.meta.locks().local_locks(ino).len(), 1);
+}

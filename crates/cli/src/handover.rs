@@ -1672,6 +1672,31 @@ pub(crate) fn resume_mount(node: &Arc<NodeRuntime>, m: MountHandoff) -> Result<M
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    /// ADR-92: the handover's export seals the lock table, and every way a
+    /// handover is given up in this image lifts it: the failure arm of
+    /// `detach_targets` (a target whose export ran and failed after) and
+    /// `resume_in_place`, the only place a detached session is served again
+    /// (the socket handoff's abandon paths call it). These sites need a
+    /// live FUSE session, so this reads the source: deleting a call, or
+    /// resuming a session another way, fails it.
+    #[test]
+    fn an_abandoned_handover_lifts_the_lock_seal() {
+        let src = include_str!("handover.rs");
+        let body = |head: &str| {
+            let at = src.find(head).expect("the function is there");
+            let rest = &src[at..];
+            &rest[..rest.find("\n}\n").expect("its end")]
+        };
+        let lift = "t.view.handover_abandoned()";
+        let resume = body("pub(crate) fn resume_in_place");
+        let at = resume.find(lift).expect("resume lifts the seal");
+        assert!(at < resume.find("FuseSession::resume(").unwrap());
+        let detach = body("pub(crate) fn detach_targets");
+        let at = detach.find(lift).expect("the failure arm lifts it");
+        assert!(at < detach.find("failure.get_or_insert").unwrap());
+        assert!(!include_str!("handoff_socket.rs").contains("FuseSession::resume("));
+    }
+
     use super::*;
 
     fn handoff() -> DaemonHandoff {

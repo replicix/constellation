@@ -158,8 +158,11 @@ pub struct ViewHandoff {
 impl View {
     /// The handover whose export (`Self::export_handles`) sealed the lock
     /// table was abandoned: the session is served again in this process.
+    /// (`export_handles` is called by `Engine::export_view` alone, which the
+    /// handover's `detach_targets` alone calls: no preflight or status path
+    /// seals.)
     pub fn handover_abandoned(&self) {
-        self.meta.locks().unseal_handover();
+        self.meta.locks().unseal_handover(self.id());
     }
 
     /// This view's open handles and numbering (see the module doc). Take
@@ -218,7 +221,7 @@ impl View {
             // run them takes as "all".
             locked: self
                 .cluster_locks()
-                .and_then(|_| self.meta.locks().export_handover_locked()),
+                .and_then(|_| self.meta.locks().export_handover_locked(self.id())),
             passthrough: self.export_passthrough(),
             unlinked_refs,
             listing: self.export_listing(),

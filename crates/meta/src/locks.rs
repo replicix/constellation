@@ -1063,10 +1063,11 @@ pub struct LockStats {
     /// unfinished in the core but past its doubt hold.
     #[serde(default)]
     pub doubt_hold_lapsed_turns: u64,
-    /// ADR-92 (handover): lock requests parked because a handover's export
-    /// sealed the table.
+    /// ADR-92 (handover): looks of lock requests parked because a
+    /// handover's export sealed the table (a request that waits looks again
+    /// every poll, so this counts looks, not requests).
     #[serde(default)]
-    pub handover_sealed_parks: u64,
+    pub handover_sealed_polls: u64,
     /// ADR-92 (handover): 1 once more inodes were locked than the export
     /// tracks: every handover quarantines all write handles.
     #[serde(default)]
@@ -1150,9 +1151,11 @@ pub struct LockStats {
 /// which inodes one was ever inserted on. In a module of its own so that
 /// the map is private: [`LocalTable::insert_ino`] is the only way an inode
 /// gains a lock, and it records the inode first. The table is built once,
-/// with [`LockTables`] (nothing replaces or rebuilds it in a live process:
-/// a rebuilt table would lose the record, so it would have to start in
-/// overflow).
+/// with [`LockTables`]. Nothing replaces or rebuilds it in a live process
+/// (the grep is in the handover notes: `Inner` is built only by
+/// `LockTables::default`, once per `Meta`); a rebuilt table would lose the
+/// record and would have to start in overflow, which `default()` does not
+/// do: that obligation is by convention, not enforced.
 mod local_table {
     use super::LocalLock;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1289,10 +1292,11 @@ struct Inner {
     taint: std::collections::BTreeSet<u64>,
     /// ADR-92 quarantine, by inode; never evicted.
     kq: BTreeMap<u64, KqEntry>,
-    /// ADR-92 (handover): set by [`LockTables::export_handover_locked`]:
-    /// the exported set is final, so no local lock may enter any more
-    /// (`local_set` parks) until [`LockTables::unseal_handover`].
-    handover_sealed: bool,
+    /// ADR-92 (handover): the views whose export
+    /// ([`LockTables::export_handover_locked`]) is live: its set is final,
+    /// so no local lock may enter (`local_set` parks) while any is, until
+    /// each is given up ([`LockTables::unseal_handover`]).
+    handover_sealed: BTreeSet<u64>,
     /// ADR-92: per inode, the `kq_seq` of its last set or clear (never evicted
     /// with it: a clear removes the entry, not this).
     kq_changed: BTreeMap<u64, u64>,
@@ -6808,15 +6812,16 @@ impl LockTables {
     /// poisoned by a panic). A page of any other inode was stored by a
     /// non-holder, which a process without a handover would publish as is.
     ///
-    /// Seals the table in the same critical section: the set is the final
-    /// one, so `local_set` refuses (parks) every new local lock until
-    /// [`Self::unseal_handover`] (the handover was abandoned). Without the
-    /// seal a lock inserted after the export would leave stores under it
-    /// out of the set.
-    pub fn export_handover_locked(&self) -> Option<Vec<u64>> {
+    /// Seals the table for `view` in the same critical section: the set is
+    /// the final one, so `local_set` refuses (parks) every new local lock
+    /// until `view`'s export is given up ([`Self::unseal_handover`]: the
+    /// handover was abandoned). Without the seal a lock inserted after the
+    /// export would leave stores under it out of the set. The seal is kept
+    /// per view: one view giving its export up leaves another's sealed.
+    pub fn export_handover_locked(&self, view: u64) -> Option<Vec<u64>> {
         let poisoned = self.inner.is_poisoned();
         let mut g = self.lock();
-        g.handover_sealed = true;
+        g.handover_sealed.insert(view);
         if poisoned {
             return None;
         }
@@ -6829,11 +6834,13 @@ impl LockTables {
         Some(all)
     }
 
-    /// The handover whose export sealed the table was abandoned (its
-    /// sessions are served again in this process): local locks may enter
-    /// again, and a later export is computed afresh.
-    pub fn unseal_handover(&self) {
-        self.lock().handover_sealed = false;
+    /// `view`'s handover was abandoned (its session is served again in
+    /// this process): its export no longer holds the table sealed, and a
+    /// later export is computed afresh. Nothing is woken: a request parked
+    /// by the seal is a timed poll (`ClusterLocks::set_inner`'s sleep, the
+    /// wait pool's `PARK_POLL`), and asks again by itself.
+    pub fn unseal_handover(&self, view: u64) {
+        self.lock().handover_sealed.remove(&view);
     }
 
     /// Test seam: the bound past which the export says "all".
@@ -6960,8 +6967,8 @@ impl LockTables {
         // enters; the caller waits (non-blocking: from the wait pool) and
         // asks again, until the exec ends the process or the handover is
         // abandoned.
-        if g.handover_sealed {
-            g.stats.handover_sealed_parks += 1;
+        if !g.handover_sealed.is_empty() {
+            g.stats.handover_sealed_polls += 1;
             return LocalOutcome::Parked;
         }
         let conflict = g.local.get(&ino).and_then(|v| {
@@ -11396,7 +11403,7 @@ mod token_tests {
         assert!(t.local_unlock(7, 10, 0, u64::MAX, Now::same(125)));
         assert!(t.held(7).is_none(), "quietly dropped");
         assert!(t.lock().kq.is_empty() && t.lock().taint.is_empty());
-        assert_eq!(t.export_handover_locked(), Some(vec![7]));
+        assert_eq!(t.export_handover_locked(4), Some(vec![7]));
     }
 
     /// A recall of a lapsing grant marks it recalled and the release waits
@@ -12684,6 +12691,8 @@ mod kq_tests {
     use super::*;
 
     const ID: GrantId = GrantId { node: 1, seq: 1 };
+    /// The view whose export the tests make.
+    const V: u64 = 4;
 
     fn held(until: i64) -> HeldGrant {
         HeldGrant {
@@ -12823,8 +12832,8 @@ mod kq_tests {
     #[test]
     fn the_handover_export_names_the_inodes_a_lock_was_granted_on() {
         let t = LockTables::default();
-        assert_eq!(t.export_handover_locked(), Some(vec![]));
-        t.unseal_handover();
+        assert_eq!(t.export_handover_locked(V), Some(vec![]));
+        t.unseal_handover(V);
         // A grant with no local lock, a quarantine.
         t.install_held(3, held(i64::MAX));
         t.kq_seed_handover(5, 1);
@@ -12835,7 +12844,7 @@ mod kq_tests {
         let mark = t.mark_launder(7, ID).expect("held, no local lock");
         t.confirm_launder(7, ID, mark);
         assert_eq!(t.end_release(7, ID), EndHeld::Ended);
-        assert_eq!(t.export_handover_locked(), Some(vec![3, 5, 7]));
+        assert_eq!(t.export_handover_locked(V), Some(vec![3, 5, 7]));
     }
 
     /// A taint with no quarantine (never produced by `taint`, which sets
@@ -12845,7 +12854,7 @@ mod kq_tests {
         let t = LockTables::default();
         t.lock().taint.insert(11);
         assert!(!t.kq_has(11));
-        assert_eq!(t.export_handover_locked(), Some(vec![11]));
+        assert_eq!(t.export_handover_locked(V), Some(vec![11]));
     }
 
     /// Past its bound the set says "all" (the broad quarantine), and says
@@ -12862,13 +12871,13 @@ mod kq_tests {
                 assert_eq!(t.stats().handover_overflow, 0);
             }
         }
-        assert_eq!(t.export_handover_locked(), None);
+        assert_eq!(t.export_handover_locked(V), None);
         assert_eq!(t.stats().handover_overflow, 1);
-        t.unseal_handover();
+        t.unseal_handover(V);
         for ino in 1..=9u64 {
             assert!(t.local_unlock(ino, 4, 0, u64::MAX, Now::same(0)));
         }
-        assert_eq!(t.export_handover_locked(), None, "never cleared");
+        assert_eq!(t.export_handover_locked(V), None, "never cleared");
     }
 
     /// M1: the export is final. A local lock asked for after it is parked
@@ -12881,7 +12890,7 @@ mod kq_tests {
         t.install_held(3, held(i64::MAX));
         t.install_held(9, held(i64::MAX));
         assert_eq!(t.local_set(3, lk(4), Now::same(0)), LocalOutcome::Done);
-        assert_eq!(t.export_handover_locked(), Some(vec![3, 9]));
+        assert_eq!(t.export_handover_locked(V), Some(vec![3, 9]));
         // A new inode, the same inode with a new owner, a continuing owner.
         for (ino, owner) in [(9, 4), (3, 5), (3, 4)] {
             assert_eq!(
@@ -12889,14 +12898,33 @@ mod kq_tests {
                 LocalOutcome::Parked
             );
         }
-        assert_eq!(t.stats().handover_sealed_parks, 3);
+        assert_eq!(t.stats().handover_sealed_polls, 3);
         assert_eq!(t.local_locks(9), vec![], "nothing entered");
         assert_eq!(t.local_locks(3).len(), 1);
         // A second export (another view on the same table) is the same.
-        assert_eq!(t.export_handover_locked(), Some(vec![3, 9]));
-        t.unseal_handover();
+        assert_eq!(t.export_handover_locked(V), Some(vec![3, 9]));
+        t.unseal_handover(V);
         assert_eq!(t.local_set(9, lk(4), Now::same(0)), LocalOutcome::Done);
-        assert_eq!(t.export_handover_locked(), Some(vec![3, 9]));
+        assert_eq!(t.export_handover_locked(V), Some(vec![3, 9]));
+    }
+
+    /// The seal is kept per view: a view giving its export up (its target's
+    /// failure arm, its session resumed) leaves another view's export
+    /// sealed, so the other's snapshot stays final until its own is given
+    /// up; giving up twice or giving up a view that never exported changes
+    /// nothing.
+    #[test]
+    fn the_seal_is_held_per_exporting_view() {
+        let t = LockTables::default();
+        t.install_held(3, held(i64::MAX));
+        assert!(t.export_handover_locked(1).is_some());
+        assert!(t.export_handover_locked(2).is_some());
+        t.unseal_handover(9);
+        t.unseal_handover(1);
+        t.unseal_handover(1);
+        assert_eq!(t.local_set(3, lk(4), Now::same(0)), LocalOutcome::Parked);
+        t.unseal_handover(2);
+        assert_eq!(t.local_set(3, lk(4), Now::same(0)), LocalOutcome::Done);
     }
 
     /// A table whose mutex a panic poisoned may be half updated: all.
@@ -12909,7 +12937,7 @@ mod kq_tests {
             let _g = t.lock();
             panic!("a panic with the table locked");
         }));
-        assert_eq!(t.export_handover_locked(), None);
+        assert_eq!(t.export_handover_locked(V), None);
     }
 
     #[test]
