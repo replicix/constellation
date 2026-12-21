@@ -10,9 +10,10 @@
 //! asks the driver for (`Action::ConflictCopy`), and the driver runs it
 //! here through the ordinary submit path (holder-local when this node
 //! holds, forwarded otherwise), reporting `Event::ConflictCopyDone`.
-//! Each step is a system-generated op with its own rid; an entry that
-//! already exists (an earlier interrupted attempt, or another node's
-//! conflict directory) is as good as a fresh one.
+//! Each step is a system-generated op with its own rid. An attempt may
+//! follow an earlier one over a copy a user has used since: a file is
+//! written only while it has no content, and otherwise the export takes
+//! the next name ([`materialize_remote`]).
 //! A copy is its source's owner's with the owner's permission bits only,
 //! in a `0700` conflict directory owned by the directory it sits in
 //! (`copy_op`, `conflict_dir_op`).
@@ -21,7 +22,7 @@ use crate::forward::ForwardState;
 use crate::sync::SyncRequest;
 use constellation_authority::{ClientReply, Policy};
 use constellation_fs_core::types::ROOT_INO;
-use constellation_fs_core::Ino;
+use constellation_fs_core::{Ino, InodeKind};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 use constellation_meta::{Meta, MetaStore, MutateOp, MutateOutcome, Refusal, Rid};
 use constellation_types::Code;
@@ -302,6 +303,72 @@ fn lookup_ino(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<Option<Ino
     Ok(meta.lookup(parent, name)?.map(|a| a.ino))
 }
 
+/// The time the refusal of `rid` was recorded, which names its copy: the
+/// same on every attempt, across restarts ([`Refusal`]). `None`: no queued
+/// replay of the rid.
+fn refused_at(meta: &Meta, rid: Rid) -> anyhow::Result<Option<i64>> {
+    Ok(meta
+        .pending_replays()?
+        .into_iter()
+        .find(|q| q.rid == rid)
+        .and_then(|q| q.refused)
+        .map(|r| r.ts_unix))
+}
+
+/// What an existing entry at one of a copy's names means for the export.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// It holds the export: nothing to do.
+    Done,
+    /// A file nothing was written into yet: the content goes here.
+    Unwritten,
+    /// Something else is there (a user's edit): left alone.
+    Taken,
+}
+
+fn inspect(meta: &Meta, copy: &ConflictCopy, ino: Ino) -> anyhow::Result<Found> {
+    let Some(attr) = meta.getattr(ino)? else {
+        anyhow::bail!("conflict copy inode {ino} is gone");
+    };
+    let kind = if copy.dir {
+        InodeKind::Dir
+    } else {
+        InodeKind::File
+    };
+    if attr.kind != kind {
+        return Ok(Found::Taken);
+    }
+    let Some((manifest, _)) = &copy.manifest else {
+        return Ok(Found::Done);
+    };
+    Ok(match meta.manifest(ino)? {
+        Some(current) if current == *manifest => Found::Done,
+        None if attr.size == 0 => Found::Unwritten,
+        _ => Found::Taken,
+    })
+}
+
+/// The outcome of one step of a copy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Done,
+    /// The content's base check refused it: the file was written first.
+    Written,
+    NotYet,
+}
+
+/// Two steps, not one `Publish`: only a `SetManifest`'s forward names the
+/// chunks still pending on this node (`forwarded_pending_chunks`), which the
+/// holder waits for. A name is no proof of what is under it (a node restored
+/// from an older state may reuse it), so an entry's content is compared.
+///
+/// Make `op`'s conflict copy. `Ok(true)`: the export exists (or there was
+/// nothing to export). An attempt may repeat an earlier one that got any
+/// distance (the replay entry is forgotten only after `Ok(true)`), and the
+/// user may have used the copy since: nothing here replaces what a file
+/// holds. The names tried are `dest`, `dest~1`, `dest~2`, ...: an attempt
+/// stops at the first that holds the export or can take it, so only a
+/// copy changed, renamed or removed in between leads to another file.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn materialize_remote(
     meta: &Meta,
@@ -319,47 +386,70 @@ pub(crate) async fn materialize_remote(
     let copy = under_view_root(meta, copy, roots)?;
     // Each step is a system-generated op with its own rid: an entry that
     // already exists (an earlier interrupted attempt, or another node's
-    // conflict directory) is as good as a fresh one.
+    // conflict directory) is inspected like any other.
     let step = |op: MutateOp| async move {
         match submit(sync_tx, op, forward.next_system_rid(node_id)).await {
             Some(MutateOutcome::Accepted { .. })
             | Some(MutateOutcome::Exists { .. })
-            | Some(MutateOutcome::Errno(Code::Exists)) => true,
+            | Some(MutateOutcome::Errno(Code::Exists)) => Step::Done,
+            Some(MutateOutcome::Conflict { .. }) => Step::Written,
             Some(other) => {
                 // The caller logs (with backoff) when a copy keeps failing.
                 tracing::debug!(?other, "conflict copy step not accepted yet");
-                false
+                Step::NotYet
             }
-            None => false,
+            None => Step::NotYet,
         }
     };
     if lookup_ino(meta, copy.parent, CONFLICT_DIR)?.is_none()
-        && !step(conflict_dir_op(meta, copy.parent)?).await
+        && step(conflict_dir_op(meta, copy.parent)?).await != Step::Done
     {
         return Ok(false);
     }
     let Some(dir) = lookup_ino(meta, copy.parent, CONFLICT_DIR)? else {
         return Ok(false);
     };
-    let dest = conflict_dentry_name(&copy.name, node_id, refusal.ts_unix, rid.seq);
-    if lookup_ino(meta, dir, &dest)?.is_none() && !step(copy_op(meta, &copy, dir, &dest)?).await {
-        return Ok(false);
-    }
-    if let Some((manifest, size)) = &copy.manifest {
+    let ts_unix = refused_at(meta, rid)?.unwrap_or(refusal.ts_unix);
+    let base = conflict_dentry_name(&copy.name, node_id, ts_unix, rid.seq);
+    let mut dest = base.clone();
+    let mut other = 0u64;
+    loop {
+        if lookup_ino(meta, dir, &dest)?.is_none()
+            && step(copy_op(meta, &copy, dir, &dest)?).await != Step::Done
+        {
+            return Ok(false);
+        }
         let Some(ino) = lookup_ino(meta, dir, &dest)? else {
             return Ok(false);
         };
-        let set = MutateOp::SetManifest {
-            ino,
-            base_manifest: None,
-            manifest: manifest.clone(),
-            size: *size,
-            mtime_ns: None,
-            ctime_ns: None,
-        };
-        if !step(set).await {
-            return Ok(false);
+        match inspect(meta, &copy, ino)? {
+            Found::Done => break,
+            Found::Taken => {}
+            Found::Unwritten => {
+                let Some((manifest, size)) = &copy.manifest else {
+                    break;
+                };
+                // The empty base matches no manifest, so the holder takes
+                // this only over a file that has none (or has this one):
+                // a write it saw first is never replaced, here or when
+                // this step's own record is replayed.
+                let set = MutateOp::SetManifest {
+                    ino,
+                    base_manifest: Some(Vec::new()),
+                    manifest: manifest.clone(),
+                    size: *size,
+                    mtime_ns: None,
+                    ctime_ns: None,
+                };
+                match step(set).await {
+                    Step::Done => break,
+                    Step::Written => {}
+                    Step::NotYet => return Ok(false),
+                }
+            }
         }
+        other += 1;
+        dest = format!("{base}~{other}");
     }
     tracing::error!(
         path = %format!("{CONFLICT_DIR}/{dest}"),
@@ -374,6 +464,14 @@ mod tests {
     use super::*;
     use constellation_meta::execute_mutate;
     use std::sync::Arc;
+
+    /// A refusal, answered as the holder answers it.
+    fn stand_in_refusal(e: constellation_meta::MetaError) -> MutateOutcome {
+        match e {
+            constellation_meta::MetaError::Conflict => MutateOutcome::Conflict { manifest: None },
+            e => MutateOutcome::Errno(e.code()),
+        }
+    }
 
     fn create_op(name: &str, ino: Ino) -> MutateOp {
         MutateOp::Create {
@@ -477,7 +575,7 @@ mod tests {
                     if let SyncRequest::Submit { op, rid, reply, .. } = req {
                         let outcome = match execute_mutate(&meta, &op, Some(rid)) {
                             Ok(records) => MutateOutcome::Accepted { epoch: 1, records },
-                            Err(e) => MutateOutcome::Errno(e.code()),
+                            Err(e) => stand_in_refusal(e),
                         };
                         let _ = reply.send(ClientReply::Outcome(outcome));
                     }
@@ -568,7 +666,7 @@ mod tests {
                 if let SyncRequest::Submit { op, rid, reply, .. } = req {
                     let outcome = match execute_mutate(&meta, &op, Some(rid)) {
                         Ok(records) => MutateOutcome::Accepted { epoch: 1, records },
-                        Err(e) => MutateOutcome::Errno(e.code()),
+                        Err(e) => stand_in_refusal(e),
                     };
                     let _ = reply.send(ClientReply::Outcome(outcome));
                 }
@@ -727,5 +825,311 @@ mod tests {
             .lookup(beside.ino, &conflict_dentry_name("master.lock", 2, 7, 3))
             .unwrap()
             .is_some());
+    }
+
+    /// A stranded manifest commit of `vol/f`, queued refused at time 7 and
+    /// exported by attempts that each see a later clock, as the driver's do.
+    struct Export {
+        meta: Arc<Meta>,
+        forward: Arc<ForwardState>,
+        parent: Ino,
+        op: MutateOp,
+        rid: Rid,
+    }
+
+    const EXPORT: &[u8] = b"exported manifest";
+    const USER: &[u8] = b"the user's own";
+
+    /// What the stand-in core does with a copy's content step.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum At {
+        Content,
+        /// The step is lost, as by a crash before it.
+        Crash,
+        /// A user writes the still-empty copy just ahead of it.
+        UserFirst,
+    }
+
+    impl Export {
+        fn new() -> Export {
+            let meta = Arc::new(Meta::open_in_memory().unwrap());
+            meta.set_node_prefix(2).unwrap();
+            let parent = meta.mkdir(ROOT_INO, "vol", 0o755, 1000, 1000).unwrap().ino;
+            let op = MutateOp::Publish {
+                ino: 77,
+                parent,
+                name: "f".into(),
+                mode: 0o640,
+                uid: 1000,
+                gid: 1000,
+                mtime_ns: 0,
+                manifest: EXPORT.to_vec(),
+                size: 17,
+                xattrs: Vec::new(),
+                noreplace: false,
+            };
+            let rid = forward_rid();
+            let refusal = Refusal {
+                reason: "refused".into(),
+                ts_unix: 7,
+            };
+            meta.queue_refused_replay(rid, &op, refusal).unwrap();
+            Export {
+                meta,
+                forward: ForwardState::new(1),
+                parent,
+                op,
+                rid,
+            }
+        }
+
+        fn core(&self, mut at: At) -> tokio::sync::mpsc::UnboundedSender<SyncRequest> {
+            let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+            let meta = self.meta.clone();
+            tokio::spawn(async move {
+                while let Some(req) = sync_rx.recv().await {
+                    let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                        continue;
+                    };
+                    if let MutateOp::SetManifest { ino, .. } = &op {
+                        match std::mem::replace(&mut at, At::Content) {
+                            At::Content => {}
+                            At::Crash => continue,
+                            At::UserFirst => write(&meta, *ino, USER),
+                        }
+                    }
+                    let outcome = match execute_mutate(&meta, &op, Some(rid)) {
+                        Ok(records) => MutateOutcome::Accepted { epoch: 1, records },
+                        Err(e) => stand_in_refusal(e),
+                    };
+                    let _ = reply.send(ClientReply::Outcome(outcome));
+                }
+            });
+            sync_tx
+        }
+
+        async fn run(&self, at: At, ts_unix: i64) -> bool {
+            let refusal = Refusal {
+                reason: "refused".into(),
+                ts_unix,
+            };
+            materialize_remote(
+                &self.meta,
+                &self.core(at),
+                &self.forward,
+                2,
+                self.rid,
+                &self.op,
+                &refusal,
+                &[],
+            )
+            .await
+            .unwrap()
+        }
+
+        fn dir(&self) -> Ino {
+            let dir = self.meta.lookup(self.parent, CONFLICT_DIR).unwrap();
+            dir.expect("conflict directory").ino
+        }
+
+        /// Every file in the conflict directory, by name.
+        fn copies(&self) -> Vec<(String, Option<Vec<u8>>)> {
+            let mut all: Vec<_> = self
+                .meta
+                .readdir(self.dir())
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, self.meta.manifest(e.ino).unwrap()))
+                .collect();
+            all.sort();
+            all
+        }
+
+        fn first(&self) -> (String, Ino) {
+            let name = conflict_dentry_name("f", 2, 7, self.rid.seq);
+            let ino = self.meta.lookup(self.dir(), &name).unwrap();
+            (name, ino.expect("first copy").ino)
+        }
+    }
+
+    fn write(meta: &Meta, ino: Ino, manifest: &[u8]) {
+        let op = MutateOp::SetManifest {
+            ino,
+            base_manifest: None,
+            manifest: manifest.to_vec(),
+            size: manifest.len() as u64,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        execute_mutate(meta, &op, None).unwrap();
+    }
+
+    fn some(m: &[u8]) -> Option<Vec<u8>> {
+        Some(m.to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_rerun_leaves_a_users_edit_and_exports_beside_it() {
+        let x = Export::new();
+        assert!(x.run(At::Content, 7).await);
+        let (name, ino) = x.first();
+        write(&x.meta, ino, USER);
+        let want = vec![
+            (name.clone(), some(USER)),
+            (format!("{name}~1"), some(EXPORT)),
+        ];
+        for ts in [7, 8, 9] {
+            assert!(x.run(At::Content, ts).await);
+            assert_eq!(x.copies(), want);
+        }
+        // Edited too: one more, and only one.
+        let second = x.meta.lookup(x.dir(), &want[1].0).unwrap().unwrap().ino;
+        write(&x.meta, second, USER);
+        for ts in [11, 12] {
+            assert!(x.run(At::Content, ts).await);
+        }
+        assert_eq!(
+            x.copies(),
+            vec![
+                (name.clone(), some(USER)),
+                (format!("{name}~1"), some(USER)),
+                (format!("{name}~2"), some(EXPORT)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_the_content_step_resumes_in_the_same_file() {
+        let x = Export::new();
+        assert!(!x.run(At::Crash, 7).await);
+        let (name, _) = x.first();
+        // A created file has no manifest, so the empty base takes it.
+        assert_eq!(x.copies(), vec![(name.clone(), None)]);
+        assert!(x.run(At::Content, 8).await);
+        assert_eq!(x.copies(), vec![(name, some(EXPORT))]);
+    }
+
+    #[tokio::test]
+    async fn a_write_into_the_empty_copy_keeps_both_it_and_the_export() {
+        // Ahead of the content step at the holder, unseen by this replica's
+        // check: the base check answers.
+        let x = Export::new();
+        assert!(x.run(At::UserFirst, 7).await);
+        let (name, _) = x.first();
+        let both = vec![
+            (name.clone(), some(USER)),
+            (format!("{name}~1"), some(EXPORT)),
+        ];
+        assert_eq!(x.copies(), both);
+        // Between two attempts: the local check answers.
+        let x = Export::new();
+        assert!(!x.run(At::Crash, 7).await);
+        write(&x.meta, x.first().1, USER);
+        assert!(x.run(At::Content, 8).await);
+        assert_eq!(x.copies(), both);
+    }
+
+    /// A node restored from an older state can export other content under a
+    /// name already used: a name is not proof the content is there.
+    #[tokio::test]
+    async fn another_export_under_the_same_name_is_kept_too() {
+        let mut x = Export::new();
+        assert!(x.run(At::Content, 7).await);
+        let (name, _) = x.first();
+        let MutateOp::Publish { manifest, .. } = &mut x.op else {
+            unreachable!("the export is a publish");
+        };
+        *manifest = USER.to_vec();
+        assert!(x.run(At::Content, 7).await);
+        assert_eq!(
+            x.copies(),
+            vec![
+                (name.clone(), some(EXPORT)),
+                (format!("{name}~1"), some(USER))
+            ]
+        );
+    }
+
+    /// A size set on the empty copy leaves it without a manifest.
+    #[tokio::test]
+    async fn a_truncated_empty_copy_keeps_its_size() {
+        let x = Export::new();
+        assert!(!x.run(At::Crash, 7).await);
+        let (name, ino) = x.first();
+        x.meta
+            .setattr(ino, None, None, None, Some(100), None, None)
+            .unwrap();
+        assert!(x.run(At::Content, 8).await);
+        assert_eq!(x.meta.getattr(ino).unwrap().unwrap().size, 100);
+        assert_eq!(x.copies()[1], (format!("{name}~1"), some(EXPORT)));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_rerun_touches_nothing() {
+        let x = Export::new();
+        assert!(x.run(At::Content, 7).await);
+        let (name, ino) = x.first();
+        x.meta
+            .setattr(ino, Some(0o400), None, None, None, None, Some(5))
+            .unwrap();
+        x.meta
+            .set_xattr(ino, "user.k", b"v", constellation_meta::SetXattrMode::Set)
+            .unwrap();
+        let before = x.meta.getattr(ino).unwrap().unwrap();
+        for ts in [7, 8] {
+            assert!(x.run(At::Content, ts).await);
+        }
+        assert_eq!(x.copies(), vec![(name, some(EXPORT))]);
+        let after = x.meta.getattr(ino).unwrap().unwrap();
+        assert_eq!(
+            (after.size, after.mode, after.mtime_ns, after.ctime_ns),
+            (17, before.mode, 5, before.ctime_ns)
+        );
+        assert_eq!(x.meta.get_xattr(ino, "user.k").unwrap(), some(b"v"));
+    }
+
+    /// A renamed or removed copy, or one replaced by something else: the
+    /// export is made again, and what is there stays.
+    #[tokio::test]
+    async fn a_moved_or_replaced_copy_leads_to_another() {
+        let x = Export::new();
+        assert!(x.run(At::Content, 7).await);
+        let (name, _) = x.first();
+        x.meta.rename(x.dir(), &name, x.dir(), "kept").unwrap();
+        assert!(x.run(At::Content, 8).await);
+        let both = vec![(name.clone(), some(EXPORT)), ("kept".into(), some(EXPORT))];
+        let mut want = both.clone();
+        want.sort();
+        assert_eq!(x.copies(), want);
+        x.meta.unlink(x.dir(), &name).unwrap();
+        x.meta.mkdir(x.dir(), &name, 0o700, 1000, 1000).unwrap();
+        assert!(x.run(At::Content, 9).await);
+        let next = x.meta.lookup(x.dir(), &format!("{name}~1")).unwrap();
+        assert_eq!(
+            x.meta.manifest(next.expect("next name").ino).unwrap(),
+            some(EXPORT)
+        );
+    }
+
+    /// The content step's record names a base no file state equals, so a
+    /// replay of it (the writer deposed before it shipped) is refused over
+    /// a file written since, instead of replacing it.
+    #[tokio::test]
+    async fn the_content_steps_record_refuses_a_file_written_since() {
+        let x = Export::new();
+        assert!(x.run(At::Content, 7).await);
+        let base = x
+            .meta
+            .peek_journal_after(0)
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, r)| match r {
+                constellation_meta::LogRecord::WriteManifest { base_manifest, .. } => {
+                    Some(base_manifest)
+                }
+                _ => None,
+            })
+            .expect("the content's record");
+        assert_eq!(base, some(b""));
     }
 }
