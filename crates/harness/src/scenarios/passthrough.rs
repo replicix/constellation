@@ -439,6 +439,10 @@ pub fn local_writer(seed: u64) -> Result<()> {
         drop(reader);
         expect_counts(c, (0, 0), "closed")?;
         ensure!(read_all(&path)? == new);
+        // `close` returns before the daemon serves the handle's RELEASE (the
+        // kernel sends it in the background), and until then the daemon
+        // counts the handle: "nothing is open" is its count, not ours.
+        expect_counts(c, (0, 0), "the last read's handle released")?;
         // With every handle closed, a read-write open goes through again.
         std::fs::OpenOptions::new()
             .read(true)

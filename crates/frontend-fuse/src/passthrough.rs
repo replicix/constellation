@@ -86,6 +86,10 @@
 //!   the `ETXTBSY` goes out. A view's open has no side effect a release
 //!   does not undo (`O_TRUNC` is applied by the kernel after a successful
 //!   open — this adapter does not negotiate `FUSE_ATOMIC_O_TRUNC`).
+//!   A handle counts until its `RELEASE` is served here, and the kernel
+//!   sends that in the background, after `close` returned: a read-write
+//!   open right after the last close can still be refused, since nothing
+//!   tells a handle still open from a release not yet served.
 //!
 //! So a passthrough handle opened *before* a writer keeps reading the
 //! chunk it was opened on until it is closed — close-to-open, as for a
