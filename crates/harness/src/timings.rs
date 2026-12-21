@@ -217,7 +217,8 @@ mod tests {
     /// The read-delegation TTL is cut as the daemon cuts it
     /// (`enforce_deadlines`): the defaults pass, a long one is cut to 40.25 s,
     /// the 1 s lease cuts the default, and the m11 strict cluster (lease 20 s,
-    /// write-delegation TTL 3 s) cuts 30 s to 11.75 s.
+    /// write-delegation TTL 3 s) cuts 30 s to 11.75 s. With 39.5 s, D10 is the
+    /// bound.
     #[test]
     fn the_read_ttl_is_cut_to_fit_the_settle_cap() {
         let t = Timings::from_pairs::<&str, &str>(&[]);
@@ -233,10 +234,13 @@ mod tests {
             ("CONSTELLATION_READ_DELEGATION_TTL_MS", "30000"),
         ];
         assert_eq!(Timings::from_pairs(&m11).read_delegation_ttl, ms(11_750));
-        // Write-delegation TTL 39.5 s: 30 s fits.
+        // Write-delegation TTL 39.5 s: D11b lets 30 s fit, D10 cuts it to
+        // `attempts - m - 2001` (attempts 30 s); 26 s is run as configured.
         let mut fits = m11.to_vec();
         fits[1].1 = "39500";
-        assert_eq!(Timings::from_pairs(&fits).read_delegation_ttl, ms(30_000));
+        assert_eq!(Timings::from_pairs(&fits).read_delegation_ttl, ms(26_999));
+        fits[3].1 = "26000";
+        assert_eq!(Timings::from_pairs(&fits).read_delegation_ttl, ms(26_000));
     }
 
     #[test]

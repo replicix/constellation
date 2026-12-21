@@ -4257,6 +4257,15 @@ file (the formulas are the point, not the numbers).
   release. Three or more, a settle that began
   before the hold, and a redirected settle rest on the simulation's S4 tag.
 
+**Amendment (2026-12-21): the read-delegation TTL is cut for D10 too.** After
+the D11b cut, `read_ttl_fitting_settle_cap` cuts R to `attempts - m - 2001`, so
+that an op's attempts outlast the read span, but never below the smaller of the
+configured TTL and the default 5000 ms, nor to the expiry margin or less. A
+shorter grant only costs renewals. D10 stays `Warn` and is never a refusal:
+short-lease configurations cannot meet it without cutting R below the default.
+It binds only where D11b leaves more room than D10, such as a long
+write-delegation TTL over a short lease.
+
 See: `crates/authority/src/deadlines.rs`,
 `crates/engine/src/authority_driver.rs` (`enforce_deadlines`),
 [configuration reference](../reference/configuration.md#derived-timings),

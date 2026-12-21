@@ -535,7 +535,7 @@ Plan 30 M6–M8. See [Close-to-open modes](features/cto-modes.md).
 | `CONSTELLATION_READ_DELEGATIONS` | on | boolean | this node, as sequencer, grants read delegations to strict readers. Off: every strict read costs a round trip. Always off with P2P off |
 | `CONSTELLATION_READ_AHEAD_GRANTS` | `128` | 0 to 512; `0` turns it off | how many children of a directory one ReadIndex answer (a strict listing, or a lookup under a held directory delegation that misses a child's) grants read delegations on, so a cold scan costs a round trip per this many entries, not per entry. Each is an ordinary grant |
 | `CONSTELLATION_READ_GRANTS_PER_NODE` | `8192` | count | the most read delegations one node may hold live from this sequencer before a read-ahead grants it no more (the single grant a read asks for is still made); bounds the grant table every write scans. A directory bigger than this is scanned with a round trip per further child until earlier grants lapse |
-| `CONSTELLATION_READ_DELEGATION_TTL_MS` | `5000` | milliseconds, above the expiry margin (D1: refused at or below it) | a read delegation's lifetime, renewed while in use; also capped by the granting lease. Cut at start to the longest TTL that keeps D11b (40250 at the defaults; see [Derived timings](#derived-timings)) |
+| `CONSTELLATION_READ_DELEGATION_TTL_MS` | `5000` | milliseconds, above the expiry margin (D1: refused at or below it) | a read delegation's lifetime, renewed while in use; also capped by the granting lease. Cut at start to the longest TTL that keeps D11b (40250 at the defaults) and D10 (see [Derived timings](#derived-timings)) |
 | `CONSTELLATION_LOG_STREAMS` | on | boolean | followers subscribe to the holder's direct log stream instead of polling S3 (plan 30 M7). Always off with P2P off |
 | `CONSTELLATION_LOG_STREAM_HEARTBEAT_MS` | `1000` | milliseconds; `0` means the default | the holder's heartbeat frame to a subscriber it has sent nothing to |
 | `CONSTELLATION_LOG_STREAM_TIMEOUT_MS` | `3500` | milliseconds; `0` means the default | a subscription with no frame for this long is dead; the subscriber falls back to S3 and resubscribes |
@@ -1369,6 +1369,10 @@ the only time they change):
   to the longest TTL that fits and logs a warning naming both values. At the
   defaults (cap 84500 ms) that is 40250 ms; at a 1 s lease, 3625 ms. As D8
   cuts the lock TTL, a shorter grant only costs renewals.
+- **D10** (an op's attempts outlast `read_span`): the same cut goes on to
+  `attempts - m - 2001`, but never below the smaller of the configured TTL and
+  5000 ms (the default), nor to `m` or less. So a short lease keeps its TTL
+  and D10 stays a warning there; it is never a refusal.
 - **A `Refuse`-class invariant** (D1, D5, D6, D7, D9, D16) that fails stops
   the start with an error naming it, for example a read-delegation TTL not
   above the expiry margin, or a write-delegation TTL (`CONSTELLATION_DELEGATION_TTL_MS`)

@@ -2011,7 +2011,7 @@ pub fn sticky_release_cmd(_seed: u64) -> Result<()> {
 
 /// ADR-46: the sticky holder `b` of `d1` is killed with `kill -9` while `c`
 /// holds read delegations it granted, and remounted with its journal inside
-/// their lifetime (the read TTL is 30 s here, kept by a 39.5 s grant TTL, so the delegations outlive the
+/// their lifetime (the read TTL is 26 s here, kept by a 39.5 s grant TTL, so the delegations outlive the
 /// remount). `a`'s write of `d1/x` goes to the returned holder: it must not
 /// be acknowledged while `c` can still serve the old content, so `c`'s next
 /// strict open of `d1/x` shows the new content. A holder that forgets its
@@ -2019,12 +2019,13 @@ pub fn sticky_release_cmd(_seed: u64) -> Result<()> {
 pub fn sticky_holder_restart(_seed: u64) -> Result<()> {
     const SCENARIO: &str = "sticky-holder-restart";
     // The daemon cuts a read-delegation TTL that would outlast a settle's cap
-    // (ADR-48 D11b), so a 30 s TTL is only run with a grant TTL long enough
+    // (ADR-48 D11b), so a long TTL is only run with a grant TTL long enough
     // to keep it: the cap is `2w + (D + m) + T + max(2F, seal) + drt`, and
-    // with L = 20 s and a strict mount (Kd 1 s) D = 39.5 s lets R = 30 s fit.
+    // with L = 20 s and a strict mount (Kd 1 s) D = 39.5 s lets R = 26 s fit.
     // At the cluster's usual D = 3 s the daemon would run R = 11.75 s and the
-    // guards below would prove nothing.
-    const READ_TTL_MS: u64 = 30_000;
+    // guards below would prove nothing. D10 bounds R at this lease too
+    // (`attempts - m - 2001`, 26999 ms).
+    const READ_TTL_MS: u64 = 26_000;
     const FITTING_DELEG_TTL_MS: u64 = 39_500;
     let timings = crate::timings::Timings::from_pairs(&[
         ("REPLICIX_LEASE_TTL_MS", TTL_MS.to_string()),
@@ -2109,7 +2110,7 @@ pub fn sticky_holder_restart(_seed: u64) -> Result<()> {
         clients[1].kill9()?;
         clients[1].mount()?;
         eprintln!(
-            "    {SCENARIO}: b remounted {:?} after the kill (read TTL 30 s)",
+            "    {SCENARIO}: b remounted {:?} after the kill (read TTL 26 s)",
             killed.elapsed()
         );
         anyhow::ensure!(
@@ -2125,7 +2126,7 @@ pub fn sticky_holder_restart(_seed: u64) -> Result<()> {
         // It stays only until that bug is fixed; the scenario must then
         // run without it. The other nodes evict their pooled connections to
         // the dead process after a short window (2 s). The read delegations
-        // (30 s) are still live meanwhile.
+        // (26 s) are still live meanwhile.
         std::thread::sleep(Duration::from_millis(3_500));
         anyhow::ensure!(
             killed.elapsed() < alive_bound,

@@ -1432,7 +1432,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "sticky-holder-restart",
-        desc: "ADR-46: the sticky holder of d1 (b) is killed with kill -9 while c holds read delegations it granted (read TTL 30 s) and remounted with its journal inside their lifetime; a's write of d1/x goes to the returned holder and must not be acknowledged while c can serve the old content: c's next strict open of d1/x shows the new content",
+        desc: "ADR-46: the sticky holder of d1 (b) is killed with kill -9 while c holds read delegations it granted (read TTL 26 s) and remounted with its journal inside their lifetime; a's write of d1/x goes to the returned holder and must not be acknowledged while c can serve the old content: c's next strict open of d1/x shows the new content",
         requires: &[],
         caps: &[],
         run: m11::sticky_holder_restart,

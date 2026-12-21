@@ -276,6 +276,10 @@ const LEAVE_WAIT_SLACK_MS: u64 = 5_000;
 /// TTL; a mark that lapsed earlier would grant it again).
 const LEAVE_NOTE_LAPSE_RESENDS: u64 = 3;
 
+/// The read-delegation TTL a deployment gets when it sets none
+/// (`Config::defaults`): D10's cut never goes below it.
+const DEFAULT_READ_TTL_MS: u64 = 5_000;
+
 /// The delegation TTL a deployment gets when it sets none: the lock TTL,
 /// and at least the core's own 5 s. One rule for every host of the core
 /// ([`normalize`] applies it to a configuration whose `delegation_ttl_ms` is
@@ -304,6 +308,11 @@ fn held_release_span_of(read_ttl: u64, margin: u64, kernel_drain: u64) -> u64 {
 /// release outlast the settles parked behind it, which then end in an
 /// unsettled `EIO`.
 ///
+/// That TTL is then cut for D10 too, so that an op's attempts outlast the
+/// read span (`R <= attempts - m - 2001`), but never below the smaller of the
+/// configured TTL and the default, nor to the margin or less: a short lease
+/// keeps its R and D10 stays a warning there.
+///
 /// The settle cap span does not depend on R, and both spans grow with it,
 /// so the longest fitting TTL is found by bisection. The cap is computed
 /// with R = 1, so an unbounded configured TTL cannot overflow a bound.
@@ -311,13 +320,21 @@ fn held_release_span_of(read_ttl: u64, margin: u64, kernel_drain: u64) -> u64 {
 pub fn read_ttl_fitting_settle_cap(cfg: &Config) -> Option<u64> {
     let mut probe = cfg.clone();
     probe.read_delegation_ttl_ms = 1;
-    let cap = Deadlines::new(&probe).settle_cap_span;
+    let at_one = Deadlines::new(&probe);
+    let cap = at_one.settle_cap_span;
     let (m, drain) = (cfg.expiry_margin_ms, cfg.kernel_cache_ttl_ms);
     // D11 (`read_span`) is implied: the held span is at least the read span.
     let fits = |r: u64| held_release_span_of(r, m, drain) <= cap;
     let configured = cfg.read_delegation_ttl_ms.max(1);
+    // Neither `attempts` nor the floor depends on R.
+    // (A configured TTL below the floor is kept: the result never exceeds it.)
+    let floor = DEFAULT_READ_TTL_MS.max(m.saturating_add(1));
+    let d10 = at_one
+        .attempts
+        .saturating_sub(m.saturating_add(2_001))
+        .max(floor);
     if fits(configured) {
-        return Some(configured);
+        return Some(configured.min(d10));
     }
     if !fits(1) {
         return None;
@@ -332,7 +349,7 @@ pub fn read_ttl_fitting_settle_cap(cfg: &Config) -> Option<u64> {
             hi = mid;
         }
     }
-    Some(lo)
+    Some(lo.min(d10))
 }
 
 /// The lock TTL a daemon runs with: the configured one, cut to what D8
@@ -1674,6 +1691,50 @@ mod tests {
         let mut c = engine();
         c.kernel_cache_ttl_ms = 90_000;
         assert_eq!(read_ttl_fitting_settle_cap(&c), None);
+    }
+
+    /// D10: after D11b's cut, R is cut again so that an op's attempts outlast
+    /// the read span, but not below the default R nor to the margin or less.
+    #[test]
+    fn read_ttl_fitting_is_cut_for_d10_down_to_the_default() {
+        let fit = |c: &Config| {
+            let mut c = c.clone();
+            c.read_delegation_ttl_ms = read_ttl_fitting_settle_cap(&c).unwrap();
+            let ids: Vec<_> = Deadlines::new(&c).check().iter().map(|v| v.id).collect();
+            (c.read_delegation_ttl_ms, ids.contains(&"D10"))
+        };
+        // A 20 s lease with a 60 s delegation TTL: D11b alone allows 40250.
+        // A 40000, w 10000, attempts 30000: 30000 - 1000 - 2001.
+        let mut c = engine();
+        c.ttl_ms = 20_000;
+        c.delegation_ttl_ms = 60_000;
+        c.read_delegation_ttl_ms = 30_000;
+        assert_eq!(fit(&c), (26_999, false));
+        c.read_delegation_ttl_ms = 26_999;
+        assert_eq!(fit(&c), (26_999, false));
+        // Past D11b too (the bisection's return).
+        c.read_delegation_ttl_ms = 100_000;
+        assert_eq!(fit(&c), (26_999, false));
+        // A short lease: D10 would need R below the default, which stays (and
+        // D10 stays a warning).
+        c.ttl_ms = 5_000;
+        c.lock_ttl_ms = lock_ttl_fitting_lease(20_000, 5_000, 1_000);
+        c.read_delegation_ttl_ms = 30_000;
+        assert_eq!(fit(&c), (5_000, true));
+        // A TTL configured below the default is never touched.
+        c.read_delegation_ttl_ms = 4_600;
+        assert_eq!(fit(&c), (4_600, true));
+        // A margin above the default: the cut stays above the margin.
+        c.expiry_margin_ms = 6_000;
+        c.ttl_ms = 14_000;
+        c.read_delegation_ttl_ms = 20_000;
+        assert_eq!(fit(&c).0, 12_999);
+        c.ttl_ms = 9_000;
+        assert_eq!(fit(&c).0, 6_001);
+        assert_eq!(
+            DEFAULT_READ_TTL_MS,
+            Config::defaults(1, 1).read_delegation_ttl_ms
+        );
     }
 
     /// One failing configuration per invariant (D5, which holds by
