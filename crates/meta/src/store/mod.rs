@@ -130,6 +130,8 @@ mod merge_tests;
 pub(crate) mod misc;
 pub mod mount;
 pub(crate) mod ns;
+#[cfg(test)]
+mod originwalk_tests;
 pub(crate) mod primaries;
 #[cfg(test)]
 mod primaries_tests;
@@ -800,6 +802,9 @@ pub struct Meta {
     /// from an index, or whether one transaction of it is still here, is
     /// a seek, not a walk of every outstanding row.
     pub(crate) journal_origin: SingleWriterTxKeyspace,
+    /// Where each generation's live `journal_origin` keys start
+    /// (`store::local::OriginFloors`).
+    pub(crate) origin_floors: std::sync::Mutex<local::OriginFloors>,
     pub(crate) blobs: SingleWriterTxKeyspace,
     /// Plan 28 §S1b: `dir_ino(8 BE) -> block_start(8 BE) ++ used(4 BE)`,
     /// the per-directory ino allocation cursor `alloc_ino_tx` reads and
@@ -1800,6 +1805,8 @@ impl Meta {
         let completed = db.keyspace("completed", KeyspaceCreateOptions::default)?;
         let backup_tail = db.keyspace("backup_tail", KeyspaceCreateOptions::default)?;
 
+        let origin_floors = local::load_origin_floors(&db.read_tx(), &journal_origin)?;
+
         let meta = Meta {
             db: gate::GatedDb::new(db),
             ns,
@@ -1824,6 +1831,7 @@ impl Meta {
             pending_replay,
             journal_tx,
             journal_origin,
+            origin_floors: std::sync::Mutex::new(origin_floors),
             blobs,
             ino_alloc,
             completed,

@@ -190,21 +190,8 @@ pub(crate) fn outcome_row_tx(
     if position == 0 {
         return Ok(None);
     }
-    let Some(guard) = r
-        .range(&meta.journal_tx, ..=super::local::tx_key(position))
-        .next_back()
-    else {
-        return Ok(None);
-    };
-    let (k, hv) = guard.into_inner()?;
-    let head: super::local::JournalTxHead = postcard::from_bytes(&hv)?;
-    Ok((head.last >= position).then(|| {
-        (
-            super::local::decode_tx_key(&k).unwrap_or(0),
-            head.epoch,
-            head.last,
-        )
-    }))
+    Ok(super::local::journal_tx_head_holding(r, meta, position)?
+        .map(|(first, head)| (first, head.epoch, head.last)))
 }
 
 impl Meta {
@@ -276,20 +263,16 @@ impl Meta {
         if position == 0 {
             return Ok(None);
         }
-        let Some(guard) = r
-            .range(&self.journal_tx, ..=super::local::tx_key(position))
-            .next_back()
-        else {
-            return Ok(None);
-        };
-        let (k, hv) = guard.into_inner()?;
-        let head: super::local::JournalTxHead = postcard::from_bytes(&hv)?;
-        Ok((head.last >= position).then(|| OutcomeRow {
-            jseq: super::local::decode_tx_key(&k).unwrap_or(0),
-            gen: head.gen,
-            idx: head.idx,
-            class: head.class,
-        }))
+        Ok(
+            super::local::journal_tx_head_holding(&r, self, position)?.map(|(jseq, head)| {
+                OutcomeRow {
+                    jseq,
+                    gen: head.gen,
+                    idx: head.idx,
+                    class: head.class,
+                }
+            }),
+        )
     }
 
     /// The code the log refused `rid` with, if it did.

@@ -219,6 +219,14 @@ impl GatedDb {
     /// tests may park every read ([`crate::Meta::set_read_hook_for_tests`]:
     /// an uncached read on a stalled device).
     pub(crate) fn read_tx(&self) -> fjall::Snapshot {
+        self.before_read();
+        self.db.read_tx()
+    }
+
+    /// The checks and test hook of [`Self::read_tx`], without the snapshot:
+    /// for a caller that takes it under a mutex of its own
+    /// ([`Self::snapshot`]) and must not park holding that mutex.
+    pub(crate) fn before_read(&self) {
         crate::locks::assert_no_guard("GatedDb::read_tx");
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -231,6 +239,10 @@ impl GatedDb {
                 hook();
             }
         }
+    }
+
+    /// [`Self::read_tx`] after [`Self::before_read`].
+    pub(crate) fn snapshot(&self) -> fjall::Snapshot {
         self.db.read_tx()
     }
 

@@ -486,6 +486,133 @@ pub(crate) fn put_journal_tx(
     Ok(())
 }
 
+/// The outstanding transaction that holds journal seq `seq`, as
+/// `(first, head)` (`None`: no journal row there, or no transaction over it).
+///
+/// The head is the greatest `journal_tx` key at or below `seq`, and that
+/// reverse seek steps over every deleted head below `seq` down to the first
+/// one still here: all of the shipped history above a held transaction, or
+/// all of it. So the row at `seq` is asked first (one point read): a
+/// transaction's journal rows leave with its head (a ship takes whole
+/// transactions, a strand removes both), so with no row there is no head
+/// over `seq`; with one, the seek ends at this transaction's own first seq.
+/// (`MetaStore::ack_journal`, tests and tools only, can cut a transaction;
+/// that already breaks the acked watermark's contract.)
+pub(crate) fn journal_tx_head_holding(
+    r: &impl Readable,
+    meta: &Meta,
+    seq: u64,
+) -> Result<Option<(u64, JournalTxHead)>, MetaError> {
+    if !r.contains_key(&meta.journal_ks, journal::seq_key(seq))? {
+        return Ok(None);
+    }
+    let Some(guard) = r.range(&meta.journal_tx, ..=tx_key(seq)).next_back() else {
+        return Ok(None);
+    };
+    let (k, v) = guard.into_inner()?;
+    let head: JournalTxHead = postcard::from_bytes(&v)?;
+    let first = decode_tx_key(&k)?;
+    Ok((head.last >= seq).then_some((first, head)))
+}
+
+/// Where the live [`Meta::journal_origin`] keys of one generation start.
+///
+/// Invariant: no committed key of the generation has an index below `floor`,
+/// so a read from `floor` misses nothing and does not walk the deleted keys
+/// of the shipped history below it. A generation with no entry in
+/// [`OriginFloors`] has no key at all. Node-local and rebuilt at open.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OriginFloor {
+    floor: u64,
+    /// A key was removed since the floor was last recomputed.
+    dirty: bool,
+}
+
+/// Lock order: the store's writer lock, then this. A put lowers the floor
+/// before its transaction commits (too low is always safe); it is raised
+/// only by [`raise_origin_floors`], which holds the writer lock.
+pub(crate) type OriginFloors = std::collections::BTreeMap<u64, OriginFloor>;
+
+/// The floors of the keys on disk (one walk, at open).
+pub(crate) fn load_origin_floors(
+    r: &impl Readable,
+    journal_origin: &fjall::SingleWriterTxKeyspace,
+) -> Result<OriginFloors, MetaError> {
+    let mut floors = OriginFloors::new();
+    for guard in r.iter(journal_origin) {
+        let (gen, idx, _) = decode_journal_origin_key(&guard.key()?)?;
+        // Key order is by index within a generation: the first is the lowest.
+        floors.entry(gen).or_insert(OriginFloor {
+            floor: idx,
+            dirty: false,
+        });
+    }
+    Ok(floors)
+}
+
+impl Meta {
+    fn lock_origin_floors(&self) -> std::sync::MutexGuard<'_, OriginFloors> {
+        self.origin_floors.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A snapshot and what `take` reads of the floors, under one lock: no
+    /// floor taken is above a key the snapshot holds.
+    fn origin_snapshot<T>(&self, take: impl FnOnce(&OriginFloors) -> T) -> (Snapshot, T) {
+        self.db.before_read();
+        let floors = self.lock_origin_floors();
+        (self.db.snapshot(), take(&floors))
+    }
+}
+
+/// The first live key's index of `gen` at or above `from`.
+fn first_origin_idx(
+    r: &impl Readable,
+    meta: &Meta,
+    gen: u64,
+    from: u64,
+) -> Result<Option<u64>, MetaError> {
+    let lo = journal_origin_key(gen, from, 0);
+    let hi = journal_origin_key(gen, u64::MAX, u64::MAX);
+    match r.range(&meta.journal_origin, lo..=hi).next() {
+        Some(guard) => Ok(Some(decode_journal_origin_key(&guard.key()?)?.1)),
+        None => Ok(None),
+    }
+}
+
+/// Moves the floors of the generations that lost keys up to their lowest
+/// live one. `tx` holds the writer lock, so nothing commits meanwhile; the
+/// floor is the lower of what is committed and what `tx` itself sees, so it
+/// holds whether `tx` commits or is dropped.
+pub(crate) fn raise_origin_floors(tx: &SingleWriterWriteTx, meta: &Meta) -> Result<(), MetaError> {
+    if !meta.lock_origin_floors().values().any(|f| f.dirty) {
+        return Ok(());
+    }
+    // (Before the mutex: the writer lock already keeps commits out.)
+    let committed = meta.db.read_tx();
+    let mut floors = meta.lock_origin_floors();
+    let mut empty = Vec::new();
+    for (&gen, at) in floors.iter_mut().filter(|(_, f)| f.dirty) {
+        let lowest = [
+            first_origin_idx(&committed, meta, gen, at.floor)?,
+            first_origin_idx(tx, meta, gen, at.floor)?,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        match lowest {
+            Some(idx) => {
+                at.floor = idx;
+                at.dirty = false;
+            }
+            None => empty.push(gen),
+        }
+    }
+    for gen in empty {
+        floors.remove(&gen);
+    }
+    Ok(())
+}
+
 /// The [`Meta::journal_origin`] key of the transaction at journal seq
 /// `first` of delegation origin `(gen, idx)`.
 fn journal_origin_key(gen: u64, idx: u64, first: u64) -> Vec<u8> {
@@ -515,6 +642,13 @@ pub(crate) fn put_journal_origin(
     first: u64,
 ) {
     if gen != 0 {
+        let mut floors = meta.lock_origin_floors();
+        let at = floors.entry(gen).or_insert(OriginFloor {
+            floor: idx,
+            dirty: false,
+        });
+        at.floor = at.floor.min(idx);
+        drop(floors);
         tx.insert(
             &meta.journal_origin,
             journal_origin_key(gen, idx, first),
@@ -534,6 +668,10 @@ pub(crate) fn remove_journal_origin(
 ) {
     if gen != 0 {
         tx.remove(&meta.journal_origin, journal_origin_key(gen, idx, first));
+        let mut floors = meta.lock_origin_floors();
+        if let Some(at) = floors.get_mut(&gen) {
+            at.dirty = true;
+        }
     }
 }
 
@@ -1609,8 +1747,8 @@ impl Meta {
         &self,
         live: &std::collections::BTreeSet<u64>,
     ) -> Result<Vec<u64>, MetaError> {
-        let r = self.db.read_tx();
-        deleg_gens_awaiting_end_tx(&r, self, live)
+        let (r, floors) = self.origin_snapshot(OriginFloors::clone);
+        gens_awaiting_end(&r, self, &floors, live)
     }
 
     /// Raise the persisted log index of `gen` to `idx` (only raised).
@@ -2043,9 +2181,12 @@ impl Meta {
         }
         self.holder_scans
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let r = self.db.read_tx();
+        let (r, floor) = self.origin_snapshot(|floors| floors.get(&gen).map(|f| f.floor));
         let mut out = Vec::new();
-        for found in journal_origins_from(&r, self, gen, from)? {
+        let Some(floor) = floor else {
+            return Ok(out);
+        };
+        for found in journal_origins_from(&r, self, gen, from.max(floor))? {
             let (idx, first) = found?;
             if let Some(head) = get_journal_tx_head(&r, self, first)? {
                 if head.appended {
@@ -5460,45 +5601,45 @@ pub(crate) fn bump_void_cut_at_log_idx_tx(
     Ok(log)
 }
 
-/// [`Meta::deleg_gens_awaiting_end`] in the caller's snapshot or
-/// transaction.
+/// [`Meta::deleg_gens_awaiting_end`] in the caller's write transaction
+/// (it holds the writer lock, so no floor rises under it).
 pub(crate) fn deleg_gens_awaiting_end_tx(
-    r: &impl Readable,
+    tx: &SingleWriterWriteTx,
     meta: &Meta,
     live: &std::collections::BTreeSet<u64>,
 ) -> Result<Vec<u64>, MetaError> {
-    let floor = journal::acked_watermark(r, &meta.local)?;
+    let floors = meta.lock_origin_floors().clone();
+    gens_awaiting_end(tx, meta, &floors, live)
+}
+
+/// `floors` as of `r`: every generation `r` holds a key of is in it.
+fn gens_awaiting_end(
+    r: &impl Readable,
+    meta: &Meta,
+    floors: &OriginFloors,
+    live: &std::collections::BTreeSet<u64>,
+) -> Result<Vec<u64>, MetaError> {
+    let acked = journal::acked_watermark(r, &meta.local)?;
     let mut out = Vec::new();
-    // One seek per generation the keyspace holds (it is ordered by
-    // generation), not a walk of every outstanding row.
-    let mut gen = 1u64;
-    loop {
-        let lo = journal_origin_key(gen, 0, 0);
-        let mut next = None;
-        for guard in r.range(&meta.journal_origin, lo..) {
-            let (g, _, first) = decode_journal_origin_key(&guard.key()?)?;
-            if g != next.map_or(g, |(n, _)| n) {
-                break;
-            }
-            let held = first > floor;
-            next = Some((g, held));
-            if held {
+    // One seek per generation, from its floor: not a walk of the shipped
+    // history's deleted keys, nor of every outstanding row.
+    for (&gen, at) in floors {
+        let lo = journal_origin_key(gen, at.floor, 0);
+        let hi = journal_origin_key(gen, u64::MAX, u64::MAX);
+        let mut held = false;
+        for guard in r.range(&meta.journal_origin, lo..=hi) {
+            let (_, _, first) = decode_journal_origin_key(&guard.key()?)?;
+            if first > acked {
+                held = true;
                 break;
             }
         }
-        let Some((g, held)) = next else {
-            break;
-        };
         if held
-            && !live.contains(&g)
-            && kv_get_tx(r, &meta.local, &deleg_void_cut_key(g))?.is_none()
+            && !live.contains(&gen)
+            && kv_get_tx(r, &meta.local, &deleg_void_cut_key(gen))?.is_none()
         {
-            out.push(g);
+            out.push(gen);
         }
-        let Some(after) = g.checked_add(1) else {
-            break;
-        };
-        gen = after;
     }
     Ok(out)
 }

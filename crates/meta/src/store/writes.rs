@@ -118,6 +118,9 @@ impl Meta {
         applied_seq: u64,
     ) -> Result<(), MetaError> {
         use crate::store::spec::{retire_local_tx, retire_tx, Shipped};
+        // Past the keys earlier retirements and strands removed (here: the
+        // ship and apply paths are what removes them in bulk).
+        crate::store::local::raise_origin_floors(tx, self)?;
         // WP6.2b: the root's own end of a released stream (ADR-55) is in the
         // log once its row's ack is (a ship, or its own segment coming
         // back): its mark goes here, and it leaves the count of ends
