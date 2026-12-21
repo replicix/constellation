@@ -3835,7 +3835,8 @@ impl LockTables {
     /// [`Self::held`] return, and before the atomic primitives
     /// ([`Self::forget_outwaited_if_expired`],
     /// [`Self::drop_held_if_lapsed`]) take the lock (`"get"`, `"held"`,
-    /// `"forget_if_expired"`, `"drop_held_if_lapsed"`). A test that lets a
+    /// `"forget_if_expired"`, `"drop_held_if_lapsed"`), and after
+    /// [`Self::refresh_tag`] returns (`"refresh_tag"`). A test that lets a
     /// second writer's extension land there fails the sequence that decides
     /// on the earlier read and passes the primitive that reads inside its
     /// critical section.
@@ -6485,7 +6486,7 @@ impl LockTables {
             return LockTag::NONE;
         }
         let g = self.lock();
-        LockTag(
+        let fresh = LockTag(
             tag.0
                 .iter()
                 .map(|t| {
@@ -6508,7 +6509,11 @@ impl LockTables {
                     }
                 })
                 .collect(),
-        )
+        );
+        drop(g);
+        #[cfg(any(test, feature = "test-util"))]
+        self.gap("refresh_tag");
+        fresh
     }
 
     /// ADR-86 (model test seed 93): the grant held on `ino` is not released

@@ -1159,6 +1159,71 @@ fn a_refused_op_waits_for_a_renewal_already_in_flight() {
     );
 }
 
+/// The renewal's answer as the lane applies it: the grant `9:1` goes on
+/// under the owner's `9:2` with a window moved on (`LockTables::renewed`).
+fn answered(meta: &Meta, ino: Ino) {
+    let h = meta.locks().held(ino).unwrap();
+    meta.locks().renewed(
+        ino,
+        h.id,
+        GrantId { node: 9, seq: 2 },
+        h.mode,
+        crate::locks::now().honour,
+        120_000,
+        0,
+        false,
+        9,
+        crate::locks::now(),
+    );
+}
+
+/// The grant held on `ino` locked by this process, a renewal of it out, and
+/// the scope of an op that took its tag: what a refused commit looks at.
+fn refused_under_renewal(f: &Fenced) -> (Ino, crate::locks::TagScope) {
+    let me = std::process::id();
+    let root = Caller::root();
+    let (turn, _) = f.create(&root, ROOT_INO, "turn.lock").unwrap();
+    let ino = turn.attr.ino;
+    f.lock(ino, me, crate::locks::now().honour.plus(60_000));
+    let mut h = f.meta.locks().held(ino).unwrap();
+    h.renewing = Some(crate::locks::now().honour);
+    f.meta.locks().install_held(ino, h);
+    let locks = f.fs.cluster_locks().unwrap().clone();
+    let scope = locks.tag_scope(Some(me), None, None);
+    crate::locks::current_tag().unwrap();
+    (ino, scope)
+}
+
+/// A renewal's answer can land between the reissue look's refresh of the
+/// tag and its check that the refreshed tag is honoured: the refreshed tag
+/// then names the old id, which is dead, and the look gave up, leaving the
+/// commit a conflict copy. The hook lands the real answer where a plain
+/// `refresh_tag` returns, so a look that refreshes and checks in two holds
+/// of the table (the old code, or a primitive built from the two) fails
+/// here; one hold never reaches the hook.
+#[test]
+fn a_renewal_answer_between_the_refresh_and_the_honour_check_still_reissues() {
+    let f = fenced_fs();
+    let (ino, _scope) = refused_under_renewal(&f);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, meta) = (hits.clone(), f.meta.clone());
+    f.meta
+        .locks()
+        .set_gap_hook_for_tests(Some(Arc::new(move |_, point| {
+            if point == "refresh_tag" && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                answered(&meta, ino);
+            }
+        })));
+    let decided = crate::locks::reissue_after_refusal();
+    f.meta.locks().set_gap_hook_for_tests(None);
+    assert_eq!(decided, Reissue::Yes);
+    assert_eq!(
+        crate::locks::current_tag().unwrap().0[0].grant,
+        GrantId { node: 9, seq: 2 }
+    );
+}
+
 /// Review 7 M2 (c): the urged renewal's answer is `Lost` (the grant is gone
 /// here): the commit stays refused at once, without waiting out the bound.
 #[test]
