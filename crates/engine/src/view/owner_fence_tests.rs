@@ -1200,7 +1200,8 @@ fn refused_under_renewal(f: &Fenced) -> (Ino, crate::locks::TagScope) {
 /// commit a conflict copy. The hook lands the real answer where a plain
 /// `refresh_tag` returns, so a look that refreshes and checks in two holds
 /// of the table (the old code, or a primitive built from the two) fails
-/// here; one hold never reaches the hook.
+/// here; one hold never reaches that hook, and the answer then lands after
+/// it (`"refreshed"`: the next test follows what happens then).
 #[test]
 fn a_renewal_answer_between_the_refresh_and_the_honour_check_still_reissues() {
     let f = fenced_fs();
@@ -1210,7 +1211,8 @@ fn a_renewal_answer_between_the_refresh_and_the_honour_check_still_reissues() {
     f.meta
         .locks()
         .set_gap_hook_for_tests(Some(Arc::new(move |_, point| {
-            if point == "refresh_tag" && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            if matches!(point, "refresh_tag" | "refreshed")
+                && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
             {
                 answered(&meta, ino);
             }
@@ -1221,6 +1223,67 @@ fn a_renewal_answer_between_the_refresh_and_the_honour_check_still_reissues() {
     assert_eq!(
         crate::locks::current_tag().unwrap().0[0].grant,
         GrantId { node: 9, seq: 2 }
+    );
+}
+
+/// The answer landing just after the look's atomic section (the tag it
+/// decided on is a moment old, still `9:1` and honoured): the op waits, its
+/// urged renewal names the dead id harmlessly, and the next look goes again
+/// under `9:2`: the tag the reissue carries is that grant's, window and all.
+#[test]
+fn a_renewal_answer_just_after_the_look_waits_then_reissues_under_the_new_id() {
+    let f = fenced_fs();
+    let (ino, _scope) = refused_under_renewal(&f);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, meta) = (hits.clone(), f.meta.clone());
+    f.meta
+        .locks()
+        .set_gap_hook_for_tests(Some(Arc::new(move |_, point| {
+            if point == "refreshed" && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                answered(&meta, ino);
+            }
+        })));
+    let decided = crate::locks::reissue_after_refusal();
+    f.meta.locks().set_gap_hook_for_tests(None);
+    assert!(
+        hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "the first look answered Wait and a second one decided"
+    );
+    assert_eq!(decided, Reissue::Yes);
+    let held = f.meta.locks().held(ino).unwrap();
+    let tag = crate::locks::current_tag().unwrap();
+    assert_eq!(
+        (tag.0.len(), tag.0[0].grant, tag.0[0].until_h),
+        (1, GrantId { node: 9, seq: 2 }, held.until.0)
+    );
+    assert_eq!(f.meta.locks().stats().refused_renewed_reissues, 1);
+}
+
+/// The grant revoked just after the look's atomic section: the next look
+/// finds it gone and the op stays refused at once, not at the wait's bound.
+#[test]
+fn a_grant_revoked_just_after_the_look_stays_refused_at_once() {
+    let f = fenced_fs();
+    let (ino, _scope) = refused_under_renewal(&f);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (seen, meta) = (hits.clone(), f.meta.clone());
+    f.meta
+        .locks()
+        .set_gap_hook_for_tests(Some(Arc::new(move |_, point| {
+            if point == "refreshed" && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let id = meta.locks().held(ino).unwrap().id;
+                assert!(meta.locks().drop_held(ino, id));
+            }
+        })));
+    let started = Instant::now();
+    let decided = crate::locks::reissue_after_refusal();
+    f.meta.locks().set_gap_hook_for_tests(None);
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert_eq!(decided, Reissue::No);
+    assert!(
+        started.elapsed() < ANSWER,
+        "waited {:?}: the bound, not the answer",
+        started.elapsed()
     );
 }
 

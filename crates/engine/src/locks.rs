@@ -2785,8 +2785,8 @@ pub fn reissue_after_lapse() -> Reissue {
 /// lapse wait was counted for this op already.
 fn reissue_look(started: std::time::Instant, counted: &mut bool) -> Reissue {
     SCOPE.with(|s| {
-        let s = s.borrow();
-        let Some(st) = s.as_ref() else {
+        let mut s = s.borrow_mut();
+        let Some(st) = s.as_mut() else {
             return Reissue::No;
         };
         if st.sent.is_empty() {
@@ -2840,8 +2840,16 @@ fn reissue_look(started: std::time::Instant, counted: &mut bool) -> Reissue {
             return Reissue::No;
         }
         let now = now();
-        let fresh = locks.refresh_tag(&st.sent, now);
-        if fresh.windows() != st.sent.windows() && locks.tag_honoured(&fresh, now) {
+        // Refreshed and checked as honoured in one hold of the table: a
+        // renewal's answer renames the grant at any time, and a tag refreshed
+        // before it names an id that is dead after it. The tag that passed
+        // is the one the reissue sends (`current_tag_for` refreshes it once
+        // more, harmlessly, from there): not one derived in a later hold.
+        let Some(fresh) = locks.refresh_tag_if_honoured(&st.sent, now) else {
+            return Reissue::No;
+        };
+        if fresh.windows() != st.sent.windows() {
+            st.sent = fresh;
             return Reissue::Yes;
         }
         // ADR-89 (Q-UPGRADE-DROP): still held and honoured here, not renewed
@@ -2854,11 +2862,8 @@ fn reissue_look(started: std::time::Instant, counted: &mut bool) -> Reissue {
         // it stays refused. Given up, a release flush under the replaced id
         // became a conflict copy and the next lock holder read the file
         // without the unlocking owner's writes.
-        if locks.tag_honoured(&fresh, now) {
-            let _ = locks.urge_renewal(&st.sent, now);
-            return Reissue::Wait;
-        }
-        Reissue::No
+        let _ = locks.urge_renewal(&st.sent, now);
+        Reissue::Wait
     })
 }
 

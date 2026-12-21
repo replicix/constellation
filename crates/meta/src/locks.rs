@@ -3836,7 +3836,9 @@ impl LockTables {
     /// ([`Self::forget_outwaited_if_expired`],
     /// [`Self::drop_held_if_lapsed`]) take the lock (`"get"`, `"held"`,
     /// `"forget_if_expired"`, `"drop_held_if_lapsed"`), and after
-    /// [`Self::refresh_tag`] returns (`"refresh_tag"`). A test that lets a
+    /// [`Self::refresh_tag`] returns (`"refresh_tag"`; not in
+    /// [`Self::refresh_tag_if_honoured`], which has no gap inside, only
+    /// `"refreshed"` after it). A test that lets a
     /// second writer's extension land there fails the sequence that decides
     /// on the earlier read and passes the primitive that reads inside its
     /// critical section.
@@ -6467,7 +6469,12 @@ impl LockTables {
     /// Whether every grant `tag` names is held here and honoured at
     /// `now`.
     pub fn tag_honoured(&self, tag: &LockTag, now: Now) -> bool {
-        let g = self.lock();
+        Self::tag_is_honoured(&self.lock(), tag, now)
+    }
+
+    /// [`Self::tag_honoured`] under a hold of the table (one predicate for
+    /// it and [`Self::refresh_tag_if_honoured`]).
+    fn tag_is_honoured(g: &Inner, tag: &LockTag, now: Now) -> bool {
         tag.0.iter().all(|t| {
             g.held
                 .values()
@@ -6481,12 +6488,46 @@ impl LockTables {
     /// it had. Phase 2 takes an op's token when it is sent, not when the
     /// op started: a close whose flush took long, or a retry, is not
     /// refused for the window its op set out with.
+    #[must_use]
     pub fn refresh_tag(&self, tag: &LockTag, now: Now) -> LockTag {
         if tag.is_empty() {
             return LockTag::NONE;
         }
         let g = self.lock();
-        let fresh = LockTag(
+        let fresh = Self::refreshed(&g, tag, now);
+        drop(g);
+        #[cfg(any(test, feature = "test-util"))]
+        self.gap("refresh_tag");
+        fresh
+    }
+
+    /// [`Self::refresh_tag`] and [`Self::tag_honoured`] of its result in one
+    /// hold of the table: `None` when a grant the refreshed tag names is
+    /// not held and honoured. Read apart, a renewal's answer landing
+    /// between the two renames the grant after the tag was refreshed, and
+    /// the tag then names an id that is dead: honoured by no one, though
+    /// the grant is alive under its new id. The tag returned is the one
+    /// checked. Never `Some` of an empty tag for a tag with tokens (that
+    /// would be fencing nothing).
+    ///
+    /// Test gap `"refreshed"`: after the hold, where the answer can still
+    /// land (the caller decides on a tag a moment old; it asks again).
+    #[must_use]
+    pub fn refresh_tag_if_honoured(&self, tag: &LockTag, now: Now) -> Option<LockTag> {
+        if tag.is_empty() {
+            return Some(LockTag::NONE);
+        }
+        let g = self.lock();
+        let fresh = Self::refreshed(&g, tag, now);
+        let ok = fresh.0.len() == tag.0.len() && Self::tag_is_honoured(&g, &fresh, now);
+        drop(g);
+        #[cfg(any(test, feature = "test-util"))]
+        self.gap("refreshed");
+        ok.then_some(fresh)
+    }
+
+    fn refreshed(g: &Inner, tag: &LockTag, now: Now) -> LockTag {
+        LockTag(
             tag.0
                 .iter()
                 .map(|t| {
@@ -6509,11 +6550,7 @@ impl LockTables {
                     }
                 })
                 .collect(),
-        );
-        drop(g);
-        #[cfg(any(test, feature = "test-util"))]
-        self.gap("refresh_tag");
-        fresh
+        )
     }
 
     /// ADR-86 (model test seed 93): the grant held on `ino` is not released
@@ -9669,6 +9706,87 @@ mod token_tests {
         let kept = t.refresh_tag(&other, Now::same(500));
         assert_eq!((kept.0[0].until_ms, kept.0[0].remaining_ms), (600, 100));
         assert!(!t.tag_honoured(&other, Now::same(500)));
+    }
+
+    /// `refresh_tag_if_honoured` answers what `refresh_tag` then
+    /// `tag_honoured` answer, in every state a token can be in, and hands
+    /// back the tag it checked: held and live, past its window, never held,
+    /// renamed by the owner (an old id of the grant held under a new one),
+    /// and the tag of two tokens with one not honoured.
+    #[test]
+    fn the_atomic_refresh_agrees_with_the_two_steps_it_replaces() {
+        let one = GrantId { node: 1, seq: 1 };
+        let two_id = GrantId { node: 1, seq: 2 };
+        let live = LockTag(vec![LockToken::window(one, 600)]);
+        let never = LockTag(vec![LockToken::window(GrantId { node: 1, seq: 9 }, 600)]);
+        let mixed = LockTag(vec![live.0[0], never.0[0]]);
+        let mut checked_some = 0;
+        for renamed in [false, true] {
+            let t = LockTables::default();
+            t.install_held(7, held(LockMode::Exclusive, 600));
+            if renamed {
+                // The owner's answer: `1:1` goes on as `1:2`, window moved.
+                t.renewed(
+                    7,
+                    one,
+                    two_id,
+                    LockMode::Exclusive,
+                    HonourMs(500),
+                    700,
+                    0,
+                    false,
+                    1,
+                    Now::same(500),
+                );
+                assert_eq!(t.held(7).unwrap().id, two_id, "the answer renamed it");
+            }
+            for (name, tag) in [
+                ("live", &live),
+                ("never held", &never),
+                ("one of two not held", &mixed),
+            ] {
+                for at in [100, 599, 600, 1_000, 1_199, 1_200] {
+                    let now = Now::same(at);
+                    let two = t.refresh_tag(tag, now);
+                    let two = t.tag_honoured(&two, now).then_some(two);
+                    checked_some += usize::from(two.is_some());
+                    assert_eq!(
+                        t.refresh_tag_if_honoured(tag, now),
+                        two,
+                        "{name} at {at}, renamed {renamed}"
+                    );
+                }
+            }
+        }
+        assert!(checked_some > 0, "no case was honoured: nothing compared");
+        // A tag with tokens never comes back empty and honoured.
+        let t = LockTables::default();
+        assert!(t.refresh_tag_if_honoured(&never, Now::same(1)).is_none());
+        assert_eq!(
+            t.refresh_tag_if_honoured(&LockTag::NONE, Now::same(1)),
+            Some(LockTag::NONE)
+        );
+    }
+
+    /// The two gaps the engine's reissue tests land answers in: after a
+    /// plain `refresh_tag` returns (where a two-step body of
+    /// `refresh_tag_if_honoured` would leave its window), and after the
+    /// atomic one (once, as `"refreshed"`, and not as `"refresh_tag"`).
+    #[test]
+    fn the_refresh_gaps_fire_where_they_are_named() {
+        let t = LockTables::default();
+        t.install_held(7, held(LockMode::Exclusive, 600));
+        let tag = LockTag(vec![LockToken::window(GrantId { node: 1, seq: 1 }, 600)]);
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        t.set_gap_hook_for_tests(Some(std::sync::Arc::new(move |_, point| {
+            log.lock().unwrap().push(point);
+        })));
+        let _ = t.refresh_tag(&tag, Now::same(1));
+        assert_eq!(*seen.lock().unwrap(), vec!["refresh_tag"]);
+        seen.lock().unwrap().clear();
+        assert!(t.refresh_tag_if_honoured(&tag, Now::same(1)).is_some());
+        assert_eq!(*seen.lock().unwrap(), vec!["refreshed"]);
     }
 
     /// The release ordering's bookkeeping does not leak: an entry pinned
