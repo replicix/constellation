@@ -426,23 +426,24 @@ impl Pool {
             .unwrap_or_default()
     }
 
+    /// Whether slot `idx` of `id` holds an open lane.
+    fn lane_held(&self, id: iroh::EndpointId, idx: usize) -> bool {
+        self.lanes
+            .peers
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|p| p.slots.get(idx))
+            .and_then(Option::as_ref)
+            .is_some_and(|lane| lane.conn.close_reason().is_none())
+    }
+
     /// Whether a lane dial for (`id`, `idx`) may start now: the pool is
     /// open, the slot holds no open lane, none is being dialed, and the
     /// last failure's wait is over.
     fn lane_dial_due(&self, id: iroh::EndpointId, idx: usize) -> bool {
-        if self.is_closed() {
+        if self.is_closed() || self.lane_held(id, idx) {
             return false;
-        }
-        {
-            let peers = self.lanes.peers.lock().unwrap();
-            let held = peers
-                .get(&id)
-                .and_then(|p| p.slots.get(idx))
-                .and_then(Option::as_ref)
-                .is_some_and(|lane| lane.conn.close_reason().is_none());
-            if held {
-                return false;
-            }
         }
         self.lanes
             .backoff
@@ -600,6 +601,16 @@ impl P2p {
         };
         let key = (peer.id, idx);
         if !self.pool.lanes.dialing.lock().unwrap().insert(key) {
+            return;
+        }
+        // Looked at again, now that the key is held: a dial that finished
+        // between [`Pool::lane_dial_due`] and the insert above has installed
+        // this slot's lane (it installs before it gives the key up). A second
+        // connection for the slot is not harmless: the holder counts it
+        // against its lane cap and closes the oldest lane, a live one, under
+        // whatever fetch is on it.
+        if self.pool.lane_held(peer.id, idx) {
+            self.pool.lanes.dialing.lock().unwrap().remove(&key);
             return;
         }
         let pool = self.pool.clone();

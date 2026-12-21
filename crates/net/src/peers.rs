@@ -5155,6 +5155,39 @@ mod tests {
         );
     }
 
+    /// A dial whose "is one due" check went stale (another dial installed
+    /// the slot's lane in between) opens no connection: the holder would
+    /// count it against its lane cap and close a live lane for it.
+    #[tokio::test]
+    async fn a_lane_dial_that_lost_the_race_leaves_the_lanes_alone() {
+        let service = ChunkServer::new(Some(vec![1u8; 4096]), Duration::from_millis(50));
+        let asker = chunk_pair(service).await;
+        let inner = asker.inner.as_ref().unwrap();
+        let peer = holder_id(&asker);
+        lanes_up(&asker, crate::endpoint::BULK_LANES).await;
+        let lanes = inner.p2p.lane_connections(peer);
+        assert_eq!(lanes.len(), crate::endpoint::BULK_LANES, "setup");
+        let dials = inner.p2p.lane_dial_attempts();
+        for idx in 0..crate::endpoint::BULK_LANES {
+            inner
+                .p2p
+                .spawn_lane_dial_for_test(&holder_addr(&asker), idx);
+        }
+        lane_wait_for("the lane dials to end", || {
+            inner.p2p.lane_flight_keys().0 == 0
+        })
+        .await;
+        assert_eq!(
+            inner.p2p.lane_dial_attempts(),
+            dials,
+            "a slot that holds a lane was dialed again"
+        );
+        assert!(
+            lanes.iter().all(|c| c.close_reason().is_none()),
+            "the holder closed a live lane"
+        );
+    }
+
     /// (test 17) A lane closed under a fetch (mid-transfer): the fetch
     /// succeeds on the control connection, bytes intact.
     #[tokio::test]
