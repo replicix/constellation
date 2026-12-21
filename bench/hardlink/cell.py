@@ -44,6 +44,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# A create this slow is counted in `slow_share` (recorded, not gated).
+SLOW_CREATE_NS = 500_000
 
 
 def load1():
@@ -337,7 +339,9 @@ class Cell:
         def window(wins):
             xs = [b for a, b in s if any(lo <= a < hi for lo, hi in wins)]
             return {"n": len(xs), "p50_us": round((pct(xs, 50) or 0) / 1e3, 1), "p99_us": round((pct(xs, 99) or 0) / 1e3, 1),
-                    "max_us": round(max(xs, default=0) / 1e3, 1)}
+                    "max_us": round(max(xs, default=0) / 1e3, 1),
+                    # the absolute signal beside the ratio gate, which a create that is slow during the control too passes
+                    "slow_share": round(sum(x >= SLOW_CREATE_NS for x in xs) / len(xs), 4) if xs else None}
 
         self.emit("result", name="creates_during_burst" if kind == "link" else "creates_during_control",
                   idle=window([(t00, mark["idle_end"])]), link_burst=window(lwin),

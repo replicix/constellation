@@ -52,7 +52,9 @@ def result(name, *path, scale=1.0):
                     return None  # the builds under test need the multi-round samples for a p99
                 v = x
                 for p in path:
-                    v = v[p]
+                    v = v.get(p)
+                    if v is None:  # a number the cell's cell.py did not record yet
+                        return None
                 return v * scale
         return None
     return fn
@@ -129,6 +131,23 @@ for label, b, c in (("links / creates", ("creates_during_burst", "link_burst", "
         row.append("%.2f (%s / %s us, n=%d/%d)" % (st.median(xs) / st.median(cs), fmt(st.median(xs)), fmt(st.median(cs)),
                                                    len(xs), len(cs)) if xs and cs else "-")
     print("| " + label + " | " + " | ".join(row) + " |")
+
+# the ratio above is blind to a create that is slow in the burst and in the control alike: the absolute numbers
+# (build under test, median and worst run; recorded, not gated)
+print("\n### absolute create p99 (us) and share of creates >= 0.5 ms (build under test: median of runs, worst run)\n")
+print("| | " + " | ".join(FS) + " |")
+print("|---|" + "---|" * len(FS))
+for label, name, win in (("idle", "creates_during_burst", "idle"),
+                         ("during the links", "creates_during_burst", "link_burst"),
+                         ("during the unlinks", "creates_during_burst", "unlink_burst"),
+                         ("control, during the creates", "creates_during_control", "link_burst"),
+                         ("control, during the unlinks", "creates_during_control", "unlink_burst")):
+    for what, key, one in (("p99", "p99_us", fmt), ("slow share", "slow_share", lambda x: "%.4f" % x)):
+        row = []
+        for s in FS:
+            xs = runs(s, "head", result(name, win, key))
+            row.append("%s, %s (n=%d)" % (one(st.median(xs)), one(max(xs)), len(xs)) if xs else "-")
+        print("| %s, %s | %s |" % (label, what, " | ".join(row)))
 
 rows = []
 for n in ("ls_la", "find_ls", "du_s"):
