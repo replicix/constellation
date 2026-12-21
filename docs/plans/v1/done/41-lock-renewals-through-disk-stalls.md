@@ -246,6 +246,10 @@ record is live) is either in memory or a bound in time.
 | A delegate (owner of a subtree) | its own and its subtree's grants | unchanged (deferred, §5.10) | unchanged |
 | Frozen process (SIGSTOP, swapped out) | everything | unchanged (the lane is frozen too) | unchanged |
 
+*Since plan 46 M1.3:* the lane's delegation renewals cover stealable (placed
+and manual) grants only. A sticky or designated grant has no TTL end; its
+holder's core renews it, and the lane does not.
+
 ### 3.4 A drift found while planning: fast-tenure renewals without fresh liveness (confirmed; L0, landed separately)
 
 `lock_renew_one` (`:2365`) routes with `lock_route_answering` →

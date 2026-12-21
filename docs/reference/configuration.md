@@ -436,6 +436,7 @@ quarter of the lease TTL and logs an error.
 | `constellation delegate TARGET --to NODE [--sticky]` | delegate a directory's subtree to node `NODE` (`--sticky`: a grant the TTL and the placement never take back). The node running it must hold the lease. See [Delegations](features/delegations.md) |
 | `constellation undelegate TARGET` | recall the delegation on a directory (refused for a designation: use `constellation online`) |
 | `constellation delegations TARGET` | list the live delegation table |
+| `constellation release [FS] [--dirs PATH ...] [--wait]` | hand this node's sticky grants back to the root (plan 46; without `FS`, on every registered file system with a running node here). `--wait` returns once the root has the release, and exits non-zero if that does not happen in time. See [Delegations](features/delegations.md) |
 | `constellation reintegrate TARGET` | run a deposed holder's recovery now: roll back the stranded journal and replay it by rid (it also runs on its own) |
 | `constellation repair drop-held TARGET INO` | discard held-back records of an inode into a conflict copy (plan 30 M4, see [Write-path hygiene](features/write-path-hygiene.md)) |
 | `constellation repair abandon TARGET --epoch E` | let a lease claim that waits for the tail of a lost group (`status.lease.waiting_for_group`) go on without it; rows that group acknowledged may be lost. Admin. See [Durability and failover](features/durability-and-failover.md#a-claim-waits-for-a-lost-groups-tail) |
@@ -482,6 +483,9 @@ on the requester's side. See
 [Forwarded mutations](features/forwarded-mutations.md#concurrent-forwarding-correctly-ordered).
 
 #### Sticky leases
+
+(About the root lease. The *sticky grants* on subtrees are under [Delegation
+and placement](#delegation-and-placement).)
 
 Leases are sticky: a holder with nobody waiting for its partition keeps
 it indefinitely, so a node that keeps writing never pays to re-acquire.

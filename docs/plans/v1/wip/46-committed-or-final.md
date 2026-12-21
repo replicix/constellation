@@ -1,79 +1,71 @@
 # Plan 46 — Committed or final: one stream per node, the commit rule per configuration, no server-side replay
 
-> **Status (2026-12-01): stage 0, M1.0, M1.1, M1.2 and M1.4 are closed (M1.2 at
+> **Status (2026-12-21): stage 0, M1.0, M1.1, M1.2 and M1.4 are closed (M1.2 at
 > `4e44fd24`; M1.4 at `b9dfecfa`, with the accepted ceilings of §12); M1.3 is
-> open; M1.5 (which also fixes the settle-ask/inbox class) and
-> stages 2 and 3 have not started.**
+> open; M1.5 has only its first documentation pass; stages 2 and 3 have not
+> started.**
 >
 > - **Closed.**
 >   - Stage 0 (M0.1 to M0.4, 2026-11-05). Plan 43 is done and closed into this
 >     plan (D-4, D-5).
 >   - M1.0 (the model, chunks 1 to 14) and M1.1.
-> - **M1.2**, closed at `4e44fd24` (orphanfix, the first `main` with the
->   orphan-nonroot fix), the Fable exit check done: steps 0 to 16, the
->   review's conditions and the close fixes. PROGRESS, "Plan 46 M1.2 exit",
->   has R1 (every configuration at 2,000 seeds in the plain arm, 295 labels;
->   the idle-release arm ran only the 27 `sticky-*` labels and the
->   slow-lease-read arm only the 3 `long-delegated*` labels, the criterion
->   being read on the plain arm per D-1, §12 stage 0) and R2 (the full
->   harness catalogue) on `4e44fd24`;
->   R3 (plan 45's box gates on four file systems, both `hardlink-burst`
->   scenarios) and §8 against `5907c65d` (topologies 1 to 5 and 9) on
->   `a70304d7`; the user's decisions on topology 1 (no detectable regression)
->   and on segbuild's topology 4 and 9 cost (accepted); and the "Deleted"
->   table. The fold, `MutateOp::Records` and `RebuildReplica`'s
->   non-delegation branch moved from M1.2 to M2.x.
+>   - M1.2, closed at `4e44fd24`, the Fable exit check done: §12 and PROGRESS,
+>     "Plan 46 M1.2 exit".
+>   - M1.4, closed at `b9dfecfa` (2026-12-01), Fable review 2026-11-30 (close
+>     with conditions, answered): §12 and PROGRESS, "M1.4 exit, close records".
 > - **M1.3.**
 >   - Landed:
 >     - steps 0 to 15, among them 6 and 12 (ADR-60), 14 (ADR-61), 15 (S4 as
 >       `ReleaseCut`, ADR-64), and 9 (closed with its simulation control on
 >       2026-11-22);
->     - the status half of step 17;
+>     - step 17: the status half, and the documentation of the sticky grants
+>       and of `ReleaseCut`;
 >     - route fencing (ADR-47), the restart quarantine (ADR-46), the roster
 >       singleton (ADR-50), the stale-clock re-check (ADR-52), the deadline
->       module (ADR-48) and late landing (ADR-49).
+>       module (ADR-48) and late landing (ADR-49);
+>     - the work packages of the 2026-11-22 sweep classification: WP6.1 to
+>       WP6.4, WP6.2b and WP6.9 by 2026-11-26; WP6.5 (idle hangs on a stale
+>       `last_seen`), WP6.6 (I4 under slow lease reads and idle release),
+>       WP6.7 (the rest of D3) and WP6.8 (`tail_done_skipped`) closed since, by
+>       later landings or by re-sweeps;
+>     - the split of the tail rows dropped past `through` into classes, with a
+>       committed one failing the seed (`ecd5df8a`);
+>     - the root's own empty stream of `sticky-holder-restarts-placed`
+>       (a sim-only fix, `be9f8eca`).
+>   - Since the exit of M1.4, also: the fences on what a cut-off non-stealable
+>     holder may still do (ADR-74 to ADR-77, ADR-90, ADR-91) and the settle
+>     holds (ADR-78 to ADR-85).
 >   - Step 16 (the self-fence setting) moved to stage 2.
 >   - Open:
->     - step 17's docs half;
+>     - one causal-cut oracle false positive, deferred (the user, 2026-12-02):
+>       re-streams of two delegates racing to a new root; no live seed
+>       reproduces it;
+>     - the rowless release that does not wait for a pinned write still under
+>       a live grant (no seed; reachability to be decided first);
+>     - the sequencer that decides `ABANDONED` and loses the lease before its
+>       inbox drain acknowledges the batch position (reachability first);
+>     - the delegation table's reads that default to an empty table on a read
+>       error (`crates/meta/src/delegation.rs`), which resolves ownership to
+>       the root;
+>     - the `ack-latency` topology 5 guard (placement on, no backups after any
+>       phase) and the G1 and G2 runs that need it;
+>     - three harness flakes, then the catalogue at 3 runs;
 >     - step 18, the exit: every configuration at 2,000 seeds in the plain,
 >       idle-release and slow-lease-read arms, the ceilings, the harness at 3
 >       runs, `ack-latency` topologies 1 to 5 on four file systems, G1 and G2,
 >       and the Fable review.
->   - The work packages of the 2026-11-22 sweep classification:
->     - landed: WP6.1 (one sequencer per inboxed rid, `00a269fd`), WP6.4
->       (the release-path settle, `e41e1577`), WP6.2 (a delegate re-installs
->       the grown subtrees of a generation it ended whole, `36db5771`), WP6.3
->       (the leave is a log row, `b7a371ee` and `9fda6186`), WP6.2b (the
->       durable released-whole mark, `a1134ebb`) and WP6.9 (the handover
->       oracle on the node's wait clock, `af161727`);
->     - open:
->       - WP6.5: idle hangs on a stale `last_seen`.
->       - WP6.6: I4 under slow lease reads and idle release.
->       - WP6.7: the rest of D3.
->       - WP6.8: `tail_done_skipped`.
->   - Also open:
+>   - Also open, not exit-gating unless a performance gate fails:
 >     - step 2 of the lapse fix (defer the singleton-to-non-singleton bump; it
 >       needs a review first);
 >     - F2, `Meta::outcome_row`'s unbounded reverse seek while a release is
 >       held;
->     - the oracle artefact on the root's own released stream (three idle
->       seeds of `sticky-holder-restarts-placed`, found by M1.2's close
->       sweep): a sim-only fix of the run's quiescence.
-> - **M1.4**, closed at `b9dfecfa` (2026-12-01).
->   - Landed: steps 0 to 7 (the hold as a group, the flex strict flags on by
->     default, the latency cure, the docs), with ADR-51, ADR-53, ADR-57,
->     ADR-58, ADR-59 and ADR-71 (the lock oracle); the fixes since the closing
->     sweep (tfix, FX-NA and FX-LK, cachedur, fuse64, R7, R6, dirsync, p2ptrace,
->     shortread, R4, cleansync, mutexoracle, copyleak, inboxfix615, the P2P
->     stages A to C) are listed with their commits in PROGRESS, "M1.4 exit,
->     close records".
->   - The Fable M1.4 review (2026-11-30) closed with conditions; M1 to M5 are
->     answered there. The exit's flex I4 criterion (user, 2026-11-26, restated
->     2026-12-01): I4 at zero on the flex configurations except the accepted
->     ceilings of §12: class F 8, F-cl 2, G 0, and the tracked class
->     settle-ask/inbox 4 (fixed in M1.5).
-> - **Not started:** M1.5, stage 2 (M2.0 to M2.4, with the self-fence) and
->   stage 3.
+>     - the measurements and small follow-ups of the earlier reviews.
+> - **M1.5.** The feature documents, `configuration.md` and TESTING.md describe
+>   the sticky grants and the release cut as built. Not done: the rest of its
+>   row in §6 (the DESIGN rewrite, ADR-40's amendment, the gates) and the
+>   settle-ask/inbox class of §12: settle-ask fixes landed in December 2026,
+>   and its four seeds have not been re-swept since.
+> - **Not started:** stage 2 (M2.0 to M2.4, with the self-fence) and stage 3.
 >
 > Status per step and the open seeds: PROGRESS and the triage log.
 
@@ -140,10 +132,12 @@ chosen for that, not for size.
   generations once there is one stream per node, §5.3).
 - The campaign tooling, the `+commit` strict flags, the sim's lease-read
   knob (committed): this plan's fail-before evidence.
-- **Plan 41** (lock renewals through disk stalls, open). The lane stays;
-  what it renews changes. A sticky grant never times out, so it needs no
-  renewal: the lane's delegation path applies to placed grants only, and
-  plan 41's role table (§5) is updated in M1.3. The lock-table helpers
+- **Plan 41** (lock renewals through disk stalls, done for its committed
+  scope). The lane stays; what it renews changes. A sticky grant has no TTL
+  end, so the lane's delegation path applies to placed grants only (plan 41's
+  role table says so). The holder's core still renews a sticky grant: the
+  renewal bounds its strict reads, its lock grants and its peers' forwards
+  (ADR-74, ADR-90). The lock-table helpers
   plan 41 L1 fixed (`lock_on_delegated`, `lock_take_generation`,
   `deleg_drop_left`) are keyed by delegation generation and are rewritten
   by M1.2 (one stream per node) and M3.1 (C4). Plan 41's open
@@ -454,7 +448,7 @@ fallback (§9).
 
 Placement (`core/placement.rs`) proposes a delegation once and recalls
 only for a cross-subtree op, an explicit command, a handover request, or
-after a long dwell (`CONSTELLATION_PLACEMENT_DWELL_MS` raised to minutes;
+after a long dwell (`CONSTELLATION_DELEGATION_DWELL_MS`, raised to 5 minutes;
 the 30 s windows and 70 %/50 % thresholds stay as the *proposal* input
 only). The split side (`place_splits`, the histograms, `--range`) goes.
 Reconfigurations are where the delegation × takeover bugs live; sticky
@@ -488,7 +482,10 @@ appended through its last row (the stream's commit), and writing
 recalled, then `SubtreeReleased` or `StreamReleased` in its stream once they
 are gone ([ADR-64](../../../explanation/DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there)); the root appends it
 and writes `DelegateNodeEnded` (or the shrunken `DelegateNode`). Triggers,
-all in the engine's `sticky` module (`crates/engine/src/sticky.rs`, new):
+carried out by the authority core (the idle release is
+`Core::idle_release_progress`; there is no separate engine module, ADR-60),
+with the unmount, the suspension and the command arriving from the engine, the
+platform layer and the CLI:
 
 - *idle*: no op in the subtree for `CONSTELLATION_STICKY_IDLE_RELEASE_MS`
   (default 60,000; 0 disables);
@@ -514,15 +511,18 @@ all in the engine's `sticky` module (`crates/engine/src/sticky.rs`, new):
   no op in flight in that subtree, or after it has been idle there for the
   handover grace (default 5 s). All three are settings; the idle release
   (≈ 60 s) is separate and applies with no other writer;
-- *by hand*: `constellation release <fs> [--wait]`, a holder-side
-  command releasing every sticky grant the node holds on `<fs>`
+- *a claim of the root lease* by the holder: the claim releases its stream,
+  as the stream's next row, and the root's end cuts there (ADR-60);
+- *by hand*: `constellation release [FS] [--dirs PATH ...] [--wait]`, a
+  holder-side command releasing the sticky grants the node holds
   (`--wait` blocks until the root has recorded the end; non-zero exit if
   not released). It is a top-level command, distinct from
   `snapshot release`.
 
 **The root never takes back; the one exception.** The root starts a
-recall of a sticky stream for the operator's `undelegate` (and, when it is
-built, the cooperative handover above), and for nothing else: not the TTL,
+recall of a sticky stream for the operator's `undelegate`, and for nothing
+else (the cooperative handover above is a request the holder answers, not a
+recall): not the TTL,
 not a placement round, not a cross-subtree op, not a designation sync. One
 exception: when a continuation epoch (an S3 outage, ADR-22) opens, the root
 recalls every live stream, sticky and designated ones included
@@ -548,7 +548,7 @@ by the holder* as conflict copies on its return, §5.5). Meanwhile a
 holder's clients were told is rolled back by anyone but the operator, and
 the operator's action is documented as the loss it is (I5's clause (b)).
 
-**Self-fencing (optional, off).** `CONSTELLATION_STICKY_SELF_FENCE_MS=Y`
+**Self-fencing (optional, off; moved to stage 2, not built).** `CONSTELLATION_STICKY_SELF_FENCE_MS=Y`
 (default 0): a holder that has not heard the root for `Y` ms stops
 admitting local writes in its sticky subtrees (`EROFS` to its own
 applications) and keeps the ones acknowledged in the last `Y` ms
@@ -931,7 +931,7 @@ histories. Gates at the last commit: fmt and clippy `-D warnings` clean, authori
 | **M1.0 Model** (two-week timebox, D7: 2026-11-05 to 2026-11-19) | `crates/model/src/node_stream.rs`, a new untimed model (abstract TTL), built in chunks (§11, "M1.0 answers"); `delegation.rs` stays the timed model of placed grants (it never had the range dimension); a node holds a *set* of subtrees under one stream `(gen, idx)` with one group and one cut; `SubtreeReleased`/`StreamReleased` as stream rows; sticky grants (never ended by TTL; ended by the holder's record or `abandon`); the root's own sticky grants; the singleton and `first_peer_join`. Properties: `recall_safety`, `causal_cut`, `per_key_linearizable`, `exactly_once`, `designation_final` (re-proved), new `ack_implies_committed_by_config`, `released_subtree_sequenced_after_cut`, `sticky_ends_only_by_holder_or_operator`, `no_lone_answer_with_peer`, `two_subtrees_one_order` (a rename between a node's two subtrees needs no recall). `flex.rs`: the hold as {owner, one member}. | `crates/model/src/hotdir.rs` (the hash-range model), deleted with the splits in M1.2. | Knobs that re-introduce each deleted mechanism must violate: `lone_delegate` (a delegate answers without a group), `per_row_class`, `ttl_reclaims_sticky`. | Stateright exhaustive on the small topologies the model uses today; counterexamples checked in. | Properties proven, or at the timebox the fallback decided (one subtree per node) or C3 as written started first (D7). |
 | **M1.1 Classes at the configuration** | `RowCommit::{Group{config_version}, Final}` replaces `RowClass`/`AckClass`; one lookup of the configuration in force replaces `root_ack_class_for`, `deleg_ack_class`, the under-lock re-class, the published horizon-with-class and `journaled_class`; the fast path carries the version; the lease's and the stream's reconfiguration records commit under old ∪ new uniformly; `status.ack.classes` becomes `{group, final, singleton, archive_waits}`. The configuration lookup still has to answer "singleton or not": the singleton test is `backup_could_be_had` as of the event (landed with the i1-592 fix: a node with a roster peer linked within the budget, stable or measured yet or not, is never lone, and the cached assessment is raised by every event); M2.3 replaces it with the roster's. It is M1.1's singleton test, kept as such. | The five classes; `LoneLead` oracle; the lead as a commit input. | Sims whose seeds fail today under `+commit` on the class decided one step early (`delegated-holder-cut +commit` seeds 124, 228, 501, 763, 1849, 1900; the C2f far seeds): pass with the rule; a knob `AUTHORITY_SIM_PER_ROW_CLASS=1` re-enabling the old decision must fail. | I1 strict (`strict_commit`) on **every** delegated config; new oracle `row_version_matches_config` (every acknowledged row's version is the configuration in force at its position). | Zero I1 on every config ×2,000; `status` and docs updated. |
 | **M1.2 One stream per node, no lone delegate, C3 verbatim** | The records of §5.2; `DelegationTable` keyed by node with the folded subtree set; the ownership walk resolves to the node; recall becomes a request answered by `SubtreeReleased`; TTL end for placed grants writes `DelegateNodeEnded`; a node with no group and no sticky grant is forwarded, not delegated; C3 items 1–4 under one stream (verbatim root append, verbatim tail in one transaction, the delegate taking the root re-appends verbatim, the deposed root's member copy and predecessor seal); plan 45's key-move rule removed (one stream owns every link's parent or the op is cross-subtree). | `Delegate`, `Recall`, `RecallCut`, `DelegGroup`; `range`, `place_splits`, the histograms, `deleg_windows.rs`' per-range state, `delegate --range`, `CONSTELLATION_DELEGATION_SPLIT`; `deleg_caps`, `deleg_note_xdeps`, `deleg_xgen_*` (`SessionState::deleg_covered` stays: it is the FUSE fast path's covered-for-good watermark, not part of ADR-39's rule); `delegation_stream_rows` as a commit input (kept as the batch size); the lone↔group hysteresis; `deleg_lost_after_ack`; holed generations, the deposed root's rebuild-replay of a delegate's appended rows and `Action::RebuildReplica`'s delegation branch (step 14: a root's append is kept as a member copy and never replayed); **moved to M2.x** (M2.1's replay deletion): the fold (`derive_replay_op`), `MutateOp::Records` and `RebuildReplica`'s non-delegation branch, which serve the root's own rows and the replay queue that stage 2 deletes; `Delegate.designated` (now `SubtreeGrant.kind`). | `delegated-two-gens-one-backed` (ADR-39's 40 of 200 seeds with the rule off) must pass with `deleg_caps` deleted, re-expressed as `delegated-two-dirs-one-backed` (one node, two subtrees, one stream); `placement-hot` ×2,000 including seed 593 (C3 item 4); `delegated-holder-cut` ×2,000; `long-delegated-late-answers-lr`'s 3 I2 copies. | New oracle `acked_at_or_below_cut` (every acknowledged row of a node generation is at or below its cut); I2c strict on every config; `member_copies_drained`; harness `placement-hot`, `delegate-backup-handoff-failover`, `delegated-group-switch`, new `two-subtrees-one-stream-rename` (a rename between a node's two subtrees under a root crash); `two-gens-ack-cost`, `hash-range-split-merge`, `shared-dir-split*` and bench config `b` retired. | Zero I1/I2/I2c/I5 on every config ×2,000; the harness catalogue green; the "Deleted" table complete. |
-| **M1.3 Sticky grants and sticky placement** | §5.3 and §5.4: `SubtreeGrant::Sticky`, placement's sticky proposal for far writers and for the root's own subtrees (never `/`), the long dwell, the handover request; `crates/engine/src/sticky.rs` (idle release, unmount, logind inhibitor, NetworkManager dispatcher, `constellation release`), `repair abandon --node`; the self-fence setting (off); `status.delegation.sticky` (holders, age, last release reason). **Carried from the M1.1 review:** the stale-clock re-check rule (lease6 triage F1), exit: `delegated-core-stall-root-lease6` `+commit` ×2,000 with zero I1 and its `strict_commit` exemption removed. **Done 2026-11-11 ([ADR-52](../../../explanation/DECISIONS.md#adr-52-a-singleton-answer-leaves-only-on-a-fresh-reading-of-a-usable-lease)): 0 of 2,000 seeds, exemption removed.** **Carried from stage 0 (D-1, D-3):** S4 built here as `ReleaseCut` (the recall's cut is a stream row journaled before the read recalls, and the root answers settles at it; [ADR-64](../../../explanation/DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there), step 15b) with the recall rework, the follow-up S1 (branch `rbe2`), and the cause-6 lease-path buckets A, C, O. | The automatic recall on 30 s windows; the lone root's `Lone` answers for a node with write-eligible peers (its own subtrees now hold grants; the rest waits for the archive). | Sim: `far` and `far-root-writes` (the root with distant peers writing its own subtree) under `strict_durability` with non-singleton rollbacks counted: today's lone rollbacks must be zero after; a knob `AUTHORITY_SIM_TTL_RECLAIMS_STICKY=1` must violate `sticky_ends_only_by_holder_or_operator`. | Model M1.0's properties; sims `sticky-idle-release`, `sticky-handover-ping-pong` (two nodes alternating writes in one subtree with gaps above the grace: the grant changes hands at most once per minimum tenure; a one-off write forwards without a handover), `sticky-holder-dies` (the subtree blocks; `abandon` ends it; the returned holder exports copies), `first-peer-join`; harness `sticky-release-on-unmount`, `sticky-handover-alternating` (the handover count and each writer's latency, measured), `sticky-release-cmd`, `sticky-suspend-inhibitor` (a fake logind on the test bus), `sticky-abandon`; `ack-latency` topology 5 (the far writer's own ops at local speed, final). | Zero non-singleton rollbacks on every config; the carried I4 ceilings (S4: zero by construction for releases that write a row, with the tag strict; the rowless remainder keeps the held release under that strict tag, counted: 17 rowless held releases seen across the sweeps and the tag at 0; the suspend control carries it (51 of 2,000, 50 clean on the fix) and the merge control is about 0.55 % by like class, under the 1 % bar, with the strict tag firing on the fix in 2 of 2,000 merge seeds (841, 1725: S4 stays open for merge, ADR-64 evidence, round 6); the in-gate residual classes, buckets A, C, O) at zero or re-pinned with the reason; G1/G2 re-measured (the G1 p90 nudge decision re-taken on the new numbers, D9). **Added 2026-11-14 (m13s12 review):** the stage-1 exit also runs every sim config ×2,000 with the idle release on (`AUTHORITY_SIM_STICKY_IDLE_MS=1200`), as production defaults to on and the one bug found by it (a root growing its own released stream) showed only there. |
+| **M1.3 Sticky grants and sticky placement** | §5.3 and §5.4: `SubtreeGrant::Sticky`, placement's sticky proposal for far writers and for the root's own subtrees (never `/`), the long dwell, the handover request; the idle release (in the core, not an engine module, ADR-60), unmount, logind inhibitor, NetworkManager dispatcher, `constellation release`, `repair abandon --node`; the self-fence setting moved to stage 2; `status.delegation.sticky` (holders, age, last release reason). **Carried from the M1.1 review:** the stale-clock re-check rule (lease6 triage F1), exit: `delegated-core-stall-root-lease6` `+commit` ×2,000 with zero I1 and its `strict_commit` exemption removed. **Done 2026-11-11 ([ADR-52](../../../explanation/DECISIONS.md#adr-52-a-singleton-answer-leaves-only-on-a-fresh-reading-of-a-usable-lease)): 0 of 2,000 seeds, exemption removed.** **Carried from stage 0 (D-1, D-3):** S4 built here as `ReleaseCut` (the recall's cut is a stream row journaled before the read recalls, and the root answers settles at it; [ADR-64](../../../explanation/DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there), step 15b) with the recall rework, the follow-up S1 (branch `rbe2`), and the cause-6 lease-path buckets A, C, O. | The automatic recall on 30 s windows; the lone root's `Lone` answers for a node with write-eligible peers (its own subtrees now hold grants; the rest waits for the archive). | Sim: `far` and `far-root-writes` (the root with distant peers writing its own subtree) under `strict_durability` with non-singleton rollbacks counted: today's lone rollbacks must be zero after; a knob `AUTHORITY_SIM_TTL_RECLAIMS_STICKY=1` must violate `sticky_ends_only_by_holder_or_operator`. | Model M1.0's properties; sims `sticky-idle-release`, `sticky-handover-ping-pong` (two nodes alternating writes in one subtree with gaps above the grace: the grant changes hands at most once per minimum tenure; a one-off write forwards without a handover), `sticky-holder-dies` (the subtree blocks; `abandon` ends it; the returned holder exports copies), `first-peer-join`; harness `sticky-release-on-unmount`, `sticky-handover-alternating` (the handover count and each writer's latency, measured), `sticky-release-cmd`, `sticky-suspend-inhibitor` (a fake logind on the test bus), `sticky-abandon`; `ack-latency` topology 5 (the far writer's own ops at local speed, final). | Zero non-singleton rollbacks on every config; the carried I4 ceilings (S4: closed by ADR-64, whose rounds 7 to 9 brought the merge configuration to zero, the rowless remainder keeping the held release under the strict tag; the in-gate residual classes, buckets A, C, O) at zero or re-pinned with the reason; G1/G2 re-measured (the G1 p90 nudge decision re-taken on the new numbers, D9). **Added 2026-11-14 (m13s12 review):** the stage-1 exit also runs every sim config ×2,000 with the idle release on (`AUTHORITY_SIM_STICKY_IDLE_MS=1200`), as production defaults to on and the one bug found by it (a root growing its own released stream) showed only there. |
 | **M1.4 The hold as a group** | §5.7: `StreamAheadAck`, the hold's answers wait for one member; a one-member epoch's hold is `Final`. | The hold's uncommitted `NonStealable` answers; variant 3(i)'s special case from M0.2. | `flex-crash` and the `flex*` configs under the strict flags D9 deferred (36–81 of 2,000 seeds fail today): zero after. | The flex model's property with the group; `strict_commit`, `strict_identity` on every flex config; harness `epoch-member-dies-with-chunk`, `flex-crash`'s scenario ×3. | The flex strict flags on (D9, done: step 6d, 2026-11-27, by default on every flex configuration); the C2h deferral closed (done); the I4 ceilings of the flex configurations at zero **except the accepted ceilings (user, 2026-11-26 to 2026-12-01): the frozen-epoch class F (8) and F-cl (2), the takeover gate inside a new epoch (class G, 0), the tracked settle-ask/inbox class (4, fixed in M1.5), and the spurious backup drop of `backup-lag-keeps-its-backup` (3); they only ratchet down (§12)**. **Closed at `b9dfecfa`, 2026-12-01.** |
 | **M1.5 Docs and gates** | DESIGN §4 "Delegated sub-sequencers", §4 "Acknowledgement and durability", §5.2, §9 "Delegates" and the failover table rewritten for the new records; `delegations.md`, `durability-and-failover.md`, `configuration.md`, `lease-placement.md`; ADR-40 amended with what landed; TESTING.md. | — | — | Full CONVENTIONS gates (pjdfstest 8798/8798); the four-file-system perf gates of §8. | All green; the stage reviewed. |
 
@@ -1079,6 +1079,10 @@ The header's three open items are closed:
   and `060e6fa6`).
 
 ### Stage 2 — no server-side replay (4–6 weeks)
+
+The self-fence of §5.4 (M1.3 step 16) belongs to this stage (the maintainer,
+2026-11-13): its marked rows are rolled back into conflict copies by
+`conflict_export`.
 
 | M | Scope | Deletions | Fail-before | Oracles / sims / scenarios / model | Exit |
 |---|---|---|---|---|---|
@@ -1449,8 +1453,8 @@ marker-proven no-tail rule and the same-tenure rule of `apply_segment_rows`
       file exists (carried to M1.5, with an all-label sweep before M1.3's exit
       and the vacuous control `locks-core-stall-backup-long-beats-unprobed`).
 
-      Still open for this box: everything owned by M1.3 and M1.5 (M1.5 includes
-      the settle-ask/inbox fix).
+      Still open for this box: everything owned by M1.3 and M1.5 (the status
+      header lists it; M1.5 includes the settle-ask/inbox class).
       That includes plan 40's, 41's, 42's and 45's rows at M1.3's exit,
       and G1 to G6 on four file systems.
 - [ ] Stage 2: the coverage verification recorded with the minimal piece

@@ -3733,14 +3733,13 @@ mix, at seeds 1961, 2777 and 2994, and with
 (`locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle`;
 core pins `a_rowless_release_cuts_after_a_pinned_write_once_its_window_is_over`,
 `a_due_cut_ending_the_stream_rowless_cuts_after_a_pinned_write` and
-`a_release_of_a_stream_not_taken_up_cuts_after_a_pinned_write`). The label is
-not clean over every mix: seed 2578 under the lease-reads knob still fails (on
-main too). It needs the label's disabled renewal settle: the settled label
-`locks-writer-hold-delegated` is clean at 2578 under the same knob, and so is
-`-unsettled` with `settle_tagged_writes: true`; a release settle that waits for
-every pinned write, window open or not, does not clear it (checked on the
-branch, not kept). It is an effect of the control, pinned as such by
-`locks_writer_hold_delegated_unsettled_seed_2578_needs_the_renewal_settle`.
+`a_release_of_a_stream_not_taken_up_cuts_after_a_pinned_write`). The label was
+not clean over every mix: seed 2578 under the lease-reads knob failed (on
+main too), and was clean in the settled label `locks-writer-hold-delegated`
+and with `settle_tagged_writes: true`. A release settle that waited for every
+pinned write, window open or not, did not clear it (tried on a branch; the
+logs of that run were not kept). The failure was later found to be an artefact
+of the checker (below, ADR-71).
 The three seeds that stayed pinned, clean, after step 11 are in
 `locks_writer_hold_delegated_without_the_settle_stays_clean_under_the_roots_cut`
 (they fail again with the cut taken from the delegate's clock). `locks-writer-hold-delegated-doubt` has the
@@ -5447,6 +5446,27 @@ Tools and tests that need the authority without a daemon (`gc`'s
 standalone tail, the shipper's bootstrap/replay tests) use
 `authority_driver::Standalone`: the same `Core`, stepped inline over a
 real store with no spawned tasks.
+
+### Sticky grants (plan 46 M1.3): sweep arms and scenarios
+
+A sticky grant behaves differently with the idle release on and under slow
+lease reads, so a change to delegation, release or settle code is swept in
+three arms over every affected label (the M1.3 exit asks for all labels at
+2,000 seeds in each):
+
+| Arm | Environment | Note |
+|---|---|---|
+| plain | none | the simulation's idle release is off by default |
+| idle release | `AUTHORITY_SIM_STICKY_IDLE_MS=1200` | production releases an idle subtree by default (60 s) |
+| slow lease reads | `AUTHORITY_SIM_LEASE_READS=0:0:800:1000` | replay a failing seed with the same variable |
+
+A label with `+unsettled` also judges the unsettled `EIO`. The harness
+scenarios of the sticky grants are `sticky-release-on-unmount`,
+`sticky-release-cmd`, `sticky-suspend-inhibitor` (a fake logind),
+`sticky-leave`, `sticky-abandon`, `sticky-holder-restart`,
+`sticky-handover-alternating` and `sticky-handover-one-off` (both under
+`CONSTELLATION_HARNESS_LOAD=net-wan`), `root-own-sticky` and
+`root-own-sticky-unmount`.
 
 ### Commit-rule oracles (plan 43 C0)
 

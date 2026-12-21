@@ -387,6 +387,16 @@ delegated directory do not wait for its ship either. Status:
   never outlives the lease it came from. A renewal not answered within
   the request timeout is sent again; a grant that comes later still
   counts, from its own renewal's send, for up to a minute.
+- A sticky or designated grant has no TTL end, and is still renewed by the
+  delegate's core at the same pace (the off-core lane below does not renew
+  it). The renewal bounds the holder's strict reads and lock grants
+  ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window))
+  and, with the requester's echoed budget
+  ([ADR-76](../../explanation/DECISIONS.md#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)),
+  the peers' forwards it runs
+  ([ADR-74](../../explanation/DECISIONS.md#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window)):
+  a holder cut from the root refuses them after `ns_forward_fresh` (29 s at
+  the defaults), while its own clients keep writing.
 - A delegate's renewal is a step of its authority core, and a core stuck
   in one step (a priority metadata write waiting for the store's writer
   lock behind a FUSE thread's slow journal write, a blocking log write)
@@ -985,7 +995,12 @@ command, with the drain and the row above):
   [ADR-54](../../explanation/DECISIONS.md#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell)
   then keeps the placement from granting it back at once;
 - a handover (ADR-56), the root's own dwell and cross-subtree ops
-  (ADR-55), and a leave.
+  (ADR-55), and a leave;
+- a deposition: a holder that claimed the root lease and was deposed before
+  its takeover gate opened releases its stopped stream to the next root, and
+  repeats the note until that root ends the generation (release reason
+  `deposed`;
+  [ADR-47's amendment](../../explanation/DECISIONS.md#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by)).
 
 Reads do not count as activity (H-I5 as specified): a read-mostly far holder
 loses its local path every idle period; that costs latency only.

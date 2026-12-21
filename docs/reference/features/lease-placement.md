@@ -40,19 +40,34 @@ levels since plan 30:
 The root sees every op's origin node (from its rid) and directory. Over a
 sliding window (30 s by default) it:
 
-- delegates the **topmost** directory below `/` that one node dominates
-  (at least 70% of the subtree's ops, and at least 200 ops in the
-  window) to that node, if it is connected, write-eligible and holds no
-  other whole delegation;
-- recalls a placed delegation when the delegate's share stays below 50%,
-  or the subtree's rate below half the floor, for a 60 s dwell;
-- keeps a recalled directory in a 30 s cool-down.
+- takes the **topmost** directory below `/` that one node dominates (at
+  least 70% of the subtree's ops, and at least 200 ops in the window), if
+  that node is connected, on the roster and not leaving;
+- grants a node with a group within the backup RTT budget a **placed**
+  delegation, which has a TTL and can be recalled;
+- grants a *far* node (every round trip of a 30 s dwell at least 20 ms;
+  every connected node when the budget is `0`) a **sticky** subtree, which
+  placement never recalls. A node in between is forwarded;
+- grants the root itself a sticky subtree while its own ops would otherwise
+  wait for the archive (a write-eligible peer is evident and it has no
+  backup);
+- recalls a placed delegation when the delegate's share stays below 50%, or
+  the subtree's rate below half the floor, for a 5-minute dwell, and keeps the
+  directory in a 30 s cool-down;
+- asks the holder of a sticky subtree to release it when another node
+  dominates it, once the grant has been held for 30 s (*handover*);
+- keeps a subtree its holder released on its own from being granted straight
+  back to it for one window.
 
-It never delegates the root directory and never recalls a manual
-delegation or a designation. The inputs are op counts only, not RTT:
-a dominant writer gains local-speed sequencing wherever it is. See
-[Delegations — automatic placement](delegations.md#automatic-placement)
-and [hot shared directories](delegations.md#hot-shared-directories).
+It never delegates the root directory and never recalls a manual delegation
+or a designation. A sticky grant ends only by its holder's release or an
+operator's action: the holder releases an idle subtree (60 s), at an unmount,
+before a suspension, and on `constellation release`. See
+[Delegations: automatic placement](delegations.md#automatic-placement) and
+[hot shared directories](delegations.md#hot-shared-directories), and
+[ADR-54](../../explanation/DECISIONS.md#adr-54-placement-grants-a-far-dominant-writer-a-sticky-subtree-and-recalls-placed-grants-only-after-a-long-dwell),
+[ADR-55](../../explanation/DECISIONS.md#adr-55-a-root-with-peers-and-no-group-writes-the-subtrees-it-dominates-under-its-own-sticky-grant),
+[ADR-56](../../explanation/DECISIONS.md#adr-56-a-sticky-grant-changes-hands-only-by-its-holders-release-asked-for-a-dominant-writer).
 
 ## Root lease placement
 
@@ -183,5 +198,5 @@ moved (unless the queue is off, `CONSTELLATION_LOG_QUEUE_BYTES=0`).
 - [Configuration](../configuration.md)
 - [ADR-15](../../explanation/DECISIONS.md#adr-15-holder-driven-placement-no-election),
   [ADR-23](../../explanation/DECISIONS.md#adr-23-delegated-sub-sequencers-over-one-log)
-- [`crates/cli/src/placement.rs`](../../../crates/cli/src/placement.rs) (root lease),
+- [`crates/engine/src/placement.rs`](../../../crates/engine/src/placement.rs) (root lease),
   [`crates/authority/src/core/placement.rs`](../../../crates/authority/src/core/placement.rs) (subtrees)

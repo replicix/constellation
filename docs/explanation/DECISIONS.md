@@ -5046,7 +5046,25 @@ every op; its own subtrees are exactly the ones a sticky grant makes local.
   release row (this path is the node's own stream only; another node's is ended at the log's index by a usable root, below); without it the node's own leave waited for a
   generation nobody ended. Emptiness is judged from the local table, which runs ahead of the log through the node's own journal;
   that is safe because the cut covers every row the node assigned (`max(log_stream_idx, delegate_idx)`), the end is journaled
-  after the release row, and the path runs only once the takeover has applied the log to its head. A stream of another node that the log lists with no subtree left (its holder's release row is in the log; the root that appended it was deposed or restarted before its end shipped, or the gate that appended it ended nothing) is taken on by the usable root as a recall already drained at the log's index and ended by the same step 10 (`root_progress`); the cut is the log's index, read fallibly (an unreadable index or group leaves the stream for a later sync, which the install-retry timer brings; an index of 0 is never ended, counted as `released_no_row` in `status`, and unreachable but for a corrupt stored index), which holds the holder's last row, so no previous root is sealed; the gate takes it on at the open, not before; the operator's leave of the node waits for that end, as the node's own leave does. A grow of such a stream that the log carries before the release row and the holder saw after it (WP6.2b) leaves a subtree listed at the holder: the holder installs nothing for it, protected by `handed_back` or the durable released-whole mark (cleared only by the segment that carries the end), not by `delegate_idx <= log_stream_idx` alone, so an end the successor streams ahead and that strands is safe. The takeover's table-wide lock quarantine covers a lock the holder granted under the stream. A re-adoption of the node's own lease
+  after the release row, and the path runs only once the takeover has applied
+  the log to its head. A stream of another node that the log lists with no
+  subtree left (its holder's release row is in the log; the root that appended
+  it was deposed or restarted before its end shipped, or the gate that appended
+  it ended nothing) is taken on by the usable root as a recall already drained
+  at the log's index and ended by the same step 10 (`root_progress`); the cut is
+  the log's index, read fallibly (an unreadable index or group leaves the stream
+  for a later sync, which the install-retry timer brings; an index of 0 is never
+  ended, counted as `released_no_row` in `status`, and unreachable but for a
+  corrupt stored index), which holds the holder's last row, so no previous root
+  is sealed; the gate takes it on at the open, not before; the operator's leave
+  of the node waits for that end, as the node's own leave does. A grow of such a
+  stream that the log carries before the release row and the holder saw after it
+  (WP6.2b) leaves a subtree listed at the holder: the holder installs nothing
+  for it, protected by `handed_back` or the durable released-whole mark (cleared
+  only by the segment that carries the end), not by `delegate_idx <=
+  log_stream_idx` alone, so an end the successor streams ahead and that strands
+  is safe. The takeover's table-wide lock quarantine covers a lock the holder
+  granted under the stream. A re-adoption of the node's own lease
   that loses its CAS to an edit that leaves the tenure alone (a waiter's `wanted_by`) reads the lease again and writes against
   the new tag, at most `CLAIM_LOST_FAST_RETRIES` times; any other change of the object ends it unacquired with the TTL refusal.
   The loop-back is for the delegate family
@@ -6629,48 +6647,6 @@ See: `crates/net/src/message.rs` (`write_payload`, `read_payload`),
 [p2p-relays](../reference/features/p2p-relays.md), "Trust model", and
 [security-audit-2026-09](../security-audit-2026-09.md).
 
-## ADR-65: A journal read error is never "drained"
-
-**Status**: decided on 2026-11-19, from a review of every emptiness test of the journal.
-
-**Context**: the question "is the journal empty?" gates the release of the
-lease, a handoff, a forward and a publish. Seven sites answered a read error
-(EIO, a checksum, `Poisoned` after a failed flush) as "empty" (`unwrap_or(true)`,
-`unwrap_or(0)`): the release CAS's guard, `round_release` (the epoch flush
-release and the idle release), `release_after_recalls`, the handoff decline,
-three client forwards and `publish_now`. A transient error on rows
-`take_journal` had skipped (deferred or held) or that landed after the ship
-released the lease over acknowledged, unshipped rows: the loss `flex-tight`
-seed 485 recorded (I1/I5). A persistent error already failed closed, because
-`take_journal` fails.
-
-**Decision**: a read error is the answer that blocks. At a decision that gives
-the lease away or lets an op or a snapshot pass, `Err` takes the path of
-"rows remain": the release guard fails the CAS without sending it (reported as
-a conflict, never as a release in doubt, so a failed re-read keeps the lease),
-the handoff decline fails, a round that meets it releases nothing (no release,
-no `EpochFlushed`, no handoff pause, no nudge) and ends as any round that had
-nothing to release, so its waiters and barriers are not failed by it, a forward
-takes the lease path, `publish_now` fails ("reading the journal"). The reads
-of the node's own generations (`journal_own_gens`) fail closed too: the
-takeover gate stays closed and retries, the ADR-55 keep of the holder state
-stays, the restart's own-end remnants are retried. Counted
-(`Stats::journal_read_errors`) and warned: the core's reads (`journal_drained`,
-the takeover gate's strand, `check_own_release_shipped`, the delegation sync's
-remnants). Warned only: the driver's guard (it has no `Stats`). Neither
-counted nor warned: the forwards in `core/client.rs` and `publish_now`, which
-only return or act on the error. Callers that only report a count keep their
-meaning.
-
-**Consequence**: a persistent fault keeps the holder renewing a lease it can
-no longer release or hand off. The end state (surface the fault, stop renewing
-after a bound so the successor's TTL gate strands the rows and replays them)
-needs its own decision and is an open item in PROGRESS.
-
-See: `Core::journal_drained` (`crates/authority/src/core/jobs.rs`),
-`release_guard` (`crates/engine/src/authority_driver.rs`),
-`Meta::fail_journal_emptiness_reads_for_tests`.
-
 ## ADR-64: A release cuts first: the holder's stop is a stream row, and settles are answered there
 
 **Status**: built as plan 46 M1.3 step 15b (S4). Amends ADR-60 (the re-append
@@ -7166,6 +7142,48 @@ See: `crates/meta/src/delegation.rs`, `crates/meta/src/store/local.rs`
 `release_after_cut`), `crates/authority/src/core/client.rs`, `holder.rs`
 (`gate_settle`), `crates/model/src/node_stream.rs`, and
 [delegations](../reference/features/delegations.md).
+
+## ADR-65: A journal read error is never "drained"
+
+**Status**: decided on 2026-11-19, from a review of every emptiness test of the journal.
+
+**Context**: the question "is the journal empty?" gates the release of the
+lease, a handoff, a forward and a publish. Seven sites answered a read error
+(EIO, a checksum, `Poisoned` after a failed flush) as "empty" (`unwrap_or(true)`,
+`unwrap_or(0)`): the release CAS's guard, `round_release` (the epoch flush
+release and the idle release), `release_after_recalls`, the handoff decline,
+three client forwards and `publish_now`. A transient error on rows
+`take_journal` had skipped (deferred or held) or that landed after the ship
+released the lease over acknowledged, unshipped rows: the loss `flex-tight`
+seed 485 recorded (I1/I5). A persistent error already failed closed, because
+`take_journal` fails.
+
+**Decision**: a read error is the answer that blocks. At a decision that gives
+the lease away or lets an op or a snapshot pass, `Err` takes the path of
+"rows remain": the release guard fails the CAS without sending it (reported as
+a conflict, never as a release in doubt, so a failed re-read keeps the lease),
+the handoff decline fails, a round that meets it releases nothing (no release,
+no `EpochFlushed`, no handoff pause, no nudge) and ends as any round that had
+nothing to release, so its waiters and barriers are not failed by it, a forward
+takes the lease path, `publish_now` fails ("reading the journal"). The reads
+of the node's own generations (`journal_own_gens`) fail closed too: the
+takeover gate stays closed and retries, the ADR-55 keep of the holder state
+stays, the restart's own-end remnants are retried. Counted
+(`Stats::journal_read_errors`) and warned: the core's reads (`journal_drained`,
+the takeover gate's strand, `check_own_release_shipped`, the delegation sync's
+remnants). Warned only: the driver's guard (it has no `Stats`). Neither
+counted nor warned: the forwards in `core/client.rs` and `publish_now`, which
+only return or act on the error. Callers that only report a count keep their
+meaning.
+
+**Consequence**: a persistent fault keeps the holder renewing a lease it can
+no longer release or hand off. The end state (surface the fault, stop renewing
+after a bound so the successor's TTL gate strands the rows and replays them)
+needs its own decision and is an open item in PROGRESS.
+
+See: `Core::journal_drained` (`crates/authority/src/core/jobs.rs`),
+`release_guard` (`crates/engine/src/authority_driver.rs`),
+`Meta::fail_journal_emptiness_reads_for_tests`.
 
 ## ADR-66: A write-through close retries like an fsync
 

@@ -1185,8 +1185,10 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   of a grant the log never carried is read as another grant's
   ([ADR-43](DECISIONS.md#adr-43-a-generation-number-carries-the-epoch-of-the-tenure-that-minted-it)).
   A placed or manual grant lasts `CONSTELLATION_DELEGATION_TTL_MS` (5 s), is
-  renewed by the delegate, and is capped by the root lease; a sticky grant or
-  a designation has no TTL and no renewal. A core stuck in one step (a
+  renewed by the delegate, and is capped by the root lease. A sticky grant or
+  a designation has no TTL end: the root never takes it back on time. Its
+  holder still renews it, and what the holder may do for others while cut off
+  is bounded by that renewal (below). A core stuck in one step (a
   store write behind a slow disk) does not lapse a renewed grant: the
   delegate's lane sends the renewals its core cannot, and the root's P2P
   service answers a renewal itself while the root's core is stuck, extending
@@ -1305,8 +1307,8 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   delegations under the subtrees releases in two rows: it journals
   `ReleaseCut` at once and stops executing there, and the release row once
   the reads are gone; the root answers a settle on those keys at the cut row,
-  not the release row. A release that cannot write a cut row keeps the held
-  release, counted
+  not the release row. The root's own stream is never cut. A release that
+  cannot write a cut row keeps the held release, counted
   ([ADR-64](DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there)). A placed grant whose holder is
   unreachable is outwaited and ended by TTL (`DelegateNodeEnded`, after its
   recorded backup's seal when it has one). A cross-subtree op on a sticky
@@ -1319,7 +1321,13 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   abandon, `undelegate`, an operator's leave of the node
   ([ADR-61](DECISIONS.md#adr-61-a-node-leaves-the-roster-only-after-the-log-has-ended-every-grant-it-holds)),
   a continuation epoch opening (`recall_all`), and, for a designation,
-  `online`. A rename between two subtrees of one
+  `online`. A holder that claims the root lease releases its stream by the
+  claim
+  ([ADR-60](DECISIONS.md#adr-60-a-claim-of-the-lease-by-a-non-stealable-holder-is-its-release-and-ends-its-stream-after-the-streams-rows));
+  one that claimed it and was deposed before its takeover gate opened releases
+  the stopped stream to the next root
+  ([ADR-47's amendment](DECISIONS.md#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by)).
+  A rename between two subtrees of one
   node's stream is no cross-subtree op: it is an ordinary op of the stream.
   The root delegates the released subtrees to the same node again after the
   op. There is no two-phase commit.
@@ -1363,6 +1371,20 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   lists, a successor included, and a leaving node is answered only once its row
   is durable
   ([ADR-61](DECISIONS.md#adr-61-a-node-leaves-the-roster-only-after-the-log-has-ended-every-grant-it-holds)).
+- **A non-stealable holder that is cut off** keeps writing for its own
+  clients, and is limited in what it does for others, each bound measured on
+  its own clock: it runs a peer's forward only inside the budget the requester
+  echoed
+  ([ADR-76](DECISIONS.md#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget))
+  and while the root answered a recent renewal
+  ([ADR-74](DECISIONS.md#adr-74-a-non-stealable-holder-runs-a-peers-forward-only-inside-a-renewal-window));
+  its strict reads and the lock grants it makes end at its last renewal's
+  window
+  ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window)).
+  The requester of a forward may still be told an `EIO` whose row lands later
+  ([ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline)),
+  and its settle is held while the root answers it as alive and undecided
+  ([ADR-77](DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)).
 - **Hot shared directories**: parent `mtime`/`ctime` are hybrid logical
   clock stamps (a peer's stamp more than `CONSTELLATION_HLC_SKEW_TOLERANCE_S`
   ahead is applied but not followed by the clock) merged by `max` and
@@ -2372,10 +2394,14 @@ latency.
 [plan 46](../plans/v1/wip/46-committed-or-final.md) stages 1–2
 ([ADR-40](DECISIONS.md#adr-40-every-acknowledgement-is-committed-or-final-one-stream-per-delegate-node-no-server-side-replay)):
 there is no lone delegate (built, M1.2 step 13), so nothing a delegate
-answered is replayed by rid; a sticky grant is never reclaimed by TTL (its holder releases, or
-the operator abandons); the `Held` wait on an acknowledged-but-unappended
+answered is replayed by rid; a sticky grant is never reclaimed by TTL (built,
+M1.3: its holder releases, or the operator abandons); the `Held` wait on an acknowledged-but-unappended
 dependency goes with the replay. This text changes with the code.*
 
+- **A sticky or designated holder crashes**: nothing reclaims its grant.
+  Writes under its subtrees fail (`EROFS`, and `EXDEV` across the boundary)
+  until it returns, releases, or the operator ends the stream
+  (`repair abandon --node`). The bullets below are about stealable grants.
 - **Crash, no backup recorded**: the root reclaims the grant after
   `ttl + margin` (≈ 6 s) and ends the generation; every row a delegate
   answered to another node is already in the root's journal (its answer

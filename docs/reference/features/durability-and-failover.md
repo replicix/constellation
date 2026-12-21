@@ -16,6 +16,7 @@ opt-in.
   - [Layer A: requesters keep what they were acknowledged](#layer-a-requesters-keep-what-they-were-acknowledged)
   - [Layer B: a backup within the RTT budget](#layer-b-a-backup-within-the-rtt-budget)
   - [Seal-based failover](#seal-based-failover)
+  - [Sticky and designated holders](#sticky-and-designated-holders)
   - [Layer C: `ack=s3`](#layer-c-acks3)
   - [No client observes a tentative effect](#no-client-observes-a-tentative-effect)
   - [Pre-S3 streaming](#pre-s3-streaming)
@@ -59,7 +60,7 @@ opt-in.
 | Topology | Policy | Added ack latency | Holder crashes and comes back before a takeover | Holder away past a takeover | Failover |
 |---|---|---|---|---|---|
 | Single node | `Local` | none | nothing lost | n/a | n/a |
-| Only distant peers | `Local` | none for the holder's own writes; one S3 commit for a write another node forwards | nothing lost | nothing forwarded lost (it was answered only once in the bucket); the holder's own un-shipped writes come back when it returns, as a replay | lease TTL (60 s default) |
+| Only distant peers | `Local` | the holder waits for the archive for a write in `/` or in another node's subtrees, and answers at local speed in its own sticky subtrees ([Sticky and designated holders](#sticky-and-designated-holders)); one S3 commit for a write another node forwards | nothing lost | nothing answered from the bucket is lost; the holder's own unshipped sticky writes stay on its disk and reach the log when it returns | lease TTL (60 s default); the holder's sticky subtrees refuse other writers until it returns or `repair abandon` |
 | A peer within the RTT budget | `Backup` (automatic) | one round trip to the backup | nothing lost | nothing lost | detection + one CAS (≈ 1.5 s in the harness; 2.3–4.7 s from `kill -9` to a new holder on EC2, with one unexplained 60 s first failover on a fresh filesystem; see [RESULTS.md](../../../bench/remote/RESULTS.md#failover-time)) |
 | `fs create --ack-policy s3`, any topology | `S3` | one S3 round trip per group commit | nothing lost | nothing lost | detection + one CAS (needs P2P) |
 | S3 unreachable, a continuation epoch of two or more members | the epoch's hold (a group of the owner and one member) | one LAN round trip more than before plan 46 M1.4 (an answer waits for one member's `StreamAheadAck`); measured 0.25 to 0.44 ms at the median for a serial writer's own ops on four file systems, two nodes (see below) | nothing lost: an answer is given only once a member's store holds the row (another node's write into a sticky or designated subtree is answered on the same group) | nothing lost: the member keeps the rows it acknowledged and the next claimant carries them | as in the epoch: the hold is never deposed except by `leave` (retire); see [Flexible continuation epochs](#flexible-continuation-epochs) |
@@ -919,6 +920,35 @@ backup or another node took over) answers no application mutation with
 forwarded to the new holder after the recovery, behind the node's own
 stranded writes, never refused (see
 [Forwarded mutations](forwarded-mutations.md#speculation-and-stranded-op-recovery)).
+
+### Sticky and designated holders
+
+A *sticky* grant (placement's, for a far writer or for the root's own
+subtrees, or `delegate --sticky`) and a designation (`constellation offline`)
+are non-stealable: no TTL, seal or takeover moves the subtree away from its
+holder ([Delegations](delegations.md#automatic-placement)). Its own clients'
+writes are final on its disk, so failover does not apply to the subtree; it
+ends one of these ways:
+
+- the holder releases it: idle (60 s without an op of its own), clean
+  unmount, suspension or shutdown, `constellation release`, a handover to the
+  dominant writer, its own leave, or its claim of the root lease
+  ([ADR-60](../../explanation/DECISIONS.md#adr-60-a-claim-of-the-lease-by-a-non-stealable-holder-is-its-release-and-ends-its-stream-after-the-streams-rows)).
+  A release that has to recall read delegations first writes `ReleaseCut`,
+  where the holder stops executing and the root answers settles
+  ([ADR-64](../../explanation/DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there));
+- the operator ends it: `undelegate`, `online` for a designation, or
+  `repair abandon` for a holder that is gone, which loses the rows only that
+  holder had ([Delegations](delegations.md#failures));
+- a continuation epoch opens: the root recalls every live stream.
+
+While the holder is down or out of reach, other nodes' writes under the
+subtree fail (`EROFS`, `EXDEV` across it). A write another node forwarded to it
+may end in an `EIO` that means "outcome unknown": it may still take effect
+([ADR-75](../../explanation/DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline)).
+The settle of such a write is held while the root answers it as alive and
+undecided
+([ADR-77](../../explanation/DECISIONS.md#adr-77-under-acks3-an-unsettled-end-for-a-non-stealable-holders-row-is-held-while-the-root-is-alive-and-undecided)).
 
 ### Layer C: `ack=s3`
 
