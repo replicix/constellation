@@ -445,7 +445,14 @@ pub fn blocking_extender(
     handle: tokio::runtime::Handle,
 ) -> impl Fn(u64, u64, &RecordNotes<'_>) -> Result<(u64, String), StoreError> + Send + Sync + 'static
 {
+    // The plain-PUT backend has no compare-and-swap to order concurrent
+    // writes: two extensions could land in the opposite order to the one
+    // their nonces were noted in, leaving the record with a nonce the
+    // directory has already dropped. They run one at a time there.
+    let serial = std::sync::Mutex::new(());
     move |current_hi, wanted_hi, notes| {
+        let _one_at_a_time = (backend == Backend::LocalFile)
+            .then(|| serial.lock().unwrap_or_else(|e| e.into_inner()));
         let (store, handle) = (store.clone(), handle.clone());
         std::thread::scope(|scope| {
             scope
@@ -820,6 +827,59 @@ mod tests {
         assert_ne!(noted[0], noted[1], "a nonce of its own for each PUT");
         assert_eq!(grant.nonce, noted[1]);
         assert_eq!(record(&store).await.nonce, noted[1]);
+    }
+
+    /// On the plain-PUT backend extensions run one at a time: with no
+    /// compare-and-swap, concurrent ones could land in a different order from
+    /// the one their nonces were noted in. Red without the lock: two
+    /// extensions are inside at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn extensions_on_the_local_file_backend_run_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let p = MountParams {
+            backend: Backend::LocalFile,
+            ..params(0, 1)
+        };
+        let a = adopt_mount(store.clone(), 1, &p).await.unwrap();
+        let ext = Arc::new(blocking_extender(
+            store.clone(),
+            1,
+            Backend::LocalFile,
+            a.incarnation,
+            RESERVE,
+            SPACE,
+            tokio::runtime::Handle::current(),
+        ));
+        let inside = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (ext, inside, most) = (ext.clone(), inside.clone(), most.clone());
+                let hi = a.ino_hi;
+                std::thread::spawn(move || {
+                    // Every extension reads the record first, so it calls
+                    // `holds`; the sleep keeps it inside while others come.
+                    let notes = RecordNotes {
+                        holds: &|_| {
+                            use std::sync::atomic::Ordering::SeqCst;
+                            let now = inside.fetch_add(1, SeqCst) + 1;
+                            most.fetch_max(now, SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            inside.fetch_sub(1, SeqCst);
+                            Ok(())
+                        },
+                        will_write: &|_| Ok(()),
+                    };
+                    ext(hi, hi + 1, &notes).unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(most.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A request larger than the usual range is met whole.

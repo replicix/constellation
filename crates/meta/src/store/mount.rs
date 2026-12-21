@@ -28,7 +28,10 @@ pub type InoExtender = std::sync::Arc<
 
 /// How many unconfirmed nonces a directory keeps (see
 /// [`Meta::note_mount_write`]).
+#[cfg(not(test))]
 const MAX_PENDING_NONCES: usize = 1024;
+#[cfg(test)]
+const MAX_PENDING_NONCES: usize = 16;
 
 /// How many confirmed nonces a directory remembers (see `KV_MOUNT_RECENT`).
 const MAX_RECENT_NONCES: usize = 64;
@@ -108,6 +111,7 @@ impl Meta {
         let mut tx = self.db.write_tx();
         if self.confirm_nonce_tx(&mut tx, nonce)? {
             tx.commit()?;
+            self.db.persist(fjall::PersistMode::SyncAll)?;
         }
         Ok(())
     }
@@ -334,12 +338,23 @@ impl Meta {
     /// synced when it was noted).
     pub fn extend_ino_reserve(&self, new_hi: u64, held: &str) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
+        let confirmed_now = self.confirm_nonce_tx(&mut tx, held)?;
+        let Some(hi) = kv_get_u64(&tx, &self.local, KV_INO_RESERVED_HI)? else {
+            return Err(MetaError::Invalid(
+                "no ino range to extend: no mount adopted one".into(),
+            ));
+        };
         // The nonce the record holds is one this directory noted: a write of
         // its own (pending, or already confirmed by a read that saw it land).
-        // Anything else is a breach of "every PUT notes a fresh nonce", and
-        // it is an error, not a shrug: the next mount would take this
-        // directory's own record for a stranger's.
-        if !self.confirm_nonce_tx(&mut tx, held)?
+        // Anything else, for an answer that raises the range, is a breach of
+        // "every PUT notes a fresh nonce", and it is an error, not a shrug:
+        // the next mount would take this directory's own record for a
+        // stranger's. An answer that raises nothing (a later extension
+        // already took the range) changes no ownership, and its nonce may
+        // have left the recent list under a create storm: a no-op.
+        if new_hi > hi
+            && !confirmed_now
+            && kv_get_tx(&tx, &self.local, KV_MOUNT_NONCE)?.as_deref() != Some(held)
             && !pending_nonces(kv_get_tx(&tx, &self.local, KV_MOUNT_RECENT)?)
                 .iter()
                 .any(|n| n == held)
@@ -349,11 +364,6 @@ impl Meta {
                  as pending or confirmed"
             )));
         }
-        let Some(hi) = kv_get_u64(&tx, &self.local, KV_INO_RESERVED_HI)? else {
-            return Err(MetaError::Invalid(
-                "no ino range to extend: no mount adopted one".into(),
-            ));
-        };
         if new_hi > hi {
             kv_set_tx(
                 &mut tx,
@@ -881,6 +891,33 @@ mod tests {
         }
     }
 
+    /// A stale answer (its range already taken by later extensions, more than
+    /// the recent list keeps having confirmed since) is a no-op, not an error:
+    /// a create storm must not fail a healthy extension with EIO. Red when the
+    /// breach is raised whatever the range.
+    #[test]
+    fn a_superseded_answer_is_a_no_op_after_many_confirmations() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        m.note_mount_write("n0").unwrap();
+        m.adopt_mount(1, 1024, 1024 + RESERVE, "n0").unwrap();
+        let mut hi = 1024 + RESERVE;
+        // Ea read the record and found "h" holding the range it asked for.
+        m.note_mount_write("h").unwrap();
+        m.note_mount_holds("h").unwrap();
+        for i in 0..MAX_RECENT_NONCES + 3 {
+            let n = format!("later-{i}");
+            m.note_mount_write(&n).unwrap();
+            hi += RESERVE;
+            m.extend_ino_reserve(hi, &n).unwrap();
+        }
+        m.extend_ino_reserve(1024 + RESERVE, "h")
+            .expect("a superseded answer changes nothing");
+        assert_eq!(m.ino_reserved_hi().unwrap(), Some(hi));
+        // The same nonce, raising the range, is the breach.
+        assert!(m.extend_ino_reserve(hi + RESERVE, "h").is_err());
+    }
+
     /// A write confirmed by a read (the next extension saw it land) is
     /// confirmed again by its own writer after the later write was: that is
     /// not a breach.
@@ -918,12 +955,12 @@ mod tests {
         m.note_mount_write("nb").unwrap();
         m.extend_ino_reserve(1024 + RESERVE, "nb").unwrap();
         assert_eq!(m.mount_nonces().unwrap(), (Some("nb".into()), vec![]));
-        let err = m.extend_ino_reserve(1024 + RESERVE, "na");
+        let err = m.extend_ino_reserve(1024 + 2 * RESERVE, "na");
         assert!(
             err.is_err(),
             "na was dropped, the record cannot hold it: {err:?}"
         );
-        let err = m.extend_ino_reserve(1024 + RESERVE, "never-noted");
+        let err = m.extend_ino_reserve(1024 + 2 * RESERVE, "never-noted");
         assert!(err.is_err(), "{err:?}");
         // The confirmed nonce itself is fine (a read after the confirmation).
         m.extend_ino_reserve(1024 + RESERVE, "nb").unwrap();
