@@ -818,31 +818,25 @@ pub fn adopt_mount_in_registry(
         Backend::Conditional,
     ))?;
     let incarnation = grant.incarnation;
-    meta.set_ino_extender(
-        std::sync::Arc::new(
-            move |hi: u64,
-                  wanted: u64,
-                  will_write: &(dyn Fn(&str) -> Result<(), constellation_meta::MetaError>
-                        + Sync)| {
-                futures::executor::block_on(extend_ino_reserve(
-                    raw.clone(),
-                    id,
-                    Backend::Conditional,
-                    incarnation,
-                    hi,
-                    wanted,
-                    INO_RESERVE,
-                    space,
-                    &|nonce: &str| {
-                        will_write(nonce).map_err(|e| {
-                            constellation_store_s3::StoreError::LocalState(e.to_string())
-                        })
-                    },
-                ))
-                .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
-            },
-        ),
-    );
+    meta.set_ino_extender(std::sync::Arc::new(
+        move |hi: u64, wanted: u64, note_write: constellation_meta::NoteWrite<'_>| {
+            futures::executor::block_on(extend_ino_reserve(
+                raw.clone(),
+                id,
+                Backend::Conditional,
+                incarnation,
+                hi,
+                wanted,
+                INO_RESERVE,
+                space,
+                &|nonce: &str| {
+                    note_write(nonce)
+                        .map_err(|e| constellation_store_s3::StoreError::LocalState(e.to_string()))
+                },
+            ))
+            .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
+        },
+    ));
     Ok(incarnation)
 }
 

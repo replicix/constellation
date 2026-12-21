@@ -12,10 +12,23 @@ use std::sync::Arc;
 /// to, named in "no filesystem" errors (see [`load_fs_explained`]).
 #[derive(Debug, Clone)]
 pub struct BackendInfo {
+    /// What kind of store the URL opened: what the mount's registry writes
+    /// may rely on ([`BackendKind`]).
+    pub kind: BackendKind,
     /// The URL as given (`s3://bucket/prefix`, or a local path).
     pub url: String,
     /// For `s3://`: the endpoint, region and credentials in use.
     pub s3: Option<replicix_objcas::S3Resolution>,
+}
+
+/// The kind of object store a backend URL opens. Every new kind must say
+/// whether it enforces conditional updates, where the mount matches on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    /// `s3://`: conditional updates (`If-Match`) are enforced.
+    S3,
+    /// A local directory: one machine, no conditional update.
+    LocalDir,
 }
 
 impl BackendInfo {
@@ -91,6 +104,7 @@ pub async fn open_backend_described_with(
             .build()
             .with_context(|| format!("building S3 client for {url:?}"))?;
         let info = BackendInfo {
+            kind: BackendKind::S3,
             url: url.to_string(),
             s3: Some(resolution),
         };
@@ -110,6 +124,7 @@ pub async fn open_backend_described_with(
         let local = object_store::local::LocalFileSystem::new_with_prefix(path)
             .with_context(|| format!("opening local backend {path:?}"))?;
         let info = BackendInfo {
+            kind: BackendKind::LocalDir,
             url: url.to_string(),
             s3: None,
         };
@@ -863,6 +878,7 @@ mod tests {
 
     fn aws_default() -> BackendInfo {
         BackendInfo {
+            kind: BackendKind::S3,
             url: "s3://test-bucket/s3fs/x".into(),
             s3: Some(replicix_objcas::S3Resolution {
                 endpoint: "https://s3.us-west-2.amazonaws.com".into(),

@@ -10535,7 +10535,17 @@ repeated its inos:
   directory was restored from a copy, or another process mounted the node id
   since. The directory's own crash between the PUT and its local write
   leaves the record's nonce as *pending*, so it is not taken for a restore.
-  A directory with no nonce and no incarnation (new or wiped) is not behind.
+  There is one pending nonce, and a write begun while one is pending reuses
+  it, so a write that landed behind a lost reply is never forgotten by the
+  next attempt's nonce (an S3 brownout over three mounts would otherwise
+  refuse a current directory). An extension confirms the nonce the record
+  holds (the extender returns it), not whatever is pending, since concurrent
+  extensions share the pending one. A restored copy that mounts without work
+  forgets the nonces of its era (`Meta::forget_mount_nonces`) so two copies
+  of one era do not both own the next record. A directory with no nonce and
+  no incarnation (new or wiped) is not behind.
+- **Upgrade note.** The binary that preceded the nonce (never deployed) wrote
+  records without local nonces; no backward compatibility is kept for it.
 - **A directory behind the record that holds unshipped work is refused**
   (`StoreError::RestoredWithWork`, before anything is written): unshipped
   journal rows, queued replays, speculative effects or pending uploads
@@ -10559,7 +10569,8 @@ repeated its inos:
   engine's local file backend (`Backend::LocalFile`, explicit), which records
   unconditionally; and the mount probes at start that the store refuses an
   update over a version that is not the object's
-  (`probe_conditional_update`), failing closed otherwise. A reply that never
+  (`probe_conditional_update`, on objects under `mount-probes/`, not the
+  `mounts/` listing's prefix), failing closed otherwise. A reply that never
   came (5xx, timeout) is resolved by reading the record back: ours is adopted,
   anything else fails the mount and costs at most an incarnation.
 - **Range boundaries.** The room for a block is checked again under the writer
@@ -10569,6 +10580,12 @@ repeated its inos:
   last sixteenth of its incarnations or ino space with nothing unshipped
   re-enrolls at that mount; with unshipped work it warns and keeps mounting,
   so the directory can ship before the limit.
+- **Extension calls block a runtime thread.** The ino extender runs the
+  registry call on a scoped thread that `block_on`s the runtime handle, from
+  the thread that needs the inos; with every runtime worker blocked this way
+  the call cannot be driven. Deferred, not built: creators are bounded by the
+  mount's worker threads and the call is rare (once per `INO_RESERVE` inos),
+  and a hang is a stall, never a corruption.
 - **40-bit counters.** The per-incarnation op id and grant id counters assert
   (release builds too) that they do not carry into the incarnation's bits; the
   incarnation itself is bounded at mount (`INC_LIMIT`, inclusive) by the

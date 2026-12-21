@@ -110,19 +110,14 @@ fn install_extender(
         1u64 << INO_PREFIX_SHIFT,
         handle.clone(),
     );
-    meta.set_ino_extender(
-        Arc::new(
-            move |hi: u64,
-                  wanted: u64,
-                  will_write: &(dyn Fn(&str) -> Result<(), constellation_meta::MetaError>
-                        + Sync)| {
-                extender(hi, wanted, &|nonce: &str| {
-                    will_write(nonce).map_err(|e| StoreError::LocalState(e.to_string()))
-                })
-                .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
-            },
-        ),
-    );
+    meta.set_ino_extender(Arc::new(
+        move |hi: u64, wanted: u64, note_write: constellation_meta::NoteWrite<'_>| {
+            extender(hi, wanted, &|nonce: &str| {
+                note_write(nonce).map_err(|e| StoreError::LocalState(e.to_string()))
+            })
+            .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
+        },
+    ));
 }
 
 /// Replace `old`, which has no incarnations or inos left, by a new node id.

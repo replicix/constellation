@@ -5,14 +5,18 @@
 
 use super::*;
 
-/// See [`Meta::set_ino_extender`]: `(current_hi, wanted_hi, will_write)` to the
-/// new top, at least `wanted_hi`; `will_write` is given the nonce of the
-/// registry write about to be sent ([`Meta::note_mount_write`]). Blocking:
-/// called from the thread that needs the inos, with no store lock held.
+/// The hook an extender calls with a nonce before it sends a registry write:
+/// it returns the nonce to write with ([`Meta::note_mount_write`]).
+pub type NoteWrite<'a> = &'a (dyn Fn(&str) -> Result<String, MetaError> + Sync);
+
+/// See [`Meta::set_ino_extender`]: `(current_hi, wanted_hi, note_write)` to
+/// the new top, at least `wanted_hi`, and the nonce the registry's record
+/// holds at that top (the one the extender wrote, or the one it found
+/// already recording the range). `note_write` gives the nonce of each
+/// registry write about to be sent. Blocking: called from the thread that
+/// needs the inos, with no store lock held.
 pub type InoExtender = std::sync::Arc<
-    dyn Fn(u64, u64, &(dyn Fn(&str) -> Result<(), MetaError> + Sync)) -> Result<u64, MetaError>
-        + Send
-        + Sync,
+    dyn Fn(u64, u64, NoteWrite<'_>) -> Result<(u64, String), MetaError> + Send + Sync,
 >;
 
 impl Meta {
@@ -41,14 +45,38 @@ impl Meta {
         ))
     }
 
-    /// Record, synced, that a write of the registry's mount record with
-    /// `nonce` is about to be sent. Before the write: a crash after it lands
-    /// leaves the record's nonce here as pending, which is how the next mount
-    /// knows the record is this directory's own and not a later writer's (a
-    /// restored copy has neither).
-    pub fn note_mount_write(&self, nonce: &str) -> Result<(), MetaError> {
+    /// Record, synced, that a write of the registry's mount record is about
+    /// to be sent, and return the nonce to write it with. Before the write: a
+    /// crash after it lands leaves the record's nonce here as pending, which
+    /// is how the next mount knows the record is this directory's own and not
+    /// a later writer's (a restored copy has neither).
+    ///
+    /// There is at most one pending nonce, and a write begun while one is
+    /// pending **reuses it** (the return value is then not `candidate`). A
+    /// new nonce would overwrite the old one, and the old write may have
+    /// landed (a lost reply) without the directory knowing: the record would
+    /// then carry a nonce this directory had forgotten, and the next mount
+    /// would take its own record for a restored copy's. Two writes with one
+    /// nonce are both this directory's, which is all a nonce says.
+    pub fn note_mount_write(&self, candidate: &str) -> Result<String, MetaError> {
         let mut tx = self.db.write_tx();
-        kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, nonce);
+        if let Some(pending) = kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)? {
+            return Ok(pending);
+        }
+        kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, candidate);
+        tx.commit()?;
+        self.db.persist(fjall::PersistMode::SyncAll)?;
+        Ok(candidate.to_owned())
+    }
+
+    /// Forget every nonce: this directory is a restored copy that a mount
+    /// just judged (no work to lose), and the nonces it holds are those of
+    /// an older era that another copy of it also holds. The mount writes the
+    /// record with a fresh one.
+    pub fn forget_mount_nonces(&self) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        tx.remove(&self.local, KV_MOUNT_NONCE.as_bytes().to_vec());
+        tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
         tx.commit()?;
         self.db.persist(fjall::PersistMode::SyncAll)?;
         Ok(())
@@ -202,24 +230,28 @@ impl Meta {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or(MetaError::InoReserveExhausted { hi })?;
-        let will_write = |nonce: &str| self.note_mount_write(nonce);
-        let new_hi = extender(hi, wanted, &will_write)?;
+        let note_write = |candidate: &str| self.note_mount_write(candidate);
+        let (new_hi, held) = extender(hi, wanted, &note_write)?;
         if new_hi < wanted {
             return Err(MetaError::InoExtension(format!(
                 "the registry answered {new_hi}, below the {wanted} asked for"
             )));
         }
-        self.extend_ino_reserve(new_hi)
+        self.extend_ino_reserve(new_hi, &held)
     }
 
     /// Raise the reserved range's top to `new_hi` (never lower it), and
-    /// confirm the registry write that recorded it. The registry's record
-    /// already holds the range: nothing to sync here (a restart adopts a new
-    /// range anyway, and the nonce was synced when it was noted).
-    pub fn extend_ino_reserve(&self, new_hi: u64) -> Result<(), MetaError> {
+    /// confirm the nonce the registry's record **holds** (`held`, as the
+    /// extender saw it): when it is the pending one, it becomes the confirmed
+    /// one. Not whatever is pending: concurrent extensions share one pending
+    /// nonce, and one of them may find the record already carrying another
+    /// writer's. The registry's record already holds the range: nothing to
+    /// sync here (a restart adopts a new range anyway, and the nonce was
+    /// synced when it was noted).
+    pub fn extend_ino_reserve(&self, new_hi: u64, held: &str) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if let Some(pending) = kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)? {
-            kv_set_tx(&mut tx, &self.local, KV_MOUNT_NONCE, &pending);
+        if kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?.as_deref() == Some(held) {
+            kv_set_tx(&mut tx, &self.local, KV_MOUNT_NONCE, held);
             tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
         }
         let Some(hi) = kv_get_u64(&tx, &self.local, KV_INO_RESERVED_HI)? else {
@@ -402,20 +434,15 @@ mod tests {
 
     /// Adopt a grant the way a mount does: its registry write noted first.
     fn adopt(m: &Meta, inc: u32, lo: u64, hi: u64) -> Result<(), MetaError> {
-        let nonce = format!("test-{inc}-{lo}");
-        m.note_mount_write(&nonce)?;
+        let nonce = m.note_mount_write(&format!("test-{inc}-{lo}"))?;
         m.adopt_mount(inc, lo, hi, &nonce)
     }
 
     /// An extender from a plain function of the range.
     fn ext(f: impl Fn(u64, u64) -> Result<u64, MetaError> + Send + Sync + 'static) -> InoExtender {
-        std::sync::Arc::new(
-            move |hi: u64,
-                  wanted: u64,
-                  _will_write: &(dyn Fn(&str) -> Result<(), MetaError> + Sync)| {
-                f(hi, wanted)
-            },
-        )
+        std::sync::Arc::new(move |hi: u64, wanted: u64, _note: NoteWrite<'_>| {
+            f(hi, wanted).map(|hi| (hi, String::new()))
+        })
     }
 
     fn cursors(m: &Meta) -> usize {
@@ -615,16 +642,129 @@ mod tests {
         assert_eq!(m.mount_nonces().unwrap(), (Some("n1".into()), None));
         // An extension notes its write too, and confirms it.
         m.set_ino_extender(std::sync::Arc::new(
-            move |cur: u64,
-                  _wanted: u64,
-                  will_write: &(dyn Fn(&str) -> Result<(), MetaError> + Sync)| {
-                will_write("n2")?;
-                Ok(cur + RESERVE)
+            move |cur: u64, _wanted: u64, note: NoteWrite<'_>| {
+                let nonce = note("n2")?;
+                Ok((cur + RESERVE, nonce))
             },
         ));
         m.extend_through_registry(1024 + RESERVE, 1024 + RESERVE + 1)
             .unwrap();
         assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), None));
+    }
+
+    /// A write begun while one is pending reuses its nonce: the earlier write
+    /// may have landed behind a lost reply, and a new nonce would forget it.
+    /// A confirmed nonce starts afresh.
+    #[test]
+    fn a_pending_nonce_is_reused_until_it_is_confirmed() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        assert_eq!(m.note_mount_write("n1").unwrap(), "n1");
+        assert_eq!(m.note_mount_write("n2").unwrap(), "n1", "reused");
+        assert_eq!(m.note_mount_write("n3").unwrap(), "n1", "and again");
+        assert_eq!(m.mount_nonces().unwrap(), (None, Some("n1".into())));
+        m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").unwrap();
+        assert_eq!(
+            m.note_mount_write("n4").unwrap(),
+            "n4",
+            "a new write, new nonce"
+        );
+    }
+
+    /// An extension confirms the nonce the record holds, never a pending one
+    /// that is another write's: one that found its range already recorded
+    /// (`held` the confirmed nonce) leaves a write in flight pending.
+    #[test]
+    fn an_extension_that_found_its_range_recorded_leaves_a_write_in_flight_pending() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        m.note_mount_write("n1").unwrap();
+        m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").unwrap();
+        // Another extension has noted its write and not yet confirmed it.
+        assert_eq!(m.note_mount_write("n2").unwrap(), "n2");
+        m.extend_ino_reserve(1024 + RESERVE, "n1").unwrap();
+        assert_eq!(
+            m.mount_nonces().unwrap(),
+            (Some("n1".into()), Some("n2".into()))
+        );
+        m.extend_ino_reserve(1024 + RESERVE, "n2").unwrap();
+        assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), None));
+    }
+
+    /// MUST (extension race): two extensions that both noted their write
+    /// before either wrote, the second finding the first's range already
+    /// recorded, end with the nonce the record holds confirmed, not one of a
+    /// write that never happened: the next mount of this live directory is
+    /// not taken for a restore. The extender honours `note_write`, as the
+    /// registry's does. Red before: the second promoted its own pending
+    /// nonce, which was not the record's.
+    #[test]
+    fn racing_extensions_confirm_the_nonce_the_record_holds() {
+        for _ in 0..5 {
+            let m = std::sync::Arc::new(Meta::open_in_memory().unwrap());
+            m.set_node_prefix(3).unwrap();
+            let hi = 1024 + INO_BLOCK_SIZE;
+            adopt(&m, 1, 1024, hi).unwrap();
+            let record = std::sync::Arc::new(std::sync::Mutex::new((hi, "adopted".to_string())));
+            // The first to note is the one whose write lands; the second
+            // notes after it, and finds the range recorded.
+            let flags = std::sync::Arc::new((
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+            ));
+            let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let (r, f) = (record.clone(), flags.clone());
+            let wait_for = |flag: &std::sync::atomic::AtomicBool| {
+                while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            };
+            m.set_ino_extender(std::sync::Arc::new(
+                move |cur: u64, wanted: u64, note: NoteWrite<'_>| {
+                    let id = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if id == 0 {
+                        let nonce = note("cand-0")?;
+                        f.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let mut rec = r.lock().unwrap();
+                        *rec = (wanted.max(rec.0 + RESERVE), nonce.clone());
+                        let hi = rec.0;
+                        drop(rec);
+                        f.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // Confirms only after the second has noted too.
+                        wait_for(&f.2);
+                        Ok((hi, nonce))
+                    } else {
+                        // Notes after the first has noted, and answers after
+                        // its write landed: the record already has the range.
+                        wait_for(&f.0);
+                        note("cand-1")?;
+                        f.2.store(true, std::sync::atomic::Ordering::SeqCst);
+                        wait_for(&f.1);
+                        let rec = r.lock().unwrap();
+                        assert!(rec.0 > cur && rec.0 >= wanted);
+                        Ok((rec.0, rec.1.clone()))
+                    }
+                },
+            ));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let m = m.clone();
+                    std::thread::spawn(move || {
+                        m.extend_through_registry(hi, hi + 1).unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let held = record.lock().unwrap().1.clone();
+            assert_eq!(
+                m.mount_nonces().unwrap(),
+                (Some(held), None),
+                "the confirmed nonce is the record's, nothing is left pending"
+            );
+        }
     }
 
     /// M1: what a mount cannot safely run again is named: unshipped rows.

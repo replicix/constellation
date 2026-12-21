@@ -47,10 +47,14 @@ async fn own_lease_epoch(
     store: &Arc<dyn ObjectStore>,
     node: u64,
 ) -> Result<Option<u64>, StoreError> {
-    let lease = LeaseStore::new(store.clone(), "p0", LeaseMode::Cas)
-        .get()
-        .await
-        .map_err(|e| StoreError::Registry(format!("reading the lease: {e}")))?;
+    let lease = LeaseStore::new(
+        store.clone(),
+        constellation_store_s3::log::PARTITION,
+        LeaseMode::Cas,
+    )
+    .get()
+    .await
+    .map_err(|e| StoreError::Registry(format!("reading the lease: {e}")))?;
     Ok(lease
         .map(|(l, _)| l)
         .filter(|l| l.holder == node && !l.released)
@@ -77,8 +81,10 @@ pub async fn adopt_in_registry(
     let (confirmed, pending) = meta
         .mount_nonces()
         .map_err(|e| StoreError::LocalState(format!("the mount nonces: {e}")))?;
-    // Read before the registry is asked, so a refusal below needs no S3.
-    let own_epoch = own_lease_epoch(&store, node).await?;
+    // Read before the registry is written, since the seal must precede the
+    // write. A failed read matters only to a directory that is behind (the
+    // closure below): a current one mounts without it.
+    let own_epoch = own_lease_epoch(&store, node).await;
     let restored = || -> Result<(), StoreError> {
         let work = meta
             .unshipped_work()
@@ -93,15 +99,28 @@ pub async fn adopt_in_registry(
              unshipped work, so mounting above everything the registry has seen, at a fresh \
              holder epoch"
         );
+        let own_epoch = match &own_epoch {
+            Ok(e) => *e,
+            Err(e) => {
+                return Err(StoreError::Registry(format!(
+                    "this directory is behind the registry and the lease that may still name \
+                     the node could not be read to seal it: {e}"
+                )))
+            }
+        };
         if let Some(epoch) = own_epoch {
             // The lost process may have shipped and acknowledged positions
             // of this epoch that this directory never saw: never resume it.
             meta.backup_seal(epoch)
                 .map_err(|e| StoreError::LocalState(format!("sealing the lost epoch: {e}")))?;
         }
+        // The nonces of the copy's era are held by every other copy of it
+        // too: the record is written with a new one.
+        meta.forget_mount_nonces()
+            .map_err(|e| StoreError::LocalState(format!("forgetting the old nonces: {e}")))?;
         Ok(())
     };
-    let will_write = |nonce: &str| -> Result<(), StoreError> {
+    let will_write = |nonce: &str| -> Result<String, StoreError> {
         meta.note_mount_write(nonce)
             .map_err(|e| StoreError::LocalState(format!("noting the registry write: {e}")))
     };
@@ -246,6 +265,45 @@ mod tests {
         assert!(m.mount_nonces().unwrap().1.is_some(), "premise: pending");
         let g = mount(&store, &m).await.unwrap();
         assert!(!g.state_behind, "its own crash is not a restore");
+    }
+
+    /// MUST (S3 brownout, no crash): a mount whose write landed behind a lost
+    /// reply and an unreadable record, then a mount whose write did not land,
+    /// leave a directory that is still the record's own: the third mount is
+    /// not taken for a restore and not refused for its queued work. Red
+    /// before: the second mount's nonce replaced the first's, and the third
+    /// saw the first's as a stranger's.
+    #[tokio::test]
+    async fn a_brownout_over_three_mounts_never_refuses_the_current_directory() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let m = meta(1);
+        mount(&store, &m).await.unwrap();
+        m.create(ROOT, "queued", 0o644, 0, 0).unwrap();
+        assert!(m.unshipped_work().unwrap().is_some(), "premise: work");
+        // Mount 1: the PUT lands, the reply is a timeout, the read-back too.
+        faulty.script(
+            OpKind::Put,
+            "mounts/0",
+            Calls::Nth(1),
+            Fault::AppliedThenTimeout,
+        );
+        for k in 2..=8 {
+            faulty.script(OpKind::Get, "mounts/0", Calls::Nth(k), Fault::Timeout);
+        }
+        assert!(mount(&store, &m).await.is_err(), "mount 1 fails");
+        faulty.clear();
+        // Mount 2: sees its own record, writes, and the PUT never lands.
+        faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Status(503));
+        assert!(mount(&store, &m).await.is_err(), "mount 2 fails");
+        faulty.clear();
+        // Mount 3: the store is back.
+        let g = mount(&store, &m)
+            .await
+            .expect("a current directory with work is not refused");
+        assert!(!g.state_behind, "its own record, not a restore's");
+        assert_eq!(m.local_incarnation().unwrap(), g.incarnation);
     }
 
     /// M2: a restored directory never resumes the holder epoch its lost

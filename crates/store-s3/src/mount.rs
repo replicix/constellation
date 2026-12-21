@@ -63,8 +63,10 @@ pub struct MountRecord {
 pub struct LocalNonces {
     /// The nonce of the last record write the directory saw land.
     pub confirmed: Option<String>,
-    /// The nonce of the last write it began: persisted before the PUT, so a
-    /// PUT that landed and was not confirmed (a crash) is still recognised.
+    /// The nonce of the write it began and has not confirmed: persisted
+    /// before the PUT, so a PUT that landed and was not confirmed (a crash,
+    /// a lost reply) is still recognised. Writes begun while one is pending
+    /// reuse it, so it is never overwritten by a nonce that did not land.
     pub pending: Option<String>,
 }
 
@@ -75,8 +77,9 @@ impl LocalNonces {
 }
 
 /// The hook that records a registry write before it is sent
-/// ([`MountHooks::will_write`]).
-pub type WillWrite<'a> = &'a (dyn Fn(&str) -> Result<(), StoreError> + Sync);
+/// ([`MountHooks::will_write`]): given the nonce the write would carry, it
+/// returns the nonce to write with.
+pub type WillWrite<'a> = &'a (dyn Fn(&str) -> Result<String, StoreError> + Sync);
 
 /// What a mount's state directory does for the registry.
 pub struct MountHooks<'a> {
@@ -88,8 +91,11 @@ pub struct MountHooks<'a> {
     /// is written.
     pub restored: &'a (dyn Fn() -> Result<(), StoreError> + Sync),
     /// Called with the nonce of the write about to be sent, which the
-    /// directory must have on stable storage before this returns.
-    pub will_write: &'a (dyn Fn(&str) -> Result<(), StoreError> + Sync),
+    /// directory must have on stable storage before this returns. It returns
+    /// the nonce the write must carry: the one given, or the directory's
+    /// pending one, which it keeps until a write with it is confirmed (a new
+    /// nonce would forget an earlier write that may have landed unseen).
+    pub will_write: WillWrite<'a>,
 }
 
 /// What a mount brings to [`adopt_mount`]: its state directory's half, and
@@ -236,7 +242,7 @@ pub async fn probe_conditional_update(
     node: u64,
 ) -> Result<(), StoreError> {
     let key = object_store::path::Path::from(format!(
-        "mounts/probe-{node:016x}-{}.json",
+        "mount-probes/{node:016x}-{}.json",
         uuid::Uuid::new_v4()
     ));
     let first: bytes::Bytes = b"{}".to_vec().into();
@@ -300,7 +306,7 @@ pub async fn adopt_mount(
     if p.backend == Backend::Conditional {
         probe_conditional_update(store.as_ref(), node).await?;
     }
-    let nonce = uuid::Uuid::new_v4().to_string();
+    let candidate = uuid::Uuid::new_v4().to_string();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let current = read_record(store.as_ref(), node).await?;
         let (rec_inc, rec_hwm, expected) = match &current {
@@ -331,13 +337,13 @@ pub async fn adopt_mount(
             .checked_add(p.ino_reserve)
             .filter(|hi| *hi <= p.ino_space)
             .ok_or(StoreError::InoSpaceExhausted { node })?;
+        let nonce = (hooks.will_write)(&candidate)?;
         let next = MountRecord {
             incarnation,
             ino_hwm: ino_hi,
             nonce: nonce.clone(),
             updated_unix: now_unix(),
         };
-        (hooks.will_write)(&nonce)?;
         if write_record(store.as_ref(), node, p.backend, expected, &next).await? {
             let near_limit = u64::from(incarnation)
                 > u64::from(p.inc_limit) - u64::from(p.inc_limit) / NEAR_LIMIT_DIVISOR
@@ -358,7 +364,9 @@ pub async fn adopt_mount(
 /// Reserve more inos for the mount running under `incarnation`, whose range
 /// ends at `current_hi`: `ino_reserve` of them, or up to `wanted_hi` if that
 /// is more (a clone of a large tree draws many blocks at once). Returns the
-/// new top.
+/// new top and the nonce the record holds at that top (the caller confirms
+/// that one: another extension may have written the record meanwhile, and
+/// then the nonce this call generated is not in it).
 /// A record already above `current_hi` and at `wanted_hi` (our own earlier
 /// extension, whose reply was lost) is adopted as it is: a range recorded and
 /// not used is harmless.
@@ -380,9 +388,9 @@ pub async fn extend_ino_reserve(
     wanted_hi: u64,
     ino_reserve: u64,
     ino_space: u64,
-    will_write: &(dyn Fn(&str) -> Result<(), StoreError> + Sync),
-) -> Result<u64, StoreError> {
-    let nonce = uuid::Uuid::new_v4().to_string();
+    will_write: WillWrite<'_>,
+) -> Result<(u64, String), StoreError> {
+    let candidate = uuid::Uuid::new_v4().to_string();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let Some((rec, version)) = read_record(store.as_ref(), node).await? else {
             return Err(StoreError::MountSuperseded { node });
@@ -391,7 +399,7 @@ pub async fn extend_ino_reserve(
             return Err(StoreError::MountSuperseded { node });
         }
         if rec.ino_hwm > current_hi && rec.ino_hwm >= wanted_hi {
-            return Ok(rec.ino_hwm);
+            return Ok((rec.ino_hwm, rec.nonce));
         }
         let new_hi = rec
             .ino_hwm
@@ -399,15 +407,15 @@ pub async fn extend_ino_reserve(
             .map(|hi| hi.max(wanted_hi))
             .filter(|hi| *hi <= ino_space)
             .ok_or(StoreError::InoSpaceExhausted { node })?;
+        let nonce = will_write(&candidate)?;
         let next = MountRecord {
             incarnation,
             ino_hwm: new_hi,
             nonce: nonce.clone(),
             updated_unix: now_unix(),
         };
-        will_write(&nonce)?;
         if write_record(store.as_ref(), node, backend, Some(version), &next).await? {
-            return Ok(new_hi);
+            return Ok((new_hi, nonce));
         }
     }
     Err(StoreError::CasConflict)
@@ -424,7 +432,7 @@ pub fn blocking_extender(
     ino_reserve: u64,
     ino_space: u64,
     handle: tokio::runtime::Handle,
-) -> impl Fn(u64, u64, WillWrite<'_>) -> Result<u64, StoreError> + Send + Sync + 'static {
+) -> impl Fn(u64, u64, WillWrite<'_>) -> Result<(u64, String), StoreError> + Send + Sync + 'static {
     move |current_hi, wanted_hi, will_write| {
         let (store, handle) = (store.clone(), handle.clone());
         std::thread::scope(|scope| {
@@ -498,7 +506,7 @@ mod tests {
             &MountHooks {
                 known,
                 restored: &|| Ok(()),
-                will_write: &|_| Ok(()),
+                will_write: &|n| Ok(n.to_string()),
             },
         )
         .await
@@ -523,9 +531,10 @@ mod tests {
             wanted_hi,
             ino_reserve,
             ino_space,
-            &|_| Ok(()),
+            &|n| Ok(n.to_string()),
         )
         .await
+        .map(|(hi, _)| hi)
     }
 
     fn mem() -> Arc<dyn ObjectStore> {
@@ -608,10 +617,11 @@ mod tests {
             b.ino_hi + 1,
             RESERVE,
             SPACE,
-            &|_| Ok(()),
+            &|n| Ok(n.to_string()),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(hi > b.ino_hi);
         // Anywhere else the same store is refused: no plain-PUT fallback.
         let err = adopt_mount(store, 1, &params(b.incarnation, b.ino_lo)).await;
@@ -619,6 +629,34 @@ mod tests {
             matches!(err, Err(StoreError::NoConditionalUpdate { node: 1 })),
             "{err:?}"
         );
+    }
+
+    /// MUST (extension race): an extension returns the nonce the record holds
+    /// at the top it returns: its own when it wrote, the record's when it
+    /// found the range already recorded and wrote nothing.
+    #[tokio::test]
+    async fn an_extension_returns_the_nonce_the_record_holds() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let ask = |store: Arc<dyn ObjectStore>| async move {
+            super::extend_ino_reserve(
+                store,
+                1,
+                Backend::Conditional,
+                a.incarnation,
+                a.ino_hi,
+                0,
+                RESERVE,
+                SPACE,
+                &|n| Ok(n.to_string()),
+            )
+            .await
+            .unwrap()
+        };
+        let (hi, nonce) = ask(store.clone()).await;
+        assert_eq!(nonce, record(&store).await.nonce, "it wrote");
+        let (hi2, nonce2) = ask(store.clone()).await;
+        assert_eq!((hi2, nonce2), (hi, nonce), "it found the range recorded");
     }
 
     /// A request larger than the usual range is met whole.
@@ -810,9 +848,11 @@ mod tests {
                             Ok(())
                         }
                     },
+                    // As the state directory does: a pending nonce is reused.
                     will_write: &|n| {
-                        self.nonces.lock().unwrap().pending = Some(n.to_string());
-                        Ok(())
+                        let mut held = self.nonces.lock().unwrap();
+                        let nonce = held.pending.get_or_insert_with(|| n.to_string());
+                        Ok(nonce.clone())
                     },
                 },
             )
@@ -950,7 +990,12 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_ignores_if_match_is_refused() {
         let faulty = FaultyStore::new();
-        faulty.script(OpKind::Put, "mounts/", Calls::Every, Fault::IgnoreCondition);
+        faulty.script(
+            OpKind::Put,
+            "mount-probes/",
+            Calls::Every,
+            Fault::IgnoreCondition,
+        );
         let store: Arc<dyn ObjectStore> = faulty;
         let err = adopt_mount(store.clone(), 1, &params(0, 1)).await;
         assert!(
@@ -981,7 +1026,7 @@ mod tests {
                     seen.lock()
                         .unwrap()
                         .push((n.to_string(), futures::executor::block_on(held)));
-                    Ok(())
+                    Ok(n.to_string())
                 },
             },
         )
@@ -1014,7 +1059,7 @@ mod tests {
             SPACE,
             &|n| {
                 noted.lock().unwrap().push(n.to_string());
-                Ok(())
+                Ok(n.to_string())
             },
         )
         .await

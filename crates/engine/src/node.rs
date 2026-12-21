@@ -704,12 +704,15 @@ impl Engine {
             &meta,
             node_id,
             read_only_member,
-            // Only the local file backend lacks conditional updates; S3 and
-            // anything else must enforce them or the mount fails closed.
-            if backend_info.s3.is_none() {
-                constellation_store_s3::mount::Backend::LocalFile
-            } else {
-                constellation_store_s3::mount::Backend::Conditional
+            // Only the local directory lacks conditional updates; a new kind
+            // of backend must be placed here, or this does not compile.
+            match backend_info.kind {
+                crate::backend::BackendKind::LocalDir => {
+                    constellation_store_s3::mount::Backend::LocalFile
+                }
+                crate::backend::BackendKind::S3 => {
+                    constellation_store_s3::mount::Backend::Conditional
+                }
             },
             &rt,
         ))?;

@@ -2286,6 +2286,10 @@ pub struct Cluster {
     /// copy of acknowledged, unshipped rows for longer than a lease TTL
     /// (see `note_takedown`).
     pub budget_exceeded: Mutex<Vec<String>>,
+    /// A node's restored state directory was refused, or the node was retired
+    /// for refusing its own segment: the rows it dropped are the lost
+    /// process's, and no acknowledged write may be excused for it.
+    pub restore_dropped: std::sync::atomic::AtomicBool,
     /// When each node taken down by a fault is back (simulated unix ms).
     pub down: Mutex<BTreeMap<NodeId, i64>>,
     /// When each node a fault cut from S3 reaches it again (simulated
@@ -5089,6 +5093,9 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                         "t={} node {node} refuses its restored state directory ({work}): retired",
                         fault.at_ms
                     ));
+                    cluster
+                        .restore_dropped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     cluster.note_takedown(node, None, fault.at_ms).await;
                     return;
                 }
@@ -5146,6 +5153,9 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                         fault.at_ms,
                         applied + 1
                     ));
+                    cluster
+                        .restore_dropped
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     cluster.note_takedown(node, None, fault.at_ms).await;
                     cluster.crash(node);
                     return;
@@ -7246,6 +7256,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         leave_suspend_ms: cfg.leave_suspend_ms,
         leave_asks_any: cfg.leave_asks_any,
         budget_exceeded: Mutex::new(Vec::new()),
+        restore_dropped: std::sync::atomic::AtomicBool::new(false),
         down: Mutex::new(BTreeMap::new()),
         s3_cut: Mutex::new(BTreeMap::new()),
         claim_ms: 4 * cfg.s3_latency.1 as i64,
@@ -8347,6 +8358,23 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     if !lone_disagree.is_empty() {
         lone_disagree.sort();
         eprintln!("SWEEP-LONE-JUDGE seed {seed}: {}", lone_disagree.join("; "));
+    }
+    // What a refused or retired restore dropped is judged by the final-tree
+    // oracle as an acknowledged write like any other: none is excused. A
+    // rollback of an acknowledged op in a run that dropped a restored directory's rows is a waiver.
+    if cluster
+        .restore_dropped
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let waived = rolled_back_acked;
+        println!("SWEEP-RESTORE-WAIVED seed {seed}: {waived}");
+        if waived != 0 {
+            return Err(format!(
+                "restore_waived: {waived} acknowledged write(s) were excused (rolled back) in a run that dropped a restored state directory's rows\n  \
+                 faults: {:?}",
+                report.faults
+            ));
+        }
     }
     report.acked_rolled_back = rolled_back_acked;
     report.lone_rolled_back = rolled_back_lone;

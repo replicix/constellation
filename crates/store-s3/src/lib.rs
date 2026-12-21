@@ -16,8 +16,8 @@ pub mod decode_gate;
 pub mod designation;
 pub mod e2e;
 pub mod error;
-#[cfg(test)]
-pub(crate) mod faulty;
+#[cfg(any(test, feature = "test-util"))]
+pub mod faulty;
 pub mod gc;
 pub mod heartbeat;
 pub mod inbox;

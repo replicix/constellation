@@ -85,7 +85,7 @@ refused (see above).
   reads as a first mount of the node, and the incarnation then follows the
   state directory alone.
 - **The bucket's store must enforce conditional writes (`If-Match`).** The mount
-  tests this at start (it writes and deletes an object `mounts/probe-...`) and
+  tests this at start (it writes and deletes an object under `mount-probes/`, a prefix of its own, so the mount credentials need write and delete there too) and
   refuses to mount when the store accepts an update over a version that is not
   the object's. Only the engine's local file backend, which has none, records
   the mount without it, and arbitrates nothing between two processes of a node

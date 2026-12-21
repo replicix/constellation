@@ -2024,15 +2024,18 @@ impl Meta {
         const PASSES: u32 = 8;
         let mut result = self.allocate_ino_once(dir);
         for _ in 0..PASSES {
-            let Err(MetaError::InoReserveExhausted { hi }) = result else {
+            let Err(MetaError::InoReserveExhausted { .. }) = result else {
                 break;
             };
             let missing = {
                 let r = self.db.read_tx();
                 self.ino_room_missing(&r, 1)?
             };
-            let (hi, wanted) = missing.unwrap_or((hi, hi.saturating_add(INO_BLOCK_SIZE)));
-            self.extend_through_registry(hi, wanted)?;
+            // A writer that went first already extended: draw again, and do
+            // not spend another reserve of the registry's finite space.
+            if let Some((hi, wanted)) = missing {
+                self.extend_through_registry(hi, wanted)?;
+            }
             result = self.allocate_ino_once(dir);
         }
         result
@@ -3208,8 +3211,7 @@ mod tests {
     #[test]
     fn adopt_mount_survives_a_simulated_restart_and_never_repeats() {
         fn adopt(m: &Meta, inc: u32, lo: u64, hi: u64) -> Result<(), MetaError> {
-            let nonce = format!("test-{inc}-{lo}");
-            m.note_mount_write(&nonce)?;
+            let nonce = m.note_mount_write(&format!("test-{inc}-{lo}"))?;
             m.adopt_mount(inc, lo, hi, &nonce)
         }
         let dir = tempfile::Builder::new()

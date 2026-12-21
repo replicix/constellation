@@ -29,6 +29,11 @@ zeroize = "1.9.0"
 tracing.workspace = true
 memmap2.workspace = true
 
+[features]
+# The scripted-fault store (`faulty`), for other crates' tests (the mount
+# glue's brownout test), enabled from their dev-dependencies.
+test-util = []
+
 [dev-dependencies]
 anyhow.workspace = true
 tempfile.workspace = true
