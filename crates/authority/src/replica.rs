@@ -1267,10 +1267,7 @@ impl Replica for Meta {
     }
 
     fn lookup_ino(&self, parent: Ino, name: &str) -> Option<Ino> {
-        MetaStore::lookup(self, parent, name)
-            .ok()
-            .flatten()
-            .map(|a| a.ino)
+        Meta::owned_child_ino(self, parent, name)
     }
 
     fn names_of_ino(&self, ino: Ino, limit: usize) -> constellation_meta::NamePrefix {

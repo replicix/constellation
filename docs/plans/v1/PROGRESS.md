@@ -73554,3 +73554,19 @@ Mutations, each turned red by the named test (the mutation run's raw logs are ke
 | tripwires silent | the three tripwire tests |
 | fact carries no tail | the claim test above |
 | F-c counts every refusal / refused tail rows | a_tail_row_that_executed_over_an_abandoned_refusal_is_the_violation |
+
+## Plan 46 M1.3 W9: an unreadable delegation table is never an empty one (2026-12-21)
+
+- `delegation_table` and its raw fold answered a failed read or decode with an empty table, so ownership
+  resolved to the root and a root could sequence in a delegated subtree; `Meta::open` turned the fast
+  path's check off the same way. The parent walk, the name reads and the dentry lookups behind an op's keys
+  had the same fail-open.
+- Those reads now wait until the store answers (`delegation::must_read`, ADR-65 "Ownership reads"); the
+  open fails instead. No caller changed its rules.
+- Fail-before: nine directed tests over corrupted rows (meta, authority, engine), red before, green after;
+  ten mutations, each red.
+- Open: a persistent fault stalls the node (no end state beyond that, as for ADR-65); other
+  `.ok().flatten()` / `unwrap_or(0)` reads in the core (completion, replay queue, journal positions) are not
+  covered here.
+- `HANDED_BACK_UNSEEN_MS`: the durable released-whole mark refuses the install whatever the bound, so
+  its expiry cannot bring a handed-back stream up.

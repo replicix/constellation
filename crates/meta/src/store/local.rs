@@ -1492,7 +1492,7 @@ impl Meta {
             Ok(dirs) => dirs,
             Err(error) => {
                 tracing::error!(%error, gen, "the own-cut key cannot be read: every subtree of the stream is taken as cut");
-                let table = crate::delegation::read_table_tx(&r, self).unwrap_or_default();
+                let table = self.delegation_table_folded();
                 table
                     .node_of_gen(gen)
                     .and_then(|node| table.stream(node, gen))
@@ -1564,16 +1564,10 @@ impl Meta {
         if self.own_cut_dirs(gen).is_empty() {
             return Ok(());
         }
-        let keys = TouchSet::from_op_in_names(
-            op,
-            &|p, n| {
-                crate::MetaStore::lookup(self, p, n)
-                    .ok()
-                    .flatten()
-                    .map(|a| a.ino)
-            },
-            &|i, limit| self.names_of_ino(i, limit),
-        );
+        let keys =
+            TouchSet::from_op_in_names(op, &|p, n| self.owned_child_ino(p, n), &|i, limit| {
+                self.names_of_ino(i, limit)
+            });
         if self.delegation_table_folded().touches_cut(self, &keys, gen) {
             self.deleg_exec_in_cut.fetch_add(1, Ordering::Relaxed);
             return Err(MetaError::NotAdmitted);
@@ -4618,6 +4612,50 @@ mod root_substitution_tests {
         assert_eq!(meta.journal_len().unwrap(), journal, "nothing was written");
         assert!(meta.own_cut_dirs(5).is_empty());
         assert!(meta.delegation_table_folded().cut_of(d).is_none());
+    }
+
+    /// An own-cut key that cannot be read cuts every subtree of the stream,
+    /// which takes the table: an unreadable one is waited for, never read as
+    /// "no subtree was cut".
+    #[test]
+    fn an_unreadable_own_cut_key_and_table_never_cut_nothing() {
+        let (meta, d, e) = cut_fixture();
+        meta.delegate_cut(1, 5, &[d], 0, Default::default())
+            .unwrap();
+        let mut tx = meta.db.write_tx();
+        tx.insert(&meta.local, "deleg_own_cut:5", [0xff, 0xfe]);
+        tx.commit().unwrap();
+        let row = meta.swap_table_row_for_tests(&[0xff; 3]);
+        let cut = crate::delegation::answers_only_after_repair(
+            || meta.own_cut_dirs(5),
+            || {
+                meta.swap_table_row_for_tests(&row);
+            },
+        );
+        assert_eq!(cut, BTreeSet::from([d, e]));
+    }
+
+    /// The store fence's keys name the inode an op takes a name of: a name
+    /// that cannot be read is waited for, not left out of the keys.
+    #[test]
+    fn the_cut_fence_waits_for_an_unreadable_name() {
+        let (meta, d, _) = cut_fixture();
+        meta.delegate_cut(1, 5, &[d], 0, Default::default())
+            .unwrap();
+        // Removing `/e` itself, which the stream still holds: not in the cut.
+        let op = MutateOp::Rmdir {
+            parent: ROOT_INO,
+            name: "e".into(),
+        };
+        let before = meta.refuse_in_cut(&op, 5).is_ok();
+        let row = meta.swap_dentry_row_for_tests(ROOT_INO, "e", &[0xff; 3]);
+        let after = crate::delegation::answers_only_after_repair(
+            || meta.refuse_in_cut(&op, 5).is_ok(),
+            || {
+                meta.swap_dentry_row_for_tests(ROOT_INO, "e", &row);
+            },
+        );
+        assert_eq!(before, after);
     }
 
     /// ADR-69: a restart seeds `shipped` below this node's unshipped

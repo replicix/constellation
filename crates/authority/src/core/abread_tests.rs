@@ -2795,3 +2795,30 @@ fn an_own_stream_read_without_p2p_ends_unserved_when_its_tail_fails() {
     assert_eq!(answered(&out, 118).as_deref(), Some("Unserved"), "{out:?}");
     assert_eq!(container(&h, "rd_tail_refuse"), 0);
 }
+
+/// The core's ownership keys come from `lookup_ino`: a name that cannot be
+/// read is waited for, never answered as absent.
+#[test]
+fn an_unreadable_name_is_not_an_absent_one() {
+    use constellation_meta::delegation::answers_only_after_repair;
+    let meta = constellation_meta::Meta::open_in_memory().unwrap();
+    let dir = meta.allocate_ino(ROOT_INO).unwrap();
+    meta.apply_records(&[constellation_meta::LogRecord::Mkdir {
+        parent: ROOT_INO,
+        name: "d".into(),
+        ino: dir,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        time_ns: 1,
+    }])
+    .unwrap();
+    let row = meta.swap_dentry_row_for_tests(ROOT_INO, "d", &[0xff; 3]);
+    let found = answers_only_after_repair(
+        || Replica::lookup_ino(&meta, ROOT_INO, "d"),
+        || {
+            meta.swap_dentry_row_for_tests(ROOT_INO, "d", &row);
+        },
+    );
+    assert_eq!(found, Some(dir));
+}

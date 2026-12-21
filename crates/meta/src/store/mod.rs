@@ -1932,7 +1932,9 @@ impl Meta {
         let (table, speculative) = {
             let r = meta.db.read_tx();
             (
-                crate::delegation::read_table_tx(&r, &meta).unwrap_or_default(),
+                // An unreadable table fails the open: an empty one would
+                // leave the fast path's check off for good.
+                crate::delegation::read_table_tx(&r, &meta)?,
                 meta.speculatively_ended_generations_at(&r)?,
             )
         };

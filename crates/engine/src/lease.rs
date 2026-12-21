@@ -711,6 +711,66 @@ mod tests {
         );
     }
 
+    /// The admission's keys name the inode an unlink takes a name of: `/d/g`
+    /// is also `/f`, the root's, so the stream alone does not own the unlink.
+    /// A name that cannot be read is waited for, not left out of the keys.
+    #[test]
+    fn the_admission_waits_for_an_unreadable_name() {
+        use constellation_fs_core::types::ROOT_INO;
+        use constellation_meta::delegation::answers_only_after_repair;
+        use constellation_meta::{LogRecord, Meta, MutateOp};
+        let meta = Meta::open_in_memory().unwrap();
+        let dir = meta.allocate_ino(ROOT_INO).unwrap();
+        let f = meta.allocate_ino(ROOT_INO).unwrap();
+        meta.apply_records(&[
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Create {
+                parent: ROOT_INO,
+                name: "f".into(),
+                ino: f,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Link {
+                parent: dir,
+                name: "g".into(),
+                ino: f,
+                time_ns: 1,
+            },
+            LogRecord::delegate_one(3, 7, dir, constellation_meta::SubtreeKind::Sticky),
+        ])
+        .unwrap();
+        let view = DelegateView::default();
+        view.mirror(&constellation_authority::core::DelegView {
+            mine: vec![(vec![dir], 7, i64::MAX / 2, false, 0, 0, 0, String::new())],
+            ..Default::default()
+        });
+        let op = MutateOp::Unlink {
+            parent: dir,
+            name: "g".into(),
+        };
+        let now = Now::same(0);
+        assert!(view.admit_for(&meta, &op, now).is_none());
+        let row = meta.swap_dentry_row_for_tests(dir, "g", &[0xff; 3]);
+        let admitted = answers_only_after_repair(
+            || view.admit_for(&meta, &op, now).is_some(),
+            || {
+                meta.swap_dentry_row_for_tests(dir, "g", &row);
+            },
+        );
+        assert!(!admitted);
+    }
+
     /// ADR-56 review P1 (`cargo test --release -p constellation-engine --lib
     /// admit_for_threads -- --ignored --nocapture`): the delegate fast path's
     /// admission under 1, 16 and 64 threads of one view, a create in a
@@ -1088,7 +1148,7 @@ impl DelegateView {
         // subtree to a file the root owns changes that file.
         let keys = constellation_meta::TouchSet::from_op_in_names(
             op,
-            &|p, n| meta.child_ino(p, n).ok().flatten(),
+            &|p, n| meta.owned_child_ino(p, n),
             &|i, limit| meta.names_of_ino(i, limit),
         );
         // One read of the table serves the owner and the honoured check.
