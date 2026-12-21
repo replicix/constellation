@@ -8748,12 +8748,23 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // oracle as an acknowledged write like any other: none is excused. The
     // excused set is counted directly here, after every waiver (abandoned
     // calls, rollbacks, the operator's losses, the survivors of a drop) is in
-    // it: an acknowledged op that is in it is a waiver.
+    // it: an acknowledged op that is in it is a waiver, unless another fault's
+    // (the operator's declared losses, the client's abandoned calls).
     if cluster
         .restore_dropped
         .load(std::sync::atomic::Ordering::SeqCst)
     {
-        let waived = acked.intersection(&tentative).count();
+        // The operator's declared losses and the client's abandoned calls
+        // are other faults' waivers, not the restore drop's.
+        let abandoned_now = abandoned.lock().unwrap().clone();
+        let waived = acked
+            .iter()
+            .filter(|r| {
+                tentative.contains(r)
+                    && !operator_lost_rids.contains(r)
+                    && !abandoned_now.contains(r)
+            })
+            .count();
         println!("SWEEP-RESTORE-WAIVED seed {seed}: {waived}");
         if waived != 0 {
             return Err(format!(

@@ -77,10 +77,18 @@ impl LocalNonces {
     }
 }
 
-/// The hook that records a registry write before it is sent
-/// ([`MountHooks::will_write`]): given the nonce the write would carry, it
-/// returns the nonce to write with.
-pub type WillWrite<'a> = &'a (dyn Fn(&str) -> Result<String, StoreError> + Sync);
+/// What a state directory is told about the registry record, as the mount
+/// reads and writes it.
+pub struct RecordNotes<'a> {
+    /// A successful read showed the record holding this nonce: if it is one
+    /// the directory noted and has not confirmed, that write landed, and the
+    /// directory confirms it at once (so that no later failure can lose it).
+    pub holds: &'a (dyn Fn(&str) -> Result<(), StoreError> + Sync),
+    /// The write about to be sent carries this nonce, which the directory
+    /// must have on stable storage before this returns. **Every** PUT attempt,
+    /// a retry after a lost race included, has a nonce of its own.
+    pub will_write: &'a (dyn Fn(&str) -> Result<(), StoreError> + Sync),
+}
 
 /// What a mount's state directory does for the registry.
 pub struct MountHooks<'a> {
@@ -91,11 +99,8 @@ pub struct MountHooks<'a> {
     /// node id since): the caller refuses by returning an error, and nothing
     /// is written.
     pub restored: &'a (dyn Fn() -> Result<(), StoreError> + Sync),
-    /// Called with the nonce of the write about to be sent, which the
-    /// directory must have on stable storage before this returns (with the
-    /// older pending ones kept). It returns the nonce the write must carry:
-    /// the one given.
-    pub will_write: WillWrite<'a>,
+    /// The record's reads and writes, as the directory must hear of them.
+    pub notes: RecordNotes<'a>,
 }
 
 /// What a mount brings to [`adopt_mount`]: its state directory's half, and
@@ -306,9 +311,11 @@ pub async fn adopt_mount(
     if p.backend == Backend::Conditional {
         probe_conditional_update(store.as_ref(), node).await?;
     }
-    let candidate = uuid::Uuid::new_v4().to_string();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let current = read_record(store.as_ref(), node).await?;
+        if let Some((r, _)) = &current {
+            (hooks.notes.holds)(&r.nonce)?;
+        }
         let (rec_inc, rec_hwm, expected) = match &current {
             Some((r, v)) => (r.incarnation, r.ino_hwm, Some(v.clone())),
             None => (0, 0, None),
@@ -337,7 +344,10 @@ pub async fn adopt_mount(
             .checked_add(p.ino_reserve)
             .filter(|hi| *hi <= p.ino_space)
             .ok_or(StoreError::InoSpaceExhausted { node })?;
-        let nonce = (hooks.will_write)(&candidate)?;
+        // A nonce for this attempt alone: a retry after a lost race is a new
+        // write, and a landed nonce names one write.
+        let nonce = uuid::Uuid::new_v4().to_string();
+        (hooks.notes.will_write)(&nonce)?;
         let next = MountRecord {
             incarnation,
             ino_hwm: ino_hi,
@@ -371,8 +381,8 @@ pub async fn adopt_mount(
 /// extension, whose reply was lost) is adopted as it is: a range recorded and
 /// not used is harmless.
 ///
-/// `will_write` gets the nonce of the write about to be sent and must have it
-/// on stable storage before it returns (see [`MountHooks::will_write`]).
+/// `notes` hears of every read of the record and of every write about to be
+/// sent, each attempt with a nonce of its own ([`RecordNotes`]).
 ///
 /// # Errors
 /// [`StoreError::MountSuperseded`] when the record's incarnation is not
@@ -388,9 +398,8 @@ pub async fn extend_ino_reserve(
     wanted_hi: u64,
     ino_reserve: u64,
     ino_space: u64,
-    will_write: WillWrite<'_>,
+    notes: &RecordNotes<'_>,
 ) -> Result<(u64, String), StoreError> {
-    let candidate = uuid::Uuid::new_v4().to_string();
     for _ in 0..replicix_objcas::cas::busy_retries().max(1) {
         let Some((rec, version)) = read_record(store.as_ref(), node).await? else {
             return Err(StoreError::MountSuperseded { node });
@@ -398,6 +407,7 @@ pub async fn extend_ino_reserve(
         if rec.incarnation != incarnation || rec.ino_hwm < current_hi {
             return Err(StoreError::MountSuperseded { node });
         }
+        (notes.holds)(&rec.nonce)?;
         if rec.ino_hwm > current_hi && rec.ino_hwm >= wanted_hi {
             return Ok((rec.ino_hwm, rec.nonce));
         }
@@ -407,7 +417,8 @@ pub async fn extend_ino_reserve(
             .map(|hi| hi.max(wanted_hi))
             .filter(|hi| *hi <= ino_space)
             .ok_or(StoreError::InoSpaceExhausted { node })?;
-        let nonce = will_write(&candidate)?;
+        let nonce = uuid::Uuid::new_v4().to_string();
+        (notes.will_write)(&nonce)?;
         let next = MountRecord {
             incarnation,
             ino_hwm: new_hi,
@@ -432,8 +443,9 @@ pub fn blocking_extender(
     ino_reserve: u64,
     ino_space: u64,
     handle: tokio::runtime::Handle,
-) -> impl Fn(u64, u64, WillWrite<'_>) -> Result<(u64, String), StoreError> + Send + Sync + 'static {
-    move |current_hi, wanted_hi, will_write| {
+) -> impl Fn(u64, u64, &RecordNotes<'_>) -> Result<(u64, String), StoreError> + Send + Sync + 'static
+{
+    move |current_hi, wanted_hi, notes| {
         let (store, handle) = (store.clone(), handle.clone());
         std::thread::scope(|scope| {
             scope
@@ -447,7 +459,7 @@ pub fn blocking_extender(
                         wanted_hi,
                         ino_reserve,
                         ino_space,
-                        will_write,
+                        notes,
                     ))
                 })
                 .join()
@@ -506,7 +518,7 @@ mod tests {
             &MountHooks {
                 known,
                 restored: &|| Ok(()),
-                will_write: &|n| Ok(n.to_string()),
+                notes: nothing(),
             },
         )
         .await
@@ -531,10 +543,30 @@ mod tests {
             wanted_hi,
             ino_reserve,
             ino_space,
-            &|n| Ok(n.to_string()),
+            &nothing(),
         )
         .await
         .map(|(hi, _)| hi)
+    }
+
+    /// Notes that record nothing.
+    fn nothing() -> RecordNotes<'static> {
+        RecordNotes {
+            holds: &|_| Ok(()),
+            will_write: &|_| Ok(()),
+        }
+    }
+
+    /// What the state directory does when a nonce is confirmed: it becomes
+    /// the confirmed one and it and the older pending ones go; the ones noted
+    /// after it stay.
+    fn confirm(n: &mut LocalNonces, nonce: &str) -> bool {
+        let Some(i) = n.pending.iter().position(|p| p == nonce) else {
+            return false;
+        };
+        n.confirmed = Some(nonce.to_string());
+        n.pending.drain(..=i);
+        true
     }
 
     fn mem() -> Arc<dyn ObjectStore> {
@@ -617,7 +649,7 @@ mod tests {
             b.ino_hi + 1,
             RESERVE,
             SPACE,
-            &|n| Ok(n.to_string()),
+            &nothing(),
         )
         .await
         .unwrap()
@@ -648,7 +680,7 @@ mod tests {
                 0,
                 RESERVE,
                 SPACE,
-                &|n| Ok(n.to_string()),
+                &nothing(),
             )
             .await
             .unwrap()
@@ -689,6 +721,105 @@ mod tests {
             "E2 did not land and must not be adopted: {e2:?}"
         );
         assert_eq!(record(&store).await.ino_hwm, e1, "the record is E1's");
+    }
+
+    /// SHOULD (every PUT notes a fresh nonce): Ea reads the record and notes
+    /// its write; Eb extends in the gap and lands; Ea's PUT is refused (412)
+    /// and it reads again and writes again. That second PUT is a write of its
+    /// own, with a nonce of its own, and the record ends with the nonce Ea
+    /// returned. Red with the nonce generated once per call: the same nonce
+    /// went into both PUTs, and a confirmation of Eb's dropped it.
+    #[tokio::test]
+    async fn a_put_retried_after_a_lost_race_notes_a_fresh_nonce() {
+        let store = mem();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let noted = std::sync::Mutex::new(Vec::<String>::new());
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let eb_nonce = std::sync::Mutex::new(String::new());
+        let ea = super::extend_ino_reserve(
+            store.clone(),
+            1,
+            Backend::Conditional,
+            a.incarnation,
+            a.ino_hi,
+            a.ino_hi + 2 * RESERVE,
+            RESERVE,
+            SPACE,
+            &RecordNotes {
+                holds: &|_| Ok(()),
+                will_write: &|n| {
+                    noted.lock().unwrap().push(n.to_string());
+                    if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        // Eb gets in between Ea's read and Ea's PUT.
+                        let (_, nonce) = futures::executor::block_on(super::extend_ino_reserve(
+                            store.clone(),
+                            1,
+                            Backend::Conditional,
+                            a.incarnation,
+                            a.ino_hi,
+                            a.ino_hi + 1,
+                            RESERVE,
+                            SPACE,
+                            &nothing(),
+                        ))
+                        .unwrap();
+                        *eb_nonce.lock().unwrap() = nonce;
+                    }
+                    Ok(())
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let noted = noted.into_inner().unwrap();
+        assert_eq!(noted.len(), 2, "Ea wrote twice: {noted:?}");
+        assert_ne!(noted[0], noted[1], "a nonce of its own for each PUT");
+        assert_ne!(noted[1], eb_nonce.into_inner().unwrap());
+        assert_eq!(ea.1, noted[1]);
+        assert_eq!(record(&store).await.nonce, noted[1]);
+    }
+
+    /// The same for a mount: when another adopter lands between this one's
+    /// read and its PUT, the PUT is refused and the retry is a write of its
+    /// own, with a nonce of its own.
+    #[tokio::test]
+    async fn a_mount_retried_after_a_lost_race_notes_a_fresh_nonce() {
+        let store = mem();
+        adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        let noted = std::sync::Mutex::new(Vec::<String>::new());
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let grant = super::adopt_mount(
+            store.clone(),
+            1,
+            &params(0, 1),
+            &MountHooks {
+                known: LocalNonces::default(),
+                restored: &|| Ok(()),
+                notes: RecordNotes {
+                    holds: &|_| Ok(()),
+                    will_write: &|n| {
+                        noted.lock().unwrap().push(n.to_string());
+                        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            // A rival adopter lands in the gap.
+                            futures::executor::block_on(adopt_mount(
+                                store.clone(),
+                                1,
+                                &params(0, 1),
+                            ))
+                            .unwrap();
+                        }
+                        Ok(())
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let noted = noted.into_inner().unwrap();
+        assert_eq!(noted.len(), 2, "{noted:?}");
+        assert_ne!(noted[0], noted[1], "a nonce of its own for each PUT");
+        assert_eq!(grant.nonce, noted[1]);
+        assert_eq!(record(&store).await.nonce, noted[1]);
     }
 
     /// A request larger than the usual range is met whole.
@@ -880,17 +1011,26 @@ mod tests {
                             Ok(())
                         }
                     },
-                    // As the state directory does: a set of pending nonces.
-                    will_write: &|n| {
-                        self.nonces.lock().unwrap().pending.push(n.to_string());
-                        Ok(n.to_string())
+                    // As the state directory does: a set of pending nonces,
+                    // confirmed through the one a read or a grant shows.
+                    notes: RecordNotes {
+                        holds: &|n| {
+                            confirm(&mut self.nonces.lock().unwrap(), n);
+                            Ok(())
+                        },
+                        will_write: &|n| {
+                            self.nonces.lock().unwrap().pending.push(n.to_string());
+                            Ok(())
+                        },
                     },
                 },
             )
             .await?;
             let mut n = self.nonces.lock().unwrap();
-            n.confirmed = Some(grant.nonce.clone());
-            n.pending.clear();
+            assert!(
+                confirm(&mut n, &grant.nonce),
+                "the grant's nonce was noted and is still pending"
+            );
             Ok(grant)
         }
     }
@@ -1052,12 +1192,15 @@ mod tests {
             &MountHooks {
                 known: LocalNonces::default(),
                 restored: &|| Ok(()),
-                will_write: &|n| {
-                    let held = read_record(store.as_ref(), 1);
-                    seen.lock()
-                        .unwrap()
-                        .push((n.to_string(), futures::executor::block_on(held)));
-                    Ok(n.to_string())
+                notes: RecordNotes {
+                    holds: &|_| Ok(()),
+                    will_write: &|n| {
+                        let held = read_record(store.as_ref(), 1);
+                        seen.lock()
+                            .unwrap()
+                            .push((n.to_string(), futures::executor::block_on(held)));
+                        Ok(())
+                    },
                 },
             },
         )
@@ -1088,9 +1231,12 @@ mod tests {
             0,
             RESERVE,
             SPACE,
-            &|n| {
-                noted.lock().unwrap().push(n.to_string());
-                Ok(n.to_string())
+            &RecordNotes {
+                holds: &|_| Ok(()),
+                will_write: &|n| {
+                    noted.lock().unwrap().push(n.to_string());
+                    Ok(())
+                },
             },
         )
         .await

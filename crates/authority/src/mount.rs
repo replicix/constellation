@@ -18,7 +18,7 @@
 
 use constellation_meta::{Meta, INC_LIMIT, INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 use constellation_store_s3::mount::{
-    adopt_mount, Backend, LocalNonces, MountGrant, MountHooks, MountParams,
+    adopt_mount, Backend, LocalNonces, MountGrant, MountHooks, MountParams, RecordNotes,
 };
 use constellation_store_s3::StoreError;
 use object_store::ObjectStore;
@@ -120,7 +120,11 @@ pub async fn adopt_in_registry(
             .map_err(|e| StoreError::LocalState(format!("forgetting the old nonces: {e}")))?;
         Ok(())
     };
-    let will_write = |nonce: &str| -> Result<String, StoreError> {
+    let holds = |nonce: &str| -> Result<(), StoreError> {
+        meta.note_mount_holds(nonce)
+            .map_err(|e| StoreError::LocalState(format!("noting the registry's nonce: {e}")))
+    };
+    let will_write = |nonce: &str| -> Result<(), StoreError> {
         meta.note_mount_write(nonce)
             .map_err(|e| StoreError::LocalState(format!("noting the registry write: {e}")))
     };
@@ -131,7 +135,10 @@ pub async fn adopt_in_registry(
         &MountHooks {
             known: LocalNonces { confirmed, pending },
             restored: &restored,
-            will_write: &will_write,
+            notes: RecordNotes {
+                holds: &holds,
+                will_write: &will_write,
+            },
         },
     )
     .await?;
@@ -246,6 +253,10 @@ mod tests {
         // adopts: the nonce is pending, the grant never reached the directory.
         let params = mount_params(&m, Backend::Conditional).unwrap();
         let (confirmed, pending) = m.mount_nonces().unwrap();
+        let holds = |n: &str| {
+            m.note_mount_holds(n)
+                .map_err(|e| StoreError::LocalState(e.to_string()))
+        };
         let will_write = |n: &str| {
             m.note_mount_write(n)
                 .map_err(|e| StoreError::LocalState(e.to_string()))
@@ -257,7 +268,10 @@ mod tests {
             &MountHooks {
                 known: LocalNonces { confirmed, pending },
                 restored: &|| Ok(()),
-                will_write: &will_write,
+                notes: RecordNotes {
+                    holds: &holds,
+                    will_write: &will_write,
+                },
             },
         )
         .await
@@ -267,14 +281,12 @@ mod tests {
         assert!(!g.state_behind, "its own crash is not a restore");
     }
 
-    /// Script a GET fault on every read of the record after the first: the
-    /// first read of a mount is the record it starts from, and the ones after
-    /// it are the PUT's own checks and the read-back.
+    /// Script a GET fault on every read of the record after the first (the
+    /// first read of a mount is the record it starts from; the ones after it
+    /// are the PUT's own checks and the read-back), however many there are.
     fn fail_reads_after_the_first(faulty: &constellation_store_s3::faulty::FaultyStore) {
         use constellation_store_s3::faulty::{Calls, Fault, OpKind};
-        for k in 2..=40 {
-            faulty.script(OpKind::Get, "mounts/0", Calls::Nth(k), Fault::Timeout);
-        }
+        faulty.script(OpKind::Get, "mounts/0", Calls::From(2), Fault::Timeout);
     }
 
     /// MUST (S3 brownout, no crash): a mount whose write landed behind a lost
@@ -314,6 +326,44 @@ mod tests {
             .expect("a current directory with work is not refused");
         assert!(!g.state_behind, "its own record, not a restore's");
         assert_eq!(m.local_incarnation().unwrap(), g.incarnation);
+    }
+
+    /// MUST (a long brownout, more attempts than the pending set keeps): one
+    /// write lands behind a lost reply and an unreadable record, then the PUT
+    /// is refused for more than 1024 attempts. The first attempt that reads
+    /// the record sees the landed write and confirms it, so no eviction can
+    /// lose it: the store recovers and the current directory, with its queued
+    /// work, is not refused. Red when a read does not confirm a pending nonce
+    /// the record holds: the landed nonce was evicted by the 1025th.
+    #[tokio::test]
+    async fn a_long_brownout_after_a_landed_write_never_refuses_the_current_directory() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let m = meta(1);
+        mount(&store, &m).await.unwrap();
+        m.create(ROOT, "queued", 0o644, 0, 0).unwrap();
+        faulty.script(
+            OpKind::Put,
+            "mounts/0",
+            Calls::Nth(1),
+            Fault::AppliedThenTimeout,
+        );
+        fail_reads_after_the_first(&faulty);
+        assert!(
+            mount(&store, &m).await.is_err(),
+            "the landed write's mount fails"
+        );
+        faulty.clear();
+        faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Status(503));
+        for _ in 0..1100 {
+            assert!(mount(&store, &m).await.is_err());
+        }
+        faulty.clear();
+        let g = mount(&store, &m)
+            .await
+            .expect("a current directory with work is not refused");
+        assert!(!g.state_behind, "the record is its own");
     }
 
     /// MUST (a backup in the pending window): a backup taken while a write

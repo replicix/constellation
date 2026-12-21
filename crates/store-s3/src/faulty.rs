@@ -52,6 +52,8 @@ pub enum Calls {
     First(usize),
     /// Every matching call.
     Every,
+    /// The n-th matching call and every one after it.
+    From(usize),
 }
 
 impl Calls {
@@ -60,6 +62,7 @@ impl Calls {
             Calls::Nth(k) => n == k,
             Calls::First(k) => n <= k,
             Calls::Every => true,
+            Calls::From(k) => n >= k,
         }
     }
 }

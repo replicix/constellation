@@ -216,6 +216,10 @@ pub(crate) const KV_INO_RESERVED_HI: &str = "ino_reserved_hi";
 /// died between the registry's write and its own.
 pub(crate) const KV_MOUNT_NONCE: &str = "mount_nonce";
 pub(crate) const KV_MOUNT_PENDING: &str = "mount_nonce_pending";
+/// The last few confirmed nonces, oldest first (the latest is `KV_MOUNT_NONCE`):
+/// a write confirmed by a read may be confirmed again by its own writer after
+/// a later write was.
+pub(crate) const KV_MOUNT_RECENT: &str = "mount_nonce_recent";
 /// The node id a re-enrollment replaced, until the registry's tombstone for
 /// it is confirmed ([`Meta::pending_retirement`]).
 pub(crate) const KV_RETIRE_AFTER_REENROLL: &str = "retire_after_reenroll";
@@ -3211,7 +3215,8 @@ mod tests {
     #[test]
     fn adopt_mount_survives_a_simulated_restart_and_never_repeats() {
         fn adopt(m: &Meta, inc: u32, lo: u64, hi: u64) -> Result<(), MetaError> {
-            let nonce = m.note_mount_write(&format!("test-{inc}-{lo}"))?;
+            let nonce = format!("test-{inc}-{lo}");
+            m.note_mount_write(&nonce)?;
             m.adopt_mount(inc, lo, hi, &nonce)
         }
         let dir = tempfile::Builder::new()

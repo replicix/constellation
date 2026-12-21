@@ -111,10 +111,16 @@ fn install_extender(
         handle.clone(),
     );
     meta.set_ino_extender(Arc::new(
-        move |hi: u64, wanted: u64, note_write: constellation_meta::NoteWrite<'_>| {
-            extender(hi, wanted, &|nonce: &str| {
-                note_write(nonce).map_err(|e| StoreError::LocalState(e.to_string()))
-            })
+        move |hi: u64, wanted: u64, note: constellation_meta::NoteWrite<'_>| {
+            let to_err = |e: constellation_meta::MetaError| StoreError::LocalState(e.to_string());
+            extender(
+                hi,
+                wanted,
+                &constellation_store_s3::mount::RecordNotes {
+                    holds: &|nonce: &str| (note.holds)(nonce).map_err(to_err),
+                    will_write: &|nonce: &str| (note.will_write)(nonce).map_err(to_err),
+                },
+            )
             .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
         },
     ));
@@ -194,6 +200,10 @@ mod tests {
                 local_incarnation: incarnation - 1,
                 ..mount_params(&meta, Backend::Conditional).unwrap()
             };
+            let holds = |n: &str| {
+                meta.note_mount_holds(n)
+                    .map_err(|e| StoreError::LocalState(e.to_string()))
+            };
             let will_write = |n: &str| {
                 meta.note_mount_write(n)
                     .map_err(|e| StoreError::LocalState(e.to_string()))
@@ -205,7 +215,10 @@ mod tests {
                 &MountHooks {
                     known: LocalNonces::default(),
                     restored: &|| Ok(()),
-                    will_write: &will_write,
+                    notes: constellation_store_s3::mount::RecordNotes {
+                        holds: &holds,
+                        will_write: &will_write,
+                    },
                 },
             )
             .await

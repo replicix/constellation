@@ -819,7 +819,10 @@ pub fn adopt_mount_in_registry(
     ))?;
     let incarnation = grant.incarnation;
     meta.set_ino_extender(std::sync::Arc::new(
-        move |hi: u64, wanted: u64, note_write: constellation_meta::NoteWrite<'_>| {
+        move |hi: u64, wanted: u64, note: constellation_meta::NoteWrite<'_>| {
+            let to_err = |e: constellation_meta::MetaError| {
+                constellation_store_s3::StoreError::LocalState(e.to_string())
+            };
             futures::executor::block_on(extend_ino_reserve(
                 raw.clone(),
                 id,
@@ -829,9 +832,9 @@ pub fn adopt_mount_in_registry(
                 wanted,
                 INO_RESERVE,
                 space,
-                &|nonce: &str| {
-                    note_write(nonce)
-                        .map_err(|e| constellation_store_s3::StoreError::LocalState(e.to_string()))
+                &constellation_store_s3::mount::RecordNotes {
+                    holds: &|nonce: &str| (note.holds)(nonce).map_err(to_err),
+                    will_write: &|nonce: &str| (note.will_write)(nonce).map_err(to_err),
                 },
             ))
             .map_err(|e| constellation_meta::MetaError::InoExtension(e.to_string()))
