@@ -1558,6 +1558,20 @@ impl Meta {
         Self::init(db, None, dir)
     }
 
+    /// Tests only: [`Self::open`] over a copy of a state directory that is
+    /// the store's own, deleted when it drops (as [`Self::open_in_memory`]'s
+    /// is). `dir` must be a fresh directory no one else uses.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn open_owned_copy_for_tests(dir: PathBuf) -> Result<Self, MetaError> {
+        let db = SingleWriterTxDatabase::builder(&dir)
+            .cache_size(cache_bytes())
+            .worker_threads(worker_threads())
+            .max_journaling_size(MAX_JOURNALING_SIZE)
+            .temporary(true)
+            .open()?;
+        Self::init(db, None, dir)
+    }
+
     fn init(
         db: SingleWriterTxDatabase,
         path: Option<PathBuf>,

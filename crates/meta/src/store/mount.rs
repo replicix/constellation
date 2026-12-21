@@ -482,8 +482,13 @@ impl Meta {
             .prefix("constellation-meta-fork-")
             .tempdir()?
             .keep();
-        copy_dir(&self.dir, &dst)?;
-        Meta::open(&dst)
+        if let Err(e) = copy_dir(&self.dir, &dst) {
+            std::fs::remove_dir_all(&dst).ok();
+            return Err(e);
+        }
+        // The copy owns its directory: it goes with the store, so a seed
+        // that forks leaves nothing behind in the temp dir.
+        Meta::open_owned_copy_for_tests(dst)
     }
 }
 
@@ -566,6 +571,24 @@ mod tests {
             *held = nonce.clone();
             Ok((new_hi, nonce))
         })
+    }
+
+    /// A forked store's directory goes with it: a sim seed that snapshots a
+    /// state directory leaves nothing in the temp dir (Q-RESTORE-TMP-BLOAT:
+    /// each fork left its copy behind, filling the tmpfs in a long sweep).
+    #[test]
+    fn a_forked_store_removes_its_directory_when_dropped() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        adopt(&m, 1, 1024, 1024 + RESERVE).unwrap();
+        let copy = m.fork_for_tests().unwrap();
+        let dir = copy.dir.clone();
+        assert!(
+            dir.read_dir().unwrap().count() > 0,
+            "premise: the copy holds files"
+        );
+        drop(copy);
+        assert!(!dir.exists(), "the dropped fork left {}", dir.display());
     }
 
     fn cursors(m: &Meta) -> usize {
