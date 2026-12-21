@@ -1951,10 +1951,11 @@ impl Meta {
             // forwarded the op and installed the delegate's acceptance,
             // which `repair drop-held` on the delegate then let go) is
             // stranded by rid in the same transaction.
+            let refused = self.completed_outcome(*r)?.is_some();
             let _d = journal::PendingDelegate::set(gen, Some(idx), deps);
             self.journal_refusal_over_shadow(*r, *code)?;
             self.note_log_idx(gen, idx)?;
-            return Ok(true);
+            return Ok(!refused);
         }
         if let Some(rid) = rid {
             if self.completed_position(rid)?.is_some() {
@@ -6991,6 +6992,29 @@ mod verbatim_append_tests {
             "a skipped refusal left the log's index behind"
         );
         assert_eq!(journal(&meta).len(), 1, "the row was journaled twice");
+    }
+
+    /// The same for a rid refused here already (plan 46 W8: the root's drain
+    /// refused it, then the ex-holder's stream brings its own refusal): no
+    /// second row, the first code stands. Fail-before: a refused rid has no
+    /// `completed_position`, so the row was journaled and its apply replaced
+    /// the code.
+    #[test]
+    fn a_refusal_appended_twice_keeps_the_first_code() {
+        use constellation_types::Code;
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        meta.journal_refusal(rid(1), Code::ReadOnly, None).unwrap();
+        let second = vec![LogRecord::Refused {
+            rid: rid(1),
+            code: Code::Canceled,
+        }];
+        assert!(!meta
+            .apply_delegate_tx(&second, Some(rid(1)), 9, 1, Default::default())
+            .unwrap());
+        assert_eq!(meta.refused_code(rid(1)).unwrap(), Some(Code::ReadOnly));
+        assert_eq!(meta.log_stream_idx(9).unwrap(), 1);
+        assert_eq!(journal(&meta).len(), 1, "a second refusal was journaled");
     }
 
     /// B5 (`long-delegated-late-answers` seed 876): a root that sealed its own

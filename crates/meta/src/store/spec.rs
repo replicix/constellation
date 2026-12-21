@@ -8920,7 +8920,12 @@ impl Meta {
         if stranded.shadows > 0 {
             drop_queued_of_rids_tx(&mut tx, self, &HashSet::from([rid]))?;
         }
-        self.journal_refusal_tx(&mut tx, rid, code)?;
+        // One outcome per rid in the log: a rid refused already (this
+        // root's drain, beside the ex-holder's stream) keeps its row and
+        // code; only the shadow goes.
+        if super::inbox::completed_outcome_tx(&tx, self, rid)?.is_none() {
+            self.journal_refusal_tx(&mut tx, rid, code)?;
+        }
         if stranded.any() {
             let from = journal_from(&tx, self)?;
             compact_tx(&mut tx, self, from)?;

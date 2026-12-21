@@ -986,6 +986,11 @@ written under it. So the check also happens where the write is recorded
     over on its clock: a cut as of an earlier time settles no barrier.
     So a delegate's renewal waits for a tagged commit only after that
     commit outlasted its window, not for every one in flight.
+    The one exception is a delegate's rowless release (a stream that
+    cannot take a release row): its cut ends the stream and the release
+    hands the grants back, so no later cut waits for anything, and it
+    waits for every pinned write, window open or not, as the writer lock
+    orders a release row behind them.
   - A sequencer whose table holds the grant live (the minter, or the
     delegate a grant moved to) judges it exactly: it accepts the token
     whatever its `until` says, since nothing conflicting can be granted

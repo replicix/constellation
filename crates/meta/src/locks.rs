@@ -3753,6 +3753,11 @@ impl LockTables {
         self.pinned.fetch_sub(tag.0.len(), Ordering::SeqCst);
     }
 
+    /// Whether any tagged write holds a pin here. One atomic load.
+    fn has_pins(&self) -> bool {
+        self.pinned.load(Ordering::SeqCst) != 0
+    }
+
     /// F1: a tagged write is in its transaction here under a grant whose
     /// next holder may be granted already: one this table ended (released,
     /// outwaited) or whose record here has run out, or — a grant this
@@ -3772,7 +3777,7 @@ impl LockTables {
     /// that one. One atomic load while no tagged write is in a
     /// transaction.
     pub fn unsettled_writes(&self) -> bool {
-        if self.pinned.load(Ordering::SeqCst) == 0 {
+        if !self.has_pins() {
             return false;
         }
         let g = self.lock();
@@ -7360,19 +7365,23 @@ impl crate::Meta {
     }
 
     pub fn settle_tagged_writes(&self) -> bool {
-        self.settle_if(self.locks.settles())
+        self.settle_if(self.locks.settles() && self.locks.unsettled_writes())
     }
 
-    /// [`Self::settle_tagged_writes`] for a delegate's release cut. The
+    /// [`Self::settle_tagged_writes`] for a delegate's release cut, which
+    /// also waits for a tagged write whose window is still open: the cut ends
+    /// the stream, so no later barrier on it waits for that write, while the
+    /// release hands its grant back. A release by a row is ordered behind the
+    /// write by the writer lock; this orders the rowless one the same way. The
     /// simulation's settle-off controls (`LockTables::set_settle_for_tests`)
     /// do not switch it off; only its own knob does
     /// ([`LockTables::set_settle_at_release_for_tests`]).
     pub fn settle_tagged_writes_at_release(&self) -> bool {
-        self.settle_if(self.locks.settles_at_release())
+        self.settle_if(self.locks.settles_at_release() && self.locks.has_pins())
     }
 
-    fn settle_if(&self, enabled: bool) -> bool {
-        if !enabled || !self.locks.unsettled_writes() {
+    fn settle_if(&self, needed: bool) -> bool {
+        if !needed {
             return false;
         }
         drop(self.db.write_tx());
