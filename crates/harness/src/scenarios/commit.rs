@@ -610,12 +610,7 @@ fn topology_wan(n: usize) -> Result<Rows> {
         // ops and b's forwards wait for the archive, one ship each (a nudged
         // round: one S3 PUT, not the sync interval).
         eventually("a has no backup", Duration::from_secs(60), || {
-            let a = ack_of(a)?;
-            ensure!(
-                a["policy"] == "local" && a["backups"].as_array().is_none_or(|v| v.is_empty()),
-                "5-wan: a has a backup: {a}"
-            );
-            Ok(())
+            assert_no_backup(a, "before the phases")
         })?;
         let lease = lease_of(a)?;
         ensure!(
@@ -627,8 +622,12 @@ fn topology_wan(n: usize) -> Result<Rows> {
             ensure!(b.mnt.join("t5").is_dir());
             Ok(())
         })?;
+        // Checked after every phase, not only before them: a backup chosen
+        // while the ops ran would make the numbers that of another topology.
         measure_ops(&mut rows, "root", &a.mnt.join("t5/own"), n)?;
+        assert_no_backup(a, "after the root's ops")?;
         measure_ops(&mut rows, "forward", &b.mnt.join("t5/fwd"), n)?;
+        assert_no_backup(a, "after the forwarded ops")?;
         measure_flock(
             &mut rows,
             "forward",
@@ -636,10 +635,22 @@ fn topology_wan(n: usize) -> Result<Rows> {
             &b.mnt.join("t5/lk"),
             n,
         )?;
+        assert_no_backup(a, "after the flocks")?;
         Ok(rows)
     })();
     unmount_all(&mut clients);
     result
+}
+
+/// Topology 5's claim: the root answers under policy `local` with no backup.
+fn assert_no_backup(c: &Client, when: &str) -> Result<()> {
+    let a = ack_of(c)?;
+    ensure!(
+        a["policy"] == "local" && a["backups"].as_array().is_some_and(|v| v.is_empty()),
+        "5-wan: {} has a backup {when}: {a}",
+        c.name
+    );
+    Ok(())
 }
 
 /// Whether `c` holds a live grant on `path` (its table lists it and its own
