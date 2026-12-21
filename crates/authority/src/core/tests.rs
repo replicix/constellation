@@ -28212,13 +28212,35 @@ mod locks {
     /// with the generation's end).
     #[test]
     fn a_rowless_release_cuts_after_a_pinned_write_once_its_window_is_over() {
+        rowless_release_over_a_pinned_write(true, false);
+    }
+
+    /// The same with the window still open (plan 46 W7(3)): a row release is
+    /// ordered behind the write by the writer lock whatever the window says,
+    /// and a rowless one must be too. The write passed its check, so a cut
+    /// read before it commits lacks it although the grant's record is handed
+    /// back (and can be released or outwaited at the root, with no barrier on
+    /// a stream that has ended). Fails on the parent: the cut is one short.
+    #[test]
+    fn a_rowless_release_cuts_after_a_pinned_write_inside_its_window() {
+        rowless_release_over_a_pinned_write(false, false);
+    }
+
+    /// The same under a grant live in this delegate's own table until the
+    /// release hands it back. Fails on the parent.
+    #[test]
+    fn a_rowless_release_cuts_after_a_pinned_write_under_its_own_tables_grant() {
+        rowless_release_over_a_pinned_write(false, true);
+    }
+
+    fn rowless_release_over_a_pinned_write(past_window: bool, own_table: bool) {
         use std::sync::atomic::{AtomicI64, Ordering};
         use std::sync::{mpsc, Arc, Mutex};
         let mut h = Harness::new(3);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
         h.core.lease.cached_holder = Some(1);
-        let (dir, _f) = delegated_file(&h.meta);
+        let (dir, f) = delegated_file(&h.meta);
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         assert!(h.core.dl.mine.contains_key(&7), "not installed");
@@ -28230,8 +28252,16 @@ mod locks {
                 .set_clock(Arc::new(move || Now::same(c.load(Ordering::SeqCst))));
         }
         let before = crate::replica::Replica::delegate_idx(&h.meta, 7);
-        // The root's grant: not in this delegate's table.
-        let tag = token(GrantId { node: 1, seq: 77 }, h.now.0 + 1_000);
+        // The root's grant: in this delegate's table only for `own_table`
+        // (handed to the stream, live until the release hands it back).
+        let grant = if own_table {
+            h.meta
+                .locks()
+                .grant(3, 2, f, X, h.clk().wait.plus(1_000), 7)
+        } else {
+            GrantId { node: 1, seq: 77 }
+        };
+        let tag = token(grant, h.now.0 + 1_000);
         let op = MutateOp::Create {
             parent: dir,
             name: "turn".into(),
@@ -28282,11 +28312,12 @@ mod locks {
                     }
                 })));
             }
-            // Past the grant's window, the stream stopped (no release row):
-            // the root's recall.
-            h.now = h.now.plus(1_500);
-            clock.store(h.now.0, Ordering::SeqCst);
-            assert!(meta.locks().unsettled_writes());
+            // The stream stopped (no release row): the root's recall.
+            if past_window {
+                h.now = h.now.plus(1_500);
+                clock.store(h.now.0, Ordering::SeqCst);
+            }
+            assert_eq!(meta.locks().unsettled_writes(), past_window);
             h.core.dl.mine.get_mut(&7).expect("installed").stopped = true;
             let out = h.core.handle(
                 h.clk(),
@@ -28320,6 +28351,13 @@ mod locks {
             "the rowless release's cut lacks the pinned write: {note:?}"
         );
         assert_eq!(h.meta.locks().stats().settle_waits, 1);
+        // The record moved with the note: this table no longer has it, so
+        // only the root's holds it.
+        if own_table {
+            let ids: Vec<GrantId> = note.locks.grants.iter().map(|g| g.id).collect();
+            assert_eq!(ids, [grant], "{note:?}");
+            assert!(h.meta.locks().get(grant).is_none());
+        }
     }
 
     /// F1: this node's own grant is outwaited here (its core stalled past
@@ -102261,6 +102299,60 @@ mod route_fence_root {
 
     fn inbox_deletes_of(out: &[Action]) -> Vec<(u64, u64, u64)> {
         super::inbox_deletes(out)
+    }
+
+    /// Plan 46 W8 (WP6.1 review S-a): the ex-holder of the lease, designee of
+    /// a non-stealable generation, decided `ABANDONED` for an inbox rid in
+    /// its stream, and lost the lease before the batch position was
+    /// acknowledged; the successor drains the batch copy. In either order of
+    /// the drain and the stream's row the log gets one outcome for the rid,
+    /// the op runs nowhere, and the stream's cursor passes the row.
+    #[test]
+    fn a_successor_and_the_ex_holders_stream_log_one_outcome_for_an_inbox_rid() {
+        use constellation_meta::DelegateTx;
+        for drain_first in [true, false] {
+            let (mut h, d1, gen) = sticky_root();
+            let op = create_in(&h, d1, "sa");
+            let rid = rid_of(2, 1);
+            let row = DelegateTx {
+                idx: 1,
+                rid: Some(rid),
+                records: vec![LogRecord::Refused {
+                    rid,
+                    code: crate::ABANDONED_CODE,
+                }],
+                deps: Position::ZERO,
+            };
+            let batch = batch_of(&op, 1, 0, false);
+            if drain_first {
+                drain_poll(&mut h, batch);
+                super::deliver_stream(&mut h, 3, gen, vec![row], None);
+            } else {
+                super::deliver_stream(&mut h, 3, gen, vec![row], None);
+                drain_poll(&mut h, batch);
+            }
+            let codes: Vec<Code> = Replica::journal_txs_from(&h.meta, 0, usize::MAX)
+                .into_iter()
+                .flat_map(|tx| tx.records)
+                .filter_map(|r| match r {
+                    LogRecord::Refused { rid: r, code } if r == rid => Some(code),
+                    _ => None,
+                })
+                .collect();
+            let want = if drain_first {
+                Code::ReadOnly
+            } else {
+                crate::ABANDONED_CODE
+            };
+            assert_eq!(codes, [want], "drain_first {drain_first}");
+            assert!(h.meta.child_ino(d1, "sa").unwrap().is_none(), "the op ran");
+            assert_eq!(h.core.dl.gens[&gen].cursor, 1, "drain_first {drain_first}");
+            assert_eq!(
+                h.core.stats.inbox_deduped_ops,
+                u64::from(!drain_first),
+                "drain_first {drain_first}"
+            );
+        }
     }
 }
 
