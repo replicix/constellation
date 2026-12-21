@@ -134,6 +134,10 @@ mod primaries_tests;
 #[cfg(test)]
 mod prune_tests;
 mod reads;
+#[cfg(test)]
+mod recent_prune_perf_tests;
+#[cfg(test)]
+mod recent_prune_tests;
 pub mod remote;
 mod scratch;
 pub(crate) mod snapshot;
@@ -328,6 +332,164 @@ pub(crate) type RecentOutcomes = std::collections::HashMap<
     (u64, u32),
     std::collections::BTreeMap<u64, (i64, Vec<crate::record::LogRecord>)>,
 >;
+/// Which own journal positions `completed` rows were written at, for the
+/// rids `recent` holds: what lets [`Meta::prune_recent_shipped`] visit only
+/// the entries a ship has just covered instead of every entry.
+///
+/// It is a set of *candidates*, never a verdict: the prune re-reads each
+/// candidate's row and applies the old rule, so a stale candidate (a
+/// rolled-back write, a row the log has since overwritten with position 0,
+/// refused or removed) drops nothing. What it must not do is lose a
+/// candidate whose row still stands:
+/// - A position is noted only for a rid in `recent` (`live`, kept equal to
+///   `recent`'s keys by `remember_outcome`'s insert and every removal), so
+///   the index is bounded by `recent`.
+/// - A row written (`journal::append_tx`, `journal::append_completion_tx`,
+///   before commit) while the rid is live is noted by the writer. One
+///   written before is read by `remember_outcome` after it inserted.
+/// - A candidate is taken only at or below the `upto` of a ship, and a ship
+///   covers committed rows only: a write in flight has a journal seq above
+///   every committed one, so a candidate taken is a committed write or a
+///   rolled-back one.
+/// - A row `remember_outcome` could not read is a `suspect`, read again by
+///   every prune, which fails while it stays unreadable (as the walk did).
+#[derive(Debug, Default)]
+pub(crate) struct RecentPositions {
+    inner: std::sync::Mutex<PositionIndex>,
+}
+
+#[derive(Debug, Default)]
+struct PositionIndex {
+    live: std::collections::HashSet<crate::rid::Rid>,
+    by_pos: std::collections::BTreeSet<(u64, crate::rid::Rid)>,
+    by_rid: std::collections::BTreeSet<(crate::rid::Rid, u64)>,
+    suspect: std::collections::BTreeSet<crate::rid::Rid>,
+}
+
+impl RecentPositions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PositionIndex> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `rid` entered `recent`, its row read as `row`: `Ok(Some(p))` an
+    /// executed row at `p`, `Ok(None)` none to drop on, `Err` unreadable.
+    /// Called under `recent`'s lock, right after the insert.
+    pub(crate) fn admit(&self, rid: crate::rid::Rid, row: Result<Option<u64>, ()>) {
+        let mut ix = self.lock();
+        ix.live.insert(rid);
+        match row {
+            Ok(Some(position)) if position != 0 => {
+                ix.by_pos.insert((position, rid));
+                ix.by_rid.insert((rid, position));
+            }
+            Ok(_) => {}
+            Err(()) => {
+                ix.suspect.insert(rid);
+            }
+        }
+    }
+
+    /// `rid`'s completed row is (or may be) an executed one at `position`.
+    /// Position 0 is the log's row, which the prune never drops on.
+    pub(crate) fn note(&self, rid: crate::rid::Rid, position: u64) {
+        if position == 0 {
+            return;
+        }
+        let mut ix = self.lock();
+        if ix.live.contains(&rid) {
+            ix.by_pos.insert((position, rid));
+            ix.by_rid.insert((rid, position));
+        }
+    }
+
+    pub(crate) fn is_live(&self, rid: crate::rid::Rid) -> bool {
+        self.lock().live.contains(&rid)
+    }
+
+    /// Every candidate at or below `upto`, removed.
+    pub(crate) fn take_through(&self, upto: u64) -> Vec<(u64, crate::rid::Rid)> {
+        let mut ix = self.lock();
+        let keep = match upto.checked_add(1) {
+            Some(first_kept) => ix.by_pos.split_off(&(
+                first_kept,
+                crate::rid::Rid {
+                    node: 0,
+                    incarnation: 0,
+                    seq: 0,
+                },
+            )),
+            None => std::collections::BTreeSet::new(),
+        };
+        let taken = std::mem::replace(&mut ix.by_pos, keep);
+        for (position, rid) in &taken {
+            ix.by_rid.remove(&(*rid, *position));
+        }
+        taken.into_iter().collect()
+    }
+
+    /// The rids whose row did not read when they were remembered, removed.
+    pub(crate) fn take_suspects(&self) -> Vec<crate::rid::Rid> {
+        std::mem::take(&mut self.lock().suspect)
+            .into_iter()
+            .collect()
+    }
+
+    /// Suspects a failed prune did not clear.
+    pub(crate) fn restore_suspects(&self, left: &[crate::rid::Rid]) {
+        let mut ix = self.lock();
+        for rid in left {
+            if ix.live.contains(rid) {
+                ix.suspect.insert(*rid);
+            }
+        }
+    }
+
+    /// Candidates a failed prune did not get to.
+    pub(crate) fn restore(&self, left: &[(u64, crate::rid::Rid)]) {
+        for (position, rid) in left {
+            self.note(*rid, *position);
+        }
+    }
+
+    /// `rid` left `recent`: its candidates go with it.
+    pub(crate) fn forget(&self, rid: crate::rid::Rid) {
+        let mut ix = self.lock();
+        ix.live.remove(&rid);
+        ix.suspect.remove(&rid);
+        let positions: Vec<u64> = ix
+            .by_rid
+            .range((rid, 0)..=(rid, u64::MAX))
+            .map(|(_, p)| *p)
+            .collect();
+        for position in positions {
+            ix.by_rid.remove(&(rid, position));
+            ix.by_pos.remove(&(position, rid));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        let ix = self.lock();
+        debug_assert_eq!(ix.by_pos.len(), ix.by_rid.len());
+        ix.by_pos.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_len(&self) -> usize {
+        self.lock().live.len()
+    }
+}
+
+#[cfg(test)]
+type RememberPause = Box<dyn Fn(&Meta)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: runs in `remember_outcome` after the row read, before the insert.
+    pub(crate) static REMEMBER_PAUSE: std::cell::RefCell<Option<RememberPause>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Plan 30 §M2: cap on how many rids one (node, incarnation)'s `recent`
 /// bucket keeps, independent of `acked_through` ever advancing — a
 /// second line of defense (the first is fixing `acked_through` itself
@@ -669,6 +831,10 @@ pub struct Meta {
     /// `BTreeMap` also makes `forget_dead_recent`'s walk of the rids at
     /// or below a floor a range, not a scan of the bucket.
     pub(crate) recent: std::sync::Mutex<RecentOutcomes>,
+    /// The own positions of `completed` rows that `recent` entries may be
+    /// dropped at (`RecentPositions`). Lock order: the writer lock, then
+    /// `recent`, then this one; it is a leaf.
+    pub(crate) recent_pos: Arc<RecentPositions>,
     /// ADR-88 (DF0): the latest floor and pins a forward of each requester
     /// incarnation carried here (`store::floor`). Volatile like `recent`:
     /// the logged floors, in `local`, are what survives a restart.
@@ -1634,6 +1800,7 @@ impl Meta {
             completed,
             backup_tail,
             recent: std::sync::Mutex::new(std::collections::HashMap::new()),
+            recent_pos: Arc::new(RecentPositions::default()),
             floors: std::sync::Mutex::new(std::collections::HashMap::new()),
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
@@ -2348,12 +2515,37 @@ impl Meta {
     /// practice.
     pub fn remember_outcome(&self, rid: crate::rid::Rid, records: &[crate::record::LogRecord]) {
         let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
+        // The row this outcome belongs to is committed before the caller
+        // remembers the outcome. Its position is noted once the entry is in
+        // `recent` (`RecentPositions::admit`), for a ship that covered the
+        // row before: the writer's own note found no entry to keep it for.
+        let row = match self.completed_entry(rid) {
+            Ok(Some((inbox::CompletedOutcome::Executed { .. }, position))) => Ok(Some(position)),
+            Ok(Some((inbox::CompletedOutcome::Refused { .. }, _))) | Ok(None) => Ok(None),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    node = rid.node,
+                    incarnation = rid.incarnation,
+                    seq = rid.seq,
+                    "recent: the row of a remembered outcome did not read; every ship's prune fails until it does"
+                );
+                Err(())
+            }
+        };
+        #[cfg(test)]
+        REMEMBER_PAUSE.with(|p| {
+            if let Some(hook) = p.borrow().as_ref() {
+                hook(self);
+            }
+        });
         let mut recent = self.recent.lock().unwrap();
         let bucket = recent.entry((rid.node, rid.incarnation)).or_default();
         let entry = bucket
             .entry(rid.seq)
             .or_insert_with(|| (now_ms, Vec::new()));
         entry.1.extend(records.iter().cloned());
+        self.recent_pos.admit(rid, row);
         // ADR-88 (DF0): the cap evicts only outcomes whose rid is dead (at
         // or below its requester's floor and not pinned, as seen on its
         // forwards): an outcome a copy of the rid may still dedup to is
@@ -2377,6 +2569,7 @@ impl Meta {
                     .collect();
                 for seq in evict {
                     bucket.remove(&seq);
+                    self.recent_pos.forget(crate::rid::Rid { seq, ..rid });
                 }
             }
             if bucket.len() > MAX_RECENT_PER_INCARNATION {
@@ -2402,6 +2595,7 @@ impl Meta {
         let now_empty = match recent.get_mut(&key) {
             Some(bucket) => {
                 bucket.remove(&rid.seq);
+                self.recent_pos.forget(rid);
                 bucket.is_empty()
             }
             None => false,
@@ -2433,7 +2627,16 @@ impl Meta {
             let before = bucket.len();
             if let Some(fp) = floors.get(key) {
                 bucket.retain(|seq, (recorded_at, _)| {
-                    now_ms.saturating_sub(*recorded_at) <= retention_ms || !fp.kills(*seq)
+                    let keep =
+                        now_ms.saturating_sub(*recorded_at) <= retention_ms || !fp.kills(*seq);
+                    if !keep {
+                        self.recent_pos.forget(crate::rid::Rid {
+                            node: key.0,
+                            incarnation: key.1,
+                            seq: *seq,
+                        });
+                    }
+                    keep
                 });
             }
             pruned += (before - bucket.len()) as u64;
@@ -2462,6 +2665,11 @@ impl Meta {
                 .collect();
             for seq in dead {
                 bucket.remove(&seq);
+                self.recent_pos.forget(crate::rid::Rid {
+                    node,
+                    incarnation,
+                    seq,
+                });
             }
             bucket.is_empty()
         } else {

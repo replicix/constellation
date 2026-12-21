@@ -2711,6 +2711,7 @@ impl Meta {
                             &self.journal_ks,
                             &self.local,
                             &self.completed,
+                            &self.recent_pos,
                             *rid,
                         )?;
                     }
@@ -2760,8 +2761,8 @@ impl Meta {
             // With a rid of its own, the completion rides the last row
             // (as in `execute`); without one, whatever `execute` armed for
             // the calling op is left alone.
-            let _armed =
-                (rid.is_some() && i + 1 == n).then(|| journal::PendingCompletion::set(rid));
+            let _armed = (rid.is_some() && i + 1 == n)
+                .then(|| journal::PendingCompletion::set(rid, &self.recent_pos));
             journal::append_tx(tx, &self.journal_ks, &self.local, &self.completed, rec)?;
         }
         if n == 0 && !verbatim {
@@ -2780,6 +2781,7 @@ impl Meta {
                     &self.journal_ks,
                     &self.local,
                     &self.completed,
+                    &self.recent_pos,
                     rid,
                 )?;
             }

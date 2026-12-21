@@ -452,29 +452,49 @@ impl Meta {
     /// unshipped window — and an inbox-only requester never sends the
     /// `acked_through` that used to be the only thing shrinking it.
     pub fn prune_recent_shipped(&self, upto: u64) -> Result<u64, MetaError> {
-        let rids: Vec<Rid> = {
-            let recent = self.recent.lock().unwrap();
-            recent
-                .iter()
-                .flat_map(|((node, incarnation), bucket)| {
-                    bucket.keys().map(move |seq| Rid {
-                        node: *node,
-                        incarnation: *incarnation,
-                        seq: *seq,
-                    })
-                })
-                .collect()
-        };
+        // Only the rids whose row was written at a position `upto` covers
+        // (`RecentPositions`), not every entry of `recent`: the walk was
+        // one point read per entry, on the critical path of the apply that
+        // calls this, and most entries hold the log's row (position 0),
+        // which is never dropped on.
         let mut pruned = 0u64;
-        for rid in rids {
-            if let Some(CompletedOutcome::Executed { position }) = self.completed_outcome(rid)? {
-                if position != 0 && position <= upto {
-                    self.forget_recent(rid);
-                    pruned += 1;
-                }
+        let suspects = self.recent_pos.take_suspects();
+        for (i, &rid) in suspects.iter().enumerate() {
+            if let Err(e) = self.prune_one(rid, upto, &mut pruned) {
+                self.recent_pos.restore_suspects(&suspects[i..]);
+                return Err(e);
+            }
+        }
+        let candidates = self.recent_pos.take_through(upto);
+        for (i, &(_, rid)) in candidates.iter().enumerate() {
+            if let Err(e) = self.prune_one(rid, upto, &mut pruned) {
+                self.recent_pos.restore(&candidates[i..]);
+                return Err(e);
             }
         }
         Ok(pruned)
+    }
+
+    /// The old walk's step for one rid of `recent`.
+    fn prune_one(&self, rid: Rid, upto: u64, pruned: &mut u64) -> Result<(), MetaError> {
+        if !self.recent_pos.is_live(rid) {
+            return Ok(());
+        }
+        match self.completed_outcome(rid)? {
+            Some(CompletedOutcome::Executed { position }) if position != 0 => {
+                if position <= upto {
+                    self.forget_recent(rid);
+                    *pruned += 1;
+                } else {
+                    // The row moved on past `upto` since it was noted.
+                    self.recent_pos.note(rid, position);
+                }
+            }
+            Some(CompletedOutcome::Executed { .. })
+            | Some(CompletedOutcome::Refused { .. })
+            | None => {}
+        }
+        Ok(())
     }
 }
 

@@ -679,7 +679,7 @@ pub fn execute_tagged(
         return Err(MetaError::NotAdmitted);
     }
     let _tag = crate::store::journal::PendingLockTag::set(tag, now, meta.locks());
-    let _pending = crate::store::journal::PendingCompletion::set(rid);
+    let _pending = crate::store::journal::PendingCompletion::set(rid, &meta.recent_pos);
     // Plan 30 §M3b: the op's own journaled transaction records `(rid, op)`
     // in its `journal_tx` row (`store::local`), so a deposition can replay
     // it by rid.

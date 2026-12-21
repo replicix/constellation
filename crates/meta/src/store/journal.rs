@@ -64,6 +64,9 @@ pub(crate) fn peek_next_seq(
 
 thread_local! {
     static PENDING_COMPLETION: std::cell::Cell<Option<Rid>> = const { std::cell::Cell::new(None) };
+    /// Where the armed completion's position is noted (`RecentPositions`).
+    static PENDING_POSITIONS: std::cell::RefCell<Option<std::sync::Arc<crate::store::RecentPositions>>> =
+        const { std::cell::RefCell::new(None) };
     static PENDING_OP: std::cell::RefCell<Option<(Option<Rid>, Option<crate::mutate::MutateOp>)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -651,9 +654,22 @@ impl Drop for PendingOwnReleaseGuard {
 pub(crate) struct PendingCompletion;
 
 impl PendingCompletion {
-    pub(crate) fn set(rid: Option<Rid>) -> PendingCompletionGuard {
+    pub(crate) fn set(
+        rid: Option<Rid>,
+        positions: &std::sync::Arc<crate::store::RecentPositions>,
+    ) -> PendingCompletionGuard {
         PENDING_COMPLETION.with(|c| c.set(rid));
+        PENDING_POSITIONS.with(|p| *p.borrow_mut() = rid.map(|_| positions.clone()));
         PendingCompletionGuard
+    }
+
+    /// The completion just written for `rid` sits at `position`.
+    fn note_position(rid: Rid, position: u64) {
+        PENDING_POSITIONS.with(|p| {
+            if let Some(positions) = p.borrow().as_ref() {
+                positions.note(rid, position);
+            }
+        });
     }
 
     pub(crate) fn take() -> Option<Rid> {
@@ -762,6 +778,7 @@ impl Drop for PendingInboxAckGuard {
 impl Drop for PendingCompletionGuard {
     fn drop(&mut self) {
         PENDING_COMPLETION.with(|c| c.set(None));
+        PENDING_POSITIONS.with(|p| *p.borrow_mut() = None);
     }
 }
 
@@ -805,6 +822,7 @@ pub(crate) fn append_tx(
             rid.to_key(),
             Meta::encode_completed_row(cseq, now_ms),
         );
+        PendingCompletion::note_position(rid, cseq);
     }
     // Plan 30 §M13: the inbox position this transaction answers, right
     // behind the completion, plus the watermark it advances.
@@ -827,6 +845,7 @@ pub(crate) fn append_completion_tx(
     journal: &SingleWriterTxKeyspace,
     local: &SingleWriterTxKeyspace,
     completed: &SingleWriterTxKeyspace,
+    positions: &crate::store::RecentPositions,
     rid: Rid,
 ) -> Result<u64, MetaError> {
     let cseq = next_seq_tx(tx, local)?;
@@ -839,6 +858,7 @@ pub(crate) fn append_completion_tx(
         rid.to_key(),
         Meta::encode_completed_row(cseq, now_ms),
     );
+    positions.note(rid, cseq);
     if let Some(ack) = PendingInboxAck::take() {
         let aseq = next_seq_tx(tx, local)?;
         let ack_row = ack.record();

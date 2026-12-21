@@ -630,7 +630,8 @@ impl Meta {
         // had written since and materialized a conflict copy of a version
         // that was never lost (harness `deposed-reintegration-backup`).
         let rid = crate::store::spec::replay_rid_for(&tx, self, local.start())?;
-        let _completion = crate::store::journal::PendingCompletion::set(Some(rid));
+        let _completion =
+            crate::store::journal::PendingCompletion::set(Some(rid), &self.recent_pos);
         let delta = Self::set_manifest_tx(
             &mut tx,
             &self.ns,
@@ -1462,7 +1463,14 @@ fn complete_noop_tx(
     observed.sort();
     observed.dedup();
     let guard = journal::PendingObserved::set(observed);
-    journal::append_completion_tx(tx, &meta.journal_ks, &meta.local, &meta.completed, rid)?;
+    journal::append_completion_tx(
+        tx,
+        &meta.journal_ks,
+        &meta.local,
+        &meta.completed,
+        &meta.recent_pos,
+        rid,
+    )?;
     Ok(Some(guard))
 }
 
