@@ -262,9 +262,19 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(m.mount_nonces().unwrap().1.is_some(), "premise: pending");
+        assert!(!m.mount_nonces().unwrap().1.is_empty(), "premise: pending");
         let g = mount(&store, &m).await.unwrap();
         assert!(!g.state_behind, "its own crash is not a restore");
+    }
+
+    /// Script a GET fault on every read of the record after the first: the
+    /// first read of a mount is the record it starts from, and the ones after
+    /// it are the PUT's own checks and the read-back.
+    fn fail_reads_after_the_first(faulty: &constellation_store_s3::faulty::FaultyStore) {
+        use constellation_store_s3::faulty::{Calls, Fault, OpKind};
+        for k in 2..=40 {
+            faulty.script(OpKind::Get, "mounts/0", Calls::Nth(k), Fault::Timeout);
+        }
     }
 
     /// MUST (S3 brownout, no crash): a mount whose write landed behind a lost
@@ -272,7 +282,9 @@ mod tests {
     /// leave a directory that is still the record's own: the third mount is
     /// not taken for a restore and not refused for its queued work. Red
     /// before: the second mount's nonce replaced the first's, and the third
-    /// saw the first's as a stranger's.
+    /// saw the first's as a stranger's. Scripted by phase: the first mount's
+    /// write lands and every read after its first fails, the second's write
+    /// is refused, the third meets a healthy store.
     #[tokio::test]
     async fn a_brownout_over_three_mounts_never_refuses_the_current_directory() {
         use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
@@ -282,28 +294,65 @@ mod tests {
         mount(&store, &m).await.unwrap();
         m.create(ROOT, "queued", 0o644, 0, 0).unwrap();
         assert!(m.unshipped_work().unwrap().is_some(), "premise: work");
-        // Mount 1: the PUT lands, the reply is a timeout, the read-back too.
+        // Phase 1: the PUT lands, the reply is a timeout, the read-back too.
         faulty.script(
             OpKind::Put,
             "mounts/0",
             Calls::Nth(1),
             Fault::AppliedThenTimeout,
         );
-        for k in 2..=8 {
-            faulty.script(OpKind::Get, "mounts/0", Calls::Nth(k), Fault::Timeout);
-        }
+        fail_reads_after_the_first(&faulty);
         assert!(mount(&store, &m).await.is_err(), "mount 1 fails");
         faulty.clear();
-        // Mount 2: sees its own record, writes, and the PUT never lands.
+        // Phase 2: reads work, the PUT never lands.
         faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Status(503));
         assert!(mount(&store, &m).await.is_err(), "mount 2 fails");
         faulty.clear();
-        // Mount 3: the store is back.
+        // Phase 3: the store is back.
         let g = mount(&store, &m)
             .await
             .expect("a current directory with work is not refused");
         assert!(!g.state_behind, "its own record, not a restore's");
         assert_eq!(m.local_incarnation().unwrap(), g.incarnation);
+    }
+
+    /// MUST (a backup in the pending window): a backup taken while a write
+    /// that landed unseen is pending must not own what a later mount of the
+    /// live node writes. Red with the pending nonce reused: the later mount
+    /// wrote the same nonce, and the restored backup was judged current, with
+    /// no seal and no refusal.
+    #[tokio::test]
+    async fn a_backup_taken_in_the_pending_window_is_judged_behind() {
+        use constellation_store_s3::faulty::{Calls, Fault, FaultyStore, OpKind};
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let live = meta(1);
+        mount(&store, &live).await.unwrap();
+        live.create(ROOT, "queued", 0o644, 0, 0).unwrap();
+        // A mount whose write lands and whose reply and read-back are lost.
+        faulty.script(
+            OpKind::Put,
+            "mounts/0",
+            Calls::Nth(1),
+            Fault::AppliedThenTimeout,
+        );
+        fail_reads_after_the_first(&faulty);
+        assert!(mount(&store, &live).await.is_err());
+        faulty.clear();
+        assert!(
+            !live.mount_nonces().unwrap().1.is_empty(),
+            "premise: pending"
+        );
+        let backup = live.fork_for_tests().unwrap();
+        // The live node mounts again, runs, and is lost.
+        let g = mount(&store, &live).await.unwrap();
+        assert!(!g.state_behind, "the live directory owns the pending write");
+        // The backup is restored: the record is the live node's later write.
+        let err = mount(&store, &backup).await;
+        assert!(
+            matches!(err, Err(StoreError::RestoredWithWork { node: 1, .. })),
+            "the backup is behind, {err:?}"
+        );
     }
 
     /// M2: a restored directory never resumes the holder epoch its lost

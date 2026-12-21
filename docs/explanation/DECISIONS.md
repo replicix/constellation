@@ -10535,17 +10535,25 @@ repeated its inos:
   directory was restored from a copy, or another process mounted the node id
   since. The directory's own crash between the PUT and its local write
   leaves the record's nonce as *pending*, so it is not taken for a restore.
-  There is one pending nonce, and a write begun while one is pending reuses
-  it, so a write that landed behind a lost reply is never forgotten by the
-  next attempt's nonce (an S3 brownout over three mounts would otherwise
-  refuse a current directory). An extension confirms the nonce the record
-  holds (the extender returns it), not whatever is pending, since concurrent
-  extensions share the pending one. A restored copy that mounts without work
-  forgets the nonces of its era (`Meta::forget_mount_nonces`) so two copies
-  of one era do not both own the next record. A directory with no nonce and
+  Every write has a nonce of its own and the unconfirmed ones are a set
+  (oldest first, bounded at 1024, then the oldest go, which can only make the
+  directory's own record look foreign and refuse a mount): a write that landed
+  behind a lost reply is never forgotten by the next attempt (an S3 brownout
+  over three mounts would otherwise refuse a current directory), and a nonce
+  still names one write, so a backup taken while some are pending does not own
+  the record a later mount writes (reusing the pending nonce had blinded
+  that). A confirmation drops the confirmed nonce and the older ones; the
+  ones noted after it may still be in flight. An extension confirms the nonce
+  the record holds (the extender returns it), not whatever is pending. A
+  restored copy that mounts without work forgets the nonces of its era
+  (`Meta::forget_mount_nonces`) so two copies of one era do not both own the
+  next record. A directory with no nonce and
   no incarnation (new or wiped) is not behind.
 - **Upgrade note.** The binary that preceded the nonce (never deployed) wrote
-  records without local nonces; no backward compatibility is kept for it.
+  records without local nonces; no backward compatibility is kept for it. The
+  conditional-update probe uses the bucket prefix `mount-probes/`: a deployment
+  whose IAM policy is scoped to `mounts/` fails every mount closed until that
+  prefix is allowed too.
 - **A directory behind the record that holds unshipped work is refused**
   (`StoreError::RestoredWithWork`, before anything is written): unshipped
   journal rows, queued replays, speculative effects or pending uploads

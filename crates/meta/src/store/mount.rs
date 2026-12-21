@@ -19,6 +19,21 @@ pub type InoExtender = std::sync::Arc<
     dyn Fn(u64, u64, NoteWrite<'_>) -> Result<(u64, String), MetaError> + Send + Sync,
 >;
 
+/// How many unconfirmed nonces a directory keeps (see
+/// [`Meta::note_mount_write`]).
+const MAX_PENDING_NONCES: usize = 1024;
+
+/// The pending nonces as stored: comma-separated, oldest first.
+fn pending_nonces(raw: Option<String>) -> Vec<String> {
+    raw.map(|r| {
+        r.split(',')
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 impl Meta {
     /// This state directory's own incarnation counter (0 before the first
     /// mount): the local half of `max(registry, local) + 1`.
@@ -36,37 +51,67 @@ impl Meta {
     }
 
     /// The nonces of this directory's registry record writes: `(confirmed,
-    /// pending)`, see [`Self::note_mount_write`].
-    pub fn mount_nonces(&self) -> Result<(Option<String>, Option<String>), MetaError> {
+    /// pending)`, the pending ones oldest first, see
+    /// [`Self::note_mount_write`].
+    pub fn mount_nonces(&self) -> Result<(Option<String>, Vec<String>), MetaError> {
         let r = self.db.read_tx();
         Ok((
             kv_get_tx(&r, &self.local, KV_MOUNT_NONCE)?,
-            kv_get_tx(&r, &self.local, KV_MOUNT_PENDING)?,
+            pending_nonces(kv_get_tx(&r, &self.local, KV_MOUNT_PENDING)?),
         ))
     }
 
-    /// Record, synced, that a write of the registry's mount record is about
-    /// to be sent, and return the nonce to write it with. Before the write: a
-    /// crash after it lands leaves the record's nonce here as pending, which
-    /// is how the next mount knows the record is this directory's own and not
-    /// a later writer's (a restored copy has neither).
+    /// Record, synced, that a write of the registry's mount record with
+    /// `candidate` is about to be sent, and return the nonce to write with
+    /// (`candidate`). Before the write: a crash or a lost reply after it
+    /// lands leaves the record's nonce here as pending, which is how the next
+    /// mount knows the record is this directory's own and not a later
+    /// writer's (a restored copy has neither).
     ///
-    /// There is at most one pending nonce, and a write begun while one is
-    /// pending **reuses it** (the return value is then not `candidate`). A
-    /// new nonce would overwrite the old one, and the old write may have
-    /// landed (a lost reply) without the directory knowing: the record would
-    /// then carry a nonce this directory had forgotten, and the next mount
-    /// would take its own record for a restored copy's. Two writes with one
-    /// nonce are both this directory's, which is all a nonce says.
+    /// Every write has a nonce of its own, and the pending ones are a **set**
+    /// (oldest first): a write that landed unseen is not forgotten by the
+    /// next attempt, and a nonce still names one write, so a backup taken
+    /// while some are pending does not own the record a later mount writes.
+    /// The set is bounded ([`MAX_PENDING_NONCES`]): past it the oldest go,
+    /// which could only turn the directory's own record into a refusal.
     pub fn note_mount_write(&self, candidate: &str) -> Result<String, MetaError> {
         let mut tx = self.db.write_tx();
-        if let Some(pending) = kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)? {
-            return Ok(pending);
+        let mut pending = pending_nonces(kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?);
+        if !pending.iter().any(|n| n == candidate) {
+            pending.push(candidate.to_owned());
         }
-        kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, candidate);
+        if pending.len() > MAX_PENDING_NONCES {
+            pending.drain(..pending.len() - MAX_PENDING_NONCES);
+        }
+        kv_set_tx(&mut tx, &self.local, KV_MOUNT_PENDING, &pending.join(","));
         tx.commit()?;
         self.db.persist(fjall::PersistMode::SyncAll)?;
         Ok(candidate.to_owned())
+    }
+
+    /// Confirm `nonce`, which the registry's record is known to hold: it
+    /// becomes the confirmed nonce, and it and every pending nonce noted
+    /// before it go (a write based on an older record version cannot land
+    /// after this one). Those noted after it stay: their writes may be in
+    /// flight. A nonce that is not pending is ignored (already confirmed,
+    /// or not this directory's). Returns whether it was pending.
+    fn confirm_nonce_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx<'_>,
+        nonce: &str,
+    ) -> Result<bool, MetaError> {
+        let pending = pending_nonces(kv_get_tx(tx, &self.local, KV_MOUNT_PENDING)?);
+        let Some(i) = pending.iter().position(|n| n == nonce) else {
+            return Ok(false);
+        };
+        kv_set_tx(tx, &self.local, KV_MOUNT_NONCE, nonce);
+        let rest = pending[i + 1..].join(",");
+        if rest.is_empty() {
+            tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
+        } else {
+            kv_set_tx(tx, &self.local, KV_MOUNT_PENDING, &rest);
+        }
+        Ok(true)
     }
 
     /// Forget every nonce: this directory is a restored copy that a mount
@@ -118,7 +163,10 @@ impl Meta {
                 "incarnation {incarnation} is not above this directory's {current}"
             )));
         }
-        if kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?.as_deref() != Some(nonce) {
+        if !pending_nonces(kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?)
+            .iter()
+            .any(|n| n == nonce)
+        {
             return Err(MetaError::Invalid(
                 "the registry write this grant came from was not noted first".into(),
             ));
@@ -143,8 +191,7 @@ impl Meta {
             KV_INO_RESERVED_HI,
             &ino_hi.to_string(),
         );
-        kv_set_tx(&mut tx, &self.local, KV_MOUNT_NONCE, nonce);
-        tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
+        self.confirm_nonce_tx(&mut tx, nonce)?;
         clear_ino_cursors(&mut tx, &self.ino_alloc)?;
         tx.commit()?;
         self.db.persist(fjall::PersistMode::SyncAll)?;
@@ -242,18 +289,14 @@ impl Meta {
 
     /// Raise the reserved range's top to `new_hi` (never lower it), and
     /// confirm the nonce the registry's record **holds** (`held`, as the
-    /// extender saw it): when it is the pending one, it becomes the confirmed
-    /// one. Not whatever is pending: concurrent extensions share one pending
-    /// nonce, and one of them may find the record already carrying another
-    /// writer's. The registry's record already holds the range: nothing to
+    /// extender saw it), when it is a pending one. Not whatever is pending:
+    /// concurrent extensions each have a pending nonce, and one of them may
+    /// find the record already carrying another's. The registry's record already holds the range: nothing to
     /// sync here (a restart adopts a new range anyway, and the nonce was
     /// synced when it was noted).
     pub fn extend_ino_reserve(&self, new_hi: u64, held: &str) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if kv_get_tx(&tx, &self.local, KV_MOUNT_PENDING)?.as_deref() == Some(held) {
-            kv_set_tx(&mut tx, &self.local, KV_MOUNT_NONCE, held);
-            tx.remove(&self.local, KV_MOUNT_PENDING.as_bytes().to_vec());
-        }
+        self.confirm_nonce_tx(&mut tx, held)?;
         let Some(hi) = kv_get_u64(&tx, &self.local, KV_INO_RESERVED_HI)? else {
             return Err(MetaError::Invalid(
                 "no ino range to extend: no mount adopted one".into(),
@@ -620,7 +663,7 @@ mod tests {
         assert_eq!(m.file_tokens_since(5).unwrap(), 5, "premise: recorded");
         assert!(m.mount_nonces().unwrap().0.is_some(), "premise: a nonce");
         m.reenroll_as(3, 4).unwrap();
-        assert_eq!(m.mount_nonces().unwrap(), (None, None));
+        assert_eq!(m.mount_nonces().unwrap(), (None, vec![]));
         assert_eq!(
             m.file_tokens_since(1).unwrap(),
             1,
@@ -636,10 +679,10 @@ mod tests {
         m.set_node_prefix(3).unwrap();
         assert!(m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").is_err());
         m.note_mount_write("n1").unwrap();
-        assert_eq!(m.mount_nonces().unwrap(), (None, Some("n1".into())));
+        assert_eq!(m.mount_nonces().unwrap(), (None, vec!["n1".to_string()]));
         assert!(m.adopt_mount(1, 1024, 1024 + RESERVE, "other").is_err());
         m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").unwrap();
-        assert_eq!(m.mount_nonces().unwrap(), (Some("n1".into()), None));
+        assert_eq!(m.mount_nonces().unwrap(), (Some("n1".into()), vec![]));
         // An extension notes its write too, and confirms it.
         m.set_ino_extender(std::sync::Arc::new(
             move |cur: u64, _wanted: u64, note: NoteWrite<'_>| {
@@ -649,26 +692,46 @@ mod tests {
         ));
         m.extend_through_registry(1024 + RESERVE, 1024 + RESERVE + 1)
             .unwrap();
-        assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), None));
+        assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), vec![]));
     }
 
-    /// A write begun while one is pending reuses its nonce: the earlier write
-    /// may have landed behind a lost reply, and a new nonce would forget it.
-    /// A confirmed nonce starts afresh.
+    /// Every write has a nonce of its own and the pending ones are a set: a
+    /// write that landed unseen stays recognised, and a confirmation drops it
+    /// and the older ones, not the ones noted after it (in flight). Red with
+    /// the pending nonce reused: a backup taken in the window then owned the
+    /// record a later mount wrote.
     #[test]
-    fn a_pending_nonce_is_reused_until_it_is_confirmed() {
+    fn pending_nonces_are_a_set_and_a_confirmation_drops_through_its_own() {
         let m = Meta::open_in_memory().unwrap();
         m.set_node_prefix(3).unwrap();
-        assert_eq!(m.note_mount_write("n1").unwrap(), "n1");
-        assert_eq!(m.note_mount_write("n2").unwrap(), "n1", "reused");
-        assert_eq!(m.note_mount_write("n3").unwrap(), "n1", "and again");
-        assert_eq!(m.mount_nonces().unwrap(), (None, Some("n1".into())));
-        m.adopt_mount(1, 1024, 1024 + RESERVE, "n1").unwrap();
+        for n in ["n1", "n2", "n3"] {
+            assert_eq!(m.note_mount_write(n).unwrap(), n, "a fresh nonce each");
+        }
+        m.note_mount_write("n2").unwrap();
         assert_eq!(
-            m.note_mount_write("n4").unwrap(),
-            "n4",
-            "a new write, new nonce"
+            m.mount_nonces().unwrap(),
+            (None, vec!["n1".into(), "n2".into(), "n3".into()]),
+            "oldest first, no duplicate"
         );
+        m.adopt_mount(1, 1024, 1024 + RESERVE, "n2").unwrap();
+        assert_eq!(
+            m.mount_nonces().unwrap(),
+            (Some("n2".into()), vec!["n3".into()]),
+            "n1 and n2 go, n3 may still be in flight"
+        );
+    }
+
+    /// The set is bounded: past the bound the oldest go.
+    #[test]
+    fn the_pending_set_is_bounded() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_node_prefix(3).unwrap();
+        for i in 0..MAX_PENDING_NONCES + 5 {
+            m.note_mount_write(&format!("n{i}")).unwrap();
+        }
+        let (_, pending) = m.mount_nonces().unwrap();
+        assert_eq!(pending.len(), MAX_PENDING_NONCES);
+        assert_eq!(pending[0], "n5");
     }
 
     /// An extension confirms the nonce the record holds, never a pending one
@@ -685,10 +748,10 @@ mod tests {
         m.extend_ino_reserve(1024 + RESERVE, "n1").unwrap();
         assert_eq!(
             m.mount_nonces().unwrap(),
-            (Some("n1".into()), Some("n2".into()))
+            (Some("n1".into()), vec!["n2".to_string()])
         );
         m.extend_ino_reserve(1024 + RESERVE, "n2").unwrap();
-        assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), None));
+        assert_eq!(m.mount_nonces().unwrap(), (Some("n2".into()), vec![]));
     }
 
     /// MUST (extension race): two extensions that both noted their write
@@ -760,9 +823,9 @@ mod tests {
             }
             let held = record.lock().unwrap().1.clone();
             assert_eq!(
-                m.mount_nonces().unwrap(),
-                (Some(held), None),
-                "the confirmed nonce is the record's, nothing is left pending"
+                m.mount_nonces().unwrap().0,
+                Some(held),
+                "the confirmed nonce is the record's, not one of a write that never landed"
             );
         }
     }

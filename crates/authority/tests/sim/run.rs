@@ -8359,23 +8359,6 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         lone_disagree.sort();
         eprintln!("SWEEP-LONE-JUDGE seed {seed}: {}", lone_disagree.join("; "));
     }
-    // What a refused or retired restore dropped is judged by the final-tree
-    // oracle as an acknowledged write like any other: none is excused. A
-    // rollback of an acknowledged op in a run that dropped a restored directory's rows is a waiver.
-    if cluster
-        .restore_dropped
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        let waived = rolled_back_acked;
-        println!("SWEEP-RESTORE-WAIVED seed {seed}: {waived}");
-        if waived != 0 {
-            return Err(format!(
-                "restore_waived: {waived} acknowledged write(s) were excused (rolled back) in a run that dropped a restored state directory's rows\n  \
-                 faults: {:?}",
-                report.faults
-            ));
-        }
-    }
     report.acked_rolled_back = rolled_back_acked;
     report.lone_rolled_back = rolled_back_lone;
     report.singleton_unseen_rolled_back = unseen_rolled_back;
@@ -8761,6 +8744,25 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         &world.dropped_rids.lock().unwrap(),
     ));
     report.tentative = tentative.len();
+    // What a refused or retired restore dropped is judged by the final-tree
+    // oracle as an acknowledged write like any other: none is excused. The
+    // excused set is counted directly here, after every waiver (abandoned
+    // calls, rollbacks, the operator's losses, the survivors of a drop) is in
+    // it: an acknowledged op that is in it is a waiver.
+    if cluster
+        .restore_dropped
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let waived = acked.intersection(&tentative).count();
+        println!("SWEEP-RESTORE-WAIVED seed {seed}: {waived}");
+        if waived != 0 {
+            return Err(format!(
+                "restore_waived: {waived} acknowledged write(s) were excused in a run that \
+                 dropped a restored state directory's rows\n  faults: {:?}",
+                report.faults
+            ));
+        }
+    }
     let lin_context = |e: String| {
         let listing: Vec<String> = events
             .iter()

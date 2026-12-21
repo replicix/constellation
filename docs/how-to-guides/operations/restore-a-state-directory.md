@@ -90,6 +90,9 @@ refused (see above).
   the object's. Only the engine's local file backend, which has none, records
   the mount without it, and arbitrates nothing between two processes of a node
   id.
+- **Upgrading: a new bucket prefix.** The conditional-update probe writes and
+  deletes objects under `mount-probes/`; a deployment whose IAM policy is scoped
+  to `mounts/` fails every mount closed until `mount-probes/` is allowed too.
 - **Upgrading.** A directory that has never mounted under a binary with the
   record has no nonce, so before its first such mount a restore of an older copy
   cannot be recognised as behind. Restore only after the node has mounted once

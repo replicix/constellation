@@ -63,16 +63,17 @@ pub struct MountRecord {
 pub struct LocalNonces {
     /// The nonce of the last record write the directory saw land.
     pub confirmed: Option<String>,
-    /// The nonce of the write it began and has not confirmed: persisted
-    /// before the PUT, so a PUT that landed and was not confirmed (a crash,
-    /// a lost reply) is still recognised. Writes begun while one is pending
-    /// reuse it, so it is never overwritten by a nonce that did not land.
-    pub pending: Option<String>,
+    /// The nonces of the writes it began and has not confirmed, oldest
+    /// first: persisted before each PUT, so a PUT that landed and was not
+    /// confirmed (a crash, a lost reply) is still recognised. Every write
+    /// has a nonce of its own, so a later attempt never hides an earlier one
+    /// and a nonce names one write.
+    pub pending: Vec<String>,
 }
 
 impl LocalNonces {
     fn owns(&self, nonce: &str) -> bool {
-        self.confirmed.as_deref() == Some(nonce) || self.pending.as_deref() == Some(nonce)
+        self.confirmed.as_deref() == Some(nonce) || self.pending.iter().any(|n| n == nonce)
     }
 }
 
@@ -91,10 +92,9 @@ pub struct MountHooks<'a> {
     /// is written.
     pub restored: &'a (dyn Fn() -> Result<(), StoreError> + Sync),
     /// Called with the nonce of the write about to be sent, which the
-    /// directory must have on stable storage before this returns. It returns
-    /// the nonce the write must carry: the one given, or the directory's
-    /// pending one, which it keeps until a write with it is confirmed (a new
-    /// nonce would forget an earlier write that may have landed unseen).
+    /// directory must have on stable storage before this returns (with the
+    /// older pending ones kept). It returns the nonce the write must carry:
+    /// the one given.
     pub will_write: WillWrite<'a>,
 }
 
@@ -495,7 +495,7 @@ mod tests {
         let known = match rec {
             Some(r) if p.local_incarnation >= r.incarnation => LocalNonces {
                 confirmed: Some(r.nonce),
-                pending: None,
+                pending: Vec::new(),
             },
             _ => LocalNonces::default(),
         };
@@ -659,6 +659,38 @@ mod tests {
         assert_eq!((hi2, nonce2), (hi, nonce), "it found the range recorded");
     }
 
+    /// A 5xx whose write did not land is not adopted because the record
+    /// reads like it: "ours" is the whole record (incarnation, range, nonce),
+    /// so an extension that failed is not taken for the one before it. Red
+    /// with the read-back comparing the incarnation alone.
+    #[tokio::test]
+    async fn a_failed_extension_is_not_adopted_from_the_one_before_it() {
+        let faulty = FaultyStore::new();
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let a = adopt_mount(store.clone(), 1, &params(0, 1)).await.unwrap();
+        // E1 lands.
+        let e1 = extend_ino_reserve(
+            store.clone(),
+            1,
+            a.incarnation,
+            a.ino_hi,
+            a.ino_hi + 1,
+            RESERVE,
+            SPACE,
+        )
+        .await
+        .unwrap();
+        // E2 asks for more and is answered 503 without landing.
+        faulty.script(OpKind::Put, "mounts/0", Calls::Every, Fault::Status(503));
+        let e2 =
+            extend_ino_reserve(store.clone(), 1, a.incarnation, e1, e1 + 1, RESERVE, SPACE).await;
+        assert!(
+            e2.is_err(),
+            "E2 did not land and must not be adopted: {e2:?}"
+        );
+        assert_eq!(record(&store).await.ino_hwm, e1, "the record is E1's");
+    }
+
     /// A request larger than the usual range is met whole.
     #[tokio::test]
     async fn an_extension_covers_what_a_large_request_wants() {
@@ -811,7 +843,7 @@ mod tests {
             Dir {
                 nonces: std::sync::Mutex::new(LocalNonces {
                     confirmed: confirmed.map(str::to_string),
-                    pending: pending.map(str::to_string),
+                    pending: pending.map(str::to_string).into_iter().collect(),
                 }),
                 refused: std::sync::atomic::AtomicBool::new(false),
                 judged: std::sync::atomic::AtomicU32::new(0),
@@ -848,18 +880,17 @@ mod tests {
                             Ok(())
                         }
                     },
-                    // As the state directory does: a pending nonce is reused.
+                    // As the state directory does: a set of pending nonces.
                     will_write: &|n| {
-                        let mut held = self.nonces.lock().unwrap();
-                        let nonce = held.pending.get_or_insert_with(|| n.to_string());
-                        Ok(nonce.clone())
+                        self.nonces.lock().unwrap().pending.push(n.to_string());
+                        Ok(n.to_string())
                     },
                 },
             )
             .await?;
             let mut n = self.nonces.lock().unwrap();
             n.confirmed = Some(grant.nonce.clone());
-            n.pending = None;
+            n.pending.clear();
             Ok(grant)
         }
     }
@@ -897,7 +928,7 @@ mod tests {
         );
         assert_eq!(
             copy.nonces.lock().unwrap().pending,
-            None,
+            Vec::<String>::new(),
             "nor does it record a write it never made"
         );
     }
