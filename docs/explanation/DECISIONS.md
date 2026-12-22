@@ -409,7 +409,10 @@ exported by the node that holds its data, not a replay.
   to the earliest stranded entry, redoes what still stands, and replays
   the stranded ops **by rid** through the current sequencer. ADR-18
   makes the replay exactly-once. A replay the log no longer admits is a
-  genuine conflict, materialized as a `.constellation-conflict/` copy.
+  genuine conflict, materialized as a `.constellation-conflict/` copy. The copy
+  is visible, empty, before its content step: a user who opens it that early
+  and writes after the content arrived replaces the export in that file,
+  which is accepted.
 - A takeover gate keeps a new holder's view closed until it has shipped
   an epoch marker (which fences the old epoch in the log) and executed
   its queued replays. A new holder never validates against phantom
