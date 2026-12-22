@@ -5169,6 +5169,19 @@ impl Core {
         (self.cfg.p2p && self.reaches(now, root)).then_some(root)
     }
 
+    /// A lock request of this node's own waits for an inode the root serves:
+    /// the grant it gets needs the lease this node holds. One under a subtree
+    /// delegated to another node is that node's to serve.
+    pub(crate) fn lock_own_waits_for_root(&self, replica: &dyn Replica) -> bool {
+        self.lk.ops.values().any(|o| {
+            !matches!(
+                replica.resolve_ownership(&Self::read_keys(o.ino, None)),
+                constellation_meta::delegation::Ownership::Delegated(d)
+                    if d.node != self.cfg.node_id
+            )
+        })
+    }
+
     /// Whether a blocking request that has read the lease once, and still
     /// cannot reach the owner it named, reads it again: the owner may have
     /// died since, and with no file operation nobody else would look. Only

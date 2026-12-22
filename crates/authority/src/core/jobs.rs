@@ -3791,8 +3791,16 @@ impl Core {
         let sole_writer = nobody_wants
             && !self.roster.peers_unknown()
             && self.roster.write_eligible() == [self.cfg.node_id];
+        // Nor when a lock request of this node's own waits for it: with a
+        // grant live a moment later the lease would stay all the same, and
+        // released before, each new lease (taken for that very request) went
+        // back unused, every release in doubt fencing the node for seconds
+        // (`locks-unlinked-delegated-blips-late-applied` seed 763 with slow
+        // lease reads: a minute). The flush is over then, so a node that
+        // wants the lease gets it by the ordinary handoff.
         if flushed
             && (replica.locks().live_grants_len(now.wait) > 0
+                || self.lock_own_waits_for_root(replica)
                 || keep_own
                 || sole_writer
                 || self.in_takeover_floor(now)
