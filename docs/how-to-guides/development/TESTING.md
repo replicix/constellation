@@ -4170,6 +4170,50 @@ exercises a restored counter, ino range and epoch.
 outcomes per label, and every restore that a directory is refused exactly when
 the node wrote its record after the copy. An empty directory gets a new id, as
 in the daemon; under an id that has mounted the run would fail.
+### Facts of a commit (ADR-97): labels and mutation rows
+
+The sim labels `fresh-taker` (a forward sent again over P2P) and
+`fresh-taker-inbox` (inbox batches) crash the holder and let a node take over
+that started from the newest commit. After every simulated run each commit's
+facts are compared with those of the log replayed to its position.
+`AUTHORITY_SIM_JOIN_NAMESPACE_ONLY=1` loads the namespace alone, as before the
+fix: `a_fresh_taker_without_the_facts_runs_a_logged_request_again` holds both
+labels to failing then.
+
+`cargo test -p constellation-meta --lib facts::`,
+`cargo test -p constellation-engine --lib -- shipper:: mtree_read:: mtree_publish::`
+and `cargo test -p constellation-authority --test sim fresh_taker` hold the tests of
+[ADR-97](../../explanation/DECISIONS.md#adr-97-a-commit-carries-what-the-log-says-beside-the-namespace).
+`publish_cost_by_requesters` (ignored) measures a publish.
+
+| row | mutation | killer |
+|---|---|---|
+| `inbox_ack_of_unshipped_row` | a commit names the inbox position of a row that has not shipped | `an_unshipped_first_position_of_a_batch_leaves_the_batch_before`, `what_has_not_shipped_is_left_out_and_follows_when_it_has` |
+| `stream_idx_of_unshipped_row` | a stream's index counts an append that has not shipped | `an_unshipped_append_or_end_of_a_stream_is_left_out` |
+| `void_cut_of_unshipped_end` | a generation is over before the log ends it | `an_unshipped_append_or_end_of_a_stream_is_left_out` |
+| `no_wait_for_marker` | a publish does not wait for the claim marker | `a_publish_waits_for_the_marker_and_for_a_drop` |
+| `no_wait_for_drop` | a publish does not wait for a `DropHeld` | `a_publish_waits_for_the_marker_and_for_a_drop` |
+| `unshipped_outcome_carried` | a commit has the outcome of a row that has not shipped | `a_row_the_first_commit_after_a_restart_left_out_follows`, `what_has_not_shipped_is_left_out_and_follows_when_it_has` |
+| `waiting_block_forgotten` | an outcome left out of a commit is not looked at again | `a_row_the_first_commit_after_a_restart_left_out_follows` |
+| `changed_since_read_forgotten` | a change made while a publish ran is taken for that publish's | `a_publish_that_did_not_land_is_made_up_for` |
+| `drop_not_noted` | a pruned outcome stays in the next commit | `an_edited_tree_is_the_tree_of_every_row` |
+| `position_not_checked` | facts of another position are loaded | `a_commit_without_readable_facts_leaves_them_unknown` |
+| `unknown_not_marked` | a load without facts counts as knowing them | `a_commit_without_readable_facts_leaves_them_unknown`, `a_node_that_does_not_know_the_facts_never_publishes_them_as_known` |
+| `mark_not_carried` | a commit does not say that its author does not know the facts | `a_commit_without_readable_facts_leaves_them_unknown`, `a_fresh_node_knows_what_a_tailing_one_knows` |
+| `floors_not_carried` | the requesters' floors are left out | `a_loaded_store_answers_as_the_publisher_does` |
+| `member_not_carried` | the `member_shipped` facts are left out | `every_kind_of_tail_and_stream_row_is_carried` |
+| `applied_pos_not_carried` | the applied journal position and its epoch are left out | `a_fresh_node_fences_the_epoch_before_its_commits` |
+| `rebuild_drops_inbox` | a rebuild after a gap drops the inbox positions | `a_rebuilt_store_takes_over_the_facts` |
+| `rebuild_drops_fills` | a rebuild drops the stream fills | `a_rebuilt_store_takes_over_the_facts` |
+| `rebuild_drops_retired` | a rebuild drops the retired rows | `a_rebuilt_store_takes_over_the_facts` |
+| `rebuild_always_whole` | a rebuild from a commit without facts counts as knowing them | `a_rebuilt_store_takes_over_the_facts` |
+| `bootstrap_keeps_mark` | a bootstrap keeps the store's old mark | `a_load_that_never_names_the_facts_leaves_them_unknown` |
+| `facts_not_loaded` | a bootstrap ignores the commit's facts | `a_commit_without_readable_facts_leaves_them_unknown`, `a_fresh_node_fences_the_epoch_before_its_commits` and 7 more |
+| `missing_not_confirmed` | a facts tree that S3 fails to deliver is taken for a missing one | `a_commit_whose_facts_cannot_be_fetched_is_not_loaded` |
+| `replay_unfenced` | the replay after a commit applies a superseded epoch | `a_fresh_node_fences_the_epoch_before_its_commits`, `replay_fences_a_superseded_epoch_and_records_the_position` |
+| `replay_namespace_only` | the replay after a commit applies the namespace only | `a_fresh_node_knows_what_a_tailing_one_knows`, `replay_fences_a_superseded_epoch_and_records_the_position` |
+| `facts_base_of_another_commit` | the facts are edited from another commit's tree | `the_facts_are_not_edited_from_a_tree_a_round_has_swept` |
+| `position_apart_from_ack` | the applied position is not written with the ack | `a_fresh_node_fences_the_epoch_before_its_commits`, `a_fresh_node_knows_what_a_tailing_one_knows` |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
