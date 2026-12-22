@@ -5738,6 +5738,18 @@ impl Driver {
                 S3Op::LeaseCreate { lease } => {
                     S3Result::LeasePut(leases.try_create(&lease).await.map_err(cas_failure))
                 }
+                // As the daemon's driver (`release_guard`): no release over
+                // rows of the journal, nor over one that cannot be read. The
+                // CAS is not sent.
+                S3Op::LeaseSwap { lease, .. }
+                    if lease.released
+                        && !matches!(
+                            constellation_meta::MetaStore::journal_is_empty(&*meta),
+                            Ok(true)
+                        ) =>
+                {
+                    S3Result::LeasePut(Err(CasFailure::Conflict))
+                }
                 S3Op::LeaseSwap { lease, tag } => {
                     oracles.leases.note_attempt(id, lease.epoch, permit);
                     S3Result::LeasePut(leases.try_swap(&lease, &tag).await.map_err(cas_failure))

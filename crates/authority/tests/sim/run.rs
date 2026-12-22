@@ -4974,23 +4974,11 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
-                            // (A flush releases the lease. The engine's driver
-                            // refuses that while the journal has rows, as after
-                            // an outage longer than the lease, `release_guard`;
-                            // the simulated one does not, so it is not asked to.)
-                            for _ in 0..100 {
-                                if own_rows_settled(&n.meta) {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                            let mut flushed = None;
-                            if own_rows_settled(&n.meta) {
-                                let flush = n.control(constellation_authority::Control::Flush);
-                                flushed = Some(
-                                    tokio::time::timeout(Duration::from_secs(10), flush).await,
-                                );
-                            }
+                            let flushed = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                n.control(constellation_authority::Control::Flush),
+                            )
+                            .await;
                             // As the engine: a node whose journal did not go
                             // out, that the lease still names or that is in
                             // a continuation epoch stays. (What it holds for
@@ -5005,11 +4993,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                             });
                             let in_epoch = n.shared.epoch.lock().unwrap().open;
                             let settled = own_rows_settled(&n.meta);
-                            if !matches!(flushed, Some(Ok(Ok(Ok(_)))))
-                                || !settled
-                                || named
-                                || in_epoch
-                            {
+                            if !matches!(flushed, Ok(Ok(Ok(_)))) || !settled || named || in_epoch {
                                 ask_note(format!(
                                     "node {node}'s leave: {flushed:?}, settled: {settled}, named \
                                      by the lease: {named}, in an epoch: {in_epoch} (asking again)"

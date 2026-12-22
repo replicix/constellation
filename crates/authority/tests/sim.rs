@@ -384,6 +384,7 @@ fn replay_seed() {
         Ok("sticky-leave-root-self") => sticky_leave_root_self_config(),
         Ok("leave-holds") => leave_holds_config(),
         Ok("leave-holds-deleg") => leave_holds_deleg_config(),
+        Ok("leave-holds-writes") => leave_holds_writes_config(),
         Ok("leave-holds-both-gone") => leave_holds_both_gone_config(),
         Ok("leave-holds-epoch") => leave_holds_epoch_config(5_000),
         Ok("leave-holds-epoch-blip") => leave_holds_epoch_config(1_300),
@@ -2725,6 +2726,18 @@ fn leave_holds_config() -> SimConfig {
         // nothing, or its leave would wait for its own rows.)
         client_plan: vec![(2, 0, 0), (3, 6_000, 12)],
         ..backup_config()
+    }
+}
+
+/// The same with writes of node 2's own: once it has taken over it leaves with
+/// rows of its journal not shipped, and no release may go over them.
+fn leave_holds_writes_config() -> SimConfig {
+    SimConfig {
+        client_plan: vec![(3, 6_000, 12)],
+        // (Node 1 can take over alone before it is gone, and with it the only
+        // copy of what it answered: a takeover waits for the operator's word.)
+        abandon_after_ms: Some(10_000),
+        ..leave_holds_config()
     }
 }
 
@@ -9883,6 +9896,7 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-leave-root-self" => sticky_leave_root_self_config(),
         "leave-holds" => leave_holds_config(),
         "leave-holds-deleg" => leave_holds_deleg_config(),
+        "leave-holds-writes" => leave_holds_writes_config(),
         "leave-holds-both-gone" => leave_holds_both_gone_config(),
         "leave-holds-epoch" => leave_holds_epoch_config(5_000),
         "leave-holds-epoch-blip" => leave_holds_epoch_config(1_300),
@@ -28252,6 +28266,17 @@ fn a_dead_root_and_its_dead_backup_can_both_be_retired() {
     }
     assert!(both > 0, "in no seed did both leave");
     assert!(refused > 0, "no refusal named the abandon");
+}
+
+/// The leave's flush, asked for while the journal has rows (S3 was away for
+/// longer than the lease), does not release the lease over them. Fails with a
+/// driver that lets it: another node took over without those rows.
+#[test]
+fn a_leave_releases_no_lease_over_rows_not_shipped() {
+    for seed in [27, 116, 181] {
+        run_seed(seed, leave_holds_writes_config())
+            .unwrap_or_else(|e| panic!("leave-holds-writes seed {seed}: {e}"));
+    }
 }
 
 /// What a node acknowledged as a member of a continuation epoch is not lost
