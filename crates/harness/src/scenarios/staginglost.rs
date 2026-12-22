@@ -139,6 +139,35 @@ fn evict(file: &std::fs::File) {
     unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
 }
 
+/// Write a byte of a page through a shared mapping, then `msync` it. (The
+/// page is in memory still: reading a lost one would be a `SIGBUS`.)
+fn write_mapped(file: &std::fs::File, at: usize) -> std::io::Result<()> {
+    const PAGE: usize = 4096;
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a new mapping of one page inside the file, which `file` keeps
+    // open; used below only, and unmapped before the return.
+    unsafe {
+        let page = libc::mmap(
+            std::ptr::null_mut(),
+            PAGE,
+            prot,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            at as libc::off_t,
+        );
+        if page == libc::MAP_FAILED {
+            return Err(std::io::Error::other("mmap failed"));
+        }
+        page.cast::<u8>().write_volatile(b'M');
+        let result = match libc::msync(page, PAGE, libc::MS_SYNC) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        };
+        libc::munmap(page, PAGE);
+        result
+    }
+}
+
 fn is_eio<T: std::fmt::Debug>(what: &str, result: std::io::Result<T>) -> Result<()> {
     match result {
         Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(()),
@@ -197,6 +226,7 @@ fn cell(fs: &str, root: &Path, endpoint: &str) -> Result<()> {
     );
     drop(staging);
 
+    is_eio("msync", write_mapped(&file, LEN / 2))?;
     evict(&file);
     is_eio("read", file.read_at(&mut [0; 4096], 0))?;
     is_eio("fsync", file.sync_all())?;

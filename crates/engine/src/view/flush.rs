@@ -464,22 +464,26 @@ impl View {
             Some(hash)
                 if start < floor && !ws.zeroed.contains(idx) && !ws.written.covers(start, end) =>
             {
-                let base_len =
-                    if let Some(valid) = ws.staged_base_valid(idx, hash, start, floor, end) {
-                        // Already in staging (`WriteState::staged_base`).
-                        let valid = (valid as usize).min(len);
+                // Already in staging, if a read put it there
+                // (`WriteState::staged_base`) and the disk still has it.
+                let staged = ws
+                    .staged_base_valid(idx, hash, start, floor, end)
+                    .map(|valid| (valid as usize).min(len))
+                    .filter(|valid| {
                         data.resize(len, 0);
-                        ws.staging
-                            .read_at(start, &mut data[..valid])
-                            .map_err(|e| staging_code(&e))?;
-                        ws.staged_base[&idx].len
-                    } else {
-                        let fetched = self.fetch_chunk(hash)?;
-                        data.extend_from_slice(&fetched);
-                        data.resize(len, 0);
-                        ws.clip_base(data, start, base.file_len);
-                        fetched.len() as u64
-                    };
+                        ws.staging.read_at(start, &mut data[..*valid]).is_ok()
+                    });
+                let base_len = if staged.is_some() {
+                    ws.staged_base[&idx].len
+                } else {
+                    let fetched = self.fetch_chunk(hash)?;
+                    ws.staging.forget_damage(start, end);
+                    data.clear();
+                    data.extend_from_slice(&fetched);
+                    data.resize(len, 0);
+                    ws.clip_base(data, start, base.file_len);
+                    fetched.len() as u64
+                };
                 let valid = base_len.min(floor - start).min(len as u64);
                 Some(StagedBase {
                     hash: *hash,
@@ -612,6 +616,9 @@ impl View {
     /// are dropped, the kernel's pages with them, and every open
     /// description reports `EIO` once (as [`Self::discard_lock_writes`]).
     fn discard_detached(&self, ino: Ino, mut ws: WriteState) {
+        if ws.staging.is_damaged() {
+            self.note_lost_writes(ino);
+        }
         let enrolled: Vec<u64> = ws.enrolled.iter().copied().collect();
         for idx in enrolled {
             if let Err(error) = self.unseal(&mut ws, ino, idx) {
@@ -1003,8 +1010,10 @@ impl View {
         // nothing, and the last close dropped the bytes (harness
         // `concurrent-create-no-excl`).
         if self.orphaned(ino) {
+            // Reads of it answered `EIO` already: so does this.
+            let damaged = ws.staging.is_damaged();
             self.writes.reattach(ino, ws);
-            return Ok(false);
+            return if damaged { Err(Code::Io) } else { Ok(false) };
         }
         constellation_vfs::watch::stage("flush: compose and commit");
         // ADR-91 (M2 option A, N2): here, whoever publishes (a close, an
@@ -1097,6 +1106,8 @@ impl View {
                 ws: Some(ws),
             }) => {
                 self.writes.reattach(ino, *ws);
+                // (A `syncfs`' or a handover's flush: no close will come.)
+                self.drop_damaged_if_closed(ino);
                 if errno == Code::NotFound {
                     // Unlinked by another node between the check above
                     // and the sequencer's answer: as above, once this
@@ -1225,6 +1236,35 @@ impl View {
         }
         ws.staging.discard();
         true
+    }
+
+    /// Drop `ino`'s write session if the disk lost bytes of it and no
+    /// descriptor is left to write them again: every close answered `EIO`
+    /// for it, and the file is what is committed of it from here on. Decided
+    /// under the inode's operation lock: no flush has the session detached,
+    /// and a write of a file opened again meanwhile either joined it (then
+    /// the file is open, and it stays) or starts a new one.
+    pub(super) fn drop_damaged_if_closed(&self, ino: Ino) {
+        let _op = self.inode_ops.lock(ino);
+        if self.opens.lock().unwrap().contains_key(&ino) || !self.writes.is_damaged(ino) {
+            return;
+        }
+        self.drop_writes(ino);
+        tracing::error!(
+            ino,
+            "dropped the writes of a closed file the local disk had lost bytes of (EIO at its \
+             close); the file keeps its last committed content"
+        );
+    }
+
+    /// `ino`'s writes are being discarded for another reason (its lock grant
+    /// ended) and the disk had lost bytes of them: while the file is open,
+    /// `fsync` and close go on answering `EIO` ([`View::lost_writes`]).
+    pub(super) fn note_lost_writes(&self, ino: Ino) {
+        let opens = self.opens.lock().unwrap();
+        if opens.contains_key(&ino) {
+            self.lost_writes.lock().unwrap().insert(ino);
+        }
     }
 
     /// [`Self::flush_inode`]'s body, on a detached session: `Ok(true)`

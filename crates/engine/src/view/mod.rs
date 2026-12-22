@@ -416,6 +416,10 @@ pub struct View {
     inode_ops: InodeOps,
     /// Open handle counts per inode, for orphan reaping on last close.
     opens: Mutex<HashMap<Ino, u32>>,
+    /// Open files whose writes were discarded after the disk had lost bytes
+    /// of them ([`View::discard_lock_writes`]): every `fsync` and close
+    /// answers `EIO` until the last close. Changed under `opens`' lock.
+    lost_writes: Mutex<HashSet<Ino>>,
     /// Inodes this view removed (`nlink` 0, no open handle) that the
     /// kernel may still reference: see [`View::remember_dead`].
     dead: Mutex<DeadInodes>,
@@ -573,7 +577,8 @@ fn staging_code(e: &crate::staging::StagingError) -> Code {
             Code::FileTooBig => Code::FileTooBig,
             _ => Code::Io,
         },
-        crate::staging::StagingError::Damaged { .. } => Code::Io,
+        crate::staging::StagingError::Damaged { .. }
+        | crate::staging::StagingError::NotWritten { .. } => Code::Io,
     }
 }
 
@@ -599,6 +604,7 @@ impl View {
             writes: WriteShards::new(),
             inode_ops: InodeOps::new(),
             opens: Mutex::new(HashMap::new()),
+            lost_writes: Mutex::default(),
             dead: Mutex::new(DeadInodes::default()),
             unlinked_refs: Mutex::new(HashMap::new()),
             lock_handles: Default::default(),

@@ -11544,12 +11544,16 @@ writes (harness `staging-writeback-lost`).
 the writer's bytes before they go to the file.
 
 - Every read of the staging file is one function, which compares. A block that
-  was not written since its chunk got its slot is zeros, without a read.
+  was not written since its chunk got its slot has no checksum; asking for it
+  is refused, not answered with zeros.
 - The file is written in whole blocks. A smaller write completes its block
   from the checked old bytes, never from unchecked ones.
 - A mismatch, or a read the disk refuses, is `EIO`. The write session stays,
   so every `fsync` and close of every descriptor answers `EIO`, not only the
   first: the bytes are still not published.
+- Staging also holds copies of committed chunks (a read of a dirty chunk puts
+  them there). A damaged copy is taken from the store again, with no error to
+  anyone; only the count and the log tell of the disk.
 - The first mismatch of a session is logged as an error and counted
   (`cache.staging_damaged_files`); `node.status` names the latest 16 files
   (`cache.staging_damaged_latest`) and says that the disk is suspect.
@@ -11565,12 +11569,36 @@ and is stored nowhere.
   The file is then its last committed content, readable and writable; one that
   never had any is empty. An operator therefore stops the program that holds
   the file, truncates it, or writes it again from a good copy. Deleting it
-  works as for any file.
+  works as for any file; a descriptor still open on it answers `EIO` once its
+  lost bytes were met (its `fsync` alone reads nothing back).
+- Committed content is the bytes. A size or a time set with `ftruncate` or
+  `futimens` is committed at once, apart from them, as before: a file grown
+  and then written is, after the last close, of the new size with zeros where
+  the lost bytes were, `O_TRUNC` leaves it empty, and old bytes may carry the
+  new time, which a comparison by size and time (rsync) takes for up to date.
+  The program did get `EIO`.
+- A program that only reads keeps the session, and the `EIO`, as long as it
+  has the file open, also for writers that come later.
+- If a close fails for another reason and the damage is found after it (by a
+  `syncfs`), no descriptor is left to report to: that `syncfs` answers `EIO`
+  and the session is dropped.
+- If the file's cluster lock grant ends first, the session is discarded, as any
+  is then: another node may have written the file. `EIO` stays until the last
+  close even if the program writes everything again; what it writes is
+  published all the same.
 - A remount or a restart ends the session like the last close, except that
   nothing logs the drop: the staging directory is emptied before the mount is
   served, and the count in `node.status` starts at zero.
 - A handover to a new process is refused while such a file is open, naming the
-  inode: the new process would answer `fsync` with success.
+  inode: the new process would answer `fsync` with success. (Usually its
+  `syncfs` step has answered `EIO` before.)
+
+**Also to know**: a write can answer `EIO` for another chunk of its file, when
+staging is half full and the write seals a damaged one; its own bytes are
+staged, and writing the lost ones again still ends it. A `syncfs` that met a
+damaged file publishes the other files but does not wait for the journal, so
+each `syncfs` answers `EIO` until the file is closed or healed. The kernel
+answers a page fault on lost bytes with `SIGBUS`.
 
 Nothing staged survives a restart (the staging directory is emptied before the
 mount is served), so no bytes without a checksum are ever trusted.
@@ -11578,7 +11606,9 @@ mount is served), so no bytes without a checksum are ever trusted.
 **Consequences**: 8 bytes of memory per 4 KiB staged (2 MiB per GiB, bounded
 by the staging budget), one checksum when written and one when read back. A
 write smaller than a block reads the block first. A damaged block goes
-unnoticed with a probability of 2^-64.
+unnoticed with a probability of 2^-64. Measured on xfs, 15 pairs of runs: a
+streaming write takes 4.8 % longer (95 %: 1.4 to 8.5; 40 µs per MiB), new
+4 KiB files and random 4 KiB overwrites are unchanged (0.975 and 0.999).
 
 **Rejected**:
 

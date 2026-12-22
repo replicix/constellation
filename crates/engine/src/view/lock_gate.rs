@@ -585,7 +585,9 @@ impl View {
     /// `Ok(true)`: `fh`, the description publishing, was open when such a
     /// discard happened earlier and has not reported it yet (plan 39
     /// §3.7, errseq-style: [`super::durable`]'s module doc); the caller
-    /// reports `EIO` after its own flush. A discard found here is an error
+    /// reports `EIO` after its own flush. Also `Ok(true)`, each time, while
+    /// the disk had lost bytes of what was discarded ([`View::lost_writes`]).
+    /// A discard found here is an error
     /// event too: `fh` reports it now, every other description open on the
     /// inode at its next close or `fsync`. One or two relaxed loads when
     /// this node holds no grant, lock or taint and never discarded.
@@ -611,7 +613,8 @@ impl View {
             }
         }
         let current = self.meta.locks().error_seq(ino);
-        Ok(current != 0 && self.handles.take_error(fh, ino, current))
+        let discarded = current != 0 && self.handles.take_error(fh, ino, current);
+        Ok(discarded || self.lost_writes.lock().unwrap().contains(&ino))
     }
 
     /// `fh` reports an `EIO` for another reason (the owner fence, or its
@@ -759,6 +762,10 @@ impl View {
     pub(super) fn discard_lock_writes(&self, ino: Ino) -> bool {
         // After any flush of the file in flight: what it publishes was its
         // to publish, as when the flush held the shard throughout.
+        let _op = self.inode_ops.lock(ino);
+        if self.writes.is_damaged(ino) {
+            self.note_lost_writes(ino);
+        }
         if !self.drop_writes(ino) {
             return false;
         }

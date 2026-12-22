@@ -350,6 +350,12 @@ impl View {
                 ));
             }
         }
+        for ino in self.lost_writes.lock().unwrap().iter() {
+            out.push(format!(
+                "inode {ino} is open and lost writes, which its fsync still has to report \
+                 (retry once the file is closed)"
+            ));
+        }
         if self.cluster_locks().is_none() {
             return out;
         }

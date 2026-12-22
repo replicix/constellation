@@ -396,8 +396,10 @@ impl EngineControl {
                 staging_warning: (damaged.count > 0).then(|| {
                     "The local disk lost bytes that applications had written: the disk of the \
                      state directory is probably failing. Check it (kernel log, SMART) and \
-                     replace it. The files concerned answered EIO at fsync or close and keep \
-                     their last committed content; nothing damaged was uploaded."
+                     replace it. A file whose writes were lost answered EIO at fsync or \
+                     close and keeps its last committed content; nothing damaged was \
+                     uploaded. If one still answers EIO, close it in every program that \
+                     has it open, or write it again."
                         .to_string()
                 }),
                 memory_budget_bytes: memory.budget_bytes,

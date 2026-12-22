@@ -100,6 +100,10 @@ pub enum StagingError {
          other than they were written"
     )]
     Damaged { offset: u64 },
+    #[error(
+        "staged bytes at offset {offset} of the file were asked for and never written (a bug)"
+    )]
+    NotWritten { offset: u64 },
 }
 
 /// The unit the staging file is written, read and checked in. A smaller
@@ -490,6 +494,9 @@ thread_local! {
     /// Tests: the staging file's reads on this thread fail with `EIO`, as a
     /// disk's that cannot read a sector.
     pub(crate) static FAIL_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: this thread's next write of the staging file lands only this
+    /// many bytes and then fails, as on a full disk.
+    static CUT_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// One open, dirty inode's staged bytes. Each chunk the session admits
@@ -937,7 +944,17 @@ impl Staging {
         let sums: Vec<BlockSum> = bytes.chunks(BLOCK).map(block_sum).collect();
         let at = self.slots[&idx].at * self.chunk_size + (first * BLOCK) as u64;
         let mut landed = 0;
+        #[cfg(test)]
+        let cut = CUT_WRITE
+            .with(|c| c.take())
+            .filter(|cut| *cut < bytes.len());
         let result = loop {
+            #[cfg(test)]
+            if let Some(cut) = cut {
+                file_write_at(&self.kept.file, &bytes[..cut], at)?;
+                landed = cut;
+                break Err(io::Error::from_raw_os_error(28));
+            }
             if landed == bytes.len() {
                 break Ok(());
             }
@@ -1059,12 +1076,22 @@ impl Staging {
             tracing::error!(
                 ino = self.ino,
                 %error,
-                "the local disk lost bytes written to a file and not yet uploaded. Reads, fsync \
-                 and close of the file answer EIO, nothing of it is uploaded, and its last \
-                 committed content stays. Check the disk of the state directory"
+                "staged bytes of a file cannot be used. If they were written and not yet \
+                 uploaded, its reads, fsync and close answer EIO, nothing of it is uploaded, and \
+                 its last committed content stays. Check the disk of the state directory"
             );
         }
         error
+    }
+
+    /// The bytes `[from, to)` were a copy of something still there, and the
+    /// caller took that instead: their damage lost nothing. (A block that
+    /// holds written bytes too is found damaged again by their read.)
+    pub fn forget_damage(&self, from: u64, to: u64) {
+        self.damaged.lock().unwrap().retain(|(idx, block)| {
+            let start = idx * self.chunk_size + (block * BLOCK) as u64;
+            start >= to || start + self.block_len(*block) as u64 <= from
+        });
     }
 
     /// Whether a read found a damaged block that was not written, cut off
@@ -1076,8 +1103,8 @@ impl Staging {
     /// `pread` at the real file's `offset`, from the slots of the chunks
     /// it falls in, checked ([`StagingError::Damaged`]). Callers read only
     /// what they wrote since the chunk was admitted (`view::WriteState::
-    /// written`, `staged_base`): other bytes read as zeros, as does a chunk
-    /// without a slot.
+    /// written`, `staged_base`): a block without a checksum is refused
+    /// ([`StagingError::NotWritten`]), not guessed to be zeros.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StagingError> {
         let mut at = offset;
         let mut rest = &mut buf[..];
@@ -1086,11 +1113,13 @@ impl Staging {
             let inside = at - idx * self.chunk_size;
             let n = ((self.chunk_size - inside) as usize).min(rest.len());
             let (piece, tail) = rest.split_at_mut(n);
-            if self.slots.contains_key(&idx) {
-                self.read_in_chunk(idx, inside as usize, piece)?;
-            } else {
-                piece.fill(0);
+            let sums = self.sums.get(&idx).map_or(&[][..], Vec::as_slice);
+            let mut blocks = inside as usize / BLOCK..(inside as usize + n).div_ceil(BLOCK);
+            if let Some(block) = blocks.find(|b| sums.get(*b).is_none_or(Option::is_none)) {
+                let offset = idx * self.chunk_size + (block * BLOCK) as u64;
+                return Err(self.note_damaged(idx, block, StagingError::NotWritten { offset }));
             }
+            self.read_in_chunk(idx, inside as usize, piece)?;
             rest = tail;
             at += n as u64;
         }
@@ -1105,9 +1134,14 @@ impl Staging {
     /// not touched: its length is its slots'.
     pub fn set_len_sparse(&mut self, new_len: u64) -> Result<(), StagingError> {
         if new_len < self.file_len {
-            // Blocks cut off whole are nobody's any more.
+            // Blocks cut off whole are nobody's any more: zeros, if the file
+            // grows over them again.
             let (chunk_size, damaged) = (self.chunk_size, self.damaged.get_mut().unwrap());
             damaged.retain(|(idx, block)| idx * chunk_size + ((block * BLOCK) as u64) < new_len);
+            for (idx, sums) in &mut self.sums {
+                let left = new_len.saturating_sub(idx * chunk_size);
+                sums.truncate(left.div_ceil(BLOCK as u64) as usize);
+            }
         }
         self.file_len = new_len;
         Ok(())
@@ -1366,7 +1400,8 @@ mod tests {
     }
 
     /// A slot's earlier tenant is never seen, on the disk as it still is:
-    /// what the chunk did not write is zeros.
+    /// what the chunk did not write of a block is zeros, and a block it did
+    /// not write at all is refused.
     #[test]
     fn unwritten_bytes_of_a_reused_slot_are_zeros() {
         const CS: usize = 4 * BLOCK;
@@ -1375,13 +1410,46 @@ mod tests {
             Staging::create(dir.path(), 1, 0, CS as u32, budget(1 << 20), host_fs()).unwrap();
         s.write_at(0, &vec![9u8; CS]).unwrap();
         s.release_chunk(0);
-        s.write_at(CS as u64 + 100, b"new").unwrap();
+        let (cs, second) = (CS as u64, BLOCK as u64);
+        s.write_at(cs + second + 100, b"new").unwrap();
         assert_eq!(s.slots[&1].at, 0, "setup: the slot is reused");
-        let mut got = vec![1u8; CS];
-        s.read_at(CS as u64, &mut got).unwrap();
-        let mut want = vec![0u8; CS];
+        let mut got = vec![1u8; BLOCK];
+        s.read_at(cs + second, &mut got).unwrap();
+        let mut want = vec![0u8; BLOCK];
         want[100..103].copy_from_slice(b"new");
         assert_eq!(got, want);
+        // Blocks nobody wrote have no content to give: before it, after
+        // it, in a chunk with no slot.
+        for never in [cs, cs + 2 * second, cs + 3 * second, 0, 9 * cs] {
+            assert!(
+                matches!(s.read_at(never, &mut got),
+                    Err(StagingError::NotWritten { offset }) if offset == never),
+                "{never}"
+            );
+        }
+    }
+
+    /// A write the disk cuts short, inside its second block: the first
+    /// block is the new bytes, the second (neither old nor new) is refused,
+    /// the third is still the old ones.
+    #[test]
+    fn a_write_cut_short_leaves_no_torn_block_readable() {
+        let dir = TempDir::new().unwrap();
+        let node = budget(1 << 20);
+        let mut s = Staging::create(dir.path(), 1, 0, 4 * BLOCK as u32, node, host_fs()).unwrap();
+        s.write_at(0, &vec![1; 3 * BLOCK]).unwrap();
+        CUT_WRITE.with(|c| c.set(Some(BLOCK + 10)));
+        s.write_at(0, &vec![2; 3 * BLOCK]).unwrap_err();
+        let block = BLOCK as u64;
+        let mut got = vec![0u8; BLOCK];
+        s.read_at(0, &mut got).unwrap();
+        assert!(got == [2; BLOCK], "the block that landed");
+        assert!(is_damage(s.read_at(block, &mut got), block));
+        s.read_at(2 * block, &mut got).unwrap();
+        assert!(got == [1; BLOCK], "the block not reached");
+        s.write_at(block, &vec![2; BLOCK]).unwrap();
+        s.read_at(block, &mut got).unwrap();
+        assert!(got == [2; BLOCK], "written again");
     }
 
     /// Writes and reads of any alignment give what a plain buffer does.
@@ -1393,6 +1461,7 @@ mod tests {
         let mut s =
             Staging::create(dir.path(), 1, 0, CS as u32, budget(1 << 20), host_fs()).unwrap();
         let mut model = vec![0u8; LEN];
+        let mut written = [false; LEN / BLOCK];
         let mut seed = 42u64;
         let mut next = |below: usize| {
             seed = seed
@@ -1413,9 +1482,15 @@ mod tests {
                 let data = vec![round as u8; end - start];
                 s.write_at(start as u64, &data).unwrap();
                 model[start..end].copy_from_slice(&data);
+                written[start / BLOCK..end.div_ceil(BLOCK)].fill(true);
             } else {
                 let mut got = vec![0xffu8; end - start];
-                s.read_at(start as u64, &mut got).unwrap();
+                let read = s.read_at(start as u64, &mut got);
+                if written[start / BLOCK..end.div_ceil(BLOCK)].contains(&false) {
+                    assert!(matches!(read, Err(StagingError::NotWritten { .. })));
+                    continue;
+                }
+                read.unwrap();
                 assert!(got == model[start..end], "round {round}: {start}..{end}");
             }
         }
@@ -1492,8 +1567,8 @@ mod tests {
         s.read_at(30, &mut back).unwrap();
         assert_eq!(back, data);
 
-        // Never written: zeros (a fresh slot's hole, a slot's tail past
-        // the file's end, a chunk with no slot).
+        // Not written of a written block: zeros (before the write, and past
+        // the file's end). A chunk nobody wrote is refused.
         let mut hole = vec![9u8; 30];
         s.read_at(0, &mut hole).unwrap();
         assert_eq!(hole, vec![0u8; 30]);
@@ -1501,8 +1576,10 @@ mod tests {
         s.read_at(130, &mut tail).unwrap();
         assert_eq!(tail, vec![0u8; 40]);
         let mut unadmitted = vec![9u8; 64];
-        s.read_at(640, &mut unadmitted).unwrap();
-        assert_eq!(unadmitted, vec![0u8; 64]);
+        assert!(matches!(
+            s.read_at(640, &mut unadmitted),
+            Err(StagingError::NotWritten { offset: 640 })
+        ));
     }
 
     #[test]

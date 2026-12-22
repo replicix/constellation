@@ -427,8 +427,9 @@ impl View {
             }
             _ => Base::Zeros,
         };
-        let ws = &*ws;
-        let gap = |from: u64, to: u64, out: &mut ReadData| -> Result<(), Code> {
+        // The staged copy was damaged, and the chunk taken from the store.
+        let mut refetched = false;
+        let mut gap = |from: u64, to: u64, out: &mut ReadData| -> Result<(), Code> {
             if from >= to {
                 return Ok(());
             }
@@ -439,10 +440,15 @@ impl View {
                     let have = (*valid).min(rel_to).saturating_sub(rel_from);
                     if have > 0 {
                         let mut buf = vec![0u8; have];
-                        ws.staging
-                            .read_at(from, &mut buf)
-                            .map_err(|e| staging_code(&e))?;
-                        out.push(Bytes::from(buf));
+                        if ws.staging.read_at(from, &mut buf).is_ok() {
+                            out.push(Bytes::from(buf));
+                        } else {
+                            let hash = &base.chunks[&idx];
+                            let chunk = self.fetch_chunk_for_inode(Some(ino), hash)?;
+                            ws.staging.forget_damage(from, from + have as u64);
+                            refetched = true;
+                            out.push(chunk.slice(rel_from..rel_from + have));
+                        }
                     }
                     have
                 }
@@ -467,7 +473,12 @@ impl View {
             out.push(Bytes::from(buf));
             at = to;
         }
-        gap(at, end, out)
+        gap(at, end, out)?;
+        if refetched {
+            // The next read stages it again, over the damaged blocks.
+            ws.staged_base.remove(&idx);
+        }
+        Ok(())
     }
 
     /// Stage base chunk `hash` (fetched as `chunk`) of dirty chunk `idx`:
@@ -636,10 +647,18 @@ impl View {
             }
             let write_start = chunk_start + u64::from(slice.offset);
             let write_end = write_start + u64::from(slice.len);
-            if let Err(error) = ws
-                .staging
-                .write_at(write_start, &data[consumed..consumed + slice.len as usize])
-            {
+            let bytes = &data[consumed..consumed + slice.len as usize];
+            let mut staged = ws.staging.write_at(write_start, bytes);
+            // The write completes blocks from what is staged. Where that is
+            // the damaged copy of the base's chunk, it is staged again.
+            if matches!(staged, Err(crate::staging::StagingError::Damaged { .. })) {
+                if let Some(hash) = ws.staged_base.get(&slice.index).map(|copy| copy.hash) {
+                    let chunk = self.fetch_chunk_for_inode(Some(ino), &hash)?;
+                    self.stage_base(ws, slice.index, &hash, &chunk);
+                    staged = ws.staging.write_at(write_start, bytes);
+                }
+            }
+            if let Err(error) = staged {
                 // Some of it may have landed, over bytes the chunk's
                 // staged base held: no longer to be trusted.
                 ws.staged_base.remove(&slice.index);

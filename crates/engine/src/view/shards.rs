@@ -445,7 +445,8 @@ impl WriteShards {
     }
 
     /// Whether `ino`'s attached session cannot be published because the
-    /// disk lost bytes of it (`Staging::is_damaged`).
+    /// disk lost bytes of it (`Staging::is_damaged`). A flush in flight has
+    /// it detached: ask under the inode's operation lock to be sure.
     pub(super) fn is_damaged(&self, ino: Ino) -> bool {
         self.lock(ino)
             .get(&ino)

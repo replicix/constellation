@@ -21,6 +21,14 @@ use constellation_vfs::{
     XattrNameBuf,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: runs once in a `release` that found itself the last one,
+    /// before it lets go of what the inode holds.
+    pub(super) static AFTER_LAST_CLOSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The stored form of a name, or answer `NameTooLong` and return.
 macro_rules! checked_name {
     ($self:expr, $name:expr, $r:ident) => {
@@ -1914,6 +1922,7 @@ impl Vfs for View {
                     let still_open = *n;
                     if last {
                         opens.remove(&ino);
+                        self.lost_writes.lock().unwrap().remove(&ino);
                         self.prefetch.forget(ino);
                     }
                     (last, still_open)
@@ -1937,16 +1946,13 @@ impl Vfs for View {
         self.drop_passthrough(ino, still_open);
         if last {
             self.forget_discard_errors(ino);
-            // Every writer's close has answered `EIO` for it, and no one is
-            // left to write the lost bytes again: the file is its last
-            // committed content from here on.
-            if self.writes.is_damaged(ino) && self.drop_writes(ino) {
-                tracing::error!(
-                    ino,
-                    "the last close dropped writes the local disk had lost bytes of (EIO); \
-                     the file keeps its last committed content"
-                );
-            }
+            #[cfg(test)]
+            AFTER_LAST_CLOSE.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            self.drop_damaged_if_closed(ino);
         }
         // Orphan reap on last close (unlink-while-open, DESIGN.md §3),
         // with the write session a flush kept for the descriptors

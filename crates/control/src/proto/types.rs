@@ -3063,9 +3063,9 @@ pub struct CacheStatus {
     /// with no open dirty inode.
     pub staging_bytes: u64,
     pub staging_budget_bytes: u64,
-    /// Files whose written, not yet uploaded bytes the local disk lost since
-    /// the daemon started: their `fsync` and close answered `EIO`, and
-    /// nothing damaged was uploaded.
+    /// Files with staged bytes the local disk lost since the daemon started.
+    /// Where these were written and not yet uploaded, `fsync` and close
+    /// answered `EIO`; nothing damaged was uploaded.
     pub staging_damaged_files: u64,
     /// The latest of these files, oldest first, at most 16: path and inode.
     pub staging_damaged_latest: Vec<String>,

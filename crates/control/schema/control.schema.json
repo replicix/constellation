@@ -967,7 +967,7 @@
           "type": "integer"
         },
         "staging_damaged_files": {
-          "description": "Files whose written, not yet uploaded bytes the local disk lost since\nthe daemon started: their `fsync` and close answered `EIO`, and\nnothing damaged was uploaded.",
+          "description": "Files with staged bytes the local disk lost since the daemon started.\nWhere these were written and not yet uploaded, `fsync` and close\nanswered `EIO`; nothing damaged was uploaded.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
