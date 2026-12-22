@@ -1747,6 +1747,9 @@ pub(crate) struct LeaveMark {
     /// row, and when the operator's leave fails the node, still leaving,
     /// falls back to a mark of that note (`leave_fail_operator`).
     pub note: Option<u64>,
+    /// The journal's tip when this root first saw that nothing names the node
+    /// any more ([`Core::leave_unnamed`]).
+    pub unnamed_at: Option<u64>,
 }
 
 /// A note from a leaving node to its root, until acknowledged.
@@ -2051,6 +2054,11 @@ pub(crate) struct DelegationState {
     /// What of other nodes' rows this node's own leave waits for, as of the
     /// last look (`status`).
     pub leave_waits_on: Option<String>,
+    /// The root knows of this node's own leave: from here to its end this node
+    /// takes no row as a delegate's backup and says nothing to the delegate
+    /// (its refusal would stop the stream). What it holds is counted only
+    /// after this: nothing acknowledged is missing from the count.
+    pub leave_silent: bool,
     /// The root that acknowledged this node's leave note (`LEAVE_NOTE_GEN`):
     /// the leave counts only once the current root is that one.
     pub leave_told: Option<NodeId>,
@@ -4206,6 +4214,7 @@ impl Core {
         }
         // Plan 43 C2 (D4): the group each held generation's table records.
         self.deleg_group_refresh(replica);
+        self.deleg_drop_leaving_backups(replica);
         // The root side.
         let level = self.root_deleg_level(now);
         self.dl.root_synced = level;
@@ -7516,19 +7525,66 @@ impl Core {
         }
     }
 
+    /// The log says that a node leaves: it is no backup of a generation held
+    /// here any more, and no request to record it as one is pending. The
+    /// group's record follows by its own rule ([`Self::deleg_group_maintain`]).
+    fn deleg_drop_leaving_backups(&mut self, replica: &dyn Replica) {
+        let names = |d: &DelegateState| {
+            d.backup
+                .into_iter()
+                .chain(d.group_requested.iter().flatten().copied())
+                .collect::<Vec<_>>()
+        };
+        if self.dl.mine.values().all(|d| names(d).is_empty()) {
+            return;
+        }
+        // (Unreadable: judged again at the next sync.)
+        let Ok(rows) = replica.deleg_leaves() else {
+            return;
+        };
+        let leaving = |n: &NodeId| rows.get(n).is_some_and(|r| r.leaving);
+        for (gen, d) in &mut self.dl.mine {
+            // (No root grants it any more, so it would be pending for ever. A
+            // record of it can't be on its way: a root that has the leave row
+            // journals none, and one from before it is applied before it.)
+            if d.group_requested.iter().flatten().any(leaving) {
+                d.group_requested = None;
+            }
+            if !d.backup.as_ref().is_some_and(leaving) {
+                continue;
+            }
+            tracing::info!(
+                node = self.cfg.node_id,
+                gen = %constellation_meta::delegation::GenLabel::of(gen),
+                backup = ?d.backup,
+                "delegate dropped a backup that leaves"
+            );
+            d.backup = None;
+            d.backup_failures = 0;
+            if let Some((req, _)) = d.backup_inflight.take() {
+                self.dl.by_req.remove(&req);
+            }
+        }
+    }
+
     /// Phase 2b: pick a backup for each generation held here (M9's
     /// candidate rule: a write-eligible peer within the RTT budget,
     /// connected the longest), never the root itself.
-    fn deleg_backup_select(&mut self, now: Now, out: &mut Vec<Action>) {
+    fn deleg_backup_select(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         if self.cfg.backup_rtt_budget_ms == 0 {
             return;
         }
-        let root = self.root_node();
-        let candidates = self.backup_candidates(now);
-        let mut chosen = Vec::new();
         let mut backed = self.dl.mine.values().filter(|d| d.backup.is_some()).count();
+        let wanted = |d: &DelegateState| d.backup.is_none() && !d.backup_sealed && !d.stopped;
+        if backed >= self.cfg.delegation_backed_gens_max || !self.dl.mine.values().any(wanted) {
+            return;
+        }
+        let root = self.root_node();
+        let mut candidates = self.backup_candidates(now);
+        candidates.retain(|n| !self.is_leaving(*n, replica));
+        let mut chosen = Vec::new();
         for d in self.dl.mine.values_mut() {
-            if d.backup.is_some() || d.backup_sealed || d.stopped {
+            if !wanted(d) {
                 continue;
             }
             if backed >= self.cfg.delegation_backed_gens_max {
@@ -7807,6 +7863,11 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         self.note_foreign(now, replica, out);
+        // (Not taken either: what this node has it waits for.)
+        if self.dl.leave_silent {
+            self.stats.backup_acks_withheld += 1;
+            return;
+        }
         // A seal flag that cannot be read is not "not sealed": after a
         // restart only the store knows the seal, and an append taken over it
         // is acknowledged to the old delegate as held by its group while the
@@ -8656,7 +8717,7 @@ impl Core {
         }
         self.deleg_stream(now, replica, out);
         // Phase 2b: the delegate's backup.
-        self.deleg_backup_select(now, out);
+        self.deleg_backup_select(now, replica, out);
         self.deleg_group_maintain(now, replica, out);
         self.deleg_backup_stream(now, replica, out);
         // Root-side parked executions waiting for `deps` (and, phase 2b,
@@ -10303,7 +10364,11 @@ impl Core {
                     }
                 }
             }
-            if let Some(want) = group_change {
+            // (A node that leaves is recorded in no group: it retires once
+            // none names it. Its delegate asks for another set.)
+            if let Some(want) =
+                group_change.filter(|want| !want.iter().any(|n| self.is_leaving(*n, replica)))
+            {
                 self.deleg_journal_group(gen, want, replica);
             }
             tracing::debug!(
@@ -12749,10 +12814,65 @@ impl Core {
         }
     }
 
+    /// The live streams whose recorded group names `node`, with their
+    /// delegates: a root that ends one asks every member, and waits for it.
+    /// `None`: unreadable.
+    fn streams_backed_by(&self, node: NodeId, replica: &dyn Replica) -> Option<Vec<(u64, NodeId)>> {
+        let mut gens = Vec::new();
+        for s in replica.delegation_table().streams() {
+            let group = replica.deleg_group(s.gen).ok()?;
+            if group.is_some_and(|g| g.backups.contains(&node)) {
+                gens.push((s.gen, s.node));
+            }
+        }
+        Some(gens)
+    }
+
+    /// Whether nothing names `node`, which leaves, as a member any more: no
+    /// lease of this root and no group of a live stream, the records that say
+    /// so durable. Named, it may have the only other copy of what its root or
+    /// a delegate answered, and whoever takes over from them asks it and
+    /// waits. From here on nothing names it again ([`Self::is_leaving`]).
+    fn leave_unnamed(&mut self, node: NodeId, replica: &dyn Replica) -> bool {
+        let named = self.lease_may_name(node)
+            || self
+                .streams_backed_by(node, replica)
+                .is_none_or(|gens| !gens.is_empty());
+        let Some(mark) = self.dl.leaving.get_mut(&node) else {
+            return false;
+        };
+        if named {
+            mark.unnamed_at = None;
+            return false;
+        }
+        let tip = *mark.unnamed_at.get_or_insert_with(|| replica.journal_tip());
+        self.leave_row_durable(tip)
+    }
+
+    /// Why a leave of `node` did not end, if this root's lease or a stream's
+    /// group still names it.
+    fn leave_still_named(&self, node: NodeId, replica: &dyn Replica) -> Option<String> {
+        if self.lease_may_name(node) {
+            return Some(format!(
+                "node {node} is still a backup in this root's lease: rows acknowledged with its \
+                 copy are not in the log yet; run the leave again once S3 answers and `status` \
+                 shows no journal backlog"
+            ));
+        }
+        let (gen, delegate) = *self.streams_backed_by(node, replica)?.first()?;
+        Some(format!(
+            "node {node} is still the backup of node {delegate}'s stream {}: rows acknowledged \
+             with its copy are not in the log yet; run the leave again once they are (if node \
+             {delegate} is gone for good too, run repair abandon --node {delegate} first)",
+            constellation_meta::delegation::GenLabel::of(gen)
+        ))
+    }
+
     /// What this node's own leave waits for of other nodes' rows: it
     /// acknowledged them, their owner answered clients on them, and no claimant
-    /// can ask a retired node for them. `None`: nothing. (Asked only once this
-    /// node acknowledges no row any more: `leave_self` refuses the holder's.)
+    /// can ask a retired node for them. `None`: nothing. (It counts only once this
+    /// node acknowledges no row any more: `leave_self` refuses the holder's,
+    /// `leave_silent` leaves the delegates' unanswered.)
     fn leave_waits_for_owners(&self, replica: &dyn Replica) -> Option<String> {
         let held = match replica.held_for_others() {
             Ok(held) => held,
@@ -12772,6 +12892,27 @@ impl Core {
         }
         for (epoch, rows) in &held.epochs {
             parts.push(format!("{rows} rows of the root of lease epoch {epoch}"));
+        }
+        let gen_label = constellation_meta::delegation::GenLabel;
+        let owners: BTreeMap<u64, NodeId> = replica
+            .delegation_table()
+            .streams()
+            .map(|s| (s.gen, s.node))
+            .collect();
+        for (gen, rows) in &held.streams {
+            parts.push(match owners.get(gen) {
+                Some(node) => format!("{rows} rows of node {node}'s stream {}", gen_label(*gen)),
+                None => format!("{rows} rows of the ended stream {}", gen_label(*gen)),
+            });
+        }
+        match self.streams_backed_by(self.me(), replica) {
+            Some(gens) => parts.extend(gens.iter().map(|(gen, node)| {
+                format!(
+                    "node {node} to drop it as the backup of stream {}",
+                    gen_label(*gen)
+                )
+            })),
+            None => parts.push("the backups of the streams (unreadable)".into()),
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }
@@ -18408,6 +18549,7 @@ impl Core {
                 last_note: now.wait,
                 journaled: m.journaled.filter(|(r, _)| *r == 0),
                 note: if m.operator { m.note } else { Some(m.req) },
+                unnamed_at: m.unnamed_at,
             },
             // (A delayed duplicate of an older note only keeps it fresh.)
             Some(m) if req < m.req => LeaveMark {
@@ -18420,6 +18562,7 @@ impl Core {
                 last_note: now.wait,
                 journaled: m.journaled.filter(|(r, _)| *r == req),
                 note: None,
+                unnamed_at: m.unnamed_at,
             },
             None => LeaveMark {
                 req,
@@ -18427,6 +18570,7 @@ impl Core {
                 last_note: now.wait,
                 journaled: None,
                 note: None,
+                unnamed_at: None,
             },
         };
         self.dl.leave_note_seen.remove(&node);
@@ -20262,6 +20406,7 @@ impl Core {
                         .and_then(|m| m.journaled)
                         .is_some_and(|(_, jseq)| self.leave_row_durable(jseq));
                     held_back |= !durable;
+                    held_back |= !self.leave_unnamed(from, replica);
                 }
             } else {
                 // (Remembered also when nothing is marked: a delayed
@@ -20323,6 +20468,7 @@ impl Core {
         let pending = self.dl.leave_tell.take();
         self.dl.leave_self = false;
         self.dl.leave_waits_on = None;
+        self.dl.leave_silent = false;
         let own = self.dl.leave_own.take();
         if self.root_usable(now) {
             // S-3: keyed on the log's row, not on this tenure's journaling:
@@ -20505,6 +20651,7 @@ impl Core {
                 }
             }
             if w.who == me {
+                self.dl.leave_silent |= self.leave_told_ok(now);
                 self.dl.leave_waits_on = self.leave_waits_for_owners(replica);
             }
             let done = if w.who == me {
@@ -20563,6 +20710,7 @@ impl Core {
                 // answer waits for it. A row that could not be journaled is
                 // tried again.)
                 self.leave_operator_row_retry(now, w.who, replica);
+                let unnamed = self.leave_unnamed(w.who, replica);
                 // (And no stream of the node is listed, one with no subtree
                 // left too: `streams` counts subtrees, and `dl.gens` has no
                 // entry for a released stream this root has not taken on
@@ -20582,9 +20730,7 @@ impl Core {
                         .get(&w.who)
                         .and_then(|m| m.journaled)
                         .is_some_and(|(_, jseq)| self.leave_row_durable(jseq))
-                    // (Named, it may have the only other copy of what this
-                    // root acknowledged, and a claimant would wait for it.)
-                    && !self.lease_may_name(w.who)
+                    && unnamed
             };
             if done {
                 out.push(Action::ControlDone {
@@ -20610,17 +20756,8 @@ impl Core {
                     if !held.is_empty() {
                         Some(Self::leave_abandon_first(w.who, &held))
                     } else {
-                        self.lock_held_batches_of(w.who).or_else(|| {
-                            self.lease_may_name(w.who).then(|| {
-                                format!(
-                                    "node {} is still a backup in this root's lease: rows \
-                                     acknowledged with its copy are not in the log yet; run the \
-                                     leave again once S3 answers and `status` shows no journal \
-                                     backlog",
-                                    w.who
-                                )
-                            })
-                        })
+                        self.lock_held_batches_of(w.who)
+                            .or_else(|| self.leave_still_named(w.who, replica))
                     }
                 } else {
                     let why = Self::leave_waits_for_log(replica)

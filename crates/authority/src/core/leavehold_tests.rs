@@ -266,6 +266,22 @@ fn a_leaving_backup_waits_for_its_roots_rows_and_takes_no_more() {
         "dropped with rows only it has"
     );
     assert_eq!(p.leave_after(500), None);
+    // An append it refuses says that the root is there and what the log has.
+    p.ship();
+    let heard = p.backup.core.bk.last_heard;
+    p.write(3, "c");
+    assert!(
+        p.backup.core.bk.last_heard > heard,
+        "takes the root for dead"
+    );
+    assert_eq!(tail_rids(&p.backup), [] as [Rid; 0], "keeps logged rows");
+    assert_eq!(p.leave_after(500), None, "it is listed");
+    let on = p.backup.core.deleg_view().leave_waits_on;
+    assert!(
+        on.as_ref()
+            .is_some_and(|v| v.contains("node 1 to drop it as its backup")),
+        "{on:?}"
+    );
     p.ship();
     p.run(1_000);
     assert_eq!(p.root.core.lease.backups(), [0u64; 0]);
@@ -382,9 +398,65 @@ fn a_root_lists_no_node_that_leaves() {
     let out = leave_tick(&mut p.root, 500);
     p.talk(out);
     assert_eq!(p.retired, Some(Ok(())));
+    p.acks.clear();
     p.run(3_000);
-    assert_eq!(p.root.core.ack.candidate, None);
+    assert_eq!(p.acks, [] as [bool; 0], "asked to be a backup");
     assert_eq!(p.root.core.lease.backups(), [0u64; 0]);
+    // Nor one it was already bringing up.
+    p.root.core.ack.candidate = Some(2);
+    p.run(100);
+    assert_eq!(p.root.core.ack.candidate, None);
+}
+
+/// A node may be asked for its tail as long as any lease of this root that is
+/// in S3, or may be, names it.
+#[test]
+fn a_node_is_named_by_every_lease_that_may_be_in_s3() {
+    let mut p = Pair::new();
+    p.root.core.cfg.backup_stable_ms = 0;
+    p.root.core.cfg.backup_reconfig_min_ms = 1_000;
+    let named = |p: &Pair| [2, 5, 6].map(|n| p.root.core.lease_may_name(n));
+    assert_eq!(named(&p), [true, false, false], "the lease held");
+
+    // The tail it inherited is in that group's copies only.
+    let held = &mut p.root.core.lease.held.as_mut().unwrap().0;
+    held.inherited_tail = Some(Box::new(replicix_objcas::InheritedTail {
+        epoch: 1,
+        config_version: 1,
+        members: vec![5],
+        through: 1,
+        kept: false,
+        holder: 0,
+    }));
+    assert_eq!(named(&p), [true, true, false], "the group inherited from");
+    p.root.core.lease.held.as_mut().unwrap().0.inherited_tail = None;
+
+    // A CAS whose answer was lost may have landed.
+    p.root.core.lease.reconfig_doubt = Some(crate::core::lease::ReconfigDoubt {
+        unmarked_sealable: false,
+        backups: vec![6],
+        sets: vec![vec![6]],
+    });
+    assert_eq!(named(&p), [true, false, true], "a lost answer");
+    p.root.core.lease.reconfig_doubt = None;
+
+    // One that lists it is out, and the lease held does not list it yet.
+    p.root.core.lease.held.as_mut().unwrap().0.backups.clear();
+    p.root.core.ack.peers.clear();
+    assert_eq!(named(&p), [false; 3]);
+    for _ in 0..100 {
+        if p.root.core.ack.reconfig.is_some() {
+            break;
+        }
+        p.root.advance(100);
+        p.backup.advance(100);
+        let id = p.root.core.ack.tick_timer.expect("ticks");
+        let out = p.root.step(Event::Timer { id });
+        p.talk(out);
+    }
+    assert!(p.root.core.ack.reconfig.is_some(), "brings it up again");
+    assert_eq!(p.root.core.lease.backups(), [0u64; 0]);
+    assert_eq!(named(&p), [true, false, false], "a CAS that is out");
 }
 
 /// Rows of an earlier root's group whose owner never comes back: the leave is
@@ -415,4 +487,369 @@ fn a_leave_does_not_drop_the_copies_of_an_earlier_group() {
     assert_eq!(control_answer(&out, 5), None, "unreadable");
     let out = leave_tick(&mut h, 500);
     assert_eq!(control_answer(&out, 5), Some(Ok(())));
+}
+
+fn stream_tx(idx: u64) -> constellation_meta::DelegateTx {
+    let rid = Rid {
+        node: 3,
+        incarnation: 1,
+        seq: idx,
+    };
+    constellation_meta::DelegateTx {
+        idx,
+        rid: Some(rid),
+        records: vec![LogRecord::Completed { rid }],
+        deps: Default::default(),
+    }
+}
+
+fn group(version: u64, backups: &[NodeId]) -> LogRecord {
+    LogRecord::DelegateNodeGroup {
+        node: 3,
+        gen: 7,
+        version,
+        backups: backups.to_vec(),
+    }
+}
+
+/// Node `me` over a log with `/d` delegated to node 3 (generation 7), whose
+/// recorded backup is node 4; node 1 is the root.
+fn over_a_backed_stream(me: NodeId) -> Harness {
+    let mut h = Harness::new(me);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.lease.cached_holder = Some(1);
+    delegated_to_me(&h.meta, 3);
+    logged(&mut h, 2, &[], &[group(1, &[4])]);
+    h
+}
+
+/// The log's segment `seq` reaches `h`: `records`, and rows of streams.
+fn logged(h: &mut Harness, seq: u64, streams: &[(u64, u64)], records: &[LogRecord]) -> Vec<Action> {
+    Replica::apply_segment(&h.meta, seq, 1, 0, &[], streams, records).unwrap();
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    out
+}
+
+/// The delegate's append of row `idx` to node 4: what it is acknowledged
+/// through (`None`: no answer).
+fn stream_append(h: &mut Harness, idx: u64) -> Option<u64> {
+    let out = h.step(Event::Peer {
+        from: 3,
+        msg: PeerMsg::DelegBackupAppend {
+            req: OpId(100 + idx),
+            gen: 7,
+            txs: vec![stream_tx(idx)],
+        },
+    });
+    sends(&out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::DelegBackupAck {
+            acked,
+            sealed: false,
+            ..
+        } => Some(*acked),
+        _ => None,
+    })
+}
+
+/// The root has the note of node 4's leave: its answer.
+fn root_knows(h: &mut Harness, out: &[Action]) -> Vec<Action> {
+    let req = sends(out)
+        .into_iter()
+        .find_map(|(to, m)| match m {
+            PeerMsg::DelegateStream { req, gen: 0, .. } if to == 1 => Some(*req),
+            _ => None,
+        })
+        .expect("a leave note");
+    h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegateStreamAck {
+            req,
+            gen: 0,
+            round: 0,
+            through: 0,
+            committed: 0,
+            refused: false,
+            archive_bound: false,
+            committed_on_group: 0,
+        },
+    })
+}
+
+fn leaving_row(node: NodeId, leaving: bool) -> LogRecord {
+    LogRecord::NodeLeaving {
+        node,
+        req: 900,
+        leaving,
+    }
+}
+
+/// The defect at a delegate's backup. Once the root knows of the leave it is
+/// silent (a refusal would stop the stream): it takes no row and answers none.
+/// A row it acknowledged between the leave's start and that is counted: the
+/// leave waits until the log has it, and until no group names the node. The
+/// root that ends the stream is still handed everything. Fails before: the
+/// leave was answered with the rows held.
+#[test]
+fn a_leaving_backup_of_a_delegate_waits_for_the_streams_rows() {
+    let mut h = over_a_backed_stream(4);
+    assert_eq!(stream_append(&mut h, 1), Some(1));
+    let out = release_grants(&mut h, 5);
+    assert_eq!(control_answer(&out, 5), None);
+    assert_eq!(stream_append(&mut h, 2), Some(2), "the root does not know");
+    let out = root_knows(&mut h, &out);
+    assert_eq!(control_answer(&out, 5), None, "left with node 3's rows");
+    assert_eq!(stream_append(&mut h, 3), None, "it vouched for a row");
+    assert_eq!(h.meta.held_for_others().unwrap().streams, [(7, 2)].into());
+    let waits = h.core.deleg_view().leave_waits_on.unwrap();
+    assert!(waits.contains("2 rows of node 3's stream"), "{waits}");
+
+    // The delegate is gone: the root asks for its rows.
+    let out = h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegSeal {
+            req: OpId(41),
+            gen: 7,
+        },
+    });
+    let sealed = sends(&out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::DelegSealed {
+            sealed: true, txs, ..
+        } => Some(txs.iter().map(|t| t.idx).collect::<Vec<_>>()),
+        _ => None,
+    });
+    assert_eq!(sealed, Some(vec![1, 2]));
+
+    // The rows reach the log, then the group without it.
+    let steps: [(&[(u64, u64)], LogRecord, &str); 3] = [
+        (&[(7, 1)], group(1, &[4]), "1 rows of node 3's stream"),
+        (&[(7, 2)], group(1, &[4]), "drop it as the backup"),
+        (&[], group(2, &[]), ""),
+    ];
+    for (seq, (streams, record, waits)) in (3..).zip(steps) {
+        let mut out = logged(&mut h, seq, streams, &[record]);
+        out.extend(leave_tick(&mut h, 500));
+        let on = h.core.deleg_view().leave_waits_on.unwrap_or_default();
+        if waits.is_empty() {
+            assert_eq!(control_answer(&out, 5), Some(Ok(())), "{on}");
+        } else {
+            assert_eq!(control_answer(&out, 5), None);
+            assert!(on.contains(waits), "{on}");
+        }
+    }
+}
+
+/// A leave that ran out of time: the backup answers its delegate again.
+#[test]
+fn a_backup_of_a_delegate_whose_leave_failed_answers_again() {
+    let mut h = over_a_backed_stream(4);
+    stream_append(&mut h, 1);
+    let out = release_grants(&mut h, 5);
+    root_knows(&mut h, &out);
+    assert_eq!(stream_append(&mut h, 2), None);
+    let wait = h.core.leave_wait_ms() as u64 + 1_000;
+    let out = leave_tick(&mut h, wait);
+    let why = control_answer(&out, 5).expect("answered").unwrap_err();
+    assert!(why.contains("1 rows of node 3's stream"), "{why}");
+    assert_eq!(stream_append(&mut h, 2), Some(2));
+    // And a new leave starts by telling the root: not silent before.
+    release_grants(&mut h, 6);
+    assert_eq!(stream_append(&mut h, 3), Some(3));
+}
+
+/// The delegate drops a backup that the log says leaves, with the append in
+/// flight and the request to record it, chooses none that leaves, and takes
+/// the node back once the log says that it stays.
+#[test]
+fn a_delegate_has_no_backup_that_leaves() {
+    let mut h = over_a_backed_stream(3);
+    h.core.cfg.backup_rtt_budget_ms = 50;
+    h.core.cfg.backups_max = 1;
+    h.core.cfg.backup_stable_ms = 0;
+    h.step(roster_ev(vec![1, 3, 4], WaitMs(i64::MAX)));
+    h.step(Event::Peers {
+        registry_complete: true,
+        links: vec![crate::event::PeerLink {
+            node: 4,
+            connected: true,
+            last_seen: None,
+            rtt_ms: Some(5),
+            since: Some(WaitMs(0)),
+        }],
+        lapses: 0,
+    });
+    assert_eq!(h.core.dl.mine[&7].backup, Some(4));
+    let req = OpId(77);
+    let d = h.core.dl.mine.get_mut(&7).unwrap();
+    d.backup_inflight = Some((req, 1));
+    d.group_requested = Some(vec![4]);
+    let kind = crate::core::delegate::ReqKind::BackupAppend;
+    h.core.dl.by_req.insert(req, (7, kind));
+
+    logged(&mut h, 3, &[], &[leaving_row(4, true)]);
+    let d = &h.core.dl.mine[&7];
+    assert_eq!((d.backup, d.backup_inflight), (None, None));
+    assert_eq!(d.group_requested, Some(Vec::new()), "asks for another set");
+    assert!(
+        !h.core.dl.by_req.contains_key(&req),
+        "its failure would count"
+    );
+    h.advance(100);
+    h.step(Event::Activity {
+        last_write: WaitMs(0),
+        acked_seqs: Vec::new(),
+    });
+    assert_eq!(h.core.dl.mine[&7].backup, None, "chosen though it leaves");
+
+    // A request for it from before the word came is not waited for.
+    logged(&mut h, 4, &[], &[group(2, &[])]);
+    let d = h.core.dl.mine.get_mut(&7).unwrap();
+    assert!(d.group_backups.is_empty() && d.group_requested.is_none());
+    d.group_requested = Some(vec![4]);
+    logged(&mut h, 5, &[], &[]);
+    assert_eq!(h.core.dl.mine[&7].group_requested, None);
+
+    logged(&mut h, 6, &[], &[leaving_row(4, false)]);
+    h.advance(100);
+    h.step(Event::Activity {
+        last_write: WaitMs(0),
+        acked_seqs: Vec::new(),
+    });
+    assert_eq!(h.core.dl.mine[&7].backup, Some(4), "not taken back");
+}
+
+/// The backup of a delegate leaves by itself: the root does not acknowledge
+/// its note while a group names it, or before the record that does not is
+/// durable, that of a later look included.
+#[test]
+fn a_leave_note_is_answered_when_no_group_names_the_node() {
+    let mut h = root_with_delegate_backed_by(4);
+    h.core.roster.make_singleton_for_test(1);
+    let told = |h: &mut Harness| {
+        let out = h.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::DelegateStream {
+                req: OpId(100),
+                gen: crate::core::delegate::LEAVE_NOTE_GEN,
+                round: 0,
+                txs: Vec::new(),
+                leaving: Vec::new(),
+                leaving_barriers: Vec::new(),
+                released: Some(constellation_meta::locks::ReleaseNote {
+                    leaving: true,
+                    ..Default::default()
+                }),
+                stamp: None,
+            },
+        });
+        sends(&out)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                PeerMsg::DelegateStreamAck { refused, .. } => Some(!*refused),
+                _ => None,
+            })
+            .expect("answered")
+    };
+    let ship = |h: &mut Harness| {
+        let tip = h.meta.journal_tip().unwrap();
+        h.core.note_shipped(&[], tip);
+    };
+    let group = |h: &mut Harness, req: u64, backup: Option<NodeId>| {
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegRenew {
+                req: OpId(req),
+                gen: 7,
+                round: 1,
+                backup,
+                stream_head: 0,
+                stream_head_at: 0,
+                first: false,
+                stamp: None,
+            },
+        })
+    };
+    assert!(!told(&mut h));
+    ship(&mut h);
+    assert!(!told(&mut h), "a group names it");
+    group(&mut h, 2, None);
+    assert!(!told(&mut h), "the group's record is not durable");
+    ship(&mut h);
+    assert!(told(&mut h));
+
+    // Named again (a lease's lost answer), and then not: from a later record.
+    h.core.lease.reconfig_doubt = Some(crate::core::lease::ReconfigDoubt {
+        unmarked_sealable: false,
+        backups: vec![4],
+        sets: vec![vec![4]],
+    });
+    assert!(!told(&mut h));
+    h.core.lease.reconfig_doubt = None;
+    let (rid, op) = (h.rid(1), h.create("later"));
+    h.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op,
+        tag: Default::default(),
+    });
+    assert!(!told(&mut h), "judged by the record of the first look");
+    ship(&mut h);
+    assert!(told(&mut h));
+}
+
+/// An operator retires the backup of a delegate: the root records it in no
+/// group again, and the retirement waits until no group names the node and
+/// the record that says so is durable; out of time it names the delegate and
+/// the way out.
+#[test]
+fn an_operators_leave_waits_for_the_groups_that_name_the_node() {
+    for ends in [true, false] {
+        let mut h = root_with_delegate_backed_by(4);
+        let renew = |h: &mut Harness, req: u64, backup: Option<NodeId>| {
+            h.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::DelegRenew {
+                    req: OpId(req),
+                    gen: 7,
+                    round: 1,
+                    backup,
+                    stream_head: 0,
+                    stream_head_at: 0,
+                    first: false,
+                    stamp: None,
+                },
+            })
+        };
+        let named = |h: &Harness| Replica::deleg_group(&h.meta, 7).unwrap().unwrap().backups;
+        assert_eq!(named(&h), [4]);
+        h.core.roster.make_singleton_for_test(1);
+        h.step(Event::Control {
+            op: OpId(9),
+            req: Control::EndGrantsOf { node: 4 },
+        });
+        let ship = |h: &mut Harness| {
+            let tip = h.meta.journal_tip().unwrap();
+            h.core.note_shipped(&[], tip);
+        };
+        ship(&mut h);
+        let out = leave_tick(&mut h, 500);
+        assert_eq!(control_answer(&out, 9), None, "a group names it");
+        if ends {
+            renew(&mut h, 2, None);
+            assert_eq!(named(&h), [0u64; 0]);
+            renew(&mut h, 3, Some(4));
+            assert_eq!(named(&h), [0u64; 0], "recorded though it leaves");
+            ship(&mut h);
+            let out = leave_tick(&mut h, 500);
+            assert_eq!(control_answer(&out, 9), Some(Ok(())));
+        } else {
+            h.advance(h.core.leave_wait_ms() as u64);
+            h.hold(1, None);
+            let out = leave_tick(&mut h, 500);
+            let why = control_answer(&out, 9).expect("answered").unwrap_err();
+            assert!(why.contains("the backup of node 3's stream"), "{why}");
+            assert!(why.contains("repair abandon --node 3"), "{why}");
+        }
+    }
 }

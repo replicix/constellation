@@ -2732,7 +2732,6 @@ fn leave_holds_deleg_config() -> SimConfig {
         cross_ratio: 0.0,
         dirs: vec!["d1".into()],
         delegations: vec![("d1".into(), 2)],
-        await_dead_delegates: true,
         faults: vec![
             ScheduledFault {
                 at_ms: 1_200,
