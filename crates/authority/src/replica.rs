@@ -789,6 +789,9 @@ pub trait Replica {
     /// says about another node's rows may then be counted, so it says nothing:
     /// no later takeover asks a retired node for them.
     fn may_be_retired(&self) -> bool;
+    /// The rows held here for other nodes that the log does not carry yet
+    /// (`Meta::held_for_others`).
+    fn held_for_others(&self) -> Result<constellation_meta::HeldForOthers, MetaError>;
     fn deleg_backup_clear(&self, gen: u64);
     /// Plan 46 M1.2 step 7 (c3-spec D6): the previous roots the next root of
     /// `gen` still has to seal (persisted); `None`: unreadable.
@@ -2201,6 +2204,10 @@ impl Replica for Meta {
             tracing::warn!(%error, "reading whether this node was retired failed");
             true
         })
+    }
+
+    fn held_for_others(&self) -> Result<constellation_meta::HeldForOthers, MetaError> {
+        Meta::held_for_others(self)
     }
 
     fn deleg_backup_sealed(&self, gen: u64) -> Option<bool> {

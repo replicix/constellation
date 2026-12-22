@@ -2130,6 +2130,8 @@ pub struct Stats {
     /// Acknowledgements of other nodes' rows (as a backup, a delegate's
     /// backup or an epoch member) not given because this node may be retired.
     pub backup_acks_withheld: u64,
+    /// Appends of a holder refused because this node leaves the cluster.
+    pub backup_appends_refused_leaving: u64,
     /// Backup of a delegate: transactions persisted, seals.
     pub deleg_backup_persisted: u64,
     pub deleg_backup_seals: u64,

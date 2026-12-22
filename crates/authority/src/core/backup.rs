@@ -592,9 +592,6 @@ pub(crate) struct AckState {
     /// reconfiguration CAS after the journal is shipped through it.
     pub(crate) inherited_last: Option<u64>,
     pub peers: BTreeMap<NodeId, BackupPeer>,
-    /// Candidates that answered `sealed` for the epoch held: never asked
-    /// again for it (EC2 follow-up (e)).
-    pub(crate) refused_epoch: BTreeMap<NodeId, Epoch>,
     /// A peer streamed to before it is added to the lease.
     pub candidate: Option<NodeId>,
     pub(crate) reconfig: Option<Reconfig>,
@@ -792,8 +789,8 @@ pub(crate) struct AckState {
     /// When each node was last dropped or removed (not re-added within
     /// `backup_reconfig_min_ms`).
     last_dropped: BTreeMap<NodeId, WaitMs>,
-    /// Candidates that timed out lately: how many times in a row, and
-    /// until when they are not brought up again ([`candidate_backoff_ms`];
+    /// Candidates that timed out, and nodes that refused the epoch held,
+    /// lately: how many times in a row, and until when they are not brought up again ([`candidate_backoff_ms`];
     /// the count decays, [`candidate_strikes_after`]).
     candidate_strikes: BTreeMap<NodeId, (u32, WaitMs)>,
     /// The highest journal seq any acknowledgement of this tenure may
@@ -2288,6 +2285,25 @@ impl Core {
                 .map(|r| r.lease.backups.as_slice())
         });
         doubt.chain(out)
+    }
+
+    /// Whether a claimant of this node's lease may have to ask `node` for its
+    /// tail: the lease held names it, or one that is on its way to S3 (or may
+    /// have landed) does.
+    pub(crate) fn lease_may_name(&self, node: NodeId) -> bool {
+        let names = |l: &Lease| {
+            l.backups.contains(&node)
+                || l.inherited_tail
+                    .as_ref()
+                    .is_some_and(|t| t.members.contains(&node))
+        };
+        self.lease.held.as_ref().is_some_and(|(l, _)| names(l))
+            || self.ack.reconfig.as_ref().is_some_and(|r| names(&r.lease))
+            || self
+                .lease
+                .reconfig_doubt
+                .as_ref()
+                .is_some_and(|d| d.backups.contains(&node))
     }
 
     /// Whether journal seq `jseq` is durable now: on every committed
@@ -4944,18 +4960,8 @@ impl Core {
             .map(|l| l.node)
     }
 
-    fn backup_select(&mut self, now: Now, _replica: &dyn Replica, out: &mut Vec<Action>) {
-        // EC2 follow-up (e): a node that sealed the epoch held can never
-        // back it: not a candidate. (It still counts for whether a backup
-        // could be had: the acknowledgements wait for the archive, not for
-        // it, and never leave on this disk alone while it is linked.)
-        let epoch = self.lease.epoch();
-        self.ack.refused_epoch.retain(|_, e| Some(*e) == epoch);
-        let candidates: Vec<NodeId> = self
-            .backup_candidates(now)
-            .into_iter()
-            .filter(|n| !self.ack.refused_epoch.contains_key(n))
-            .collect();
+    fn backup_select(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+        let candidates = self.backup_candidates(now);
         if self.ack.candidate.is_some()
             || self.ack.reconfig.is_some()
             || self.lease.backups().len() >= self.cfg.backups_max
@@ -4990,7 +4996,11 @@ impl Core {
         // again, it starts from zero and likely times out the same way
         // (`stress-ng-fs-nodes`: the same loaded node re-selected every
         // ~13 s for minutes, each time re-streaming the journal). Another
-        // peer goes first meanwhile.
+        // peer goes first meanwhile. So is one that refused the epoch held.
+        // (It still counts for whether a backup could be had: the
+        // acknowledgements wait for the archive, not for it, and never leave
+        // on this disk alone while it is linked.) A node that leaves is none
+        // either.
         let Some(n) = candidates.into_iter().find(|n| {
             self.ack
                 .last_dropped
@@ -5001,6 +5011,7 @@ impl Core {
                     .candidate_strikes
                     .get(n)
                     .is_none_or(|(_, until)| now.wait >= *until)
+                && !self.is_leaving(*n, replica)
         }) else {
             return;
         };
@@ -5278,18 +5289,7 @@ impl Core {
                 self.ack.candidate = None;
                 self.ack.peers.remove(&n);
                 self.ack.last_dropped.insert(n, now.wait);
-                let strikes =
-                    candidate_strikes_after(self.ack.candidate_strikes.get(&n).copied(), now);
-                let until = now.wait.plus(candidate_backoff_ms(
-                    self.cfg.backup_reconfig_min_ms,
-                    strikes,
-                ));
-                // Entries that have decayed act as absent ones: gone
-                // (a node that left the cluster keeps none).
-                self.ack
-                    .candidate_strikes
-                    .retain(|_, (_, u)| now.wait.since(*u) < CANDIDATE_BACKOFF_MAX_MS as i64);
-                self.ack.candidate_strikes.insert(n, (strikes, until));
+                self.candidate_strike(now, n);
                 continue;
             }
             self.drop_backup(now, n, "no acknowledgement progress");
@@ -5305,6 +5305,24 @@ impl Core {
             .collect();
         for n in down {
             self.drop_backup(now, n, "link down");
+        }
+        // One that an operator retires, or that told this root it leaves:
+        // its registry entry goes once no lease names it.
+        let leaving: Vec<NodeId> = self
+            .lease
+            .backups()
+            .iter()
+            .copied()
+            .filter(|n| self.dl.leaving.contains_key(n))
+            .collect();
+        for n in leaving {
+            self.drop_backup(now, n, "leaving");
+        }
+        if let Some(n) = self.ack.candidate {
+            if self.dl.leaving.contains_key(&n) {
+                self.ack.candidate = None;
+                self.ack.peers.remove(&n);
+            }
         }
         // One that a complete read shows is no longer write-eligible (it
         // left, or is read-only) is no backup either, though its link is up
@@ -5324,6 +5342,22 @@ impl Core {
                 self.drop_backup(now, n, "not write-eligible");
             }
         }
+    }
+
+    /// One more strike for `n`: it is not brought up again before its
+    /// backoff ends ([`candidate_backoff_ms`]).
+    pub(crate) fn candidate_strike(&mut self, now: Now, n: NodeId) {
+        let strikes = candidate_strikes_after(self.ack.candidate_strikes.get(&n).copied(), now);
+        let until = now.wait.plus(candidate_backoff_ms(
+            self.cfg.backup_reconfig_min_ms,
+            strikes,
+        ));
+        // Entries that have decayed act as absent ones: gone (a node that
+        // left the cluster keeps none).
+        self.ack
+            .candidate_strikes
+            .retain(|_, (_, u)| now.wait.since(*u) < CANDIDATE_BACKOFF_MAX_MS as i64);
+        self.ack.candidate_strikes.insert(n, (strikes, until));
     }
 
     /// Reconfigure `n` out of the committed set.
@@ -5692,25 +5726,23 @@ impl Core {
         }
         self.stats.backup_acks += 1;
         if sealed {
-            // It will never acknowledge this epoch again: out of the
-            // set before anything further is acknowledged (or it is
-            // taking over, and our CAS loses).
+            // It acknowledges nothing more of this epoch: out of the set
+            // before anything further is acknowledged (or it is taking over,
+            // and our CAS loses). It sealed the epoch, or it leaves the
+            // cluster: that one is a backup again if its leave fails, so it
+            // is asked again, after a backoff (EC2 follow-up (e): without
+            // one, the next housekeeping tick brought it up again, forever).
             tracing::warn!(
                 node = self.cfg.node_id,
                 backup = from,
-                "a backup sealed our epoch"
+                "a backup refused our epoch"
             );
             if self.ack.candidate == Some(from) {
                 self.ack.candidate = None;
                 self.ack.peers.remove(&from);
-                // EC2 follow-up (e): a candidate that sealed this epoch (a
-                // seal persisted from an earlier tenure of it) refuses it
-                // for good. Not asked again this tenure: before, the next
-                // housekeeping tick (~100 ms) brought it up again, forever.
-                self.ack.refused_epoch.insert(from, epoch);
+                self.candidate_strike(now, from);
             } else {
-                self.ack.refused_epoch.insert(from, epoch);
-                self.drop_backup(now, from, "sealed");
+                self.drop_backup(now, from, "refused");
             }
             return;
         }
@@ -6625,6 +6657,29 @@ impl Core {
                 .is_some_and(|mine| mine >= epoch && self.lease.held.is_some())
             || self.ship.max_epoch > epoch;
         if superseded || from != holder {
+            reply(0, true, false, out);
+            return;
+        }
+        // This node leaves the cluster: it takes no row it would have to keep
+        // for the holder. Refused, so the holder takes it out of its backups;
+        // until that is in the lease it stays a member with everything it
+        // acknowledged before (`seal_tail_hold`), and the holder, which has
+        // just been heard, is not sealed.
+        if self.dl.leave_self {
+            if self
+                .bk
+                .role
+                .is_some_and(|r| r.epoch == epoch && r.holder == holder)
+            {
+                self.bk.last_heard = now.wait;
+                self.bk.holder_silent_since = None;
+                self.note_named_end(holder, epoch, now.wait, (clock, sent, expires));
+                if through > 0 {
+                    replica.backup_trim(epoch, through, &[]);
+                }
+                self.arm_backup_watch(now, out);
+            }
+            self.stats.backup_appends_refused_leaving += 1;
             reply(0, true, false, out);
             return;
         }

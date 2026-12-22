@@ -2048,6 +2048,9 @@ pub(crate) struct DelegationState {
     /// This node is leaving: its release notes say so to the root, and it
     /// installs no grant from here on.
     pub leave_self: bool,
+    /// What of other nodes' rows this node's own leave waits for, as of the
+    /// last look (`status`).
+    pub leave_waits_on: Option<String>,
     /// The root that acknowledged this node's leave note (`LEAVE_NOTE_GEN`):
     /// the leave counts only once the current root is that one.
     pub leave_told: Option<NodeId>,
@@ -2152,6 +2155,8 @@ pub struct DelegView {
     /// Plan 46 M1.3 step 17: the last non-stealable subtrees to leave, `(reason
     /// name, gen, subtrees, ms ago)`.
     pub last_sticky_end: Option<(String, u64, Vec<Ino>, u64)>,
+    /// What this node's own leave waits for of other nodes' rows.
+    pub leave_waits_on: Option<String>,
 }
 
 /// One non-stealable stream of [`DelegView::sticky`].
@@ -2363,6 +2368,7 @@ impl Core {
                 mine: true,
             });
         }
+        view.leave_waits_on = self.dl.leave_waits_on.clone();
         view.last_sticky_end = self
             .dl
             .last_sticky_end
@@ -12743,6 +12749,33 @@ impl Core {
         }
     }
 
+    /// What this node's own leave waits for of other nodes' rows: it
+    /// acknowledged them, their owner answered clients on them, and no claimant
+    /// can ask a retired node for them. `None`: nothing. (Asked only once this
+    /// node acknowledges no row any more: `leave_self` refuses the holder's.)
+    fn leave_waits_for_owners(&self, replica: &dyn Replica) -> Option<String> {
+        let held = match replica.held_for_others() {
+            Ok(held) => held,
+            Err(_) => return Some("the rows it holds for other nodes (unreadable)".into()),
+        };
+        let mut parts = Vec::new();
+        match self.bk.role {
+            Some(role) if held.root > 0 => parts.push(format!(
+                "{} rows of node {}, whose backup it is",
+                held.root, role.holder
+            )),
+            // (Named by the lease until its holder says otherwise: a claimant
+            // waits for the answer of every node named.)
+            Some(role) => parts.push(format!("node {} to drop it as its backup", role.holder)),
+            None if held.root > 0 => parts.push(format!("{} rows of an earlier root", held.root)),
+            None => {}
+        }
+        for (epoch, rows) in &held.epochs {
+            parts.push(format!("{rows} rows of the root of lease epoch {epoch}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
     /// Why this node's own leave did not end, if it is for operations that
     /// wait to run again.
     fn leave_waits_for_replays(replica: &dyn Replica) -> Option<String> {
@@ -19945,11 +19978,17 @@ impl Core {
             return;
         }
         if !self.cfg.delegation || !self.cfg.p2p {
-            // (No grant is made, so none is held.)
-            out.push(Action::ControlDone {
-                op,
-                result: Ok(ControlOk::Text(format!("node {node} holds no delegation"))),
-            });
+            // (No grant is made, so none is held. Nothing marks the node as
+            // leaving here either: one that runs would be listed again.)
+            let result = if self.lease_may_name(node) {
+                Err(format!(
+                    "node {node} is a backup in this root's lease; stop it, and run the leave \
+                     again once `status` does not list it as a backup"
+                ))
+            } else {
+                Ok(ControlOk::Text(format!("node {node} holds no delegation")))
+            };
+            out.push(Action::ControlDone { op, result });
             return;
         }
         // A node that is not the root cannot tell whether `node` holds
@@ -20283,6 +20322,7 @@ impl Core {
         let told = self.dl.leave_told.take();
         let pending = self.dl.leave_tell.take();
         self.dl.leave_self = false;
+        self.dl.leave_waits_on = None;
         let own = self.dl.leave_own.take();
         if self.root_usable(now) {
             // S-3: keyed on the log's row, not on this tenure's journaling:
@@ -20464,6 +20504,9 @@ impl Core {
                     self.dl.leave_own = Some((req, jseq));
                 }
             }
+            if w.who == me {
+                self.dl.leave_waits_on = self.leave_waits_for_owners(replica);
+            }
             let done = if w.who == me {
                 // (This node's own journal applies its release rows to its
                 // table at once, so the table is no witness: the root has
@@ -20513,6 +20556,7 @@ impl Core {
                     // answered have run again, or have their conflict copy:
                     // until then only this node has them.)
                     && replica.pending_replays().is_ok_and(|queue| queue.is_empty())
+                    && self.dl.leave_waits_on.is_none()
             } else {
                 // (S-4: the operator's `Ok` is the node's retirement; the
                 // row that refuses its grants is durable first, as a note's
@@ -20538,6 +20582,9 @@ impl Core {
                         .get(&w.who)
                         .and_then(|m| m.journaled)
                         .is_some_and(|(_, jseq)| self.leave_row_durable(jseq))
+                    // (Named, it may have the only other copy of what this
+                    // root acknowledged, and a claimant would wait for it.)
+                    && !self.lease_may_name(w.who)
             };
             if done {
                 out.push(Action::ControlDone {
@@ -20563,12 +20610,33 @@ impl Core {
                     if !held.is_empty() {
                         Some(Self::leave_abandon_first(w.who, &held))
                     } else {
-                        self.lock_held_batches_of(w.who)
+                        self.lock_held_batches_of(w.who).or_else(|| {
+                            self.lease_may_name(w.who).then(|| {
+                                format!(
+                                    "node {} is still a backup in this root's lease: rows \
+                                     acknowledged with its copy are not in the log yet; run the \
+                                     leave again once S3 answers and `status` shows no journal \
+                                     backlog",
+                                    w.who
+                                )
+                            })
+                        })
                     }
                 } else {
                     let why = Self::leave_waits_for_log(replica)
                         .or_else(|| Self::leave_waits_for_replays(replica))
-                        .or_else(|| self.leave_unacked());
+                        .or_else(|| self.leave_unacked())
+                        .or_else(|| {
+                            self.dl.leave_waits_on.as_ref().map(|what| {
+                                format!(
+                                    "this node still waits for {what}: they are not in the log \
+                                     yet, and may be lost with it; it stays a member; run the \
+                                     leave again once their owners have shipped them (`status` \
+                                     names a claim that waits for a node: if that node is gone \
+                                     for good, `repair abandon` first, then the leave)"
+                                )
+                            })
+                        });
                     self.leave_self_abort(now, replica, out);
                     why
                 };

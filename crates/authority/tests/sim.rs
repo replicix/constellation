@@ -382,6 +382,8 @@ fn replay_seed() {
         Ok("sticky-leave-admin") => sticky_leave_admin_config(),
         Ok("sticky-leave-root") => sticky_leave_root_config(),
         Ok("sticky-leave-root-self") => sticky_leave_root_self_config(),
+        Ok("leave-holds") => leave_holds_config(),
+        Ok("leave-holds-deleg") => leave_holds_deleg_config(),
         Ok("sticky-stale-route") => sticky_stale_route_config(),
         Ok("sticky-root-designee-inbox") => sticky_root_designee_inbox_config(),
         Ok("fresh-taker") => fresh_taker_config(),
@@ -2684,6 +2686,80 @@ fn sticky_leave_root_self_config() -> SimConfig {
         }],
         client_plan: vec![(2, 8_000, 12), (3, 8_000, 12)],
         ..far_root_writes_config()
+    }
+}
+
+/// The root's backup leaves by itself while the root is cut from S3 and answers
+/// on it; the root then dies for good, its disk lost. The leaving node has the
+/// only copy of what the root answered: it is still a member when the root
+/// dies, takes over with the rows, and leaves after.
+fn leave_holds_config() -> SimConfig {
+    SimConfig {
+        nodes: 3,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 1_100,
+                kind: FaultKind::CutS3Holder { for_ms: 8_000 },
+            },
+            ScheduledFault {
+                at_ms: 1_300,
+                kind: FaultKind::LeaveNode {
+                    node: 2,
+                    admin: false,
+                    within_ms: 90_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 2_300,
+                kind: FaultKind::CrashNode {
+                    node: 1,
+                    restart_ms: None,
+                    keep_journal: false,
+                },
+            },
+        ],
+        // (A late client has a survivor take the lease and ship.)
+        client_plan: vec![(3, 6_000, 12)],
+        ..backup_config()
+    }
+}
+
+/// The same for a delegate's backup: node 2, the delegate of `d1`, is cut from
+/// the root and answers on node 3, which leaves; node 2 dies for good, its disk
+/// lost.
+fn leave_holds_deleg_config() -> SimConfig {
+    SimConfig {
+        cross_ratio: 0.0,
+        dirs: vec!["d1".into()],
+        delegations: vec![("d1".into(), 2)],
+        await_dead_delegates: true,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 1_200,
+                kind: FaultKind::Partition {
+                    a: 1,
+                    b: 2,
+                    for_ms: 8_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 1_300,
+                kind: FaultKind::LeaveNode {
+                    node: 3,
+                    admin: false,
+                    within_ms: 90_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 2_300,
+                kind: FaultKind::CrashNode {
+                    node: 2,
+                    restart_ms: None,
+                    keep_journal: false,
+                },
+            },
+        ],
+        ..delegated_backup_config()
     }
 }
 
@@ -9691,6 +9767,8 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-leave-admin" => sticky_leave_admin_config(),
         "sticky-leave-root" => sticky_leave_root_config(),
         "sticky-leave-root-self" => sticky_leave_root_self_config(),
+        "leave-holds" => leave_holds_config(),
+        "leave-holds-deleg" => leave_holds_deleg_config(),
         "sticky-stale-route" => sticky_stale_route_config(),
         "sticky-root-designee-inbox" => sticky_root_designee_inbox_config(),
         "fresh-taker" => fresh_taker_config(),

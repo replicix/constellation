@@ -8,6 +8,7 @@ use super::Meta;
 use crate::error::MetaError;
 use crate::MetaStore as _;
 use fjall::Readable;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// fjall's version marker: without it an open makes a new, empty database
@@ -52,6 +53,25 @@ impl std::fmt::Display for Unshipped {
              transactions held for other nodes, {} answered operations not in the log yet",
             self.journal, self.uploads, self.replays, self.held_for_others, self.awaiting_log
         )
+    }
+}
+
+/// The rows a node holds for other nodes that the log does not carry yet
+/// ([`Meta::held_for_others`]). It acknowledged them, so their owners answered
+/// clients on them: their loss with this node can be the loss of the last copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldForOthers {
+    /// As the root's backup.
+    pub root: u64,
+    /// As a member of an earlier root's group, by lease epoch.
+    pub epochs: BTreeMap<u64, u64>,
+    /// As a delegate's backup, by generation.
+    pub streams: BTreeMap<u64, u64>,
+}
+
+impl HeldForOthers {
+    pub fn total(&self) -> u64 {
+        self.root + self.epochs.values().sum::<u64>() + self.streams.values().sum::<u64>()
     }
 }
 
@@ -159,6 +179,43 @@ impl Meta {
         })
     }
 
+    /// The rows this node holds for other nodes that the log does not carry
+    /// yet, by kind, all from one snapshot.
+    pub fn held_for_others(&self) -> Result<HeldForOthers, MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        super::backup::injected_read_fault()?;
+        let r = self.db.read_tx();
+        let mut held = HeldForOthers::default();
+        let mut logged = (0, 0);
+        for guard in r.iter(&self.backup_tail) {
+            let (key, value) = guard.into_inner()?;
+            let (slot, idx) = super::backup::decode_tail_key(&key)?;
+            if let Some(gen) = super::backup::gen_of_deleg_slot(slot) {
+                // (Kept until the generation ends, in the log or not.)
+                if logged.0 != gen {
+                    let key = super::local::deleg_log_idx_key(gen);
+                    logged = (
+                        gen,
+                        super::kv_number_tx(&r, &self.local, &key)?.unwrap_or(0),
+                    );
+                }
+                if idx > logged.1 {
+                    *held.streams.entry(gen).or_default() += 1;
+                }
+            } else if slot >= super::member::MEMBER_COPY_BASE {
+                if !super::member::is_hole(&value)? {
+                    *held
+                        .epochs
+                        .entry(slot - super::member::MEMBER_COPY_BASE)
+                        .or_default() += 1;
+                }
+            } else if !super::backup::is_hole(&key, &value)? {
+                held.root += 1;
+            }
+        }
+        Ok(held)
+    }
+
     /// Whether this node may be retired in the registry: it has left, or a
     /// retirement of it was sent and S3 has not told how it ended
     /// ([`LEAVE_UNSETTLED`]). Such a node vouches for nothing.
@@ -213,6 +270,60 @@ mod tests {
         assert_eq!(s.node_id.as_deref(), Some("7"));
         assert!(s.unshipped.journal > 0, "{s:?}");
         assert!(!s.unshipped.is_empty());
+    }
+
+    /// Fails before: a delegate's rows are kept until the generation ends, so
+    /// the ones the log has kept a leaving node for as long as the stream.
+    #[test]
+    fn rows_held_for_other_nodes_are_counted_by_kind_and_not_once_logged() {
+        use crate::{BackupTx, DelegateTx, LogRecord};
+        let meta = Meta::open_in_memory().unwrap();
+        assert_eq!(meta.held_for_others().unwrap(), HeldForOthers::default());
+        let tx = |n: u64, records: Vec<LogRecord>| BackupTx {
+            first: n,
+            last: n,
+            records,
+            origin: (0, 0),
+        };
+        let row = || {
+            vec![LogRecord::Completed {
+                rid: crate::Rid {
+                    node: 1,
+                    incarnation: 1,
+                    seq: 1,
+                },
+            }]
+        };
+        meta.backup_append(4, &[tx(1, row()), tx(2, Vec::new())])
+            .unwrap();
+        meta.member_copy_put(3, 1, &[tx(1, row()), tx(2, Vec::new())])
+            .unwrap();
+        let stream: Vec<_> = (1..=3)
+            .map(|idx| DelegateTx {
+                idx,
+                rid: None,
+                records: row(),
+                deps: Default::default(),
+            })
+            .collect();
+        meta.deleg_backup_append(7, 0, &stream).unwrap();
+        meta.deleg_backup_append(8, 0, &stream[..1]).unwrap();
+        let mut held = HeldForOthers {
+            root: 1,
+            epochs: [(3, 1)].into(),
+            streams: [(7, 3), (8, 1)].into(),
+        };
+        assert_eq!(meta.held_for_others().unwrap(), held);
+        assert_eq!(held.total(), 6);
+        let key = crate::store::local::deleg_log_idx_key(7);
+        for logged in [2, 3] {
+            meta.kv_set(&key, &logged.to_string()).unwrap();
+            held.streams.insert(7, 3 - logged);
+            held.streams.retain(|_, rows| *rows > 0);
+            assert_eq!(meta.held_for_others().unwrap(), held);
+        }
+        meta.kv_set(&key, "three").unwrap();
+        meta.held_for_others().unwrap_err();
     }
 
     #[test]

@@ -144,6 +144,13 @@ fn parse_read_hold_key(k: &[u8]) -> Option<(u64, u64)> {
     Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
+/// Whether a member copy's row is the hole of a rolled back one
+/// ([`hole_rolled_back_tx`]).
+pub(super) fn is_hole(value: &[u8]) -> Result<bool, MetaError> {
+    let row: MemberTx = crate::record::from_bytes_exact(value)?;
+    Ok(row.tx.records.is_empty())
+}
+
 pub(super) fn member_epoch(epoch: u64) -> u64 {
     MEMBER_COPY_BASE + epoch
 }

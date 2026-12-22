@@ -80,7 +80,9 @@ pub use store::held::{
     DROPPED_CODE,
 };
 pub use store::inbox::{CompletedOutcome, InboxAck, InboxAckArmed, OutcomeRow};
-pub use store::inspect::{inspect_store, InspectError, StoreSummary, Unshipped, LEAVE_UNSETTLED};
+pub use store::inspect::{
+    inspect_store, HeldForOthers, InspectError, StoreSummary, Unshipped, LEAVE_UNSETTLED,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use store::journal::write_check_hook;
 pub use store::journal::{

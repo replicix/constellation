@@ -19787,9 +19787,8 @@ mod backup_crash {
         assert!(h.core.backup_could_be_had());
         // One that sealed the epoch is no candidate but still a peer that
         // takes over with its tail: it counts.
-        h.core.ack.refused_epoch.insert(2, 1);
-        assert!(h.core.backup_could_be_had(), "sealed the epoch");
-        h.core.ack.refused_epoch.clear();
+        h.core.candidate_strike(h.clk(), 2);
+        assert!(h.core.backup_could_be_had(), "refused the epoch");
         link_2(&mut h, false, Some(5), 0);
         assert!(!h.core.backup_could_be_had(), "not connected");
     }
@@ -123896,3 +123895,6 @@ mod echo_requester {
 
 #[path = "leftover_tests.rs"]
 mod leftover_tests;
+
+#[path = "leavehold_tests.rs"]
+mod leavehold;
