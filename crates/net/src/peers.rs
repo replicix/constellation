@@ -75,7 +75,8 @@ pub struct Peer {
     pub rtt_ms: Option<u64>,
     pub connected: bool,
     /// Since when the link has been up without a failed exchange: only an
-    /// exchange begun since then gives a round trip.
+    /// exchange begun since then, on a connection established before it,
+    /// gives a round trip.
     up_since: Option<Instant>,
     /// How the last successful QUIC path reached this peer.
     pub path: PathKind,
@@ -513,10 +514,16 @@ impl Peers {
                     Peer {
                         node_id: rec.node_id,
                         pubkey_hex: rec.pubkey_hex,
-                        addr,
-                        rtt_ms: prev.as_ref().and_then(|p| p.rtt_ms),
+                        // What was measured is the old key's link.
+                        rtt_ms: prev
+                            .as_ref()
+                            .filter(|p| p.addr.id == addr.id)
+                            .and_then(|p| p.rtt_ms),
                         connected: prev.as_ref().map(|p| p.connected).unwrap_or(false),
-                        up_since: prev.as_ref().and_then(|p| p.up_since),
+                        up_since: prev
+                            .as_ref()
+                            .filter(|p| p.addr.id == addr.id)
+                            .and_then(|p| p.up_since),
                         path: prev.as_ref().map(|p| p.path).unwrap_or(PathKind::Unknown),
                         last_seen: prev.and_then(|p| p.last_seen),
                         hostname: rec.hostname,
@@ -524,6 +531,7 @@ impl Peers {
                         created_unix: rec.created_unix,
                         p2p_updated_unix: rec.p2p_updated_unix,
                         ro: rec.ro,
+                        addr,
                     },
                 );
             }
@@ -795,10 +803,11 @@ impl Peers {
             stamp,
         };
         let id = addr.id;
-        let result = inner.p2p.open_log_stream(addr, &payload).await;
+        let result = inner.p2p.open_log_stream_carried(addr, &payload).await;
         let path = inner.p2p.path_kind(id).await;
-        self.note_rtt(node_id, started, result.is_ok(), path);
-        result
+        let carried = result.as_ref().ok().and_then(|(_, at)| *at);
+        self.note_rtt(node_id, started, carried, result.is_ok(), path);
+        result.map(|(rx, _)| rx)
     }
 
     pub async fn announce_condemned(&self, epoch: u64) {
@@ -849,13 +858,13 @@ impl Peers {
             let started = Instant::now();
             let reply = tokio::time::timeout(
                 REQUEST_TIMEOUT,
-                inner.p2p.request(peer.addr.clone(), &payload),
+                inner.p2p.request_carried(peer.addr.clone(), &payload),
             )
             .await;
             match reply {
-                Ok(Ok(body)) => {
+                Ok(Ok((body, carried))) => {
                     let path = inner.p2p.path_kind(peer.addr.id).await;
-                    self.note_rtt(peer.node_id, started, true, path);
+                    self.note_rtt(peer.node_id, started, carried, true, path);
                     if crate::interpret_reply(part, &body) == crate::RequestOutcome::ClaimNow {
                         tracing::info!(
                             part,
@@ -872,18 +881,27 @@ impl Peers {
                 }
                 Ok(Err(e)) => {
                     tracing::debug!(error = %e, peer = peer.node_id, part, "lease request failed");
-                    self.note_rtt(peer.node_id, started, false, PathKind::Unknown);
+                    self.note_rtt(peer.node_id, started, None, false, PathKind::Unknown);
                 }
                 Err(_) => {
                     tracing::debug!(peer = peer.node_id, part, "lease request timed out");
-                    self.note_rtt(peer.node_id, started, false, PathKind::Unknown);
+                    self.note_rtt(peer.node_id, started, None, false, PathKind::Unknown);
                 }
             }
         }
         None
     }
 
-    fn note_rtt(&self, node_id: u64, started: Instant, ok: bool, path: PathKind) {
+    /// `carried`: when the connection that carried the exchange was
+    /// established.
+    fn note_rtt(
+        &self,
+        node_id: u64,
+        started: Instant,
+        carried: Option<Instant>,
+        ok: bool,
+        path: PathKind,
+    ) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
@@ -894,14 +912,15 @@ impl Peers {
             if !ok {
                 p.up_since = None;
             } else {
-                // An exchange begun while the link was down (or never
-                // measured) includes dialling the connection: it is not
-                // the link's round trip. That is every such exchange, not
-                // only the one that finishes first: requests made side by
-                // side wait out the same dial.
+                // An exchange begun before its connection was established
+                // waited out the dial, and one begun while the link was
+                // down is not the link's round trip either. That is every
+                // such exchange, not only the one that finishes first:
+                // requests made side by side wait out the same dial.
                 let up_since = *p.up_since.get_or_insert_with(Instant::now);
                 let took = started.elapsed();
-                if !took.is_zero() && started >= up_since {
+                let dialled = carried.is_none_or(|at| started < at);
+                if !took.is_zero() && !dialled && started >= up_since {
                     p.rtt_ms = Some(took.as_millis() as u64);
                 }
                 if path != PathKind::Unknown {
@@ -1080,24 +1099,24 @@ impl Peers {
             .find(|p| p.addr.id == addr.id)
             .map(|p| p.node_id);
         let started = Instant::now();
-        let result = tokio::time::timeout(timeout, inner.p2p.request(addr.clone(), payload)).await;
-        match result {
-            Ok(Ok(reply)) => {
+        let request = inner.p2p.request_carried(addr.clone(), payload);
+        match tokio::time::timeout(timeout, request).await {
+            Ok(Ok((reply, carried))) => {
                 if let Some(id) = node_id {
                     let path = inner.p2p.path_kind(addr.id).await;
-                    self.note_rtt(id, started, true, path);
+                    self.note_rtt(id, started, carried, true, path);
                 }
                 Ok(reply)
             }
             Ok(Err(e)) => {
                 if let Some(id) = node_id {
-                    self.note_rtt(id, started, false, PathKind::Unknown);
+                    self.note_rtt(id, started, None, false, PathKind::Unknown);
                 }
                 Err(e)
             }
             Err(_) => {
                 if let Some(id) = node_id {
-                    self.note_rtt(id, started, false, PathKind::Unknown);
+                    self.note_rtt(id, started, None, false, PathKind::Unknown);
                 }
                 anyhow::bail!("request timed out")
             }
@@ -5231,7 +5250,11 @@ mod tests {
         let service = ChunkServer::new(None, Duration::ZERO);
         // The asker's dials are held: only this test writes the link state.
         let (asker, _holder) = lane_pair(service, true, true).await;
-        let note = |started: Instant, ok: bool| asker.note_rtt(1, started, ok, PathKind::Unknown);
+        // A connection older than every exchange here.
+        let conn = Instant::now();
+        let note = |started: Instant, ok: bool| {
+            asker.note_rtt(1, started, Some(conn), ok, PathKind::Unknown)
+        };
         let rtt = || {
             asker
                 .snapshot()
@@ -5252,6 +5275,72 @@ mod tests {
         note(Instant::now(), true);
         note(while_down, true);
         assert_eq!(rtt(), Some(sample), "begun while the link was down");
+    }
+
+    /// A peer that restarted, or an idle connection that closed: the next
+    /// request dials again, with no failed exchange before it.
+    #[tokio::test]
+    async fn a_request_that_dialled_again_is_no_rtt_sample() {
+        let service = ChunkServer::new(None, Duration::ZERO);
+        let (asker, _holder) = lane_pair(service, true, true).await;
+        let p2p = &asker.inner.as_ref().unwrap().p2p;
+        let rtt = || {
+            asker
+                .snapshot()
+                .into_iter()
+                .find(|p| p.node_id == 1)
+                .expect("setup: the holder is enrolled")
+                .rtt_ms
+        };
+        p2p.release_dials(1);
+        assert!(asker.ping_node(1).await, "setup: the dial");
+        assert!(asker.ping_node(1).await, "setup: a sample");
+        assert!(rtt().is_some(), "setup: a sample");
+        for conn in p2p.dialed_connections() {
+            conn.close(0u32.into(), b"test");
+        }
+        const HELD: Duration = Duration::from_millis(400);
+        let (answered, ()) = tokio::join!(asker.ping_node(1), async {
+            tokio::time::sleep(HELD).await;
+            p2p.release_dials(1);
+        });
+        assert!(answered, "setup: the ping is answered");
+        assert!(
+            rtt().is_some_and(|ms| u128::from(ms) < HELD.as_millis()),
+            "the redial was taken for the round trip: {:?} ms",
+            rtt()
+        );
+    }
+
+    /// A node that enrolled again with a new key: the old link's round
+    /// trip says nothing of the new one.
+    #[tokio::test]
+    async fn a_new_endpoint_key_drops_the_measured_round_trip() {
+        let service = ChunkServer::new(None, Duration::ZERO);
+        let (asker, _holder) = lane_pair(service, true, true).await;
+        let old = asker.snapshot().into_iter().find(|p| p.node_id == 1);
+        let old = old.expect("setup: the holder is enrolled");
+        asker.note_rtt(1, Instant::now(), None, true, PathKind::Unknown);
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        asker.note_rtt(1, started, Some(started), true, PathKind::Unknown);
+        let rtt = || {
+            asker
+                .snapshot()
+                .into_iter()
+                .find(|p| p.node_id == 1)
+                .expect("setup: enrolled")
+                .rtt_ms
+        };
+        assert!(rtt().is_some(), "setup: a sample");
+        let enrol = |key: String, addr: &EndpointAddr| {
+            asker.refresh_registry(vec![(1, key, serde_json::to_value(addr).unwrap())])
+        };
+        enrol(old.pubkey_hex.clone(), &old.addr);
+        assert!(rtt().is_some(), "the same key keeps it");
+        let key = iroh::SecretKey::generate().public();
+        enrol(key.to_string(), &EndpointAddr::new(key));
+        assert_eq!(rtt(), None);
     }
 
     /// (test 17) A lane closed under a fetch (mid-transfer): the fetch

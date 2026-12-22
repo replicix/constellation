@@ -388,6 +388,8 @@ impl Drop for StuckTimer {
 /// connection is freed, so it cannot tell an old connection from a new one.
 struct TrackedConn {
     seq: u64,
+    /// When its handshake completed.
+    at: Instant,
     weak: iroh::endpoint::WeakConnectionHandle,
 }
 
@@ -718,10 +720,26 @@ impl Pool {
                 + 1;
             list.push(TrackedConn {
                 seq,
+                at: Instant::now(),
                 weak: conn.weak_handle(),
             });
         }
         !known
+    }
+
+    /// When the handshake of `conn`, which the caller holds (so that its
+    /// `stable_id` names it alone), completed.
+    fn established(
+        &self,
+        id: &iroh::EndpointId,
+        conn: &iroh::endpoint::Connection,
+    ) -> Option<Instant> {
+        let tracked = self.tracked.lock().unwrap();
+        tracked.get(id)?.iter().find_map(|t| {
+            t.upgrade()
+                .is_some_and(|c| c.stable_id() == conn.stable_id())
+                .then_some(t.at)
+        })
     }
 
     /// The open connections to `id` the pool tracks, with their sequence
@@ -2465,6 +2483,18 @@ impl P2p {
     /// key: with address publishing disabled the registry record is the
     /// only way to learn how to dial.
     pub async fn request(&self, peer: EndpointAddr, payload: &Payload) -> Result<Payload> {
+        self.request_carried(peer, payload)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// [`Self::request`], with when the connection that carried it was
+    /// established (`None`: not known).
+    pub(crate) async fn request_carried(
+        &self,
+        peer: EndpointAddr,
+        payload: &Payload,
+    ) -> Result<(Payload, Option<Instant>)> {
         let expect = peer.id;
         let conn = self.connection(&peer).await?;
         let mut in_flight = InFlight::new(&self.pool, expect);
@@ -2494,7 +2524,8 @@ impl P2p {
         if result.is_err() {
             self.invalidate_connection(expect, conn.stable_id()).await;
         }
-        result
+        let established = self.pool.established(&expect, &conn);
+        result.map(|reply| (reply, established))
     }
 
     /// [`Self::request`] on the liveness lane: a connection to `peer` of
@@ -2690,6 +2721,18 @@ impl P2p {
         peer: EndpointAddr,
         payload: &Payload,
     ) -> Result<tokio::sync::mpsc::Receiver<LogEvent>> {
+        self.open_log_stream_carried(peer, payload)
+            .await
+            .map(|(rx, _)| rx)
+    }
+
+    /// [`Self::open_log_stream`], with what [`Self::request_carried`] says
+    /// of its connection.
+    pub(crate) async fn open_log_stream_carried(
+        &self,
+        peer: EndpointAddr,
+        payload: &Payload,
+    ) -> Result<(tokio::sync::mpsc::Receiver<LogEvent>, Option<Instant>)> {
         let expect = peer.id;
         let conn = self.connection(&peer).await?;
         let opened = async {
@@ -2766,7 +2809,7 @@ impl P2p {
                 }
             }
         });
-        Ok(rx)
+        Ok((rx, self.pool.established(&expect, &conn)))
     }
 
     /// Plan 30 §M4: every open path of the pooled connection to `id`,
