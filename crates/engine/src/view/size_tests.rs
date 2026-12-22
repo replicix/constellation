@@ -816,6 +816,9 @@ fn an_unlinked_open_file_keeps_its_size() {
     }
 }
 
+/// A call that would change something.
+type Mutation<'a> = Box<dyn Fn() -> VfsResult<()> + 'a>;
+
 /// Every call that would change a file or a directory of a snapshot fails as
 /// on a read-only mount, and changes no row, no journal entry and no write
 /// session.
@@ -840,7 +843,7 @@ fn no_call_changes_a_snapshot_or_the_live_tree_through_one() {
     };
     let none = RenameFlags::empty();
     let rw = OpenFlags::READ | OpenFlags::WRITE;
-    let calls: Vec<(&str, Code, Box<dyn Fn() -> VfsResult<()> + '_>)> = vec![
+    let calls: Vec<(&str, Code, Mutation<'_>)> = vec![
         (
             "chmod",
             Code::ReadOnly,
