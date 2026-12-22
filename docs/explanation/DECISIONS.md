@@ -11515,6 +11515,7 @@ that holds the S3 lease itself. While a member has an unresolved row, a claim
 it makes for a lease of one of that epoch's members waits for all of them.
 Right after an upgrade that holds for old epochs too, until their proposers
 have answered: a takeover may wait that long.
+The P2P protocol is `constellation/5`; `/4` is refused by name.
 
 **Rejected**: leaving after a time (the holder in the epoch has no time limit);
 a holder that leaves because the object names it (a read does not rule out a

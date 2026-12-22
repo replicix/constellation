@@ -41,7 +41,8 @@ pub struct WireDoubtFence {
 /// ALPN for direct (non-gossip) requests. Versioned so a future
 /// message-set change can be negotiated rather than mis-parsed.
 ///
-/// `4`: direct streams carry the bare `Payload` with no signature
+/// `5`: an epoch proposal names the epoch it knows as closed, and a member
+/// asks what became of one (ADR-98, ADR-99). `4`: direct streams carry the bare `Payload` with no signature
 /// ([`write_payload`]); gossip stays signed. `3`: `Payload::MutateRequest` carries `applied` (chunk
 /// close-stall-followup). `2`: `Payload::MutateReply` carries
 /// `own_chunks` (chunk close-stall-metered). Nodes of different versions
@@ -61,7 +62,12 @@ pub const BULK_ALPN: &[u8] = b"constellation/4/chunks";
 /// learn its version: either way both sides log the mismatch explicitly
 /// (`endpoint::log_version_mismatch`), where they used to log only
 /// rustls' "peer doesn't support any known protocol" every few seconds.
-pub const OLDER_ALPNS: &[&[u8]] = &[b"constellation/3", b"constellation/2", b"constellation/1"];
+pub const OLDER_ALPNS: &[&[u8]] = &[
+    b"constellation/4",
+    b"constellation/3",
+    b"constellation/2",
+    b"constellation/1",
+];
 
 /// Largest accepted frame. Messages are small; the cap just stops a
 /// malicious peer from making us allocate.
@@ -262,18 +268,6 @@ pub enum Payload {
     EpochAbort {
         epoch_id: String,
         proposer: u64,
-    },
-    /// ADR-99: a member that acked `epoch_id` and has heard neither its
-    /// activation nor its abort asks another member. `retired`: its
-    /// proposer has left the roster. Answered with
-    /// [`Payload::EpochVerdict`].
-    EpochQuery {
-        epoch_id: String,
-        retired: bool,
-    },
-    EpochVerdict {
-        epoch_id: String,
-        verdict: EpochVerdict,
     },
     /// Plan 30 §M10: a would-be taker of the expired lease asks for a
     /// promise anchored to the lease key it is about to claim (plan 43 C7b:
@@ -1080,6 +1074,20 @@ pub enum Payload {
         key_epoch: u64,
         key_expires_unix_ms: i64,
         n: u32,
+    },
+    // (Last: the variants before them, gossip and chunk requests among them,
+    // keep their encoding.)
+    /// ADR-99: a member that acked `epoch_id` and has heard neither its
+    /// activation nor its abort asks another member. `retired`: its
+    /// proposer has left the roster. Answered with
+    /// [`Payload::EpochVerdict`].
+    EpochQuery {
+        epoch_id: String,
+        retired: bool,
+    },
+    EpochVerdict {
+        epoch_id: String,
+        verdict: EpochVerdict,
     },
 }
 

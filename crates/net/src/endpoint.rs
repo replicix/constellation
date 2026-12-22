@@ -3741,14 +3741,14 @@ mod tests {
         while old.addr().addrs.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // This build is /4; /3 is the previous version, refused by name.
-        assert_eq!(ALPN, b"constellation/4");
-        assert_eq!(OLDER_ALPNS[0], b"constellation/3");
+        // This build is /5; /4 is the previous version, refused by name.
+        assert_eq!(ALPN, b"constellation/5");
+        assert_eq!(OLDER_ALPNS[0], b"constellation/4");
         let limit = Duration::from_secs(10);
         let err = tokio::time::timeout(limit, new.endpoint().connect(old.addr(), ALPN))
             .await
             .expect("the dial completes")
-            .expect_err("the old node refuses constellation/4");
+            .expect_err("the old node refuses constellation/5");
         assert!(refused_alpn(&err), "{err:#} / {err:?}");
         assert_eq!(
             peer_version(new.endpoint(), &old.addr(), limit).await,
