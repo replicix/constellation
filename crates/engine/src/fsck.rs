@@ -463,7 +463,8 @@ async fn check_metadata_tree_in(
         // none of a commit whose facts it cannot read.
         if let Some(root) = head.root(crate::mtree_publish::LOG_FACTS) {
             let read = crate::mtree_read::read_facts(walker.tree(), &root, head.applied, &handle);
-            if let Err(why) = read.unwrap_or_else(|e| Err(format!("{e:#}"))) {
+            // (A store that does not answer says nothing of what it holds.)
+            if let Err(why) = read? {
                 found.push(FsckIssue {
                     class: "log_facts".into(),
                     key: Some(format!("commits/{:016x}", head.seq)),
@@ -1202,6 +1203,71 @@ mod tests {
                 .any(|issue| issue.class == "mtree_node" && issue.unrepairable),
             "{issues:#?}"
         );
+    }
+
+    /// Facts the bucket has but does not deliver are no damage: the check
+    /// fails, and reports nothing of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn facts_that_are_not_delivered_are_no_finding() {
+        use crate::mtree_publish::{TreePublisher, LOG_FACTS};
+        use constellation_fs_core::cache::DiskCache;
+        use constellation_fs_core::types::ROOT_INO;
+        use constellation_mtree::{record, Hasher};
+        use constellation_store_s3::{BlobStore, CommitChain, NodeCache, PackStore, SHARD0};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta = Arc::new(crate::mtree_publish::test_meta());
+        let nodes = tempfile::TempDir::new().unwrap();
+        let chain = CommitChain::new(store.clone());
+        let mut publisher = TreePublisher::new(
+            Arc::clone(&meta),
+            Arc::new(NodeCache::new(
+                PackStore::new(store.clone()),
+                Arc::new(DiskCache::open(nodes.path(), 1 << 30).unwrap()),
+                Hasher::Plain,
+                tokio::runtime::Handle::current(),
+            )),
+            BlobStore::new(store.clone(), Hasher::Plain),
+            CommitChain::new(store.clone()),
+            record::config(),
+            1,
+        );
+        let mut commits = Vec::new();
+        for seq in 1..=2 {
+            meta.mkdir(ROOT_INO, &format!("d{seq}"), 0o755, 0, 0)
+                .unwrap();
+            publisher.publish(seq).await.unwrap().unwrap();
+            let head = chain.discover_head(0).await.unwrap().unwrap();
+            commits.push(chain.get(head).await.unwrap().unwrap());
+        }
+        // The namespace of the second commit and the facts of the first, whose
+        // packs are gone while their indices are not.
+        let mut next = commits[1].clone();
+        next.seq += 1;
+        next.applied = commits[0].applied;
+        next.roots = [
+            (SHARD0, commits[1].root(SHARD0)),
+            (LOG_FACTS, commits[0].root(LOG_FACTS)),
+        ]
+        .into_iter()
+        .map(|(shard, root)| (shard.to_string(), root.unwrap().to_hex()))
+        .collect();
+        chain.create(&next).await.unwrap();
+        for pack in commits[0].pack_hashes().unwrap() {
+            let key = constellation_store_s3::layout::pack(&pack.to_hex());
+            store.delete(&key).await.unwrap();
+        }
+        let state = tempfile::TempDir::new().unwrap();
+        let mut issues = Vec::new();
+        let logs = LogStore::new(store.clone());
+        let error = check_metadata_tree(&logs, &meta, Some(state.path()), &mut issues)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("what the log answered"),
+            "{error:#}"
+        );
+        assert!(issues.is_empty(), "{issues:#?}");
     }
 
     // ----------------------------------------- plan 45: the dentry forms
