@@ -127,6 +127,7 @@ impl Meta {
         self.note_shipped_unvouched_tx(tx, journal_seqs)?;
         crate::store::member::note_shipped_tails_tx(tx, self, journal_seqs)?;
         self.note_shipped_drops_tx(tx, journal_seqs)?;
+        self.note_shipped_taken_back_tx(tx, journal_seqs)?;
         self.note_shipped_refusals_tx(tx, journal_seqs)?;
         // Plan 43 C1-4: rows of this node's own tenure that shipped cover
         // member copies (a re-shipped transaction names the one it carries).

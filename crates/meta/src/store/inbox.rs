@@ -124,7 +124,7 @@ pub struct OutcomeRow {
     pub class: super::local::RowCommit,
 }
 
-fn decode_outcome(v: &[u8]) -> Result<CompletedOutcome, MetaError> {
+pub(crate) fn decode_outcome(v: &[u8]) -> Result<CompletedOutcome, MetaError> {
     let position = u64::from_be_bytes(
         v.get(0..8)
             .and_then(|s| s.try_into().ok())

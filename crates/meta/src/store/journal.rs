@@ -1195,6 +1195,7 @@ pub(crate) fn ack_upto(
     meta.note_shipped_inbox_acks_tx(tx, &seqs)?;
     meta.note_shipped_unvouched_tx(tx, &seqs)?;
     meta.note_shipped_drops_tx(tx, &seqs)?;
+    meta.note_shipped_taken_back_tx(tx, &seqs)?;
     meta.note_shipped_refusals_tx(tx, &seqs)?;
     for k in keys {
         tx.remove(&meta.journal_ks, k);

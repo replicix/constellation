@@ -564,7 +564,17 @@ pub(crate) fn completed_tx_head(
     }
     #[cfg(test)]
     probe::HEAD_SEEKS.with(|c| c.set(c.get() + 1));
-    let Some(guard) = r.range(&meta.journal_tx, ..=tx_key(position)).next_back() else {
+    tx_head_at(r, meta, position)
+}
+
+/// The outstanding transaction that holds the journal row `seq`, as
+/// `(first, head)`.
+pub(crate) fn tx_head_at(
+    r: &impl Readable,
+    meta: &Meta,
+    seq: u64,
+) -> Result<Option<(u64, JournalTxHead)>, MetaError> {
+    let Some(guard) = r.range(&meta.journal_tx, ..=tx_key(seq)).next_back() else {
         return Ok(None);
     };
     let (k, v) = guard.into_inner()?;
@@ -572,7 +582,7 @@ pub(crate) fn completed_tx_head(
         decode_tx_key(&k)?,
         postcard::from_bytes::<JournalTxHead>(&v)?,
     );
-    Ok((head.last >= position).then_some((first, head)))
+    Ok((head.last >= seq).then_some((first, head)))
 }
 
 /// Tests only: what the reads here did on this thread, and a place to park a

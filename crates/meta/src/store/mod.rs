@@ -3024,6 +3024,7 @@ impl Meta {
                 )? {
                     let rid = crate::rid::Rid::from_key(k)
                         .ok_or_else(|| MetaError::Invalid("completed key".into()))?;
+                    self.note_taken_back_trimmed(rid, &v)?;
                     self.completed.drop_row(&mut tx, rid);
                     trimmed.note(k);
                     removed += 1;
