@@ -983,6 +983,12 @@ impl SnapAcctService {
         .await
     }
 
+    /// No pass starts while this is held (tests).
+    #[cfg(test)]
+    pub(crate) async fn hold_passes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.work.lock().await
+    }
+
     async fn pass(&self, budget: Budget, force_refresh: bool) -> Result<bool> {
         let _work = self.work.lock().await;
         self.pass_locked(budget, force_refresh).await

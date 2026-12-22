@@ -356,7 +356,10 @@ fn a_listing_says_building_until_the_index_is_built() {
         "a plain listing caused accounting work"
     );
 
-    // The request starts the build and answers `building`, never 0.
+    // The request asks for the build and answers `building`, never 0. (Held
+    // back until both answers are checked: it can be done before the request
+    // looks, which then rightly answers with the sizes.)
+    let held = futures::executor::block_on(acct.hold_passes());
     let first = rows(&call(&f, "snapshot.list", json!({"sizes": true})).unwrap());
     for row in &first {
         assert_eq!(row["size_state"], "building", "{row}");
@@ -366,15 +369,13 @@ fn a_listing_says_building_until_the_index_is_built() {
         }
     }
     let est = call(&f, "snapshot.reclaim", json!({"selectors": ["/vol@a1"]})).unwrap();
-    // (The build may have finished meanwhile; while it has not, the
-    // estimate says so and carries no number.)
-    if est["building"] == true {
-        assert_eq!(
-            (est["bytes"].as_u64(), est["chunks"].as_u64()),
-            (Some(0), Some(0))
-        );
-        assert!(est["building_pct"].as_u64().unwrap() < 100, "{est}");
-    }
+    assert_eq!(est["building"], true, "{est}");
+    assert_eq!(
+        (est["bytes"].as_u64(), est["chunks"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(est["building_pct"].as_u64().unwrap() < 100, "{est}");
+    drop(held);
 
     // …and the build finishes on its own.
     let ready = ready_listing(&f);
