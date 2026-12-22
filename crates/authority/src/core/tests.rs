@@ -42835,6 +42835,8 @@ mod locks {
         Record,
         /// The same, expired: a lapsed memory.
         Memory,
+        /// A copy from a mirror that was not the final one.
+        Unsettled,
     }
 
     /// Node 3 holds sticky generation `gen` over `d` and `e`, and released
@@ -42947,6 +42949,10 @@ mod locks {
                 .locks()
                 .install(wire.into_grant(h.clk().wait.plus(5_000))),
             Had::Memory => h.meta.locks().install_lapsed(wire.into_grant(h.clk().wait)),
+            Had::Unsettled => h.meta.locks().install(constellation_meta::locks::Grant {
+                settled: false,
+                ..wire.into_grant(h.clk().wait.plus(5_000))
+            }),
         }
         let (grants, leaving) = match way {
             NoteWay::Leaving => (Vec::new(), vec![wire]),
@@ -42996,9 +43002,11 @@ mod locks {
     #[test]
     fn a_release_note_resent_to_a_successor_is_not_settled() {
         for way in [NoteWay::Ahead, NoteWay::Behind, NoteWay::Leaving] {
-            let (r, installed) = late_renewal_after_a_release_note(true, way, Had::Nothing);
-            assert!(installed, "{way:?}: the grant was not installed");
-            assert_eq!(r, LockRenewResult::Lost, "{way:?}");
+            for had in [Had::Nothing, Had::Unsettled] {
+                let (r, installed) = late_renewal_after_a_release_note(true, way, had);
+                assert!(installed, "{way:?} {had:?}: the grant was not installed");
+                assert_eq!(r, LockRenewResult::Lost, "{way:?} {had:?}");
+            }
         }
     }
 
@@ -45107,42 +45115,43 @@ mod locks {
     #[test]
     fn a_successor_does_not_trust_the_final_mirror_for_the_old_roots_own_stream() {
         let key = (1, 1, 9_999, 1);
-        for lapsed in [false, true] {
+        // (The record's generation, whether the inode is in a stream here):
+        // the old root's stream, a root record whose inode is in it, and a
+        // stream's record on an inode the successor already has back.
+        for ((gen, streamed), lapsed) in [(7, true), (0, true), (7, false)]
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let mut h = Harness::new(2);
             h.core.cfg.delegation = true;
             h.core.cfg.p2p = true;
             let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
             let ino = h.meta.allocate_ino(dir).unwrap();
-            crate::replica::Replica::apply_segment(
-                &h.meta,
-                1,
-                1,
-                0,
-                &[],
-                &[],
-                &[
-                    LogRecord::Mkdir {
-                        parent: ROOT_INO,
-                        name: "d".into(),
-                        ino: dir,
-                        mode: 0o755,
-                        uid: 0,
-                        gid: 0,
-                        time_ns: 1,
-                    },
-                    LogRecord::Create {
-                        parent: dir,
-                        name: "f".into(),
-                        ino,
-                        mode: 0o644,
-                        uid: 0,
-                        gid: 0,
-                        time_ns: 2,
-                    },
-                    LogRecord::delegate_one(1, 7, dir, constellation_meta::SubtreeKind::Sticky),
-                ],
-            )
-            .unwrap();
+            let mut records = vec![
+                LogRecord::Mkdir {
+                    parent: ROOT_INO,
+                    name: "d".into(),
+                    ino: dir,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                LogRecord::Create {
+                    parent: dir,
+                    name: "f".into(),
+                    ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 2,
+                },
+            ];
+            if streamed {
+                let kind = constellation_meta::SubtreeKind::Sticky;
+                records.push(LogRecord::delegate_one(1, 7, dir, kind));
+            }
+            crate::replica::Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &records).unwrap();
             h.core.lease.cached_holder = Some(1);
             let id = GrantId { node: 1, seq: 4 };
             let wire = constellation_meta::locks::GrantWire {
@@ -45152,7 +45161,7 @@ mod locks {
                 mode: X,
                 until_ms: 0,
                 recalled: false,
-                gen: 7,
+                gen,
                 confirmed: constellation_meta::locks::Grant::MINTED,
                 settled: true,
                 lapsed,
@@ -45177,10 +45186,17 @@ mod locks {
             assert_eq!(h.core.stats.lock_mirror_final_installed, 1);
             let held = h.meta.locks().get(id).is_some();
             assert_eq!(held, !lapsed, "the mirrored record");
-            release_answer(&mut h, 1, 7, Default::default());
-            assert!(h.core.dl.gens[&7].ended, "the stream is not released");
+            if streamed {
+                release_answer(&mut h, 1, 7, Default::default());
+                assert!(h.core.dl.gens[&7].ended, "the stream is not released");
+            }
             let r = renew_from(&mut h, 3, 30, ino, id, true);
-            assert_eq!(r, LockRenewResult::Lost, "lapsed: {lapsed}");
+            assert_eq!(
+                r,
+                LockRenewResult::Lost,
+                "gen {gen} streamed {streamed} lapsed {lapsed}"
+            );
+            assert_eq!(h.core.stats.lock_mirror_unsettled, 1);
         }
     }
 
