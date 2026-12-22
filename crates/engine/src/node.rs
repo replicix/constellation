@@ -1465,6 +1465,11 @@ impl Engine {
                 lease: lease_view.clone(),
                 handing_off: handing_off.clone(),
                 sync_tx: sync_tx.clone(),
+                ack: crate::control_ack::ControlAck {
+                    meta: meta.clone(),
+                    tx: sync_tx.clone(),
+                    lease: lease_view.clone(),
+                },
                 store: store.inner().clone(),
                 lease_mode,
                 peers: peers.clone(),

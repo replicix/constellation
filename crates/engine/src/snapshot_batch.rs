@@ -78,9 +78,19 @@
 //! lease-loss refusal ([`LEASE_LOST`]) is not kept: that item did not
 //! run, and a retry under the same rid must run it, not replay the
 //! refusal.
+//!
+//! **Answered when it is safe.** A batch is answered once the rows it wrote
+//! (or the rows an "exists already" or "no such snapshot" rests on) are as
+//! safe as an acknowledged mutation's ([`crate::control_ack`]). Only the
+//! execution is one at a time; the wait is not, so an S3 that does not answer
+//! holds up no batch that needs none. A wait that runs out answers "the
+//! outcome is unknown", and the rows it waited for stay with the kept results:
+//! a duplicate waits for them again.
 
+use crate::control_ack::{is_unknown, ControlAck, OUTCOME_UNKNOWN};
 use crate::snapshot::{self, PutRecord, SnapshotManager, SnapshotOptions, SnapshotRoot};
 use crate::snapwalk::{self, Membership};
+use crate::view::FastAck;
 use anyhow::{bail, Context, Result};
 use constellation_fs_core::Ino;
 use constellation_meta::{Meta, Rid, SnapshotRow};
@@ -117,10 +127,17 @@ fn is_lease_lost(result: &ItemResult) -> bool {
 /// scheduler resigns its lease after several ticks of it, so a node that
 /// can reach the holder takes over (plan 32 M4a).
 #[derive(Debug, thiserror::Error)]
-#[error("forwarding the snapshot operation to node {holder}, which holds the root write lease")]
+#[error(
+    "{OUTCOME_UNKNOWN}: node {holder}, which holds the root write lease, gave no answer to the \
+     snapshot operation forwarded to it. It may have run. Check with `{CHECK}` \
+     before you repeat it"
+)]
 pub struct HolderUnreachable {
     pub holder: u64,
 }
+
+/// Where a caller sees whether a batch whose outcome is unknown took effect.
+const CHECK: &str = "constellation snapshot ls <name>";
 
 /// How many batch results an executing node remembers by rid. A batch's
 /// retries come within seconds; this only has to outlast them.
@@ -460,6 +477,8 @@ pub trait BatchHost: Send + Sync {
     fn catch_up(&self) -> BoxFuture<'_, ()>;
     /// Rows were journaled: ship them soon.
     fn nudge(&self);
+    /// What the batch's answer waits with ([`crate::control_ack`]).
+    fn ack(&self) -> &ControlAck;
 }
 
 /// One batch's skip-empty settings: the diff budget, and membership
@@ -492,19 +511,37 @@ pub struct BatchReport {
     pub route: Route,
 }
 
+/// A batch that ran here: its results, and what their answer waits for
+/// (nothing any more once it was given).
+#[derive(Clone)]
+struct Executed {
+    results: Vec<ItemResult>,
+    acks: Vec<FastAck>,
+    /// The holder epoch it ran in. Its rows' journal positions mean nothing
+    /// in another one.
+    epoch: u64,
+}
+
 #[derive(Default)]
 struct Recent {
     order: VecDeque<Rid>,
-    results: HashMap<Rid, Vec<ItemResult>>,
+    results: HashMap<Rid, Executed>,
 }
 
 impl Recent {
-    fn get(&self, rid: &Rid) -> Option<Vec<ItemResult>> {
+    fn get(&self, rid: &Rid) -> Option<Executed> {
         self.results.get(rid).cloned()
     }
 
-    fn insert(&mut self, rid: Rid, results: Vec<ItemResult>) {
-        if self.results.insert(rid, results).is_none() {
+    /// The batch's rows are safe: a duplicate is answered at once.
+    fn answered(&mut self, rid: &Rid) {
+        if let Some(executed) = self.results.get_mut(rid) {
+            executed.acks.clear();
+        }
+    }
+
+    fn insert(&mut self, rid: Rid, executed: Executed) {
+        if self.results.insert(rid, executed).is_none() {
             self.order.push_back(rid);
         }
         while self.order.len() > RECENT_BATCHES {
@@ -642,6 +679,8 @@ impl SnapshotBatcher {
                 SnapshotBatchOutcome::NotHolder => bail!(
                     "node {holder} no longer holds the root write lease; retry the snapshot operation"
                 ),
+                // (Its text says so by how it starts: nothing before it.)
+                SnapshotBatchOutcome::Failed(error) if is_unknown(&error) => bail!(error),
                 SnapshotBatchOutcome::Failed(error) => {
                     bail!("node {holder}, the root-lease holder: {error}")
                 }
@@ -669,30 +708,68 @@ impl SnapshotBatcher {
 
     /// Execute a batch as the root-lease holder: locally routed, or a
     /// peer's forward. A rid this node already executed is answered from
-    /// its results.
+    /// its results. Answered once its rows are as safe as an acknowledged
+    /// mutation's; the wait is outside `exec`, so that it holds up no other
+    /// batch.
     pub async fn execute(&self, rid: Rid, items: &[SnapshotItem]) -> SnapshotBatchOutcome {
-        let _one_at_a_time = self.exec.lock().await;
-        if let Some(results) = self.recent.lock().unwrap().get(&rid) {
-            tracing::debug!(rid = ?rid, "snapshot batch: a duplicate, answered from its first execution");
-            return SnapshotBatchOutcome::Done(results);
-        }
-        if !self.host.holds() {
-            return SnapshotBatchOutcome::NotHolder;
-        }
-        match self.execute_now(items).await {
-            Ok(results) => {
-                // A lease-loss refusal is transient: the retry under
-                // this rid must run, not read it back.
-                if !results.iter().any(is_lease_lost) {
-                    self.recent.lock().unwrap().insert(rid, results.clone());
-                }
-                SnapshotBatchOutcome::Done(results)
+        let executed = match self.execute_once(rid, items).await {
+            Ok(executed) => executed,
+            Err(outcome) => return outcome,
+        };
+        match self.host.ack().wait_all(executed.acks, CHECK).await {
+            Ok(()) => {
+                self.recent.lock().unwrap().answered(&rid);
+                SnapshotBatchOutcome::Done(executed.results)
             }
-            Err(error) => SnapshotBatchOutcome::Failed(format!("{error:#}")),
+            // What it waits for stays with its results: a retry under this
+            // rid waits for the same rows.
+            Err(unknown) => SnapshotBatchOutcome::Failed(unknown.to_string()),
         }
     }
 
-    async fn execute_now(&self, items: &[SnapshotItem]) -> Result<Vec<ItemResult>> {
+    /// Run the batch, or find what it did when it ran.
+    async fn execute_once(
+        &self,
+        rid: Rid,
+        items: &[SnapshotItem],
+    ) -> std::result::Result<Executed, SnapshotBatchOutcome> {
+        let _one_at_a_time = self.exec.lock().await;
+        let epoch = self.meta.holder_epoch();
+        let ran = self.recent.lock().unwrap().get(&rid);
+        // Rows nobody confirmed in an epoch that is over: a takeover may have
+        // dropped them. The batch runs again and finds what is there.
+        if let Some(ran) = ran.filter(|ran| ran.acks.is_empty() || ran.epoch == epoch) {
+            tracing::debug!(rid = ?rid, "snapshot batch: a duplicate, answered from its first execution");
+            return Ok(ran);
+        }
+        if !self.host.holds() {
+            return Err(SnapshotBatchOutcome::NotHolder);
+        }
+        let mut acks = Vec::new();
+        let results = self
+            .execute_now(items, &mut acks)
+            .await
+            .map_err(|error| SnapshotBatchOutcome::Failed(format!("{error:#}")))?;
+        acks.retain(|ack| !matches!(ack, FastAck::Now));
+        let executed = Executed {
+            results,
+            acks,
+            epoch,
+        };
+        // A lease-loss refusal is transient: the retry under
+        // this rid must run, not read it back.
+        if !executed.results.iter().any(is_lease_lost) {
+            self.recent.lock().unwrap().insert(rid, executed.clone());
+        }
+        Ok(executed)
+    }
+
+    /// The items' results; what their answer waits for is added to `acks`.
+    async fn execute_now(
+        &self,
+        items: &[SnapshotItem],
+        acks: &mut Vec<FastAck>,
+    ) -> Result<Vec<ItemResult>> {
         // Validate the creates against this (the holder's) replica.
         let mut prepared: Vec<Option<Prepared>> = Vec::with_capacity(items.len());
         let mut drains = BTreeSet::new();
@@ -784,11 +861,12 @@ impl SnapshotBatcher {
                         skip_if_unchanged_since.as_deref(),
                         &empty,
                         &mut wrote,
+                        acks,
                     )
                     .await
                 }
                 (SnapshotItem::Delete { id, force }, _) => {
-                    self.delete(id, *force, &mut wrote).await
+                    self.delete(id, *force, &mut wrote, acks).await
                 }
                 (
                     SnapshotItem::Hold {
@@ -798,7 +876,7 @@ impl SnapshotBatcher {
                         force,
                     },
                     _,
-                ) => self.hold(id, *held, by.as_deref(), *force, &mut wrote),
+                ) => self.hold(id, *held, by.as_deref(), *force, &mut wrote, acks),
                 (SnapshotItem::Create { .. }, None) => unreachable!("every create is prepared"),
             };
             results.push(result);
@@ -913,11 +991,16 @@ impl SnapshotBatcher {
         skip_if_unchanged_since: Option<&str>,
         empty: &EmptyCheck,
         wrote: &mut bool,
+        acks: &mut Vec<FastAck>,
     ) -> ItemResult {
         if let Some(prev) = skip_if_unchanged_since {
             match SnapshotRoot::parse(prev) {
                 Ok(prev) => match self.emptiness(prev, commit.1, ino, empty).await {
-                    Emptiness::Unchanged => return ItemResult::Skipped,
+                    Emptiness::Unchanged => {
+                        // The snapshot it relies on may not be safe yet.
+                        acks.push(self.host.ack().so_far());
+                        return ItemResult::Skipped;
+                    }
                     Emptiness::Changed { reason } => {
                         tracing::debug!(%path, name, ?reason, "skip-empty: taking the snapshot");
                     }
@@ -939,7 +1022,11 @@ impl SnapshotBatcher {
             .await
         {
             Ok(PutRecord::Put(row)) => row,
-            Ok(PutRecord::AlreadyExists(id)) => return ItemResult::AlreadyExists { id },
+            Ok(PutRecord::AlreadyExists(id)) => {
+                // Perhaps by a first attempt that nobody confirmed yet.
+                acks.push(self.host.ack().so_far());
+                return ItemResult::AlreadyExists { id };
+            }
             Err(error) => {
                 return ItemResult::Refused {
                     reason: format!("{error:#}"),
@@ -958,7 +1045,12 @@ impl SnapshotBatcher {
                 ),
             };
         };
-        match self.meta.record_new_snapshot(&row) {
+        let ack = self.host.ack();
+        let (recorded, waits) = ack.journal(|| self.meta.record_new_snapshot(&row));
+        if recorded.is_ok() {
+            acks.push(waits);
+        }
+        match recorded {
             Ok(false) => ItemResult::AlreadyExists { id: row.id.clone() },
             Ok(true) => {
                 *wrote = true;
@@ -975,10 +1067,19 @@ impl SnapshotBatcher {
         }
     }
 
-    async fn delete(&self, id: &str, force: bool, wrote: &mut bool) -> ItemResult {
+    async fn delete(
+        &self,
+        id: &str,
+        force: bool,
+        wrote: &mut bool,
+        acks: &mut Vec<FastAck>,
+    ) -> ItemResult {
         let row = match self.meta.snapshot_by_id(id) {
             Ok(Some(row)) => row,
-            Ok(None) => return ItemResult::NotFound,
+            Ok(None) => {
+                acks.push(self.host.ack().so_far());
+                return ItemResult::NotFound;
+            }
             Err(error) => {
                 return ItemResult::Refused {
                     reason: format!("{error:#}"),
@@ -996,7 +1097,12 @@ impl SnapshotBatcher {
             let Some(_admitted) = self.host.admit() else {
                 return lease_lost();
             };
-            match self.meta.delete_snapshot_by_id(id) {
+            let ack = self.host.ack();
+            let (deleted, waits) = ack.journal(|| self.meta.delete_snapshot_by_id(id));
+            if deleted.is_ok() {
+                acks.push(waits);
+            }
+            match deleted {
                 Ok(true) => *wrote = true,
                 Ok(false) => return ItemResult::NotFound,
                 Err(error) => {
@@ -1018,6 +1124,7 @@ impl SnapshotBatcher {
         by: Option<&str>,
         force: bool,
         wrote: &mut bool,
+        acks: &mut Vec<FastAck>,
     ) -> ItemResult {
         let by = by.filter(|by| !by.is_empty());
         if let Some(by) = by {
@@ -1032,7 +1139,12 @@ impl SnapshotBatcher {
         };
         // The owner rule is `set_snapshot_hold`'s, inside its write
         // transaction (see `SnapshotManager::hold`).
-        match self.meta.set_snapshot_hold(id, held, by, force) {
+        let ack = self.host.ack();
+        let (set, waits) = ack.journal(|| self.meta.set_snapshot_hold(id, held, by, force));
+        if set.is_ok() {
+            acks.push(waits);
+        }
+        match set {
             Ok(Some(row)) => {
                 *wrote = true;
                 ItemResult::HoldSet {
@@ -1061,6 +1173,7 @@ pub(crate) struct EngineBatchHost {
     /// draining holder keeps serving batches until it releases.
     pub(crate) handing_off: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) sync_tx: tokio::sync::mpsc::UnboundedSender<crate::sync::SyncRequest>,
+    pub(crate) ack: ControlAck,
     pub(crate) store: Arc<dyn object_store::ObjectStore>,
     pub(crate) lease_mode: replicix_objcas::LeaseMode,
     pub(crate) peers: constellation_net::Peers,
@@ -1258,6 +1371,10 @@ impl BatchHost for EngineBatchHost {
     fn nudge(&self) {
         let _ = self.sync_tx.send(crate::sync::SyncRequest::Nudge);
     }
+
+    fn ack(&self) -> &ControlAck {
+        &self.ack
+    }
 }
 
 #[cfg(test)]
@@ -1292,6 +1409,7 @@ pub(crate) mod tests {
     pub(crate) struct TestHost {
         pub(crate) driver: Driver,
         pub(crate) view: Arc<LeaseView>,
+        ack: ControlAck,
         leases: LeaseStore,
         net: Arc<Net>,
         pub(crate) unreachable: Mutex<HashSet<u64>>,
@@ -1317,6 +1435,15 @@ pub(crate) mod tests {
         hand_off_after_admits: std::sync::atomic::AtomicI64,
         /// `drain_own` / `forward` / `acquire`, in call order.
         calls: Mutex<Vec<&'static str>>,
+    }
+
+    /// For a host whose test executes no batch.
+    fn idle_ack(tx: &tokio::sync::mpsc::UnboundedSender<crate::sync::SyncRequest>) -> ControlAck {
+        ControlAck {
+            meta: Arc::new(Meta::open_in_memory().unwrap()),
+            tx: tx.clone(),
+            lease: Arc::new(LeaseView::default()),
+        }
     }
 
     impl TestHost {
@@ -1451,6 +1578,10 @@ pub(crate) mod tests {
         }
 
         fn nudge(&self) {}
+
+        fn ack(&self) -> &ControlAck {
+            &self.ack
+        }
     }
 
     pub(crate) struct Node {
@@ -1533,9 +1664,16 @@ pub(crate) mod tests {
             })
             .with_publisher(hook),
         );
+        let view = Arc::new(LeaseView::default());
         let host = Arc::new(TestHost {
             driver: driver.clone(),
-            view: Arc::new(LeaseView::default()),
+            view: view.clone(),
+            // (Nobody serves the requests: the tests ship by hand.)
+            ack: ControlAck {
+                meta: meta.clone(),
+                tx: tokio::sync::mpsc::unbounded_channel().0,
+                lease: view,
+            },
             leases: LeaseStore::new(
                 backend,
                 constellation_store_s3::log::PARTITION,
@@ -2093,6 +2231,68 @@ pub(crate) mod tests {
         );
     }
 
+    /// A batch whose rows nobody confirmed yet is not answered, and holds up
+    /// no other batch. A retry waits for the same rows and writes none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retry_waits_for_the_rows_of_the_first_attempt() {
+        let (_store, _a, b, _, _) = holder_b().await;
+        let row = b
+            .batcher
+            .run(b.batcher.next_rid(), vec![create("/data", "s", 2)])
+            .await
+            .unwrap();
+        let id = created(&row.results[0]).id;
+        b.sync().await;
+        let durable = |jseq| {
+            let class = constellation_meta::RowCommit::ROOT_GROUP;
+            b.meta
+                .session()
+                .set_durable(true, jseq, false, class, false);
+        };
+        let tip = || b.meta.journal_tip().unwrap();
+        let hold = |by: &str| {
+            vec![SnapshotItem::Hold {
+                id: id.clone(),
+                held: true,
+                by: Some(by.into()),
+                force: true,
+            }]
+        };
+        durable(tip());
+        let (first, other) = (b.batcher.next_rid(), b.batcher.next_rid());
+        let no_answer = |rid, items: Vec<SnapshotItem>| {
+            let batcher = b.batcher.clone();
+            async move {
+                let answer = batcher.execute(rid, &items);
+                tokio::time::timeout(Duration::from_millis(300), answer)
+                    .await
+                    .unwrap_err();
+            }
+        };
+        let before = tip();
+        no_answer(first, hold("user:one")).await;
+        let journaled = tip();
+        assert!(journaled > before);
+        no_answer(other, hold("user:two")).await;
+        assert!(tip() > journaled, "the other batch ran meanwhile");
+        let all = tip();
+        no_answer(first, hold("user:one")).await;
+        assert_eq!(tip(), all, "the retry wrote nothing");
+
+        durable(journaled);
+        no_answer(other, hold("user:two")).await;
+        let answer = b.batcher.execute(first, &hold("user:one")).await;
+        let SnapshotBatchOutcome::Done(results) = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(
+            matches!(&results[0], ItemResult::HoldSet { row }
+                if row.held_by.as_deref() == Some("user:one")),
+            "the first attempt's results: {results:?}"
+        );
+        assert_eq!(tip(), all);
+    }
+
     /// No holder anywhere: the requester takes the free lease and runs the
     /// batch itself (today's behaviour).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2265,6 +2465,7 @@ pub(crate) mod tests {
             node_id: 1,
             lease: Arc::new(LeaseView::default()),
             handing_off: Arc::new(AtomicBool::new(false)),
+            ack: idle_ack(&sync_tx),
             sync_tx,
             store: Arc::new(InMemory::new()),
             lease_mode: LeaseMode::Cas,
@@ -2325,6 +2526,7 @@ pub(crate) mod tests {
             node_id: 2,
             lease,
             handing_off: Arc::new(AtomicBool::new(false)),
+            ack: idle_ack(&sync_tx),
             sync_tx,
             store: Arc::new(InMemory::new()),
             lease_mode: LeaseMode::Cas,
@@ -2347,6 +2549,7 @@ pub(crate) mod tests {
             node_id: 2,
             lease: Arc::new(LeaseView::default()),
             handing_off: Arc::new(AtomicBool::new(false)),
+            ack: idle_ack(&sync_tx),
             sync_tx,
             store: Arc::new(InMemory::new()),
             lease_mode: LeaseMode::Cas,

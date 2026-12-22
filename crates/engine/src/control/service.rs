@@ -6,6 +6,7 @@
 //! [`super`] runs it on a blocking thread.
 
 use super::{fuse_requests_status, normalize_control_path, peer_addr_strings, EngineControl};
+use crate::control_ack::{ControlAck, OutcomeUnknown};
 use crate::{
     backend, doctor, fsck, gc, held, leave, paths, snapshot, snapshot_batch, sync, writeback,
 };
@@ -13,6 +14,9 @@ use constellation_control::proto::types as api;
 use constellation_control::proto::ControlError;
 use constellation_store_s3::ChunkStore;
 use std::time::Duration;
+
+/// Where an operator sees whether a command on a delegation took effect.
+const DELEGATIONS: &str = "constellation delegations <name>";
 
 /// The longest a `node.logs.flush` waits (plan 44).
 const MAX_LOG_FLUSH_MS: u64 = 10_000;
@@ -127,6 +131,52 @@ impl EngineControl {
             return Err("subtree write lease is held by another node".into());
         }
         Ok(())
+    }
+
+    /// What the answer of a call that journals its rows here waits with.
+    fn control_ack(&self) -> ControlAck {
+        ControlAck {
+            meta: self.meta.clone(),
+            tx: self.sync_tx.clone(),
+            lease: self.lease.clone(),
+        }
+    }
+
+    /// Have the authority core run a command on a delegation, and answer once
+    /// every row journaled so far, the command's own among them, is on this
+    /// node's disk and as safe as an acknowledged mutation's. An operator acts
+    /// on this answer (repairs, or deletes, the node that was given up): a
+    /// power loss here must not bring the ended stream back afterwards. A
+    /// refusal waits as well: it may say what was done before it.
+    fn run_on_delegation(
+        &self,
+        request: impl FnOnce(
+            tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+        ) -> sync::SyncRequest,
+    ) -> std::result::Result<String, String> {
+        let ack = self.control_ack();
+        let begun = ack.begin();
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.sync_tx
+            .send(request(reply))
+            .map_err(|_| "sync task is not running".to_string())?;
+        tokio::task::block_in_place(|| {
+            // The core stopped with the command: it may have run.
+            let result = self.rt.block_on(receive).map_err(|_| {
+                let check = DELEGATIONS;
+                OutcomeUnknown { check }.to_string()
+            })?;
+            let safe = ack
+                .persist(DELEGATIONS)
+                .and_then(|()| ack.wait(ack.since(&begun), DELEGATIONS));
+            match safe {
+                Ok(()) => result,
+                Err(unknown) => {
+                    let (Ok(said) | Err(said)) = result;
+                    Err(format!("{unknown}. The command said: {said}"))
+                }
+            }
+        })
     }
 
     /// Plan 32 Step 0.1: run snapshot row operations as one batch at the
@@ -1227,15 +1277,7 @@ impl EngineControl {
             .resolve_path(path)
             .map_err(|e| format!("{e:#}"))?
             .ok_or_else(|| format!("no such directory: {path}"))?;
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        self.sync_tx
-            .send(sync::SyncRequest::Undelegate { dir, reply })
-            .map_err(|_| "sync task is not running".to_string())?;
-        tokio::task::block_in_place(|| {
-            self.rt
-                .block_on(receive)
-                .map_err(|_| "sync task stopped".to_string())?
-        })
+        self.run_on_delegation(|reply| sync::SyncRequest::Undelegate { dir, reply })
     }
 
     /// `sticky.release` (plan 46 M1.3 step 6): this node's sticky grants
@@ -1349,13 +1391,19 @@ impl EngineControl {
     /// refusal.
     pub(crate) fn abandon(&self, p: api::AbandonParams) -> std::result::Result<String, String> {
         let (target, force) = abandon_target(&p)?;
+        let request = |reply| sync::SyncRequest::Abandon {
+            target,
+            force,
+            reply,
+        };
+        if p.epoch.is_none() {
+            return self.run_on_delegation(request);
+        }
+        // An epoch's tail is given up by the claim that waits for it, after
+        // this answer: there is no row to wait for yet.
         let (reply, receive) = tokio::sync::oneshot::channel();
         self.sync_tx
-            .send(sync::SyncRequest::Abandon {
-                target,
-                force,
-                reply,
-            })
+            .send(request(reply))
             .map_err(|_| "sync task is not running".to_string())?;
         tokio::task::block_in_place(|| {
             self.rt
@@ -1839,13 +1887,29 @@ impl EngineControl {
         self.acquire_namespace_barrier(&path)?;
         let snapshots = self.snapshots.clone();
         let destination = destination.to_string();
-        let result = tokio::task::block_in_place(|| {
-            self.rt
-                .block_on(snapshots.clone_to(&path, &name, &destination))
+        let ack = self.control_ack();
+        tokio::task::block_in_place(|| {
+            // (`block_on` polls on this thread, and the clone's one
+            // transaction is the last thing it does.)
+            let (result, waits) = ack.journal(|| {
+                self.rt
+                    .block_on(snapshots.clone_to(&path, &name, &destination))
+            });
+            let _ = self.sync_tx.send(sync::SyncRequest::Nudge);
+            // "Exists" may be a first attempt's clone that nobody has
+            // confirmed yet: it waits too.
+            let exists = |error: &anyhow::Error| {
+                matches!(
+                    error.downcast_ref(),
+                    Some(constellation_meta::MetaError::Exists)
+                )
+            };
+            if result.as_ref().err().is_none_or(exists) {
+                ack.wait(waits, "ls <mount point>/<destination>")
+                    .map_err(|unknown| unknown.to_string())?;
+            }
+            result.map_err(|error| format!("{error:#}"))
         })
-        .map_err(|error| format!("{error:#}"))?;
-        let _ = self.sync_tx.send(sync::SyncRequest::Nudge);
-        Ok(result)
     }
 
     pub(crate) fn snap_refs(&self, id: &str) -> std::result::Result<Vec<String>, String> {
@@ -2076,15 +2140,26 @@ impl EngineControl {
         // best-effort (`View::quota_check`), and replicates when the
         // record ships — the drain *before* the write never made the
         // quota itself durable any sooner.
-        self.acquire_write_lease()?;
-        self.meta
-            .set_quota(max_bytes)
-            .map_err(|e| format!("{e:#}"))?;
+        //
+        // And the lease is asked for only where it is not held: the core
+        // takes it up after the round it is in, which an S3 that does not
+        // answer keeps open for good.
+        let mut admitted = self.lease.admit();
+        if admitted.is_none() {
+            self.acquire_write_lease()?;
+            admitted = self.lease.admit();
+        }
+        let ack = self.control_ack();
+        let (set, waits) = ack.journal(|| self.meta.set_quota(max_bytes));
+        drop(admitted);
+        set.map_err(|e| format!("{e:#}"))?;
         // Node-level cap, but each mounted view caches its own read of it
         // (`View`'s `QUOTA_CACHE_TTL`) — invalidate every view, not just
         // whichever one happened to build this DaemonStatus.
         self.engine.invalidate_quota_caches();
         let _ = self.sync_tx.send(sync::SyncRequest::Nudge);
+        tokio::task::block_in_place(|| ack.wait(waits, "constellation quota get <name>"))
+            .map_err(|unknown| unknown.to_string())?;
         Ok(match max_bytes {
             Some(cap) => format!("quota set to {cap} bytes"),
             None => "quota cleared (unlimited)".into(),
@@ -2123,6 +2198,8 @@ impl EngineControl {
             None => None,
         };
         let deps = self.prune_deps();
+        let ack = self.control_ack();
+        let begun = ack.begin();
         let report = tokio::task::block_in_place(|| {
             self.rt
                 .block_on(async { crate::prune::run(&deps, only, dry_run).await })
@@ -2135,6 +2212,16 @@ impl EngineControl {
         for r in &report.roots {
             sel += r.selected;
             del += r.deleted;
+        }
+        // One wait for all the deletes this node journaled itself.
+        if del > 0 {
+            tokio::task::block_in_place(|| {
+                ack.wait(
+                    ack.since(&begun),
+                    "constellation prune run <name> --dry-run",
+                )
+            })
+            .map_err(|unknown| unknown.to_string())?;
         }
         Ok(format!(
             "prune {}: {} roots, {} selected, {} deleted",

@@ -127,6 +127,18 @@ survives before its segment is in the bucket:
 | `Hold` (a continuation epoch of two or more members) | the owner's failure (a member holds the row) | the owner and the members losing power together (handled by backuploss: the write is reported lost, never wrong) |
 | `Final` (a continuation epoch of one member) | as `Final` above for its own clients' writes | another node's writes are not answered until the hold ends |
 
+**Commands.** `snapshot create`, `delete`, `hold` and `release`, `clone`,
+`quota set`, `prune run` and a run of the snapshot scheduler answer by the
+same table: their rows are waited for as a mutation's are, "already exists"
+and "does not exist" included, since the row such an answer rests on may not
+be safe yet either. `undelegate` and `repair abandon --gen` or `--node`
+also sync this node's disk first, whatever the policy (`--epoch` answers
+before the waiting claim goes on and has nothing to wait for). A command that waited for 30 s answers "the
+outcome is unknown" (`Unavailable` over the control protocol): the change is
+recorded on the holder and may take effect, or be lost with it. The message
+names the command that shows which. Repeating the command waits for the same
+row.
+
 Plan 30 §3's "nothing lost" for `Backup` is the single-failure
 contract: one machine, whatever happens to it. Use `ack_policy = s3`, or
 `fsync()` with `--fsync-mode s3` (which also waits for writes this node

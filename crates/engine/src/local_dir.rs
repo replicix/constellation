@@ -272,6 +272,23 @@ impl MultipartUpload for Upload {
     }
 }
 
+/// The file that holds up the log of the bucket at `root` while it exists.
+#[cfg(test)]
+pub(crate) fn log_hold_of(root: &std::path::Path) -> PathBuf {
+    root.with_extension("log-held")
+}
+
+/// A log PUT of a bucket whose log a test holds up hangs, as one to an S3
+/// that does not answer.
+#[cfg(test)]
+async fn log_held(root: &std::path::Path, location: &Path) {
+    if location.as_ref().starts_with("log/") {
+        while log_hold_of(root).exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for LocalDirStore {
     async fn put_opts(
@@ -280,6 +297,8 @@ impl ObjectStore for LocalDirStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        #[cfg(test)]
+        log_held(&self.disk.root, location).await;
         self.disk.check()?;
         let r = self.inner.put_opts(location, payload, opts).await;
         written(&self.disk, location, r).await

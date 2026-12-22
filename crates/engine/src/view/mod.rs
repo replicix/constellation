@@ -194,6 +194,7 @@ pub use subtree_quota::SUBTREE_QUOTA_XATTR;
 use subtree_quota::{statfs_blocks_capped, SubtreeUsage};
 use synthetic::*;
 use write_gate::*;
+pub(crate) use write_gate::{AckPath, FastAck};
 
 pub(crate) use synthetic::SyntheticNode;
 

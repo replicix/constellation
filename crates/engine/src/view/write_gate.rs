@@ -8,7 +8,7 @@ use super::*;
 /// its first seq (the key `Meta::reclass_journal_tx` finds it by) and its
 /// last (what the durable watermark must cover).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct AckTarget {
+pub(crate) struct AckTarget {
     pub(super) first: u64,
     pub(super) last: u64,
     /// The configuration version the row was journaled in (`None`: no row
@@ -21,9 +21,9 @@ pub(super) struct AckTarget {
 }
 
 /// What the fast path's acknowledgement of the op that just executed on
-/// this thread does ([`View::fast_ack_target`]).
+/// this thread does ([`AckPath::fast_ack_target`]).
 #[derive(Clone, Copy, Debug)]
-pub(super) enum FastAck {
+pub(crate) enum FastAck {
     /// Answered at once.
     Now,
     /// Answered once the row is durable.
@@ -32,6 +32,16 @@ pub(super) enum FastAck {
     /// (the commit stalled past it): not answered; resubmitted in doubt
     /// through the core, which dedups the rid.
     InDoubt,
+}
+
+/// What an acknowledgement goes by: the rows and their durable watermark, the
+/// lease, and the task that ships. The mutation fast path and the control
+/// calls that journal rows themselves ([`crate::control_ack`]) wait through
+/// the same two functions here, so an answer means the same from either.
+pub(crate) struct AckPath<'a> {
+    pub(crate) meta: &'a Meta,
+    pub(crate) tx: &'a tokio::sync::mpsc::UnboundedSender<SyncRequest>,
+    pub(crate) lease: &'a crate::lease::LeaseView,
 }
 
 /// A cheap, non-cryptographic random value in `[0, 1)`, fresh per call.
@@ -816,6 +826,30 @@ impl View {
         }
     }
 
+    fn ack_path<'a>(&'a self, h: &'a SyncHandle) -> AckPath<'a> {
+        AckPath {
+            meta: &self.meta,
+            tx: &h.tx,
+            lease: &h.lease,
+        }
+    }
+
+    /// [`AckPath::local_ack_durable`] of this view's node.
+    pub(super) fn local_ack_durable(
+        &self,
+        h: &SyncHandle,
+        target: AckTarget,
+    ) -> Result<bool, MetaError> {
+        self.ack_path(h).local_ack_durable(target)
+    }
+
+    /// [`AckPath::fast_ack_target`] of this view's node.
+    pub(super) fn fast_ack_target(&self, h: &SyncHandle) -> FastAck {
+        self.ack_path(h).fast_ack_target()
+    }
+}
+
+impl AckPath<'_> {
     /// Plan 30 §M9: wait until the local journal row at or below `jseq`
     /// is durable under the lease's acknowledgement policy (or the gate
     /// went off with the lease still this node's). `false`: in doubt —
@@ -829,11 +863,8 @@ impl View {
     /// holder's own manifest commit on close (without it the close
     /// returned before its row was durable, and the file's next read
     /// waited for it in `Meta::durability_pending` instead).
-    pub(super) fn local_ack_durable(
-        &self,
-        h: &SyncHandle,
-        target: AckTarget,
-    ) -> Result<bool, MetaError> {
+    pub(crate) fn local_ack_durable(&self, target: AckTarget) -> Result<bool, MetaError> {
+        let h = self;
         // An `Archive` row (no backup listed, ADR-50's interim cost) is
         // committed only by a ship, which `Journaled` does not start: the
         // answer waited for the next poll round, one sync interval (200 ms
@@ -970,7 +1001,8 @@ impl View {
     /// `execute_admitted` precedes the commit; a commit that stalled (an
     /// fsync, a slow writer) is after it, and the lease may have been taken
     /// over meanwhile: the row is then in doubt.
-    pub(super) fn fast_ack_target(&self, h: &SyncHandle) -> FastAck {
+    pub(crate) fn fast_ack_target(&self) -> FastAck {
+        let h = self;
         match constellation_meta::take_last_journaled() {
             // Plan 43 C2f review (D5): a row journaled `Lone` or
             // non-stealable is answered at once only while the core says the
@@ -1010,7 +1042,9 @@ impl View {
             }
         }
     }
+}
 
+impl View {
     pub(super) fn submit_to_core(
         &self,
         h: &SyncHandle,

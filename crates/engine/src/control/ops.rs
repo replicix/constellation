@@ -186,7 +186,7 @@ pub(super) mod tests {
 
     /// Also the fixture of `super::snapshot_tests`.
     pub(in crate::control) struct Fixture {
-        _dir: tempfile::TempDir,
+        pub(in crate::control) dir: tempfile::TempDir,
         pub(in crate::control) rt: tokio::runtime::Runtime,
         pub(in crate::control) svc: Arc<EngineControl>,
         host: Arc<Host>,
@@ -204,7 +204,22 @@ pub(super) mod tests {
         labels: &[&[(&str, &str)]],
         snapacct: Option<crate::snapacct::SnapAcctConfig>,
     ) -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        fixture_on(
+            tempfile::tempdir().unwrap(),
+            Some(FsMeta::new(1024 * 1024, "raw")),
+            labels,
+            snapacct,
+        )
+    }
+
+    /// An engine with a new state directory on the filesystem in
+    /// `dir`/backend, which is made first if `create` says what it is.
+    pub(in crate::control) fn fixture_on(
+        dir: tempfile::TempDir,
+        create: Option<FsMeta>,
+        labels: &[&[(&str, &str)]],
+        snapacct: Option<crate::snapacct::SnapAcctConfig>,
+    ) -> Fixture {
         let backend = format!("file://{}", dir.path().join("backend").display());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -212,8 +227,9 @@ pub(super) mod tests {
             .build()
             .unwrap();
         let store = ChunkStore::new(rt.block_on(crate::backend::open_backend(&backend)).unwrap());
-        rt.block_on(store.create_fs(&FsMeta::new(1024 * 1024, "raw")))
-            .unwrap();
+        if let Some(meta) = create {
+            rt.block_on(store.create_fs(&meta)).unwrap();
+        }
         let engine = Arc::new(
             Engine::start(
                 EngineConfig {
@@ -277,7 +293,7 @@ pub(super) mod tests {
             "ops-test",
         );
         Fixture {
-            _dir: dir,
+            dir,
             rt,
             svc,
             host,

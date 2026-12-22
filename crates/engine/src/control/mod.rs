@@ -57,6 +57,8 @@ mod snapspace;
 mod streams;
 
 #[cfg(test)]
+mod ack_tests;
+#[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
 mod ping_tests;
@@ -528,7 +530,14 @@ pub fn fuse_requests_status(
 
 /// The old refusals were strings; they arrive as a `Failed` error whose
 /// message is that string.
+///
+/// An unknown outcome is no failure: the change may be there. `Unavailable`
+/// tells a caller to ask again (the CSI driver's sidecar does), and the retry
+/// waits for the row the first attempt left.
 fn failed(message: String) -> ControlError {
+    if crate::control_ack::is_unknown(&message) {
+        return ControlError::unavailable(message);
+    }
     ControlError::failed(message)
 }
 
