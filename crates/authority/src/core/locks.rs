@@ -4947,8 +4947,14 @@ impl Core {
             if h.until <= now.honour && replica.locks().lapse_pending(ino, now) {
                 // Plan 43 C7-F F-c: lapsing — its late renewal is asked
                 // for; a fresh grant would replace it and fence its owners.
-                // Look again shortly.
-                self.set_timer_wait(now.wait.plus(10), Timer::LockRetry(op), out);
+                // Look again shortly. The renewal reads the lease and claims
+                // none: with the root dead this request does, as at an
+                // unreachable owner, or it waited for the whole park.
+                if blocking && self.lock_root_gone(now) && self.lock_lease_look_due(now) {
+                    self.lock_read_holder(now, op, replica, out);
+                } else {
+                    self.set_timer_wait(now.wait.plus(10), Timer::LockRetry(op), out);
+                }
                 return;
             } else if h.until <= now.honour {
                 // Lapsed: it is fenced already and cannot be renewed;
@@ -5167,6 +5173,13 @@ impl Core {
             .cached_holder
             .filter(|h| *h != 0 && *h != me && *h != n)?;
         (self.cfg.p2p && self.reaches(now, root)).then_some(root)
+    }
+
+    /// The root this node knows is out of its reach over P2P.
+    fn lock_root_gone(&mut self, now: Now) -> bool {
+        let me = self.cfg.node_id;
+        let root = self.lease.cached_holder.filter(|h| *h != 0 && *h != me);
+        self.cfg.p2p && root.is_some_and(|root| !self.reaches(now, root))
     }
 
     /// A lock request of this node's own waits for an inode the root serves:
