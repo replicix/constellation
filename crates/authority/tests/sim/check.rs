@@ -416,12 +416,20 @@ pub fn no_settled_landing(acks: &[super::oracle::AckEntry], oracle: &Oracle) -> 
 /// when the protocol does: exempt, as I5 excuses a dropped rid whose effect
 /// survives. One completed in a segment at or before that mark was completed
 /// by the protocol (a deposed holder's successor, from the tail): judged.
+///
+/// `overtakes(r, r2)`: whether `r2` may land before `r`, which ran once and
+/// before its answer ([`LandedKeys::may_overtake`]). Every later op that
+/// landed first is asked about, not only the first one found.
+/// No longer seen: an op that ran before its `EIO`, its outcome not yet with
+/// the requester, landing behind later ops that share nothing with it (also
+/// one that rests on a read of it).
 pub fn no_late_landing(
     in_doubt: &[(u64, Rid, Seq, u64)],
     invokes: &[(Rid, u64)],
     submits: &[(Rid, u64)],
     dropped: &BTreeMap<Rid, Seq>,
     oracle: &Oracle,
+    overtakes: &dyn Fn(&Rid, &Rid) -> bool,
 ) -> (usize, Vec<String>) {
     let first = first_in_doubt(in_doubt);
     let mut late = Vec::new();
@@ -439,7 +447,7 @@ pub fn no_late_landing(
             .filter(|(r2, t2)| r2.node == *n && r2 != r && *t2 > *t)
             .find_map(|(r2, t2)| {
                 let p2 = oracle.completed_at.get(r2)?;
-                (p2 < p).then_some((*r2, *t2, *p2))
+                (p2 < p && !overtakes(r, r2)).then_some((*r2, *t2, *p2))
             });
         if let Some((r2, t2, p2)) = after {
             late.push(format!(
@@ -449,6 +457,202 @@ pub fn no_late_landing(
         }
     }
     (late.len(), late)
+}
+
+/// What one op of the log named, for [`no_late_landing`].
+#[derive(Debug, Default, Clone)]
+struct OpKeys {
+    names: BTreeSet<(u64, String)>,
+    /// Inodes created, changed, linked, removed, replaced or moved.
+    inos: BTreeSet<u64>,
+    /// The directories above every name and inode of the op, where it ran.
+    /// Two ops may share one, unless one of them changes it.
+    above: BTreeSet<u64>,
+}
+
+impl OpKeys {
+    fn meets(&self, other: &OpKeys) -> bool {
+        !self.names.is_disjoint(&other.names)
+            || !self.inos.is_disjoint(&other.inos)
+            || !self.inos.is_disjoint(&other.above)
+            || !self.above.is_disjoint(&other.inos)
+    }
+}
+
+/// The keys of every op the log completed, read off the log alone (not from
+/// the ship plan this judges). An op whose keys the log does not give in full
+/// has no entry, and may not be overtaken or overtake.
+#[derive(Debug, Default)]
+pub struct LandedKeys(HashMap<Rid, OpKeys>);
+
+impl LandedKeys {
+    pub fn of(oracle: &Oracle) -> Self {
+        let mut out = HashMap::new();
+        let mut twice = BTreeSet::new();
+        let mut names: BTreeMap<(u64, String), u64> = BTreeMap::new();
+        // The op being read: its keys, or `None` once a record of it does not
+        // name all it touches. Records of no op (between two completions)
+        // count to the next op: more keys, never fewer.
+        let mut op = Some(OpKeys::default());
+        let mut records = 0usize;
+        // A log read from its middle does not name what came before.
+        let whole = oracle.unfenced.keys().next().is_none_or(|s| *s <= 1);
+        for rec in oracle.unfenced.values().flat_map(|seg| &seg.records) {
+            match rec {
+                LogRecord::Completed { rid } => {
+                    let read = op.take().filter(|_| whole && records > 0);
+                    if out.contains_key(rid) || twice.contains(rid) {
+                        out.remove(rid);
+                        twice.insert(*rid);
+                    } else if let Some(keys) = read {
+                        out.insert(*rid, keys);
+                    } else {
+                        twice.insert(*rid);
+                    }
+                    (op, records) = (Some(OpKeys::default()), 0);
+                }
+                // The log's own bookkeeping names nothing.
+                LogRecord::TailFollows { .. }
+                | LogRecord::InboxAck { .. }
+                | LogRecord::RequesterFloor { .. } => {}
+                LogRecord::Refused { .. } => (op, records) = (Some(OpKeys::default()), 0),
+                _ => {
+                    records += 1;
+                    if !op.as_mut().is_some_and(|op| op.add(rec, &mut names)) {
+                        op = None;
+                    }
+                }
+            }
+        }
+        LandedKeys(out)
+    }
+
+    /// Whether `later` may land before `doubted`, an op in doubt: `doubted`
+    /// ran before its answer and never after it, and the two share no name and
+    /// no inode, a directory above one that the other changes included.
+    /// Anything not known says no.
+    pub fn may_overtake(
+        &self,
+        watch: &BTreeMap<Rid, super::oracle::EioWatch>,
+        doubted: &Rid,
+        later: &Rid,
+    ) -> bool {
+        let ran_before = watch
+            .get(doubted)
+            .is_some_and(|w| w.held_at_eio && w.ran.is_none() && w.behind_copy.is_none());
+        ran_before
+            && match (self.0.get(doubted), self.0.get(later)) {
+                (Some(a), Some(b)) => !a.meets(b),
+                _ => false,
+            }
+    }
+}
+
+impl OpKeys {
+    /// Adds what `rec` names, and applies it to `names`. `false`: the record
+    /// does not say all it touches.
+    fn add(&mut self, rec: &LogRecord, names: &mut BTreeMap<(u64, String), u64>) -> bool {
+        const ROOT: u64 = constellation_fs_core::types::ROOT_INO;
+        match rec {
+            LogRecord::Mkdir {
+                parent, name, ino, ..
+            }
+            | LogRecord::Create {
+                parent, name, ino, ..
+            }
+            | LogRecord::Symlink {
+                parent, name, ino, ..
+            }
+            | LogRecord::Mknod {
+                parent, name, ino, ..
+            }
+            | LogRecord::Link {
+                parent, name, ino, ..
+            } => {
+                self.names.insert((*parent, name.clone()));
+                self.inos.insert(*ino);
+                names.insert((*parent, name.clone()), *ino);
+                self.climb(*parent, names) && self.climb_names_of(*ino, names)
+            }
+            LogRecord::Unlink { parent, name, .. } | LogRecord::Rmdir { parent, name, .. } => {
+                let key = (*parent, name.clone());
+                let Some(ino) = names.get(&key).copied() else {
+                    return false;
+                };
+                let known = self.climb(*parent, names) && self.climb_names_of(ino, names);
+                names.remove(&key);
+                self.names.insert(key);
+                self.inos.insert(ino);
+                known
+            }
+            LogRecord::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                ..
+            }
+            | LogRecord::Exchange {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                ..
+            } => {
+                let (from, to) = ((*parent, name.clone()), (*new_parent, new_name.clone()));
+                let (moved, there) = (names.get(&from).copied(), names.get(&to).copied());
+                let Some(moved) = moved else {
+                    return false;
+                };
+                let mut known = self.climb(*parent, names) && self.climb(*new_parent, names);
+                for ino in [Some(moved), there].into_iter().flatten() {
+                    self.inos.insert(ino);
+                    known &= self.climb_names_of(ino, names);
+                }
+                if matches!(rec, LogRecord::Exchange { .. }) {
+                    let Some(there) = there else {
+                        return false;
+                    };
+                    names.insert(from.clone(), there);
+                } else {
+                    names.remove(&from);
+                }
+                names.insert(to.clone(), moved);
+                self.names.extend([from, to]);
+                known
+            }
+            LogRecord::Setattr { ino, .. }
+            | LogRecord::WriteManifest { ino, .. }
+            | LogRecord::SetXattr { ino, .. }
+            | LogRecord::RemoveXattr { ino, .. } => {
+                self.inos.insert(*ino);
+                *ino == ROOT || self.climb_names_of(*ino, names)
+            }
+            _ => false,
+        }
+    }
+
+    /// `dir` and every directory above it. `false`: one has no known name.
+    fn climb(&mut self, dir: u64, names: &BTreeMap<(u64, String), u64>) -> bool {
+        let mut at = dir;
+        while self.above.insert(at) && at != constellation_fs_core::types::ROOT_INO {
+            let Some(((up, _), _)) = names.iter().find(|(_, ino)| **ino == at) else {
+                return false;
+            };
+            at = *up;
+        }
+        true
+    }
+
+    /// The directories above every name `ino` has.
+    fn climb_names_of(&mut self, ino: u64, names: &BTreeMap<(u64, String), u64>) -> bool {
+        let dirs: Vec<u64> = names
+            .iter()
+            .filter(|(_, i)| **i == ino)
+            .map(|((dir, _), _)| *dir)
+            .collect();
+        !dirs.is_empty() && dirs.into_iter().all(|dir| self.climb(dir, names))
+    }
 }
 
 /// ADR-81, ADR-49's I4: an op whose client heard an unsettled `EIO` never
@@ -699,19 +903,8 @@ pub fn r2_dark_holder(r: Rid, first: (u64, u64), inp: &R2Inputs<'_>) -> Result<R
     // its sender ran the op: it counts from H, and from another node whose
     // store held the row by then; a root's `Held` of the settle before it
     // held the row says nothing.)
-    let told = inp
-        .reach
-        .outcome_replies_in(req, r, 0, t_eio)
-        .into_iter()
-        .find(|&(at, from, outcome)| {
-            outcome
-                || from == h
-                || inp
-                    .seen
-                    .and_then(|s| s.get(&from))
-                    .is_some_and(|seen| *seen <= at)
-        });
-    if let Some((at, from, _)) = told {
+    let told = outcome_told(inp.reach, req, r, t_eio, |from| from == h, inp.seen);
+    if let Some((at, from)) = told {
         return miss(format!(
             "v: node {from}'s answer with the outcome reached node {req} at {at}"
         ));
@@ -781,6 +974,31 @@ pub fn r2_dark_holder(r: Rid, first: (u64, u64), inp: &R2Inputs<'_>) -> Result<R
         t_back,
         f_tail: dark_end <= t_eio,
     })
+}
+
+/// ADR-75 clause (v): the first answer that reached `req` by `until` and told
+/// it `r`'s outcome, as `(at, sender)`: one that carried the outcome, or a
+/// `Held` from a node that ran the op (`ran`) or whose store held its row by
+/// then (`seen`).
+pub fn outcome_told(
+    reach: &super::reach::Reach,
+    req: u64,
+    r: Rid,
+    until: u64,
+    ran: impl Fn(u64) -> bool,
+    seen: Option<&BTreeMap<u64, u64>>,
+) -> Option<(u64, u64)> {
+    reach
+        .outcome_replies_in(req, r, 0, until)
+        .into_iter()
+        .find(|&(at, from, outcome)| {
+            outcome
+                || ran(from)
+                || seen
+                    .and_then(|s| s.get(&from))
+                    .is_some_and(|seen| *seen <= at)
+        })
+        .map(|(at, from, _)| (at, from))
 }
 
 /// ADR-59 part B (B0), `inode_numbers_unique`: no two creating records of the

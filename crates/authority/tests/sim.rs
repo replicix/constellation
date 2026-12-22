@@ -3424,8 +3424,20 @@ fn sticky_r2_directed_shaped(
             spare,
             blip,
             leak_ms,
+            later_above: false,
         })
     }
+}
+
+/// `cfg`'s `DarkOnAnswer` with the requester's later op on a directory above
+/// the op in doubt.
+fn r2_later_above(mut cfg: SimConfig) -> SimConfig {
+    for fault in &mut cfg.faults {
+        if let FaultKind::DarkOnAnswer { later_above, .. } = &mut fault.kind {
+            *later_above = true;
+        }
+    }
+    cfg
 }
 
 /// R2X (review M4): `sticky-r2-directed` with a fourth node the holder is
@@ -3473,6 +3485,7 @@ fn sticky_r2_config(suspend: bool) -> SimConfig {
         spare: Vec::new(),
         blip: None,
         leak_ms: None,
+        later_above: false,
     })
 }
 
@@ -29351,19 +29364,21 @@ fn r2_fired(label: &str, report: &Report) -> (sim::node::DarkFire, u64, constell
     (fire, eio, later)
 }
 
-/// R2X controls that must stay I4 violations: the rid lands late (I4 names
-/// it, nothing classifies it), the strict `+unsettled` run fails on it with
-/// the miss of clause `clause`, and the class counts nothing.
-fn r2_stays_a_violation(label: &str, cfg: SimConfig, clause: &str) -> Report {
+/// R2X controls the classification must refuse: the rid lands late, nothing
+/// classifies it, the miss names clause `clause`, the class counts nothing and
+/// the order check names it. `excused`: the later op shares nothing with the
+/// rid and the outcome never reached the requester, so I4 excuses the landing
+/// (ADR-75's unrelated-op exemption) and only the check without the exemption
+/// names it; else it is an I4 violation and the strict `+unsettled` run fails.
+fn r2_refused(label: &str, cfg: SimConfig, clause: &str, excused: bool) -> Report {
     let seed = 1;
     let cfg = main_answers(cfg);
     let report = run_seed(seed, cfg.clone()).unwrap_or_else(|e| panic!("{label}: {e}"));
     let (fire, _, later) = r2_fired(label, &report);
     let p = &report.r2;
     assert!(
-        p.late && !p.classified && report.late_landings == 1,
-        "{label}: the rid did not land late as an I4 violation: {p:?}, late landings {}",
-        report.late_landings
+        p.late_no_overtake && !p.classified,
+        "{label}: the rid did not land late: {p:?}"
     );
     assert_eq!(report.landings_r2_dark_holder, 0, "{label}: {p:?}");
     let miss = report
@@ -29374,33 +29389,66 @@ fn r2_stays_a_violation(label: &str, cfg: SimConfig, clause: &str) -> Report {
         miss.starts_with(clause),
         "{label}: miss {miss:?}, not clause {clause}"
     );
-    let e = run_seed(seed, config_variant(cfg, "unsettled"))
-        .err()
-        .unwrap_or_default();
-    assert!(
+    let names = |e: &str| {
         e.starts_with("I4 unacked_fails_never_lands_late: ")
             && e.contains(&format!("rid {:?} answered in doubt on node 3", fire.rid))
             && e.contains(&format!("after rid {later:?}"))
-            && e.contains(&format!("(not r2-dark-holder: {clause}")),
-        "{label} +unsettled: {e}"
+            && e.contains(&format!("(not r2-dark-holder: {clause}"))
+    };
+    assert!(
+        report.no_overtake.iter().any(|e| names(e)),
+        "{label}: {:?}",
+        report.no_overtake
     );
+    assert_eq!(
+        (p.late, report.late_landings),
+        (!excused, usize::from(!excused)),
+        "{label}: {p:?}"
+    );
+    let strict = run_seed(seed, config_variant(cfg, "unsettled"));
+    if excused {
+        strict.unwrap_or_else(|e| panic!("{label} +unsettled: {e}"));
+    } else {
+        let e = strict.err().unwrap_or_default();
+        assert!(names(&e), "{label} +unsettled: {e}");
+    }
     report
+}
+
+/// The `sticky-r2-directed` blip of the holder's link to the root.
+fn sticky_r2_blip_config() -> SimConfig {
+    sticky_r2_directed_shaped(15_000, false, Vec::new(), Some((1, 6_000, 2)), None)
 }
 
 /// R2X (iii), no floor (review M4): the holder's link to the root heals for
 /// 2 ms in the middle of the darkness. The row does not ship in the blip
 /// (the root sees it only once the holder is back: a guard), but one
-/// instant with the link up disqualifies: a violation.
+/// instant with the link up disqualifies the class.
 #[test]
-fn r2_holder_linked_to_the_root_in_a_blip_stays_a_violation() {
+fn r2_holder_linked_to_the_root_in_a_blip_is_not_classified() {
     let label = "sticky-r2-directed blip 2-1 at +6 s for 2 ms";
-    let cfg = sticky_r2_directed_shaped(15_000, false, Vec::new(), Some((1, 6_000, 2)), None);
-    let report = r2_stays_a_violation(label, cfg, "iii: H=2 linked to node 1");
+    let report = r2_refused(
+        label,
+        sticky_r2_blip_config(),
+        "iii: H=2 linked to node 1",
+        true,
+    );
     let p = &report.r2;
     let back = p.fired_at_ms + 15_000;
     assert!(
         p.visible_ms.get(&1).is_some_and(|v| v.0 >= back),
         "{label}: the row shipped in the blip: {p:?}"
+    );
+}
+
+/// The blip, with the later op on a directory above the rid: a violation.
+#[test]
+fn r2_holder_linked_to_the_root_in_a_blip_stays_a_violation() {
+    r2_refused(
+        "sticky-r2-directed blip, later op above",
+        r2_later_above(sticky_r2_blip_config()),
+        "iii: H=2 linked to node 1",
+        false,
     );
 }
 
@@ -29434,13 +29482,26 @@ fn r2_holder_cut_only_from_the_requester_is_never_classified() {
 
 /// R2X (iii), dark to every node (review M4): a fourth node the holder is
 /// never cut from. The row still lands late (node 4 is no root and holds
-/// nothing of `d2`), but the history cannot rule out a relay: a violation.
+/// nothing of `d2`), but the history cannot rule out a relay: not classified.
 #[test]
-fn r2_holder_linked_to_a_fourth_node_stays_a_violation() {
-    r2_stays_a_violation(
+fn r2_holder_linked_to_a_fourth_node_is_not_classified() {
+    r2_refused(
         "sticky-r2-four",
         sticky_r2_four_config(),
         "iii: H=2 linked to node 4",
+        true,
+    );
+}
+
+/// The fourth node, with the later op on a directory above the rid: a
+/// violation.
+#[test]
+fn r2_holder_linked_to_a_fourth_node_stays_a_violation() {
+    r2_refused(
+        "sticky-r2-four, later op above",
+        r2_later_above(sticky_r2_four_config()),
+        "iii: H=2 linked to node 4",
+        false,
     );
 }
 
@@ -29448,13 +29509,14 @@ fn r2_holder_linked_to_a_fourth_node_stays_a_violation() {
 /// 1 s late, after the requester gave the request up (its forward timeout
 /// is 400 ms; a late answer of a delegate is discarded). The requester
 /// answers `EIO` at its deadline and the row lands late, but the outcome
-/// reached it: a violation.
+/// reached it: a violation, whatever the later op shares.
 #[test]
 fn r2_an_answer_that_reached_the_requester_stays_a_violation() {
-    r2_stays_a_violation(
+    r2_refused(
         "sticky-r2-directed leak 1 s",
         sticky_r2_directed_shaped(15_000, false, Vec::new(), None, Some(1_000)),
         "v: node 2's answer with the outcome reached node 3",
+        false,
     );
 }
 

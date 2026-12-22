@@ -502,6 +502,8 @@ pub struct R2Probe {
     pub landed: Option<(u64, usize)>,
     /// I4 named the rid (a late landing).
     pub late: bool,
+    /// Late by the order check without the unrelated-op exemption.
+    pub late_no_overtake: bool,
     /// R2X classified the rid `r2-dark-holder` (and whether only by the F
     /// tail), or why not (when its `EIO` was the non-stealable-holder class).
     pub classified: bool,
@@ -1569,6 +1571,29 @@ impl Oracles {
                 owners: &owners,
             },
         )
+    }
+
+    /// Whether `r`'s outcome had reached its requester `req` by `t_eio`:
+    /// an answer (ADR-75 clause v), or, for an op a peer ran, the row in the
+    /// requester's own store. Seen are only the answers of the peer links and
+    /// the stores of such a rid.
+    fn outcome_reached(&self, req: NodeId, r: Rid, t_eio: u64) -> bool {
+        let execs = self
+            .peer_execs
+            .lock()
+            .unwrap()
+            .get(&r)
+            .cloned()
+            .unwrap_or_default();
+        let seen = self.outcome_seen.lock().unwrap().get(&r).cloned();
+        let ran = |from| execs.iter().any(|e| e.holder == from);
+        let told = super::check::outcome_told(&self.reach, req, r, t_eio, ran, seen.as_ref());
+        let held = !execs.is_empty()
+            && seen
+                .as_ref()
+                .and_then(|s| s.get(&req))
+                .is_some_and(|at| *at <= t_eio);
+        told.is_some() || held
     }
 
     /// Round 9: when a lease holder's table first shows the span's row over
@@ -4051,6 +4076,9 @@ pub struct Findings {
     /// R2X (ADR-75): I4 landings of rids classified `r2-dark-holder`
     /// (counted apart), and of those the ones classified only because the
     /// window ends one ask cycle before the `EIO` (the F tail).
+    /// The late landings of `i4`'s order check as it judges without the
+    /// unrelated-op exemption (no violation by itself).
+    pub i4_no_overtake: Vec<String>,
     pub i4_r2_dark_holder: usize,
     pub i4_r2_f_tail: usize,
     /// R2X: each classified rid's class, landed late or not.
@@ -4758,9 +4786,38 @@ pub fn end_of_run(
     let (r2x_in_doubt, in_doubt): (Vec<_>, Vec<_>) = in_doubt
         .into_iter()
         .partition(|(_, rid, _, _)| f.r2_classes.contains_key(rid));
-    f.i4 =
-        super::check::no_late_landing(&in_doubt, &invokes, &audit.submits, &replayed_after, log).1;
-    for m in &mut f.i4 {
+    // An op that ran before its answer may land behind a later op that names
+    // nothing of it (a deferred row, `Meta::ship_plan`), unless its outcome
+    // had reached the requester by then. The classes counted apart below, and
+    // `i4_no_overtake`, keep the check without that.
+    let landed = super::check::LandedKeys::of(log);
+    let eio_watch = o.eio_watch.lock().unwrap().clone();
+    let overtakes = |r: &Rid, r2: &Rid| {
+        landed.may_overtake(&eio_watch, r, r2)
+            && eio_watch
+                .get(r)
+                .is_some_and(|w| !o.outcome_reached(w.node, *r, w.at_ms))
+    };
+    let none = |_: &Rid, _: &Rid| false;
+    f.i4 = super::check::no_late_landing(
+        &in_doubt,
+        &invokes,
+        &audit.submits,
+        &replayed_after,
+        log,
+        &overtakes,
+    )
+    .1;
+    f.i4_no_overtake = super::check::no_late_landing(
+        &in_doubt,
+        &invokes,
+        &audit.submits,
+        &replayed_after,
+        log,
+        &none,
+    )
+    .1;
+    for m in f.i4.iter_mut().chain(&mut f.i4_no_overtake) {
         let named = f
             .r2_misses
             .iter()
@@ -4775,6 +4832,7 @@ pub fn end_of_run(
         &audit.submits,
         &replayed_after,
         log,
+        &none,
     );
     f.i4_r2_dark_holder = n_r2;
     f.r2_late = f
@@ -4792,14 +4850,22 @@ pub fn end_of_run(
         .filter(|(_, rid, _, _)| f.r2_classes.get(rid).is_some_and(|c| c.f_tail))
         .cloned()
         .collect();
-    f.i4_r2_f_tail =
-        super::check::no_late_landing(&f_tail, &invokes, &audit.submits, &replayed_after, log).0;
+    f.i4_r2_f_tail = super::check::no_late_landing(
+        &f_tail,
+        &invokes,
+        &audit.submits,
+        &replayed_after,
+        log,
+        &none,
+    )
+    .0;
     let (_, labelled_late) = super::check::no_late_landing(
         &labelled_in_doubt,
         &invokes,
         &audit.submits,
         &replayed_after,
         log,
+        &none,
     );
     // Plan 43 C2 (§7.1 item 6): a settled answer promises the op never
     // takes effect: no completion of the rid in the log, wherever it lands.
@@ -8200,8 +8266,14 @@ mod tests {
         // r1 (answered in doubt at tick 10) lands at (5, 0); r2, invoked
         // afterwards by the same node, landed first at (3, 0): late.
         let log = log_with(seg(1, &[]), &[(r1, (5, 0)), (r2, (3, 0))]);
-        let (n, why) =
-            super::super::check::no_late_landing(&in_doubt, &invokes, &[], &BTreeMap::new(), &log);
+        let (n, why) = super::super::check::no_late_landing(
+            &in_doubt,
+            &invokes,
+            &[],
+            &BTreeMap::new(),
+            &log,
+            &|_, _| false,
+        );
         assert_eq!(n, 1, "{why:?}");
         assert!(
             why[0].contains("I4 unacked_fails_never_lands_late"),
@@ -8212,31 +8284,205 @@ mod tests {
         let log = log_with(seg(1, &[]), &[(r1, (5, 0)), (r2, (3, 0))]);
         let dropped = BTreeMap::from([(r1, 2)]);
         assert_eq!(
-            super::super::check::no_late_landing(&in_doubt, &invokes, &[], &dropped, &log).0,
+            super::super::check::no_late_landing(
+                &in_doubt,
+                &invokes,
+                &[],
+                &dropped,
+                &log,
+                &|_, _| false
+            )
+            .0,
             0
         );
         // Completed at or before the log head when the drop ran, it is the
         // protocol's (a successor completing it from the tail): judged.
         let dropped = BTreeMap::from([(r1, 5)]);
         assert_eq!(
-            super::super::check::no_late_landing(&in_doubt, &invokes, &[], &dropped, &log).0,
+            super::super::check::no_late_landing(
+                &in_doubt,
+                &invokes,
+                &[],
+                &dropped,
+                &log,
+                &|_, _| false
+            )
+            .0,
             1
         );
         // r1 landing before the later op is clean.
         let log = log_with(seg(1, &[]), &[(r1, (2, 0)), (r2, (3, 0))]);
         assert_eq!(
-            super::super::check::no_late_landing(&in_doubt, &invokes, &[], &BTreeMap::new(), &log)
-                .0,
+            super::super::check::no_late_landing(
+                &in_doubt,
+                &invokes,
+                &[],
+                &BTreeMap::new(),
+                &log,
+                &|_, _| false
+            )
+            .0,
             0
         );
         // An op another node invoked is not this node's client's.
         let invokes = [(r1, 5u64), (rid(2, 1), 11)];
         let log = log_with(seg(1, &[]), &[(r1, (5, 0)), (rid(2, 1), (3, 0))]);
         assert_eq!(
-            super::super::check::no_late_landing(&in_doubt, &invokes, &[], &BTreeMap::new(), &log)
-                .0,
+            super::super::check::no_late_landing(
+                &in_doubt,
+                &invokes,
+                &[],
+                &BTreeMap::new(),
+                &log,
+                &|_, _| false
+            )
+            .0,
             0
         );
+    }
+
+    /// The op in doubt (`doubted`) ran before its answer and lands behind a
+    /// later op of its node (`later`), after `before`: is it late?
+    fn late_behind(
+        before: &[LogRecord],
+        later: &[LogRecord],
+        doubted: &[LogRecord],
+        w: EioWatch,
+    ) -> bool {
+        let (r0, r1, r2) = (rid(9, 1), rid(1, 1), rid(1, 2));
+        let mut records = Vec::new();
+        let mut at = Vec::new();
+        for (r, ops) in [(r0, before), (r2, later), (r1, doubted)] {
+            records.extend_from_slice(ops);
+            at.push((r, (1u64, records.len())));
+            records.push(LogRecord::Completed { rid: r });
+        }
+        let log = log_with(
+            Segment {
+                records,
+                ..seg(1, &[])
+            },
+            &at,
+        );
+        let watch = BTreeMap::from([(r1, w)]);
+        let keys = super::super::check::LandedKeys::of(&log);
+        super::super::check::no_late_landing(
+            &[(1, r1, 0, 10)],
+            &[(r1, 5), (r2, 11)],
+            &[],
+            &BTreeMap::new(),
+            &log,
+            &|r, r2| keys.may_overtake(&watch, r, r2),
+        )
+        .0 == 1
+    }
+
+    /// An op in doubt that ran once, before its answer, may land behind a
+    /// later op it shares nothing with; behind one on the same name, the same
+    /// inode or a directory above it that either changes it is late, and so
+    /// is one that ran again, that nobody saw run, or whose keys the log does
+    /// not give.
+    #[test]
+    fn i4_only_an_op_that_shares_nothing_may_overtake_one_in_doubt() {
+        let once = || EioWatch {
+            node: 1,
+            tick: 10,
+            at_ms: 0,
+            held_at_eio: true,
+            ran: None,
+            behind_copy: None,
+            holders: BTreeMap::new(),
+            on: true,
+        };
+        let create = |parent, name: &str, ino| LogRecord::Create {
+            parent,
+            name: name.into(),
+            ino,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            time_ns: 0,
+        };
+        let mkdir = |parent, name: &str, ino| LogRecord::Mkdir {
+            parent,
+            name: name.into(),
+            ino,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            time_ns: 0,
+        };
+        let unlink = |parent, name: &str| LogRecord::Unlink {
+            parent,
+            name: name.into(),
+            time_ns: 0,
+        };
+        let rename = |parent, name: &str, new_parent, new_name: &str| LogRecord::Rename {
+            parent,
+            name: name.into(),
+            new_parent,
+            new_name: new_name.into(),
+            time_ns: 0,
+        };
+        let write = |ino| LogRecord::SetXattr {
+            ino,
+            name: "x".into(),
+            value: Vec::new(),
+            time_ns: 0,
+        };
+        // /f 10, /g 11, /d 20, /d/e 21, /d/e/h 22, /k 23 (empty directory).
+        let before = [
+            create(1, "f", 10),
+            create(1, "g", 11),
+            mkdir(1, "d", 20),
+            mkdir(20, "e", 21),
+            create(21, "h", 22),
+            mkdir(1, "k", 23),
+        ];
+        let late = |later: &[LogRecord], doubted: &[LogRecord]| {
+            late_behind(&before, later, doubted, once())
+        };
+
+        // Nothing shared: seed 1066's pair (a rename, a write of another file).
+        assert!(!late(&[write(11)], &[rename(1, "f", 1, "f0")]));
+        assert!(!late(&[create(1, "new", 30)], &[rename(1, "f", 1, "f0")]));
+        assert!(!late(&[unlink(21, "h")], &[write(10)]));
+        // The same name, the same inode.
+        assert!(late(&[create(1, "f0", 30)], &[rename(1, "f", 1, "f0")]));
+        assert!(late(&[write(10)], &[rename(1, "f", 1, "f0")]));
+        assert!(late(&[write(11)], &[unlink(1, "g")]));
+        assert!(late(&[unlink(1, "f")], &[create(1, "f", 30)]));
+        // A directory above it, moved or removed.
+        assert!(late(&[rename(1, "d", 1, "d2")], &[write(22)]));
+        assert!(late(&[write(22)], &[rename(1, "d", 1, "d2")]));
+        assert!(late(&[create(21, "n", 30)], &[rename(1, "d", 1, "d2")]));
+        // Ran again, or nobody saw it run before the answer.
+        let pair = (&[write(11)][..], &[rename(1, "f", 1, "f0")][..]);
+        let ran = EioWatch {
+            ran: Some((2, 12, 0)),
+            ..once()
+        };
+        assert!(late_behind(&before, pair.0, pair.1, ran));
+        let copy = EioWatch {
+            behind_copy: Some((2, 12, 0)),
+            ..once()
+        };
+        assert!(late_behind(&before, pair.0, pair.1, copy));
+        let unseen = EioWatch {
+            held_at_eio: false,
+            ..once()
+        };
+        assert!(late_behind(&before, pair.0, pair.1, unseen));
+        // Keys the log does not give: no record, a record that names no key.
+        assert!(late(&[], &[rename(1, "f", 1, "f0")]));
+        assert!(late(&[write(11)], &[]));
+        assert!(late(
+            &[LogRecord::SetQuota {
+                max_logical_bytes: None
+            }],
+            &[write(10)]
+        ));
+        assert!(late(&[write(11)], &[unlink(1, "unknown")]));
     }
 
     /// The sim's same-rid resubmission after an `InDoubt` answer (the I2(b)
@@ -8248,7 +8494,13 @@ mod tests {
         let in_doubt = [(1u64, r1, 0u64, 10u64)];
         let invokes = [(r1, 5u64), (r2, 11)];
         let log = log_with(seg(1, &[]), &[(r1, (5, 0)), (r2, (3, 0))]);
-        let check = super::super::check::no_late_landing;
+        let check = |a: &[(u64, Rid, u64, u64)],
+                     b: &[(Rid, u64)],
+                     c: &[(Rid, u64)],
+                     d: &BTreeMap<Rid, u64>,
+                     log: &super::super::check::Oracle| {
+            super::super::check::no_late_landing(a, b, c, d, log, &|_, _| false)
+        };
         // Submitted at 5 (before the answer) and 12 (after it).
         assert_eq!(
             check(
@@ -9148,6 +9400,44 @@ mod r2x_tests {
                 true,
             )
         }
+    }
+
+    /// ADR-75's unrelated-op exemption ends where the outcome had reached
+    /// the requester by its `EIO`: by an answer, or, for a peer-run op, in
+    /// the requester's own store.
+    #[test]
+    fn an_outcome_reaches_the_requester_by_an_answer_or_its_store() {
+        let r = rid(3, 1);
+        let world = || Oracles::new(Bucket::new(1, (0, 0)));
+        let exec = PeerExec {
+            holder: 2,
+            from: 3,
+            rid: r,
+            routed_gen: G,
+            at_ms: 10,
+        };
+        let o = world();
+        assert!(!o.outcome_reached(3, r, 100));
+        o.reach.outcome_reply_at(100, 2, 3, r, true);
+        assert!(o.outcome_reached(3, r, 100));
+        assert!(!o.outcome_reached(3, r, 99));
+        let o = world();
+        o.outcome_seen
+            .lock()
+            .unwrap()
+            .entry(r)
+            .or_default()
+            .insert(3, 100);
+        // No peer ran it: the store may be the requester's own run.
+        assert!(!o.outcome_reached(3, r, 100));
+        o.peer_execs
+            .lock()
+            .unwrap()
+            .entry(r)
+            .or_default()
+            .push(exec);
+        assert!(o.outcome_reached(3, r, 100));
+        assert!(!o.outcome_reached(3, r, 99));
     }
 
     /// The world classifies: the class, and no I4 violation.

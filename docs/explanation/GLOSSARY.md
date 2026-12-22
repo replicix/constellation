@@ -118,10 +118,16 @@ network splits, is what most of the machinery is for.
   the change survives any single failure.
 - **I2: one identity per operation.** An operation executes once, under
   its id, whatever the retries.
-- **I4: an error never lands later.** If the application was told `EIO`,
-  the operation must not take effect afterwards (except the isolated case
-  above). Like a bank: "your transfer failed" must not be followed by the
-  money moving an hour later.
+- **I4: an error never runs later.** If the application was told `EIO`,
+  the operation must not run afterwards (except the isolated case above).
+  Like a bank: "your transfer failed" must not be followed by the money
+  moving an hour later. If it had already run before the `EIO`, and the
+  requester had not heard its outcome, its change may still reach the shared
+  log later, behind later changes that share no name, inode or changed
+  directory with it
+  ([ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline),
+  which also names the one case where it may land behind a change that does).
+  So `EIO` means "unknown, look before you retry".
 
 The simulator (`crates/authority/tests/sim.rs`) runs thousands of seeded
 failure schedules per configuration and checks these rules on every run.

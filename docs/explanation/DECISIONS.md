@@ -8038,6 +8038,29 @@ until they land and needs provisional rows and their rollback.
 **See**: `crates/authority/tests/sim/check.rs` (`r2_dark_holder`),
 `oracle.rs` (`end_of_run`) and `reach.rs` (`dark_throughout`).
 
+**Amendment (2026-12-22): a change may land behind an unrelated one.** After
+an unsettled `EIO` a change may still arrive after a later, unrelated one. A
+simulation oracle change; no product change.
+
+- **Excused** (I4 `unacked_fails_never_lands_late`): an op in doubt that ran
+  once, before its `EIO`, whose outcome had not reached the requester by then,
+  landing behind later ops of that requester which share no name and no inode
+  with it, a directory above one that the other creates, changes, moves or
+  removes included. Every overtaking op is judged, and the keys come from the
+  log alone. A holder linked to some node during its darkness, which the class
+  above refuses, can therefore be excused by this rule.
+- **Not excused**: an op that runs after the `EIO` (ADR-81); one whose outcome
+  had reached the requester by the `EIO` (an answer as above, or, for an op a
+  peer ran, the row in the requester's own store); one behind a later op that
+  shares a key or such a directory; one whose run was not seen before the
+  `EIO`, or whose keys the log does not give in full.
+- The `r2-dark-holder` class is unchanged, and excuses its landing whatever the
+  later op shares. The classes counted apart are judged without this rule.
+- **Limits**: a later op that rests on a read of the op in doubt is not seen as
+  sharing. "Reached the requester" covers the answers on the peer links and,
+  for an op a peer ran, the requester's store as sampled after each of its
+  events; an outcome arriving another way is not seen.
+
 ## ADR-76: A non-stealable holder runs a peer's forward only inside its requester's echoed budget
 
 > **Amended by [ADR-88](#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)

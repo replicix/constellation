@@ -195,6 +195,9 @@ pub enum FaultKind {
         spare: Vec<NodeId>,
         blip: Option<(NodeId, u64, u64)>,
         leak_ms: Option<u64>,
+        /// The requester's later op changes the root directory's attributes
+        /// (above every name) instead of creating a file in it.
+        later_above: bool,
     },
     /// Fence C9: `node` is cut from S3 for `for_ms` at the moment the lease
     /// object first names it as holder (its claim lands; what it does next,
@@ -2094,6 +2097,8 @@ pub struct Report {
     pub acked_past_cut_refusals: usize,
     /// I4: in-doubt rids that landed after an op invoked later.
     pub late_landings: usize,
+    /// `Findings::i4_no_overtake`.
+    pub no_overtake: Vec<String>,
     /// Requests still mapped to a client op when the run is quiet, over the nodes.
     pub by_req_at_quiesce: usize,
     /// R2X (ADR-75): landings classified `r2-dark-holder`, counted apart
@@ -3793,10 +3798,11 @@ async fn submit_until_answered(
 }
 
 /// R2 (`FaultKind::DarkOnAnswer`): `node`'s client creates `r2-after-eio`
-/// under the root, recorded in the history; up to three attempts (a fresh
-/// rid each). The rid, and the run's ms at its invocation and its answer,
-/// for the last attempt that was answered with an outcome.
-async fn r2_later_op(cluster: &Arc<Cluster>, node: NodeId) -> Option<(Rid, u64, u64)> {
+/// under the root, recorded in the history (`above`: it sets the root
+/// directory's mode instead, which the history does not model); up to three
+/// attempts (a fresh rid each). The rid, and the run's ms at its invocation
+/// and its answer, for the last attempt that was answered with an outcome.
+async fn r2_later_op(cluster: &Arc<Cluster>, node: NodeId, above: bool) -> Option<(Rid, u64, u64)> {
     let thread = 1 << 21;
     let op = NsOp::Create("r2-after-eio".into());
     for _ in 0..3 {
@@ -3805,12 +3811,26 @@ async fn r2_later_op(cluster: &Arc<Cluster>, node: NodeId) -> Option<(Rid, u64, 
             return None;
         }
         let rid = handle.next_rid();
-        let mop = mutate_op(&handle.meta, &op)?;
+        let mop = if above {
+            MutateOp::Setattr {
+                ino: constellation_fs_core::types::ROOT_INO,
+                mode: Some(0o755),
+                uid: None,
+                gid: None,
+                size: None,
+                atime_ns: None,
+                mtime_ns: None,
+            }
+        } else {
+            mutate_op(&handle.meta, &op)?
+        };
         let at = cluster.env.clock.elapsed_ms();
-        cluster.history.invoke(thread, rid, op.clone());
+        if !above {
+            cluster.history.invoke(thread, rid, op.clone());
+        }
         match handle.submit(rid, mop).await {
             Ok(ClientReply::Outcome(o)) => {
-                if let Ok(ret) = ns_ret(&o) {
+                if let Some(ret) = ns_ret(&o).ok().filter(|_| !above) {
                     cluster.history.ret(thread, rid, ret);
                 }
                 return Some((rid, at, cluster.env.clock.elapsed_ms()));
@@ -5566,6 +5586,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             spare,
             blip,
             leak_ms,
+            later_above,
         } => {
             if !cluster.ids().contains(&node) || !cluster.get(node).alive() {
                 return;
@@ -5647,7 +5668,7 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                     // op outside the dark holder's subtree (a create at the
                     // root, which the lease holder sequences). I4 judges the
                     // rid's landing against it.
-                    let after = r2_later_op(&cluster, peer).await;
+                    let after = r2_later_op(&cluster, peer, later_above).await;
                     note(format!(
                         "t={} r2: node {peer}'s later op after the EIO: {after:?}",
                         cluster.env.clock.elapsed_ms()
@@ -10193,12 +10214,14 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     report.sticky_ended_unexcused = found.sticky.len();
     report.acked_past_cut_refusals = found.cut_refusals;
     report.late_landings = found.i4.len();
+    report.no_overtake = found.i4_no_overtake.clone();
     {
         let mut probe = oracles.r2.lock().unwrap().clone();
         if let Some(fire) = probe.fire {
             probe.landed = oracle.completed_at.get(&fire.rid).copied();
             let named = format!("rid {:?} ", fire.rid);
             probe.late = found.i4.iter().any(|m| m.contains(&named));
+            probe.late_no_overtake = found.i4_no_overtake.iter().any(|m| m.contains(&named));
             let class = found.r2_classes.get(&fire.rid);
             probe.classified = class.is_some();
             probe.f_tail = class.is_some_and(|c| c.f_tail);

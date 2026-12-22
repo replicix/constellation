@@ -1717,7 +1717,10 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   backup that took over usually carries an echo already. No cross-node clock is read, and a designee cut
   from the root serves its peers as before. Not closed: a row executed in time
   whose reply is lost and which lands after the in-doubt answer (a holder
-  outage longer than the remaining budget); the renewal window
+  outage longer than the remaining budget). A change that ran before its `EIO`
+  may also arrive behind later, unrelated ones
+  ([ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline),
+  amendment). The renewal window
   of the interim fence stays as a second condition in both modes, as a wait
   (`AwaitingArchive`)
   ([ADR-76](DECISIONS.md#adr-76-a-non-stealable-holder-runs-a-peers-forward-only-inside-its-requesters-echoed-budget)).
