@@ -100074,7 +100074,7 @@ mod route_fence_root {
     }
 
     /// Node 2's link down; node 3's up, down, or without an entry.
-    fn peers(h: &mut Harness, node3: Option<bool>) -> Vec<Action> {
+    pub(super) fn peers(h: &mut Harness, node3: Option<bool>) -> Vec<Action> {
         let link = |node, connected| crate::event::PeerLink {
             node,
             connected,

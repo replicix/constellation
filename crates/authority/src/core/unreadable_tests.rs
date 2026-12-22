@@ -23,10 +23,10 @@ fn with_fault<T>(what: &'static str, call: impl FnOnce() -> T) -> T {
     got
 }
 
-/// Fail each `completed_outcome` read `call` makes, one per run; whether one
-/// of the runs answered `Busy`.
-fn busy_at_some_read(mut call: impl FnMut() -> Option<MutateOutcome>) -> bool {
-    let mut busy = false;
+/// Fail each `completed_outcome` read `call` makes, one per run; how many of
+/// the runs answered `Busy`.
+fn busy_reads(mut call: impl FnMut() -> Option<MutateOutcome>) -> u32 {
+    let mut busy = 0;
     for skip in 0.. {
         fail_reads_on_this_thread_for_tests("completed_outcome", skip, 1);
         let got = call();
@@ -36,7 +36,7 @@ fn busy_at_some_read(mut call: impl FnMut() -> Option<MutateOutcome>) -> bool {
             assert!(skip > 0, "no read of the outcome");
             break;
         }
-        busy |= got == Some(MutateOutcome::Busy);
+        busy += u32::from(got == Some(MutateOutcome::Busy));
     }
     busy
 }
@@ -65,13 +65,13 @@ fn a_forward_whose_outcome_cannot_be_read_is_not_run() {
             .unwrap();
         h
     };
-    let busy = busy_at_some_read(|| {
+    let busy = busy_reads(|| {
         let mut h = settled();
         let out = forward_from_2(&mut h, 1, "f");
         assert!(!executed(&h, "f"), "a settled op ran");
         forward_outcome(&out, 1)
     });
-    assert!(busy);
+    assert!(busy > 0);
     let mut h = settled();
     let mut out = forward_from_2(&mut h, 1, "f");
     out.extend(h.archive_lands());
@@ -84,8 +84,9 @@ fn a_forward_whose_outcome_cannot_be_read_is_not_run() {
 /// is not run without the check that the probe stands for.
 #[test]
 fn a_probe_that_cannot_read_the_outcome_refuses_the_op() {
-    for (deps_lost, recall) in [(true, false), (false, true)] {
-        let busy = busy_at_some_read(|| {
+    // (The probe's read, and the execution's where the probe lets it through.)
+    for (deps_lost, recall, reads) in [(true, false, 1), (false, true, 2)] {
+        let busy = busy_reads(|| {
             let mut h = Harness::new(1);
             h.core.cfg.delegation = deps_lost;
             h.core.cfg.recall_before_ack = recall;
@@ -108,7 +109,44 @@ fn a_probe_that_cannot_read_the_outcome_refuses_the_op() {
             // (A `Busy` after the execution is the answer's, not the probe's.)
             got.filter(|_| !executed(&h, "f"))
         });
-        assert!(busy, "{deps_lost} {recall}");
+        assert_eq!(busy, reads, "{deps_lost} {recall}");
+    }
+}
+
+/// A settled op whose keys another node's sticky generation covers now is
+/// answered from its outcome; with that unreadable, `Busy`: not redirected to
+/// that node (which would run it), nor refused anew for the designation.
+#[test]
+fn a_settled_op_is_not_answered_for_the_designation_on_an_unreadable_outcome() {
+    for reached in [None, Some(true)] {
+        let busy = busy_reads(|| {
+            let (mut h, d1, _) = route_fence_root::sticky_root();
+            if reached.is_some() {
+                route_fence_root::peers(&mut h, reached);
+            }
+            let rid = rid_of(2, 1);
+            h.meta
+                .journal_refusal(rid, crate::ABANDONED_CODE, None)
+                .unwrap();
+            let rows = h.meta.journal_rows_of_rid(rid).unwrap();
+            let op = create_in(d1, "f", h.meta.allocate_ino(d1).unwrap());
+            let mut out = route_fence_root::forward(&mut h, 2, 1, 1, op, false, (0, 0));
+            out.extend(h.archive_lands());
+            let got = route_fence_root::outcome_to(&out, 2);
+            assert!(
+                matches!(
+                    got,
+                    Some(
+                        MutateOutcome::Busy | MutateOutcome::Abandoned | MutateOutcome::Held { .. }
+                    ) | None
+                ),
+                "{reached:?}: {got:?}"
+            );
+            let now = h.meta.journal_rows_of_rid(rid).unwrap();
+            assert!(now.is_empty() || now == rows, "refused anew: {now:?}");
+            got
+        });
+        assert!(busy > 0, "{reached:?}");
     }
 }
 
@@ -338,6 +376,8 @@ fn a_start_does_not_take_an_unreadable_position_for_zero() {
         assert_eq!(h.core.ship().next_seq, 2, "{read}");
         assert_eq!(h.core.ship().max_epoch, 3, "{read}");
     }
+    let epoch = with_fault("applied position", || Replica::applied_epoch(&h.meta));
+    assert_eq!(epoch, 3);
 }
 
 /// What this node promised, lost or owes survives one failed read of it: the

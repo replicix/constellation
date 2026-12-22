@@ -948,9 +948,10 @@ mod tests {
         backdate(&meta, old, 100 * 86_400, now);
         let select = || select_victims(&meta, root, "age(30d)", now);
         assert_eq!(select(), vec![(sub, "old".to_string())]);
-        for read in ["get_xattr", "is_scratch_dir"] {
-            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 1);
-            assert!(select().is_empty(), "{read}");
+        // (The scratch mark is an xattr too: the second one is the policy's.)
+        for (read, skip) in [("is_scratch_dir", 0), ("get_xattr", 0), ("get_xattr", 1)] {
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, skip, 1);
+            assert!(select().is_empty(), "{read} {skip}");
             assert_eq!(constellation_meta::armed_read_faults_for_tests(read), 0);
         }
     }
