@@ -1221,3 +1221,41 @@ fn a_sealed_backup_whose_claim_lost_reads_that_it_is_not_listed() {
     assert_eq!(b.core.bk.role, None, "still a backup");
     assert_eq!(tail_rids(b), [] as [Rid; 0]);
 }
+
+/// The root a leaving node tells is not the root any more: it was idle and
+/// released the lease. Its refusal has the node read the lease, which it may
+/// take: the note went to the old root until the leave's deadline, time and
+/// again (label leave-holds-deleg, seed 759).
+#[test]
+fn a_root_that_refuses_a_leave_note_is_checked_against_the_lease() {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.lease.cached_holder = Some(1);
+    let out = release_grants(&mut h, 5);
+    let req = sends(&out)
+        .into_iter()
+        .find_map(|(to, m)| match m {
+            PeerMsg::DelegateStream { req, gen: 0, .. } if to == 1 => Some(*req),
+            _ => None,
+        })
+        .expect("no note");
+    let out = h.step(Event::Peer {
+        from: 1,
+        msg: PeerMsg::DelegateStreamAck {
+            req,
+            gen: 0,
+            round: 0,
+            through: 0,
+            committed: 0,
+            refused: true,
+            archive_bound: false,
+            committed_on_group: 0,
+        },
+    });
+    let mut lease = root_lease(1, 1, Ms(h.now.0 + 30_000));
+    lease.released = true;
+    answer_job_read(&mut h, &out, lease);
+    leave_tick(&mut h, 2_000);
+    assert_eq!(h.core.stats.leave_acquires, 1, "nobody becomes the root");
+}

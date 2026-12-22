@@ -2778,6 +2778,9 @@ fn leave_holds_deleg_config() -> SimConfig {
         // (Node 2 may have taken over when it dies: what only it had is the
         // operator's to give up, or no root ends its stream.)
         abandon_after_ms: Some(20_000),
+        // (And a late client: with no root and nobody who writes, no node
+        // takes over, which the leave's refusal asks for.)
+        client_plan: vec![(1, 25_000, 6)],
         ..delegated_backup_config()
     }
 }

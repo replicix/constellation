@@ -9647,7 +9647,7 @@ impl Core {
     ) {
         let root = self.holder_root();
         if gen == LEAVE_NOTE_GEN {
-            self.on_leave_note_ack(from, req, refused);
+            self.on_leave_note_ack(now, from, req, refused, out);
             return;
         }
         let Some(d) = self.dl.mine.get_mut(&gen) else {
@@ -20364,11 +20364,27 @@ impl Core {
     }
 
     /// The root's answer to a leave note.
-    fn on_leave_note_ack(&mut self, from: NodeId, req: OpId, refused: bool) {
+    fn on_leave_note_ack(
+        &mut self,
+        now: Now,
+        from: NodeId,
+        req: OpId,
+        refused: bool,
+        out: &mut Vec<Action>,
+    ) {
         let Some(t) = self.dl.leave_tell else {
             return;
         };
-        if t.req != req || t.to != from || refused {
+        if t.req != req || t.to != from {
+            return;
+        }
+        if refused {
+            // It may not be the root any more (one that was idle released the
+            // lease, and nothing tells a node with no stream): the lease says
+            // who is, or that this node may take it (`leave_acquire_progress`).
+            if !self.deleg_root_confirmed(now, from) {
+                self.deleg_learn_root(now, out);
+            }
             return;
         }
         if t.leaving {
@@ -20876,6 +20892,14 @@ impl Core {
                                     wait.key.holder, wait.sources, wait.epoch
                                 )
                             })
+                        })
+                        .or_else(|| {
+                            let root = self.root_node().filter(|_| !self.leave_told_ok(now))?;
+                            Some(format!(
+                                "node {root}, the root as this node read the lease, has not \
+                                 confirmed that this node leaves; run the leave again (if node \
+                                 {root} is gone, a write on this node has it take over)"
+                            ))
                         });
                     self.leave_self_abort(now, replica, out);
                     why
