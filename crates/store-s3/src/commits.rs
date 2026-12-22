@@ -513,7 +513,10 @@ impl CommitChain {
                     head + 1
                 ))
             })?;
-            head = self.discover_head(winner.seq).await?.unwrap_or(winner.seq);
+            // Only up to the commit `rebase` sees now. A commit after it
+            // refuses the next create and is rebased onto in its turn:
+            // aiming past one that was not read would drop its changes.
+            head = winner.seq;
             payload = rebase(payload, &winner)?;
         }
         Err(StoreError::CasConflict)
@@ -742,6 +745,37 @@ mod tests {
         );
         // And the winner is untouched.
         assert_eq!(chain.get(1).await.unwrap().unwrap(), won);
+    }
+
+    /// Two commits landed since the parent was read. A loser that rebased
+    /// onto the first and took the slot after the second would leave the
+    /// second one's changes out of every later tree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_loser_rebases_onto_every_commit_it_lost_to() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let dir = TempDir::new().unwrap();
+        let cache = cache_for(store.clone(), &dir);
+        let chain = CommitChain::new(store);
+        let payload = durable_payload(&cache, 20, 1).await;
+        for seq in 1..=3 {
+            chain.create(&payload.at(seq, 1)).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        let landed = chain
+            .publish(
+                &cache,
+                1,
+                payload,
+                |payload, winner| {
+                    seen.push(winner.seq);
+                    Ok(payload)
+                },
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen, [2, 3]);
+        assert_eq!(landed.seq, 4);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
