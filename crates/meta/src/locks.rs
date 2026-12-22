@@ -8470,6 +8470,28 @@ mod tests {
         }
     }
 
+    /// Nor is it installed over the grant another owner has made since: that
+    /// one is held, the id that ended is not.
+    #[test]
+    fn a_released_id_does_not_replace_another_owners_grant() {
+        let t = LockTables::default();
+        let at = |node, seq| HeldGrant {
+            id: GrantId { node, seq },
+            ..held(LockMode::Exclusive, 10_000)
+        };
+        assert!(matches!(t.install_held(7, at(1, 5)), Installed::Ok { .. }));
+        assert!(t.drop_held(7, at(1, 5).id));
+        for k in 0..RELEASED_KEPT as u64 + 8 {
+            let other = at(9, k + 1);
+            t.install_held(100 + k, other);
+            clean_release(&t, 100 + k, other.id);
+        }
+        let now = at(2, 1);
+        assert!(matches!(t.install_held(7, now), Installed::Ok { .. }));
+        assert_eq!(t.install_held(7, at(1, 5)), Installed::Released);
+        assert_eq!(t.held(7).map(|h| h.id), Some(now.id));
+    }
+
     /// Review round 3, S4: a held grant is never replaced by an older id
     /// of the same minter, even when `newest` has evicted its entry.
     #[test]
