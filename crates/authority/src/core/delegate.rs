@@ -11242,16 +11242,9 @@ impl Core {
             // durable mark keeps a restart from taking the stream up
             // before the log's end of it. Written before the answer: a
             // failed write answers nothing and the root asks again.
-            if let Err(e) = replica.mark_deleg_released_whole(gen) {
-                self.stats.released_mark_failures += 1;
-                tracing::warn!(
-                    node = me,
-                    gen,
-                    error = %e,
-                    "released-whole mark not written; the recall of a stream never installed here is not answered now"
-                );
+            let Some(idx) = self.deleg_end_at_release(gen, replica) else {
                 return;
-            }
+            };
             if self
                 .dl
                 .handed_back
@@ -11260,7 +11253,6 @@ impl Core {
             {
                 self.stats.deleg_release_rowless_unseen += 1;
             }
-            let idx = replica.delegate_idx(gen);
             let cut = idx.min(self.holder_append_cap(gen, replica));
             // A stream this node never took up (on this boot) will not be
             // streamed by it: the rows it holds of it sit at its journal's end
@@ -11407,6 +11399,22 @@ impl Core {
             cut,
             "releasing subtrees"
         );
+        // A release without a row ends the stream here: fenced, and its end
+        // read again under the writer lock, so that no write still queued for
+        // the lock lands above the cut.
+        let (idx, cut, capped) = if rowless {
+            let Some(end) = self.deleg_end_at_release(gen, replica) else {
+                return;
+            };
+            let mut cut = end.min(self.holder_append_cap(gen, replica));
+            let capped = cut < end;
+            if let Some(lost) = self.deleg_find_lost(gen, replica) {
+                cut = cut.min(lost - 1);
+            }
+            (end, cut, capped)
+        } else {
+            (idx, cut, capped)
+        };
         // Why the release is rowless, and whether its cut needs the group's
         // seal (plan 46 M1.2 step 14): rows above a cut capped below the
         // delegate's holder appends, or above what a stream it restarted
@@ -12022,6 +12030,14 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        // Fenced as `release_subtrees`' rowless release is; `idx` again, under
+        // the writer lock.
+        let Some(idx) = self
+            .deleg_end_at_release(gen, replica)
+            .map(|end| end.max(idx))
+        else {
+            return;
+        };
         self.stats.deleg_cut_rowless_after += 1;
         let capped = append_cap < idx;
         let mut cut = idx.min(append_cap);
@@ -12135,6 +12151,24 @@ impl Core {
         }
         if !held {
             self.send_release_cut(gen, c.to, note, out);
+        }
+    }
+
+    /// `Replica::end_stream_at_release`; `None` (nothing released, the
+    /// root asks again) when it failed.
+    fn deleg_end_at_release(&mut self, gen: u64, replica: &dyn Replica) -> Option<u64> {
+        match replica.end_stream_at_release(gen) {
+            Ok(end) => Some(end),
+            Err(error) => {
+                self.stats.released_mark_failures += 1;
+                tracing::warn!(
+                    node = self.me(),
+                    gen = %constellation_meta::delegation::GenLabel::of(gen),
+                    %error,
+                    "released-whole mark not written: the release is not answered now"
+                );
+                None
+            }
         }
     }
 

@@ -28351,6 +28351,34 @@ mod locks {
             "the rowless release's cut lacks the pinned write: {note:?}"
         );
         assert_eq!(h.meta.locks().stats().settle_waits, 1);
+        assert_eq!(h.meta.locks().pins_for_tests(), 0, "a pin stayed");
+        // The stream is over: fenced under the writer lock, and marked for a
+        // restarted process.
+        assert!(h.meta.released_whole(7).unwrap(), "no released-whole mark");
+        let late = MutateOp::Create {
+            parent: dir,
+            name: "late".into(),
+            ino: h.meta.allocate_ino(dir).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let refused = h.meta.delegate_execute(
+            &late,
+            None,
+            7,
+            Position::ZERO,
+            &Default::default(),
+            Now::same(now),
+        );
+        assert!(
+            matches!(refused, Err(constellation_meta::MetaError::NotAdmitted)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            crate::replica::Replica::delegate_idx(&h.meta, 7),
+            before + 1
+        );
         // The record moved with the note: this table no longer has it, so
         // only the root's holds it.
         if own_table {
@@ -102356,6 +102384,146 @@ mod route_fence_root {
                 u64::from(!drain_first),
                 "drain_first {drain_first}"
             );
+        }
+    }
+
+    /// Plan 46 W8, the reviewer's open question: as above, but the ex-holder
+    /// *executed* the rid in its stream. The successor's drain refuses it and
+    /// the client is told; the stream's row arrives afterwards.
+    #[test]
+    fn an_executed_stream_row_after_the_drains_refusal_does_not_apply() {
+        use constellation_meta::DelegateTx;
+        let (mut h, d1, gen) = sticky_root();
+        let op = create_in(&h, d1, "sa");
+        let rid = rid_of(2, 1);
+        let MutateOp::Create { ino, .. } = op else {
+            panic!("a create")
+        };
+        drain_poll(&mut h, batch_of(&op, 1, 0, false));
+        assert_eq!(
+            h.meta.refused_code(rid).unwrap(),
+            Some(Code::ReadOnly),
+            "the drain did not refuse"
+        );
+        let row = DelegateTx {
+            idx: 1,
+            rid: Some(rid),
+            records: vec![
+                LogRecord::Create {
+                    parent: d1,
+                    name: "sa".into(),
+                    ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                LogRecord::Completed { rid },
+            ],
+            deps: Position::ZERO,
+        };
+        // (Sent twice: the row counts once.)
+        for _ in 0..2 {
+            super::deliver_stream(&mut h, 3, gen, vec![row.clone()], None);
+        }
+        assert!(
+            h.meta.child_ino(d1, "sa").unwrap().is_none(),
+            "the refused op took effect"
+        );
+        assert_eq!(h.meta.refused_code(rid).unwrap(), Some(Code::ReadOnly));
+        assert_eq!(h.core.dl.gens[&gen].cursor, 0, "the generation went on");
+        assert_eq!(h.core.stats.deleg_append_over_refusal, 1);
+    }
+
+    /// ADR-47: why no ex-holder gets the row above, for a requester that did
+    /// send the op to a designee before its inbox batch. The batch says what
+    /// it touched, even where the hold that keeps it out of the inbox is
+    /// skipped (the root then halts, never refuses:
+    /// `the_inbox_drain_halts_a_touched_op_under_a_designation`).
+    #[test]
+    fn a_batch_after_a_forward_says_what_the_op_touched() {
+        for forgotten in [false, true] {
+            let mut h = Harness::new(1);
+            h.core.lease.cached_holder = Some(2);
+            let rid = h.rid(1);
+            if forgotten {
+                // In doubt with nothing known: a restart, a replay, an
+                // evicted record.
+                h.core.note_in_doubt(rid);
+            }
+            let op = h.create("a");
+            let mut out = h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            let forwarded = |out: &[Action]| {
+                sends(out).into_iter().find_map(|(_, m)| match m {
+                    PeerMsg::MutateRequest {
+                        req,
+                        inbox_ever,
+                        touched_gen,
+                        ..
+                    } => Some((*req, *inbox_ever, *touched_gen)),
+                    _ => None,
+                })
+            };
+            let (req, inbox_ever, touched) = forwarded(&out).expect("forwarded");
+            let want = if forgotten {
+                crate::core::holder::TOUCHED_UNKNOWN
+            } else {
+                out = h.step(Event::Peer {
+                    from: 2,
+                    msg: PeerMsg::MutateReply {
+                        req,
+                        outcome: MutateOutcome::Fenced { gen: 9 },
+                        base: None,
+                        position: constellation_meta::Position::ZERO,
+                        gen: 9,
+                        own_chunks: OwnChunks::None,
+                        own_rows: None,
+                        committed: false,
+                        non_stealable: false,
+                        stamp: None,
+                    },
+                });
+                assert_eq!(forwarded(&out).map(|f| f.2), Some(9), "{out:?}");
+                9
+            };
+            // (A forgotten history also says "inbox-ever": a designee
+            // refuses it.)
+            assert_eq!(inbox_ever, forgotten);
+            if forgotten {
+                assert_eq!(touched, want);
+            }
+            let mut out = Vec::new();
+            h.core.inbox_enqueue(h.clk(), rid, 1, &h.meta, &mut out);
+            let mut put = None;
+            for _ in 0..6 {
+                let mut next = Vec::new();
+                let ops: Vec<(OpId, S3Op)> = s3_ops(&out)
+                    .into_iter()
+                    .map(|(o, r)| (o, r.clone()))
+                    .collect();
+                for (id, req) in ops {
+                    let result = match req {
+                        S3Op::InboxLastN { .. } => S3Result::InboxLastN(Ok(None)),
+                        S3Op::InboxPut { batch } => {
+                            put = Some(batch.ops[0].touched_gen);
+                            S3Result::InboxPut(Ok(()))
+                        }
+                        _ => continue,
+                    };
+                    next.extend(h.step(Event::S3 { op: id, result }));
+                }
+                if next.is_empty() {
+                    break;
+                }
+                out = next;
+            }
+            assert_eq!(put, Some(want), "forgotten {forgotten}");
+            assert!(h.core.clients[&rid].inbox_ever);
         }
     }
 }

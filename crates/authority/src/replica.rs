@@ -567,7 +567,6 @@ pub trait Replica {
     /// WP6.2b: this node released its own stream `gen` whole and the log
     /// has not ended it (node-local, durable). `Err`: unreadable.
     fn deleg_released_whole(&self, gen: u64) -> Result<bool, MetaError>;
-    fn mark_deleg_released_whole(&self, gen: u64) -> Result<(), MetaError>;
     /// WP6.2b: mark own stream `gen` released whole without a release row
     /// (a recall answered rowless for a stream never installed here).
     /// ADR-64: the raw fold of the table, this node's own cut subtrees
@@ -1948,10 +1947,6 @@ impl Replica for Meta {
 
     fn deleg_released_whole(&self, gen: u64) -> Result<bool, MetaError> {
         Meta::released_whole(self, gen)
-    }
-
-    fn mark_deleg_released_whole(&self, gen: u64) -> Result<(), MetaError> {
-        Meta::mark_released_whole(self, gen)
     }
 
     fn delegation_table_folded(&self) -> DelegationTable {
