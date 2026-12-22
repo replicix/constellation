@@ -1397,6 +1397,13 @@ roots:
 - `clone-workflow` eagerly clones snapshot metadata, independently edits the
   origin and clone, verifies both byte strings, and checks the frozen source
   remained unchanged. Deleting the snapshot must not affect the clone.
+- `snapshot-sparse` makes the same dense, holed and truncated files (longer and
+  shorter, through the open file, by path and from another node) on a mount and
+  in a local directory, snapshots them, changes the live files, and copies each
+  out of the snapshot's directory, a mount of the snapshot and a clone with
+  `cp`, `tar`, `rsync` and `dd` (sparse options too), `bsdtar` if there is one,
+  and a walk of `SEEK_DATA`/`SEEK_HOLE`. Every copy must have the local file's
+  size and bytes; a tool that is wrong without an error is named as such.
 - `snapshot-mount` mounts `<path>@<name>` as a FUSE root, checks exact content
   and `EROFS` on mutation, then mounts `--rw --ephemeral`, writes the clone,
   cleanly unmounts, and verifies the temporary namespace entry disappears.

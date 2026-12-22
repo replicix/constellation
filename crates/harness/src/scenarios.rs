@@ -98,6 +98,8 @@ mod snapbudget;
 mod snapbusy;
 /// Plan 32 M3 + M4: automatic snapshot creation and expiry (`snapsched*`).
 mod snapsched;
+/// Sparse files copied out of a snapshot with `cp`, `tar`, `rsync`.
+mod snapsparse;
 /// Plan 32 §11: an active policy's cost to the sequencer's writes.
 mod snapwrite;
 /// stress-ng's filesystem stressors, all at once, with verification.
@@ -523,6 +525,13 @@ pub const SCENARIOS: &[Scenario] = &[
         requires: &[],
         caps: &[],
         run: snapshot_mount,
+    },
+    Scenario {
+        name: "snapshot-sparse",
+        desc: "cp, tar, rsync and a SEEK_DATA walk copy sparse files out of a snapshot, its mount and its clone",
+        requires: &[],
+        caps: &[],
+        run: snapsparse::snapsparse,
     },
     Scenario {
         name: "snapshot-churn",

@@ -23,6 +23,7 @@ only when someone asks for a size.
 - [Creating snapshots](#creating-snapshots)
 - [Expiry, holds and orphans](#expiry-holds-and-orphans)
 - [Grace after a policy change](#grace-after-a-policy-change)
+- [Copying files out of a snapshot](#copying-files-out-of-a-snapshot)
 - [CLI](#cli)
 - [Space accounting](#space-accounting)
 - [Web UI](#web-ui)
@@ -284,6 +285,39 @@ open no window. `snapshot policy set` and the web editor show the delta
 (what it would expire, the grace note) before writing. The window is
 wall-clock time recorded with its end, so a leader with a shorter
 configured grace never closes a window opened under a longer one.
+
+## Copying files out of a snapshot
+
+`<dir>/.constellation/snapshot/<name>/`, a mount of `<path>@<name>` and a
+clone all hold the files as they were: size, bytes, holes. Any tool copies
+them (`cp`, `tar`, `rsync`, sparse options included). Nothing can change a
+snapshot: a write, a truncate, a new name or a `chmod` in one answers
+`EROFS`, a hard link or a rename between it and the live tree `EXDEV`.
+
+### Copies made by earlier versions
+
+Before 2026-12-22 the first two of these views read some files wrongly. The
+snapshots themselves were and are intact, and clones were always right; only
+**copies taken from the snapshot directory or from a snapshot mount** can be
+wrong:
+
+| Copied with | Files at risk | What the copy looks like |
+|---|---|---|
+| a program that asks for holes (`lseek` with `SEEK_DATA`) | every file, with or without holes | the right size, all zeros, no error |
+| `cp`, `tar`, `dd` | files that a `truncate` had made longer, above all on another node or mount | cut off at the old end, or padded; possibly without an error |
+| any tool | files with a hole | the tool failed with `EIO`; `cp` leaves a short file, and `tar` pads the member with zeros to its full size |
+
+The usual `cp`, GNU `tar` and `rsync` do not ask for holes here and copied
+files without holes correctly. Check a copy made another way, and any copy
+whose tool reported an error, against a clone of the same snapshot:
+
+```bash
+constellation clone /project@release /check
+rsync -rnc --itemize-changes /mnt/check/ /backup/project/   # lists what differs
+```
+
+If the snapshot is gone, a file that is all zeros, or shorter than its record
+elsewhere says, is the sign to look for.
 
 ## CLI
 

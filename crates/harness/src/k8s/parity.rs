@@ -355,6 +355,10 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         ),
     ),
     (
+        "snapshot-sparse",
+        Skip::Local(&["mounts snapshot views of a local mount"]),
+    ),
+    (
         "snapshot-churn",
         Skip::Local(&[KILL, S3_FAULTS, P2P_CUT]),
     ),
