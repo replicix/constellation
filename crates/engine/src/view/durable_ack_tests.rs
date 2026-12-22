@@ -2820,6 +2820,60 @@ fn the_delegates_fast_path_writes_then_waits_for_its_group() {
     assert_eq!(h.delegates.executed(), 1);
 }
 
+/// The root's fast path under its own stream leaves an op to the core while
+/// its `deps` name another delegate's row this node appended and has not
+/// shipped (the core parks it), and takes it again once the row has shipped.
+/// Before, it executed and answered at once: a deposition strands the
+/// append, and the answered op was replayed.
+#[test]
+fn the_fast_path_leaves_an_op_on_an_unshipped_append_to_the_core() {
+    use constellation_meta::{LogRecord, MetaStore, Position, Rid, RowCommit};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const FAR_GEN: u64 = 9;
+    let (fs, meta, dir, _tmp, mut core) = delegate_fs(RowCommit::FINAL, 0);
+    let h = fs.sync.as_ref().unwrap();
+    meta.set_holder_epoch(1);
+    let far = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 1,
+    };
+    let row = [
+        LogRecord::Create {
+            parent: ROOT_INO,
+            name: "far".into(),
+            ino: (2 << 40) | 1,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 5,
+        },
+        LogRecord::Completed { rid: far },
+    ];
+    assert!(meta
+        .apply_delegate_tx(&row, Some(far), FAR_GEN, 1, Position::ZERO)
+        .unwrap());
+    meta.session().note_stream(FAR_GEN, 1);
+    let tip = meta.journal_tip().unwrap();
+    let (stop, submitted) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+    std::thread::scope(|scope| {
+        let responder = scope.spawn(|| core_answering_in_doubt(&mut core, &stop, &submitted));
+        let (op, rid) = delegate_create(dir, 1);
+        let held = fs.mutate_op_rebasable_with_rid(h, dir, &op, rid);
+        let executed = h.delegates.executed();
+        meta.ack_journal(tip).unwrap();
+        let (op, rid) = delegate_create(dir, 2);
+        let shipped = fs.mutate_op_rebasable_with_rid(h, dir, &op, rid);
+        stop.store(true, Ordering::Relaxed);
+        responder.join().unwrap();
+        assert_eq!(executed, 0, "executed on an append that has not shipped");
+        assert!(held.is_err(), "answered on an append that has not shipped");
+        assert!(shipped.is_ok(), "not taken after the ship");
+    });
+    assert_eq!(submitted.lock().unwrap().len(), 1);
+    assert_eq!(h.delegates.executed(), 1);
+}
+
 /// A row the core says is committed already (the watermark covers it by
 /// the time the write is done) is answered without a wait; a class that
 /// does not wait (`Final`, a designation's) never looks at the watermark.
