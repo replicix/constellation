@@ -13,7 +13,7 @@ use crate::attrwatch::{Arrival, Replying};
 use crate::dentries::{EntryGuard, KernelEntries, RenameGuard};
 use crate::notify::NotifyGate;
 use crate::pagecache::{Claim, Mark, OpenFacts, PageCacheTable};
-use crate::passthrough::{OpenAnswer, PassthroughState, PreOpen};
+use crate::passthrough::{OpenAnswer, PassthroughState, PreOpen, Resume};
 use crate::plus_stats::{NameOnly, PageTally};
 use crate::repair::RepairLane;
 use crate::stats::ZeroCopyCounter;
@@ -590,6 +590,8 @@ pub(crate) struct OpenCtx {
     pub flags: OpenFlags,
     pub pre: PreOpen,
     pub pt: Arc<PassthroughState>,
+    /// A reply parked by `pt` is counted here, so that a detach waits.
+    pub deferred: Arc<crate::adapter::Deferred>,
     pub undo: Undo,
     /// Plan 42 §5.1.2: decides whether the reply keeps the pages, and
     /// records the drop if it does not.
@@ -656,55 +658,76 @@ pub(crate) struct OpenReply {
     pub cx: OpenCtx,
 }
 
+impl OpenReply {
+    /// Reply to an open the view accepted.
+    fn answer(self, o: Opened) {
+        let OpenReply { reply, cx } = self;
+        // Without passthrough on the session `o.backing` is simply
+        // dropped here; the engine's pin on it goes at `release`.
+        let answer = cx
+            .pt
+            .on_open_reply(cx.ino, cx.flags, cx.pre, o.backing.as_ref());
+        let fh = FileHandle(o.fh.0);
+        match fopen(answer) {
+            // Plan 38 §3(d): the engine marked the open for
+            // zero-copy reads (only a read-only one, on a session
+            // that negotiated them); passthrough, where the
+            // session gave it, wins above — the kernel then serves
+            // the reads with no daemon involvement at all. Plan 42
+            // §5.1: either may keep the pages.
+            Some((flags, None)) => {
+                let keep = cx.keeps(cx.ino, o.fh, o.cache, flags, false, false);
+                let flags = with_keep(flags, keep);
+                if o.zero_copy {
+                    reply.opened_zero_copy(fh, flags)
+                } else {
+                    reply.opened(fh, flags)
+                }
+            }
+            Some((flags, Some(id))) => {
+                // Never keeps; recorded as a drop (and S4 for a
+                // direct-I/O one).
+                cx.keeps(cx.ino, o.fh, o.cache, flags, true, false);
+                // SAFETY: `id` is registered on this connection and
+                // stays so until the inode's last passthrough handle
+                // is released (`PassthroughState::release`), which
+                // cannot precede this reply; `into_raw` below keeps
+                // the wrapper from closing it.
+                let backing = unsafe { reply.wrap_backing(id) };
+                reply.opened_passthrough(fh, flags, &backing);
+                let _ = backing.into_raw();
+            }
+            None => {
+                (cx.undo)(cx.ino, o.fh);
+                if let OpenAnswer::Refuse(code) = answer {
+                    reply.error(reply_code(code));
+                }
+            }
+        }
+    }
+}
+
 impl Responder<Opened> for OpenReply {
     fn done(self, r: VfsResult<Opened>) {
-        let OpenReply { reply, cx } = self;
         match r {
             Ok(o) => {
-                // Without passthrough on the session `o.backing` is simply
-                // dropped here; the engine's pin on it goes at `release`.
-                let answer = cx
-                    .pt
-                    .on_open_reply(cx.ino, cx.flags, cx.pre, o.backing.as_ref());
-                let fh = FileHandle(o.fh.0);
-                match fopen(answer) {
-                    // Plan 38 §3(d): the engine marked the open for
-                    // zero-copy reads (only a read-only one, on a session
-                    // that negotiated them); passthrough, where the
-                    // session gave it, wins above — the kernel then serves
-                    // the reads with no daemon involvement at all. Plan 42
-                    // §5.1: either may keep the pages.
-                    Some((flags, None)) => {
-                        let keep = cx.keeps(cx.ino, o.fh, o.cache, flags, false, false);
-                        let flags = with_keep(flags, keep);
-                        if o.zero_copy {
-                            reply.opened_zero_copy(fh, flags)
-                        } else {
-                            reply.opened(fh, flags)
-                        }
-                    }
-                    Some((flags, Some(id))) => {
-                        // Never keeps; recorded as a drop (and S4 for a
-                        // direct-I/O one).
-                        cx.keeps(cx.ino, o.fh, o.cache, flags, true, false);
-                        // SAFETY: `id` is registered on this connection and
-                        // stays so until the inode's last passthrough handle
-                        // is released (`PassthroughState::release`), which
-                        // cannot precede this reply; `into_raw` below keeps
-                        // the wrapper from closing it.
-                        let backing = unsafe { reply.wrap_backing(id) };
-                        reply.opened_passthrough(fh, flags, &backing);
-                        let _ = backing.into_raw();
-                    }
-                    None => {
-                        (cx.undo)(cx.ino, o.fh);
-                        if let OpenAnswer::Refuse(code) = answer {
-                            reply.error(reply_code(code));
-                        }
-                    }
+                let (pt, ino, pre) = (self.cx.pt.clone(), self.cx.ino, self.cx.pre);
+                if !(pt.must_wait(ino, self.cx.flags) && self.reply.hold_for_wait()) {
+                    return self.answer(o);
+                }
+                let held = self.cx.deferred.hold_bounded();
+                let mut this = self;
+                let resume: Resume = Box::new(move |pre| {
+                    this.cx.pre = pre;
+                    this.answer(o);
+                    drop(held);
+                });
+                if let Err(resume) = pt.park(ino, resume) {
+                    resume(pre);
                 }
             }
             Err(e) => {
+                let OpenReply { reply, cx } = self;
                 cx.pt.open_failed(cx.ino, cx.pre);
                 reply.error(reply_code(e.code()))
             }
@@ -739,6 +762,37 @@ pub(crate) struct CreateReply {
 
 impl Responder<(Entry, Opened)> for CreateReply {
     fn done(self, r: VfsResult<(Entry, Opened)>) {
+        let waits = r.as_ref().is_ok_and(|(e, _)| {
+            self.cx.pt.must_wait(e.attr.ino, self.cx.flags) && self.reply.hold_for_wait()
+        });
+        let Ok((e, o)) = r else {
+            return self.answer(r);
+        };
+        if !waits {
+            return self.answer(Ok((e, o)));
+        }
+        let (pt, ino, pre) = (self.cx.pt.clone(), e.attr.ino, self.cx.pre);
+        let held = self.cx.deferred.hold_bounded();
+        let mut this = self;
+        let resume: Resume = Box::new(move |pre| {
+            this.cx.pre = pre;
+            this.answer(Ok((e, o)));
+            drop(held);
+        });
+        if let Err(resume) = pt.park(ino, resume) {
+            resume(pre);
+        }
+    }
+
+    /// A parked op's reply holds one of its ring queue's lock-wait entries
+    /// (plan 43 C7-F F-c).
+    fn begin_wait(&mut self) -> constellation_vfs::WaitStart {
+        ring_wait(self.reply.hold_for_wait())
+    }
+}
+
+impl CreateReply {
+    fn answer(self, r: VfsResult<(Entry, Opened)>) {
         let CreateReply {
             reply,
             cx,
@@ -814,12 +868,6 @@ impl Responder<(Entry, Opened)> for CreateReply {
             }
             Err(e) => name.failed(|| reply.error(reply_code(e.code()))),
         }
-    }
-
-    /// A parked op's reply holds one of its ring queue's lock-wait entries
-    /// (plan 43 C7-F F-c).
-    fn begin_wait(&mut self) -> constellation_vfs::WaitStart {
-        ring_wait(self.reply.hold_for_wait())
     }
 }
 

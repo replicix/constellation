@@ -1588,6 +1588,7 @@ impl<V: Vfs> Filesystem for FuseFs<V> {
             flags,
             pre: PreOpen::Unregistered,
             pt: self.passthrough.clone(),
+            deferred: self.deferred.clone(),
             undo: self.undo(req, flags),
             pc: self.pc.clone(),
         };
@@ -1742,6 +1743,7 @@ impl<V: Vfs> Filesystem for FuseFs<V> {
             flags,
             pre,
             pt: self.passthrough.clone(),
+            deferred: self.deferred.clone(),
             undo: self.undo(req, flags),
             pc: self.pc.clone(),
         };

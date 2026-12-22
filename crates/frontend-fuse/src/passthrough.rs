@@ -87,9 +87,14 @@
 //!   does not undo (`O_TRUNC` is applied by the kernel after a successful
 //!   open — this adapter does not negotiate `FUSE_ATOMIC_O_TRUNC`).
 //!   A handle counts until its `RELEASE` is served here, and the kernel
-//!   sends that in the background, after `close` returned: a read-write
-//!   open right after the last close can still be refused, since nothing
-//!   tells a handle still open from a release not yet served.
+//!   sends that in the background, after `close` returned: nothing tells a
+//!   handle still open from a release not yet served. So the refusal waits
+//!   [`RDWR_RELEASE_WAIT`] for the releases first: the reply is parked (no
+//!   thread and no lock is held), sent the ordinary way by the last
+//!   release, or refused when the bound passes. An open refused for a
+//!   handle really open therefore costs its caller that long. Over a ring
+//!   a parked open holds one of its queue's lock-wait entries; with none
+//!   left it is refused at once, so that a `RELEASE` always finds an entry.
 //!
 //! So a passthrough handle opened *before* a writer keeps reading the
 //! chunk it was opened on until it is closed — close-to-open, as for a
@@ -126,6 +131,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Env override of a mount's passthrough wish: `1`/`0` (also `on`/`off`,
 /// `true`/`false`). Read by [`crate::TransportConfig::resolve`].
@@ -302,9 +308,19 @@ impl BackingOps for DevFuseBacking {
     }
 }
 
+/// How long a read-write open waits for the `RELEASE`s of an inode's
+/// passthrough handles before it is refused (module doc). It bounds how
+/// late a release already queued by the kernel may be served, on a loaded
+/// host; only an open that would fail at once otherwise ever waits.
+pub const RDWR_RELEASE_WAIT: Duration = Duration::from_millis(250);
+
+/// A read-write open's reply, parked: called with what its pre-check now
+/// is, to answer it.
+pub(crate) type Resume = Box<dyn FnOnce(PreOpen) + Send>;
+
 /// One inode's handles on this session, as the kernel's I/O mode sees
 /// them (see the module doc).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 struct InodeIo {
     /// Ordinary (page-cached) handles open.
     cached: u32,
@@ -312,6 +328,9 @@ struct InodeIo {
     pending: u32,
     /// The backing every passthrough handle of the inode uses.
     backing: Option<Backing>,
+    /// Read-write opens waiting for that backing to go, with their
+    /// deadlines, oldest first. Each also counts in `pending`.
+    parked: Vec<(Instant, Resume)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,6 +386,9 @@ pub struct PassthroughState {
     /// Assume `CAP_SYS_ADMIN` (tests).
     assume_cap: bool,
     table: Mutex<HashMap<Ino, InodeIo>>,
+    /// Whether the thread that expires parked opens is running; written
+    /// only under `table`'s lock.
+    expiring: AtomicBool,
     opens: AtomicU64,
     /// Every open answered with a backing id, ever (`opens` is the live
     /// count).
@@ -452,6 +474,7 @@ impl PassthroughState {
             ops,
             assume_cap,
             table: Mutex::new(HashMap::new()),
+            expiring: AtomicBool::new(false),
             opens: AtomicU64::new(0),
             opens_total: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -625,6 +648,76 @@ impl PassthroughState {
         );
     }
 
+    /// Whether an open of `ino` with `flags`, accepted by the view, has to
+    /// wait for releases before it can be answered.
+    pub(crate) fn must_wait(&self, ino: Ino, flags: OpenFlags) -> bool {
+        flags.contains(OpenFlags::READ | OpenFlags::WRITE)
+            && self
+                .table
+                .lock()
+                .unwrap()
+                .get(&ino)
+                .is_some_and(|io| io.backing.is_some())
+    }
+
+    /// Park a read-write open of `ino` until its last passthrough handle is
+    /// released or [`RDWR_RELEASE_WAIT`] passes; `resume` then answers it,
+    /// on the releasing thread or the expiry thread. It registers as a
+    /// pending writer, so no new backing starts before it is answered.
+    /// `Err` gives `resume` back, to answer now: the backing is already
+    /// gone, or the expiry thread cannot be started.
+    pub(crate) fn park(self: &Arc<Self>, ino: Ino, resume: Resume) -> Result<(), Resume> {
+        let mut table = self.table.lock().unwrap();
+        let Some(io) = table.get_mut(&ino).filter(|io| io.backing.is_some()) else {
+            return Err(resume);
+        };
+        if !self.expiring.load(Ordering::Relaxed) {
+            let state = self.clone();
+            let started = std::thread::Builder::new()
+                .name("cst-pt-expiry".into())
+                .spawn(move || state.expire_parked());
+            if let Err(error) = started {
+                tracing::warn!(%error, "passthrough: no thread to bound a wait; refusing at once");
+                return Err(resume);
+            }
+            self.expiring.store(true, Ordering::Relaxed);
+        }
+        io.pending += 1;
+        io.parked.push((Instant::now() + RDWR_RELEASE_WAIT, resume));
+        Ok(())
+    }
+
+    /// Answer the parked opens whose bound has passed; returns when none
+    /// is left.
+    fn expire_parked(&self) {
+        loop {
+            let now = Instant::now();
+            let mut due = Vec::new();
+            let next = {
+                let mut table = self.table.lock().unwrap();
+                for io in table.values_mut() {
+                    let n = io.parked.partition_point(|(at, _)| *at <= now);
+                    due.extend(io.parked.drain(..n));
+                }
+                let next = table
+                    .values()
+                    .filter_map(|io| io.parked.first().map(|(at, _)| *at))
+                    .min();
+                if next.is_none() && due.is_empty() {
+                    self.expiring.store(false, Ordering::Relaxed);
+                    return;
+                }
+                next
+            };
+            for (_, resume) in due {
+                resume(PreOpen::Pending);
+            }
+            if let Some(next) = next {
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+        }
+    }
+
     /// The view answered the open of `ino` with `backing`: how to reply.
     /// Updates the table as if the reply was sent (it is, right after,
     /// on this thread), so a `release` can never find it missing.
@@ -731,6 +824,7 @@ impl PassthroughState {
     /// is in the same mode (the module doc's rule, which this table
     /// enforces), so the inode's mode says which count it was.
     pub(crate) fn release(&self, ino: Ino) {
+        let mut parked = Vec::new();
         let close = {
             let mut table = self.table.lock().unwrap();
             let Some(io) = table.get_mut(&ino) else {
@@ -744,6 +838,7 @@ impl PassthroughState {
                     if b.handles == 0 {
                         close = Some(b.id);
                         io.backing = None;
+                        parked = std::mem::take(&mut io.parked);
                     }
                 }
                 None => io.cached = io.cached.saturating_sub(1),
@@ -758,6 +853,9 @@ impl PassthroughState {
                 // The kernel frees the id with the connection either way.
                 tracing::warn!(ino, id, %error, "passthrough: closing a backing id failed");
             }
+        }
+        for (_, resume) in parked {
+            resume(PreOpen::Pending);
         }
     }
 
@@ -819,6 +917,7 @@ impl PassthroughState {
                     cached: i.cached,
                     pending: 0,
                     backing,
+                    parked: Vec::new(),
                 },
             );
         }
@@ -952,6 +1051,25 @@ mod tests {
             .fallbacks
             .iter()
             .any(|(_, _, why, n)| why == reason::BACKING_BUSY && *n == 1));
+    }
+
+    /// A parked read-write open is a pending writer: between the last
+    /// release and its answer no new passthrough starts.
+    #[test]
+    fn a_parked_read_write_open_keeps_the_next_read_out_of_passthrough() {
+        let (st, _fake) = state();
+        let a = chunk(1);
+        open(&st, 5, RO, Some(&a));
+        assert!(st.must_wait(5, RW));
+        assert!(!st.must_wait(5, WO) && !st.must_wait(5, RO));
+        let answered = Arc::new(Mutex::new(None));
+        let got = answered.clone();
+        let parked = st.park(5, Box::new(move |pre| *got.lock().unwrap() = Some(pre)));
+        assert!(parked.is_ok());
+        st.release(5);
+        assert_eq!(*answered.lock().unwrap(), Some(PreOpen::Pending));
+        assert_eq!(open(&st, 5, RO, Some(&a)), OpenAnswer::Plain);
+        assert!(st.park(5, Box::new(|_| ())).is_err(), "nothing to wait for");
     }
 
     /// Review 38-z3b must-fix 2: the read-write refusal is made at the

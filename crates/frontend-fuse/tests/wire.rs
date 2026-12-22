@@ -2427,6 +2427,55 @@ fn an_opened_backing_becomes_a_passthrough_reply_and_is_closed_once() {
     k.finish();
 }
 
+/// The kernel sends `RELEASE` after `close` returned, so a read-write open
+/// can arrive first, even at the only dispatch thread: it waits, and is
+/// answered by the release. A handle that stays open still refuses it,
+/// after the bound.
+#[test]
+fn a_read_write_open_waits_for_a_release_still_in_flight() {
+    let (mut k, mock, fake) = passthrough_kernel(true);
+    mock.always_release(Script::ok(()));
+    let ro = Body::new().i32(libc::O_RDONLY).u32(0);
+    let rw = Body::new().i32(RW).u32(0);
+    let release = Body::new().u64(9).i32(libc::O_RDONLY).u32(0).u64(0);
+    for many in [1usize, 64] {
+        mock.always_open(Script::ok(opened_with(9, Some(backing(1)))));
+        k.call(op::OPEN, 9, &ro).ok();
+        mock.always_open(Script::ok(opened_with(9, None)));
+        let mut opens: Vec<u64> = (0..many).map(|_| k.send(op::OPEN, 9, &rw.0)).collect();
+        assert!(
+            k.recv_within(Duration::from_millis(20)).is_none(),
+            "answered before the release"
+        );
+        opens.push(k.send(op::RELEASE, 9, &release.0));
+        let mut handles = 0;
+        for _ in 0..opens.len() {
+            let r = k.recv();
+            assert_eq!(r.error, 0, "{many} opens");
+            if !r.ok().is_empty() {
+                assert_eq!(open_out(&r), (9, 0, 0));
+                handles += 1;
+            }
+        }
+        assert_eq!(handles, many);
+        for _ in 0..many {
+            k.call(op::RELEASE, 9, &release).ok();
+        }
+    }
+    assert_eq!(*fake.closed.lock().unwrap(), *fake.opened.lock().unwrap());
+    mock.always_open(Script::ok(opened_with(9, Some(backing(1)))));
+    k.call(op::OPEN, 9, &ro).ok();
+    mock.always_open(Script::ok(opened_with(9, None)));
+    for _ in 0..2 {
+        let asked = std::time::Instant::now();
+        let r = k.call(op::OPEN, 9, &rw);
+        assert_eq!(r.errno(), libc::ETXTBSY);
+        assert!(asked.elapsed() >= constellation_frontend_fuse::RDWR_RELEASE_WAIT);
+    }
+    k.call(op::RELEASE, 9, &release).ok();
+    k.finish();
+}
+
 #[test]
 fn an_ordinary_handle_or_a_failed_registration_falls_back_to_a_plain_open() {
     let (mut k, mock, fake) = passthrough_kernel(true);

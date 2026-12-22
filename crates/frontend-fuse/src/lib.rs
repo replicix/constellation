@@ -41,7 +41,7 @@ pub use notify::FuseNotifySink;
 pub use pagecache::{KeepCache, PageCacheCounts, PageCacheTable};
 pub use passthrough::{
     has_cap_sys_admin, InodeHandoff, PassthroughHandoff, PassthroughPolicy, PassthroughState,
-    PassthroughStatus, PassthroughWish, PASSTHROUGH_ENV,
+    PassthroughStatus, PassthroughWish, PASSTHROUGH_ENV, RDWR_RELEASE_WAIT,
 };
 pub use plus_stats::{NameOnly, PlusCounters, PlusCounts};
 pub use refs::{KernelRefs, RefsHandoff};
