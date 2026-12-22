@@ -91301,6 +91301,69 @@ mod step4_sticky {
         assert!(ok, "{out:?}");
     }
 
+    /// A replica that applies the log late sees the abandon and the node's
+    /// later grant (the root had heard from it): the grant ends the mark.
+    /// Fails without it: the node, long back, is refused here.
+    #[test]
+    fn a_later_grant_in_the_log_ends_the_mark_of_an_abandoned_node() {
+        let (mut h, d1, _d2) = root_with_two_dirs();
+        h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+        h.core.lease.held = None;
+        let end = |gen| LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen,
+            through: 0,
+        };
+        let records = [
+            end(9),
+            LogRecord::GroupAbandoned {
+                epoch: 0,
+                gen: 9,
+                through_known: 0,
+            },
+            LogRecord::DelegateNode {
+                node: 3,
+                gen: 10,
+                dirs: vec![constellation_meta::SubtreeGrant {
+                    dir: d1,
+                    kind: SubtreeKind::Sticky,
+                }],
+            },
+            end(10),
+        ];
+        let payload = crate::segment::encode(2, 2, 0, &[], &[], &records).unwrap();
+        let (seq, mut out) = (h.core.ship.next_seq, Vec::new());
+        h.core
+            .apply_incoming(h.clk(), seq, &payload, &h.meta, &mut out)
+            .unwrap();
+        h.hold(3, None);
+        let (ok, out) = control_delegate(&mut h, 920, d1, 3, true);
+        assert!(ok, "{out:?}");
+    }
+
+    /// The link layer's word that the node was seen (no message of it reached
+    /// the core) is contact too.
+    #[test]
+    fn an_abandoned_node_seen_on_its_link_is_granted_again() {
+        let (mut h, d1) = root_with_an_abandoned_holder(true);
+        sync_designation(&mut h, 920, d1);
+        assert_eq!(live_of(&h, 3), 0);
+        h.advance(10);
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: vec![crate::event::PeerLink {
+                node: 3,
+                connected: true,
+                last_seen: Some(h.clk().wait),
+                rtt_ms: Some(1),
+                since: Some(h.clk().wait),
+            }],
+            lapses: 0,
+        });
+        sync_designation(&mut h, 921, d1);
+        assert_eq!(live_of(&h, 3), 1);
+    }
+
     /// During an abandon's wait the root refuses the stream's renewals (with
     /// `ends`): the deadline assumes the holder grants nothing after the
     /// command. Fails without the refusal: the renewal is granted.

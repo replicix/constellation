@@ -1406,9 +1406,15 @@ impl Core {
     /// ADR-90 (amendment of 2026-12-22): the nodes whose stream a root's
     /// operator abandoned, from the log's `GroupAbandoned { gen }` beside the
     /// generation's end. This node may be the next root, and must grant them
-    /// nothing either until it has heard from them itself.
+    /// nothing either until it has heard from them itself. (The abandon's two
+    /// rows are one transaction, which no segment splits.) A later grant to the
+    /// node, by a root that has heard from it, ends the mark: a replica that
+    /// catches up late stamps it long after the node came back.
     fn note_abandoned_nodes(&mut self, now: Now, records: &[LogRecord]) {
         for r in records {
+            if let LogRecord::DelegateNode { node, .. } = r {
+                self.dl.abandoned_at.remove(node);
+            }
             let LogRecord::GroupAbandoned { gen: given_up, .. } = r else {
                 continue;
             };
