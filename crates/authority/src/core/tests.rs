@@ -95066,6 +95066,57 @@ mod step5_sticky_release {
         assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
 
+    /// The end of a stream without state cannot be fixed (its mark is not
+    /// written, not synced, or its position not read): the root gets no
+    /// answer, nothing changes here and no remnant is taken up, not by the
+    /// next sync either. The root's repeat is answered, and the rows reach it.
+    /// Fails when the hand-back or the install is prepared before the end is
+    /// known.
+    #[test]
+    fn a_recall_whose_end_cannot_be_fixed_changes_nothing_and_its_repeat_streams_the_rows() {
+        type Fault = fn(&Harness);
+        let faults: [(&str, Fault); 3] = [
+            ("mark", |h| h.meta.fail_released_whole_writes_for_tests(1)),
+            ("sync", |h| h.meta.fail_released_whole_syncs_for_tests(1)),
+            ("position", |_| {
+                constellation_meta::fail_reads_on_this_thread_for_tests("delegate_idx", 0, 1);
+            }),
+        ];
+        for (what, fault) in faults {
+            let (mut h, a, grant, _) = released_to_a_root_that_never_ships();
+            h.core.dl.mine.remove(&7);
+            // (The hand-back names the root of the first release: an answer
+            // to root 2 would replace it.)
+            let handed_back = h.core.dl.handed_back.get(&7).copied();
+            let installed = h.core.dl.installed_gens.clone();
+            let seqs = Replica::journal_txs_from(&h.meta, 0, usize::MAX).len();
+            fault(&h);
+            let mut out = recall_from(&mut h, 2, a);
+            assert_eq!(h.core.stats.released_mark_failures, 1, "{what}");
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert!(sends(&out).is_empty(), "{what}: said {out:?}");
+            assert!(h.core.dl.mine.is_empty(), "{what}: a remnant");
+            assert_eq!(
+                h.core.dl.handed_back.get(&7).copied(),
+                handed_back,
+                "{what}"
+            );
+            assert_eq!(h.core.dl.installed_gens, installed, "{what}");
+            assert_eq!(h.core.stats.deleg_release_rows_restreamed, 0, "{what}");
+            assert_eq!(h.core.stats.deleg_release_rowless_unseen_sealed, 0);
+            let now = Replica::journal_txs_from(&h.meta, 0, usize::MAX).len();
+            assert_eq!(now, seqs, "{what}: the journal changed");
+            // The root asks again.
+            let mut r = successor_root(&grant);
+            let out = recall_from(&mut h, 2, a);
+            let cut = release_note_to(&out, 2).expect("the repeat is not answered");
+            assert_eq!((cut.end_at, cut.no_stream), (Some(2), false), "{what}");
+            assert_eq!(h.core.stats.deleg_release_rows_restreamed, 1, "{what}");
+            stream_to_root_2(&mut h, &mut r, out);
+            assert_root_has_all_once(&r);
+        }
+    }
+
     /// A leaving node takes a stream up for its rows alone: they must reach
     /// the log before it may go. Fails when a leaving node installs nothing.
     #[test]
