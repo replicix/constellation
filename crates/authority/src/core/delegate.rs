@@ -1874,6 +1874,9 @@ pub(crate) struct DelegationState {
     /// them from the moment their leave starts, so no grant is made between
     /// the end of their grants and the retirement of their registry entry.
     pub leaving: BTreeMap<NodeId, LeaveMark>,
+    /// Nodes back under a new incarnation whose leave row could not be read:
+    /// looked at again at their next lock request.
+    pub leave_back_unread: BTreeSet<NodeId>,
     /// WP6.3: when this tenure first saw the log's `leaving` row of a node
     /// that has no mark here (seeded at the start of a tenure,
     /// `leave_seed_from_rows`): the lapse counts from it, as from a note.
@@ -6007,13 +6010,13 @@ impl Core {
                     Some(idx) if from != 0 && class.gated() => {
                         s.raise(wait_gen, idx);
                         if wait_gen != gen {
-                            s.raise(gen, replica.log_stream_idx(gen));
+                            s.raise(gen, replica.log_stream_idx_known(gen));
                         }
                     }
                     // A dedup answer from the log (the row left the journal):
                     // what the log carries of the stream is no index past it.
                     _ if from != 0 && class.gated() => {
-                        s.raise(gen, replica.log_stream_idx(gen));
+                        s.raise(gen, replica.log_stream_idx_known(gen));
                     }
                     _ => {
                         s.raise(gen, replica.stream_applied(gen));
@@ -17701,10 +17704,12 @@ impl Core {
         let new = u64::from(incarnation) & 0x3f_ffff;
         let older = |req: u64| (req >> 40) < new;
         // (Unreadable: the row may be this incarnation's; asked again at the
-        // node's next message.)
+        // node's next lock request.)
         let Ok(row) = Self::leave_row(replica, from) else {
+            self.dl.leave_back_unread.insert(from);
             return;
         };
+        self.dl.leave_back_unread.remove(&from);
         let row = row.filter(|r| r.leaving);
         if (mark.is_some() || row.is_some())
             && mark.is_none_or(|m| older(m.req))

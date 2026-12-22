@@ -76,6 +76,10 @@ pub enum Event {
     /// a dial or transport error with no open connection to the peer
     /// left, not a slow reply on a live one.
     PeerFailed { req: OpId, to: NodeId, outage: bool },
+    /// The driver did not send the forward `req`: what it has to say with it
+    /// could not be read. No answer and no evidence about the peer: the op
+    /// backs off and is sent again.
+    ForwardUnsent { req: OpId },
     /// An S3 request completed (`Action::S3`).
     S3 { op: OpId, result: S3Result },
     /// A timer the core set fired.

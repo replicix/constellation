@@ -381,6 +381,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::SubmitInDoubt { .. } => "SubmitInDoubt",
         Event::Peer { msg, .. } => msg.kind(),
         Event::PeerFailed { .. } => "PeerFailed",
+        Event::ForwardUnsent { .. } => "ForwardUnsent",
         Event::Timer { .. } => "Timer",
         Event::UploadsDone { .. } => "UploadsDone",
         Event::PublishDone { .. } => "PublishDone",
@@ -6274,24 +6275,25 @@ impl Driver {
                 // A manifest naming chunks still uploading here (a `back`
                 // close) says so; the recipient awaits them, and this
                 // node reports them once they are up (`Uploader::run`).
-                // Unreadable: not sent, and the core hears `Busy`.
-                let pending =
-                    match forward_pending_or_busy(&self.deps.meta, &self.deps.cache, req, &op) {
-                        Ok(pending) => pending,
-                        Err(msg) => {
-                            let _ = self.int_tx.send(Internal::Event(Event::Peer {
-                                from: to,
-                                msg: *msg,
-                            }));
-                            return;
-                        }
-                    };
+                let Some(pending) =
+                    pending_or_unsent(&self.deps.meta, &self.deps.cache, &self.int_tx, req, &op)
+                else {
+                    return;
+                };
                 self.deps.upload.note_forwarded(&pending, to);
                 // A pass that acked one of them between the two lines
                 // above found no forward to report it to: owe it now.
                 for hash in &pending {
-                    if !self.deps.meta.upload_pending_for_hash(hash).unwrap_or(true) {
-                        self.deps.upload.note_up(hash, None);
+                    match self.deps.meta.upload_pending_for_hash(hash) {
+                        Ok(false) => self.deps.upload.note_up(hash, None),
+                        Ok(true) => {}
+                        Err(_) => {
+                            tokio::spawn(report_once_uploaded(
+                                self.deps.meta.clone(),
+                                self.deps.upload.clone(),
+                                *hash,
+                            ));
+                        }
                     }
                 }
                 let pending: Vec<[u8; 32]> = pending.iter().map(|h| h.0).collect();
@@ -7637,31 +7639,49 @@ fn epoch_proposal_base(meta: &Meta) -> Option<std::collections::BTreeMap<String,
     }
 }
 
-/// The chunks a forwarded `op` names that are still uploading here. `Err`:
+/// The chunks a forwarded `op` names that are still uploading here. `None`:
 /// unreadable, so the op is not sent (a chunk left out counts as uploaded)
-/// and this is the answer to give the core instead. No bounded wait here:
-/// this is the driver's task.
-fn forward_pending_or_busy(
+/// and the core is told of that, not given an answer in the peer's name. No
+/// bounded wait here: this is the driver's task.
+fn pending_or_unsent(
     meta: &Meta,
     cache: &DiskCache,
+    int_tx: &mpsc::UnboundedSender<Internal>,
     req: constellation_authority::OpId,
     op: &MutateOp,
-) -> Result<Vec<replicix_chunkfmt::ChunkHash>, Box<PeerMsg>> {
-    crate::upload::try_forwarded_pending_chunks(meta, cache, op).map_err(|error| {
-        tracing::warn!(%error, "reading a forward's pending chunks failed");
-        Box::new(PeerMsg::MutateReply {
-            req,
-            outcome: MutateOutcome::Busy,
-            base: None,
-            position: Position::ZERO,
-            gen: 0,
-            own_chunks: OwnChunks::None,
-            own_rows: None,
-            committed: false,
-            non_stealable: false,
-            stamp: None,
-        })
-    })
+) -> Option<Vec<replicix_chunkfmt::ChunkHash>> {
+    match crate::upload::try_forwarded_pending_chunks(meta, cache, op) {
+        Ok(pending) => Some(pending),
+        Err(error) => {
+            tracing::warn!(%error, "reading a forward's pending chunks failed: not sent");
+            // (Closed: the driver is stopping.)
+            let _ = int_tx.send(Internal::Event(Event::ForwardUnsent { req }));
+            None
+        }
+    }
+}
+
+/// Reports `hash` up to whoever it was forwarded to, if its upload is done.
+/// An unreadable pending row says neither (a chunk reported up that is not
+/// would let its manifest ship): read again, backing off, until it answers.
+async fn report_once_uploaded(
+    meta: Arc<Meta>,
+    upload: Arc<crate::upload::UploadRuntime>,
+    hash: replicix_chunkfmt::ChunkHash,
+) {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        match meta.upload_pending_for_hash(&hash) {
+            Ok(false) => return upload.note_up(&hash, None),
+            // (The pass that uploads it finds the forward registered.)
+            Ok(true) => return,
+            Err(error) => {
+                tracing::warn!(%error, "reading a forwarded chunk's pending row failed");
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
+    }
 }
 
 /// The inodes of the `SetManifest` ops in `batch` whose chunks are still
@@ -9170,21 +9190,49 @@ mod tests {
         fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
         assert!(super::inbox_manifests_pending(&meta, &cache, &batch).is_err());
 
-        // A forward of it is not sent; nothing pending is sent as before.
+        // A forward of it is not sent, and the core hears that, not a reply
+        // from the peer; nothing pending is sent as before.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let req = constellation_authority::OpId(7);
-        assert_eq!(
-            super::forward_pending_or_busy(&meta, &cache, req, &op),
-            Ok(Vec::new())
-        );
+        let sent = super::pending_or_unsent(&meta, &cache, &tx, req, &op);
+        assert_eq!(sent, Some(Vec::new()));
+        assert!(rx.try_recv().is_err());
         fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
-        let held = super::forward_pending_or_busy(&meta, &cache, req, &op).unwrap_err();
+        assert_eq!(super::pending_or_unsent(&meta, &cache, &tx, req, &op), None);
         assert!(matches!(
-            *held,
-            constellation_authority::PeerMsg::MutateReply {
-                outcome: constellation_meta::MutateOutcome::Busy,
-                ..
-            }
+            rx.try_recv(),
+            Ok(super::Internal::Event(
+                constellation_authority::Event::ForwardUnsent {
+                    req: constellation_authority::OpId(7)
+                }
+            ))
         ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A forwarded chunk whose pending row cannot be read is read again, and
+    /// reported up once the row says it is. Fails before: never reported, and
+    /// its recipient kept waiting for it.
+    #[tokio::test]
+    async fn a_forwarded_chunk_with_an_unreadable_row_is_reported_later() {
+        use constellation_meta::{
+            armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests,
+        };
+        let meta = std::sync::Arc::new(constellation_meta::Meta::open_in_memory().unwrap());
+        let upload = std::sync::Arc::new(crate::upload::UploadRuntime::new(
+            false,
+            None,
+            crate::existence::Existence::new(1024, false, None),
+        ));
+        let hash = replicix_chunkfmt::ChunkHash::of(b"uploaded meanwhile");
+        upload.note_forwarded(&[hash], 2);
+        fail_reads_on_this_thread_for_tests("upload_pending_for_hash", 0, 2);
+        super::report_once_uploaded(meta, upload.clone(), hash).await;
+        assert_eq!(armed_read_faults_for_tests("upload_pending_for_hash"), 0);
+        // (Which pointer the upload was judged by is not known here: the
+        // recipient asks S3 itself.)
+        let reports = upload.take_durable_reports();
+        assert_eq!(reports.get(&2), Some(&vec![(hash, None)]));
     }
 
     /// No continuation epoch is proposed on a base of 0 that only says the

@@ -519,7 +519,7 @@ pub(crate) struct LockState {
     /// carried. A higher one drops what the previous incarnation left
     /// queued here; a request from a lower one (delayed in flight from a
     /// process that is gone) is ignored.
-    incarnations: BTreeMap<NodeId, u32>,
+    pub(super) incarnations: BTreeMap<NodeId, u32>,
     /// Owner side: while waiters are parked, they are re-served on a
     /// tick — a refusal for stale liveness, an unmarked lease or a grace
     /// period has no event of its own that ends it.
@@ -1441,7 +1441,7 @@ impl Core {
     /// first grant pushed to it was lost, and every waiter behind it
     /// waited out `ttl + margin` (`git-under-flock-causal`: 20 s after 3
     /// of 8 reader restarts, once the 35-minute livelock was gone).
-    fn lock_note_incarnation(
+    pub(super) fn lock_note_incarnation(
         &mut self,
         now: Now,
         from: NodeId,
@@ -1465,7 +1465,12 @@ impl Core {
                 );
                 return false;
             }
-            Some(i) if incarnation == i => return true,
+            Some(i) if incarnation == i => {
+                if self.dl.leave_back_unread.contains(&from) {
+                    self.leave_incarnation_back(now, from, incarnation, replica);
+                }
+                return true;
+            }
             _ => {}
         }
         self.lk.incarnations.insert(from, incarnation);

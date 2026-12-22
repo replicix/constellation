@@ -770,6 +770,8 @@ pub(super) enum ExecutedRow {
     /// This node's own unshipped journal (or `recent`) while it holds the
     /// lease.
     OwnJournal,
+    /// The row, or where it came from, cannot be read: it may stand.
+    Unreadable,
 }
 
 /// `forward::AckTracker`: the contiguous prefix of this incarnation's rid
@@ -1723,6 +1725,50 @@ impl Core {
 
     /// ADR-69: arm the tick at which a held op looks again
     /// (`delegation_stream_tick_ms`): in `Backoff`, `ForwardBackoff`.
+    /// A wait for the log whose row could not be read: the backoff timer
+    /// reads it again (`on_forward_backoff`). The phase is left as it is.
+    fn arm_log_recheck(&mut self, now: Now, rid: Rid, out: &mut Vec<Action>) {
+        if self.clients.get(&rid).is_none_or(|c| c.timer.is_some()) {
+            return;
+        }
+        let at = now.wait.plus(self.cfg.delegation_stream_tick_ms.max(10));
+        let timer = self.set_timer_wait(at, Timer::ForwardBackoff(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            c.timer = Some(timer);
+        }
+    }
+
+    /// The driver could not send the forward `req` (what it must say with it
+    /// is unreadable). Nothing reached the holder, so nothing is learnt of it:
+    /// the op backs off and is sent again.
+    pub(crate) fn on_forward_unsent(&mut self, now: Now, req: OpId, out: &mut Vec<Action>) {
+        let Some(rid) = self.by_req.remove(&req) else {
+            return;
+        };
+        let at = now.wait.plus(self.cfg.forward_backoff_ms.max(1));
+        let Some(c) = self.clients.get_mut(&rid) else {
+            return;
+        };
+        if !matches!(c.phase, Phase::Forwarded { req: sent, .. } if sent == req) {
+            return;
+        }
+        c.phase = Phase::Backoff;
+        // (The holder cannot have run it: no send of this stays open.)
+        if c.ns_counted_req == Some(req) {
+            c.ns_counted_req = None;
+            c.ns_open_sends = c.ns_open_sends.saturating_sub(1);
+        }
+        self.stats.unreadable_held += 1;
+        let timer = self.set_timer_wait(at, Timer::ForwardBackoff(rid), out);
+        if let Some(old) = self
+            .clients
+            .get_mut(&rid)
+            .and_then(|c| c.timer.replace(timer))
+        {
+            self.cancel_timer(old, out);
+        }
+    }
+
     fn arm_hold_tick(&mut self, now: Now, rid: Rid, out: &mut Vec<Action>) {
         let old = self.clients.get_mut(&rid).and_then(|c| c.timer.take());
         if let Some(t) = old {
@@ -2057,7 +2103,7 @@ impl Core {
         }
         // (Unreadable: unsettled, as any entry could be ahead.)
         let Ok(queue) = replica.pending_replays().inspect_err(|error| {
-            tracing::warn!(%error, "the replay queue could not be read: taken as unsettled");
+            tracing::debug!(%error, "the replay queue could not be read: taken as unsettled");
         }) else {
             return true;
         };
@@ -4637,6 +4683,14 @@ impl Core {
         let Some(c) = self.clients.get_mut(&rid) else {
             return;
         };
+        if matches!(
+            c.phase,
+            Phase::AwaitingLog { .. } | Phase::InboxWaiting { .. } | Phase::InboxQueued { .. }
+        ) {
+            c.timer = None;
+            self.answer_awaiting_log(now, replica, out);
+            return;
+        }
         if c.phase != Phase::Backoff {
             return;
         }
@@ -5165,7 +5219,14 @@ impl Core {
             self.finish_as(now, rid, MutateOutcome::Errno(code), source, replica, out);
             return;
         }
-        if let Some(outcome) = self.settled_outcome(rid, replica) {
+        let settled = match self.settled_outcome(rid, replica) {
+            Ok(settled) => settled,
+            Err(error) => {
+                self.hold_deadline_unreadable(now, rid, &error, out);
+                return;
+            }
+        };
+        if let Some(outcome) = settled {
             // ADR-88 (DF2): a class the store cannot record is no `EIO`: the
             // op goes on as one with no outcome found (asked again, and in
             // doubt at its deadline as on main).
@@ -6498,9 +6559,16 @@ impl Core {
             if gated_journal.as_ref().is_some_and(|j| j.contains(&rid)) {
                 continue;
             }
-            // (Unreadable: it goes on waiting, as with no row yet.)
-            let Ok(Some(outcome)) = completed_as_outcome(replica, rid, epoch) else {
-                continue;
+            // (Unreadable: it goes on waiting, and is looked at again: the
+            // log may bring nothing more.)
+            let outcome = match completed_as_outcome(replica, rid, epoch) {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => continue,
+                Err(_) => {
+                    self.stats.unreadable_held += 1;
+                    self.arm_log_recheck(now, rid, out);
+                    continue;
+                }
             };
             // Not from this delegate's own uncommitted row (D6): the log's
             // answer is still to come. Nor from a root row of this node's
@@ -7078,7 +7146,7 @@ impl Core {
         // an own row held behind a lost chunk waits for the gate too.
         if second && settle_cap > WaitMs(0) && now.wait < settle_cap {
             if let Some(left) = self.gate_settle_outwait(now, replica) {
-                if self.settled_outcome(rid, replica).is_none() {
+                if !matches!(self.settled_outcome(rid, replica), Ok(Some(_))) {
                     let at = now
                         .wait
                         .plus(left)
@@ -7270,7 +7338,14 @@ impl Core {
         if let Some(t) = c.timer.take() {
             self.cancel_timer(t, out);
         }
-        if let Some(outcome) = self.settled_outcome(rid, replica) {
+        let settled = match self.settled_outcome(rid, replica) {
+            Ok(settled) => settled,
+            Err(error) => {
+                self.hold_deadline_unreadable(now, rid, &error, out);
+                return;
+            }
+        };
+        if let Some(outcome) = settled {
             // ADR-88 (DF2): a class the store cannot record is no `EIO` for
             // an op whose row stands; until the doubt wait (phase 3) the op
             // goes on to its in-doubt end below, as on main.
@@ -7766,7 +7841,7 @@ impl Core {
         rid: Rid,
         replica: &dyn Replica,
     ) -> Option<NodeId> {
-        if self.settled_outcome(rid, replica).is_some() {
+        if matches!(self.settled_outcome(rid, replica), Ok(Some(_))) {
             return None;
         }
         let root = self
@@ -7794,7 +7869,7 @@ impl Core {
             .get(&rid)
             .is_some_and(|c| c.settle && c.own_lost_chunk && !c.final_ask && !c.forward_grace)
             && !replica.rid_behind_lost_chunk(rid)
-            && self.settled_outcome(rid, replica).is_none()
+            && !matches!(self.settled_outcome(rid, replica), Ok(Some(_)))
     }
 
     /// Plan 46 M1.2 step 13, ADR-79, ADR-82, ADR-83: a sequencer (or a
@@ -7981,7 +8056,7 @@ impl Core {
         c.settle
             && matches!(c.origin, Origin::Client)
             && (c.ns_open_sends > 0 || c.touched_gen == TOUCHED_UNKNOWN)
-            && self.settled_outcome(rid, replica).is_none()
+            && !matches!(self.settled_outcome(rid, replica), Ok(Some(_)))
     }
 
     /// ADR-77: the root's own op, parked under `root_holds_touched` for the
@@ -9191,7 +9266,7 @@ impl Core {
         });
         if spent
             || !self.settle_ask_fits(rid, replica)
-            || self.settled_outcome(rid, replica).is_some()
+            || matches!(self.settled_outcome(rid, replica), Ok(Some(_)))
         {
             return false;
         }
@@ -9328,7 +9403,15 @@ impl Core {
     /// root's own create — a generation's row, which a deposition does
     /// not strand — while the successor's segment carrying the create was
     /// applied; the client heard `EIO` for a write the log carried).
-    pub(crate) fn settled_outcome(&self, rid: Rid, replica: &dyn Replica) -> Option<MutateOutcome> {
+    ///
+    /// `Err`: the row or where it came from cannot be read. That is no "no
+    /// answer": a deadline holds the op on it
+    /// ([`Self::hold_deadline_unreadable`]).
+    pub(crate) fn settled_outcome(
+        &self,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> Result<Option<MutateOutcome>, constellation_meta::MetaError> {
         let holds = self.lease.held.is_some() || self.lease.epoch_held();
         if !holds {
             // Plan 46 M1.4 step 6a (ADR-53): a node that holds no lease never
@@ -9346,25 +9429,26 @@ impl Core {
                     .journal_class_of_rid(rid)
                     .is_some_and(|(first, _)| self.left_by_hold(first))
                 || own_unshipped_root_row(replica, rid);
-            if held_back && journal_carries_outcome(replica, rid) && !replica.outcome_from_log(rid)
+            if held_back
+                && journal_carries_outcome(replica, rid)
+                && !replica.try_outcome_from_log(rid)?
             {
-                return None;
+                return Ok(None);
             }
             if !self.completed_row_settled(rid, replica) {
-                return None;
+                return Ok(None);
             }
-            // (Unreadable: no answer here; `finish_in_doubt` holds the op.)
-            return completed_as_outcome(replica, rid, self.ship.max_epoch)
-                .ok()
-                .flatten();
+            return completed_as_outcome(replica, rid, self.ship.max_epoch);
         }
         if self.lease.lost {
-            return None;
+            return Ok(None);
         }
         let epoch = self.lease.epoch().unwrap_or(self.ship.max_epoch);
-        let outcome = completed_as_outcome(replica, rid, epoch).ok()??;
+        let Some(outcome) = completed_as_outcome(replica, rid, epoch)? else {
+            return Ok(None);
+        };
         if !journal_carries_outcome(replica, rid) {
-            return Some(outcome);
+            return Ok(Some(outcome));
         }
         // A delegation row in this journal (this node's own row of its
         // generation, or this tenure's append of it) commits by its group
@@ -9383,18 +9467,19 @@ impl Core {
             // A settle's refusal: answered once committed, as another
             // node's answer (never the lone shortcut, `Core::settle_refusal`).
             if !self.completed_row_settled(rid, replica) {
-                return None;
+                return Ok(None);
             }
             let shipped = replica.journal_acked_seq().unwrap_or(0);
             let class = self.root_commit(super::Asker::Remote);
-            return self
+            return Ok(self
                 .answer_need(&position, class, super::Asker::Remote, shipped)
                 .is_none()
-                .then_some(outcome);
+                .then_some(outcome));
         }
-        self.answer_need_of(rid, &position, replica)
+        Ok(self
+            .answer_need_of(rid, &position, replica)
             .is_none()
-            .then_some(outcome)
+            .then_some(outcome))
     }
 
     /// **This is the fast path, not the guarantee.** The guarantee is the
@@ -9626,6 +9711,33 @@ impl Core {
         }
     }
 
+    /// The op's outcome cannot be read: neither told nor ended, its deadline
+    /// is set a settle window on and reads again. Always armed, and no sign
+    /// of life. What bounds the wait is the store, which aborts on a row that
+    /// stays unreadable (`Meta::held_read`).
+    fn hold_deadline_unreadable(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        error: &constellation_meta::MetaError,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.clients.contains_key(&rid) {
+            return;
+        }
+        tracing::warn!(node = self.cfg.node_id, ?rid, %error, "the rid's outcome could not be read: the op is held past its deadline");
+        self.stats.unreadable_held += 1;
+        let at = now.wait.plus(self.dl_t().settle_window.max(1));
+        let timer = self.set_timer_wait(at, Timer::ClientDeadline(rid), out);
+        if let Some(c) = self.clients.get_mut(&rid) {
+            let old = std::mem::replace(&mut c.deadline, timer);
+            if c.settle {
+                c.settle_until = at;
+            }
+            self.cancel_timer(old, out);
+        }
+    }
+
     /// ADR-76: an in-doubt end before the op's promise is moved to it: the
     /// op's deadline timer is set at `promised` (earlier or later than where
     /// it was: the caller wanted the end now, and the promise is the
@@ -9718,10 +9830,7 @@ impl Core {
         // row stays unreadable.
         if self.clients.contains_key(&rid) {
             if let Err(error) = replica.completed_outcome(rid) {
-                tracing::warn!(?rid, %error, "the rid's outcome could not be read: not ended in doubt");
-                self.stats.unreadable_held += 1;
-                let at = now.wait.plus(self.dl_t().settle_window);
-                self.extend_settle_deadline(rid, at, Some(now.wait), out);
+                self.hold_deadline_unreadable(now, rid, &error, out);
                 return;
             }
         }
@@ -9882,11 +9991,18 @@ impl Core {
             // (The row may stand: a refusal waits, as for this node's own.)
             Err(error) => {
                 tracing::warn!(?rid, %error, "the rid's outcome could not be read: a refusal waits");
-                return Some(ExecutedRow::OwnJournal);
+                return Some(ExecutedRow::Unreadable);
             }
         };
-        if executed && replica.outcome_from_log(rid) {
-            return Some(ExecutedRow::Log);
+        if executed {
+            match replica.try_outcome_from_log(rid) {
+                Ok(true) => return Some(ExecutedRow::Log),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(?rid, %error, "the outcome's origin could not be read: a refusal waits");
+                    return Some(ExecutedRow::Unreadable);
+                }
+            }
         }
         let own_journal_counts = self.lease.held.is_some() && !self.lease.lost;
         (own_journal_counts && (executed || replica.recent_outcome(rid).is_some()))
@@ -10147,6 +10263,7 @@ impl Core {
         };
         if let Some(row) = row {
             match row {
+                ExecutedRow::Unreadable => self.stats.unreadable_held += 1,
                 // Two deciders: the applied log says the rid executed and a
                 // sequencer refused it. Ceiling 0.
                 ExecutedRow::Log => {

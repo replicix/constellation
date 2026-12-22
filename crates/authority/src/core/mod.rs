@@ -4584,6 +4584,7 @@ impl Core {
             Event::PeerFailed { req, to, outage } => {
                 self.on_peer_failed(now, req, to, outage, replica, &mut out)
             }
+            Event::ForwardUnsent { req } => self.on_forward_unsent(now, req, &mut out),
             Event::S3 { op, result } => self.on_s3(now, op, result, replica, &mut out),
             Event::Timer { id } => self.on_timer(now, id, replica, &mut out),
             Event::UploadsDone { op, result } => {

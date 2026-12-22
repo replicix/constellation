@@ -643,6 +643,9 @@ pub trait Replica {
     /// answering 0: a cut that ends a stream for good (the root's end of
     /// another node's released stream) must never be taken from an error.
     fn try_log_stream_idx(&self, gen: u64) -> Result<u64, MetaError>;
+    /// [`Self::log_stream_idx`] where nothing can be refused and 0 would
+    /// under-report: a read position.
+    fn log_stream_idx_known(&self, gen: u64) -> u64;
     /// ADR-59 part B (drop contiguity): `idx` raised over the consecutive
     /// positions of `gen` right above it that a `DropHeld` of the log fills.
     fn stream_fills_past(&self, gen: u64, idx: u64) -> u64;
@@ -2155,6 +2158,12 @@ impl Replica for Meta {
 
     fn try_log_stream_idx(&self, gen: u64) -> Result<u64, MetaError> {
         Meta::log_stream_idx(self, gen)
+    }
+
+    fn log_stream_idx_known(&self, gen: u64) -> u64 {
+        self.must_read_row("a delegation's log index", || {
+            Meta::log_stream_idx(self, gen)
+        })
     }
 
     fn delegate_idx(&self, gen: u64) -> u64 {

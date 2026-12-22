@@ -240,6 +240,8 @@ impl Core {
         // entry held behind one. The queue runs in order, but only on a
         // shared key: an entry on other keys commutes with them.
         let mut behind = constellation_meta::TouchSet::default();
+        // An entry whose outcome could not be read in this tick.
+        let mut unreadable = None;
         for head in &queued {
             if self.drop_retired_origin(head, replica) {
                 continue;
@@ -268,6 +270,7 @@ impl Core {
                 self.stats.replays_held_for_placeholder += 1;
                 continue;
             }
+            let original = head;
             // The fold: a size-only truncate with a manifest commit of the
             // inode queued after it goes out as `as_folded` (computed here,
             // from the queue, every tick: the row keeps the truncate and its
@@ -307,10 +310,18 @@ impl Core {
             // skipped: it falls through to the replay submission below and to
             // the stuck/lease fallback, which at a deposed node enqueues an
             // `Acquire` after `replay_lease_fallback_ms`.
-            // Unreadable: nothing is sent; the next tick reads it again.
-            let Ok(completed) = completed_as_outcome(replica, head.rid, 0) else {
-                self.stats.unreadable_held += 1;
-                return;
+            // Unreadable: the entry holds its keys behind it until a tick
+            // reads it, the others go on, and a queue stuck on it asks for
+            // the lease as any stuck one does (the gate holds it too).
+            let completed = match completed_as_outcome(replica, head.rid, 0) {
+                Ok(completed) => completed,
+                Err(error) => {
+                    tracing::warn!(node = self.cfg.node_id, rid = ?head.rid, %error, "a queued op's outcome could not be read: it waits");
+                    self.stats.unreadable_held += 1;
+                    absorb_keys(&mut behind, &entry_keys(original, replica));
+                    unreadable = Some(head.rid);
+                    continue;
+                }
             };
             if let Some(outcome) = completed.filter(|_| {
                 self.completed_row_settled(head.rid, replica)
@@ -465,24 +476,7 @@ impl Core {
                 absorb_keys(&mut behind, &entry_keys(head, replica));
                 continue;
             }
-            let stuck_for = self.replay.stuck_since.get_or_insert(now.wait).to_owned();
-            if now.wait.since(stuck_for) >= self.cfg.replay_lease_fallback_ms as i64
-                && self.lease.ship_epoch(now, &self.cfg).is_none()
-            {
-                tracing::warn!(node = self.cfg.node_id, rid = ?head.rid, "replay stuck; asking for the lease");
-                self.replay.stuck_since = Some(now.wait);
-                // The cached holder may be the dead one that stranded the
-                // op: make the next attempt read the lease object.
-                self.lease.cached_holder = None;
-                self.enqueue_job(
-                    now,
-                    super::jobs::JobReq::Acquire {
-                        reason: "replay-fallback",
-                        ask_handoff: self.cfg.p2p,
-                    },
-                    replica,
-                    out,
-                );
+            if self.replay_stuck_fallback(now, head.rid, replica, out) {
                 return;
             }
             self.replay.in_flight = Some(head.queue_seq);
@@ -501,6 +495,45 @@ impl Core {
             );
             return;
         }
+        if let Some(rid) = unreadable.filter(|_| !self.epoch_refuses_writes()) {
+            self.replay_stuck_fallback(now, rid, replica, out);
+        }
+    }
+
+    /// The drain could not move for `replay_lease_fallback_ms` and this node
+    /// holds no lease: asks for it. Whether it did.
+    fn replay_stuck_fallback(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let stuck_for = self.replay.stuck_since.get_or_insert(now.wait).to_owned();
+        if now.wait.since(stuck_for) < self.cfg.replay_lease_fallback_ms as i64
+            || self.lease.ship_epoch(now, &self.cfg).is_some()
+        {
+            return false;
+        }
+        tracing::warn!(
+            node = self.cfg.node_id,
+            ?rid,
+            "replay stuck; asking for the lease"
+        );
+        self.replay.stuck_since = Some(now.wait);
+        // The cached holder may be the dead one that stranded the op: make
+        // the next attempt read the lease object.
+        self.lease.cached_holder = None;
+        self.enqueue_job(
+            now,
+            super::jobs::JobReq::Acquire {
+                reason: "replay-fallback",
+                ask_handoff: self.cfg.p2p,
+            },
+            replica,
+            out,
+        );
+        true
     }
 
     /// A refused queue entry of `repair drop-held` (`StrandedOp::dropped`:
@@ -1842,13 +1875,14 @@ pub(super) fn held_behind_placeholders(
     }
     let mut behind = constellation_meta::TouchSet::default();
     for e in queue {
-        // (Unreadable: held, as an unsettled entry is.)
-        if matches!(completed_as_outcome(replica, e.rid, 0), Ok(Some(_))) {
+        // (Unreadable: left out. The set exempts entries from being waited
+        // for, so what cannot be judged is not in it, nor adds its keys.)
+        if !matches!(completed_as_outcome(replica, e.rid, 0), Ok(None)) {
             continue;
         }
         if let Some(p) = &e.await_retry {
             absorb_keys(&mut behind, &p.keys);
-        } else if e.refused.is_none() && overlaps_queue_keys(&behind, e, replica) {
+        } else if e.refused.is_none() && behind.overlaps(&entry_keys(e, replica)) {
             absorb_keys(&mut behind, &entry_keys(e, replica));
             held.insert(e.queue_seq);
         }

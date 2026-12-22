@@ -59402,7 +59402,7 @@ mod deleg_group {
                 assert_eq!(h.core.stats.own_deleg_rows_reappended, 1);
             }
             assert!(
-                h.core.settled_outcome(rid, &h.meta).is_none(),
+                h.core.settled_outcome(rid, &h.meta).unwrap().is_none(),
                 "(gate done {gate_done}) settled from a row only this disk holds"
             );
             if gate_done {
@@ -59411,7 +59411,7 @@ mod deleg_group {
                     .shipped_rows
                     .insert(h.meta.journal_tip().unwrap());
                 assert!(
-                    h.core.settled_outcome(rid, &h.meta).is_some(),
+                    h.core.settled_outcome(rid, &h.meta).unwrap().is_some(),
                     "settled once the new tenure shipped the row"
                 );
             }
@@ -59720,11 +59720,11 @@ mod deleg_group {
         let (req, round, last) = batch(&out).expect("sent");
         assert!(client_answers(&out).is_empty());
         assert!(
-            h.core.settled_outcome(rid, &h.meta).is_none(),
+            h.core.settled_outcome(rid, &h.meta).unwrap().is_none(),
             "settled from a row only this disk holds"
         );
         root_acks(&mut h, req, round, last);
-        assert!(h.core.settled_outcome(rid, &h.meta).is_some());
+        assert!(h.core.settled_outcome(rid, &h.meta).unwrap().is_some());
     }
 
     /// A delegate's own client op, executed and parked until its row is on
@@ -79225,7 +79225,7 @@ mod m11_step5 {
         h.core.lease.held = None;
         assert!(!h.core.lease.lost);
         assert!(
-            h.core.settled_outcome(r1, &h.meta).is_none(),
+            h.core.settled_outcome(r1, &h.meta).unwrap().is_none(),
             "an unshipped row read as the log's"
         );
     }
@@ -79241,7 +79241,7 @@ mod m11_step5 {
         let r1 = archive_row_then_a_tenure_gap(&mut h);
         h.core.lease.held = None;
         h.core.lease.lost = true;
-        assert!(h.core.settled_outcome(r1, &h.meta).is_none());
+        assert!(h.core.settled_outcome(r1, &h.meta).unwrap().is_none());
     }
 }
 
@@ -81003,7 +81003,7 @@ mod hold_ack {
                 "lone {lone}: the parked answer leaves before the archive carries the row"
             );
             assert_eq!(
-                h.core.settled_outcome(rid, &h.meta),
+                h.core.settled_outcome(rid, &h.meta).unwrap(),
                 None,
                 "lone {lone}: the deadline path answers a row the archive does not carry"
             );
@@ -111113,6 +111113,18 @@ mod released_stream_end {
         assert!(listed(&h));
         sync(&mut h);
         assert_eq!(ends(&h), vec![(3, 7, ROW)]);
+    }
+
+    /// A reply's position reads the log's index of a delegation's stream
+    /// again rather than saying 0.
+    #[test]
+    fn an_unreadable_log_index_is_not_a_position_of_zero() {
+        let mut h = usable_root();
+        log_released(&h, SubtreeKind::Sticky, Rel::Whole, true);
+        assert_eq!(Replica::log_stream_idx(&h.meta, 7), ROW);
+        constellation_meta::fail_log_stream_idx_reads_on_this_thread_for_tests(7, 1);
+        assert_eq!(Replica::log_stream_idx_known(&h.meta, 7), ROW);
+        sync(&mut h);
     }
 
     /// An unreadable group at the first usable sync (the stream is not taken

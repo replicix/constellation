@@ -565,18 +565,18 @@ fn an_op_is_not_sent_without_the_rows_its_queue_entry_owes() {
 }
 
 /// An op that was never sent and whose outcome cannot be read at its deadline
-/// is not abandoned: the log may carry it. Fails before: `Abandoned` over a
-/// completed row.
+/// is not abandoned: the log may carry it. The deadline's own lookup failing
+/// holds it; a later read failing is no "no row" either. Fails before:
+/// `Abandoned` over a row that could not be read.
 #[test]
 fn a_deadline_does_not_abandon_an_op_on_an_unreadable_outcome() {
-    for unreadable in [false, true] {
+    // How many reads succeed before they fail; `None`: all succeed.
+    for readable in [None, Some(0), Some(1)] {
         let mut h = Harness::new(2);
         let (rid, out) = create_nowait(&mut h, 1, "f");
         let deadline = timers(&out, TimerKind::ClientDeadline)[0];
-        if unreadable {
-            let done = [LogRecord::Completed { rid }];
-            Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &done).unwrap();
-            fail_reads_on_this_thread_for_tests("completed_outcome", 0, 100);
+        if let Some(skip) = readable {
+            fail_reads_on_this_thread_for_tests("completed_outcome", skip, 100);
         }
         h.advance(120_000);
         let out = h.step(Event::Timer { id: deadline });
@@ -584,8 +584,8 @@ fn a_deadline_does_not_abandon_an_op_on_an_unreadable_outcome() {
         let abandoned = replies(&out).iter().any(|(r, reply)| {
             *r == rid && matches!(reply, ClientReply::Outcome(MutateOutcome::Abandoned))
         });
-        assert_eq!(abandoned, !unreadable, "{out:?}");
-        assert_eq!(h.core.stats.settled_local, u64::from(!unreadable));
+        assert_eq!(abandoned, readable.is_none(), "{readable:?}: {out:?}");
+        assert_eq!(h.core.stats.settled_local, u64::from(readable.is_none()));
     }
 }
 
@@ -785,6 +785,37 @@ fn an_unreadable_leave_row_is_not_no_row() {
         h.core.dl.leaving.contains_key(&2),
         "the mark was taken back"
     );
+}
+
+/// A new incarnation whose leave row could not be read is looked at again at
+/// its next lock request: it is noted as seen only once. Fails before: the
+/// node stayed refused until the lapse.
+#[test]
+fn an_unread_leave_row_is_read_at_the_next_lock_request() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let now = h.clk();
+    h.core.dl.leaving.insert(
+        2,
+        crate::core::delegate::LeaveMark {
+            req: (1 << 40) | 1,
+            operator: false,
+            last_note: now.wait,
+            journaled: None,
+            note: None,
+        },
+    );
+    h.core.lk.incarnations.insert(2, 1);
+    let ask = |h: &mut Harness| {
+        h.core
+            .lock_note_incarnation(now, 2, 2, &h.meta, &mut Vec::new())
+    };
+    constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 1);
+    assert!(ask(&mut h));
+    constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 0);
+    assert!(h.core.dl.leaving.contains_key(&2));
+    assert!(ask(&mut h));
+    assert!(!h.core.dl.leaving.contains_key(&2), "taken back");
 }
 
 /// With no leave row at all, a new incarnation takes the old one's mark back.
@@ -1069,4 +1100,192 @@ fn an_op_with_an_unreadable_outcome_is_not_ended_in_doubt() {
         .core
         .finish_in_doubt(requester.clk(), rid, &requester.meta, &mut out);
     assert!(!requester.core.clients.contains_key(&rid), "{out:?}");
+}
+
+/// A deadline whose lookup of the outcome fails once holds the op, whatever a
+/// later read would say. Fails before: it was looked up again and the op went
+/// on to its in-doubt end with an answerable row.
+#[test]
+fn a_deadline_over_an_unreadable_outcome_is_extended() {
+    let (mut requester, rid, _) = awaiting_log_forward("v");
+    completed_in_the_log(&requester, rid);
+    let mut out = Vec::new();
+    let now = requester.clk();
+    with_fault("completed_outcome", || {
+        requester
+            .core
+            .on_client_deadline_timer(now, rid, &requester.meta, &mut out)
+    });
+    assert!(requester.core.clients.contains_key(&rid), "{out:?}");
+    assert_eq!(requester.core.stats.unreadable_held, 1);
+    assert_eq!(timers(&out, TimerKind::ClientDeadline).len(), 1, "{out:?}");
+    requester
+        .core
+        .on_client_deadline_timer(requester.clk(), rid, &requester.meta, &mut out);
+    assert!(!requester.core.clients.contains_key(&rid), "{out:?}");
+    assert_eq!(requester.core.stats.in_doubt, 0);
+}
+
+/// Where a journaled rid's row came from cannot be read: the deadline's
+/// lookup says so instead of "no answer".
+#[test]
+fn a_deadline_lookup_reports_an_unreadable_origin() {
+    let mut h = Harness::new(1);
+    let rid = rid_of(1, 1);
+    h.meta
+        .journal_refusal(rid, crate::ABANDONED_CODE, None)
+        .unwrap();
+    h.core.lease.lost = true;
+    assert_eq!(h.core.settled_outcome(rid, &h.meta).unwrap(), None);
+    let got = with_fault("outcome_from_log", || h.core.settled_outcome(rid, &h.meta));
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// The S-check does not answer a refusal for an executed rid whose origin it
+/// cannot read. Fails before: a node holding no lease delivered it.
+#[test]
+fn a_refusal_waits_on_an_executed_rid_of_unreadable_origin() {
+    let h = Harness::new(2);
+    let rid = rid_of(2, 1);
+    completed_in_the_log(&h, rid);
+    let got = with_fault("outcome_from_log", || {
+        h.core.executed_row_stands(rid, &h.meta)
+    });
+    assert_eq!(got, Some(crate::core::client::ExecutedRow::Unreadable));
+}
+
+/// An awaiting-log op whose row cannot be read is looked at again on a timer:
+/// the log may bring nothing more.
+#[test]
+fn an_unreadable_wait_for_the_log_is_looked_at_again() {
+    let (mut requester, rid, _) = awaiting_log_forward("v");
+    completed_in_the_log(&requester, rid);
+    let mut out = Vec::new();
+    let now = requester.clk();
+    with_fault("completed_outcome", || {
+        requester
+            .core
+            .answer_awaiting_log(now, &requester.meta, &mut out)
+    });
+    assert!(requester.core.clients.contains_key(&rid), "{out:?}");
+    let ticks = timers(&out, TimerKind::ForwardBackoff);
+    assert_eq!(ticks.len(), 1, "{out:?}");
+    requester.advance(1_000);
+    let out = requester.step(Event::Timer { id: ticks[0] });
+    assert!(!requester.core.clients.contains_key(&rid), "{out:?}");
+}
+
+/// A forward the driver could not send backs off and goes out again, and says
+/// nothing of the peer.
+#[test]
+fn an_unsent_forward_backs_off_and_is_sent_again() {
+    let (_, mut h) = pair();
+    let (_, out) = create_nowait(&mut h, 1, "f");
+    let req = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Send {
+                msg: PeerMsg::MutateRequest { req, .. },
+                ..
+            } => Some(*req),
+            _ => None,
+        })
+        .expect("forwarded");
+    let heard = h.core.stats.forwards_err;
+    let out = h.step(Event::ForwardUnsent { req });
+    assert!(
+        !out.iter().any(|a| matches!(a, Action::Send { .. })),
+        "{out:?}"
+    );
+    assert_eq!(h.core.stats.forwards_err, heard);
+    assert_eq!(h.core.stats.unreadable_held, 1);
+    let ticks = timers(&out, TimerKind::ForwardBackoff);
+    assert_eq!(ticks.len(), 1, "{out:?}");
+    h.advance(10_000);
+    let out = h.step(Event::Timer { id: ticks[0] });
+    assert!(
+        out.iter().any(|a| matches!(
+            a,
+            Action::Send {
+                msg: PeerMsg::MutateRequest { .. },
+                ..
+            }
+        )),
+        "sent again: {out:?}"
+    );
+}
+
+/// An unreadable entry holds its keys, not the queue: an entry on other keys
+/// goes out. Fails before: the tick ended at the head.
+#[test]
+fn an_unreadable_queue_head_does_not_hold_other_keys() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let (first, second) = (rid_of(1, 1), rid_of(1, 2));
+    let (f, g) = (h.create("f"), h.create("g"));
+    h.meta.queue_replay(first, &f, &Default::default()).unwrap();
+    h.meta
+        .queue_replay(second, &g, &Default::default())
+        .unwrap();
+    let now = h.clk();
+    with_fault("completed_outcome", || {
+        h.core.on_drain_tick(now, &h.meta, &mut Vec::new())
+    });
+    assert!(queued(&h, first));
+    assert!(!executed(&h, "f"));
+    assert!(executed(&h, "g"), "the other keys wait for nothing");
+}
+
+/// A deposed node whose only queued entry cannot be read still asks for the
+/// lease once it has been stuck.
+#[test]
+fn a_queue_stuck_on_an_unreadable_entry_asks_for_the_lease() {
+    let mut h = Harness::new(1);
+    let rid = rid_of(1, 1);
+    let op = h.create("f");
+    h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+    let tick = |h: &mut Harness| {
+        let now = h.clk();
+        let mut out = Vec::new();
+        with_fault("completed_outcome", || {
+            h.core.on_drain_tick(now, &h.meta, &mut out)
+        });
+        out
+    };
+    tick(&mut h);
+    h.advance(h.core.cfg.replay_lease_fallback_ms + 1);
+    let out = tick(&mut h);
+    assert!(
+        out.iter().any(|a| matches!(a, Action::S3 { .. })),
+        "{out:?}"
+    );
+}
+
+/// An entry behind a placeholder whose outcome cannot be read is not exempt
+/// from the wait for this node's replays.
+#[test]
+fn an_unreadable_entry_behind_a_placeholder_is_still_waited_for() {
+    let (h, broken) = super::await_retry::holder_with_a_seed();
+    let remote = rid_of(2, 1);
+    exec_as(
+        &h,
+        constellation_meta::RowCommit::ARCHIVE,
+        remote,
+        &chmod(broken, 0o600),
+    );
+    super::await_retry::drop_held(&h, broken);
+    h.meta
+        .queue_replay(rid_of(1, 9), &chmod(broken, 0o640), &Default::default())
+        .unwrap();
+    let queue = h.meta.pending_replays().unwrap();
+    let held = || super::super::replay::held_behind_placeholders(&queue, &h.meta);
+    let all = held();
+    assert!(!all.is_empty(), "{queue:?}");
+    let mut fewer = 0;
+    for skip in 0..queue.len() as u32 {
+        fail_reads_on_this_thread_for_tests("completed_outcome", skip, 1);
+        fewer += u32::from(held().len() < all.len());
+        fail_reads_on_this_thread_for_tests("completed_outcome", 0, 0);
+    }
+    assert!(fewer >= all.len() as u32, "{fewer} of {all:?}: {queue:?}");
 }
