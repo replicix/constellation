@@ -26232,6 +26232,81 @@ mod locks {
         );
     }
 
+    /// The released id again, past the 512 the table keeps in a list: the
+    /// reply of a grant whose release the owner has not had (or lost) comes
+    /// once more, for the next op on the inode. It is refused, the op asks
+    /// again, and the owner names the same record by a new id: the op is
+    /// answered, not left hanging.
+    #[test]
+    fn an_op_offered_a_released_id_asks_again_and_gets_a_new_one() {
+        let (mut h, ino) = holder_with_file();
+        let mut r = requester();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g, _) = granted(&lock_replies(&out)[0].2);
+        // Used and released at node 2; the release does not reach node 1.
+        let req = lock_control(&mut r, 50, ino, true);
+        r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: lock_replies(&out)[0].2.clone(),
+            },
+        });
+        let h2 = r.meta.locks().held(ino).expect("installed");
+        assert_eq!(h2.id, g);
+        assert!(r.meta.locks().drop_held(ino, g));
+        for k in 1..=600 {
+            let other = GrantId { node: 9, seq: k };
+            let held = constellation_meta::locks::HeldGrant { id: other, ..h2 };
+            r.meta.locks().install_held(1_000 + k, held);
+            assert!(r.meta.locks().drop_held(1_000 + k, other));
+        }
+        // The next op; the old answer comes again.
+        r.advance(10);
+        h.advance(10);
+        let sent = r.honour();
+        let req = lock_control(&mut r, 51, ino, true);
+        let again = PeerMsg::LockReply {
+            req,
+            outcome: lock_replies(&out)[0].2.clone(),
+        };
+        let refused = r.step(Event::Peer {
+            from: 1,
+            msg: again,
+        });
+        assert!(r.meta.locks().held(ino).is_none(), "installed: {refused:?}");
+        let retry = timer_of(&refused, TimerKind::LockRetry);
+        r.advance(1_000);
+        h.advance(1_000);
+        let asked = r.step(Event::Timer { id: retry });
+        let Some((1, request @ PeerMsg::LockRequest { req, .. })) = sends(&asked)
+            .into_iter()
+            .find(|(_, m)| matches!(m, PeerMsg::LockRequest { .. }))
+        else {
+            panic!("did not ask again (first sent at {sent:?}): {asked:?}")
+        };
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: request.clone(),
+        });
+        let replies = lock_replies(&out);
+        let (new, _) = granted(&replies[0].2);
+        assert_ne!(new, g, "the owner repeated the id");
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req: *req,
+                outcome: replies[0].2.clone(),
+            },
+        });
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::ControlDone { op: OpId(51), .. })),
+            "{out:?}"
+        );
+        assert_eq!(r.meta.locks().held(ino).map(|h| h.id), Some(new));
+    }
+
     /// Q-LOCK-ENDHELD-TAINT: a recalled grant whose release flush failed
     /// every attempt is still released (its expiry would drop it anyway),
     /// but the dirty data that flush could not publish is still on the node.

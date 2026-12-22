@@ -1749,6 +1749,20 @@ impl Inner {
                 .is_some_and(|s| *s >= id.seq)
     }
 
+    /// `id`, held on `ino` until now, ended or was replaced here: it is never
+    /// installed there again, however many ids end after it. `newest` says so
+    /// (`install_held_inner`); an id that came in under a held grant (a
+    /// renewal answer's new id) is not there yet.
+    fn ended_here(&mut self, ino: u64, id: GrantId) {
+        self.tombstone(id);
+        let n = self.newest.entry((ino, id.node)).or_insert(id.seq);
+        *n = (*n).max(id.seq);
+        self.evict_newest();
+    }
+
+    /// The last few hundred ids that ended here, whatever the inode: a quick
+    /// refusal, not the proof (`newest`, or `unheld_floor` for an id released
+    /// without having been held).
     fn tombstone(&mut self, id: GrantId) {
         if self.released.len() >= RELEASED_KEPT {
             self.released.pop_front();
@@ -2495,7 +2509,7 @@ impl Inner {
         let Some(h) = self.held.remove(&ino) else {
             return;
         };
-        self.tombstone(h.id);
+        self.ended_here(ino, h.id);
         self.taint(ino);
         self.capture(ino, h.until);
         self.stats.lapse_park_gave_up += 1;
@@ -2518,7 +2532,7 @@ impl Inner {
             && self.local.get(&ino).is_none_or(|v| v.is_empty());
         if quiet {
             if let Some(h) = self.held.remove(&ino) {
-                self.tombstone(h.id);
+                self.ended_here(ino, h.id);
             }
         }
     }
@@ -4971,7 +4985,13 @@ impl LockTables {
             return Installed::Released;
         }
         let key = (ino, held.id.node);
-        if g.newest.get(&key).is_some_and(|seq| *seq > held.id.seq) {
+        // (The newest itself, not held any more, ended here: the owner names
+        // a live grant it re-affirms by a new id.)
+        let held_now = g.held.get(&ino).is_some_and(|o| o.id == held.id);
+        if g.newest
+            .get(&key)
+            .is_some_and(|seq| *seq > held.id.seq || (*seq == held.id.seq && !held_now))
+        {
             g.tombstone(held.id);
             return Installed::Released;
         }
@@ -5081,7 +5101,7 @@ impl LockTables {
                 // grant (after a lapse, from another owner), which ops
                 // tagged with the old id do not hold back: its owner
                 // outwaited the old record before minting it.
-                g.tombstone(old.id);
+                g.ended_here(ino, old.id);
                 // The same grant under the owner's newer id (the branch
                 // above): what is tagged with the old id holds back the
                 // new one's release (sim `locks-writer-hold-delegated-doubt`
@@ -5228,7 +5248,7 @@ impl LockTables {
                     quarantine = true;
                 }
                 g.held.remove(&ino);
-                g.tombstone(id);
+                g.ended_here(ino, id);
                 if unflushed {
                     g.taint(ino);
                 }
@@ -5473,7 +5493,7 @@ impl LockTables {
             // (an answer naming the adopted id still extends it; the
             // duplicate renewal is harmless).
             h.renewing = None;
-            g.tombstone(old);
+            g.ended_here(ino, old);
             g.note_superseded(ino, old, id);
             g.stats.recalled_superseded += 1;
             // The owner keeps one record per node and inode and mints a
@@ -5518,7 +5538,7 @@ impl LockTables {
         match g.held.get(&ino).copied() {
             Some(h) if h.id == id => {
                 g.held.remove(&ino);
-                g.tombstone(id);
+                g.ended_here(ino, id);
                 g.taint(ino);
                 g.capture(ino, h.until);
                 self.track(&g);
@@ -5548,7 +5568,7 @@ impl LockTables {
                     return false;
                 }
                 g.held.remove(&ino);
-                g.tombstone(id);
+                g.ended_here(ino, id);
                 g.taint(ino);
                 g.capture(ino, h.until);
                 self.track(&g);
@@ -5562,7 +5582,7 @@ impl LockTables {
         let mut g = self.lock();
         let h = g.held.remove(&ino);
         if let Some(h) = h {
-            g.tombstone(h.id);
+            g.ended_here(ino, h.id);
             g.taint(ino);
             g.capture(ino, h.until);
         }
@@ -5887,7 +5907,7 @@ impl LockTables {
                 // an id already minted over: the next answer names the
                 // latest (spurious refusals of no-receipt copies meanwhile).
                 h.renew_at = h.renew_at.min(now.honour);
-                g.tombstone(old);
+                g.ended_here(ino, old);
                 g.note_superseded(ino, old, now_id);
                 // A re-sent rotation (or an id still to be confirmed): held
                 // until a renewal answer confirms the new id.
@@ -6045,7 +6065,7 @@ impl LockTables {
         if gone {
             let held = g.held.remove(&ino);
             let since = held.map_or(HonourMs(0), |h| h.until);
-            g.tombstone(id);
+            g.ended_here(ino, id);
             g.taint(ino);
             g.capture(ino, since);
             g.stats.lost += 1;
@@ -6106,7 +6126,7 @@ impl LockTables {
                         out.gave_up += 1;
                     } else if let Some(h) = g.held.remove(&ino) {
                         // As the tick always dropped a lapsed grant.
-                        g.tombstone(h.id);
+                        g.ended_here(ino, h.id);
                         g.taint(ino);
                         g.capture(ino, h.until);
                     }
@@ -6701,7 +6721,7 @@ impl LockTables {
         let lapsed = g.held.get(&ino).copied().filter(|h| h.until <= now.honour);
         if let Some(h) = lapsed {
             g.held.remove(&ino);
-            g.tombstone(h.id);
+            g.ended_here(ino, h.id);
             g.taint(ino);
         }
         let fenced = g.fenced_at(ino, now.honour);
@@ -8381,6 +8401,73 @@ mod tests {
             ),
             Installed::Released
         );
+    }
+
+    /// An id that ended here is refused for as long as this process lives,
+    /// whatever ended it and however many ids ended since: the reply or push
+    /// that carries it may come late (it is retransmitted, or queued behind a
+    /// pause), and its owner has granted the inode to another node meanwhile.
+    /// Fails before: past `RELEASED_KEPT` other ends it was installed again.
+    #[test]
+    fn a_released_id_is_never_installed_again() {
+        let at = |id: GrantId| HeldGrant {
+            id,
+            ..held(LockMode::Exclusive, 10_000)
+        };
+        let id = |seq| GrantId { node: 1, seq };
+        type End = fn(&LockTables, GrantId) -> GrantId;
+        let ends: [(&str, End); 5] = [
+            ("released", |t, id| {
+                clean_release(t, 7, id);
+                id
+            }),
+            ("lost", |t, id| {
+                assert!(t.lost(7, id, Now::same(1)));
+                id
+            }),
+            ("dropped", |t, id| {
+                assert!(t.drop_held(7, id));
+                id
+            }),
+            ("dropped, any", |t, id| {
+                assert_eq!(t.drop_held_any(7).map(|h| h.id), Some(id));
+                id
+            }),
+            // A renewal answer names the grant by a new id: that one ends.
+            ("rotated, then dropped", |t, old| {
+                let new = GrantId {
+                    seq: old.seq + 1,
+                    ..old
+                };
+                let (mode, sent, now) = (LockMode::Exclusive, HonourMs(200), Now::same(0));
+                t.renewed(7, old, new, mode, sent, 10_000, 0, false, 1, now);
+                assert!(t.drop_held(7, new));
+                new
+            }),
+        ];
+        for (why, end) in ends {
+            let t = LockTables::default();
+            assert!(matches!(t.install_held(7, at(id(5))), Installed::Ok { .. }));
+            let gone = end(&t, id(5));
+            for k in 0..RELEASED_KEPT as u64 + 8 {
+                let other = GrantId {
+                    node: 9,
+                    seq: k + 1,
+                };
+                t.install_held(100 + k, at(other));
+                clean_release(&t, 100 + k, other);
+            }
+            assert_eq!(t.install_held(7, at(gone)), Installed::Released, "{why}");
+            assert!(t.held(7).is_none(), "{why}");
+            // The next id of the owner, and a held one again, are installed.
+            for _ in 0..2 {
+                let next = at(id(gone.seq + 1));
+                assert!(
+                    matches!(t.install_held(7, next), Installed::Ok { .. }),
+                    "{why}"
+                );
+            }
+        }
     }
 
     /// Review round 3, S4: a held grant is never replaced by an older id
