@@ -42072,6 +42072,43 @@ mod locks {
         assert!(writes <= 2, "{writes} writes for 20 batches in 2 s");
     }
 
+    /// A grant that leaves its stream alone, with no release beside it, is held
+    /// for the horizon like a release: neither acknowledged nor in this root's
+    /// table before a restart would honour it.
+    #[test]
+    fn a_leaving_grant_is_not_acknowledged_before_a_restart_would_honour_it() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let g = &r.core.dl.gens[&7];
+        let row = constellation_meta::DelegateTx {
+            idx: g.cursor + 1,
+            rid: None,
+            records: Vec::new(),
+            deps: Position::ZERO,
+        };
+        let leaving = handed(1, f, 0).grants;
+        let id = leaving[0].id;
+        let asked = r.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegateStream {
+                req: OpId(100),
+                gen: 7,
+                round: 0,
+                txs: vec![row],
+                leaving,
+                leaving_barriers: Vec::new(),
+                released: None,
+                stamp: None,
+            },
+        });
+        assert!(stream_acks(&asked).is_empty(), "{asked:?}");
+        assert!(r.meta.locks().get(id).is_none(), "taken in too early");
+        let out = horizon_lands(&mut r, &asked, true);
+        assert_eq!(stream_acks(&out), vec![(OpId(100), false)]);
+        let until = r.meta.locks().get(id).expect("taken in").until;
+        restarted_root_waits(&r, 300, f, until, "a leaving grant");
+    }
+
     /// A handoff whose horizon write fails stands at the delegate, and the
     /// write is tried again until it lands. Until then the delegate mints
     /// nothing: a restart would know neither the handed grant nor what was
