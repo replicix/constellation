@@ -80465,7 +80465,7 @@ mod hold_ack {
                 committed: true,
             };
             sub.core.ship.max_epoch = 1;
-            (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
+            sub.in_epoch("1-1");
             sub.core.bk.ahead_next = Some((1, txs[0].first));
             let acked = |out: &[Action]| -> Option<u64> {
                 sends(out).into_iter().find_map(|(_, m)| match m {
@@ -85245,6 +85245,53 @@ mod kept_member {
             base: 0,
             txs,
             committed: true,
+        }
+    }
+
+    /// A holder asked for its own tenure cannot read which epochs carried it:
+    /// it does not answer, whether it has rows or not. Fails before: it named
+    /// no member, and the claimant, which takes the holder's evidence for all
+    /// there is, asked none of them.
+    #[test]
+    fn a_holder_that_cannot_read_its_epochs_names_no_empty_evidence() {
+        let ask = |rows: u64, unreadable: u32| {
+            let mut h = Harness::with(1, true);
+            h.hold(1, None);
+            for i in 0..rows {
+                submit_create(&mut h, i + 1, &format!("k{i}"));
+            }
+            h.meta
+                .persist_epoch(
+                    "1-1",
+                    &[1, 2, 3],
+                    &Default::default(),
+                    7,
+                    "closed",
+                    Some((1, 1)),
+                )
+                .unwrap();
+            let read = "epochs_possibly_carrying";
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, unreadable);
+            let out = h.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::SealTail {
+                    req: OpId(70),
+                    epoch: 1,
+                    config_version: 1,
+                    from: 0,
+                    key: lease_of(1, 1, 0).renewal_key(),
+                    kept: false,
+                    tenure: (1, 1),
+                    closed_hold: false,
+                },
+            });
+            assert_eq!(constellation_meta::armed_read_faults_for_tests(read), 0);
+            assert_eq!(h.core.stats.seal_tail_unreadable, u64::from(unreadable));
+            answer(&out).map(|(_, _, members, ..)| members)
+        };
+        for rows in [0, 2] {
+            assert_eq!(ask(rows, 0), Some(vec![vec![1, 2, 3]]), "{rows}");
+            assert_eq!(ask(rows, 1), None, "{rows}");
         }
     }
 

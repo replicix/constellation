@@ -73687,7 +73687,10 @@ or no quiescence):
 three nodes that lost an answered op outright.
 
 After the review of the series, also: rows of earlier builds are read; a node
-that cannot read or write its epoch rows stops (`status.epoch.fault`); a
+that cannot write its epoch rows stops (`status.epoch.fault`), and one that
+cannot read them, or whose carrier is not what the active epoch's row says,
+does not start (ADR-65); a holder that cannot read which epochs carried its
+tenure does not answer a claimant, where it named no member before; a
 decision for a promised epoch does not close an active one; a row's
 acknowledgement looks the epoch up on disk by its id; only a retirement record
 retires a proposer; a proposer that lost its store says so, and ids have a

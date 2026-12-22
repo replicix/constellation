@@ -1050,6 +1050,7 @@ impl Meta {
         holder: u64,
         lease_epoch: u64,
     ) -> Result<Vec<Vec<u64>>, MetaError> {
+        super::read_faults::check("epochs_possibly_carrying")?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
         for guard in r.iter(&self.epochs) {

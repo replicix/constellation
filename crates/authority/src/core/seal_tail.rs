@@ -560,13 +560,17 @@ impl Core {
         // (A plain request for this node's own tenure also reports the
         // members of the epochs that carried it: the holder's evidence is
         // the whole of it, ADR-51.)
-        let evidence = |this: &Self| -> Vec<Vec<NodeId>> {
+        let evidence = |this: &mut Self| -> Option<Vec<Vec<NodeId>>> {
             if key.holder != this.cfg.node_id {
-                return Vec::new();
+                return Some(Vec::new());
             }
-            replica
-                .epochs_possibly_carrying(key.holder, epoch)
-                .unwrap_or_default()
+            // (Unreadable is not "no epoch carried it": the claimant would
+            // ask no member. No answer, as below.)
+            let rows = replica.epochs_possibly_carrying(key.holder, epoch).ok();
+            if rows.is_none() {
+                this.stats.seal_tail_unreadable += 1;
+            }
+            rows
         };
         let stale_before = self.stats.seal_tail_stale_key;
         let Some((txs, through)) =
@@ -582,11 +586,13 @@ impl Core {
             if self.stats.seal_tail_stale_key == stale_before {
                 self.stats.seal_tail_refused += 1;
             }
+            let Some(members) = evidence(self) else {
+                return;
+            };
             let empty = self.holds_nothing_of(epoch, replica);
             if empty {
                 self.stats.seal_tail_empty += 1;
             }
-            let members = evidence(self);
             reply(
                 false,
                 empty,
@@ -602,7 +608,9 @@ impl Core {
             return;
         };
         let (batch, next) = batch_of(&txs, from_seq, self.cfg.backup_batch_rows.max(1));
-        let members = evidence(self);
+        let Some(members) = evidence(self) else {
+            return;
+        };
         reply(
             true,
             false,

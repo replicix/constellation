@@ -11496,6 +11496,8 @@ the rows, and ops the holder had answered were lost.
   left may have brought a later one than it knew of. The node goes on asking
   about it, and an answer resolves it. So is a row that a build before this
   one closed without a carrier, except at the epoch's proposer.
+  A holder asked for its own tenure that cannot read these rows does not
+  answer: "no epoch" would tell the claimant to ask nobody.
 - A member acknowledges the hold owner's rows only once the activation of the
   epoch it is in is on its disk (looked up by id: the core may not have heard
   yet that another epoch replaced the one it knows). So "heard nothing" also means "acknowledged nothing", across
