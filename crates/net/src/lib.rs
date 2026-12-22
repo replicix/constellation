@@ -50,7 +50,7 @@ pub use endpoint::{
     PeerService, ServedChunk,
 };
 pub use epoch::{
-    component_covers_roster, component_quorum, proposer_of, resolve_promise,
+    component_covers_roster, component_quorum, new_epoch_id, proposer_of, resolve_promise,
     Activation as EpochActivation, EpochState, Machine as EpochMachine, Promise as EpochPromise,
     Resolved as EpochResolved,
 };

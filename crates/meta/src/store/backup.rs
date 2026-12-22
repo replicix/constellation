@@ -1934,8 +1934,8 @@ mod durability_tests {
     }
 
     /// ADR-99: an epoch whose activation this node did not hear may carry any
-    /// tenure of any member; once it left it unresolved, up to the lease
-    /// epoch it left at; once it knows, exactly the one, or none. It used to
+    /// tenure of any member, also once it left it unresolved; once it knows,
+    /// exactly the one, or none. It used to
     /// be evidence for nothing, and a claimant took its own row alone for the
     /// whole record of the epoch.
     #[test]
@@ -1952,14 +1952,89 @@ mod durability_tests {
             [sure(1, 4), sure(1, 5), sure(1, 6), sure(2, 5)]
         };
         assert_eq!(carrying(&[]), [true; 4]);
-        let left = EpochEnd::Unresolved(5);
-        assert_eq!(carrying(&[left]), [true, true, false, true]);
+        let left = EpochEnd::Unresolved;
+        assert_eq!(carrying(&[left]), [true; 4]);
         let over = EpochEnd::Over(Some((1, 5)));
         assert_eq!(carrying(&[over]), [false, true, false, false]);
         assert_eq!(carrying(&[left, over]), [false, true, false, false]);
         assert_eq!(carrying(&[EpochEnd::Over(None)]), [false; 4]);
         assert_eq!(carrying(&[EpochEnd::Void]), [false; 4]);
         assert_eq!(carrying(&[EpochEnd::Void, left]), [false; 4]);
+    }
+
+    /// A row as a build before ADR-99 wrote it is read: its activation was
+    /// heard if the state or the carrier says so, and is unresolved else. A
+    /// row that is neither layout is an error, not an absent one.
+    #[test]
+    fn an_epoch_row_of_an_older_build_is_read() {
+        let old = |state: &str, carrier: Option<(u64, u64)>| {
+            let base = std::collections::BTreeMap::from([("root".to_string(), 3u64)]);
+            let row = (vec![1u64, 2], base, 7i64, state, carrier);
+            postcard::to_allocvec(&row).unwrap()
+        };
+        let read = |row: Vec<u8>| {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.epochs.insert(b"1-1", row).unwrap();
+            let fate = meta.epoch_fate("1-1").unwrap();
+            let open = meta.load_open_epoch().unwrap().map(|r| r.4);
+            let left = meta.unresolved_epochs().unwrap().len();
+            let any = !meta.epochs_possibly_carrying(2, 9).unwrap().is_empty();
+            (fate, open.unwrap_or_default(), left, any)
+        };
+        let promised = |open| EpochFate::Promised {
+            open,
+            barred: false,
+        };
+        let carrier = Some((1, 5));
+        let over = EpochFate::Over { carrier };
+        let state = String::from;
+        assert_eq!(
+            read(old("promised", None)),
+            (promised(true), state("promised"), 0, true)
+        );
+        assert_eq!(
+            read(old("active", None)),
+            (EpochFate::Active, state("active"), 0, false)
+        );
+        assert_eq!(
+            read(old("frozen", carrier)),
+            (EpochFate::Active, state("frozen"), 0, false)
+        );
+        assert_eq!(read(old("closed", carrier)), (over, state(""), 0, false));
+        assert_eq!(
+            read(old("closed", None)),
+            (promised(false), state(""), 1, true)
+        );
+
+        let meta = Meta::open_in_memory().unwrap();
+        let mut cut = old("active", carrier);
+        cut.truncate(5);
+        meta.epochs.insert(b"1-1", cut).unwrap();
+        assert!(meta.load_open_epoch().is_err() && meta.epoch_fate("1-1").is_err());
+        assert!(meta.epochs_possibly_carrying(1, 5).is_err());
+    }
+
+    /// ADR-99: an activation, what it carries and the caller's note are one
+    /// transaction, for an epoch promised here only. It synced or it is an
+    /// error, also when it is repeated.
+    #[test]
+    fn an_activation_is_one_synced_transaction() {
+        let meta = Meta::open_in_memory().unwrap();
+        let note = |v| ("note", v);
+        assert!(meta.activate_epoch("1-1", None, note("a")).is_err());
+        assert_eq!(meta.kv_get("note").unwrap(), None);
+        meta.join_epoch("1-1", &[1, 2], &Default::default(), 7, None)
+            .unwrap();
+        crate::store::fail_next_epoch_sync_on_this_thread_for_tests();
+        assert!(meta.activate_epoch("1-1", Some((1, 5)), note("b")).is_err());
+        let n = meta.sync_count();
+        meta.activate_epoch("1-1", Some((1, 5)), note("b")).unwrap();
+        assert_eq!(meta.sync_count(), n + 1);
+        assert_eq!(meta.kv_get("note").unwrap().as_deref(), Some("b"));
+        assert_eq!(meta.epoch_fate("1-1").unwrap(), EpochFate::Active);
+        meta.end_epoch("1-1", EpochEnd::Closed).unwrap();
+        assert!(meta.activate_epoch("1-1", None, note("c")).is_err());
+        assert_eq!(meta.kv_get("note").unwrap().as_deref(), Some("b"));
     }
 
     /// ADR-99: an ended epoch is never promised or activated again, nor an id
@@ -1981,15 +2056,20 @@ mod durability_tests {
             .persist_epoch("1-1", &[1, 2], &base, 7, "active", None)
             .is_err());
         assert_eq!(meta.last_epoch_stamp(1).unwrap(), 2);
+        meta.bar_epoch("3-9-00c0ffee").unwrap();
+        assert_eq!(meta.last_epoch_stamp(3).unwrap(), 9);
         assert_eq!(meta.last_epoch_stamp(2).unwrap(), 0);
         let promised = |open, barred| EpochFate::Promised { open, barred };
         assert_eq!(meta.epoch_fate("1-2").unwrap(), promised(true, false));
         assert_eq!(meta.bar_epoch("1-2").unwrap(), promised(true, true));
-        meta.end_epoch("1-2", EpochEnd::Unresolved(3)).unwrap();
+        meta.end_epoch("1-2", EpochEnd::Unresolved).unwrap();
         assert_eq!(meta.epoch_fate("1-2").unwrap(), promised(false, true));
         assert!(meta.load_open_epoch().unwrap().is_none());
         assert_eq!(meta.epoch_fate("1-3").unwrap(), EpochFate::Unknown);
-        assert_eq!(meta.bar_epoch("1-3").unwrap(), EpochFate::Void);
+        assert_eq!(meta.bar_epoch("1-3").unwrap(), EpochFate::Refused);
+        meta.void_epoch("1-4").unwrap();
+        assert_eq!(meta.epoch_fate("1-4").unwrap(), EpochFate::Void);
+        assert!(join("1-4", &[1, 2], None).is_err());
         assert!(join("1-3", &[1, 2], None).is_err(), "it was barred");
     }
 

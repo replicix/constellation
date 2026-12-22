@@ -1259,6 +1259,10 @@ pub enum EpochVerdict {
     Unheard { barred: bool },
     /// Its record cannot be read, or its proposer still collects acks.
     Unknown,
+    /// The proposer's own word: it has no record of an epoch it proposed,
+    /// so it lost its store. It activates it no more, and cannot tell
+    /// whether it ever did.
+    Forgotten,
 }
 
 /// Plan 30 §M10: the lease a continuation epoch carries, as its holder

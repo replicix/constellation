@@ -1398,6 +1398,11 @@ Operational rules:
   the root that takes over. Unshipped writes that only the lost node held are
   lost, as at any leave
   ([ADR-99](../../explanation/DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer)).
+- After an upgrade from a version without this rule, a takeover may wait until
+  the node that proposed an old epoch has answered what that epoch carried.
+- If a node cannot write its record of an epoch, `status.epoch.fault` says so,
+  and the node takes no part in epochs until it is restarted. A record it
+  cannot read at start is a store fault: the node stops and names it.
 - A node that holds delegations leaves them first. A self-leave releases
   the node's streams and waits until the root holds the release rows; the
   admin form (`leave --node-id`) is run on the node that holds the root

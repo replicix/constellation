@@ -1817,6 +1817,9 @@ pub struct EpochStatus {
     pub waits_for: Vec<u64>,
     /// ADR-99: what an operator can do about it.
     pub unblock: Option<String>,
+    /// ADR-99: why this node takes no part in epochs until it is restarted
+    /// (a row of them could not be written).
+    pub fault: Option<String>,
     /// Proposals this node made (sent to its members).
     pub proposals: u64,
     /// Plan 30 §M10 counters (the core's): promises persisted and PUT;

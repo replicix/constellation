@@ -3116,6 +3116,41 @@ fn daemon_core(config: Config, off_core: &OffCore) -> Core {
     core
 }
 
+/// What the core has to hear of the epoch `id` in `state`, `last` being what
+/// it heard before; `applied`: this node's log position, the base of an epoch
+/// that is new to it. Active in one epoch and then in another, it is told
+/// first that it is promised to the second: the core acts on the change to
+/// active, and the two reports would look the same.
+fn epoch_reports(
+    last: Option<&(Option<String>, EpochState)>,
+    id: Option<String>,
+    state: EpochState,
+    applied: u64,
+    force: bool,
+) -> Vec<(Option<String>, EpochState)> {
+    let known = last.filter(|(_, s)| s.open);
+    let base = known
+        .filter(|(i, _)| *i == id)
+        .map_or(applied, |(_, s)| s.base);
+    let state = EpochState { base, ..state };
+    if !force && last.is_some_and(|(i, s)| *i == id && *s == state) {
+        return Vec::new();
+    }
+    let acts = |s: &EpochState| s.active || s.frozen;
+    let between = known.is_some_and(|(i, s)| *i != id && acts(s)) && acts(&state);
+    let promised = EpochState {
+        active: false,
+        frozen: false,
+        ..state
+    };
+    let mut out = Vec::new();
+    if between {
+        out.push((id.clone(), promised));
+    }
+    out.push((id, state));
+    out
+}
+
 impl Driver {
     /// Build the driver; `run` drives it. `sync_tx` is what the rest of
     /// the daemon sends `SyncRequest`s on.
@@ -3881,44 +3916,40 @@ impl Driver {
     /// `force`d, at start).
     fn report_epoch(&mut self, force: bool) {
         let e = &self.deps.epochs;
-        let base = self.deps.meta.applied_seq().unwrap_or(0);
         let state = EpochState {
             open: e.is_open(),
             active: e.writes_ok(),
             frozen: e.is_frozen(),
             flushing: e.is_flushing(),
-            base: self
-                .last_epoch_reported
-                .as_ref()
-                .filter(|(_, s)| s.open)
-                .map_or(base, |(_, s)| s.base),
+            base: 0,
         };
         let status = e.status();
-        let now = Some((status.epoch_id.clone(), state));
-        if !force && self.last_epoch_reported == now {
-            return;
-        }
-        self.last_epoch_reported = now;
-        let members = status.members;
         let (carrier, stale_below) = e.carrier();
-        let _ = self.int_tx.send(Internal::Control {
-            req: Control::Epoch {
-                epoch_id: status.epoch_id,
-                open: state.open,
-                active: state.active,
-                frozen: state.frozen,
-                flushing: state.flushing,
-                base: state.base,
-                members,
-                carrier: carrier.map(|c| constellation_authority::Carrier {
-                    node: c.node,
-                    epoch: c.epoch,
-                    expires_unix_ms: c.expires_unix_ms,
-                }),
-                stale_below,
-            },
-            reply: ControlReply::None,
-        });
+        let applied = self.deps.meta.applied_seq().unwrap_or(0);
+        let last = self.last_epoch_reported.as_ref();
+        for (epoch_id, state) in epoch_reports(last, status.epoch_id, state, applied, force) {
+            self.last_epoch_reported = Some((epoch_id.clone(), state));
+            // Merely promised, the carrier is the previous epoch's.
+            let carrier = carrier.filter(|_| !state.promised());
+            let _ = self.int_tx.send(Internal::Control {
+                req: Control::Epoch {
+                    epoch_id,
+                    open: state.open,
+                    active: state.active,
+                    frozen: state.frozen,
+                    flushing: state.flushing,
+                    base: state.base,
+                    members: status.members.clone(),
+                    carrier: carrier.map(|c| constellation_authority::Carrier {
+                        node: c.node,
+                        epoch: c.epoch,
+                        expires_unix_ms: c.expires_unix_ms,
+                    }),
+                    stale_below,
+                },
+                reply: ControlReply::None,
+            });
+        }
     }
 
     fn drain_acks(&mut self) -> Vec<u64> {
@@ -12268,5 +12299,44 @@ mod tests {
             assert_eq!(failure.class, class, "{text}");
             assert_eq!(failure.message, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod epoch_report_tests {
+    use super::{epoch_reports, EpochState};
+
+    /// The base is that of the epoch reported, never of the one before it; an
+    /// epoch that replaces an active one is reported promised before it is
+    /// reported active; nothing new is no report.
+    #[test]
+    fn a_new_epoch_is_reported_as_one() {
+        let state = |active, frozen, base| EpochState {
+            open: true,
+            active,
+            frozen,
+            base,
+            ..Default::default()
+        };
+        let id = |n: u64| Some(format!("1-{n}"));
+        let last = (id(1), state(true, false, 5));
+        let report = |n, active, frozen, force| {
+            epoch_reports(Some(&last), id(n), state(active, frozen, 0), 9, force)
+        };
+        assert_eq!(report(1, true, false, false), []);
+        assert_eq!(report(1, true, false, true), std::slice::from_ref(&last));
+        let frozen = (id(1), state(false, true, 5));
+        assert_eq!(report(1, false, true, false), [frozen]);
+        let promised = (id(2), state(false, false, 9));
+        assert_eq!(
+            report(2, false, false, false),
+            std::slice::from_ref(&promised)
+        );
+        let active = (id(2), state(true, false, 9));
+        assert_eq!(report(2, true, false, false), [promised, active.clone()]);
+        assert_eq!(
+            epoch_reports(None, id(2), state(true, false, 0), 9, false),
+            [active]
+        );
     }
 }

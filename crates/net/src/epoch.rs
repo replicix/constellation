@@ -71,7 +71,16 @@ pub struct Machine {
     own: Option<String>,
 }
 
-/// The node an epoch id `<node>-<number>` names as its proposer.
+/// A new epoch id, `<node>-<stamp>-<random>`. The random part keeps it from
+/// ever coming back: a node that lost its store does not know which stamps it
+/// used (ADR-99).
+pub fn new_epoch_id(node: u64, stamp: i64) -> String {
+    use std::hash::BuildHasher;
+    let random = std::hash::RandomState::new().hash_one(stamp);
+    format!("{node}-{stamp}-{random:016x}")
+}
+
+/// The node an epoch id `<node>-<number>-<random>` names as its proposer.
 pub fn proposer_of(epoch_id: &str) -> Option<u64> {
     epoch_id.split_once('-')?.0.parse().ok()
 }
@@ -121,7 +130,7 @@ pub fn resolve_promise(
             Some(V::Over { carrier }) => over = Some(carrier),
             Some(V::Never) => never = true,
             Some(V::Unheard { barred: true }) if retired => {}
-            Some(V::Unheard { .. } | V::Unknown) | None => {
+            Some(V::Unheard { .. } | V::Unknown | V::Forgotten) | None => {
                 if retired || Some(node) == proposer {
                     waits.push(node);
                 }

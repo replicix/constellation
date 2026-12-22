@@ -24,11 +24,11 @@
 use anyhow::Result;
 use constellation_authority::EpochClaimView;
 use constellation_meta::store::{EpochEnd, EpochFate};
-use constellation_meta::Meta;
+use constellation_meta::{FaultRow, Meta};
 use constellation_net::{
-    component_quorum, proposer_of, resolve_promise, EpochActivation, EpochCarrier, EpochClaim,
-    EpochMachine, EpochOpen, EpochOver, EpochPromise, EpochResolved, EpochState, EpochVerdict,
-    Payload,
+    component_quorum, new_epoch_id, proposer_of, resolve_promise, EpochActivation, EpochCarrier,
+    EpochClaim, EpochMachine, EpochOpen, EpochOver, EpochPromise, EpochResolved, EpochState,
+    EpochVerdict, Payload,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -88,13 +88,28 @@ pub struct EpochManager {
     /// them (`leave --node-id`, their leases fenced): as good as retired
     /// for this one promise.
     given_up: Mutex<BTreeSet<u64>>,
+    /// ADR-99: nodes a registry read showed retired. A node that is merely
+    /// missing from the roster may have been enrolled since it was read.
+    retired: Mutex<BTreeSet<u64>>,
+    /// ADR-99: epochs whose proposer has lost its record of them: it is as
+    /// good as retired for them.
+    forgotten: Mutex<BTreeSet<String>>,
+    /// ADR-99: this node may have left epochs without knowing what became of
+    /// them ([`Self::resolve_left`]); where the next questions start.
+    left: AtomicBool,
+    left_from: std::sync::atomic::AtomicUsize,
+    /// ADR-99: a row of this node's epochs could not be written, so what is
+    /// on disk is not known: until a restart it promises nothing, leaves
+    /// nothing and answers nothing about them. (One that cannot be read at
+    /// start stops the process: a store fault, ADR-65.)
+    fault: Mutex<Option<String>>,
 }
 
 /// A member's question about the epoch it is promised to
 /// (`Payload::EpochQuery`).
 struct PromiseQuery {
     epoch_id: String,
-    /// Its proposer has left the roster.
+    /// Its proposer was retired, or has lost its record of it.
     retired: bool,
     asked: Vec<u64>,
 }
@@ -143,9 +158,26 @@ impl EpochManager {
                 p
             });
         let machine = loaded.map(EpochMachine::from_promise).unwrap_or_default();
-        let carrier = meta
-            .must_kv_decode(CARRIER_KEY, decode_carrier)
-            .unwrap_or((None, 0));
+        let recorded = meta.must_kv_decode(CARRIER_KEY, decode_carrier);
+        if let Some(p) = machine.current().filter(|_| machine.promised().is_none()) {
+            // They are written together. This node tells other members what
+            // the epoch carries, and they settle their own rows with it.
+            let row = FaultRow::Other {
+                what: format!("the carrier of epoch {}, recorded twice", p.epoch_id),
+            };
+            meta.must_read_as(&row, || {
+                let of_row = meta.epoch_carrier(&p.epoch_id)?;
+                let of_key = recorded.and_then(|(c, _)| c).map(|c| (c.node, c.epoch));
+                if of_row == of_key {
+                    return Ok(());
+                }
+                Err(constellation_meta::MetaError::Invalid(format!(
+                    "its row says {of_row:?}, {CARRIER_KEY:?} says {of_key:?}"
+                )))
+            });
+        }
+        let carrier = recorded.unwrap_or((None, 0));
+        let unresolved = meta.must_read_as(&FaultRow::OpenEpoch, || meta.unresolved_epochs());
         let mgr = Self {
             node_id,
             meta,
@@ -168,12 +200,54 @@ impl EpochManager {
             propose_after: Mutex::new(None),
             waits_for: Mutex::new(Vec::new()),
             given_up: Mutex::new(BTreeSet::new()),
+            retired: Mutex::new(BTreeSet::new()),
+            forgotten: Mutex::new(BTreeSet::new()),
+            left: AtomicBool::new(!unresolved.is_empty()),
+            left_from: Default::default(),
+            fault: Mutex::new(None),
         };
+        for (id, _) in unresolved {
+            if proposer_of(&id) == Some(node_id) {
+                // A proposer always knew what its epoch carried: a row that
+                // an older build closed without a carrier had none.
+                let ended = mgr.meta.end_epoch(&id, EpochEnd::Over(None));
+                let _ = mgr.wrote("what an epoch carried", ended);
+            }
+        }
         // This node's own proposal, not activated before the restart: the
         // acks are gone, so it never will be.
         mgr.drop_own_promise();
         mgr.publish(&mgr.machine.lock().unwrap());
         mgr
+    }
+
+    /// Why this node takes no step in its epochs any more.
+    pub fn fault(&self) -> Option<String> {
+        self.fault.lock().unwrap().clone()
+    }
+
+    fn faulted(&self) -> bool {
+        self.fault.lock().unwrap().is_some()
+    }
+
+    /// The outcome of writing an epoch row. After a storage error the row may
+    /// or may not survive a restart, so no later step may rest on it. (A
+    /// refusal, `Invalid`, wrote nothing.)
+    fn wrote<T>(
+        &self,
+        what: &str,
+        r: Result<T, constellation_meta::MetaError>,
+    ) -> Result<T, constellation_meta::MetaError> {
+        if let Err(error) = &r {
+            tracing::error!(%error, "cannot record {what}");
+            if !matches!(error, constellation_meta::MetaError::Invalid(_)) {
+                self.fault
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| format!("cannot record {what}: {error}"));
+            }
+        }
+        r
     }
 
     /// Set the flags the data path reads from the machine, under its lock.
@@ -204,11 +278,11 @@ impl EpochManager {
     /// then the machine. Returns whether it left; it stays when the row
     /// cannot be written.
     fn leave_epoch(&self, m: &mut EpochMachine, epoch_id: &str, end: EpochEnd) -> bool {
-        if !m.is_open() || m.current().is_none_or(|p| p.epoch_id != epoch_id) {
+        if self.faulted() || !m.is_open() || m.current().is_none_or(|p| p.epoch_id != epoch_id) {
             return false;
         }
-        if let Err(error) = self.meta.end_epoch(epoch_id, end) {
-            tracing::error!(epoch_id, %error, "cannot record the epoch's end; still in it");
+        let ended = self.meta.end_epoch(epoch_id, end);
+        if self.wrote("an epoch's end", ended).is_err() {
             return false;
         }
         m.close();
@@ -248,8 +322,9 @@ impl EpochManager {
     }
 
     /// Record the activation of the promised current epoch, then take it.
-    /// The carrier and the row come first: a node acts in an epoch only when
-    /// a restart brings it back into it (ADR-99). `false`: not taken.
+    /// The carrier and the row come first, in one transaction: a node acts in
+    /// an epoch only when a restart brings it back into it (ADR-99).
+    /// `false`: not taken.
     fn activate(
         &self,
         m: &mut EpochMachine,
@@ -257,24 +332,15 @@ impl EpochManager {
         carrier: Option<EpochCarrier>,
         stale_below: u64,
     ) -> bool {
-        let Some(p) = m.promised().filter(|p| p.epoch_id == epoch_id).cloned() else {
+        if self.faulted() || m.promised().is_none_or(|p| p.epoch_id != epoch_id) {
             return false;
-        };
-        let recorded = self
-            .meta
-            .kv_set(CARRIER_KEY, &encode_carrier(carrier, stale_below))
-            .and_then(|()| {
-                self.meta.persist_epoch(
-                    &p.epoch_id,
-                    &p.members,
-                    &p.base,
-                    p.promised_at,
-                    "active",
-                    carrier.map(|c| (c.node, c.epoch)),
-                )
-            });
-        if let Err(error) = recorded {
-            tracing::error!(epoch_id, %error, "cannot record the epoch's activation; not taken");
+        }
+        let recorded = self.meta.activate_epoch(
+            epoch_id,
+            carrier.map(|c| (c.node, c.epoch)),
+            (CARRIER_KEY, &encode_carrier(carrier, stale_below)),
+        );
+        if self.wrote("an epoch's activation", recorded).is_err() {
             return false;
         }
         // (Lock order: machine, then carrier, as `publish`.)
@@ -332,6 +398,7 @@ impl EpochManager {
             promise_until_ms: self.meta.promise_issued().unwrap_or(0),
             own_s3_outage: self.peers_reach_s3(),
             proposals: self.proposals.load(Ordering::Relaxed),
+            fault: self.fault(),
             unblock: unblock_hint(&waits_for, &self.roster()),
             waits_for,
             ..Default::default()
@@ -389,6 +456,15 @@ impl EpochManager {
     pub fn set_roster(&self, ids: Vec<u64>) {
         self.abandon_if_carrier_retired(&ids);
         *self.roster.lock().unwrap() = ids;
+    }
+
+    /// Remember the nodes whose record in the registry says retired.
+    pub fn note_retired(&self, scan: &constellation_store_s3::RegistryScan) {
+        let retired = scan.records.iter().filter_map(|(_, read)| match read {
+            constellation_store_s3::nodes::RecordRead::Info(n) if n.retired => Some(n.node_id),
+            _ => None,
+        });
+        self.retired.lock().unwrap().extend(retired);
     }
 
     pub fn roster(&self) -> Vec<u64> {
@@ -476,6 +552,9 @@ impl EpochManager {
         if proposer_of(&epoch_id) != Some(proposer) {
             return refuse("not its proposer's id");
         }
+        if self.faulted() {
+            return refuse("this node's record of its epochs failed");
+        }
         if member_reaches_s3 {
             return refuse("this member reaches S3: not a bucket outage");
         }
@@ -551,10 +630,7 @@ impl EpochManager {
                         p.promised_at,
                         replaced,
                     );
-                    if let Err(error) = &joined {
-                        tracing::warn!(epoch_id, %error, "epoch promise not recorded; declined");
-                    }
-                    joined.is_ok()
+                    self.wrote("an epoch's promise", joined).is_ok()
                 };
             if accepted {
                 *m = next;
@@ -602,6 +678,7 @@ impl EpochManager {
         // the promised epoch or the active one with its own carrier.
         let mut m = self.machine.lock().unwrap();
         let taken = match self.meta.epoch_fate(&a.epoch_id) {
+            _ if self.faulted() => false,
             Ok(EpochFate::Promised { barred, .. }) if barred && !member => false,
             Ok(EpochFate::Promised { open: true, .. }) => {
                 self.activate(&mut m, &a.epoch_id, a.carrier, a.stale_below)
@@ -609,7 +686,8 @@ impl EpochManager {
             Ok(EpochFate::Promised { open: false, .. }) => {
                 // Left unresolved: now this node knows what it carried.
                 let carrier = a.carrier.map(|c| (c.node, c.epoch));
-                let _ = self.meta.end_epoch(&a.epoch_id, EpochEnd::Over(carrier));
+                let ended = self.meta.end_epoch(&a.epoch_id, EpochEnd::Over(carrier));
+                let _ = self.wrote("what an epoch carried", ended);
                 false
             }
             _ => false,
@@ -626,21 +704,27 @@ impl EpochManager {
     }
 
     /// ADR-99: another member asks what became of `epoch_id`. `retired`:
-    /// its proposer has left the roster, so its activation may be the one
+    /// its proposer was retired or lost its store, so its activation may be the one
     /// nobody heard; this node then takes none from it any more, or its
     /// "not heard" would be worth nothing a moment later.
     pub fn handle_query(&self, epoch_id: &str, retired: bool) -> EpochVerdict {
         let m = self.machine.lock().unwrap();
+        if self.faulted() {
+            return EpochVerdict::Unknown;
+        }
         let mine = proposer_of(epoch_id) == Some(self.node_id);
         let fate = if retired && !mine {
-            self.meta.bar_epoch(epoch_id)
+            self.wrote("a barred epoch", self.meta.bar_epoch(epoch_id))
         } else {
             self.meta.epoch_fate(epoch_id)
         };
         match fate {
             Ok(EpochFate::Over { carrier }) => EpochVerdict::Over { carrier },
             Ok(EpochFate::Void) => EpochVerdict::Never,
-            Ok(EpochFate::Active) => match m.current().filter(|p| p.epoch_id == epoch_id) {
+            Ok(EpochFate::Active) => match m
+                .current()
+                .filter(|p| p.epoch_id == epoch_id && p.state != EpochState::Promised)
+            {
                 Some(p) => {
                     let (carrier, stale_below) = self.carrier();
                     EpochVerdict::Active {
@@ -660,6 +744,10 @@ impl EpochManager {
                 }
             }
             Ok(EpochFate::Promised { barred, .. }) => EpochVerdict::Unheard { barred },
+            // A proposer records its epoch before it asks anyone to join.
+            Ok(EpochFate::Unknown | EpochFate::Refused) if mine => EpochVerdict::Forgotten,
+            // Not "never": this node may have lost an earlier store too.
+            Ok(EpochFate::Refused) => EpochVerdict::Unheard { barred: true },
             Ok(EpochFate::Unknown) => EpochVerdict::Unknown,
             Err(error) => {
                 tracing::warn!(epoch_id, %error, "cannot tell what became of the epoch");
@@ -678,14 +766,52 @@ impl EpochManager {
     ///
     /// Otherwise it waits, and `status` says for whom.
     async fn resolve_promised(&self) {
-        let Some(q) = self.promise_query() else {
+        if let Some(q) = self.promise_query() {
+            self.settle_promise(&q, self.ask(&q).await);
+        }
+    }
+
+    /// ADR-99: go on asking about the epochs this node left without knowing
+    /// what became of them. Until it knows, they are evidence for every
+    /// tenure of a member, and a claim waits for all their members.
+    pub async fn resolve_left(&self) {
+        /// Questions under way at once.
+        const AT_ONCE: usize = 16;
+        if self.faulted() || !self.left.swap(false, Ordering::Relaxed) {
             return;
+        }
+        let mut rows = match self.meta.unresolved_epochs() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the epochs this node left");
+                self.left.store(true, Ordering::Relaxed);
+                return;
+            }
         };
+        if rows.is_empty() {
+            return;
+        }
+        self.left.store(true, Ordering::Relaxed);
+        let from = self.left_from.fetch_add(AT_ONCE, Ordering::Relaxed);
+        let len = rows.len();
+        rows.rotate_left(from % len);
+        let queries: Vec<_> = rows
+            .into_iter()
+            .take(AT_ONCE)
+            .filter_map(|(id, members)| self.query_for(id, &members))
+            .collect();
+        let answers = futures::future::join_all(queries.iter().map(|q| self.ask(q))).await;
+        for (q, answers) in queries.iter().zip(answers) {
+            self.settle_promise(q, answers);
+        }
+    }
+
+    async fn ask(&self, q: &PromiseQuery) -> Vec<(u64, Option<EpochVerdict>)> {
         let query = Payload::EpochQuery {
             epoch_id: q.epoch_id.clone(),
             retired: q.retired,
         };
-        let answers = futures::future::join_all(q.asked.iter().map(|n| async {
+        futures::future::join_all(q.asked.iter().map(|n| async {
             let answer = self
                 .peers
                 .request_to_node_timeout(*n, &query, PROPOSE_REQUEST_TIMEOUT)
@@ -697,8 +823,7 @@ impl EpochManager {
                 _ => (*n, None),
             }
         }))
-        .await;
-        self.settle_promise(&q, answers);
+        .await
     }
 
     /// The question about the epoch this node is promised to, if it has one
@@ -708,26 +833,29 @@ impl EpochManager {
             return None;
         }
         let p = self.machine.lock().unwrap().promised().cloned()?;
-        let proposer = proposer_of(&p.epoch_id).filter(|n| *n != self.node_id)?;
-        // An empty roster is an unread one: nobody is retired by it.
-        let roster = self.roster();
-        let given_up = self.given_up.lock().unwrap().clone();
-        let gone = |n: &u64| given_up.contains(n) || !(roster.is_empty() || roster.contains(n));
-        let retired = gone(&proposer);
-        if retired {
-            if let Err(error) = self.meta.bar_epoch(&p.epoch_id) {
-                tracing::warn!(epoch_id = p.epoch_id, %error, "cannot bar the epoch");
-                return None;
-            }
+        self.query_for(p.epoch_id, &p.members)
+    }
+
+    fn query_for(&self, epoch_id: String, members: &[u64]) -> Option<PromiseQuery> {
+        let proposer = proposer_of(&epoch_id).filter(|n| *n != self.node_id)?;
+        let mut gone = self.retired.lock().unwrap().clone();
+        gone.extend(self.given_up.lock().unwrap().iter());
+        if self.forgotten.lock().unwrap().contains(&epoch_id) {
+            // It has nothing more to say about this one.
+            gone.insert(proposer);
         }
-        let asked = p
-            .members
+        let retired = gone.contains(&proposer);
+        if retired {
+            let barred = self.meta.bar_epoch(&epoch_id);
+            self.wrote("a barred epoch", barred).ok()?;
+        }
+        let asked = members
             .iter()
             .copied()
-            .filter(|n| *n != self.node_id && !gone(n))
+            .filter(|n| *n != self.node_id && !gone.contains(n))
             .collect();
         Some(PromiseQuery {
-            epoch_id: p.epoch_id,
+            epoch_id,
             retired,
             asked,
         })
@@ -752,6 +880,14 @@ impl EpochManager {
 
     fn settle_promise(&self, q: &PromiseQuery, answers: Vec<(u64, Option<EpochVerdict>)>) {
         let id = q.epoch_id.as_str();
+        let proposer = proposer_of(id);
+        if answers
+            .iter()
+            .any(|(n, v)| Some(*n) == proposer && *v == Some(EpochVerdict::Forgotten))
+        {
+            // The next question goes out as for a retired proposer.
+            self.forgotten.lock().unwrap().insert(id.to_string());
+        }
         let end = match resolve_promise(id, q.retired, answers) {
             EpochResolved::Active(a) => {
                 self.take_activation(&a, true);
@@ -774,8 +910,22 @@ impl EpochManager {
         };
         let mut m = self.machine.lock().unwrap();
         // Still only promised: its activation may have come in meanwhile.
-        if m.promised().is_some_and(|p| p.epoch_id == id) && self.leave_epoch(&mut m, id, end) {
-            tracing::info!(epoch_id = id, ?end, "left a promised epoch: it is over");
+        let settled = if m.promised().is_some_and(|p| p.epoch_id == id) {
+            self.leave_epoch(&mut m, id, end)
+        } else if !self.faulted()
+            && matches!(
+                self.meta.epoch_fate(id),
+                Ok(EpochFate::Promised { open: false, .. })
+            )
+        {
+            let ended = self.meta.end_epoch(id, end);
+            self.wrote("what became of an epoch", ended).is_ok()
+        } else {
+            false
+        };
+        if settled {
+            self.forgotten.lock().unwrap().remove(id);
+            tracing::info!(epoch_id = id, ?end, "a promised epoch is over");
         }
     }
 
@@ -829,6 +979,9 @@ impl EpochManager {
     pub async fn maybe_propose(&self, base: BTreeMap<String, u64>) -> Result<bool> {
         if self.is_open() {
             return Ok(self.is_active());
+        }
+        if self.faulted() {
+            return Ok(false);
         }
         if self
             .propose_after
@@ -1004,13 +1157,17 @@ impl EpochManager {
         members: Vec<u64>,
         base: BTreeMap<String, u64>,
     ) -> Result<Option<Proposal>> {
-        // An id is used once, whatever the clock does.
+        if self.faulted() {
+            return Ok(None);
+        }
+        // Ids grow, whatever the clock does; `new_epoch_id` keeps one from
+        // coming back.
         let last = self
             .meta
             .last_epoch_stamp(self.node_id)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let stamp = now_ms().max(last + 1);
-        let epoch_id = format!("{}-{stamp}", self.node_id);
+        let epoch_id = new_epoch_id(self.node_id, stamp);
         let p = EpochPromise::new(epoch_id.clone(), members.clone(), base.clone(), now_ms());
         let last_closed = {
             let mut m = self.machine.lock().unwrap();
@@ -1037,7 +1194,8 @@ impl EpochManager {
                 *m = next;
             }
             self.publish(&m);
-            joined.map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.wrote("this node's own proposal", joined)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             last.and_then(|id| self.over_here(&id))
         };
         self.proposals.fetch_add(1, Ordering::Relaxed);
@@ -1084,6 +1242,9 @@ impl EpochManager {
     /// The epoch `epoch_id`, if it is over on this node's disk (ADR-98). A
     /// record that cannot be read is none.
     fn over_here(&self, epoch_id: &str) -> Option<EpochOver> {
+        if self.faulted() {
+            return None;
+        }
         let activated = match self.meta.epoch_fate(epoch_id) {
             Ok(EpochFate::Over { carrier }) => Some(carrier),
             Ok(EpochFate::Void) => None,
@@ -1126,7 +1287,11 @@ impl EpochManager {
     /// abort keeps its promise). `soon`: propose again after
     /// [`REACHES_S3_BACKOFF`] rather than [`PROPOSE_BACKOFF`].
     async fn withdraw_own_proposal(&self, epoch_id: &str, members: &[u64], soon: bool) {
-        self.abandon_own_proposal(epoch_id, soon);
+        if !self.abandon_own_proposal(epoch_id, soon) {
+            // A restart may bring this node back into it, activated.
+            tracing::warn!(epoch_id, "the proposal's end is not on disk: no abort sent");
+            return;
+        }
         let abort = Payload::EpochAbort {
             epoch_id: epoch_id.to_string(),
             proposer: self.node_id,
@@ -1144,8 +1309,9 @@ impl EpochManager {
     /// activates, and only once every member acked. Proposals then back off
     /// for [`PROPOSE_BACKOFF`], so a member that keeps declining is not
     /// asked (and does not probe S3) every round. A member that acked and
-    /// misses the abort asks (`resolve_promised`).
-    fn abandon_own_proposal(&self, epoch_id: &str, soon: bool) {
+    /// misses the abort asks (`resolve_promised`). Returns whether its end is
+    /// on disk, so that the members may hear of it.
+    fn abandon_own_proposal(&self, epoch_id: &str, soon: bool) -> bool {
         let mut m = self.machine.lock().unwrap();
         if m.collects(epoch_id) {
             // It is not activated from here on, whether or not its end can
@@ -1159,6 +1325,7 @@ impl EpochManager {
             PROPOSE_BACKOFF
         };
         *self.propose_after.lock().unwrap() = Some(std::time::Instant::now() + backoff);
+        self.over_here(epoch_id).is_some()
     }
 
     /// A proposer abandoned `epoch_id` (`Payload::EpochAbort`): drop this
@@ -1172,9 +1339,23 @@ impl EpochManager {
             return false;
         }
         let mut m = self.machine.lock().unwrap();
-        if m.promised().is_none_or(|p| p.epoch_id != epoch_id)
-            || !self.leave_epoch(&mut m, epoch_id, EpochEnd::Void)
-        {
+        if self.faulted() {
+            return false;
+        }
+        if m.promised().is_none_or(|p| p.epoch_id != epoch_id) {
+            // It came before its proposal, which is then refused; or this
+            // node left the epoch without knowing.
+            let ended = match self.meta.epoch_fate(epoch_id) {
+                Ok(EpochFate::Unknown | EpochFate::Refused) => self.meta.void_epoch(epoch_id),
+                Ok(EpochFate::Promised { open: false, .. }) => {
+                    self.meta.end_epoch(epoch_id, EpochEnd::Void)
+                }
+                _ => Ok(()),
+            };
+            let _ = self.wrote("an epoch's abort", ended);
+            return false;
+        }
+        if !self.leave_epoch(&mut m, epoch_id, EpochEnd::Void) {
             return false;
         }
         tracing::info!(
@@ -1254,25 +1435,27 @@ impl EpochManager {
     }
 
     /// The core closes `epoch_id` (`Action::EpochClose`): no other, which
-    /// may have replaced it since the core decided. A merely promised one
-    /// is left only with `unresolved`, the lease epoch of the holder outside
-    /// it, and stays evidence up to there ([`EpochEnd::Unresolved`]).
-    /// Returns whether it closed.
-    pub fn close(&self, epoch_id: &str, unresolved: Option<u64>) -> bool {
+    /// may have replaced it since the core decided, and only in the state it
+    /// decided for: `unresolved` for a merely promised one, which stays
+    /// evidence ([`EpochEnd::Unresolved`]). Returns whether it closed.
+    pub fn close(&self, epoch_id: &str, unresolved: bool) -> bool {
         let mut m = self.machine.lock().unwrap();
-        let end = match (m.promised().is_some(), unresolved) {
+        if !m.is_open() || m.promised().is_some() != unresolved {
+            return false;
+        }
+        let end = match (unresolved, proposer_of(epoch_id) == Some(self.node_id)) {
             (false, _) => EpochEnd::Closed,
-            (true, Some(below)) => EpochEnd::Unresolved(below),
-            (true, None) => return false,
+            // Nobody else activates it, and this node does not from here on.
+            (true, true) => EpochEnd::Void,
+            (true, false) => EpochEnd::Unresolved,
         };
-        if !m.is_open() || m.current().is_none_or(|p| p.epoch_id != epoch_id) {
-            return false;
-        }
-        self.flushing.store(true, Ordering::Relaxed);
         if !self.leave_epoch(&mut m, epoch_id, end) {
-            self.flushing.store(false, Ordering::Relaxed);
             return false;
         }
+        // (An epoch this node was only promised to has no journal here.)
+        self.flushing.fetch_or(!unresolved, Ordering::Relaxed);
+        self.left
+            .fetch_or(end == EpochEnd::Unresolved, Ordering::Relaxed);
         tracing::info!(epoch_id, ?end, "continuation epoch closed");
         true
     }
@@ -1315,6 +1498,9 @@ pub async fn poll_registry(
     store: Arc<dyn object_store::ObjectStore>,
 ) -> Option<constellation_store_s3::RegistryScan> {
     let scan = constellation_store_s3::registry_scan(store.as_ref()).await;
+    if let Ok(scan) = &scan {
+        epochs.note_retired(scan);
+    }
     apply_roster(
         epochs,
         match &scan {
@@ -1325,6 +1511,7 @@ pub async fn poll_registry(
         },
         scan.is_err(),
     );
+    epochs.resolve_left().await;
     scan.ok()
 }
 
@@ -1867,8 +2054,8 @@ mod tests {
         for id in ["1-1", "1-2"] {
             assert!(accepted(&propose(&mgr, id, 1, None)));
             mgr.handle_activate(activation(id, Some(1)));
-            assert!(!mgr.close("1-0", None), "another epoch");
-            assert!(mgr.close(id, None));
+            assert!(!mgr.close("1-0", false), "another epoch");
+            assert!(mgr.close(id, false));
         }
         assert!(accepted(&propose(&mgr, "2-9", 2, None)));
         let again = EpochManager::new(1, meta, constellation_net::Peers::disabled());
@@ -2017,12 +2204,12 @@ mod tests {
             };
             join(&two, "1-1");
             join(&one, "1-1");
-            assert!(one.close("1-1", None));
+            assert!(one.close("1-1", false));
             if restarted {
                 *one.machine.lock().unwrap() = EpochMachine::new();
             } else {
                 join(&one, "1-2");
-                assert!(one.close("1-2", None));
+                assert!(one.close("1-2", false));
             }
             assert!(one.maybe_propose(BTreeMap::new()).await.unwrap());
             assert!(one.is_active() && two.is_active());
@@ -2197,7 +2384,7 @@ mod tests {
                 carrier: carried(3),
                 stale_below: 1,
             });
-            assert!(mgr.close("3-1", None));
+            assert!(mgr.close("3-1", false));
             let ack =
                 mgr.handle_propose_checked("1-5".into(), vec![1, 2, 3], vec![], 1, 0, false, None);
             assert!(accepted(&ack), "{ack:?}");
@@ -2272,7 +2459,7 @@ mod tests {
         let two = EpochManager::new(2, meta.clone(), constellation_net::Peers::disabled());
         two.set_roster(vec![1, 2, 3]);
         ask(&two, &[(1, None), (3, Some(&three))]);
-        assert!(!two.close("1-1", None), "the core has no say");
+        assert!(!two.close("1-1", false), "the core has no say");
         assert!(two.is_open() && !two.is_active() && !may_promise(&meta));
         let status = two.status();
         assert_eq!(status.waits_for, [1]);
@@ -2335,7 +2522,11 @@ mod tests {
             if heard {
                 three.handle_activate(activation("1-1", Some(3)));
             }
+            // Missing from the roster is not retired: it may be newer.
             two.set_roster(vec![2, 3]);
+            ask(&two, &[(3, None)]);
+            assert_eq!(two.status().waits_for, [1]);
+            two.retired.lock().unwrap().insert(1);
             ask(&two, &[(3, None)]);
             assert!(two.is_open());
             assert_eq!(two.status().waits_for, [3]);
@@ -2377,18 +2568,203 @@ mod tests {
     }
 
     /// The core leaves a promised epoch for a holder outside it only: it
-    /// stays evidence, and an activation heard later settles it.
+    /// stays evidence for every tenure, as a member that acked after this
+    /// node may have brought a later one, and an activation heard later
+    /// settles it. What was decided for a promised epoch does not close an
+    /// active one, nor the reverse; this node's own it knows to be void.
     #[test]
     fn an_epoch_left_for_an_outside_holder_stays_evidence() {
         let (two, meta) = manager(2, 0);
         assert!(accepted(&propose(&two, "1-1", 1, None)));
-        assert!(two.close("1-1", Some(4)));
+        assert!(two.close("1-1", true));
         assert!(!two.is_open() && may_promise(&meta));
         let evidence = |n, e| !meta.epochs_possibly_carrying(n, e).unwrap().is_empty();
-        assert!(evidence(1, 4) && evidence(3, 1) && !evidence(1, 5));
+        assert!(evidence(1, 4) && evidence(3, 1) && evidence(1, 5));
+        assert!(!two.is_flushing(), "it has no journal of it");
         two.handle_activate(activation("1-1", Some(1)));
         assert!(!two.is_open(), "it left");
         assert!(evidence(1, 1) && !evidence(1, 4) && !evidence(3, 1));
+
+        let (two, _) = manager(2, 0);
+        assert!(accepted(&propose(&two, "1-1", 1, None)));
+        assert!(!two.close("1-1", false));
+        two.handle_activate(activation("1-1", Some(1)));
+        assert!(!two.close("1-1", true), "decided before the activation");
+        assert!(two.is_active() && two.close("1-1", false) && two.is_flushing());
+
+        let (one, meta) = manager(1, 0);
+        let p = one.begin_proposal(vec![1, 2, 3], BTreeMap::new());
+        let id = p.unwrap().expect("proposed").epoch_id;
+        assert!(one.close(&id, true));
+        assert_eq!(meta.epoch_fate(&id).unwrap(), EpochFate::Void);
+    }
+
+    /// An epoch left unresolved is asked about until its members say what it
+    /// was, also after a restart; so is one an older build closed. Nobody
+    /// has to be promised for that.
+    #[test]
+    fn a_left_epoch_is_asked_about_until_it_is_settled() {
+        let ask_left = |m: &EpochManager, meta: &Meta, to: &EpochManager| {
+            for (id, members) in meta.unresolved_epochs().unwrap() {
+                let q = m.query_for(id, &members).expect("another's epoch");
+                let asked = q.asked.iter();
+                let answers = asked
+                    .map(|n| {
+                        (
+                            *n,
+                            (*n == 1).then(|| to.handle_query(&q.epoch_id, q.retired)),
+                        )
+                    })
+                    .collect();
+                m.settle_promise(&q, answers);
+            }
+        };
+        let (two, meta) = manager(2, 0);
+        assert!(accepted(&propose(&two, "1-1", 1, None)));
+        assert!(two.close("1-1", true));
+        let two = EpochManager::new(2, meta.clone(), constellation_net::Peers::disabled());
+        assert!(two.left.load(Ordering::Relaxed) && !two.is_open());
+        let (one, one_meta) = manager(1, 0);
+        for state in ["active", "closed"] {
+            // (Active: node 1 is in it, and node 2 stays out.)
+            if state == "active" {
+                let carrier = Some((1, 7));
+                let all = [1, 2, 3];
+                one_meta
+                    .persist_epoch("1-1", &all, &BTreeMap::new(), 0, state, carrier)
+                    .unwrap();
+                ask_left(&two, &meta, &one);
+                assert!(!meta.unresolved_epochs().unwrap().is_empty(), "not loaded");
+            } else {
+                one_meta.end_epoch("1-1", EpochEnd::Closed).unwrap();
+                ask_left(&two, &meta, &one);
+            }
+        }
+        assert!(meta.unresolved_epochs().unwrap().is_empty() && !two.is_open());
+        let carries = |e| !meta.epochs_possibly_carrying(1, e).unwrap().is_empty();
+        assert!(carries(7) && !carries(8));
+    }
+
+    /// Node 1 lost its store and says so. Node 2, promised to an epoch of
+    /// it, treats it as retired for that epoch: node 3's word decides.
+    #[test]
+    fn a_proposer_that_lost_its_store_is_not_waited_for() {
+        for heard in [true, false] {
+            let (one, _) = manager(1, 0);
+            assert_eq!(one.handle_query("1-1", false), EpochVerdict::Forgotten);
+            let (two, _) = manager(2, 0);
+            let (three, _) = manager(3, 0);
+            for m in [&two, &three] {
+                assert!(accepted(&propose(m, "1-1", 1, None)));
+            }
+            ask(&two, &[(1, Some(&one)), (3, None)]);
+            if heard {
+                three.handle_activate(activation("1-1", Some(3)));
+            }
+            ask(&two, &[(1, Some(&one)), (3, None)]);
+            assert_eq!(two.status().waits_for, [3], "it may be in it");
+            ask(&two, &[(1, Some(&one)), (3, Some(&three))]);
+            assert_eq!((two.is_open(), two.is_active()), (heard, heard));
+        }
+        // A member without a record of it says nothing about it for sure.
+        let (three, _) = manager(3, 0);
+        let barred = EpochVerdict::Unheard { barred: true };
+        assert_eq!(three.handle_query("1-1", true), barred);
+        assert_eq!(three.handle_query("1-1", true), barred);
+    }
+
+    /// A registry read names the retired nodes, and only those are gone.
+    #[tokio::test]
+    async fn only_a_retirement_record_retires_a_node() {
+        use constellation_store_s3::nodes::{claim_node_id, leave_node};
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(claim_node_id(store.clone()).await.unwrap());
+        }
+        leave_node(store.clone(), ids[2]).await.unwrap();
+        let (m, _) = manager(ids[0], 0);
+        poll_registry(&m, store).await.expect("read");
+        assert_eq!(m.roster(), ids[..2]);
+        assert_eq!(*m.retired.lock().unwrap(), BTreeSet::from([ids[2]]));
+    }
+
+    /// The store fails between the commit and the sync: the row may be there
+    /// after a restart, and may not. Nothing rests on it: the step is not
+    /// taken, no member hears of an end that may not hold, no question is
+    /// answered, `status` says so, and a restart sorts it out.
+    #[test]
+    fn a_failed_sync_stops_every_later_step() {
+        use constellation_meta::store::fail_next_epoch_sync_on_this_thread_for_tests as fail;
+        let all = || vec![1, 2, 3];
+        let (one, meta) = manager(1, 0);
+        let p = one.begin_proposal(all(), BTreeMap::new()).unwrap().unwrap();
+        let (two, two_meta) = manager(2, 0);
+        assert!(accepted(&propose(&two, &p.epoch_id, 1, None)));
+        fail();
+        assert!(one.finish_proposal(&p, &[(1, None, 0)]).is_none());
+        assert!(!one.is_active());
+        assert!(!one.abandon_own_proposal(&p.epoch_id, false), "no abort");
+        assert!(one.fault().is_some() && one.status().fault == one.fault());
+        ask(&two, &[(1, Some(&one)), (3, None)]);
+        assert!(two.is_open(), "node 1 may be active in it after a restart");
+        assert!(!accepted(&propose(&one, "2-1", 2, None)));
+        let one = EpochManager::new(1, meta, constellation_net::Peers::disabled());
+        assert!(one.is_active() && one.fault().is_none());
+        ask(&two, &[(1, Some(&one)), (3, None)]);
+        assert!(two.is_active());
+
+        // A member: it takes the activation again after a restart only.
+        fail();
+        assert!(!two.close("no", false) && two.close(&p.epoch_id, false) == two.fault().is_none());
+        assert!(
+            two.is_active() && two.fault().is_some(),
+            "its end is not on disk"
+        );
+        let two = EpochManager::new(2, two_meta, constellation_net::Peers::disabled());
+        assert!(!two.is_open() && two.fault().is_none());
+    }
+
+    /// What the store says of the open epoch does not decode, or its two
+    /// records of the carrier disagree: the node does not start with it. It
+    /// used to start in no epoch, free to promise, or in one that "carried
+    /// nothing", and told the other members so.
+    #[test]
+    fn a_start_on_a_broken_epoch_record_is_a_store_fault() {
+        let start = |broken: &dyn Fn(&Meta)| {
+            let (two, meta) = manager(2, 0);
+            assert!(accepted(&propose(&two, "1-1", 1, None)));
+            two.handle_activate(activation("1-1", Some(1)));
+            broken(&meta);
+            meta.panic_on_store_fault_for_tests();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                EpochManager::new(2, meta, constellation_net::Peers::disabled()).is_active()
+            }))
+            .map_err(|why| *why.downcast::<String>().expect("a message"))
+        };
+        let key = |v: &'static str| move |m: &Meta| m.kv_set(CARRIER_KEY, v).unwrap();
+        assert_eq!(start(&|_| {}), Ok(true));
+        assert_eq!(start(&key("1:1:9:0")), Ok(true), "the same tenure");
+        for (what, r) in [
+            (
+                "a row",
+                start(&|m| m.put_raw_epoch_row_for_tests("1-0", b"\x03")),
+            ),
+            ("the key", start(&key("garbage"))),
+            ("another tenure", start(&key("1:2:5:1"))),
+            ("no carrier", start(&key("-:-:-:1"))),
+            ("no key", start(&key(""))),
+        ] {
+            let why = r.expect_err(what);
+            assert!(why.contains("store fault"), "{what}: {why}");
+        }
+        // A promised epoch has no carrier yet: the key is the last one's.
+        let (two, meta) = manager(2, 0);
+        meta.kv_set(CARRIER_KEY, "3:9:5:1").unwrap();
+        assert!(accepted(&propose(&two, "1-1", 1, None)));
+        let two = EpochManager::new(2, meta, constellation_net::Peers::disabled());
+        assert!(two.is_open() && !two.is_active());
     }
 
     /// A step that cannot be recorded is not taken: no ack without its row,
@@ -2406,25 +2782,33 @@ mod tests {
         meta.end_epoch(&p.epoch_id, EpochEnd::Void).unwrap();
         assert!(one.finish_proposal(&p, &[(1, None, 0)]).is_none());
         assert!(!one.is_active() && !one.writes_ok());
+        assert!(one.fault().is_none(), "a refusal writes nothing");
         one.abandon_own_proposal(&p.epoch_id, false);
         assert!(!one.is_open());
     }
 
-    /// An epoch id is used once, also when the clock steps back; an abort
-    /// counts only from the epoch's proposer.
+    /// An epoch id is used once, also when the clock steps back or the store
+    /// is lost; an abort counts only from the epoch's proposer, and also when
+    /// it comes in before the proposal.
     #[test]
     fn epoch_ids_are_not_reused_and_aborts_are_checked() {
         let (one, meta) = manager(1, 0);
         let late = now_ms() + 3_600_000;
         meta.bar_epoch(&format!("1-{late}")).unwrap();
         let p = one.begin_proposal(vec![1, 2, 3], BTreeMap::new());
-        assert_eq!(p.unwrap().unwrap().epoch_id, format!("1-{}", late + 1));
+        let id = p.unwrap().unwrap().epoch_id;
+        assert!(id.starts_with(&format!("1-{}-", late + 1)), "{id}");
+        assert_eq!(proposer_of(&id), Some(1));
+        assert_ne!(new_epoch_id(1, late), new_epoch_id(1, late));
         let (two, _) = manager(2, 0);
         assert!(!accepted(&propose(&two, "1-1", 3, None)), "not node 3's id");
         assert!(accepted(&propose(&two, "1-1", 1, None)));
         assert!(!two.handle_abort("1-1", 3));
         assert!(two.is_open());
         assert!(two.handle_abort("1-1", 1));
+        assert!(!two.handle_abort("1-2", 1), "nothing to drop");
+        assert!(!accepted(&propose(&two, "1-2", 1, None)), "aborted");
+        assert!(accepted(&propose(&two, "1-3", 1, None)));
     }
 
     enum Msg {
@@ -2438,7 +2822,8 @@ mod tests {
 
     /// Three real managers over a network that delays, reorders, repeats and
     /// drops their messages, with restarts anywhere, and in some runs a node
-    /// retired while its messages are still under way.
+    /// retired while its messages are still under way, one that loses its
+    /// store, or syncs that fail.
     struct Net {
         rng: u64,
         nodes: Vec<(EpochManager, Arc<Meta>)>,
@@ -2446,6 +2831,9 @@ mod tests {
         queries: Vec<Option<(PromiseQuery, BTreeMap<u64, EpochVerdict>)>>,
         bag: Vec<(u64, u64, Msg)>,
         retired: Option<u64>,
+        /// It lost its store, and with it what it promised.
+        lost: Option<u64>,
+        syncs_fail: bool,
     }
 
     impl Net {
@@ -2466,6 +2854,7 @@ mod tests {
         fn boot(n: u64, meta: Arc<Meta>, retired: Option<u64>) -> EpochManager {
             let m = EpochManager::new(n, meta, constellation_net::Peers::disabled());
             m.set_roster((1..=3).filter(|r| Some(*r) != retired).collect());
+            m.retired.lock().unwrap().extend(retired);
             let held = (n == 1).then(|| {
                 serde_json::from_value(serde_json::json!({
                     "v": 1, "partition": "root", "holder": 1, "epoch": 1,
@@ -2493,6 +2882,8 @@ mod tests {
                 queries: vec![None, None, None],
                 bag: Vec::new(),
                 retired: None,
+                lost: None,
+                syncs_fail: false,
             }
         }
 
@@ -2506,7 +2897,9 @@ mod tests {
 
         fn withdraw(&mut self, n: u64) {
             if let Some((p, _)) = self.proposals[n as usize - 1].take() {
-                self.at(n).abandon_own_proposal(&p.epoch_id, false);
+                if !self.at(n).abandon_own_proposal(&p.epoch_id, false) {
+                    return;
+                }
                 for o in Self::others(n) {
                     self.send(n, o, Msg::Abort(p.epoch_id.clone()));
                 }
@@ -2518,7 +2911,7 @@ mod tests {
                 return;
             }
             let all = vec![1, 2, 3];
-            let Some(p) = self.at(n).begin_proposal(all, BTreeMap::new()).unwrap() else {
+            let Ok(Some(p)) = self.at(n).begin_proposal(all, BTreeMap::new()) else {
                 return;
             };
             for o in Self::others(n) {
@@ -2644,7 +3037,8 @@ mod tests {
             let (true, Some(id)) = (one.active || self.at(1).is_frozen(), one.epoch_id) else {
                 return;
             };
-            for n in Self::others(1).filter(|n| Some(*n) != self.retired) {
+            let gone = [self.retired, self.lost];
+            for n in Self::others(1).filter(|n| !gone.contains(&Some(*n))) {
                 let there = self.at(n).status().epoch_id;
                 assert_eq!(there.as_deref(), Some(id.as_str()), "{what}: node {n} left");
             }
@@ -2653,6 +3047,9 @@ mod tests {
         fn step(&mut self, faults: bool) {
             let live: Vec<u64> = (1..=3).filter(|n| Some(*n) != self.retired).collect();
             let n = live[self.draw(live.len() as u64) as usize];
+            if faults && self.syncs_fail && self.draw(50) == 0 {
+                constellation_meta::store::fail_next_epoch_sync_on_this_thread_for_tests();
+            }
             match self.draw(100) {
                 0..=59 if !self.bag.is_empty() => {
                     let i = self.draw(self.bag.len() as u64) as usize;
@@ -2673,7 +3070,8 @@ mod tests {
                 // once the lease has moved.
                 96 | 97 if self.at(1).is_active() => {
                     let id = self.at(1).status().epoch_id.expect("active");
-                    assert!(self.at(1).close(&id, None));
+                    let closed = self.at(1).close(&id, false);
+                    assert!(closed || self.at(1).fault().is_some());
                 }
                 _ => {}
             }
@@ -2690,12 +3088,20 @@ mod tests {
         for seed in 0..400 {
             let mut net = Net::new(seed);
             let retire = (seed % 4 == 0).then(|| 2 + net.draw(2));
+            net.syncs_fail = seed % 4 == 2;
             for step in 0..400 {
+                if step == 200 && seed % 4 == 1 {
+                    let n = 2 + net.draw(2);
+                    net.lost = Some(n);
+                    net.nodes[n as usize - 1].1 = Arc::new(Meta::open_in_memory().unwrap());
+                    net.restart(n);
+                }
                 if step == 200 && retire.is_some() {
                     net.retired = retire;
                     for n in (1..=3).filter(|n| Some(*n) != retire) {
                         let roster = (1..=3).filter(|r| Some(*r) != retire).collect();
                         net.at(n).set_roster(roster);
+                        net.at(n).retired.lock().unwrap().extend(retire);
                     }
                 }
                 let before = net.at(1).is_active();
@@ -2708,6 +3114,11 @@ mod tests {
                 net.withdraw(n);
             }
             for round in 0..200 {
+                for n in 1..=3 {
+                    if net.at(n).fault().is_some() {
+                        net.restart(n);
+                    }
+                }
                 while let Some((from, to, msg)) = net.bag.pop() {
                     if Some(to) != net.retired {
                         net.deliver(from, to, &msg);

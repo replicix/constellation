@@ -198,9 +198,9 @@ pub(crate) struct PromiseState {
     pub carried: Option<Carrier>,
     /// The id of the epoch last reported.
     pub(crate) epoch_id: Option<String>,
-    /// ADR-99: the promised epoch this round leaves, and the lease epoch of
-    /// the holder outside it that lets it.
-    pub(crate) epoch_left: Option<(Option<String>, Epoch)>,
+    /// ADR-99: the promised epoch this round leaves, as the lease is held
+    /// outside it.
+    pub(crate) epoch_left: Option<String>,
     /// The members of the epoch last reported (`Control::Epoch`).
     pub epoch_members: Vec<NodeId>,
     /// Admin `leave --node-id` retired this node.

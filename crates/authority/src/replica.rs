@@ -1205,6 +1205,10 @@ pub trait Replica {
         lease_epoch: Epoch,
     ) -> Result<Vec<Vec<NodeId>>, MetaError>;
 
+    /// ADR-99: this node's disk says that it is in the epoch `epoch_id` and
+    /// heard its activation. An error counts as no.
+    fn in_active_epoch(&self, epoch_id: &str) -> bool;
+
     // ---- plan 30 §M10: heartbeat promises ----
 
     /// Persist a promise before its PUT (`Meta::promise_issue`): the node
@@ -2969,6 +2973,13 @@ impl Replica for Meta {
         lease_epoch: Epoch,
     ) -> Result<Vec<Vec<NodeId>>, MetaError> {
         Meta::epochs_possibly_carrying(self, holder, lease_epoch)
+    }
+
+    fn in_active_epoch(&self, epoch_id: &str) -> bool {
+        matches!(
+            Meta::epoch_fate(self, epoch_id),
+            Ok(constellation_meta::store::EpochFate::Active)
+        )
     }
 
     fn epoch_owes_move(&self) -> Option<(Epoch, i64)> {

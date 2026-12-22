@@ -73686,13 +73686,23 @@ or no quiescence):
 `a_member_out_of_its_epoch_loses_no_answered_op` pins four seeds of each with
 three nodes that lost an answered op outright.
 
+After the review of the series, also: rows of earlier builds are read; a node
+that cannot read or write its epoch rows stops (`status.epoch.fault`); a
+decision for a promised epoch does not close an active one; a row's
+acknowledgement looks the epoch up on disk by its id; only a retirement record
+retires a proposer; a proposer that lost its store says so, and ids have a
+random part; an epoch left unresolved is evidence for every tenure and is
+asked about until it is settled; the core hears of an epoch that replaces an
+active one before it hears that it is active.
+
 The simulator cannot run `EpochManager` (the engine depends on the authority
 crate). It shares the machine, the decision `resolve_promise` and the epoch
 rows with it; a member that is paused when an epoch forms is now promised in
 every label, and asks. The manager itself runs in
 `no_member_is_out_of_an_epoch_its_holder_is_in`: three of them, 400 seeds,
-over messages that are late, repeated, reordered and dropped, with restarts
-and a proposer retired while its messages are still under way.
+over messages that are late, repeated, reordered and dropped, with restarts,
+a proposer retired while its messages are still under way, a node that loses
+its store, and syncs that fail.
 
 Open:
 

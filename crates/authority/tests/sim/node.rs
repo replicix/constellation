@@ -159,7 +159,10 @@ impl SimEpoch {
             flushing: self.flushing,
             base: self.base,
             members: self.members.clone(),
-            carrier: self.carrier,
+            // (While promised, it is the previous epoch's.)
+            carrier: self
+                .carrier
+                .filter(|_| !self.open || self.active || self.frozen),
             stale_below: self.stale_below,
         }
     }
@@ -5482,17 +5485,22 @@ impl Driver {
                             unresolved,
                         } = &action
                         {
-                            if !e.open || *epoch_id != e.id {
+                            let promised = e.open && !e.active && !e.frozen;
+                            if !e.open || *epoch_id != e.id || *unresolved != promised {
                                 continue;
                             }
                             if let Some(id) = epoch_id {
-                                let end = unresolved.map_or(EpochEnd::Closed, EpochEnd::Unresolved);
+                                let end = if *unresolved {
+                                    EpochEnd::Unresolved
+                                } else {
+                                    EpochEnd::Closed
+                                };
                                 self.meta.end_epoch(id, end).expect("epoch row");
                             }
                             e.open = false;
                             e.active = false;
                             e.frozen = false;
-                            e.flushing = true;
+                            e.flushing |= !unresolved;
                         } else {
                             e.flushing = false;
                         }

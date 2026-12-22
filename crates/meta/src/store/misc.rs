@@ -751,7 +751,19 @@ impl Meta {
 const PROMISE_ISSUED: &str = "epoch_promise_issued_ms";
 const PROMISE_JOINING: &str = "epoch_promise_joining";
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static FAIL_EPOCH_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: the next sync of an epoch row on this thread fails, after the
+/// row was committed.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fail_next_epoch_sync_on_this_thread_for_tests() {
+    FAIL_EPOCH_SYNC.with(|f| f.set(true));
+}
+
+#[derive(serde::Serialize)]
 struct EpochRowEnc {
     members: Vec<u64>,
     base: std::collections::BTreeMap<String, u64>,
@@ -764,10 +776,6 @@ struct EpochRowEnc {
     /// ADR-99: this node knows of the activation, so `carrier` is the whole
     /// truth. Never taken back.
     heard: bool,
-    /// ADR-99: this node left the epoch without knowing whether it was
-    /// activated ([`EpochEnd::Unresolved`]): the latest lease epoch it can
-    /// have carried.
-    below: Option<u64>,
     /// ADR-99: this node takes no activation of it from its proposer any
     /// more ([`Meta::bar_epoch`]).
     barred: bool,
@@ -784,8 +792,9 @@ pub enum EpochEnd {
     /// It was never activated and never will be.
     Void,
     /// This node leaves it without knowing either. It stays evidence for
-    /// every tenure up to this lease epoch.
-    Unresolved(u64),
+    /// every tenure of a member until it is resolved
+    /// ([`Meta::unresolved_epochs`]).
+    Unresolved,
 }
 
 /// What this node's row says of an epoch ([`Meta::epoch_fate`]).
@@ -802,20 +811,58 @@ pub enum EpochFate {
     Over { carrier: Option<(u64, u64)> },
     /// Never activated.
     Void,
+    /// No ack of it on record when it was barred ([`Meta::bar_epoch`]), and
+    /// it gets none any more.
+    Refused,
 }
 
 const EPOCH_CLOSED: &str = "closed";
 const EPOCH_VOID: &str = "void";
+const EPOCH_REFUSED: &str = "refused";
+
+/// The row as builds before ADR-99 wrote it, which is how it still begins:
+/// `(members, base, promised_at, state, carrier)`.
+type EpochRowHead = (
+    Vec<u64>,
+    std::collections::BTreeMap<String, u64>,
+    i64,
+    String,
+    Option<(u64, u64)>,
+);
 
 impl EpochRowEnc {
+    /// A row that ends after its head is one of a build before ADR-99. It
+    /// says that the epoch was activated by its state or its carrier. Closed
+    /// without a carrier it may also be one whose activation this node never
+    /// heard, so it counts as unresolved.
+    fn decode(bytes: &[u8]) -> Result<Self, MetaError> {
+        let (head, tail) = postcard::take_from_bytes::<EpochRowHead>(bytes)?;
+        let (members, base, promised_at, state, carrier) = head;
+        let (heard, barred) = if tail.is_empty() {
+            let heard = carrier.is_some() || state == "active" || state == "frozen";
+            (heard, false)
+        } else {
+            postcard::from_bytes(tail)?
+        };
+        Ok(Self {
+            members,
+            base,
+            promised_at,
+            state,
+            carrier,
+            heard,
+            barred,
+        })
+    }
+
     fn ended(&self) -> bool {
-        self.state == EPOCH_CLOSED || self.state == EPOCH_VOID
+        [EPOCH_CLOSED, EPOCH_VOID, EPOCH_REFUSED].contains(&self.state.as_str())
     }
 
     fn end(&mut self, end: EpochEnd) {
         self.state = EPOCH_CLOSED.into();
         match end {
-            EpochEnd::Closed => {}
+            EpochEnd::Closed | EpochEnd::Unresolved => {}
             EpochEnd::Over(carrier) => {
                 self.heard = true;
                 self.carrier = carrier;
@@ -823,7 +870,6 @@ impl EpochRowEnc {
             EpochEnd::Void if !self.heard => self.state = EPOCH_VOID.into(),
             // An activation that was heard is not unheard.
             EpochEnd::Void => {}
-            EpochEnd::Unresolved(below) => self.below = Some(below),
         }
     }
 }
@@ -832,7 +878,7 @@ impl Meta {
     fn epoch_row(&self, epoch_id: &str) -> Result<Option<EpochRowEnc>, MetaError> {
         self.epochs
             .get(epoch_id.as_bytes())?
-            .map(|v| Ok(postcard::from_bytes(&v)?))
+            .map(|v| EpochRowEnc::decode(&v))
             .transpose()
     }
 
@@ -864,7 +910,6 @@ impl Meta {
                 || state == "active"
                 || state == "frozen"
                 || old.is_some_and(|r| r.heard),
-            below: None,
             barred: old_barred,
         };
         let bytes = postcard::to_allocvec(&row)?;
@@ -881,7 +926,65 @@ impl Meta {
             return Ok(());
         }
         self.epochs.insert(epoch_id.as_bytes(), bytes)?;
+        self.sync_epoch_row()
+    }
+
+    /// Record the activation of the promised epoch `epoch_id` with the lease
+    /// tenure it carries, and `note` (a key of the local table, its value)
+    /// with it, in one synced transaction (ADR-99). An epoch that ended
+    /// here, or that this node never promised, is refused.
+    pub fn activate_epoch(
+        &self,
+        epoch_id: &str,
+        carrier: Option<(u64, u64)>,
+        note: (&str, &str),
+    ) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let row = tx.get(&self.epochs, epoch_id.as_bytes())?;
+        let mut row = match row.map(|v| EpochRowEnc::decode(&v)).transpose()? {
+            Some(row) if !row.ended() => row,
+            _ => {
+                return Err(MetaError::Invalid(format!(
+                    "epoch {epoch_id} is not promised here"
+                )))
+            }
+        };
+        row.state = "active".into();
+        row.heard = true;
+        row.carrier = carrier;
+        tx.insert(
+            &self.epochs,
+            epoch_id.as_bytes().to_vec(),
+            postcard::to_allocvec(&row)?,
+        );
+        kv_set_tx(&mut tx, &self.local, note.0, note.1);
+        tx.commit()?;
+        self.sync_epoch_row()
+    }
+
+    /// The sync behind an epoch row that was just committed. After a failed
+    /// one the row may or may not outlive this process.
+    fn sync_epoch_row(&self) -> Result<(), MetaError> {
+        #[cfg(any(test, feature = "test-util"))]
+        if FAIL_EPOCH_SYNC.with(|f| f.replace(false)) {
+            return Err(MetaError::Fjall(fjall::Error::Poisoned));
+        }
         self.sync()
+    }
+
+    /// The epochs this node left without knowing what became of them, with
+    /// their members (ADR-99): it goes on asking.
+    pub fn unresolved_epochs(&self) -> Result<Vec<(String, Vec<u64>)>, MetaError> {
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        for guard in r.iter(&self.epochs) {
+            let (k, v) = guard.into_inner()?;
+            let row = EpochRowEnc::decode(&v)?;
+            if row.state == EPOCH_CLOSED && !row.heard {
+                out.push((String::from_utf8_lossy(&k).into_owned(), row.members));
+            }
+        }
+        Ok(out)
     }
 
     /// Promise `epoch_id`, and end `replaced`, the epoch this node leaves
@@ -898,7 +1001,7 @@ impl Meta {
     ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         if let Some(v) = tx.get(&self.epochs, epoch_id.as_bytes())? {
-            let row: EpochRowEnc = postcard::from_bytes(&v)?;
+            let row = EpochRowEnc::decode(&v)?;
             if row.ended() || row.members != members {
                 return Err(MetaError::Invalid(format!(
                     "epoch {epoch_id} is on record as another promise, or as ended"
@@ -912,7 +1015,6 @@ impl Meta {
                 state: "promised".into(),
                 carrier: None,
                 heard: false,
-                below: None,
                 barred: false,
             };
             tx.insert(
@@ -923,7 +1025,7 @@ impl Meta {
         }
         if let Some((id, end)) = replaced {
             if let Some(v) = tx.get(&self.epochs, id.as_bytes())? {
-                let mut row: EpochRowEnc = postcard::from_bytes(&v)?;
+                let mut row = EpochRowEnc::decode(&v)?;
                 row.end(end);
                 tx.insert(
                     &self.epochs,
@@ -933,7 +1035,7 @@ impl Meta {
             }
         }
         tx.commit()?;
-        self.sync()
+        self.sync_epoch_row()
     }
 
     /// ADR-51 (membership evidence): the member sets of the persisted epoch
@@ -952,10 +1054,8 @@ impl Meta {
         let mut out = Vec::new();
         for guard in r.iter(&self.epochs) {
             let (_, v) = guard.into_inner()?;
-            let row: EpochRowEnc = postcard::from_bytes(&v)?;
-            let unresolved = !row.heard
-                && row.state != EPOCH_VOID
-                && row.below.is_none_or(|below| lease_epoch <= below);
+            let row = EpochRowEnc::decode(&v)?;
+            let unresolved = !row.heard && row.state != EPOCH_VOID;
             if row.members.contains(&holder)
                 && (unresolved || row.carrier == Some((holder, lease_epoch)))
             {
@@ -975,7 +1075,7 @@ impl Meta {
         let mut best: Option<(String, EpochRowEnc)> = None;
         for guard in r.iter(&self.epochs) {
             let (k, v) = guard.into_inner()?;
-            let row: EpochRowEnc = postcard::from_bytes(&v)?;
+            let row = EpochRowEnc::decode(&v)?;
             if row.ended() {
                 continue;
             }
@@ -990,11 +1090,20 @@ impl Meta {
         Ok(best.map(|(id, row)| (id, row.members, row.base, row.promised_at, row.state)))
     }
 
+    /// Tests only: `bytes` as the row of `epoch_id`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn put_raw_epoch_row_for_tests(&self, epoch_id: &str, bytes: &[u8]) {
+        self.epochs
+            .insert(epoch_id.as_bytes(), bytes.to_vec())
+            .expect("a test's row");
+    }
+
     /// What this node has on record of `epoch_id` (ADR-99).
     pub fn epoch_fate(&self, epoch_id: &str) -> Result<EpochFate, MetaError> {
         Ok(match self.epoch_row(epoch_id)? {
             None => EpochFate::Unknown,
             Some(r) if r.state == EPOCH_VOID => EpochFate::Void,
+            Some(r) if r.state == EPOCH_REFUSED => EpochFate::Refused,
             Some(r) if !r.heard => EpochFate::Promised {
                 open: !r.ended(),
                 barred: r.barred,
@@ -1004,26 +1113,30 @@ impl Meta {
         })
     }
 
+    /// The lease tenure the row of `epoch_id` says it carried.
+    pub fn epoch_carrier(&self, epoch_id: &str) -> Result<Option<(u64, u64)>, MetaError> {
+        Ok(self.epoch_row(epoch_id)?.and_then(|r| r.carrier))
+    }
+
     /// This node takes no activation of `epoch_id` from its proposer from
     /// here on, synced: the proposer was retired, and the other members ask
-    /// whether anybody heard one (ADR-99). An epoch this node never acked
-    /// is refused for good: void here, and so everywhere, as an activation
-    /// needs every member's ack.
+    /// whether anybody heard one (ADR-99). An epoch this node has no row for
+    /// is refused for good. (That is no proof that it was never activated:
+    /// the row may have gone with an earlier store.)
     pub fn bar_epoch(&self, epoch_id: &str) -> Result<EpochFate, MetaError> {
         let mut tx = self.db.write_tx();
         let row = match tx.get(&self.epochs, epoch_id.as_bytes())? {
             Some(v) => EpochRowEnc {
                 barred: true,
-                ..postcard::from_bytes(&v)?
+                ..EpochRowEnc::decode(&v)?
             },
             None => EpochRowEnc {
                 members: Vec::new(),
                 base: Default::default(),
                 promised_at: 0,
-                state: EPOCH_VOID.into(),
+                state: EPOCH_REFUSED.into(),
                 carrier: None,
                 heard: false,
-                below: None,
                 barred: true,
             },
         };
@@ -1033,13 +1146,22 @@ impl Meta {
             postcard::to_allocvec(&row)?,
         );
         tx.commit()?;
-        self.sync()?;
+        self.sync_epoch_row()?;
         self.epoch_fate(epoch_id)
     }
 
-    /// The largest number in an epoch id `<node>-<number>` this node has a
-    /// row for: its next proposal takes a larger one, or a clock that
-    /// stepped back would give an ended epoch's id again (ADR-99).
+    /// The proposer of `epoch_id` gave it up, and this node has not acked it:
+    /// a proposal of it that comes in late is refused (ADR-99).
+    pub fn void_epoch(&self, epoch_id: &str) -> Result<(), MetaError> {
+        if self.bar_epoch(epoch_id)? == EpochFate::Refused {
+            self.end_epoch(epoch_id, EpochEnd::Void)?;
+        }
+        Ok(())
+    }
+
+    /// The largest number in an epoch id `<node>-<number>-<random>` this node
+    /// has a row for: its next proposal takes a larger one, so its ids grow
+    /// also when the clock steps back (ADR-99).
     pub fn last_epoch_stamp(&self, node: u64) -> Result<i64, MetaError> {
         let prefix = format!("{node}-");
         let r = self.db.read_tx();
@@ -1049,7 +1171,7 @@ impl Meta {
             let stamp = std::str::from_utf8(&k)
                 .ok()
                 .and_then(|id| id.strip_prefix(&prefix))
-                .and_then(|n| n.parse::<i64>().ok());
+                .and_then(|n| n.split('-').next()?.parse::<i64>().ok());
             last = last.max(stamp.unwrap_or(0));
         }
         Ok(last)
@@ -1061,7 +1183,7 @@ impl Meta {
     pub fn end_epoch(&self, epoch_id: &str, end: EpochEnd) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         if let Some(v) = tx.get(&self.epochs, epoch_id.as_bytes())? {
-            let mut row: EpochRowEnc = postcard::from_bytes(&v)?;
+            let mut row = EpochRowEnc::decode(&v)?;
             if row.ended() && (row.heard || row.state == EPOCH_VOID) {
                 return Ok(());
             }
@@ -1073,7 +1195,7 @@ impl Meta {
             );
         }
         tx.commit()?;
-        self.sync()
+        self.sync_epoch_row()
     }
 
     // ------------------------------------------- plan 30 §M10: promises

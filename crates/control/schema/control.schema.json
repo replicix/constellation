@@ -2739,6 +2739,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "fault": {
+          "description": "ADR-99: why this node takes no part in epochs until it is restarted\n(a row of them could not be written).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "forwards_streamed": {
           "format": "uint64",
           "minimum": 0,

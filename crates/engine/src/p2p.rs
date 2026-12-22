@@ -393,7 +393,7 @@ impl constellation_net::PeerService for P2pBridge {
             // outage: it joins at once (a probe would only delay the
             // formation, eating into the carried lease's usable window).
             let reaches_s3 = self.probe_s3().await;
-            self.epochs.handle_propose_checked(
+            let answer = self.epochs.handle_propose_checked(
                 epoch_id,
                 members,
                 base,
@@ -401,7 +401,15 @@ impl constellation_net::PeerService for P2pBridge {
                 epoch_slack,
                 reaches_s3,
                 closed.as_ref(),
-            )
+            );
+            if matches!(
+                answer,
+                constellation_net::Payload::EpochAck { accepted: true, .. }
+            ) {
+                // This node may have left an epoch for it.
+                let _ = self.nudge.send(sync::SyncRequest::EpochChanged);
+            }
+            answer
         })
     }
 
@@ -1722,6 +1730,9 @@ pub async fn refresh_peers(
     // takes the scan's fail-closed view (`crate::epoch::apply_roster`).
     let scan = constellation_store_s3::registry_scan(store.as_ref()).await;
     if let Some(epochs) = epochs {
+        if let Ok(scan) = &scan {
+            epochs.note_retired(scan);
+        }
         crate::epoch::apply_roster(
             epochs,
             match &scan {
@@ -1732,6 +1743,7 @@ pub async fn refresh_peers(
             },
             scan.is_err(),
         );
+        epochs.resolve_left().await;
     }
     let scan = scan.ok();
     match scan.as_ref().map(|scan| scan.live()).ok_or(()) {

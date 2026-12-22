@@ -540,7 +540,9 @@ fn resolve_promised(cluster: &Cluster, ids: &[NodeId]) {
 fn verdict(node: &NodeHandle, epoch: &str) -> EpochVerdict {
     let mine = proposer_of(epoch) == Some(node.id);
     match node.meta.epoch_fate(epoch).expect("epoch row") {
+        EpochFate::Unknown if mine => EpochVerdict::Forgotten,
         EpochFate::Unknown => EpochVerdict::Unknown,
+        EpochFate::Refused => EpochVerdict::Unheard { barred: true },
         EpochFate::Void => EpochVerdict::Never,
         EpochFate::Promised { .. } if mine => EpochVerdict::Never,
         EpochFate::Promised { barred, .. } => EpochVerdict::Unheard { barred },

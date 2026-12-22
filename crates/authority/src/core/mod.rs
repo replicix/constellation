@@ -6025,8 +6025,9 @@ impl Core {
         self.epoch = state;
         // Chunk epoch-liveness-gap: the member took its carrier's fresh
         // proposal in place of the active epoch (`epoch_replacing`).
-        let replaced = state.open && !state.active && !state.frozen && before.active;
         let was_replacing = self.epoch_replacing;
+        // (Reported again, or replaced in turn: still so.)
+        let replaced = state.promised() && (before.active || was_replacing);
         if replaced {
             self.epoch_replacing = true;
         } else if state.active || !state.open {

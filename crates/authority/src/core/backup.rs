@@ -8600,8 +8600,17 @@ impl Core {
         // ADR-99: not while the epoch is merely promised. This node may
         // still be told that it was never activated, and leave it; a member
         // that acknowledged a row of it could not. The owner sends the rows
-        // again until they are acknowledged.
-        let member = self.epoch.open && !self.epoch.promised();
+        // again until they are acknowledged. The disk decides, for the epoch
+        // the driver reported last: that report may be of an epoch this node
+        // has left since for the promise the rows come with.
+        let member = held_through.is_some()
+            && self.epoch.open
+            && !self.epoch.promised()
+            && self
+                .pr
+                .epoch_id
+                .as_deref()
+                .is_some_and(|id| replica.in_active_epoch(id));
         if let (true, Some(through)) = (member, held_through) {
             // ADR-51 (review SHOULD 1): the ack covers every copy through
             // `through`, and the owner answers on it. A copy this member

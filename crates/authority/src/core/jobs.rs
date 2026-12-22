@@ -3109,13 +3109,11 @@ impl Core {
                     // read for. An activation or another promise that came
                     // in since is asked about again next round.
                     let left = self.pr.epoch_left.take();
-                    let unresolved = left
-                        .as_ref()
-                        .filter(|(id, _)| self.epoch.promised() && *id == self.pr.epoch_id)
-                        .map(|(_, below)| *below);
+                    let unresolved =
+                        self.epoch.promised() && left.is_some() && left == self.pr.epoch_id;
                     let probed = probed
-                        && left.is_some() == self.epoch.promised()
-                        && left.is_some() == unresolved.is_some();
+                        && left.is_some() == unresolved
+                        && unresolved == self.epoch.promised();
                     if self.epoch.open && !probed {
                         // Started before the epoch opened: S3 is not
                         // known to be back. Nothing ships; the next round
@@ -3127,7 +3125,7 @@ impl Core {
                         // S3 is back and this node may ship: close the
                         // epoch; the journal ships under an ordinary S3
                         // lease from here.
-                        if unresolved.is_some() {
+                        if unresolved {
                             // Nothing of it is this node's to end.
                         } else if self.lease.epoch_held() {
                             // And the carried lease is re-claimed, whether
@@ -7509,10 +7507,10 @@ impl Core {
             // outside it: that holder's needs no word from in there.
             let outside = object
                 .as_ref()
-                .filter(|l| !l.released && !self.pr.epoch_members.contains(&l.holder))
-                .map(|l| l.epoch);
-            if let Some(below) = outside {
-                self.pr.epoch_left = Some((self.pr.epoch_id.clone(), below));
+                .is_some_and(|l| !l.released && !self.pr.epoch_members.contains(&l.holder));
+            // (No id: the driver cannot read which epoch it is in.)
+            if outside && self.pr.epoch_id.is_some() {
+                self.pr.epoch_left.clone_from(&self.pr.epoch_id);
                 self.epoch_probe_close(out);
             } else {
                 self.epoch_probe_wait(out);

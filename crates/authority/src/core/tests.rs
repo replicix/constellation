@@ -115,6 +115,16 @@ struct Harness {
 }
 
 impl Harness {
+    /// This node is in the active continuation epoch `id` of nodes 1 and 2,
+    /// on disk too.
+    fn in_epoch(&mut self, id: &str) {
+        self.meta
+            .persist_epoch(id, &[1, 2], &Default::default(), 0, "active", Some((1, 1)))
+            .unwrap();
+        self.core.pr.epoch_id = Some(id.to_string());
+        (self.core.epoch.open, self.core.epoch.active) = (true, true);
+    }
+
     fn new(node_id: NodeId) -> Self {
         Self::with(node_id, false)
     }
@@ -46035,7 +46045,7 @@ fn a_promised_member_closes_for_an_outside_holder_only() {
         })
     };
     let lease = |node| Lease::granted("root", node, 7, 60_000);
-    let left = Some((Some("2-1".to_string()), Some(7)));
+    let left = Some((Some("2-1".to_string()), true));
     assert_eq!(closes(Some(lease(3)), None), left);
     assert_eq!(closes(Some(lease(3)), Some(state("2-1", true))), None);
     assert_eq!(closes(Some(lease(3)), Some(state("2-2", false))), None);
@@ -46050,6 +46060,39 @@ fn a_promised_member_closes_for_an_outside_holder_only() {
     ] {
         assert_eq!(closes(object.clone(), None), None, "{object:?}");
     }
+}
+
+/// The epoch that replaced an active one is reported promised again, or is
+/// replaced in turn: the delegates stay stopped, as at the first report,
+/// until it is active or over.
+#[test]
+fn a_promised_replacement_reported_again_stays_one() {
+    let mut h = Harness::new(2);
+    let mut report = |id: &str, active: bool, open: bool| {
+        h.step(Event::Control {
+            op: OpId(1 << 40),
+            req: Control::Epoch {
+                epoch_id: Some(id.into()),
+                open,
+                active,
+                frozen: false,
+                flushing: false,
+                base: 0,
+                members: vec![1, 2],
+                carrier: None,
+                stale_below: 0,
+            },
+        });
+        h.core.epoch_replacing
+    };
+    assert!(!report("1-0", false, true), "nothing was active");
+    assert!(!report("1-1", true, true));
+    assert!(report("1-2", false, true));
+    assert!(report("1-2", false, true));
+    assert!(report("1-3", false, true));
+    assert!(!report("1-3", true, true));
+    assert!(report("1-4", false, true));
+    assert!(!report("1-4", false, false));
 }
 
 /// Flex-crash seed 16755: the hold owner closes its epoch with nothing to
@@ -80338,7 +80381,7 @@ mod hold_ack {
         });
         assert!(acks(&out).is_empty(), "{out:?}");
         assert_eq!(sub.core.stats.streamed_installed, 1);
-        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
+        sub.in_epoch("1-1");
         // Another epoch's batch (dropped), and one behind a gap: nothing.
         let out = sub.step(Event::Peer {
             from: 1,
@@ -80536,8 +80579,16 @@ mod hold_ack {
         submit_create(&mut owner, 2, "b");
         let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
         sub.core.ship.max_epoch = 1;
-        let mut batch = |state: EpochState| {
+        sub.meta
+            .join_epoch("1-1", &[1, 2], &Default::default(), 0, None)
+            .unwrap();
+        let batch = |sub: &mut Harness, state: EpochState, id: &str, on_disk: Option<&str>| {
             sub.core.epoch = state;
+            sub.core.pr.epoch_id = Some(id.to_string());
+            if let Some(id) = on_disk {
+                let note = ("epoch_note", "");
+                sub.meta.activate_epoch(id, Some((1, 1)), note).unwrap();
+            }
             let out = sub.step(Event::Peer {
                 from: 1,
                 msg: PeerMsg::StreamAhead {
@@ -80558,10 +80609,35 @@ mod hold_ack {
             open: true,
             ..Default::default()
         };
-        assert_eq!(batch(promised), 0);
-        assert_eq!(batch(promised), 0, "nor when it is sent again");
-        let active = true;
-        assert_eq!(batch(EpochState { active, ..promised }), 1);
+        let active = EpochState {
+            active: true,
+            ..promised
+        };
+        assert_eq!(batch(&mut sub, promised, "1-1", None), 0);
+        assert_eq!(
+            batch(&mut sub, promised, "1-1", None),
+            0,
+            "nor when it is sent again"
+        );
+        assert_eq!(
+            batch(&mut sub, active, "1-1", None),
+            0,
+            "not on this node's disk"
+        );
+        assert_eq!(batch(&mut sub, active, "1-1", Some("1-1")), 1);
+        // 1-2 has replaced 1-1 on disk; the driver has not said so yet, and
+        // the row that comes in may be one of 1-2.
+        let over = Some(("1-1", constellation_meta::store::EpochEnd::Closed));
+        sub.meta
+            .join_epoch("1-2", &[1, 2], &Default::default(), 0, over)
+            .unwrap();
+        assert_eq!(batch(&mut sub, active, "1-1", None), 0, "of another epoch");
+        assert_eq!(
+            batch(&mut sub, active, "1-1", Some("1-2")),
+            0,
+            "nor once it is active"
+        );
+        assert_eq!(batch(&mut sub, active, "1-2", None), 1);
     }
 
     /// ADR-51 (ehr2 review SHOULD 1): rows a member streamed as uncommitted
@@ -80605,7 +80681,7 @@ mod hold_ack {
         );
         assert_eq!(sub.core.stats.streamed_installed, 2);
         // The hold forms and sends the batch as committed: held already.
-        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
+        sub.in_epoch("1-1");
         let out = sub.step(Event::Peer {
             from: 1,
             msg: batch(true),
@@ -81746,7 +81822,7 @@ mod hold_ack {
         );
         // The member takes it, acknowledges it, and keeps it as committed.
         sub.core.ship.max_epoch = 1;
-        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
+        sub.in_epoch("1-1");
         let batch = sends(&out)
             .into_iter()
             .find_map(|(n, m)| (n == 2).then(|| m.clone()))
@@ -81854,7 +81930,7 @@ mod hold_ack {
         let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
         let last = txs.last().unwrap().last;
         sub.core.ship.max_epoch = 1;
-        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
+        sub.in_epoch("1-1");
         sub.core.bk.ahead_next = None;
         let out = sub.step(Event::Peer {
             from: 1,
@@ -81893,7 +81969,7 @@ mod hold_ack {
         let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
         let last = txs.last().unwrap().last;
         sub.core.ship.max_epoch = 1;
-        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
+        sub.in_epoch("1-1");
         let batch = |txs: Vec<_>| Event::Peer {
             from: 1,
             msg: PeerMsg::StreamAhead {
@@ -83788,6 +83864,82 @@ mod kept_fetch {
     #[test]
     fn an_abandon_after_partial_answers_has_nothing_to_abandon_under_the_control() {
         assert!(t8(true));
+    }
+
+    /// ADR-99: node 3 claims the tenure of the retired node 1. It has never
+    /// heard of epoch E of nodes 1, 2 and 4; node 2 left E without learning
+    /// whether it was activated, and has the first of its rows. The claim has
+    /// every answer the slack asks for, and what node 4 holds is not known.
+    /// Returns the claimant, the asks to node 4, and what it did on node 2's
+    /// own answer.
+    fn unheard_epoch() -> (Harness, Vec<(NodeId, OpId, Epoch)>, Vec<Action>) {
+        let mut member = Harness::with(2, true);
+        let members = [1, 2, 4];
+        member
+            .meta
+            .persist_epoch("E", &members, &Default::default(), 7, "promised", None)
+            .unwrap();
+        let left = constellation_meta::store::EpochEnd::Unresolved;
+        member.meta.end_epoch("E", left).unwrap();
+        let t = &rows(1)[0];
+        member
+            .meta
+            .install_streamed_committed(1, 1, t.first, t.last, &t.records, true, t.origin)
+            .unwrap();
+        let (mut h, out) = start(3, &fenced(), &[1, 2, 3, 4], 1, false);
+        let a = asks(&out);
+        let of_two = sends(&out).into_iter().filter(|(to, _)| *to == 2);
+        let to_two: Vec<PeerMsg> = of_two.map(|(_, m)| m.clone()).collect();
+        let mut all = win(&mut h, out, &fenced());
+        for msg in to_two {
+            for (to, msg) in sends(&member.step(Event::Peer { from: 3, msg })) {
+                assert_eq!(to, 3);
+                let msg = msg.clone();
+                let out = h.step(Event::Peer { from: 2, msg });
+                all.extend(win(&mut h, out, &fenced()));
+            }
+        }
+        let four: Vec<_> = a.into_iter().filter(|x| x.0 == 4).collect();
+        assert!(!four.is_empty(), "node 4 is asked");
+        (h, four, all)
+    }
+
+    /// The claimant that never heard of E waits for every member the evidence
+    /// names, and carries the row only node 4 has. Fails before ADR-99: node 2
+    /// had nothing to say of E, and the claim landed without that row.
+    #[test]
+    fn a_claimant_that_never_heard_of_an_epoch_waits_for_its_members() {
+        let (mut h, four, all) = unheard_epoch();
+        assert!(cas(&all).is_none(), "claimed without node 4");
+        let now = h.clk();
+        let waiting = h.core.waiting_for_group(now).expect("it waits");
+        assert!(waiting.sources.contains(&4), "{waiting:?}");
+        let out = answer_all(&mut h, &four, 4, 1, rows(2), vec![vec![1, 2, 4]]);
+        let written = finish(&mut h, out, &fenced()).expect("it lands");
+        assert!(written.inherited_tail.is_some_and(|t| t.kept));
+        assert_eq!(reshipped(&h).len(), 2);
+        assert_eq!(h.core.stats.kept_abandoned, 0);
+    }
+
+    /// The operator's abandon, forced or not, is what takes the tenure without
+    /// node 4: the claim says so, in the counter and for good in the log.
+    #[test]
+    fn an_abandoned_claim_reports_the_unheard_epochs_silent_member() {
+        for force in [false, true] {
+            let (mut h, _, all) = unheard_epoch();
+            assert!(cas(&all).is_none(), "claimed without node 4");
+            assert_eq!(h.core.stats.kept_abandoned, 0);
+            let target = crate::event::AbandonTarget::Epoch(1);
+            let out = h.step(Event::Control {
+                op: OpId(701),
+                req: Control::Abandon { target, force },
+            });
+            let all = win(&mut h, out, &fenced());
+            assert!(cas(&all).is_some(), "{force}: the operator decided");
+            assert_eq!(reshipped(&h).len(), 1, "{force}: what answered");
+            assert_eq!(h.core.stats.kept_abandoned, 1, "{force}");
+            assert!(marker_abandons(&all), "{force}: not in the log");
+        }
     }
 
     /// S1 (round 2): under an abandon the member that held the prefix of an
