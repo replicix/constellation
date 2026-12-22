@@ -448,6 +448,15 @@ fn an_adopted_tail_counts_whatever_the_role_before_it_was() {
     assert_eq!(seal(&mut b), Some((vec![1, 2], 2)));
     b.core.drop_ended_tail(&b.meta);
     assert_eq!(stored(&b), [] as [u64; 0]);
+
+    // The role ends before anything asked for the hold: the tail goes, it
+    // has no gap to keep rows for.
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2], 0), 2);
+    b.core.bk.hold = crate::core::backup::HoldProof::Gap;
+    b.core.adopt_hold(1, &b.meta);
+    b.core.drop_ended_tail(&b.meta);
+    assert_eq!(stored(&b), [] as [u64; 0]);
 }
 
 /// What waits is bounded by what a holder has in flight; the highest rows go
