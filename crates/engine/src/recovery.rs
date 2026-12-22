@@ -56,16 +56,33 @@ async fn submit(
 
 // --------------------------------------------------------- conflict copies
 
+/// What a copy is. A symlink's copy is a symlink with the same target,
+/// made in one step.
+#[derive(Debug)]
+enum CopyKind {
+    Dir,
+    File,
+    Symlink(String),
+}
+
 /// What a refused op's conflict copy looks like: under which directory,
-/// named what, a directory or a file, with which manifest, and whose:
+/// named what, of which kind, with which manifest, and whose:
 /// `owner` is the source's `(uid, gid, mode)` (the op's, or the inode's),
 /// `None` when it is unknown.
 struct ConflictCopy {
     parent: Ino,
     name: String,
-    dir: bool,
+    kind: CopyKind,
     manifest: Option<(Vec<u8>, u64)>,
     owner: Option<(u32, u32, u32)>,
+}
+
+/// The copy of the symlink `ino`.
+fn symlink_of(meta: &Meta, ino: Ino) -> anyhow::Result<CopyKind> {
+    let target = meta
+        .readlink(ino)?
+        .with_context(|| format!("symlink {ino} has no target"))?;
+    Ok(CopyKind::Symlink(target))
 }
 
 /// The conflict copy for `op`, mirroring `reintegrate::materialize`'s
@@ -84,13 +101,17 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             Some(name) if !name.is_empty() => name.to_string(),
             _ => format!("ino-{ino}"),
         };
-        let owner = meta.getattr(ino)?.map(|a| (a.uid, a.gid, a.mode));
+        let attr = meta.getattr(ino)?;
+        let (kind, manifest) = match &attr {
+            Some(a) if a.kind == InodeKind::Symlink => (symlink_of(meta, ino)?, None),
+            _ => (CopyKind::File, manifest),
+        };
         Ok(ConflictCopy {
             parent,
             name,
-            dir: false,
+            kind,
             manifest,
-            owner,
+            owner: attr.map(|a| (a.uid, a.gid, a.mode)),
         })
     };
     let copy = match op {
@@ -104,7 +125,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
         } => ConflictCopy {
             parent: *parent,
             name: name.clone(),
-            dir: true,
+            kind: CopyKind::Dir,
             manifest: None,
             owner: Some((*uid, *gid, *mode)),
         },
@@ -126,30 +147,38 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
         } => ConflictCopy {
             parent: *parent,
             name: name.clone(),
-            dir: false,
+            kind: CopyKind::File,
             manifest: None,
             owner: Some((*uid, *gid, *mode)),
         },
         MutateOp::Symlink {
             parent,
             name,
+            target,
             uid,
             gid,
             ..
         } => ConflictCopy {
             parent: *parent,
             name: name.clone(),
-            dir: false,
+            kind: CopyKind::Symlink(target.clone()),
             manifest: None,
             owner: Some((*uid, *gid, 0o600)),
         },
-        MutateOp::Link { parent, name, ino } => ConflictCopy {
-            parent: *parent,
-            name: name.clone(),
-            dir: false,
-            manifest: None,
-            owner: meta.getattr(*ino)?.map(|a| (a.uid, a.gid, a.mode)),
-        },
+        MutateOp::Link { parent, name, ino } => {
+            let attr = meta.getattr(*ino)?;
+            let kind = match &attr {
+                Some(a) if a.kind == InodeKind::Symlink => symlink_of(meta, *ino)?,
+                _ => CopyKind::File,
+            };
+            ConflictCopy {
+                parent: *parent,
+                name: name.clone(),
+                kind,
+                manifest: None,
+                owner: attr.map(|a| (a.uid, a.gid, a.mode)),
+            }
+        }
         MutateOp::Publish {
             parent,
             name,
@@ -162,7 +191,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
         } => ConflictCopy {
             parent: *parent,
             name: name.clone(),
-            dir: false,
+            kind: CopyKind::File,
             manifest: Some((manifest.clone(), *size)),
             owner: Some((*uid, *gid, *mode)),
         },
@@ -276,24 +305,32 @@ fn copy_attrs(copy: &ConflictCopy) -> (u32, u32, u32) {
 fn copy_op(meta: &Meta, copy: &ConflictCopy, dir: Ino, dest: &str) -> anyhow::Result<MutateOp> {
     let ino = meta.allocate_ino(dir)?;
     let (uid, gid, perm) = copy_attrs(copy);
-    Ok(if copy.dir {
-        MutateOp::Mkdir {
+    let name = dest.to_string();
+    Ok(match &copy.kind {
+        CopyKind::Dir => MutateOp::Mkdir {
             parent: dir,
-            name: dest.to_string(),
+            name,
             ino,
             mode: perm,
             uid,
             gid,
-        }
-    } else {
-        MutateOp::Create {
+        },
+        CopyKind::File => MutateOp::Create {
             parent: dir,
-            name: dest.to_string(),
+            name,
             ino,
             mode: perm,
             uid,
             gid,
-        }
+        },
+        CopyKind::Symlink(target) => MutateOp::Symlink {
+            parent: dir,
+            name,
+            ino,
+            target: target.clone(),
+            uid,
+            gid,
+        },
     })
 }
 
@@ -354,13 +391,19 @@ fn inspect<'a>(
     let Some(attr) = meta.getattr(ino)? else {
         anyhow::bail!("conflict copy inode {ino} is gone");
     };
-    let kind = if copy.dir {
-        InodeKind::Dir
-    } else {
-        InodeKind::File
+    let kind = match &copy.kind {
+        CopyKind::Dir => InodeKind::Dir,
+        CopyKind::File => InodeKind::File,
+        CopyKind::Symlink(_) => InodeKind::Symlink,
     };
     if attr.kind != kind {
         return Ok(Found::Taken);
+    }
+    if let CopyKind::Symlink(target) = &copy.kind {
+        return Ok(match meta.readlink(ino)? {
+            Some(current) if current == *target => Found::Done,
+            _ => Found::Taken,
+        });
     }
     let Some((manifest, size)) = &copy.manifest else {
         return Ok(Found::Done);
@@ -521,6 +564,7 @@ async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use constellation_fs_core::FileAttr;
     use constellation_meta::execute_mutate;
     use std::sync::Arc;
 
@@ -1483,5 +1527,190 @@ mod tests {
         assert_eq!(x.forward.copy_errors.load(Ordering::Relaxed), 1);
         assert!(run_locked(&x).await.unwrap());
         assert_eq!(x.forward.copy_errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// A stand-in core that loses the `lose`th step it gets (from 0): before
+    /// executing it, or, `executed`, only its reply, as a crash does. Nothing
+    /// after it is answered. `seen` counts the steps.
+    fn losing_core(
+        meta: &Arc<Meta>,
+        lose: usize,
+        executed: bool,
+        seen: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::sync::mpsc::UnboundedSender<SyncRequest> {
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let meta = meta.clone();
+        tokio::spawn(async move {
+            while let Some(req) = sync_rx.recv().await {
+                let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                    continue;
+                };
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                if n > lose || (n == lose && !executed) {
+                    continue;
+                }
+                let outcome = match execute_mutate(&meta, &op, Some(rid)) {
+                    Ok(records) => MutateOutcome::Accepted { epoch: 1, records },
+                    Err(e) => constellation_authority::refused_outcome(&e),
+                };
+                if n < lose {
+                    let _ = reply.send(ClientReply::Outcome(outcome));
+                }
+            }
+        });
+        sync_tx
+    }
+
+    /// `make`'s entry exported through a crash at every step, before and
+    /// after its execution, then rerun by a new mount: `check` holds, and a
+    /// further attempt adds nothing.
+    async fn crash_at_every_step(make: impl Fn() -> Export, check: impl Fn(&Export)) {
+        for executed in [false, true] {
+            for lose in 0.. {
+                let x = make();
+                let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let refusal = Refusal {
+                    reason: "refused".into(),
+                    ts_unix: 7,
+                };
+                let core = losing_core(&x.meta, lose, executed, seen.clone());
+                let _ =
+                    materialize_remote(&x.meta, &core, &x.forward, 2, x.rid, &x.op, &refusal, &[])
+                        .await
+                        .unwrap();
+                let restarted = ForwardState::new(2);
+                for ts in [8, 9] {
+                    let refusal = Refusal {
+                        reason: "refused".into(),
+                        ts_unix: ts,
+                    };
+                    let core = local_core(&x.meta);
+                    assert!(
+                        materialize_remote(
+                            &x.meta,
+                            &core,
+                            &restarted,
+                            2,
+                            x.rid,
+                            &x.op,
+                            &refusal,
+                            &[],
+                        )
+                        .await
+                        .unwrap(),
+                        "step {lose}, executed {executed}"
+                    );
+                    check(&x);
+                }
+                if seen.load(Ordering::SeqCst) <= lose {
+                    assert!(lose > 0, "no step was taken");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The one copy of `x`'s entry, named `name`.
+    fn only_copy(x: &Export, name: &str) -> FileAttr {
+        let dest = conflict_dentry_name(name, 2, 7, x.rid.seq);
+        let all: Vec<String> = x.copies().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(all, vec![dest.clone()]);
+        x.meta.lookup(x.dir(), &dest).unwrap().unwrap()
+    }
+
+    /// A queued refused entry about a symlink `vol/l`: its create, or a
+    /// later op on it.
+    fn symlink_entry(kind: &str) -> Export {
+        let mut x = Export::new();
+        let ino = x
+            .meta
+            .symlink(x.parent, "l", "../some/target", 1000, 1001)
+            .unwrap()
+            .ino;
+        x.op = match kind {
+            "symlink" => MutateOp::Symlink {
+                parent: x.parent,
+                name: "l".into(),
+                ino: (5 << 40) | 9,
+                target: "../some/target".into(),
+                uid: 1000,
+                gid: 1001,
+            },
+            "setattr" => MutateOp::Setattr {
+                ino,
+                mode: None,
+                uid: None,
+                gid: None,
+                size: None,
+                atime_ns: None,
+                mtime_ns: Some(5),
+            },
+            _ => MutateOp::Link {
+                ino,
+                parent: x.parent,
+                name: "l".into(),
+            },
+        };
+        x
+    }
+
+    fn assert_symlink_copy(x: &Export) {
+        let a = only_copy(x, "l");
+        assert_eq!(a.kind, InodeKind::Symlink);
+        assert_eq!((a.uid, a.gid), (1000, 1001));
+        assert_eq!(
+            x.meta.readlink(a.ino).unwrap().as_deref(),
+            Some("../some/target")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_symlinks_copy_is_a_symlink_with_its_target() {
+        for kind in ["symlink", "setattr", "link"] {
+            crash_at_every_step(|| symlink_entry(kind), assert_symlink_copy).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_pointed_elsewhere_is_kept() {
+        let x = symlink_entry("symlink");
+        assert!(x.run(At::Content, 7).await);
+        let a = only_copy(&x, "l");
+        let name = conflict_dentry_name("l", 2, 7, x.rid.seq);
+        x.meta.unlink(x.dir(), &name).unwrap();
+        x.meta
+            .symlink(x.dir(), &name, "elsewhere", a.uid, a.gid)
+            .unwrap();
+        assert!(x.run(At::Content, 8).await);
+        let target = |n: &str| {
+            let ino = x.meta.lookup(x.dir(), n).unwrap().unwrap().ino;
+            x.meta.readlink(ino).unwrap().unwrap()
+        };
+        assert_eq!(target(&name), "elsewhere");
+        assert_eq!(target(&format!("{name}~1")), "../some/target");
+    }
+
+    /// The symlink's target is content: a failed read of it keeps the entry.
+    #[tokio::test]
+    async fn a_failed_target_read_never_completes_an_export() {
+        for kind in ["setattr", "link"] {
+            let mut fired = 0;
+            for skip in 0..4 {
+                let x = symlink_entry(kind);
+                constellation_meta::fail_reads_on_this_thread_for_tests("readlink", skip, 1);
+                let first = x.attempt(At::Content, 7).await;
+                let unfired = constellation_meta::armed_read_faults_for_tests("readlink") > 0;
+                constellation_meta::fail_reads_on_this_thread_for_tests("readlink", 0, 0);
+                if unfired {
+                    break;
+                }
+                fired += 1;
+                if !matches!(first, Ok(true)) {
+                    assert!(x.run(At::Content, 8).await);
+                }
+                assert_symlink_copy(&x);
+            }
+            assert!(fired > 0, "{kind}");
+        }
     }
 }
