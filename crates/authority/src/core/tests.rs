@@ -102305,8 +102305,9 @@ mod route_fence_root {
     /// a non-stealable generation, decided `ABANDONED` for an inbox rid in
     /// its stream, and lost the lease before the batch position was
     /// acknowledged; the successor drains the batch copy. In either order of
-    /// the drain and the stream's row the log gets one outcome for the rid,
-    /// the op runs nowhere, and the stream's cursor passes the row.
+    /// the drain and the stream's row every refusal of the rid in the log has
+    /// the first one's code, the op runs nowhere, and the stream's cursor
+    /// passes the row. Fails on the parent: `EROFS`, then `ABANDONED`.
     #[test]
     fn a_successor_and_the_ex_holders_stream_log_one_outcome_for_an_inbox_rid() {
         use constellation_meta::DelegateTx;
@@ -102344,7 +102345,10 @@ mod route_fence_root {
             } else {
                 crate::ABANDONED_CODE
             };
-            assert_eq!(codes, [want], "drain_first {drain_first}");
+            // (The second row of the drain-first order carries the stream's
+            // index into the log.)
+            let want = vec![want; if drain_first { 2 } else { 1 }];
+            assert_eq!(codes, want, "drain_first {drain_first}");
             assert!(h.meta.child_ino(d1, "sa").unwrap().is_none(), "the op ran");
             assert_eq!(h.core.dl.gens[&gen].cursor, 1, "drain_first {drain_first}");
             assert_eq!(

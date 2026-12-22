@@ -1951,11 +1951,10 @@ impl Meta {
             // forwarded the op and installed the delegate's acceptance,
             // which `repair drop-held` on the delegate then let go) is
             // stranded by rid in the same transaction.
-            let refused = self.completed_outcome(*r)?.is_some();
             let _d = journal::PendingDelegate::set(gen, Some(idx), deps);
             self.journal_refusal_over_shadow(*r, *code)?;
             self.note_log_idx(gen, idx)?;
-            return Ok(!refused);
+            return Ok(true);
         }
         if let Some(rid) = rid {
             if self.completed_position(rid)?.is_some() {
@@ -6994,11 +6993,11 @@ mod verbatim_append_tests {
         assert_eq!(journal(&meta).len(), 1, "the row was journaled twice");
     }
 
-    /// The same for a rid refused here already (plan 46 W8: the root's drain
-    /// refused it, then the ex-holder's stream brings its own refusal): no
-    /// second row, the first code stands. Fail-before: a refused rid has no
-    /// `completed_position`, so the row was journaled and its apply replaced
-    /// the code.
+    /// A rid refused here already (plan 46 W8: the root's drain refused it,
+    /// then the ex-holder's stream brings its own refusal): the stream's row
+    /// is journaled, so the log carries its index, under the first code.
+    /// Fail-before: it carried the stream's code, whose apply replaced the
+    /// first on every replica.
     #[test]
     fn a_refusal_appended_twice_keeps_the_first_code() {
         use constellation_types::Code;
@@ -7009,12 +7008,20 @@ mod verbatim_append_tests {
             rid: rid(1),
             code: Code::Canceled,
         }];
-        assert!(!meta
+        assert!(meta
             .apply_delegate_tx(&second, Some(rid(1)), 9, 1, Default::default())
             .unwrap());
         assert_eq!(meta.refused_code(rid(1)).unwrap(), Some(Code::ReadOnly));
         assert_eq!(meta.log_stream_idx(9).unwrap(), 1);
-        assert_eq!(journal(&meta).len(), 1, "a second refusal was journaled");
+        let rows = journal(&meta);
+        assert_eq!((rows.len(), rows[1].0.gen, rows[1].0.idx), (2, 9, 1));
+        assert_eq!(
+            rows[1].1,
+            [LogRecord::Refused {
+                rid: rid(1),
+                code: Code::ReadOnly
+            }]
+        );
     }
 
     /// B5 (`long-delegated-late-answers` seed 876): a root that sealed its own
