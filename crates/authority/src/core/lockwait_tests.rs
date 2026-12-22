@@ -183,8 +183,9 @@ fn a_failed_lease_read_of_a_waiting_lock_request_is_paced() {
         h.advance(500);
         out = h.step(Event::Timer { id: retries[0] });
     }
-    // At the start, at 10 s, and once more after twice the 2 s.
-    assert_eq!(reads, 3, "reads in 20 s");
+    // At the start, at 10 s, then a quarter of the ttl apart (twice the 2 s is
+    // more than that).
+    assert_eq!(reads, 6, "reads in 20 s");
 }
 
 /// The root the stream was handed back to is dead and another node has taken
@@ -545,7 +546,7 @@ fn alone(
 
 /// A lease that has run out and that this node still does not get (a takeover
 /// a rule holds back, an acquisition that fails): each look that changed
-/// nothing doubles the wait for the next, up to one per ttl.
+/// nothing doubles the wait for the next, up to four per ttl.
 #[test]
 fn a_look_that_leads_to_no_lease_is_repeated_ever_later() {
     let (mut h, dir) = delegate_of_a_dead_root();
@@ -553,8 +554,8 @@ fn a_look_that_leads_to_no_lease_is_repeated_ever_later() {
     let out = lock(&mut h, 960, dir);
     let r = alone(&mut h, out, 100_000, 10, |_| Some(root_lease(end)));
     let late = r.requests.iter().filter(|t| **t >= 50_000).count();
-    assert!((4..=6).contains(&late), "{late} looks in 5 ttl: {r:?}");
-    assert!(r.requests.len() <= 16, "{} looks: {r:?}", r.requests.len());
+    assert!((15..=20).contains(&late), "{late} looks in 5 ttl: {r:?}");
+    assert!(r.requests.len() <= 40, "{} looks: {r:?}", r.requests.len());
     assert!(!r.claims.is_empty());
 }
 
@@ -578,7 +579,7 @@ fn a_lease_that_changed_is_looked_at_soon_again() {
     let soon = r
         .requests
         .iter()
-        .filter(|t| (due..due + 5_000).contains(*t))
+        .filter(|t| (due..due + 3_500).contains(*t))
         .count();
     assert!(soon >= 3, "{soon} looks from {due}: {r:?}");
 
@@ -595,7 +596,7 @@ fn a_lease_that_changed_is_looked_at_soon_again() {
     let soon = r
         .requests
         .iter()
-        .filter(|t| (seen..seen + 7_000).contains(*t))
+        .filter(|t| (seen..seen + 3_500).contains(*t))
         .count();
     assert!(soon >= 3, "{soon} looks from {seen}: {r:?}");
 }
@@ -611,18 +612,18 @@ fn looks_before_the_ttl_is_over_do_not_put_the_next_one_off() {
         let out = lock(&mut h, 970 + i, dir);
         let (reads, _) = wait_out(&mut h, out, 0, |_| root_lease(end));
         assert_eq!(reads, vec![0], "request {i}");
-        h.advance(1_500);
+        h.advance(1_800);
     }
     let out = lock(&mut h, 975, dir);
     let (reads, acquired) = wait_out(&mut h, out, 40_000, |_| root_lease(end));
-    assert_eq!(acquired, Some(TTL_MS - 7_500), "lease reads at {reads:?}");
+    assert_eq!(acquired, Some(TTL_MS - 9_000), "lease reads at {reads:?}");
 }
 
 /// However long a rule held the takeover back, a lease that comes free is asked
-/// for within one ttl and one retry: one let go, and one of a new holder that
+/// for within a quarter of the ttl and one retry: one let go, and one of a new holder that
 /// died after a single renewal.
 #[test]
-fn a_lease_that_comes_free_late_is_asked_for_within_a_ttl() {
+fn a_lease_that_comes_free_late_is_asked_for_soon() {
     let mut worst = [0; 2];
     for (new_holder, worst) in worst.iter_mut().enumerate() {
         for change in (30_000..60_000).step_by(700) {
@@ -649,7 +650,32 @@ fn a_lease_that_comes_free_late_is_asked_for_within_a_ttl() {
             *worst = (*worst).max(asked - free);
         }
     }
-    assert!(worst.iter().all(|w| *w <= TTL_MS + 500), "{worst:?}");
+    assert!(worst.iter().all(|w| *w <= TTL_MS / 4 + 500), "{worst:?}");
+}
+
+/// Any read that shows a changed lease ends the wait between two looks: here
+/// one of the renewals of another grant, which come more often.
+#[test]
+fn a_lease_another_read_saw_change_is_looked_at_at_once() {
+    for change in (30_000..40_000).step_by(700) {
+        let (mut h, dir) = delegate_of_a_dead_root();
+        grant_to_renew(&mut h, ROOT_INO, 200_000);
+        let end = h.now.0 + TTL_MS as i64;
+        let mut out = lock(&mut h, 981, dir);
+        h.core.lock_arm_renew_tick(h.clk(), &h.meta, &mut out);
+        let r = alone(&mut h, out, 60_000, 10, |t| {
+            let mut l = root_lease(end);
+            l.released = t >= change;
+            Some(l)
+        });
+        let seen = 10 + r.renewals.iter().find(|t| **t >= change).expect("renews");
+        let asked = r
+            .claims
+            .iter()
+            .find(|t| **t >= change)
+            .expect("never asked");
+        assert!(*asked <= seen + 500, "seen {seen}, asked {asked}: {r:?}");
+    }
 }
 
 /// A node that may take over no lease does not look at one for that. A
@@ -816,16 +842,17 @@ fn renewals_without_an_owner_do_not_read_the_lease_in_a_loop() {
 }
 
 /// A request behind a lapsing grant looks at the lease also when this node
-/// names no root, and when the root it can reach has let the lease go.
+/// names no root, and when the root it names has let the lease go: another node
+/// in reach, or this node itself (an epoch's flush gave the lease back).
 #[test]
 fn a_lock_request_behind_a_lapsing_grant_takes_a_lease_that_is_free() {
-    for released in [false, true] {
+    for root in [None, Some(2), Some(3)] {
         let (mut h, dir) = delegate_of_a_dead_root();
         let mut free = root_lease(h.now.0 + TTL_MS as i64);
         free.released = true;
-        h.core.lease.cached_holder = released.then_some(2);
-        if released {
-            free.holder = 2;
+        h.core.lease.cached_holder = root;
+        if let Some(root) = root {
+            free.holder = root;
             let now = h.clk();
             h.core.lease.observe(now, Some(&(free.clone(), tag())));
             assert!(h.core.lease.claimable_observed(now, &h.core.cfg));
@@ -833,9 +860,9 @@ fn a_lock_request_behind_a_lapsing_grant_takes_a_lease_that_is_free() {
         lapsing_grant(&mut h, dir);
         let out = lock(&mut h, 963, dir);
         // (No root named: there is no lease at all.)
-        let r = alone(&mut h, out, 5_000, 10, |_| released.then(|| free.clone()));
-        assert!(!r.claims.is_empty(), "released {released}: {r:?}");
-        assert!(r.requests.len() <= 5, "released {released}: {r:?}");
+        let r = alone(&mut h, out, 5_000, 10, |_| root.map(|_| free.clone()));
+        assert!(!r.claims.is_empty(), "root {root:?}: {r:?}");
+        assert!(r.requests.len() <= 5, "root {root:?}: {r:?}");
     }
 }
 
