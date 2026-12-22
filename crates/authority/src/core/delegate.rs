@@ -5209,6 +5209,11 @@ impl Core {
             .touches_unhonoured(replica.namespace(), keys, gen, &honoured)
     }
 
+    /// Whether this node's own op `rid` waits in a stream of this node.
+    pub(crate) fn own_op_waits_in_stream(&self, rid: Rid) -> bool {
+        (self.dl.mine.values()).any(|d| d.parked.iter().any(|p| p.from == 0 && p.rid == rid))
+    }
+
     /// Whether `op` is this node's to execute as a delegate right now:
     /// the generation that owns every key, if it is one of this node's,
     /// not stopped, and its grant honoured.

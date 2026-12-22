@@ -114606,6 +114606,232 @@ mod root_own_sticky {
         assert_eq!(h.core.stats.root_own_says_mine, 0);
     }
 
+    /// The delegate that ran the op is dead, and its row is only in the tail at
+    /// its backup. The root gives no word and takes no grant of the keys until
+    /// the backup has answered; the tail brings the outcome.
+    #[test]
+    fn a_replay_a_dead_delegate_ran_is_found_in_the_tail_at_its_backup() {
+        const GEN: u64 = 7;
+        let (mut h, dirs) = root_with_peer(Some(500));
+        let grant = LogRecord::delegate_one(2, GEN, dirs[1], SubtreeKind::Placed);
+        Replica::apply_segment(&h.meta, 3, 1, 0, &[], &[], &[grant]).unwrap();
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::DelegRenew {
+                req: OpId(1),
+                gen: GEN,
+                round: 1,
+                backup: Some(3),
+                stream_head: 0,
+                stream_head_at: 0,
+                first: false,
+                stamp: None,
+            },
+        });
+        assert_eq!(h.core.dl.gens[&GEN].group.backup(), Some(3), "premise");
+        let rid = h.rid(9);
+        let op = value_of(dirs[1], "one");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        // It is silent past its window.
+        h.core.dw.set_until_for_tests(GEN, w(h.now));
+        let mut out = Vec::new();
+        h.core.on_deleg_expiry(h.clk(), GEN, &h.meta, &mut out);
+        let seal = (sends(&out).iter())
+            .find_map(|(to, m)| match m {
+                PeerMsg::DelegSeal { req, .. } if *to == 3 => Some(*req),
+                _ => None,
+            })
+            .expect("the backup is asked");
+        drain_for(&mut h, 20);
+        regrow(&mut h, dirs[1]);
+        drain_for(&mut h, 20);
+        assert!(!h.core.dl.gens[&GEN].ended, "ended without the tail");
+        assert!(own_grant_of(&h, dirs[1]).is_none(), "granted over the tail");
+        assert_eq!((runs_of(&h, rid), h.core.stats.root_own_says_mine), (0, 0));
+        let ran = constellation_meta::DelegateTx {
+            idx: 1,
+            rid: Some(rid),
+            records: vec![
+                LogRecord::SetXattr {
+                    ino: dirs[1],
+                    name: "user.v".into(),
+                    value: "one".into(),
+                    time_ns: 6,
+                },
+                LogRecord::Completed { rid },
+            ],
+            deps: constellation_meta::Position::ZERO,
+        };
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegSealed {
+                req: seal,
+                gen: GEN,
+                sealed: true,
+                txs: vec![ran],
+                prev_roots: Vec::new(),
+            },
+        });
+        assert!(h.core.dl.gens[&GEN].ended, "premise: the tail ended it");
+        assert_eq!(runs_of(&h, rid), 1, "premise: the row is here");
+        // (The backup has the directory now, and dies too.)
+        let next = h.meta.delegation_table().get(dirs[1]).unwrap().gen;
+        archive_and_step(&mut h);
+        h.core.dl.gens.get_mut(&next).unwrap().group.backups.clear();
+        h.core.dw.set_until_for_tests(next, w(h.now));
+        let mut out = Vec::new();
+        h.core.on_deleg_expiry(h.clk(), next, &h.meta, &mut out);
+        assert!(h.core.dl.gens[&next].ended, "premise");
+        archive_and_step(&mut h);
+        regrow(&mut h, dirs[1]);
+        archive_and_step(&mut h);
+        assert!(
+            own_grant_of(&h, dirs[1]).is_some(),
+            "premise: the root's: {:?}",
+            h.meta.delegation_table().get(dirs[1])
+        );
+        let before = runs_of(&h, rid);
+        drain_for(&mut h, 20);
+        assert_eq!(runs_of(&h, rid), before, "it ran again");
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        assert_eq!(h.core.stats.root_own_says_mine, 0);
+    }
+
+    /// A root that has just taken over finds the op in the tail it adopts, or
+    /// in an inbox batch its gate drains. Behind the gate it gives no word; once
+    /// it is open, and the keys are its own stream's, the outcome is here.
+    #[test]
+    fn a_new_root_finds_a_replay_in_the_tail_or_the_inbox_before_its_word() {
+        for from_inbox in [false, true] {
+            let (mut h, dirs) = root_with_peer(Some(500));
+            h.hold(
+                2,
+                Some(PendingGate {
+                    epoch: 2,
+                    takeover: true,
+                    marker_shipped: true,
+                    drained: false,
+                    fast_prev: false,
+                    backup_tail_epoch: None,
+                    shippable: true,
+                    fence_only: false,
+                }),
+            );
+            let op = value_of(dirs[0], "one");
+            let batch = super::inbox_batch(1, 0, 9, &op);
+            let rid = h.rid(9);
+            h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+            drain_for(&mut h, 20);
+            assert_eq!(runs_of(&h, rid), 0, "ran behind the gate");
+            if from_inbox {
+                let (now, mut out) = (h.clk(), Vec::new());
+                h.core
+                    .inbox_drain(now, vec![batch], now.wait, &h.meta, &mut out)
+                    .unwrap();
+            } else {
+                constellation_meta::execute_mutate(&h.meta, &op, Some(rid)).unwrap();
+            }
+            assert_eq!(runs_of(&h, rid), 1, "premise ({from_inbox})");
+            assert!(!h.meta.pending_replays().unwrap().is_empty(), "premise");
+            h.hold(2, None);
+            root_dominates(&mut h, dirs[0]);
+            assert!(own_grant_of(&h, dirs[0]).is_some(), "premise: granted");
+            drain_for(&mut h, 20);
+            archive_and_step(&mut h);
+            drain_for(&mut h, 20);
+            assert!(runs_of(&h, rid) <= 1, "it ran again ({from_inbox})");
+            assert!(h.meta.pending_replays().unwrap().is_empty());
+            assert_eq!(h.core.stats.root_own_says_mine, 0, "{from_inbox}");
+        }
+    }
+
+    /// The op's batch is still in an inbox: the offer only starts to withdraw
+    /// it, so no word stays. The node is deposed, its stream lives on, and the
+    /// op's next turn asks the new root instead of running on the old word.
+    #[test]
+    fn a_word_does_not_outlive_an_offer_that_only_withdrew_a_batch() {
+        let (mut h, _, own, _, rid) = own_stream_and_a_replay();
+        let key = constellation_store_s3::inbox::InboxKey {
+            epoch: 1,
+            node: 1,
+            n: 7,
+        };
+        let stream = h.core.dl.mine.remove(&own).unwrap();
+        drain_for(&mut h, 1);
+        h.core.dl.mine.insert(own, stream);
+        let said = h.core.stats.root_own_says_mine;
+        h.core.clients.get_mut(&rid).unwrap().inbox_keys = vec![key];
+        h.advance(h.core.cfg.forward_backoff_ms.max(1));
+        fire_due_waits(&mut h);
+        assert_eq!(h.core.stats.root_own_says_mine, said + 1, "premise: given");
+        assert_eq!(h.core.stats.inbox_local_withdrawals, 1, "premise");
+        assert!(!h.core.clients[&rid].may_run_here(), "the word stays");
+        tenure_ends(&mut h);
+        assert!(h.core.dl.mine.contains_key(&own), "premise: it lives on");
+        // The tombstone has landed.
+        let c = h.core.clients.get_mut(&rid).unwrap();
+        c.inbox_keys.clear();
+        c.phase = crate::core::client::Phase::Backoff;
+        let mut out = Vec::new();
+        h.core.on_forward_backoff(h.clk(), rid, &h.meta, &mut out);
+        assert_eq!(runs_of(&h, rid), 0, "ran on the old root's word");
+        assert!(!h.core.own_op_waits_in_stream(rid), "taken on the old word");
+    }
+
+    /// An executed answer is parked: a word from before does not count.
+    #[test]
+    fn a_word_from_before_does_not_count_beside_a_parked_answer() {
+        let (mut h, _, _, _, rid) = own_stream_and_a_replay();
+        park_an_answer_of(&mut h, rid);
+        drain_for(&mut h, 1);
+        let c = h.core.clients.get_mut(&rid).expect("asked");
+        c.sequencer_says_mine();
+        drain_for(&mut h, 5);
+        assert!(h.core.rid_answer_parked(rid), "premise");
+        assert_eq!(runs_of(&h, rid), 0);
+        assert!(!h.core.clients[&rid].may_run_here());
+    }
+
+    /// The op waits in the stream on the root's word when the node is deposed,
+    /// and the stream lives on. The word lasts as long as the op waits there
+    /// (nobody else can run an op of its keys), and no longer; the op runs at
+    /// most once.
+    #[test]
+    fn a_word_given_before_a_deposition_ends_when_the_op_leaves_the_stream() {
+        let (mut h, dirs, own, _) = own_stream_beside_an_unshipped_append();
+        let rid = h.rid(9);
+        let op = value_of(dirs[0], "one");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        drain_for(&mut h, 1);
+        assert!(h.core.own_op_waits_in_stream(rid), "premise");
+        assert!(h.core.clients[&rid].may_run_here(), "premise: the word");
+        tenure_ends(&mut h);
+        assert!(h.core.dl.mine.contains_key(&own), "premise: it lives on");
+        let holds = |h: &Harness, at: &str| {
+            let word = (h.core.clients.get(&rid)).is_some_and(|c| c.may_run_here());
+            assert_eq!(word, h.core.own_op_waits_in_stream(rid), "{at}");
+            assert!(runs_of(h, rid) <= 1, "{at}");
+        };
+        holds(&h, "deposed");
+        strand_after_the_tenure(&mut h);
+        holds(&h, "stranded");
+        for turn in 0..5 {
+            some_ticks(&mut h);
+            holds(&h, &format!("turn {turn}"));
+        }
+        // The stream lets it go: the new root is asked.
+        let mut out = Vec::new();
+        let parked = std::mem::take(&mut h.core.dl.mine.get_mut(&own).unwrap().parked);
+        assert!(!parked.is_empty(), "premise: it still waits");
+        for p in parked {
+            h.core.answer_not_owner(h.clk(), p, 2, &h.meta, &mut out);
+        }
+        holds(&h, "let go");
+        assert_eq!(runs_of(&h, rid), 0);
+    }
+
     /// Only the root in force gives the word: not once its tenure is over, nor
     /// behind the gate of the next one, nor while it hands the lease over.
     #[test]
@@ -118594,12 +118820,12 @@ mod root_own_sticky {
                 "the settle was answered: the scenario does not hold it"
             );
         }
-        // No stall: the answer exists now (the sequencer says the op is
-        // ours and has not run it); the settle's live timer takes it.
+        // No stall: the parked answer is gone, so the root says that the op is
+        // the stream's; the settle's live timer takes it.
         let resolved = h.core.stats.settles_backoff_resolved;
         let taken = h.core.stats.deleg_retry_executed;
-        let c = h.core.clients.get_mut(&rids[0]).expect("held");
-        c.sequencer_says_mine();
+        h.core.rd.parked_rids.remove(&rids[0]).expect("parked");
+        let c = h.core.clients.get(&rids[0]).expect("held");
         let timer = c.timer.expect("the settle has its live timer");
         h.step(Event::Timer { id: timer });
         assert_eq!(

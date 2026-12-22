@@ -6023,21 +6023,24 @@ impl Core {
                         // This node is the sequencer the stream would ask. The
                         // caller found no outcome of the rid here, and if no
                         // executed answer waits for it either, it has not run:
-                        // `Held { yours }`, as a delegate's forward hears it.
-                        if !self.rid_answer_parked(rid) {
-                            if let Some(c) =
-                                (self.clients.get_mut(&rid)).filter(|c| !c.may_run_here())
-                            {
+                        // `Held { yours }`, as a delegate's forward hears it. An
+                        // earlier word does not count, and this one lasts while
+                        // the op waits in the stream (`answer_not_owner`).
+                        let answer_waits = self.rid_answer_parked(rid);
+                        if let Some(c) = self.clients.get_mut(&rid) {
+                            c.unsay_mine();
+                            if !answer_waits && !c.may_run_here() {
                                 c.sequencer_says_mine();
                                 self.stats.root_own_says_mine += 1;
                             }
                         }
-                        if !self.offer_to_own_delegation(now, rid, replica, out) {
-                            // (The word was for this offer: the next one
-                            // looks again.)
+                        let taken = self.offer_to_own_delegation(now, rid, replica, out);
+                        if !self.own_op_waits_in_stream(rid) {
                             if let Some(c) = self.clients.get_mut(&rid) {
                                 c.unsay_mine();
                             }
+                        }
+                        if !taken {
                             // The stream does not take it yet (the op was sent
                             // to a sequencer that may have run it, or the stream
                             // is not honoured): asked again after a back-off,
