@@ -1842,8 +1842,10 @@ pub(crate) struct DelegationState {
     /// `finish` is deferred to the parked continuation).
     pub pending_exec: BTreeSet<Rid>,
     pub(crate) stream_timer: Option<TimerId>,
-    /// When `stream_timer` fires: a tick replaces a later probe's.
-    pub(crate) stream_due: WaitMs,
+    /// When `stream_timer` fires, if it was armed for a probe
+    /// ([`DelegateState::probed`]) alone: only such a one makes way for an
+    /// earlier one.
+    pub(crate) stream_probe_due: Option<WaitMs>,
     /// Path B: the generations of this node the table lists that are not
     /// installed yet because an ended generation's rows wait for its end
     /// (`delegation_sync`), by generation: since when, the ended
@@ -8469,19 +8471,30 @@ impl Core {
         }
     }
 
-    fn arm_stream_tick(&mut self, now: Now, out: &mut Vec<Action>) {
+    pub(super) fn arm_stream_tick(&mut self, now: Now, out: &mut Vec<Action>) {
         self.arm_stream_at(now.wait.plus(self.cfg.delegation_stream_tick_ms), out);
     }
 
-    fn arm_stream_at(&mut self, at: WaitMs, out: &mut Vec<Action>) {
+    /// The stream step runs at `at`, or when the timer that is armed fires. A
+    /// probe's may be seconds away and is replaced by an earlier one.
+    pub(super) fn arm_stream_at(&mut self, at: WaitMs, out: &mut Vec<Action>) {
         if let Some(t) = self.dl.stream_timer {
-            if self.dl.stream_due <= at {
+            if self.dl.stream_probe_due.is_none_or(|due| due <= at) {
                 return;
             }
             self.cancel_timer(t, out);
         }
         self.dl.stream_timer = Some(self.set_timer_wait(at, Timer::DelegStream, out));
-        self.dl.stream_due = at;
+        self.dl.stream_probe_due = None;
+    }
+
+    /// [`Self::arm_stream_at`] for a probe that is due at `at`.
+    pub(super) fn arm_probe_at(&mut self, at: WaitMs, out: &mut Vec<Action>) {
+        let armed = self.dl.stream_timer;
+        self.arm_stream_at(at, out);
+        if self.dl.stream_timer != armed {
+            self.dl.stream_probe_due = Some(at);
+        }
     }
 
     pub(crate) fn on_deleg_stream_timer(
@@ -9154,7 +9167,7 @@ impl Core {
             self.deleg_poke_root(now, gen, root, since, out);
         }
         if let Some(at) = probe_at {
-            self.arm_stream_at(at, out);
+            self.arm_probe_at(at, out);
         }
         let gens: Vec<u64> = self.dl.mine.keys().copied().collect();
         for gen in gens {

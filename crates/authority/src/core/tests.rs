@@ -94745,6 +94745,40 @@ mod step5_sticky_release {
         assert!(!answer.contains("Granted"), "{answer}");
     }
 
+    /// How long until `h`'s stream timer fires.
+    fn stream_timer_in(h: &Harness) -> i64 {
+        let id = h.core.dl.stream_timer.expect("no timer of its own");
+        match h.core.timer_at(id) {
+            Some(super::super::TimerAt::Wait(at)) => at.since(h.clk().wait),
+            _ => panic!("the stream timer is not armed on the wait clock"),
+        }
+    }
+
+    /// Only a probe's timer makes way for an earlier one: any other that is
+    /// armed stays, as before there were probes. Fails when a tick replaces a
+    /// renewal's resend (the streams' schedule then changes everywhere).
+    #[test]
+    fn a_tick_replaces_only_a_probes_timer() {
+        let (mut h, ..) = answered_and_released_to_root_1(|_, _| ());
+        let (now, tick) = (h.clk(), h.core.cfg.delegation_stream_tick_ms);
+        let mut out = Vec::new();
+        for (probe, after) in [(false, 9 * tick), (true, tick)] {
+            h.core.dl.stream_timer = None;
+            let at = now.wait.plus(9 * tick);
+            if probe {
+                h.core.arm_probe_at(at, &mut out);
+            } else {
+                h.core.arm_stream_at(at, &mut out);
+            }
+            assert_eq!(stream_timer_in(&h), 9 * tick as i64);
+            h.core.arm_stream_tick(now, &mut out);
+            assert_eq!(stream_timer_in(&h), after as i64, "probe {probe}");
+        }
+        // The tick took the probe's place: it is no probe's any more.
+        h.core.arm_stream_at(now.wait.plus(1), &mut out);
+        assert_eq!(stream_timer_in(&h), tick as i64);
+    }
+
     /// Steps `h` for `ms` on its own stream timer alone, every ask answered
     /// by `answer`; how many asks went out, and whether the lease was read.
     fn probes_in(
@@ -94784,7 +94818,7 @@ mod step5_sticky_release {
             }
             if next.is_empty() {
                 let id = h.core.dl.stream_timer.expect("no timer of its own");
-                let due = h.core.dl.stream_due.since(h.clk().wait).max(0) as u64;
+                let due = stream_timer_in(h).max(0) as u64;
                 h.advance(due);
                 next = h.step(Event::Timer { id });
             }
@@ -95008,7 +95042,7 @@ mod step5_sticky_release {
             Some(stream_ack_committed(1, req, round, 2, 0))
         });
         let tick = h.core.cfg.delegation_stream_tick_ms as i64;
-        let due = |h: &Harness| h.core.dl.stream_due.since(h.clk().wait);
+        let due = stream_timer_in;
         // (To between two asks: the last one is still out.)
         for _ in 0..10 {
             let d = &h.core.dl.mine[&7];
