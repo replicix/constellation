@@ -480,6 +480,35 @@ fn a_late_append_of_shipped_rows_leaves_no_gap_in_the_store() {
     assert_eq!(stored(&b), [5]);
 }
 
+/// A segment that carries a row ahead of a deferred one says that the log
+/// carries the epoch through the row below the deferred one, no further: a
+/// late append of the deferred row is stored and acknowledged, before and
+/// after a restart.
+#[test]
+fn a_late_append_of_a_deferred_row_is_stored() {
+    let shipped_ahead = || {
+        let mut b = Harness::new(2);
+        assert_eq!(append(&mut b, 1, &[1, 2], 0), 2);
+        assert_eq!(append(&mut b, 4, &[4], 0), 2);
+        let segment = crate::segment::encode(1, 1, 2, &[1, 2, 4], &[], &[]).unwrap();
+        let now = b.clk();
+        b.core
+            .apply_incoming(now, 1, &segment, &b.meta, &mut Vec::new())
+            .unwrap();
+        assert_eq!(b.core.bk.logged, 2);
+        b
+    };
+    let mut b = shipped_ahead();
+    assert_eq!(append(&mut b, 3, &[3], 0), 4);
+    assert_eq!(seal(&mut b), Some((vec![3, 4], 4)));
+
+    let mut b = shipped_ahead();
+    restart(&mut b);
+    assert_eq!(b.core.bk.logged, 2);
+    assert_eq!(append(&mut b, 3, &[3], 0), 3);
+    assert_eq!(stored(&b), [3]);
+}
+
 /// A waiting hole over several rows, the first of which have shipped since,
 /// is stored: what it brings begins below the gap's end.
 #[test]
