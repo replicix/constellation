@@ -580,6 +580,26 @@ mod tests {
         }
     }
 
+    /// A delegate's stream is kept until its generation ends: only what the
+    /// log does not carry yet is held for it.
+    #[test]
+    fn a_delegates_rows_the_log_carries_are_not_held_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Meta::open(dir.path().join("meta.db")).unwrap();
+        let gen = (3 << 32) | 1;
+        let tx = |idx| crate::DelegateTx {
+            idx,
+            rid: None,
+            records: Vec::new(),
+            deps: Default::default(),
+        };
+        meta.deleg_backup_append(gen, 0, &[tx(1), tx(2)]).unwrap();
+        assert_eq!(meta.unshipped().unwrap().held_for_others, 2);
+        meta.kv_set(&crate::store::local::deleg_log_idx_key(gen), "1")
+            .unwrap();
+        assert_eq!(meta.unshipped().unwrap().held_for_others, 1);
+    }
+
     #[test]
     fn a_store_that_cannot_be_opened_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -658,6 +678,7 @@ mod tests {
             .unwrap()
             .installed());
         assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);
+        // Having left changes nothing about what the store holds.
         meta.kv_set("left", "1").unwrap();
         assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);
     }

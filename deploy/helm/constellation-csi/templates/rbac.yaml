@@ -98,10 +98,7 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get]
-  # A kept engine pod: its condition and the event that says why.
-  - apiGroups: [""]
-    resources: [pods/status]
-    verbs: [patch]
+  # A kept engine pod: the event that says why.
   - apiGroups: [""]
     resources: [events]
     verbs: [create]

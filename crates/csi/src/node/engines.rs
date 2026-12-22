@@ -245,6 +245,8 @@ pub struct Drift {
 #[derive(Clone)]
 pub struct Replacement {
     pub pod: String,
+    /// The uid it was created with: what a delete of it is fenced by.
+    pub uid: Option<String>,
     /// Its handoff socket (`node.handoff`'s receiving phases).
     pub handoff: Arc<dyn ControlClient>,
 }
@@ -730,6 +732,7 @@ impl NodeEngines for InMemoryNodeEngines {
         }
         engine.standby = Some(standby.clone());
         Ok(Replacement {
+            uid: None,
             pod: format!("constellation-engine-{unit}-{}-next", self.node),
             handoff: standby,
         })

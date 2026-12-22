@@ -65,6 +65,18 @@ fn phase(hook: &Option<PhaseHook>, name: &str) {
     }
 }
 
+/// The refusal to start a node that has left, saying what would go with its
+/// store: whoever owns the state dir decides by it whether to delete it.
+fn departed(meta: &Meta, why: String) -> anyhow::Error {
+    use constellation_control::proto::types::{LEFT_STORE_EMPTY, LEFT_STORE_HOLDS};
+    let held = match meta.unshipped() {
+        Ok(held) if held.is_empty() => LEFT_STORE_EMPTY.to_string(),
+        Ok(held) => format!("{LEFT_STORE_HOLDS}{held}"),
+        Err(e) => format!("{LEFT_STORE_HOLDS}what cannot be read ({e})"),
+    };
+    anyhow::anyhow!("{why}\n{held}")
+}
+
 /// Everything that opens one node of one filesystem (plan 31 §4): what
 /// the daemon's `mount` flags and the registry say about it.
 pub struct EngineConfig {
@@ -637,11 +649,12 @@ impl Engine {
         let background = crate::lifecycle::BackgroundGate::new();
         spawn_vacuum(&meta, &background);
         if matches!(meta.kv_get("left")?.as_deref(), Some("1")) {
-            bail!(
-                "this state directory has permanently left the cluster \
-                 (kv left=1); mount with a fresh --state-dir to re-enroll \
-                 under a new node id"
-            );
+            return Err(departed(
+                &meta,
+                "this state directory has permanently left the cluster (kv left=1); mount with \
+                 a fresh --state-dir to re-enroll under a new node id"
+                    .into(),
+            ));
         }
         // Node identity: claim a cluster-unique id on first mount of this
         // state dir; it scopes ino allocation and marks log segment origin.
@@ -669,10 +682,13 @@ impl Engine {
             ))
             .context("leave: outcome unknown, waiting for S3")?;
         if left {
-            bail!(
-                "node {node_id} has left the cluster (its retirement had landed); mount with a \
-                 fresh --state-dir to re-enroll under a new node id"
-            );
+            return Err(departed(
+                &meta,
+                format!(
+                    "node {node_id} has left the cluster (its retirement had landed); mount \
+                     with a fresh --state-dir to re-enroll under a new node id"
+                ),
+            ));
         }
         // A remount whose registry record was retired (or deleted) under us
         // must not silently reclaim that id.
@@ -680,14 +696,24 @@ impl Engine {
             store.inner().clone(),
             node_id,
         ))? {
-            None => bail!(
-                "node {node_id} has no registry record; an operator may have \
-                 retired it. Use a fresh --state-dir to claim a new id"
-            ),
-            Some(info) if info.retired => bail!(
-                "node {node_id} is retired in the registry; use a fresh \
-                 --state-dir to re-enroll under a new id"
-            ),
+            None => {
+                return Err(departed(
+                    &meta,
+                    format!(
+                        "node {node_id} has no registry record; an operator may have retired \
+                         it. Use a fresh --state-dir to claim a new id"
+                    ),
+                ))
+            }
+            Some(info) if info.retired => {
+                return Err(departed(
+                    &meta,
+                    format!(
+                        "node {node_id} is retired in the registry; use a fresh --state-dir \
+                         to re-enroll under a new id"
+                    ),
+                ))
+            }
             Some(_) => {}
         }
         if first_mount {
@@ -3319,6 +3345,21 @@ fn remove_live_subtree(meta: &Meta, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who owns the state dir deletes it on the first of these words.
+    #[test]
+    fn a_departed_node_says_what_its_store_still_holds() {
+        use constellation_control::proto::types::{LEFT_STORE_EMPTY, LEFT_STORE_HOLDS};
+        use constellation_meta::MetaStore as _;
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Meta::open(dir.path().join("meta.db")).unwrap();
+        let said = departed(&meta, "gone".into()).to_string();
+        assert!(said.contains(LEFT_STORE_EMPTY), "{said}");
+        meta.mkdir(1, "acked", 0o755, 0, 0).unwrap();
+        let said = departed(&meta, "gone".into()).to_string();
+        assert!(said.contains(LEFT_STORE_HOLDS), "{said}");
+        assert!(!said.contains(LEFT_STORE_EMPTY), "{said}");
+    }
     use crate::{EngineHost, EngineProfile, FsId, P2pMode, ResourceBudget, ViewQos};
     use constellation_fs_core::types::ROOT_INO;
     use constellation_vfs::{Blocking, Caller, Name, OpCtx, OpKind, OpenFlags, OpenOwner, Vfs};

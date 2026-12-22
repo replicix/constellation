@@ -174,6 +174,8 @@ pub struct InMemoryControl {
     /// A leave is under way ([`InMemoryControl::hang_next_leave`]).
     leave_running: std::sync::atomic::AtomicBool,
     unshipped: std::sync::Mutex<Option<UnshippedReport>>,
+    /// What a leave that succeeds finds left behind.
+    unshipped_after_leave: std::sync::Mutex<Option<UnshippedReport>>,
 }
 
 /// [`InMemoryControl`]'s side of a socket handoff (plan 37 §8): the
@@ -260,6 +262,7 @@ impl InMemoryControl {
             leave_answer_lost: Default::default(),
             leave_running: Default::default(),
             unshipped: Default::default(),
+            unshipped_after_leave: Default::default(),
         }
     }
 
@@ -723,6 +726,11 @@ impl InMemoryControl {
     /// What `node.unshipped` answers (`None`: it cannot).
     pub fn set_unshipped(&self, report: Option<UnshippedReport>) {
         *self.unshipped.lock().unwrap() = report;
+    }
+
+    /// What `node.unshipped` answers once a `node.leave` has succeeded.
+    pub fn set_unshipped_after_leave(&self, report: UnshippedReport) {
+        *self.unshipped_after_leave.lock().unwrap() = Some(report);
     }
 
     /// Refuse the next `n` `node.leave` calls (as an open continuation
@@ -1757,6 +1765,9 @@ impl ControlClient for InMemoryControl {
             return Err(ControlError::failed(
                 "cannot leave while a continuation epoch is open",
             ));
+        }
+        if let Some(after) = self.unshipped_after_leave.lock().unwrap().take() {
+            *self.unshipped.lock().unwrap() = Some(after);
         }
         self.leaves.lock().unwrap().push(params.node_id);
         if let Some(id) = params.node_id {

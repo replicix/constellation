@@ -126,7 +126,8 @@ use constellation_control::proto::types::{
     LeaveParams, MkdirParams, PeerListing, Pong, QuotaStatus, RenameParams, SnapshotCreateParams,
     SnapshotCreated, SnapshotDeleteParams, SnapshotHeld, SnapshotHoldParams, SnapshotListParams,
     SnapshotListing, ViewInfo, ViewListParams, ViewListing, ViewMountParams, ViewStatsParams,
-    ViewStatsReport, ViewUnmountParams, XattrParams, XattrResult,
+    ViewStatsReport, ViewUnmountParams, XattrParams, XattrResult, LEFT_STORE_EMPTY,
+    LEFT_STORE_HOLDS,
 };
 use constellation_control::proto::{ControlError, ErrorKind};
 use constellation_control::transport::StreamTransport;
@@ -1233,6 +1234,9 @@ fn build_engine_pod(
             }),
             containers: vec![Container {
                 name: ENGINE_CONTAINER.into(),
+                // An engine that finds it has left says so as it exits
+                // (`controller_pods::departed`).
+                termination_message_policy: Some("FallbackToLogsOnError".into()),
                 image: Some(cfg.image.clone()),
                 image_pull_policy: cfg.image_pull_policy.clone(),
                 command: Some(vec![ENGINE_BIN.into()]),
@@ -1444,13 +1448,18 @@ async fn ensure_pod_ready(
                     "engine pod terminated; replacing it (an emptyDir state dir went with it, \
                      with whatever it had not shipped)"
                 );
-                let _ = pods.delete(name, &DeleteParams::default()).await;
+                controller_pods::delete_as_read(pods, &pod).await?;
                 last = Some(pod);
             }
             // Its engine left the registry (`controller_pods`): never
             // served from again.
             Some(pod) if controller_pods::has_left(&pod) => {
                 controller_pods::delete_left(pods, name, &pod).await?;
+                last = Some(pod);
+            }
+            // It left, its store holds nothing, and it exits at every start.
+            Some(pod) if controller_pods::departed(&pod) == Some(None) => {
+                controller_pods::delete_as_read(pods, &pod).await?;
                 last = Some(pod);
             }
             Some(pod) if pod_ready(&pod) => return Ok(pod),
@@ -1627,6 +1636,7 @@ impl EnginePodManager {
     /// The pod, created from `spec` when absent and recreated when it has
     /// terminated, once it is `Ready`.
     async fn ensure_ready(&self, name: &str, spec: Option<&Pod>) -> Result<Pod, ControlError> {
+        self.judge_departed(name).await?;
         ensure_pod_ready(&self.pods, name, spec, self.cfg.ready_timeout).await
     }
 
@@ -1756,10 +1766,11 @@ impl EnginePodManager {
         secrets: &Secrets,
     ) -> Result<PoolClient, ControlError> {
         let lock = self.bringup_lock(name);
-        let _guard = lock.lock().await;
         self.remember(name, secrets);
         let deadline = Instant::now() + self.cfg.ready_timeout;
         loop {
+            // Not held while waiting: the retire that is waited out needs it.
+            let _guard = lock.lock().await;
             let pod = self.ensure_ready(name, spec).await?;
             match self.hold(name, &pod).await? {
                 Held::Yes(hold) => {
@@ -1770,6 +1781,7 @@ impl EnginePodManager {
                     });
                 }
                 Held::Retiring if Instant::now() < deadline => {
+                    drop(_guard);
                     tokio::time::sleep(Duration::from_secs(1)).await
                 }
                 Held::Retiring => return Err(retiring_error(name)),
@@ -2147,7 +2159,11 @@ fn respawn(old: &Pod) -> Pod {
         metadata: ObjectMeta {
             name: old.metadata.name.clone(),
             namespace: old.metadata.namespace.clone(),
-            labels: old.metadata.labels.clone(),
+            // Not the filesystem uuid: it says the engine has run.
+            labels: old.metadata.labels.clone().map(|mut l| {
+                l.remove(LABEL_FS_UUID);
+                l
+            }),
             annotations: controller_pods::without_holds(old.metadata.annotations.clone()),
             owner_references: old.metadata.owner_references.clone(),
             ..Default::default()
@@ -2228,9 +2244,10 @@ impl Engines for EnginePodManager {
             return Ok(None);
         };
         let lock = self.bringup_lock(&name);
-        let _guard = lock.lock().await;
         let deadline = Instant::now() + self.cfg.ready_timeout;
         loop {
+            // Not held while waiting: the retire that is waited out needs it.
+            let _guard = lock.lock().await;
             let Some(pod) = wait_existing_ready(&self.pods, &name, self.cfg.ready_timeout).await?
             else {
                 return Ok(None);
@@ -2247,6 +2264,7 @@ impl Engines for EnginePodManager {
                     })));
                 }
                 Held::Retiring if Instant::now() < deadline => {
+                    drop(_guard);
                     tokio::time::sleep(Duration::from_secs(1)).await
                 }
                 Held::Retiring => return Err(retiring_error(&name)),
@@ -2693,10 +2711,19 @@ impl NodeEnginePods {
         })
     }
 
-    async fn delete_pod(&self, name: &str) {
-        match self.pods.delete(name, &DeleteParams::default()).await {
+    /// Delete `pod` as read: a later pod under its name is not touched.
+    async fn delete_pod(&self, pod: &Pod) {
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        let params = DeleteParams {
+            preconditions: Some(Preconditions {
+                resource_version: None,
+                uid: pod.metadata.uid.clone(),
+            }),
+            ..Default::default()
+        };
+        match self.pods.delete(name, &params).await {
             Ok(_) => tracing::info!(pod = name, "deleted engine pod"),
-            Err(e) if is_status(&e, 404) => {}
+            Err(e) if is_status(&e, 404) || is_status(&e, 409) => {}
             Err(e) => tracing::warn!(pod = name, error = %e, "deleting an engine pod"),
         }
         self.clients.lock().unwrap().remove(name);
@@ -3131,8 +3158,7 @@ impl NodeEngines for NodeEnginePods {
         }
         let pods = self.unit_pods(unit).await?;
         for pod in &pods {
-            self.delete_pod(&pod.metadata.name.clone().unwrap_or_default())
-                .await;
+            self.delete_pod(pod).await;
         }
         for pod in &pods {
             self.wait_gone(&pod.metadata.name.clone().unwrap_or_default())
@@ -3217,17 +3243,17 @@ impl NodeEngines for NodeEnginePods {
         })?;
         let name = spec.metadata.name.clone().unwrap_or_default();
         // A pod of that name is a leftover of an earlier attempt.
-        if self
+        if let Some(leftover) = self
             .pods
             .get_opt(&name)
             .await
             .map_err(|e| kube_err("reading the engine pod", e))?
-            .is_some()
         {
-            self.delete_pod(&name).await;
+            self.delete_pod(&leftover).await;
             self.wait_gone(&name).await?;
         }
-        self.pods
+        let created = self
+            .pods
             .create(&PostParams::default(), &spec)
             .await
             .map_err(|e| kube_err("creating the replacement engine pod", e))?;
@@ -3262,6 +3288,7 @@ impl NodeEngines for NodeEnginePods {
                     })) => {
                         return Ok(Replacement {
                             pod: name,
+                            uid: created.metadata.uid,
                             handoff: Arc::new(client),
                         })
                     }
@@ -3274,7 +3301,7 @@ impl NodeEngines for NodeEnginePods {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        self.delete_pod(&name).await;
+        self.delete_pod(&created).await;
         Err(ControlError::unavailable(format!(
             "replacement engine pod {name} did not wait as a handoff standby: {why}"
         )))
@@ -3290,9 +3317,8 @@ impl NodeEngines for NodeEnginePods {
         let engine = self.dial(&pod, unit).await?;
         // The old pod exited after its commit; its object goes now.
         for old in self.unit_pods(unit).await? {
-            let name = old.metadata.name.clone().unwrap_or_default();
-            if name != replacement.pod {
-                self.delete_pod(&name).await;
+            if old.metadata.name.as_deref() != Some(replacement.pod.as_str()) {
+                self.delete_pod(&old).await;
             }
         }
         self.event(
@@ -3306,7 +3332,10 @@ impl NodeEngines for NodeEnginePods {
     }
 
     async fn discard_replacement(&self, _unit: &str, replacement: Replacement) {
-        self.delete_pod(&replacement.pod).await;
+        let mut pod = Pod::default();
+        pod.metadata.name = Some(replacement.pod);
+        pod.metadata.uid = replacement.uid;
+        self.delete_pod(&pod).await;
     }
 
     async fn replacement_ended(&self, _unit: &str, replacement: &Replacement) -> Option<String> {
@@ -3345,8 +3374,7 @@ impl NodeEngines for NodeEnginePods {
 
     async fn retire(&self, unit: &str) -> Result<(), ControlError> {
         for pod in self.unit_pods(unit).await? {
-            self.delete_pod(&pod.metadata.name.clone().unwrap_or_default())
-                .await;
+            self.delete_pod(&pod).await;
         }
         Ok(())
     }
@@ -3545,6 +3573,34 @@ mod tests {
         let mut cfg = cfg();
         cfg.host_root = root.display().to_string();
         NodeEnginePods::new(client, cfg, "node-a".into()).await
+    }
+
+    /// A delete is fenced by the pod it was decided for.
+    #[tokio::test]
+    async fn a_node_plugin_deletes_only_the_pod_it_read() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let seen = seen.clone();
+            async move {
+                let body = req.into_body().collect_bytes().await.unwrap();
+                seen.lock().unwrap().push(body);
+                let status = serde_json::json!({"kind": "Status", "apiVersion": "v1",
+                    "metadata": {}, "status": "Success"});
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    status.to_string().into_bytes(),
+                )))
+            }
+        });
+        let client = kube::Client::new(service, "constellation-csi");
+        let plugin = NodeEnginePods::new(client, cfg(), "node-a".into()).await;
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("p".into());
+        pod.metadata.uid = Some("uid-7".into());
+        plugin.delete_pod(&pod).await;
+        let sent: serde_json::Value =
+            serde_json::from_slice(bodies.lock().unwrap().last().unwrap()).unwrap();
+        assert_eq!(sent["preconditions"]["uid"], "uid-7");
     }
 
     /// A node identity whose store holds a change that is not in the bucket.
@@ -3805,10 +3861,13 @@ mod tests {
         let next = controller_replacement(&pod, &new_cfg);
         assert!(!drifted_from(&next, &new_cfg));
         assert_eq!(next.metadata.name, pod.metadata.name);
-        assert_eq!(
-            next.metadata.labels.as_ref().unwrap()[LABEL_FS_UUID],
-            "uuid-1"
-        );
+        // The uuid says an engine has run: not the fresh one.
+        assert!(!next
+            .metadata
+            .labels
+            .as_ref()
+            .unwrap()
+            .contains_key(LABEL_FS_UUID));
         let (old_spec, spec) = (pod.spec.as_ref().unwrap(), next.spec.as_ref().unwrap());
         assert_eq!(spec.node_name, None, "placed by the scheduler anew");
         assert_eq!(spec.volumes, old_spec.volumes);

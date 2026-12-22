@@ -734,6 +734,11 @@ pub struct HandoverStatus {
     pub last_error: Option<String>,
 }
 
+/// An engine that refuses to start because it has left says one of these as
+/// it exits: its store holds nothing the log lacks, or what follows.
+pub const LEFT_STORE_EMPTY: &str = "constellation: left the cluster; its store holds nothing";
+pub const LEFT_STORE_HOLDS: &str = "constellation: left the cluster; its store still holds ";
+
 /// `node.unshipped`: what exists only in this node's state dir.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnshippedReport {

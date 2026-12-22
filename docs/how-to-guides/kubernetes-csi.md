@@ -454,6 +454,18 @@ no `preStop` hook or disruption budget for it. If it cannot ship in that time
 (object store unreachable, a hard eviction with no grace period, a lost node),
 what only it held is lost, and no event says so.
 
+**Before `helm uninstall` or deleting the namespace:** the controller's engine
+pods are removed by Kubernetes without leaving their pools, and their
+`emptyDir`s go with them. First make sure nothing is left behind in each:
+
+```bash
+kubectl -n constellation-csi exec <controller-engine-pod> -c engine -- \
+    constellation status pool --state-dir /var/lib/constellation/state
+```
+
+The object store must be reachable, and the engine's journal and upload backlogs
+(`spool`) must read 0. The chart has no hook that does this for you.
+
 **Common failures:**
 
 | Symptom | Cause |
@@ -465,6 +477,7 @@ what only it held is lost, and no event says so.
 | Engine pod waiting, log says the credentials were refused | Wrong key pair or passphrase in the Secret. The pod keeps waiting and never starts on bad credentials |
 | `kubectl drain` waits on engine pods | Expected while their volumes are still mounted: the workload pods go first, then the node plugin removes the idle engine pods (`node.drain.*`) |
 | Node plugin logs `the spent node identity ... is kept` | The retired engine's state dir (under `<hostRoot>/node-identity/`) holds changes that are not in the bucket, or cannot be read. The plugin deletes it only once it reads as holding nothing (looked at again on each idle-GC pass); delete it by hand only if that data may be lost |
-| A controller-owned engine pod stays after a delete, condition `constellation.replicix.com/DeletionBlocked` | The pod is deleted only once its engine is confirmed to have left the pool, and it has not: the leave was refused, timed out or could not be asked, or may still be running. The event gives the reason and what the engine says it holds. The controller asks again with back-off (every 10 seconds while a leave may be running, and requests for that pool wait meanwhile); usually the object store has to be reachable again, or an epoch or another node's claim has to end. There is no time limit: a pod that can never leave stays. To delete it and lose what only it holds: `kubectl -n <namespace> annotate pod <pod> constellation.replicix.com/force-delete=discard-unshipped` |
+| A controller-owned engine pod stays after a delete, annotation `constellation.replicix.com/deletion-blocked` and event `DeletionBlocked` | The pod is deleted only once its engine is confirmed to have left the pool and to hold nothing, and it has not: the leave was refused, timed out or could not be asked, may still be running, or the engine holds changes the bucket does not have, its own or copies for other nodes. The event gives the reason. The controller asks again with back-off (every 10 seconds while a leave may be running; requests for that pool wait or fail meanwhile). Usually the object store has to be reachable again, or an epoch or another node's claim has to end. There is no time limit. To delete the pod and lose what only it holds, run the command the event gives: `kubectl -n <namespace> annotate --overwrite pod <pod> constellation.replicix.com/force-delete=discard-unshipped:<pod uid>/<block id>`. It answers that block only, takes effect at the next look (within 5 minutes), and is withdrawn with the block if a request uses the pod first |
+| A controller-owned engine pod restarts, its log says the node `has left the cluster` or `is retired` | The engine left, or was retired, and its container started again. If it says its store holds nothing, the controller replaces the pod at the next request for that pool. Otherwise the pod is kept and requests for the pool fail; the event gives what it holds and the force command above |
 | Node plugin warns `the engine pod did not leave the registry` or `cannot ask its engine` | The same for a node's engine pod, whose state is on the node's disk: the pod and its node identity are kept and it is asked again on each idle-GC pass. Fix what the message names. A pod that never answers is removed only if its state reads as holding nothing that is not in the bucket |
 | Deleted volumes' space comes back late | The purge worker empties `/.trash` every `purge.interval` after `purge.grace`, within `purge.opsPerSecond` / `bytesPerSecond`, then bucket GC reclaims the chunks |
