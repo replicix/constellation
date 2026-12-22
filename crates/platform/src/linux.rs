@@ -89,14 +89,14 @@ fn flock_holder_pids(lock: &Path) -> Vec<u32> {
     if let Some((major, minor)) = superblock_dev(&file) {
         keys.push(key(major, minor));
     }
-    // `/proc/locks` is a seq_file: the kernel walks the lock list afresh for
-    // each `read(2)` and does not hold it between two, so a lock added or
-    // dropped meanwhile by any process of the host (a busy host has many)
-    // can make a snapshot skip a line that was there throughout. A lock
-    // that reads as absent is therefore looked for again; one that is
-    // really released stays absent in every snapshot.
-    for _ in 0..PROC_LOCKS_SNAPSHOTS {
-        let Some(locks) = read_proc_locks() else {
+    // `/proc/locks` is a seq_file: the kernel returns about a page of lines
+    // per `read(2)`, holds the list only within one, and resumes the next at
+    // a line number. Locks dropped in between by any process of the host
+    // move a line that was there throughout back over that boundary, and it
+    // is skipped. A lock that reads as absent is therefore looked for again;
+    // one that is really released stays absent in every snapshot.
+    for first_read in PROC_LOCKS_FIRST_READS {
+        let Some(locks) = read_proc_locks(first_read) else {
             return Vec::new();
         };
         let pids = flock_pids_in(&locks, &keys);
@@ -107,16 +107,29 @@ fn flock_holder_pids(lock: &Path) -> Vec<u32> {
     Vec::new()
 }
 
-/// Snapshots of `/proc/locks` taken before a lock is taken as released.
-const PROC_LOCKS_SNAPSHOTS: usize = 4;
+/// The first `read(2)`'s size in each snapshot of `/proc/locks` taken before
+/// a lock is taken as released. Where one read ends and the next begins is
+/// where a line can be skipped, and repeating the same reads repeats the same
+/// places (a reader's own walk holds up the processes that then drop their
+/// locks, so it repeats the skip too). Every other snapshot therefore starts
+/// with half a 4 KiB page, which moves those places: a line at one in one
+/// snapshot is well inside a read in the next.
+const PROC_LOCKS_FIRST_READS: [usize; 4] = [PROC_LOCKS_CAPACITY, 2048, PROC_LOCKS_CAPACITY, 2048];
 
-/// `/proc/locks` read with large buffers, so that the fewest `read(2)`s
-/// (each a point where the list may change under the reader) make up the
-/// snapshot: the kernel fills a page of lines per call.
-fn read_proc_locks() -> Option<String> {
+/// Room for a whole snapshot, so that the reads are as large as they can be.
+const PROC_LOCKS_CAPACITY: usize = 1 << 16;
+
+/// `/proc/locks`, its first `read(2)` asking for at most `first_read` bytes
+/// and the rest with large buffers: each read is a point where the list may
+/// change under the reader.
+fn read_proc_locks(first_read: usize) -> Option<String> {
     use std::io::Read;
     let mut file = File::open("/proc/locks").ok()?;
-    let mut bytes = Vec::with_capacity(1 << 16);
+    let mut bytes = Vec::with_capacity(PROC_LOCKS_CAPACITY);
+    (&mut file)
+        .take(first_read as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
     file.read_to_end(&mut bytes).ok()?;
     String::from_utf8(bytes).ok()
 }
@@ -881,6 +894,70 @@ garbage line without the separator
             assert_eq!(missed, 0, "a held lock read as released");
         });
         drop(guard);
+    }
+
+    /// The same with a list longer than one `read(2)` returns (a page), of
+    /// the locks that are hardest to see: those whose lines start a later
+    /// read just now, each skipped if a lock before it is dropped between
+    /// that read and the one before.
+    #[test]
+    fn a_flock_where_one_read_ends_is_found_while_other_locks_churn() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let locks = file_lock();
+        let dir = tempfile::tempdir().unwrap();
+        // Lines for more than two 4 KiB pages, so that reads end among
+        // them whatever else the host has locked.
+        let held: Vec<_> = (0..200)
+            .map(|n| {
+                let path = dir.path().join(format!("held{n}.lock"));
+                let guard = locks.lock(open_lock_file(&path).unwrap()).unwrap();
+                let ino = std::fs::metadata(&path).unwrap().ino();
+                (format!(":{ino}"), path, guard)
+            })
+            .collect();
+        // The held locks that a `read(2)` after the first starts with.
+        let at_boundaries = || {
+            let mut file = File::open("/proc/locks").unwrap();
+            let mut chunk = vec![0; 1 << 16];
+            let mut found = Vec::new();
+            let mut n = file.read(&mut chunk).unwrap();
+            while n > 0 {
+                n = file.read(&mut chunk).unwrap();
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                let first = text.lines().next().unwrap_or_default();
+                if let Some(inode) = first.split_whitespace().nth(5) {
+                    found.extend(held.iter().find(|(ino, ..)| inode.ends_with(ino.as_str())));
+                }
+            }
+            found
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for n in 0..4 {
+                let (locks, stop, path) = (&locks, &stop, dir.path().join(format!("{n}.lock")));
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        drop(locks.lock(open_lock_file(&path).unwrap()).unwrap());
+                    }
+                });
+            }
+            let (mut asked, mut missed) = (0, 0);
+            for _ in 0..300 {
+                for (_, path, _) in at_boundaries() {
+                    asked += 1;
+                    if !locks.holder_pids(path).contains(&std::process::id()) {
+                        missed += 1;
+                    }
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            // SAFETY: `sysconf` reads a constant of the system.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(asked > 0 || page != 4096, "no held lock started a read");
+            assert_eq!(missed, 0, "of {asked}: a held lock read as released");
+        });
     }
 
     /// A directory under the build's target dir (`target/<profile>/
