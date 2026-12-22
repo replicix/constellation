@@ -97827,6 +97827,8 @@ mod step5_sticky_release {
                 uid: 0,
                 gid: 0,
             };
+            // (Journaled while the row it depends on was here.)
+            let _off = constellation_meta::AppendGuardScope::off();
             let tag = constellation_meta::locks::LockTag::NONE;
             h.meta
                 .delegate_execute(&op, Some(h.rid(seq)), 7, deps, &tag, Now::same(0))
@@ -114810,6 +114812,19 @@ mod root_own_sticky {
         h.meta.getattr(file).unwrap().unwrap().size
     }
 
+    /// (It needs the bytes that are there.)
+    fn truncate_to(ino: Ino, size: u64) -> MutateOp {
+        MutateOp::Setattr {
+            ino,
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(size),
+            atime_ns: None,
+            mtime_ns: None,
+        }
+    }
+
     /// The drop, and the ship of its refusal, in the tenure of the write.
     fn drop_and_ship(h: &mut Harness, file: Ino) -> Vec<Action> {
         h.meta.drop_held(file, 1234).unwrap();
@@ -114918,15 +114933,7 @@ mod root_own_sticky {
             let file = a_write_to_drop_in(&mut h, dirs[0]);
             let rids: Vec<Rid> = (0..dependents).map(|i| h.rid(51 + i)).collect();
             for (i, rid) in rids.iter().enumerate() {
-                let cut = MutateOp::Setattr {
-                    ino: file,
-                    mode: None,
-                    uid: None,
-                    gid: None,
-                    size: Some(3 - i as u64),
-                    atime_ns: None,
-                    mtime_ns: None,
-                };
+                let cut = truncate_to(file, 3 - i as u64);
                 let _class =
                     constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
                 constellation_meta::execute_mutate(&h.meta, &cut, Some(*rid)).unwrap();
@@ -114981,6 +114988,89 @@ mod root_own_sticky {
             let (rid, mut all) = submit_in(&mut h, 1, dirs[0], "marker");
             all.extend(some_ticks(&mut h));
             assert!(accepted(&all, rid), "{dependents}: the stream still waits");
+        }
+    }
+
+    /// A replay ran as a root row, the next one waits in the own stream for that
+    /// row, and `drop-held` takes the row back. Until the row is committed its entry
+    /// keeps its place, and the replays run in their old order. A lone node answers
+    /// at once and forgets the entry: the op is queued again behind the later one.
+    /// That one then does not wait for it, or neither would run.
+    #[test]
+    fn a_replay_taken_back_after_it_ran_does_not_stop_the_one_behind_it() {
+        for lone in [false, true] {
+            let (mut h, dirs) = root_with_peer(Some(500));
+            root_dominates(&mut h, dirs[0]);
+            archive_and_step(&mut h);
+            ship_all(&mut h);
+            if lone {
+                h.step(Event::Peers {
+                    registry_complete: true,
+                    links: Vec::new(),
+                    lapses: 0,
+                });
+                h.core.roster.make_singleton_for_test(1);
+                let lease = &mut h.core.lease.held.as_mut().unwrap().0;
+                lease.singleton = true;
+                lease.ack_policy = replicix_objcas::AckPolicy::Local;
+                lease.backups.clear();
+                h.core.ack.peers.clear();
+                h.core.ack.candidate = None;
+                // (The bump that records it landed.)
+                h.core.ack.reconfig = None;
+                h.core.ack.reconfig_wanted = None;
+                h.core.ack.cfg_seen = None;
+                h.core.ack.spans.clear();
+                h.core.sync_cfg_spans(&h.meta);
+            }
+            assert_eq!(h.core.root_lone(), lone, "premise");
+            let file = a_write_to_drop(&mut h);
+            let (first, later) = (h.rid(51), h.rid(9));
+            for (rid, op) in [
+                (first, truncate_to(file, 3)),
+                (later, value_of(dirs[0], "two")),
+            ] {
+                h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+            }
+            let queued = |h: &Harness| -> Vec<Rid> {
+                (h.meta.pending_replays().unwrap().iter())
+                    .filter(|q| q.refused.is_none())
+                    .map(|q| q.rid)
+                    .collect()
+            };
+            for _ in 0..4 {
+                drain_for(&mut h, 1);
+                some_ticks(&mut h);
+            }
+            let runs = |h: &Harness| (runs_of(h, first), runs_of(h, later));
+            assert!(own_grant_of(&h, dirs[0]).is_some(), "{lone}: premise");
+            assert_eq!(runs(&h), (1, 0), "{lone}: premise");
+            h.meta.drop_held(file, 1234).unwrap();
+            let expected: &[Rid] = if lone {
+                &[later, first]
+            } else {
+                &[first, later, first]
+            };
+            assert_eq!(queued(&h), expected, "{lone}: premise");
+            let mut order: Vec<Rid> = Vec::new();
+            for _ in 0..60 {
+                ship_all(&mut h);
+                drain_for(&mut h, 1);
+                some_ticks(&mut h);
+                let txs = Replica::journal_txs_from(&h.meta, 0, usize::MAX);
+                order.extend(
+                    txs.iter()
+                        .flat_map(|tx| &tx.records)
+                        .filter_map(|r| match r {
+                            LogRecord::Completed { rid } if [first, later].contains(rid) => {
+                                Some(*rid)
+                            }
+                            _ => None,
+                        }),
+                );
+            }
+            assert_eq!(order, expected[..2], "{lone}: not once each");
+            assert!(queued(&h).is_empty(), "{lone}");
         }
     }
 

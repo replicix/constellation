@@ -19,7 +19,7 @@ use crate::rid::Rid;
 use crate::session::{JournalPos, Position};
 use constellation_fs_core::types::ROOT_INO;
 use fjall::Readable;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Whether a stream row may be journaled now ([`Meta::stream_premise`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -549,14 +549,20 @@ impl Meta {
         let Some(at) = rests_on.filter(|_| self.any_taken_back()) else {
             return Ok(StreamPremise::Holds);
         };
-        // (Read before the lock below, which a strand takes in its transaction.)
-        let queue = replay.map(|_| self.queue_snapshot()).transpose()?;
-        let not_ahead = |rid: Rid| {
-            queue.iter().any(|queue| {
-                let mut from_replay = (queue.entries.iter()).skip_while(|e| Some(e.rid) != replay);
-                from_replay.any(|e| e.rid == rid)
-            })
-        };
+        // The rids queued at the replay's entry or behind it, and not ahead of it
+        // too: one whose row is not committed yet is still at its old place. (Read
+        // before the lock below, which a strand takes in its transaction.)
+        let mut not_ahead = HashSet::new();
+        if replay.is_some() {
+            let queue = self.queue_snapshot()?;
+            let entries = &queue.entries;
+            let own = entries.iter().position(|e| Some(e.rid) == replay);
+            let (ahead, rest) = entries.split_at(own.unwrap_or(entries.len()));
+            not_ahead.extend(rest.iter().map(|e| e.rid));
+            for e in ahead {
+                not_ahead.remove(&e.rid);
+            }
+        }
         let mut stranded = self.root_changes_stranded.lock().unwrap();
         let Some(rows) = stranded.get_mut(&at.epoch) else {
             return Ok(StreamPremise::Holds);
@@ -574,7 +580,7 @@ impl Meta {
                     }
                     (Some(CompletedOutcome::Executed { .. }), None) => back.push(*first),
                     (Some(CompletedOutcome::Executed { .. }), Some(row)) if row.gen == gen => {}
-                    _ if not_ahead(row.rid) => {}
+                    _ if not_ahead.contains(&row.rid) => {}
                     _ => premise = StreamPremise::Absent,
                 }
             }
