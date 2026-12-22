@@ -3000,12 +3000,12 @@ impl Vfs for View {
         // never published (`lock_publish_gate`, or the flush's own stamp
         // check); the sync then answers `EIO` once every other file is
         // published.
-        let mut discarded = false;
+        let mut failed = None;
         for ino in self.writes.pending_inos() {
             match self.lock_publish_gate(ino, Fh(0), &mut waiter!(cx, r)) {
                 Ok(_) => {}
                 Err(Code::Io) => {
-                    discarded = true;
+                    failed.get_or_insert(Code::Io);
                     continue;
                 }
                 Err(code) => {
@@ -3016,17 +3016,22 @@ impl Vfs for View {
             match self.flush_inode(ino, true) {
                 Ok(()) => {}
                 // Discarded at the flush (the data's stamped grant ended,
-                // or its commit was refused for its token): as at the
-                // gate, the other files are still published.
-                Err(Code::Io) => discarded = true,
+                // or its commit was refused for its token), or a file that is
+                // gone: as at the gate, the other files are still published.
+                Err(code @ (Code::Io | Code::Stale)) => {
+                    if code == Code::Stale {
+                        self.drop_deleted_if_closed(ino);
+                    }
+                    failed.get_or_insert(code);
+                }
                 Err(code) => {
                     r.done(err(code));
                     return;
                 }
             }
         }
-        if discarded {
-            r.done(err(Code::Io));
+        if let Some(code) = failed {
+            r.done(err(code));
             return;
         }
         r.done(self.sync_barrier(self.view_root).map_err(VfsError::from));

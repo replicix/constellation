@@ -104,6 +104,11 @@ pub(super) struct WriteState {
     /// over and over, and with a small cache each round fetched the
     /// base anew.
     pub(super) sealed_base: HashMap<u64, StagedBase>,
+    /// Chunks that were all zeros at their seal, though this session wrote
+    /// only part of them: sealed without a copy, in `holes` and `zeroed` as
+    /// long as they are here. Like `sealed` ones they are made again when
+    /// another node has put something there meanwhile.
+    pub(super) sealed_zeros: HashSet<u64>,
     /// The base's content is valid only below this offset: the lowest
     /// length the file was truncated to — by this session, or by a
     /// committed `setattr(size)` the base manifest predates (its
@@ -135,6 +140,53 @@ impl WriteState {
     /// truncation, whichever is lower.
     pub(super) fn base_floor(&self, base_len: u64) -> u64 {
         self.floor.map_or(base_len, |f| f.min(base_len))
+    }
+
+    /// Whether sealed chunk `idx`, `len` bytes long in the file published
+    /// now, has bytes this session did not write, and `base` has something
+    /// else there than the base it was sealed over (`sealed_base`; not in
+    /// it: zeros). Known without reading a chunk.
+    pub(super) fn sealed_over_another_base(
+        &self,
+        idx: u64,
+        len: usize,
+        chunk_size: u32,
+        base: &ImageBase<'_>,
+    ) -> bool {
+        let start = idx * u64::from(chunk_size);
+        let end = start + u64::from(chunk_size);
+        if self.written.covers(start, end) {
+            return false;
+        }
+        let floor = self.base_floor(base.file_len);
+        let now = base
+            .chunks
+            .get(&idx)
+            .filter(|_| start < floor && !self.discarded(idx));
+        let same = match (self.sealed_base.get(&idx), now) {
+            (None, None) => true,
+            (Some(then), Some(now)) => {
+                then.hash == *now && then.until == (start + then.len).min(floor).min(end)
+            }
+            _ => false,
+        };
+        // (Sealed as a whole chunk, and now the file ends in it.)
+        let too_long = len < chunk_size as usize && self.sealed.contains_key(&idx);
+        !same || too_long
+    }
+
+    /// Whether this session punched or zeroed all of chunk `idx`: nothing in
+    /// it is the base's.
+    pub(super) fn discarded(&self, idx: u64) -> bool {
+        self.zeroed.contains(idx) && !self.sealed_zeros.contains(&idx)
+    }
+
+    /// What chunk `idx` was sealed over.
+    pub(super) fn set_sealed_base(&mut self, idx: u64, base: Option<StagedBase>) {
+        match base {
+            Some(base) => self.sealed_base.insert(idx, base),
+            None => self.sealed_base.remove(&idx),
+        };
     }
 
     /// Zero what in `data` (content of a base of length `base_len`, the
@@ -555,8 +607,7 @@ impl WriteShards {
 }
 
 /// A flush that did not publish: the errno, and the session to put back
-/// (`None`: it is gone — the failure happened before anything could be
-/// retried from it, as it always was).
+/// (`None`: it is gone, which only an injected fault does).
 pub(super) struct FlushFail {
     pub(super) errno: Code,
     pub(super) ws: Option<Box<WriteState>>,

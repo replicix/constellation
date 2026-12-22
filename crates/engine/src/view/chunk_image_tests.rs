@@ -547,6 +547,18 @@ fn a_failed_truncate_changes_no_byte() {
 /// finding 09.)
 #[test]
 fn sessions_over_a_moving_base_read_back_their_model() {
+    sessions_over_a_moving_base(false);
+}
+
+/// The same with writes of any length, also of zeros, so that chunks are
+/// sealed: a flush publishes the same. (A read of a sealed chunk shows what
+/// it was sealed with, so reads are not compared while there is one.)
+#[test]
+fn sealing_sessions_over_a_moving_base_publish_their_model() {
+    sessions_over_a_moving_base(true);
+}
+
+fn sessions_over_a_moving_base(seals: bool) {
     const CHUNK: u32 = 16;
     let cs = CHUNK as usize;
     let seeds: u64 = std::env::var("CHUNK_IMAGE_FUZZ_SEEDS")
@@ -567,6 +579,7 @@ fn sessions_over_a_moving_base_read_back_their_model() {
                 })
                 .collect()
         };
+    let mut any_seal = false;
     for seed in 1..=seeds {
         let s = shared();
         let a = view(&s, "staging-a", CHUNK, 1 << 30);
@@ -580,6 +593,7 @@ fn sessions_over_a_moving_base_read_back_their_model() {
         let mut a_zeroed: Vec<bool> = Vec::new();
         let mut a_len: Option<usize> = None;
         let mut a_end = 0;
+        let mut sealed = false;
         let mut log = Vec::new();
         let max = 240u64;
         for step in 0..80 {
@@ -591,9 +605,15 @@ fn sessions_over_a_moving_base_read_back_their_model() {
                     }
                     let room = u64::from(CHUNK) - off % u64::from(CHUNK) - 1;
                     let cap = if rng.below(4) == 0 { 14 } else { 5 };
-                    let len = 1 + rng.below(room.min(cap));
-                    let byte = b'a' + rng.below(26) as u8;
-                    log.push(format!("A write {off}+{len}"));
+                    let mut len = 1 + rng.below(room.min(cap));
+                    let mut byte = b'a' + rng.below(26) as u8;
+                    if seals {
+                        len += rng.below(24);
+                        if rng.below(3) == 0 {
+                            byte = 0;
+                        }
+                    }
+                    log.push(format!("A write {off}+{len} of {byte}"));
                     a_end = a_end.max((off + len) as usize);
                     a.do_write(f.ino, off, &vec![byte; len as usize]).unwrap();
                     let cur = a_len.get_or_insert(base.len());
@@ -663,13 +683,18 @@ fn sessions_over_a_moving_base_read_back_their_model() {
                     if a_len.take().is_some() {
                         log.push("A flush".into());
                         a.flush_inode(f.ino, false).unwrap();
-                        let new_len = a_end.max(base.len());
-                        base = expect(&a_written, &a_zeroed, &base, new_len);
+                        base = expect(&a_written, &a_zeroed, &base, a_end.max(base.len()));
+                        assert_eq!(
+                            read_all(&a, f.ino),
+                            base,
+                            "seed {seed} step {step}: {log:?}"
+                        );
                         a_written.clear();
                         a_zeroed.clear();
                         a_end = 0;
                     }
                 }
+                _ if sealed => continue,
                 _ => {
                     let len = a_len.unwrap_or(base.len());
                     let off = rng.below(max);
@@ -688,10 +713,17 @@ fn sessions_over_a_moving_base_read_back_their_model() {
             }
             {
                 let shard = a.writes.lock(f.ino);
+                sealed = shard
+                    .get(&f.ino)
+                    .is_some_and(|w| !w.sealed.is_empty() || !w.sealed_zeros.is_empty());
                 assert!(
-                    shard.get(&f.ino).is_none_or(|w| w.sealed.is_empty()),
+                    seals || !sealed,
                     "seed {seed} step {step}: the model assumes no seals: {log:?}"
                 );
+            }
+            any_seal |= sealed;
+            if sealed {
+                continue;
             }
             let len = a_len.unwrap_or(base.len());
             assert_eq!(
@@ -707,6 +739,7 @@ fn sessions_over_a_moving_base_read_back_their_model() {
         assert_eq!(read_all(&a, f.ino), base, "seed {seed} final, A: {log:?}");
         assert_eq!(read_all(&b, f.ino), base, "seed {seed} final, B: {log:?}");
     }
+    assert_eq!(any_seal, seals);
 }
 
 /// The session a parallel-compose test flushes: a committed 12-chunk

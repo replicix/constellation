@@ -176,6 +176,8 @@ mod quota_tests;
 #[cfg(test)]
 mod refused_truncate_tests;
 #[cfg(test)]
+mod sealed_chunk_tests;
+#[cfg(test)]
 mod size_tests;
 #[cfg(test)]
 mod staged_damage_tests;
@@ -184,6 +186,8 @@ mod staging_code_tests;
 #[cfg(test)]
 mod strict_sites_tests;
 mod subtree_quota;
+#[cfg(test)]
+mod unpublished_tests;
 #[cfg(test)]
 mod vfs_tests;
 #[cfg(test)]
@@ -959,6 +963,11 @@ impl View {
             if attr.nlink == 0 {
                 self.remember_dead(attr);
             }
+        }
+        // What a failed last close left of it: nobody can publish that now. (A
+        // file that has another name keeps it.)
+        if self.orphaned(ino) {
+            self.drop_writes(ino);
         }
         let _ = self.meta.reap_orphan(ino);
         true

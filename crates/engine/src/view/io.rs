@@ -789,6 +789,10 @@ impl View {
                 staged.until = staged.until.min(new_size);
                 *idx < keep
             });
+            ws.sealed_zeros.retain(|idx| *idx < keep);
+            for base in ws.sealed_base.values_mut() {
+                base.until = base.until.min(new_size);
+            }
             ws.written.clip(new_size);
             ws.runs.retain_mut(|(start, end)| {
                 *end = (*end).min(new_size);
@@ -904,6 +908,8 @@ impl View {
                 ws.file_len = new_size;
             }
             if full_start < full_end {
+                ws.sealed_zeros
+                    .retain(|index| *index < full_start || *index >= full_end);
                 ws.holes.mark_range(full_start, full_end);
                 ws.zeroed.mark_range(full_start, full_end);
                 let sealed: Vec<_> = ws

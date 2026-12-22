@@ -559,6 +559,7 @@ impl View {
                 written: Written::default(),
                 staged_base: HashMap::new(),
                 sealed_base: HashMap::new(),
+                sealed_zeros: HashSet::new(),
                 floor: (size < manifest.file_len).then_some(size),
                 under: None,
             });
@@ -736,7 +737,7 @@ impl View {
     /// ([`Self::chunk_image`] over `base`, the manifest current at the
     /// write) goes into the cache as a pending upload, and their staged
     /// bytes are released.
-    fn seal_chunks(
+    pub(super) fn seal_chunks(
         &self,
         ino: Ino,
         ws: &mut WriteState,
@@ -761,6 +762,14 @@ impl View {
             if data.iter().all(|byte| *byte == 0) {
                 ws.staging.release_chunk(idx);
                 ws.staged_base.remove(&idx);
+                let start = idx * u64::from(self.chunk_size);
+                if !ws.zeroed.contains(idx)
+                    && !ws.written.covers(start, start + u64::from(self.chunk_size))
+                {
+                    // A hole only as long as the base has nothing new there.
+                    ws.sealed_zeros.insert(idx);
+                    ws.set_sealed_base(idx, used);
+                }
                 ws.holes.mark(idx);
                 ws.zeroed.mark(idx);
                 data.clear();
@@ -783,9 +792,7 @@ impl View {
             }
             ws.staging.release_chunk(idx);
             ws.staged_base.remove(&idx);
-            if let Some(used) = used {
-                ws.sealed_base.insert(idx, used);
-            }
+            ws.set_sealed_base(idx, used);
             ws.sealed.insert(idx, hash);
             ws.sealed_names.insert(idx, name);
             data.clear();
@@ -817,6 +824,10 @@ impl View {
         ws.enrolled.remove(&idx);
         ws.sealed_base.remove(&idx);
         ws.sealed_names.remove(&idx);
+        if ws.sealed_zeros.remove(&idx) {
+            // Its written bytes are known zeros, the others the base's.
+            ws.zeroed.clear(idx);
+        }
         Ok(ws.sealed.remove(&idx))
     }
 
@@ -1242,6 +1253,20 @@ impl View {
         true
     }
 
+    /// After a flush that answered `ESTALE`: another node deleted `ino`, and its
+    /// orphan is gone too. With no descriptor left here nobody can publish or
+    /// read its writes: they go, as at the last close of a deleted file.
+    pub(super) fn drop_deleted_if_closed(&self, ino: Ino) {
+        let _op = self.inode_ops.lock(ino);
+        if self.opens.lock().unwrap().contains_key(&ino)
+            || self.unlinked_referenced(ino)
+            || !self.unlinked(ino)
+        {
+            return;
+        }
+        self.drop_writes(ino);
+    }
+
     /// Drop `ino`'s write session if the disk lost bytes of it and no
     /// descriptor is left to write them again: every close answered `EIO`
     /// for it, and the file is what is committed of it from here on. Decided
@@ -1284,7 +1309,12 @@ impl View {
         ws: WriteState,
         force_through: bool,
     ) -> Result<bool, FlushFail> {
-        let dropped = |errno| FlushFail { errno, ws: None };
+        // Nothing is committed yet: the session is put back as it was, and the
+        // next flush publishes it.
+        let kept = |errno, ws| FlushFail {
+            errno,
+            ws: Some(Box::new(ws)),
+        };
         let epoch_active = self.sync.as_ref().is_some_and(|h| {
             h.epoch_active
                 .as_ref()
@@ -1292,27 +1322,27 @@ impl View {
         });
         let base = match &ws.base {
             Some(m) => m.clone(),
-            None => self.load_manifest(ino).map_err(dropped)?,
+            None => match self.load_manifest(ino) {
+                Ok(base) => base,
+                Err(errno) => return Err(kept(errno, ws)),
+            },
         };
         let (manifest_bytes, dirty_hashes) = match self.compose_manifest(&ws, &base, ws.file_len) {
             Ok(composed) => composed,
-            // Kept, so that every `fsync` and close answers `EIO` until
-            // the damaged blocks are written again, whoever flushed
-            // first (`Staging::is_damaged`).
-            Err(errno) if ws.staging.is_damaged() => {
-                return Err(FlushFail {
-                    errno,
-                    ws: Some(Box::new(ws)),
-                })
-            }
-            Err(errno) => return Err(dropped(errno)),
+            // (With damaged staging every `fsync` and close answers `EIO`
+            // until the blocks are written again, whoever flushed first:
+            // `Staging::is_damaged`.)
+            Err(errno) => return Err(kept(errno, ws)),
         };
         if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-            self.meta
+            let set = self
+                .meta
                 .add_pending_uploads(&dirty_hashes, ino)
-                .map_err(|e| dropped(e.code()))?;
-            self.set_scratch_manifest(ino, &manifest_bytes, &ws)
-                .map_err(dropped)?;
+                .map_err(|e| e.code())
+                .and_then(|()| self.set_scratch_manifest(ino, &manifest_bytes, &ws));
+            if let Err(errno) = set {
+                return Err(kept(errno, ws));
+            }
             ws.staging.discard();
             return Ok(force_through);
         }
@@ -1382,8 +1412,34 @@ impl View {
         // worker — never O(file_len), 07's whole point — and the workers
         // are bounded node-wide ([`compose_each`]).
         let mut dirty_hashes: Vec<ChunkHash> = Vec::new();
+        let image_base = ImageBase {
+            chunks: &old_hashes,
+            file_len: base.file_len,
+        };
+        // Sealed over a base that is not `base`'s any more: made again.
+        let sealed = ws.sealed.iter().map(|(idx, hash)| (*idx, Some(*hash)));
+        let zeros = ws.sealed_zeros.iter().map(|idx| (*idx, None));
+        let mut made_again = HashSet::new();
+        for (idx, copy) in sealed.chain(zeros).filter(|(idx, _)| *idx < n_chunks) {
+            let len = layout.chunk_len(file_len, idx) as usize;
+            if !ws.sealed_over_another_base(idx, len, self.chunk_size, &image_base) {
+                continue;
+            }
+            made_again.insert(idx);
+            // (Each one read before the next: one or two chunks in memory.)
+            let data = self.sealed_again(ws, idx, copy, len, &image_base)?;
+            if data.iter().all(|byte| *byte == 0) {
+                new_hashes.remove(&idx);
+                continue;
+            }
+            let hash = self.store.hash(&data);
+            if self.cache_for_upload(ws, &hash, &data)? {
+                dirty_hashes.push(hash);
+            }
+            new_hashes.insert(idx, hash);
+        }
         for (&idx, hash) in &ws.sealed {
-            if idx >= n_chunks {
+            if idx >= n_chunks || made_again.contains(&idx) {
                 continue;
             }
             // Uploaded since it was sealed is not enough: no manifest has
@@ -1423,10 +1479,6 @@ impl View {
             .dirty_indices()
             .filter(|idx| *idx < n_chunks)
             .collect();
-        let image_base = ImageBase {
-            chunks: &old_hashes,
-            file_len: base.file_len,
-        };
         let outcomes = compose_each(&jobs, self.chunk_size, |idx| {
             let mut data = Vec::new();
             let len = layout.chunk_len(file_len, idx) as usize;
@@ -1503,6 +1555,39 @@ impl View {
             }
         }
         Ok((manifest.encode(), dirty_hashes))
+    }
+
+    /// Sealed chunk `idx` (`sealed`: its copy; `None`: it was all zeros)
+    /// over `base`, which has something else there than what it was sealed
+    /// over: only the bytes the session wrote are taken from the copy. The
+    /// rest is `base`'s, as in every dirty chunk ([`Self::chunk_image`]):
+    /// what another node cut off or replaced meanwhile does not come back.
+    fn sealed_again(
+        &self,
+        ws: &WriteState,
+        idx: u64,
+        sealed: Option<ChunkHash>,
+        len: usize,
+        base: &ImageBase<'_>,
+    ) -> Result<Vec<u8>, Code> {
+        let start = idx * u64::from(self.chunk_size);
+        let mut data = match base.chunks.get(&idx) {
+            Some(hash) if !ws.discarded(idx) => Vec::from(self.fetch_chunk(hash)?),
+            _ => Vec::new(),
+        };
+        data.resize(len, 0);
+        ws.clip_base(&mut data, start, base.file_len);
+        let copy = sealed.map(|hash| self.fetch_chunk(&hash)).transpose()?;
+        for (from, to) in ws.written.overlapping(start, start + len as u64) {
+            let range = (from - start) as usize..(to - start) as usize;
+            match &copy {
+                Some(copy) => {
+                    data[range.clone()].copy_from_slice(copy.get(range).ok_or(Code::Io)?);
+                }
+                None => data[range].fill(0),
+            }
+        }
+        Ok(data)
     }
 
     /// Publish a composed manifest and retire the write state.

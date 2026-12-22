@@ -296,13 +296,13 @@ fn a_lost_copy_does_not_excuse_the_written_bytes_beside_it() {
     assert_eq!(files.fsync(ino, fh), Err(Code::Io));
 }
 
-struct Files<'a> {
+pub(super) struct Files<'a> {
     fs: &'a View,
     caller: Caller,
 }
 
 impl<'a> Files<'a> {
-    fn new(fs: &'a View) -> Self {
+    pub(super) fn new(fs: &'a View) -> Self {
         Self {
             fs,
             caller: Caller::new(0, 0, None),
@@ -314,7 +314,7 @@ impl<'a> Files<'a> {
         OpCtx::new(kind, &self.caller)
     }
 
-    fn open(&self, ino: Ino) -> Fh {
+    pub(super) fn open(&self, ino: Ino) -> Fh {
         Blocking::run(|r| {
             self.fs
                 .open(&self.cx(OpKind::Open), ino, Self::FLAGS, OpenOwner::NONE, r)
@@ -323,7 +323,7 @@ impl<'a> Files<'a> {
         .fh
     }
 
-    fn write(&self, ino: Ino, fh: Fh, off: u64, data: &[u8]) {
+    pub(super) fn write(&self, ino: Ino, fh: Fh, off: u64, data: &[u8]) {
         Blocking::run(|r| {
             self.fs.write(
                 &self.cx(OpKind::Write),
@@ -338,7 +338,7 @@ impl<'a> Files<'a> {
         .unwrap();
     }
 
-    fn fsync(&self, ino: Ino, fh: Fh) -> Result<(), Code> {
+    pub(super) fn fsync(&self, ino: Ino, fh: Fh) -> Result<(), Code> {
         Blocking::run(|r| {
             self.fs
                 .fsync(&self.cx(OpKind::Fsync), ino, fh, Durability::Local, r)
@@ -346,12 +346,12 @@ impl<'a> Files<'a> {
         .map_err(|e| e.code())
     }
 
-    fn sync_view(&self) -> Result<(), Code> {
+    pub(super) fn sync_view(&self) -> Result<(), Code> {
         Blocking::run(|r| self.fs.sync_view(&self.cx(OpKind::SyncView), r)).map_err(|e| e.code())
     }
 
     /// `close(2)`: its answer is the `flush`'s; the `release` follows.
-    fn close(&self, ino: Ino, fh: Fh) -> Result<(), Code> {
+    pub(super) fn close(&self, ino: Ino, fh: Fh) -> Result<(), Code> {
         let answer = Blocking::run(|r| {
             self.fs
                 .flush(&self.cx(OpKind::Flush), ino, fh, LockOwner(0), r)

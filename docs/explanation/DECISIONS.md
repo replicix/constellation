@@ -11924,7 +11924,9 @@ session first and asked the sequencer afterwards. When that failed, for
 whichever reason, the caller got the error, and the next close published the
 cut file with success: bytes an `fsync` had answered for were gone. And a
 session that was open while another node cut the file brought the cut part back
-at its close, as zeros up to the length it had found.
+at its close: as zeros up to the length it had found, and a chunk it had sealed
+for eager upload with the old bytes themselves. The same chunk also replaced
+what another node had published in it, where the session had written nothing.
 
 **Decision**:
 
@@ -11934,9 +11936,14 @@ at its close, as zeros up to the length it had found.
   unknown leaves nothing here that depends on it.
 - A file with unpublished writes that no open handle can write (what a failed
   last close left) is published first: no close would publish the cut.
-- A close brings in the length its session's writes and extensions reach. If
-  another node has cut the file meanwhile, the rest is the manifest's its
-  commit checks, recomposed at each conflict.
+- A close brings in the bytes its session wrote and the length they and its
+  extensions reach. Everything else is the manifest's its commit checks,
+  recomposed at each conflict. For a sealed chunk that is known from the hash
+  of the base it was sealed over, so nothing is read unless that has changed.
+  If a chunk it needs cannot be read, of the new base or of the one the session
+  was opened on, the close fails and the session stays.
+- A chunk of zeros is a hole on the session's own account only if the session
+  wrote or punched all of it.
 
 **Consequences**: a truncate among unpublished writes is durable with the next
 `fsync` or close, not by itself, and other nodes see it then: that call commits
@@ -11951,8 +11958,12 @@ that node closes the file, so a close here meanwhile does not notice it and
 publishes the size it knows. No bytes are wrong, but the extension is lost.
 
 **Rejected**: keeping the cut bytes until the answer comes (a request in doubt
-has none, and every later write would have to work with both outcomes).
+has none, and every later write would have to work with both outcomes);
+rewriting only chunks of a manifest that got shorter (one that was cut and
+written again to the same length does not show it).
 
-See: `crates/engine/src/view/shards.rs` (`begin_truncate`, `lock_for_change`),
-`crates/engine/src/view/flush.rs` (`commit_manifest_with_rebase`), the tests
-`refused_truncate_tests` and `published_size_tests`, and the harness scenario `fsync-truncate-fails`.
+See: `crates/engine/src/view/shards.rs` (`begin_truncate`, `lock_for_change`,
+`sealed_over_another_base`), `crates/engine/src/view/flush.rs`
+(`sealed_again`, `commit_manifest_with_rebase`), the tests
+`refused_truncate_tests`, `published_size_tests` and `sealed_chunk_tests`, and
+the harness scenario `fsync-truncate-fails`.
