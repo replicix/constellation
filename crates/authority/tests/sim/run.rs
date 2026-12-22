@@ -8568,15 +8568,29 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         // (Plan 43 C2: a settled op is no acknowledgement of an effect —
         // settled at its own node it has no row anywhere — and that it never
         // lands is the exactly-once and I4 checks'.)
+        let held_by_a_node = |rid: Rid| {
+            cluster
+                .ids()
+                .into_iter()
+                .any(|id| super::node::meta_holds_rid(&cluster.get(id).meta, rid))
+        };
+        let refused = refused_but_ran(
+            history.returned(),
+            |rid| oracle.completed_at.contains_key(&rid),
+            held_by_a_node,
+        );
+        if !refused.is_empty() {
+            return Err(format!(
+                "erofs_never_ran: {} rid(s) were answered EROFS, not executed, and completed or \
+                 are held by a node: {refused:?}\n  faults: {:?}",
+                refused.len(),
+                report.faults
+            ));
+        }
         let nowhere = acked_nowhere(
             history.returned(),
             |rid| oracle.completed_at.contains_key(&rid),
-            |rid| {
-                cluster
-                    .ids()
-                    .into_iter()
-                    .any(|id| super::node::meta_holds_rid(&cluster.get(id).meta, rid))
-            },
+            held_by_a_node,
             // Plan 46 M1.2 step 13 (`delegated-root-gone+commit` seed 1732): a
             // lone root's own client was answered on the root's disk alone and
             // a peer took the lease over by its TTL while the root was down:
@@ -10986,7 +11000,8 @@ impl tracing_subscriber::fmt::time::FormatTime for SimTime {
 /// `acked_held_somewhere`): not an `Abandoned` answer (no row anywhere, by
 /// the settle), not one the run's oracle saw complete, not one a node holds,
 /// and not a lone root's singleton answer a takeover rolled back
-/// (`lone_rolled_back`).
+/// (`lone_rolled_back`). Nor an `EROFS`: the op was refused before it ran, so
+/// nothing of it exists to be held ([`refused_but_ran`] judges those).
 fn acked_nowhere(
     returned: Vec<(Rid, NsRet)>,
     completed: impl Fn(Rid) -> bool,
@@ -10995,11 +11010,26 @@ fn acked_nowhere(
 ) -> Vec<Rid> {
     returned
         .into_iter()
-        .filter(|(_, ret)| *ret != NsRet::Abandoned)
+        .filter(|(_, ret)| !matches!(ret, NsRet::Abandoned | NsRet::Erofs))
         .map(|(rid, _)| rid)
         .filter(|rid| !completed(*rid))
         .filter(|rid| !held(*rid))
         .filter(|rid| !lone_rolled_back(*rid))
+        .collect()
+}
+
+/// The rids answered `EROFS` (refused, never executed) that completed all the
+/// same, or that a node holds a row of.
+fn refused_but_ran(
+    returned: Vec<(Rid, NsRet)>,
+    completed: impl Fn(Rid) -> bool,
+    held: impl Fn(Rid) -> bool,
+) -> Vec<Rid> {
+    returned
+        .into_iter()
+        .filter(|(_, ret)| *ret == NsRet::Erofs)
+        .map(|(rid, _)| rid)
+        .filter(|rid| completed(*rid) || held(*rid))
         .collect()
 }
 
@@ -11044,6 +11074,23 @@ mod acked_nowhere_tests {
         // group (fails); 3: lone but never rolled back (fails); 4: settled
         // abandoned; 5: held; 6: completed.
         assert_eq!(nowhere, vec![rid(2), rid(3)]);
+    }
+
+    /// A refused op needs no row; one that has a row, or completed, fails.
+    #[test]
+    fn an_erofs_answer_needs_no_row_and_must_have_none() {
+        let returned = || {
+            vec![
+                (rid(1), NsRet::Erofs),
+                (rid(2), NsRet::Erofs),
+                (rid(3), NsRet::Erofs),
+                (rid(4), NsRet::Ok),
+            ]
+        };
+        let nowhere = acked_nowhere(returned(), |_| false, |_| false, |_| false);
+        assert_eq!(nowhere, vec![rid(4)]);
+        let ran = refused_but_ran(returned(), |r| r == rid(2) || r == rid(4), |r| r == rid(3));
+        assert_eq!(ran, vec![rid(2), rid(3)]);
     }
 }
 
