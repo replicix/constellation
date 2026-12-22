@@ -9222,6 +9222,11 @@ fn regression_delegated_holder_cut_takeover_keeps_delegate_rows_in_log_order() {
 /// `AUTHORITY_SIM_CONFIG`, before any `+variant`).
 fn base_config(label: &str) -> SimConfig {
     match label {
+        "inbox" => config_variant(SimConfig::default(), "inbox"),
+        "sessions-inbox" => SimConfig {
+            read_ratio: 0.7,
+            ..config_variant(SimConfig::default(), "inbox")
+        },
         "delegated-holder-cut" => delegated_holder_cut_config(),
         "delegated-designated" => delegated_designated_config(),
         // ADR-87 (ackfix), spec 4.3.
@@ -18456,6 +18461,20 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
                 core: std::sync::Arc::new(move |node, inc| {
                     let mut c = core(node, inc);
                     c.ack_s3 = true;
+                    c
+                }),
+                ..cfg
+            }
+        }
+        // No P2P: what a node does not hold the lease for goes through the
+        // holder's S3 inbox (`sim::run::inbox_core_config`).
+        "inbox" => {
+            let core = cfg.core.clone();
+            SimConfig {
+                core: std::sync::Arc::new(move |node, inc| {
+                    let mut c = core(node, inc);
+                    c.p2p = false;
+                    c.inbox = true;
                     c
                 }),
                 ..cfg
