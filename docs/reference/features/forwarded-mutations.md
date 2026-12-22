@@ -907,7 +907,10 @@ and re-submits the same rid under `e+1`; a deposed holder's rollback
 replays the same rid a third way. All three meet the same dedup. The
 `InboxAck` watermark (per `(epoch, node)`, never pruned) keeps a drain
 older than the `completed` retention window exact without trusting a
-clock. An op with no outcome by `min(2 × TTL, retention/2)` is in doubt
+clock. It holds only positions that are in the log: a position the holder
+journaled and has not shipped can be stranded with the op's outcome, and a
+later drain by the same node must then run the op, not skip it and delete
+the batch. An op with no outcome by `min(2 × TTL, retention/2)` is in doubt
 and takes the lease path, whose takeover gate drains the batch and whose
 in-doubt check then finds the rid.
 

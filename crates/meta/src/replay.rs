@@ -731,6 +731,10 @@ pub(crate) enum Applied {
 pub(crate) struct ApplyCx<'a> {
     pub dirty: ns::Dirty<'a>,
     pub durable: bool,
+    /// The records are read from the log, not journaled here (a tail this
+    /// node re-ships, a stream's rows it appends) nor redone: only the log
+    /// says that an inbox position is answered (`Meta::inbox_ack`).
+    pub logged: bool,
 }
 
 /// Apply one record in the caller's transaction (the shared body of
@@ -744,6 +748,9 @@ pub(crate) fn apply_record(
     rec: &LogRecord,
     staged: &crate::store::UsageTracker,
 ) -> Result<Option<&'static str>, MetaError> {
+    if matches!(rec, LogRecord::InboxAck { .. }) && !cx.logged {
+        return Ok(None);
+    }
     let applied = apply_one(tx, meta, cx.dirty, cx.durable, rec, staged)?;
     if let Some(ino) = primary_ino(rec) {
         reclaim_ino_counter(tx, &meta.local, ino)?;
@@ -777,6 +784,7 @@ impl Meta {
         let cx = ApplyCx {
             dirty: self.dirty_for_ns(),
             durable: true,
+            logged: true,
         };
         let (skipped, _) = apply_batch_tx(&mut tx, self, cx, records, pending, &staged, false)?;
         let (staged_bytes, staged_files) = staged.raw_delta();

@@ -1422,6 +1422,9 @@ impl Replica for Meta {
         let armed = Meta::pending_inbox_ack(self, ack);
         let r = execute_tagged(self, op, Some(rid), tag, now);
         drop(armed);
+        if r.is_ok() {
+            self.note_ack_journaled(ack);
+        }
         r
     }
 

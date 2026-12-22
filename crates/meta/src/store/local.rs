@@ -3046,6 +3046,7 @@ impl Meta {
             let cx = ApplyCx {
                 dirty: local.dirty(self),
                 durable: true,
+                logged: false,
             };
             if how == Journaled::Tail {
                 // Strict: the tail extends the archive prefix this replica

@@ -113892,6 +113892,178 @@ mod readopt_after_deposition {
     use super::*;
     use constellation_meta::RowCommit;
 
+    thread_local! {
+        /// The inbox batches the bucket of [`drive_cas`] holds.
+        static BUCKET: std::cell::RefCell<Vec<constellation_store_s3::inbox::InboxBatch>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Node 1, alone, tells its clients that their writes are done, from its
+    /// own disk; another node joins, and what node 1 had not shipped is
+    /// replayed through the inbox: the batch `stranded_batch` of the ops
+    /// `names`. Node 1 is never seen again: from here on the batch is the only
+    /// copy of them.
+    fn stranded_batch(names: &[&str]) -> constellation_store_s3::inbox::InboxBatch {
+        let mut r = Harness::new(1);
+        r.hold(1, None);
+        for (i, name) in names.iter().enumerate() {
+            let (rid, op) = (r.rid(i as u64 + 1), r.create(name));
+            let out = r.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op,
+                tag: Default::default(),
+            });
+            assert!(
+                matches!(
+                    replies(&out)[0].1,
+                    ClientReply::Outcome(MutateOutcome::Accepted { .. })
+                ),
+                "setup: {out:?}"
+            );
+        }
+        r.core.lease.mark_lost(1, 2, 1);
+        r.meta.strand_below_epoch(2).unwrap();
+        r.meta.set_holder_epoch(0);
+        r.core.lease.clear_lost();
+        r.core.lease.cached_holder = Some(2);
+        let mut out = Vec::new();
+        let queued = r.meta.pending_replays().unwrap();
+        assert_eq!(queued.len(), names.len(), "setup");
+        for q in queued {
+            let origin = crate::core::client::Origin::Replay {
+                queue_seq: q.queue_seq,
+                deps: constellation_meta::Streams::NONE,
+            };
+            let (now, rid) = (r.clk(), q.rid);
+            let (policy, tag) = (Policy::Client, Default::default());
+            r.core
+                .submit(now, rid, q.op, policy, tag, origin, &r.meta, &mut out);
+            r.core.inbox_enqueue(now, rid, 1, &r.meta, &mut out);
+        }
+        let (_, mut puts) = super::land_inbox_puts(&mut r, out);
+        // (One batch, as a requester that has them all queued sends.)
+        let mut batch = puts.remove(0);
+        batch.ops.extend(puts.into_iter().flat_map(|b| b.ops));
+        assert_eq!(batch.ops.len(), names.len(), "setup");
+        batch
+    }
+
+    /// An op whose client was told it is done, and whose only copy is its
+    /// batch in the bucket. The holder runs the batch, ships the first
+    /// `shipped` ops and is deposed: the others' outcomes are stranded with
+    /// the positions it answered. Another node's tenure passes, which takes no
+    /// tail over (it drops the first holder's copy of the rows) and does not
+    /// come to the batch. The first holder has the lease again: its gate must
+    /// run those ops before it deletes the batch, and only those. Fails on the
+    /// parent: it skipped them by their positions.
+    #[test]
+    fn a_batch_whose_outcomes_were_stranded_runs_again_at_the_same_holder() {
+        for shipped in 0..=3usize {
+            let names = ["b0", "b1", "b2"];
+            let batch = stranded_batch(&names);
+            BUCKET.with(|b| *b.borrow_mut() = vec![batch.clone()]);
+            let mut h = Harness::new(2);
+            h.core.cfg.inbox = true;
+            h.hold(1, None);
+            let mut out = Vec::new();
+            let (now, read_at) = (h.clk(), h.clk().wait);
+            let ran = h
+                .core
+                .execute_inbox_batch(now, &batch, read_at, true, &h.meta, &mut out);
+            assert!(ran.is_ok(), "setup");
+            let txs = Replica::journal_txs_from(&h.meta, 0, usize::MAX);
+            let of_ops = |t: &constellation_meta::BackupTx| {
+                let mut rows = t.records.iter();
+                rows.any(|r| matches!(r, LogRecord::Completed { .. }))
+            };
+            assert_eq!(txs.iter().filter(|t| of_ops(t)).count(), 3, "setup");
+            let others = txs.iter().filter(|t| !of_ops(t));
+            let seqs: Vec<u64> = others
+                .chain(txs.iter().filter(|t| of_ops(t)).take(shipped))
+                .flat_map(|t| t.first..=t.last)
+                .collect();
+            h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+            let applied = |h: &Harness| {
+                names.map(|n| MetaStore::lookup(&h.meta, ROOT_INO, n).unwrap().is_some())
+            };
+            assert_eq!(applied(&h), [true; 3], "setup");
+
+            // Deposed, and recovered.
+            let _ = epoch_report(&mut h, true, 2);
+            assert!(h.core.lease.lost, "setup");
+            let mut start = epoch_report(&mut h, false, 2);
+            let own = lease_of(2, 1, h.now.plus(30_000).0);
+            let mut puts = Vec::new();
+            h.core.start(h.clk(), &h.meta, &mut start);
+            for _ in 0..6 {
+                if !h.core.lease.lost {
+                    break;
+                }
+                let poll = timers(&start, TimerKind::Poll).last().copied();
+                let _ = drive(&mut h, start, &own, &mut puts, |h| {
+                    !h.core.lease.lost && h.core.job().is_none()
+                });
+                // (`drive` ends once it has recovered: no round follows.)
+                let Some(id) = poll else { break };
+                h.advance(6_000);
+                start = h.step(Event::Timer { id });
+            }
+            assert!(!h.core.lease.lost, "setup: recovered");
+            let first = std::array::from_fn(|i| i < shipped);
+            assert_eq!(applied(&h), first, "setup: the others are stranded");
+
+            // Epoch 2, node 3's.
+            let marker = [LogRecord::TailFollowsThrough {
+                prev_epoch: 1,
+                through: 0,
+            }];
+            let at = h.meta.applied_seq().unwrap() + 1;
+            Replica::apply_segment(&h.meta, at, 2, 5, &[], &[], &marker).unwrap();
+            for op in &batch.ops {
+                let rid = Rid {
+                    node: op.rid.node,
+                    incarnation: op.rid.incarnation,
+                    seq: op.rid.seq,
+                };
+                assert!(!h.meta.member_copy_carries(rid).unwrap(), "setup");
+            }
+            let mut lease = lease_of(3, 2, 0);
+            lease.released = true;
+            h.seen_expired(&lease);
+
+            // Epoch 3: the takeover gate drains the batch.
+            let mut rows = Vec::new();
+            for id in 700..712 {
+                if h.core.lease.held.is_some() {
+                    break;
+                }
+                h.advance(20_000);
+                let out = h.step(Event::Control {
+                    op: OpId(id),
+                    req: Control::Acquire,
+                });
+                let _ = drive(&mut h, out, &lease, &mut rows, |_| false);
+            }
+            assert_eq!(h.core.lease.epoch(), Some(3), "setup");
+            assert_eq!(h.core.stats.inbox_drained_batches, 1, "setup: drained");
+            assert_eq!(applied(&h), [true; 3], "{shipped} shipped: an op is lost");
+            let again: Vec<u64> = Replica::journal_txs_from(&h.meta, 0, usize::MAX)
+                .iter()
+                .flat_map(|t| &t.records)
+                .chain(rows.iter().flatten())
+                .filter_map(|r| match r {
+                    LogRecord::Completed { rid } => Some(rid.seq),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let rest: Vec<u64> = (shipped as u64 + 1..=3).collect();
+            assert_eq!(again, rest, "{shipped} shipped: what ran again");
+        }
+    }
+
     fn epoch_report(h: &mut Harness, open: bool, stale_below: Epoch) -> Vec<Action> {
         h.step(Event::Control {
             op: OpId(9_677),
@@ -113965,9 +114137,14 @@ mod readopt_after_deposition {
                 S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
                 S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
                 S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
-                S3Op::InboxDrain { .. } => S3Result::InboxDrain(Ok(Vec::new())),
+                S3Op::InboxDrain { .. } => {
+                    S3Result::InboxDrain(Ok(BUCKET.with(|b| b.borrow().clone())))
+                }
                 S3Op::InboxPut { .. } => S3Result::InboxPut(Ok(())),
-                S3Op::InboxDelete { .. } => S3Result::InboxDelete(Ok(())),
+                S3Op::InboxDelete { key } => {
+                    BUCKET.with(|b| b.borrow_mut().retain(|x| x.key() != key));
+                    S3Result::InboxDelete(Ok(()))
+                }
                 S3Op::InboxTombstone { .. } => S3Result::InboxTombstone(Ok(())),
                 S3Op::InboxLastN { .. } => S3Result::InboxLastN(Ok(None)),
                 S3Op::HeartbeatPut { .. } => S3Result::HeartbeatPut(Ok(())),

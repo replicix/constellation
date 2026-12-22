@@ -30,8 +30,10 @@
 //! decides the outcome ([`journal::PendingInboxAck`] rides with
 //! `PendingCompletion` through `append_tx`), and applied by every
 //! tailing replica in `replay::apply_one`. The holder itself never
-//! replays its own segments, which is why the refusal row and the
-//! watermark are written at journal time as well.
+//! replays its own segments, which is why the refusal row is written at
+//! journal time as well. The watermark is not: it is what the log says
+//! ([`Meta::inbox_ack`]), and the holder's own positions enter it when their
+//! rows ship.
 
 use crate::error::MetaError;
 use crate::record::LogRecord;
@@ -286,8 +288,12 @@ impl Meta {
         })
     }
 
-    /// The highest inbox position of `(epoch, node)` this replica knows
-    /// to be answered, if any.
+    /// The highest inbox position of `(epoch, node)` the log this replica
+    /// applied says is answered, if any. A position this node journaled and
+    /// has not shipped does not count: its row and the op's outcome can both
+    /// be stranded, and a batch skipped by it then would be deleted with its
+    /// op run nowhere. Until it ships, the op's outcome (or its requester's
+    /// floor) says that it is answered.
     pub fn inbox_ack(&self, epoch: u64, node: u64) -> Result<Option<InboxAck>, MetaError> {
         super::read_faults::check("inbox_ack")?;
         let r = self.db.read_tx();
@@ -321,7 +327,9 @@ impl Meta {
         op: Option<&crate::mutate::MutateOp>,
     ) -> Result<(), MetaError> {
         let _pending = PendingInboxAck::set(ack);
-        self.journal_refusal(rid, code, op)
+        self.journal_refusal(rid, code, op)?;
+        self.note_ack_journaled(ack);
+        Ok(())
     }
 
     /// Plan 30 §M9: the holder refused a *forwarded* op by rid: the same
@@ -388,8 +396,13 @@ impl Meta {
 
     /// An inbox position whose op was deduplicated (its rid already had
     /// an outcome): journal the `InboxAck` alone so the watermark still
-    /// advances past it.
+    /// advances past it. Nothing if this process journaled it before: a batch
+    /// that halts is read again at every poll.
     pub fn journal_inbox_ack(&self, ack: InboxAck) -> Result<(), MetaError> {
+        let journaled = self.journaled_acks().get(&(ack.epoch, ack.node)).copied();
+        if journaled.is_some_and(|upto| (ack.n, ack.i) <= upto) {
+            return Ok(());
+        }
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let seq = journal::next_seq_tx(&mut tx, &self.local)?;
@@ -398,10 +411,51 @@ impl Meta {
             journal::seq_key(seq),
             ack.record().to_postcard()?,
         );
-        set_inbox_ack_tx(&mut tx, &self.local, ack)?;
+        journal::note_ack_journaled_tx(&mut tx, &self.local)?;
         self.finish_local(&mut tx, local)?;
         tx.commit()?;
+        self.note_ack_journaled(ack);
         Ok(())
+    }
+
+    /// `ack`'s row is in the journal ([`Self::journal_inbox_ack`]).
+    pub fn note_ack_journaled(&self, ack: InboxAck) {
+        let mut acks = self.journaled_acks();
+        let upto = acks.entry((ack.epoch, ack.node)).or_default();
+        *upto = (*upto).max((ack.n, ack.i));
+    }
+
+    pub(crate) fn journaled_acks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<(u64, u64), (u64, u32)>> {
+        self.journaled_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The rows `seqs` are in the log (before they go): the inbox positions
+    /// among them are answered from here on, as at every replica that applies
+    /// the segment. This node applies no segment of its own.
+    pub(crate) fn note_shipped_inbox_acks_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        seqs: &[u64],
+    ) -> Result<(), MetaError> {
+        use crate::store::{counter_add_tx, counter_get, KV_INBOX_ACKS_UNSHIPPED};
+        if counter_get(&*tx, &self.local, KV_INBOX_ACKS_UNSHIPPED)? == 0 {
+            return Ok(());
+        }
+        let mut shipped = 0;
+        for seq in seqs {
+            let Some(v) = tx.get(&self.journal_ks, journal::seq_key(*seq))? else {
+                continue;
+            };
+            if let LogRecord::InboxAck { epoch, node, n, i } = LogRecord::from_postcard(&v)? {
+                set_inbox_ack_tx(tx, &self.local, InboxAck { epoch, node, n, i })?;
+                shipped += 1;
+            }
+        }
+        counter_add_tx(tx, &self.local, KV_INBOX_ACKS_UNSHIPPED, -shipped)
     }
 
     /// The journal seq the next appended row will get.
@@ -589,8 +643,76 @@ mod tests {
         ));
         assert!(m.completed_position(rid(1)).unwrap().is_some());
         assert_eq!(m.refused_code(rid(1)).unwrap(), None);
+        ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(4, 2)));
         assert!(ack(4, 2).covers(4, 2) && ack(4, 2).covers(3, 9) && !ack(4, 2).covers(4, 3));
+    }
+
+    /// Everything journaled is in the log.
+    fn ship(m: &Meta) {
+        let seqs: Vec<u64> = m
+            .peek_journal_after(0)
+            .unwrap()
+            .iter()
+            .map(|r| r.0)
+            .collect();
+        m.ack_journal_rows_at(&seqs, m.applied_seq().unwrap() + 1)
+            .unwrap();
+    }
+
+    /// Run op `seq` of batch 0 of node 7 as its position `i`.
+    fn run(m: &Meta, seq: u64, i: u32) {
+        let _armed = m.pending_inbox_ack(ack(0, i));
+        execute(m, &create(&format!("f{seq}")), Some(rid(seq))).unwrap();
+    }
+
+    /// A position counts as answered once its row is in the log. The rows of a
+    /// tenure that ended before they shipped are stranded, with the outcomes
+    /// of the ops: were their positions left, the node would skip the ops when
+    /// it holds the lease again. Those that shipped stay.
+    #[test]
+    fn a_stranded_position_does_not_count_and_a_shipped_one_does() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_holder_epoch(3);
+        run(&m, 1, 0);
+        ship(&m);
+        run(&m, 2, 1);
+        m.journal_inbox_refusal(rid(3), EEXIST, ack(0, 2), None)
+            .unwrap();
+        m.journal_inbox_ack(ack(0, 3)).unwrap();
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
+        m.strand_below_epoch(4).unwrap();
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
+        let known = |seq| m.completed_outcome(rid(seq)).unwrap().is_some();
+        assert_eq!([known(1), known(2), known(3)], [true, false, false]);
+        // The next tenure runs and ships them.
+        m.set_holder_epoch(4);
+        m.journal_inbox_ack(ack(0, 3)).unwrap();
+        ship(&m);
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 3)));
+        // (No row is left to look for at a ship.)
+        let r = m.db.read_tx();
+        let left = crate::store::counter_get(&r, &m.local, crate::store::KV_INBOX_ACKS_UNSHIPPED);
+        assert_eq!(left.unwrap(), 0);
+    }
+
+    /// A tail this node re-ships, or a stream's rows it appends, are not in
+    /// the log before they ship either.
+    #[test]
+    fn a_reshipped_position_counts_when_it_ships() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_holder_epoch(4);
+        let rows = [LogRecord::Completed { rid: rid(1) }, ack(0, 0).record()];
+        assert!(m
+            .apply_delegate_tx(&rows, Some(rid(1)), 9, 1, Default::default())
+            .unwrap());
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), None);
+        assert!(matches!(
+            m.peek_journal_after(0).unwrap().last(),
+            Some((_, LogRecord::InboxAck { .. }))
+        ));
+        ship(&m);
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
     }
 
     #[test]
@@ -606,9 +728,9 @@ mod tests {
             assert!(execute(&m, &unlink, Some(rid(1))).is_err());
         }
         assert_eq!(m.journal_len().unwrap(), 0);
-        assert_eq!(m.inbox_ack(3, 7).unwrap(), None);
         // A later, unrelated op is not acked by the stale arming.
         execute(&m, &create("g"), Some(rid(2))).unwrap();
+        ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), None);
     }
 
@@ -619,7 +741,6 @@ mod tests {
             .unwrap();
         assert_eq!(m.refused_code(rid(5)).unwrap(), Some(EEXIST));
         assert_eq!(m.completed_position(rid(5)).unwrap(), None);
-        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(1, 0)));
         let rows = m.peek_journal_after(0).unwrap();
         assert!(
             matches!(rows[0].1, LogRecord::Refused { rid: r, code } if r == rid(5) && code == EEXIST)
@@ -639,6 +760,7 @@ mod tests {
         )
         .unwrap();
         m.ack_journal_rows_at(&[1, 2], 0).unwrap();
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(1, 0)));
         assert_eq!(m.prune_completed(now + 10, 1).unwrap(), 1);
         assert_eq!(m.refused_code(rid(5)).unwrap(), None);
     }
@@ -667,7 +789,6 @@ mod tests {
         execute(&m, &noop, Some(rid(6))).unwrap();
         drop(armed);
         assert!(m.completed_position(rid(6)).unwrap().is_some());
-        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(1, 0)));
         let rows = m.peek_journal_after(0).unwrap();
         assert!(
             matches!(
@@ -682,11 +803,19 @@ mod tests {
     fn a_deduplicated_position_still_advances_the_watermark() {
         let m = Meta::open_in_memory().unwrap();
         m.journal_inbox_ack(ack(2, 5)).unwrap();
+        // (Not before it ships; read again, the batch journals no second row.)
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), None);
+        m.journal_inbox_ack(ack(2, 5)).unwrap();
+        assert_eq!(m.journal_len().unwrap(), 1);
+        ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(2, 5)));
         // Never backwards.
         m.journal_inbox_ack(ack(1, 9)).unwrap();
+        m.apply_segment(9, 3, &[ack(1, 9).record()], &Default::default())
+            .unwrap();
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(2, 5)));
         m.journal_inbox_ack(ack(2, 6)).unwrap();
+        ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(2, 6)));
         // Another (epoch, node) is independent.
         assert_eq!(m.inbox_ack(4, 7).unwrap(), None);
@@ -704,7 +833,9 @@ mod tests {
             },
             ack(6, 1).record(),
         ];
-        follower.apply_records_journaled(&records).unwrap();
+        follower
+            .apply_segment(1, 3, &records, &Default::default())
+            .unwrap();
         assert_eq!(follower.refused_code(rid(8)).unwrap(), Some(ENOENT));
         assert_eq!(follower.completed_position(rid(8)).unwrap(), None);
         assert_eq!(follower.inbox_ack(3, 7).unwrap(), Some(ack(6, 1)));

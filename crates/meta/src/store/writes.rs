@@ -123,6 +123,7 @@ impl Meta {
         // back): its mark goes here, and it leaves the count of ends
         // journaled and not acked.
         self.clear_marks_of_shipped_ends_tx(tx, journal_seqs)?;
+        self.note_shipped_inbox_acks_tx(tx, journal_seqs)?;
         // ADR-59 part B (D2): a `DropHeld` this node shipped retires what it
         // names, as it does on every replica that applies it from the log.
         // The drop's decision counts the record as unshipped; a ship that carries no such

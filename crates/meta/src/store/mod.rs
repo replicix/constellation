@@ -298,6 +298,10 @@ pub(crate) const KV_DROP_HELD_UNSHIPPED: &str = "drop_held_unshipped";
 /// shipped or stranded: the ship path reads its rows (to clear the
 /// released-whole marks of the ends it carries) only while this is nonzero.
 pub(crate) const KV_DELEGATE_ENDS_UNACKED: &str = "delegate_ends_unacked";
+/// `InboxAck` records this node journaled and not yet shipped or stranded: the
+/// ship path reads its rows (to note the positions the log now says are
+/// answered) only while this is nonzero.
+pub(crate) const KV_INBOX_ACKS_UNSHIPPED: &str = "inbox_acks_unshipped";
 /// ADR-59: how many acknowledged operations `repair drop-held` rolled
 /// back for good (`held::DroppedHeld::acked_lost`), for `status`.
 pub(crate) const KV_ACKED_LOST_TOTAL: &str = "acked_lost_total";
@@ -1217,6 +1221,10 @@ pub struct Meta {
     /// Streams this process ended ([`Meta::end_stream_at_release`], a whole
     /// release row): no further execution in them.
     fenced_streams: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    /// The highest inbox position per `(epoch, node)` this process journaled
+    /// ([`Meta::journal_inbox_ack`]). It only spares a batch that is read
+    /// again its second `InboxAck` rows; it answers nothing.
+    journaled_acks: std::sync::Mutex<std::collections::HashMap<(u64, u64), (u64, u32)>>,
     /// Plan 40: dentries decoded by the directory reads (`readdir`,
     /// `readdir_after` and their scratch twins) — what a page costs
     /// ([`Meta::dentries_read`]).
@@ -1963,6 +1971,7 @@ impl Meta {
             over_refusal_appends: AtomicBool::new(false),
             over_refusal_rows: Default::default(),
             fenced_streams: Default::default(),
+            journaled_acks: Default::default(),
             dentries_read: AtomicU64::new(0),
             snapshot_gen: AtomicU64::new(0),
             snapshot_hook: std::sync::RwLock::new(None),
@@ -2522,6 +2531,7 @@ impl Meta {
     /// Set (or, with 0, clear) the holder epoch directly. The daemon goes
     /// through [`Self::holder_epoch_cell`]; tests use this.
     pub fn set_holder_epoch(&self, epoch: u64) {
+        self.journaled_acks().clear();
         self.holder_epoch.store(epoch, Ordering::SeqCst);
     }
 

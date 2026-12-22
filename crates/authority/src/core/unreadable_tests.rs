@@ -177,6 +177,9 @@ fn an_inbox_op_is_not_run_over_an_unreadable_watermark() {
             i: 0,
         })
         .unwrap();
+    let rows = h.meta.peek_journal_after(0).unwrap();
+    let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+    h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
     let now = h.clk();
     let run = |h: &mut Harness| {
         h.core

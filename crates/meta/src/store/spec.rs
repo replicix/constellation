@@ -2903,6 +2903,7 @@ fn rewind_tx(
             let cx = ApplyCx {
                 dirty: meta.dirty_capturing(&capture),
                 durable: true,
+                logged: true,
             };
             apply_batch_tx(tx, meta, cx, ins.records, ins.pending, &row_staged, true)?
         };
@@ -3111,6 +3112,7 @@ fn redo_row_tx(
         let cx = ApplyCx {
             dirty: meta.dirty_capturing(&capture),
             durable,
+            logged: false,
         };
         for rec in &records {
             if let Some(why) = apply_record(tx, meta, cx, rec, &row_staged)? {
@@ -3746,6 +3748,7 @@ fn insert_streamed_tx(
                 let cx = ApplyCx {
                     dirty: meta.dirty_capturing(&capture),
                     durable: false,
+                    logged: false,
                 };
                 apply_batch_tx(
                     tx,
@@ -6257,6 +6260,7 @@ impl Meta {
             let cx = ApplyCx {
                 dirty: self.dirty_capturing(&capture),
                 durable: false,
+                logged: false,
             };
             apply_batch_tx(
                 &mut tx,
@@ -6924,6 +6928,7 @@ impl Meta {
                 let cx = ApplyCx {
                     dirty: self.dirty_capturing(&capture),
                     durable: true,
+                    logged: true,
                 };
                 apply_batch_tx(&mut tx, self, cx, records, pending, &row_staged, true)?
             };
@@ -6942,6 +6947,7 @@ impl Meta {
             let cx = ApplyCx {
                 dirty: self.dirty_for_ns(),
                 durable: true,
+                logged: true,
             };
             apply_batch_tx(&mut tx, self, cx, records, pending, &staged, false)?.0
         };

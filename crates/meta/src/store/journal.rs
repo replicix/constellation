@@ -880,6 +880,9 @@ pub(crate) fn append_tx(
         // (`Meta::clear_marks_of_shipped_ends_tx`).
         crate::store::counter_add_tx(tx, local, crate::store::KV_DELEGATE_ENDS_UNACKED, 1)?;
     }
+    if matches!(record, LogRecord::InboxAck { .. }) {
+        note_ack_journaled_tx(tx, local)?;
+    }
     if let Some(rid) = PendingCompletion::take() {
         let cseq = next_seq_tx(tx, local)?;
         let completed_row = LogRecord::Completed { rid };
@@ -894,13 +897,14 @@ pub(crate) fn append_tx(
         PendingCompletion::note_position(rid, cseq);
     }
     // Plan 30 §M13: the inbox position this transaction answers, right
-    // behind the completion, plus the watermark it advances.
+    // behind the completion. (The watermark is the log's: it moves when the
+    // row ships.)
     if let Some(ack) = PendingInboxAck::take() {
         let aseq = next_seq_tx(tx, local)?;
         let ack_row = ack.record();
         tx.insert(journal, seq_key(aseq), ack_row.to_postcard()?);
         OwnRows::note(aseq, &ack_row);
-        crate::store::inbox::set_inbox_ack_tx(tx, local, ack)?;
+        note_ack_journaled_tx(tx, local)?;
     }
     Ok(seq)
 }
@@ -933,7 +937,7 @@ pub(crate) fn append_completion_tx(
         let ack_row = ack.record();
         tx.insert(journal, seq_key(aseq), ack_row.to_postcard()?);
         OwnRows::note(aseq, &ack_row);
-        crate::store::inbox::set_inbox_ack_tx(tx, local, ack)?;
+        note_ack_journaled_tx(tx, local)?;
     }
     Ok(cseq)
 }
@@ -1123,7 +1127,9 @@ pub(crate) fn ack_upto(
         .range(&meta.journal_ks, seq_key(from)..=seq_key(upto_seq))
         .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
         .collect::<Result<_, _>>()?;
-    if crate::store::counter_get(&*tx, &meta.local, crate::store::KV_DELEGATE_ENDS_UNACKED)? > 0 {
+    if crate::store::counter_get(&*tx, &meta.local, crate::store::KV_DELEGATE_ENDS_UNACKED)? > 0
+        || crate::store::counter_get(&*tx, &meta.local, crate::store::KV_INBOX_ACKS_UNSHIPPED)? > 0
+    {
         let seqs = keys
             .iter()
             .map(|k| {
@@ -1134,6 +1140,7 @@ pub(crate) fn ack_upto(
             })
             .collect::<Result<Vec<u64>, _>>()?;
         meta.clear_marks_of_shipped_ends_tx(tx, &seqs)?;
+        meta.note_shipped_inbox_acks_tx(tx, &seqs)?;
     }
     for k in keys {
         tx.remove(&meta.journal_ks, k);
@@ -1271,20 +1278,30 @@ pub(crate) fn conflict_count(
 }
 
 /// WP6.2b: `records` leave the journal without an ack (a strand): the
-/// `DelegateNodeEnded` among them leave the count of ends not yet acked.
+/// `DelegateNodeEnded` among them leave the count of ends not yet acked, the
+/// `InboxAck` that of positions not yet shipped.
 pub(crate) fn note_rows_stranded_tx<'a>(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
     records: impl IntoIterator<Item = &'a LogRecord>,
 ) -> Result<(), MetaError> {
-    let ends = records
-        .into_iter()
-        .filter(|r| matches!(r, LogRecord::DelegateNodeEnded { .. }))
-        .count();
-    crate::store::counter_add_tx(
-        tx,
-        local,
-        crate::store::KV_DELEGATE_ENDS_UNACKED,
-        -(ends as i64),
-    )
+    let (mut ends, mut acks) = (0, 0);
+    for record in records {
+        match record {
+            LogRecord::DelegateNodeEnded { .. } => ends += 1,
+            LogRecord::InboxAck { .. } => acks += 1,
+            _ => {}
+        }
+    }
+    crate::store::counter_add_tx(tx, local, crate::store::KV_DELEGATE_ENDS_UNACKED, -ends)?;
+    crate::store::counter_add_tx(tx, local, crate::store::KV_INBOX_ACKS_UNSHIPPED, -acks)
+}
+
+/// An `InboxAck` row was journaled: counted until it ships
+/// ([`Meta::note_shipped_inbox_acks_tx`]) or is stranded.
+pub(crate) fn note_ack_journaled_tx(
+    tx: &mut SingleWriterWriteTx,
+    local: &SingleWriterTxKeyspace,
+) -> Result<(), MetaError> {
+    crate::store::counter_add_tx(tx, local, crate::store::KV_INBOX_ACKS_UNSHIPPED, 1)
 }
