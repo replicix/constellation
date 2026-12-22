@@ -94748,6 +94748,29 @@ mod step5_sticky_release {
         assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
 
+    /// The log ended this node's stream below rows it had answered: they wait
+    /// in the replay queue, in no log. A leave does not end before they have
+    /// run again, and says so when it gives up; the node takes its place back.
+    /// Once they are through it ends. Fails when the leave does not ask the
+    /// queue: the node retires with two answered operations that nobody else
+    /// has.
+    #[test]
+    fn a_leave_waits_for_the_answered_operations_in_the_replay_queue() {
+        let (mut h, mut r, _a, _) = abandoned_below_answered_rows(false);
+        let queued = h.meta.pending_replays().unwrap().len();
+        assert!(queued >= 2);
+        let result = holder_leave_after_release(&mut h, None);
+        let Some(Err(why)) = result else {
+            panic!("left with {queued} operations to run again: {result:?}");
+        };
+        assert!(why.contains(&format!("{queued} operations")), "{why}");
+        assert!(!h.core.dl.leave_self, "still leaving");
+        replay_through(&mut h, &mut r);
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        let result = holder_leave_after_release(&mut h, None);
+        assert!(matches!(result, Some(Ok(_))), "{result:?}");
+    }
+
     /// A leaving node takes a stream up for its rows alone: they must reach
     /// the log before it may go. Fails when a leaving node installs nothing.
     #[test]

@@ -12496,6 +12496,22 @@ impl Core {
         }
     }
 
+    /// Why this node's own leave did not end, if it is for operations that
+    /// wait to run again.
+    fn leave_waits_for_replays(replica: &dyn Replica) -> Option<String> {
+        match replica.pending_replays() {
+            Ok(queue) if queue.is_empty() => None,
+            Ok(queue) => Some(format!(
+                "{} operations this node answered wait to run again, and no other node has them; \
+                 run the leave again once they are through",
+                queue.len()
+            )),
+            Err(_) => {
+                Some("this node's replay queue could not be read; run the leave again".into())
+            }
+        }
+    }
+
     /// Why this node's own leave did not end, if it is for rows only its
     /// journal has.
     fn leave_waits_for_log(replica: &dyn Replica) -> Option<String> {
@@ -20100,6 +20116,10 @@ impl Core {
                     // one: this node retires after the answer, and the group
                     // may be gone before the log has the rows.)
                     && Self::own_gens_unlogged(replica).is_some_and(|gens| gens.is_empty())
+                    // (And the operations an end cut off after they were
+                    // answered have run again, or have their conflict copy:
+                    // until then only this node has them.)
+                    && replica.pending_replays().is_ok_and(|queue| queue.is_empty())
             } else {
                 // (S-4: the operator's `Ok` is the node's retirement; the
                 // row that refuses its grants is durable first, as a note's
@@ -20149,7 +20169,8 @@ impl Core {
                         stuck = Some(Self::leave_abandon_first(w.who, &held));
                     }
                 } else {
-                    stuck = Self::leave_waits_for_log(replica);
+                    stuck = Self::leave_waits_for_log(replica)
+                        .or_else(|| Self::leave_waits_for_replays(replica));
                     self.leave_self_abort(now, replica, out);
                 }
                 out.push(Action::ControlDone {
