@@ -2073,6 +2073,8 @@ impl Meta {
             self.unfence_stream(gen);
         }
         done?;
+        // (The row is in the stream now: it ends it, and the fence stays even
+        // if its index can't be read.)
         self.delegate_idx(gen)
     }
 
@@ -2085,7 +2087,9 @@ impl Meta {
     /// committed at or below the index, and every one still queued for the
     /// lock is refused unwritten and goes through the core: nothing lands
     /// above an end that is reported and whose lock grants are handed back.
-    /// The mark is synced; `Err` (nothing is released, no fence stays): the
+    /// The mark is synced; `Err` from the commit, the sync or the read
+    /// (nothing is released and the fence is lifted here, as nothing else
+    /// lifts it before a restart): the
     /// caller answers nothing and the root asks again. Blocks for the
     /// transaction that holds the lock, as every journal write of the core
     /// does, and for one sync. Must not be called inside a write transaction
@@ -2111,13 +2115,13 @@ impl Meta {
         let done = tx.commit().map_err(MetaError::from).and_then(|()| {
             #[cfg(any(test, feature = "test-util"))]
             self.take_released_mark_sync_fault()?;
-            self.sync()
+            self.sync()?;
+            self.delegate_idx(gen)
         });
         if done.is_err() && fenced {
             self.unfence_stream(gen);
         }
-        done?;
-        self.delegate_idx(gen)
+        done
     }
 
     /// `true`: newly fenced.
@@ -4692,6 +4696,10 @@ mod root_substitution_tests {
         run("a", 1, 5).unwrap();
         // A sync that fails releases nothing and leaves no fence.
         meta.fail_released_whole_syncs_for_tests(1);
+        assert!(meta.end_stream_at_release(5).is_err());
+        assert!(!meta.stream_fenced(5));
+        // Nor does an end that cannot be read.
+        crate::fail_reads_on_this_thread_for_tests("delegate_idx", 0, 1);
         assert!(meta.end_stream_at_release(5).is_err());
         run("b", 2, 5).unwrap();
         assert_eq!(meta.end_stream_at_release(5).unwrap(), 2);
