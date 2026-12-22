@@ -802,3 +802,15 @@ fn a_lock_request_behind_a_lapsing_grant_takes_a_lease_that_is_free() {
         assert!(r.requests.len() <= 5, "released {released}: {r:?}");
     }
 }
+
+/// While a failed write keeps this node from minting any grant, the lease is of
+/// no use to its request: the epoch's flush gives it back.
+#[test]
+fn an_epoch_flush_releases_the_lease_a_node_that_mints_nothing_waits_for() {
+    let (h, _) = flush_round(|h| {
+        h.core.lk_set_cover_unwritten_for_test(true);
+        Some(ROOT_INO)
+    });
+    assert!(h.core.lk_cover_unwritten_for_test());
+    assert!(h.core.lease.releasing, "kept without a use");
+}

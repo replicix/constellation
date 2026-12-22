@@ -1955,6 +1955,11 @@ impl Core {
     }
 
     #[cfg(test)]
+    pub(crate) fn lk_set_cover_unwritten_for_test(&mut self, unwritten: bool) {
+        self.lk.cover_unwritten = unwritten;
+    }
+
+    #[cfg(test)]
     pub(crate) fn lk_cover_unwritten_for_test(&self) -> bool {
         self.lk.cover_unwritten
     }
