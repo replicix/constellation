@@ -792,6 +792,15 @@ mod tests {
     use object_store::memory::InMemory;
     use replicix_objcas::{Lease, LeaseMode, LeaseStore};
 
+    /// Whether a write without patience passes the gate (it is told at once).
+    fn passes(view: &Arc<crate::lease::LeaseView>) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let view = view.clone();
+        std::thread::spawn(move || tx.send(view.leave_gate.enter(Duration::ZERO).is_some()));
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("still waiting at the gate")
+    }
+
     fn open_meta() -> Arc<Meta> {
         Arc::new(Meta::open_in_memory().unwrap())
     }
@@ -850,7 +859,7 @@ mod tests {
             shut.outcome_unknown();
             let state = Some("leave: outcome unknown, waiting for S3");
             assert_eq!(view.leave_gate.state(), state);
-            assert!(view.leave_gate.enter(Duration::ZERO).is_none());
+            assert!(!passes(&view));
             drop(shut);
             assert_eq!(view.leave_gate.state(), state, "opened without knowing");
             assert!(view.admit().is_none());
@@ -880,7 +889,7 @@ mod tests {
             let left = meta.kv_get("left").unwrap();
             assert_eq!(left.as_deref() == Some("1"), landed);
             drop(shut);
-            assert_eq!(view.leave_gate.enter(Duration::ZERO).is_none(), landed);
+            assert_eq!(passes(&view), !landed);
             // Settled, and asked again without a question open.
             let again = settle_leave(store.clone(), &meta, id).await.unwrap();
             assert_eq!(again, landed);
@@ -1474,8 +1483,8 @@ mod tests {
             seq: 5,
             ..Default::default()
         };
-        meta.install_hint_from(Some(rid(3)), &records, at, 1, 0)
-            .unwrap();
+        let hint = meta.install_hint_from(Some(rid(3)), &records, at, 1, 0);
+        assert!(hint.unwrap().installed());
         assert_eq!(
             meta.forwarded_awaiting_log().unwrap(),
             [(rid(3), constellation_meta::FwdKind::Hint)]
@@ -1602,7 +1611,7 @@ mod tests {
         result.unwrap();
         assert!(is_shut(&view), "open between the check and the end");
         drop(shut);
-        assert!(!is_shut(&view) && view.leave_gate.enter(Duration::ZERO).is_some());
+        assert!(!is_shut(&view) && passes(&view));
     }
 
     /// The end of a leave wakes whoever waits at the gate, long before their
