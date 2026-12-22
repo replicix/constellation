@@ -28413,6 +28413,66 @@ mod locks {
         }
     }
 
+    /// W7(3): a release whose released-whole mark cannot be written reports
+    /// no end and hands nothing back: a write that arrives then is one of
+    /// the stream's, and the release that does happen ends past it.
+    #[test]
+    fn a_release_whose_mark_fails_reports_no_end() {
+        for sync in [false, true] {
+            let mut h = Harness::new(3);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            h.core.lease.cached_holder = Some(1);
+            let (dir, _) = delegated_file(&h.meta);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            h.core.dl.mine.get_mut(&7).expect("installed").stopped = true;
+            let recall = |h: &mut Harness| {
+                let out = h.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::ReleaseRequest {
+                        why: ReleaseWhy::Recall,
+                        req: OpId(5),
+                        gen: 7,
+                        dirs: vec![dir],
+                    },
+                });
+                release_note_to(&out, 1)
+            };
+            if sync {
+                h.meta.fail_released_whole_syncs_for_tests(1);
+            } else {
+                h.meta.fail_released_whole_writes_for_tests(1);
+            }
+            assert!(
+                recall(&mut h).is_none(),
+                "an end was reported (sync {sync})"
+            );
+            assert!(h.core.dl.mine[&7].release.is_none());
+            h.meta
+                .delegate_execute(
+                    &MutateOp::Create {
+                        parent: dir,
+                        name: "late".into(),
+                        ino: h.meta.allocate_ino(dir).unwrap(),
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                    },
+                    None,
+                    7,
+                    Position::ZERO,
+                    &Default::default(),
+                    h.clk(),
+                )
+                .unwrap();
+            let end = crate::replica::Replica::delegate_idx(&h.meta, 7);
+            let note = recall(&mut h).expect("released");
+            assert_eq!(note.end_at, Some(end), "sync {sync}");
+            super::assert_fenced(&h, dir);
+        }
+    }
+
     /// F1: this node's own grant is outwaited here (its core stalled past
     /// the window, so nothing renewed it) while a mutation of its own
     /// tagged with it is still in flight — forwarded to the sequencer of
@@ -52677,6 +52737,7 @@ fn release_over_a_pinned_write(
     h: &mut Harness,
     gen: u64,
     dir: constellation_fs_core::Ino,
+    past_window: bool,
     trigger: impl FnOnce(&mut Core, Now, &Meta) -> Vec<Action>,
 ) -> (Vec<Action>, u64) {
     use constellation_meta::locks::{GrantId, LockTag, LockToken};
@@ -52748,9 +52809,11 @@ fn release_over_a_pinned_write(
                 }
             })));
         }
-        h.now = h.now.plus(1_500);
-        clock.store(h.now.0, Ordering::SeqCst);
-        assert!(meta.locks().unsettled_writes());
+        if past_window {
+            h.now = h.now.plus(1_500);
+            clock.store(h.now.0, Ordering::SeqCst);
+        }
+        assert_eq!(meta.locks().unsettled_writes(), past_window);
         let clk = h.clk();
         let out = trigger(&mut h.core, clk, meta);
         // Let it go if nothing did.
@@ -87038,36 +87101,40 @@ mod step9_one_stream_per_node {
     /// index before the write, which then lands past the root's cut.
     #[test]
     fn a_due_cut_ending_the_stream_rowless_cuts_after_a_pinned_write() {
-        let (mut h, d1, d2, _d3, _f1, _f2) = delegate_of_three();
-        let until = h.clk().wait.plus(5_000);
-        h.meta.read_delegations().grant(2, d1, until);
-        let out = release_request(&mut h, 5, vec![d1]);
-        let r1 = sends(&out)
-            .into_iter()
-            .find_map(|(_, m)| match m {
-                PeerMsg::DelegationRecall { req, .. } => Some(*req),
-                _ => None,
-            })
-            .expect("recall");
-        h.core.dl.mine.get_mut(&7).unwrap().stopped = true;
-        let (out, before) = release_over_a_pinned_write(&mut h, 7, d2, |core, clk, meta| {
-            core.handle(
-                clk,
-                Event::Peer {
-                    from: 2,
-                    msg: PeerMsg::DelegationRecalled { req: r1 },
-                },
-                meta,
-            )
-        });
-        assert_eq!(h.core.stats.deleg_cut_rowless_after, 1);
-        let note = release_note_to(&out, 1).unwrap_or_else(|| panic!("no release note: {out:?}"));
-        assert_eq!(
-            note.end_at,
-            Some(before + 1),
-            "the rowless cut lacks the pinned write: {note:?}"
-        );
-        super::assert_fenced(&h, d2);
+        for past_window in [true, false] {
+            let (mut h, d1, d2, _d3, _f1, _f2) = delegate_of_three();
+            let until = h.clk().wait.plus(5_000);
+            h.meta.read_delegations().grant(2, d1, until);
+            let out = release_request(&mut h, 5, vec![d1]);
+            let r1 = sends(&out)
+                .into_iter()
+                .find_map(|(_, m)| match m {
+                    PeerMsg::DelegationRecall { req, .. } => Some(*req),
+                    _ => None,
+                })
+                .expect("recall");
+            h.core.dl.mine.get_mut(&7).unwrap().stopped = true;
+            let (out, before) =
+                release_over_a_pinned_write(&mut h, 7, d2, past_window, |core, clk, meta| {
+                    core.handle(
+                        clk,
+                        Event::Peer {
+                            from: 2,
+                            msg: PeerMsg::DelegationRecalled { req: r1 },
+                        },
+                        meta,
+                    )
+                });
+            assert_eq!(h.core.stats.deleg_cut_rowless_after, 1);
+            let note =
+                release_note_to(&out, 1).unwrap_or_else(|| panic!("no release note: {out:?}"));
+            assert_eq!(
+                note.end_at,
+                Some(before + 1),
+                "the rowless cut lacks the pinned write: {note:?}"
+            );
+            super::assert_fenced(&h, d2);
+        }
     }
 
     /// ADR-64 (review S-1): a stopped stream takes no row of a part of it: a
@@ -97892,31 +97959,34 @@ mod step14_release_seal {
     /// Fails without the settle (the cut is the index before the write).
     #[test]
     fn a_release_of_a_stream_not_taken_up_cuts_after_a_pinned_write() {
-        let (mut h, dir, _, _) = delegate_renewed_once();
-        let _ = super::deleg_group::forward_create(&mut h, dir, 1, 500);
-        h.core.dl.mine.remove(&7);
-        let (out, before) = release_over_a_pinned_write(&mut h, 7, dir, |core, clk, meta| {
-            core.handle(
-                clk,
-                Event::Peer {
-                    from: 1,
-                    msg: PeerMsg::ReleaseRequest {
-                        why: ReleaseWhy::Recall,
-                        req: OpId(5),
-                        gen: 7,
-                        dirs: Vec::new(),
-                    },
-                },
-                meta,
-            )
-        });
-        let note = release_note_to(&out, 1).unwrap_or_else(|| panic!("no release: {out:?}"));
-        assert_eq!(
-            note.end_at,
-            Some(before + 1),
-            "the cut lacks the pinned write: {note:?}"
-        );
-        super::assert_fenced(&h, dir);
+        for past_window in [true, false] {
+            let (mut h, dir, _, _) = delegate_renewed_once();
+            let _ = super::deleg_group::forward_create(&mut h, dir, 1, 500);
+            h.core.dl.mine.remove(&7);
+            let (out, before) =
+                release_over_a_pinned_write(&mut h, 7, dir, past_window, |core, clk, meta| {
+                    core.handle(
+                        clk,
+                        Event::Peer {
+                            from: 1,
+                            msg: PeerMsg::ReleaseRequest {
+                                why: ReleaseWhy::Recall,
+                                req: OpId(5),
+                                gen: 7,
+                                dirs: Vec::new(),
+                            },
+                        },
+                        meta,
+                    )
+                });
+            let note = release_note_to(&out, 1).unwrap_or_else(|| panic!("no release: {out:?}"));
+            assert_eq!(
+                note.end_at,
+                Some(before + 1),
+                "the cut lacks the pinned write: {note:?}"
+            );
+            super::assert_fenced(&h, dir);
+        }
     }
 
     /// A stream this node never installed but held on another boot (its grant
@@ -100786,6 +100856,70 @@ mod route_fence_executor {
         stream_rows(h, gen)
             .into_iter()
             .any(|r| matches!(r, LogRecord::Completed { rid } if rid == want))
+    }
+
+    /// Plan 46 W8: the ex-holder's refusal of a settle and a successor's
+    /// drain of the rid's batch. The requester is told what the log holds.
+    #[test]
+    fn a_holders_refusal_answers_what_the_log_says() {
+        let (mut h, d1) = designee();
+        let op = MutateOp::Create {
+            parent: d1,
+            name: "f1".into(),
+            ino: h.meta.allocate_ino(d1).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        let fence = crate::core::holder::Fence {
+            routed_gen: 7,
+            touched_gen: 7,
+            inbox_ever: true,
+            echo: Some(h.echo_now(h.core.dl_t().settle_window)),
+            run_by: None,
+            from_journal: false,
+        };
+        let mut out = Vec::new();
+        let now = h.clk();
+        assert!(h.core.delegate_try_execute(
+            now,
+            2,
+            Some(OpId(1)),
+            rid,
+            &op,
+            Position::ZERO,
+            0,
+            &Default::default(),
+            true,
+            fence,
+            &h.meta,
+            &mut out,
+        ));
+        assert_eq!(outcome_to(&out, 2), None, "waits for the log: {out:?}");
+        // The successor's drain got there first, so its append of this
+        // row logs the drain's code (`journal_refusal_tx`).
+        let drained = [LogRecord::Refused {
+            rid,
+            code: Code::ReadOnly,
+        }];
+        for origins in [&[][..], &[(7, 1)]] {
+            let seq = crate::replica::Replica::applied_seq(&h.meta).unwrap() + 1;
+            crate::replica::Replica::apply_segment(&h.meta, seq, 1, 0, &[], origins, &drained)
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        h.core.complete_ready(h.clk(), &h.meta, &mut out);
+        let logged = h.meta.refused_code(rid).unwrap().expect("refused");
+        assert_eq!(
+            outcome_to(&out, 2),
+            Some(crate::core::client::refused_as_outcome(logged)),
+            "logged {logged}: {out:?}"
+        );
     }
 
     /// Fence C9.2 (G1): the lease holder that is also the designee of a

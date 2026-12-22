@@ -4652,6 +4652,91 @@ mod tests {
         );
     }
 
+    /// W7(3): the drop's apply after the stream's fence: no row into it, and
+    /// no error (the record's rids are the log's answer).
+    #[test]
+    fn a_stream_holders_apply_journals_nothing_into_a_fenced_stream() {
+        use crate::mutate::MutateOp;
+        use crate::MetaStore;
+        use constellation_fs_core::types::ROOT_INO;
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(1).unwrap();
+        let files: Vec<Ino> = (1..=2)
+            .map(|i| {
+                meta.create(ROOT_INO, &format!("f{i}"), 0o644, 0, 0)
+                    .unwrap()
+                    .ino
+            })
+            .collect();
+        let gen = (1u64 << 32) | 1;
+        let chmod = MutateOp::Setattr {
+            ino: files[0],
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        {
+            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            crate::mutate::execute(&meta, &chmod, None).unwrap();
+        }
+        let hash = ChunkHash::of(b"lost");
+        let manifest = Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 7,
+            chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
+        }
+        .encode();
+        {
+            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
+                .unwrap();
+        }
+        // A write that reads the lost bytes: rolled back and refused.
+        let truncate = MutateOp::Setattr {
+            ino: files[1],
+            mode: None,
+            uid: None,
+            gid: None,
+            size: Some(3),
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        {
+            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let rid = crate::rid::Rid {
+                node: 1,
+                incarnation: 1,
+                seq: 3,
+            };
+            crate::mutate::execute(&meta, &truncate, Some(rid)).unwrap();
+        }
+        meta.note_unrecoverable_chunks(&[(hash, files[1])], false)
+            .unwrap();
+        let none = |_: crate::rid::Rid| false;
+        let no_ops = |_: &ChunkHash| Vec::new();
+        let sessions = LiveSessions::default();
+        // The core's class around a deposed dropper's call.
+        meta.drop_held_in_stream(files[1], 0, false, &none, &no_ops, &sessions, &|g| g == gen)
+            .unwrap();
+        let sent = meta.delegate_txs_from(gen, 2, usize::MAX).unwrap();
+        let record = sent[0].records.clone();
+        meta.apply_segment_rows(1, 1, 0, &[50], &[(gen, 2)], &record, &Default::default())
+            .unwrap();
+        // The stream ended here without a row, its end not in the log yet.
+        let end = meta.end_stream_at_release(gen).unwrap();
+        let journal = meta.journal_len().unwrap();
+        meta.drop_held_apply(files[1], 0, &none, &no_ops, &sessions, false)
+            .unwrap();
+        assert_eq!(meta.delegate_idx(gen).unwrap(), end);
+        assert!(
+            meta.journal_len().unwrap() <= journal,
+            "a row was journaled"
+        );
+    }
+
     /// ADR-59 part B, landing review MUST-1: a stream with two decided drops.
     /// The stream sends the lower record first, whichever inode it is for:
     /// here the lower inode's seed is at the higher index (5) and the higher

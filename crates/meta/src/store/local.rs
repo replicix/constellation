@@ -6494,6 +6494,51 @@ mod verbatim_append_tests {
         }
     }
 
+    /// W8 across a restart and into followers: the root refuses a rid,
+    /// restarts, then appends the ex-holder's refusal of it and its run of
+    /// it. The first code stands, the run is not appended, and a follower
+    /// that applies the two rows at once or one by one holds that code.
+    #[test]
+    fn the_first_code_outlives_a_restart_and_reaches_followers() {
+        use constellation_types::Code;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("m.db");
+        {
+            let meta = Meta::open(&db).unwrap();
+            meta.set_holder_epoch(1);
+            meta.journal_refusal(rid(1), Code::ReadOnly, None).unwrap();
+            meta.sync().unwrap();
+        }
+        let meta = Meta::open(&db).unwrap();
+        meta.set_holder_epoch(1);
+        let run = [create("f", 1), LogRecord::Completed { rid: rid(1) }];
+        assert!(meta
+            .apply_delegate_tx(&run, Some(rid(1)), 9, 1, Default::default())
+            .is_err());
+        assert_eq!(meta.log_stream_idx(9).unwrap(), 0);
+        assert!(crate::MetaStore::lookup(&meta, ROOT_INO, "f")
+            .unwrap()
+            .is_none());
+        let refused = [LogRecord::Refused {
+            rid: rid(1),
+            code: Code::Canceled,
+        }];
+        assert!(meta
+            .apply_delegate_tx(&refused, Some(rid(1)), 9, 1, Default::default())
+            .unwrap());
+        let rows: Vec<LogRecord> = journal(&meta).into_iter().flat_map(|(_, r)| r).collect();
+        assert_eq!(rows.len(), 2);
+        let at_once = Meta::open_in_memory().unwrap();
+        at_once.apply_records(&rows).unwrap();
+        let one_by_one = Meta::open_in_memory().unwrap();
+        for r in &rows {
+            one_by_one.apply_records(std::slice::from_ref(r)).unwrap();
+        }
+        for m in [&meta, &at_once, &one_by_one] {
+            assert_eq!(m.refused_code(rid(1)).unwrap(), Some(Code::ReadOnly));
+        }
+    }
+
     /// Every journal row, in order, with its transaction's head.
     fn journal(meta: &Meta) -> Vec<(JournalTx, Vec<LogRecord>)> {
         let r = meta.db.read_tx();

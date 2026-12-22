@@ -3494,6 +3494,15 @@ impl Core {
             (None, Some(Row::Executed { .. })) => {}
             (Some((code, other)), Some(Row::Refused { code: found }))
                 if found == code || Some(found) == other => {}
+            // A holder's settle (`ABANDONED`) or inbox-ever refusal
+            // (`EROFS`) that the root's drain refused too, first: the log
+            // keeps the first code (`journal_refusal_tx`), and that is the
+            // answer. Either way the op did not run.
+            (Some((code, _)), Some(Row::Refused { code: found }))
+                if refused_without_running(code) && refused_without_running(found) =>
+            {
+                *outcome = super::client::refused_as_outcome(found);
+            }
             (Some(_), None) => {
                 self.stats.unjournaled_final_refusals += 1;
                 let answered = outcome.clone();
@@ -8539,4 +8548,10 @@ impl Core {
             out,
         );
     }
+}
+
+/// The two codes that refuse an op nobody ran, whoever decides first: a
+/// settle's and the refusal of an op that may have been in the inbox.
+fn refused_without_running(code: constellation_types::Code) -> bool {
+    code == super::client::ABANDONED_CODE || code == constellation_types::Code::ReadOnly
 }

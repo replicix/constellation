@@ -4195,6 +4195,11 @@ must-fail controls that break rules 1 and 4 (`root_ignores_touched`,
 `fence_accepts_unrouted`) turn the stop off, so their oracles still see the
 row; with it on they hang instead.
 
+A holder's own refusal of a rid (a settle's `ABANDONED`, an inbox-ever
+forward's `EROFS`) can lose to the drain's: the log then holds the first code,
+and the holder, which answers another node only from the log (ADR-87), answers
+that code.
+
 A drain's refusal covers only `EROFS`. Other codes it logs for an inbox rid
 are the op's own verdict at the root, which holds the subtree again only after
 the stream's rows are in the log (release and end append them first).
@@ -4208,8 +4213,15 @@ store's writer lock would journal above that end. So the end is read by
 goes through the core), writes the synced released-whole mark, then reads the
 index. A whole release row fences too. The fence is per process; the mark
 keeps a restarted process from taking the stream up again. A failed mark
-releases nothing and leaves no fence. A release of a part of a stream does not
-fence.
+releases nothing and leaves no fence: no end is reported and no grant is
+handed back, so a write that arrives then is one of the stream's, and the
+release that does happen ends past it. A release of a part of a stream does
+not fence.
+
+Worst case, the core blocks for the one transaction that holds the writer lock
+and then one fsync of the store, on each rowless release (a capped, stopped or
+lost-dependency stream: rare). Neither is bounded by a timeout: a stalled disk
+stalls the core here as at every other journal write.
 
 See: `crates/authority/src/core/delegate.rs` (`delegate_try_execute`),
 `crates/authority/src/core/holder.rs` (`mutate_request`),

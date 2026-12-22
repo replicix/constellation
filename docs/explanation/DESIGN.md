@@ -1323,7 +1323,10 @@ a grant goes to a *node* and covers a set of subtrees under one stream:
   the reads are gone; the root answers a settle on those keys at the cut row,
   not the release row. The root's own stream is never cut. A release that
   cannot write a cut row keeps the held release, counted
-  ([ADR-64](DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there)). A placed grant whose holder is
+  ([ADR-64](DECISIONS.md#adr-64-a-release-cuts-first-the-holders-stop-is-a-stream-row-and-settles-are-answered-there)). A stream that ends by a release is fenced in the store first: no later
+  execution journals into it
+  ([ADR-47's amendment](DECISIONS.md#adr-47-an-executor-runs-a-forward-only-under-the-generation-it-was-routed-by)).
+  A placed grant whose holder is
   unreachable is outwaited and ended by TTL (`DelegateNodeEnded`, after its
   recorded backup's seal when it has one). A cross-subtree op on a sticky
   grant or a designation is refused whatever the holder's reachability
