@@ -94748,6 +94748,35 @@ mod step5_sticky_release {
         assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
 
+    /// Whether a released stream's rows still have to reach the log is asked
+    /// of the journal; one that can't be read is not an empty one. A leave
+    /// does not end on it, and says so.
+    #[test]
+    fn an_unreadable_journal_is_not_an_empty_one() {
+        let (mut h, _dirs) = sticky_holder(&["a"]);
+        let row = whole_release_acked(&mut h);
+        h.meta.fail_journal_emptiness_reads_for_tests(1);
+        assert_eq!(h.core.release_row_unshipped(7, &h.meta), Some(row));
+        // The same for a release that journaled no row: it ends the stream at
+        // its cut, and the rows below the cut are asked for.
+        let d = h.core.dl.mine.get_mut(&7).unwrap();
+        let acked = d.acked_release.as_mut().unwrap();
+        (acked.row, acked.note.end_at) = (None, Some(row));
+        assert_eq!(h.core.release_row_unshipped(7, &h.meta), Some(row));
+
+        let (mut quiet, mut r, _a, _) = abandoned_below_answered_rows(false);
+        replay_through(&mut quiet, &mut r);
+        quiet.meta.fail_journal_emptiness_reads_for_tests(u32::MAX);
+        let result = holder_leave_after_release(&mut quiet, None);
+        let Some(Err(why)) = result else {
+            panic!("left with a journal nobody could read: {result:?}");
+        };
+        assert!(why.contains("journal could not be read"), "{why}");
+        quiet.meta.fail_journal_emptiness_reads_for_tests(0);
+        let result = holder_leave_after_release(&mut quiet, None);
+        assert!(matches!(result, Some(Ok(_))), "{result:?}");
+    }
+
     /// The log ended this node's stream below rows it had answered: they wait
     /// in the replay queue, in no log. A leave does not end before they have
     /// run again, and says so when it gives up; the node takes its place back.
