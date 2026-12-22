@@ -231,6 +231,14 @@ impl Meta {
         // lock on every ship.
         let empty = crate::store::journal::is_empty(&tx, &self.journal_ks, &self.local)?;
         tx.commit()?;
+        if let Some(gate) = self.ship_gate() {
+            gate.release(
+                journal_seqs
+                    .iter()
+                    .map(|seq| crate::store::ship_gate::Holder::Row(*seq))
+                    .collect(),
+            );
+        }
         self.after_drop_plan_commit();
         self.flush_held_releases();
         // The re-ship this node's own rows carried may have retired the last
@@ -2323,6 +2331,8 @@ impl MetaStore for Meta {
         crate::store::spec::retire_local_tx(&mut tx, self, upto_seq, applied, None)?;
         journal::ack_upto(&mut tx, self, upto_seq)?;
         tx.commit()?;
+        self.ship_holds_stale
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 

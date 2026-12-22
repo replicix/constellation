@@ -1501,6 +1501,25 @@ impl DiskCache {
         })
     }
 
+    /// Keep `hash` in the cache while the returned [`OpenPin`] lives, as
+    /// [`Self::pin_open`] does, whether or not it is resident now: a chunk
+    /// inserted later is covered from then on. For a row outside the
+    /// pending table that names the chunk and may still need its bytes. It
+    /// is not a read: the LRU position stays.
+    pub fn hold(self: &Arc<Self>, hash: &ChunkHash) -> OpenPin {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .open_pins
+            .entry(*hash)
+            .or_insert(0) += 1;
+        OpenPin {
+            cache: Arc::clone(self),
+            hash: *hash,
+        }
+    }
+
     /// Announce that the caller makes `hash` `Dirty` ([`Self::insert`],
     /// [`Self::make_dirty`]) and then writes a pending row for it. Until
     /// the guard goes the entry stays: it is not evicted, and
@@ -2750,6 +2769,16 @@ impl DiskCache {
             .and_then(|e| e.s3_proof)
     }
 
+    /// The stamp of the last proof that S3 holds `hash`, whatever became of
+    /// this copy since: also of a `Dirty` entry, and of a named chunk that
+    /// was evicted. For whoever only asks about S3 (a row about to leave the
+    /// node); a write that wants to skip an upload asks [`Self::s3_proof`].
+    pub fn last_s3_proof(&self, hash: &ChunkHash) -> Option<HonourMs> {
+        let st = self.state.lock().unwrap();
+        let entry = st.entries.get(hash).and_then(|e| e.s3_proof);
+        entry.max(st.named.get(hash).and_then(|n| n.proof))
+    }
+
     /// Whether `hash` has a proof of any age ([`Self::s3_proof`]). For tests
     /// and reports: never a reason to skip an upload.
     pub fn s3_backed(&self, hash: &ChunkHash) -> bool {
@@ -3345,6 +3374,23 @@ mod tests {
         assert!(c.insert(&other, &d, ChunkState::Clean).is_err());
         drop(enrol);
         c.insert(&other, &d, ChunkState::Clean).unwrap();
+    }
+
+    #[test]
+    fn a_held_chunk_is_not_evicted_until_the_last_hold_goes() {
+        let dir = TempDir::new().unwrap();
+        let (c, h, other, d) = full(&dir);
+        let holds = [c.hold(&h), c.hold(&h)];
+        for hold in holds {
+            assert!(c.insert(&other, &d, ChunkState::Clean).is_err());
+            assert_eq!(c.prune_to(0).unwrap().freed_chunks, 0);
+            drop(hold);
+        }
+        c.insert(&other, &d, ChunkState::Clean).unwrap();
+        // Taken before the chunk is there.
+        let _hold = c.hold(&h);
+        c.insert(&h, &chunk(1, 64).1, ChunkState::Clean).unwrap();
+        assert_eq!(c.prune_to(0).unwrap().freed_chunks, 0);
     }
 
     #[test]

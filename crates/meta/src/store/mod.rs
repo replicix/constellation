@@ -145,6 +145,7 @@ mod recent_prune_perf_tests;
 mod recent_prune_tests;
 pub mod remote;
 mod scratch;
+pub mod ship_gate;
 pub(crate) mod snapshot;
 pub mod spec;
 pub mod store_fault;
@@ -1063,6 +1064,12 @@ pub struct Meta {
     /// Chunk metered-own-rows: per forwarding node, the ship rule's blame
     /// walk kept between answers (`held::BlameCache`).
     pub(crate) blame_cache: std::sync::Mutex<std::collections::HashMap<u64, held::BlameCache>>,
+    /// What says whether a row's chunks are in S3 when it leaves
+    /// (`store::ship_gate`).
+    pub(crate) ship_gate: std::sync::RwLock<Option<Arc<dyn ship_gate::ShipGate>>>,
+    /// Rows left the journal without their holds being released
+    /// ([`Meta::settle_ship_holds`] looks for them).
+    pub(crate) ship_holds_stale: std::sync::atomic::AtomicBool,
     /// Plan 30 §M6: positions, the `observed` watermark and the read
     /// wait (`crate::session`).
     pub(crate) session: crate::session::SessionState,
@@ -1857,6 +1864,8 @@ impl Meta {
             acked_lost: AtomicU64::new(0),
             applied_drops: std::sync::Mutex::new(Vec::new()),
             parent_taint_conservative: AtomicBool::new(false),
+            ship_gate: std::sync::RwLock::new(None),
+            ship_holds_stale: std::sync::atomic::AtomicBool::new(false),
             queue_cache: std::sync::Mutex::new(None),
             unshipped: std::sync::Mutex::new(crate::replay::TouchSet::default()),
             unshipped_gen: AtomicU64::new(0),

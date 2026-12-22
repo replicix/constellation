@@ -209,6 +209,22 @@ pub(crate) fn enroll_adopted_manifest_tx(
     Ok(())
 }
 
+/// Defer `ino`'s manifests until the chunk list `blob` has been read.
+/// Returns whether the mark is new.
+pub(crate) fn mark_adopted_spill_tx(
+    tx: &mut fjall::SingleWriterWriteTx,
+    meta: &Meta,
+    ino: Ino,
+    blob: &ChunkHash,
+) -> Result<bool, MetaError> {
+    let key = adopted_spill_key(ino, blob);
+    if tx.get(&meta.local, &key)?.is_some() {
+        return Ok(false);
+    }
+    tx.insert(&meta.local, key, Vec::new());
+    Ok(true)
+}
+
 fn read_adopted_spills(r: &impl Readable, meta: &Meta) -> Result<Vec<(Ino, ChunkHash)>, MetaError> {
     let mut out = Vec::new();
     for guard in r.prefix(&meta.local, ADOPTED_SPILL_PREFIX) {
@@ -311,6 +327,7 @@ fn read_poisoned(r: &impl Readable, meta: &Meta) -> Result<PoisonMap, MetaError>
 /// is not expanded yet counts as pending under its blob (so it waits for
 /// the expansion even once the blob itself is acknowledged).
 fn read_pending(r: &impl Readable, meta: &Meta) -> Result<PoisonMap, MetaError> {
+    super::read_faults::check("pending rows of a ship")?;
     let mut out = PoisonMap::new();
     for (ino, blob) in read_adopted_spills(r, meta)? {
         out.entry(ino).or_default().insert(blob);
@@ -560,24 +577,10 @@ pub fn manifest_names(manifest: &[u8], hash: &ChunkHash) -> bool {
 
 /// The manifests `op` would write into `ino`.
 pub fn op_manifests_of(op: &MutateOp, ino: Ino) -> Vec<&[u8]> {
-    match op {
-        MutateOp::SetManifest {
-            ino: m, manifest, ..
-        }
-        | MutateOp::Publish {
-            ino: m, manifest, ..
-        } if *m == ino => vec![manifest.as_slice()],
-        MutateOp::Records { records } => records
-            .iter()
-            .filter_map(|r| match r {
-                LogRecord::WriteManifest {
-                    ino: m, manifest, ..
-                } if *m == ino => Some(manifest.as_slice()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    op.manifests()
+        .filter(|named| named.ino == ino)
+        .map(|named| named.manifest)
+        .collect()
 }
 
 impl DroppedHeld {
@@ -801,12 +804,11 @@ pub(crate) fn seed_inos_of<'a>(
     poisoned: &PoisonMap,
 ) -> Vec<Ino> {
     let mut out = Vec::new();
-    for rec in records {
-        if let LogRecord::WriteManifest { ino, manifest, .. } = rec {
-            if let Some(missing) = poisoned.get(ino) {
-                if names_any(manifest, missing) && !out.contains(ino) {
-                    out.push(*ino);
-                }
+    let mut seen = std::collections::HashSet::new();
+    for named in records.into_iter().flat_map(LogRecord::manifests) {
+        if let Some(missing) = poisoned.get(&named.ino) {
+            if names_any(named.manifest, missing) && seen.insert(named.ino) {
+                out.push(named.ino);
             }
         }
     }
@@ -1760,7 +1762,26 @@ impl Meta {
     /// only (see `take_journal_whole_txs`) — skipping, when a chunk is
     /// unrecoverable, every held-back transaction (see the module doc).
     /// Refreshes [`Meta::held_summary`].
+    ///
+    /// With a gate installed (`store::ship_gate`), only rows whose chunks
+    /// are proven to be in S3 now; the others are enrolled as pending
+    /// uploads, and the plan is made again without them. Each turn enrols a
+    /// chunk that was not pending, so the turns end.
     pub(crate) fn take_shippable(&self, max: usize) -> Result<Vec<(u64, LogRecord)>, MetaError> {
+        let gate = self.ship_gate();
+        loop {
+            let mut batch = self.plan_shippable(max)?;
+            let Some(gate) = &gate else {
+                return Ok(batch);
+            };
+            let r = self.db.read_tx();
+            if !self.gate_batch(&r, &**gate, &mut batch)? {
+                return Ok(batch);
+            }
+        }
+    }
+
+    fn plan_shippable(&self, max: usize) -> Result<Vec<(u64, LogRecord)>, MetaError> {
         let r = self.db.read_tx();
         let poisoned = read_poisoned(&r, self)?;
         let pending = read_pending(&r, self)?;
@@ -1897,7 +1918,12 @@ impl Meta {
                 at += n;
             }
         }
-        Ok((at == records.len()).then_some(seqs))
+        if at != records.len() {
+            return Ok(None);
+        }
+        // No ship of this process vouches for the moment they landed.
+        self.recheck_records(records.iter().copied())?;
+        Ok(Some(seqs))
     }
 
     /// What the last ship round held back (empty when nothing is
@@ -2841,16 +2867,14 @@ impl Meta {
         };
         // Each seed: its queued replay becomes a refused one carrying the
         // manifest with the lost chunks as holes, so the drain makes the
-        // conflict copy and never re-executes the seed.
+        // conflict copy and never re-executes the seed. (A clone is one
+        // transaction: all of it is rolled back, and the copy is of this
+        // file only. Its snapshot still has the rest.)
         for (t, _, origin) in &walked.seeds {
-            let Some((manifest, size)) = t.rows.iter().rev().find_map(|(_, rec)| match rec {
-                LogRecord::WriteManifest {
-                    ino: m,
-                    manifest,
-                    size,
-                    ..
-                } if *m == ino => Some((manifest.clone(), *size)),
-                _ => None,
+            let Some((manifest, size)) = t.rows.iter().rev().find_map(|(_, rec)| {
+                rec.manifests()
+                    .find(|named| named.ino == ino)
+                    .map(|named| (named.manifest.to_vec(), named.size))
             }) else {
                 continue;
             };
@@ -3329,6 +3353,8 @@ fn strand_named_leftovers(
             // (An uncaptured one-row transaction has no `journal_tx` row.)
             if let Some(v) = tx.get(&meta.journal_ks, journal::seq_key(*first))? {
                 tx.remove(&meta.journal_ks, journal::seq_key(*first));
+                meta.ship_holds_stale
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 journal::note_rows_stranded_tx(tx, &meta.local, [&LogRecord::from_postcard(&v)?])?;
             }
             continue;
@@ -3349,6 +3375,8 @@ fn strand_named_leftovers(
         for seq in *first..=row.last {
             tx.remove(&meta.journal_ks, journal::seq_key(seq));
         }
+        meta.ship_holds_stale
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         tx.remove(&meta.journal_tx, local::tx_key(*first));
         local::remove_journal_origin(tx, meta, row.gen, row.idx, *first);
         let count = if row.spec_seq.is_some() {

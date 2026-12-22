@@ -167,6 +167,58 @@ pub enum MutateOp {
 }
 
 impl MutateOp {
+    /// Every manifest this operation writes ([`LogRecord::manifests`]).
+    pub fn manifests(&self) -> impl Iterator<Item = crate::record::NamedManifest<'_>> {
+        use crate::record::NamedManifest;
+        let (one, records): (_, &[LogRecord]) = match self {
+            MutateOp::SetManifest {
+                ino,
+                base_manifest,
+                manifest,
+                size,
+                ..
+            } => (
+                Some(NamedManifest {
+                    ino: *ino,
+                    base: base_manifest.as_deref(),
+                    manifest,
+                    size: *size,
+                }),
+                &[],
+            ),
+            MutateOp::Publish {
+                ino,
+                manifest,
+                size,
+                ..
+            } => (
+                Some(NamedManifest {
+                    ino: *ino,
+                    base: None,
+                    manifest,
+                    size: *size,
+                }),
+                &[],
+            ),
+            MutateOp::Records { records } => (None, records),
+            MutateOp::Mkdir { .. }
+            | MutateOp::Create { .. }
+            | MutateOp::Symlink { .. }
+            | MutateOp::Mknod { .. }
+            | MutateOp::Link { .. }
+            | MutateOp::Unlink { .. }
+            | MutateOp::Rmdir { .. }
+            | MutateOp::Rename { .. }
+            | MutateOp::Exchange { .. }
+            | MutateOp::Setattr { .. }
+            | MutateOp::SetXattr { .. }
+            | MutateOp::RemoveXattr { .. }
+            | MutateOp::AtimeBatch { .. } => (None, &[]),
+        };
+        one.into_iter()
+            .chain(records.iter().flat_map(LogRecord::manifests))
+    }
+
     pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         postcard::to_allocvec(self)
     }

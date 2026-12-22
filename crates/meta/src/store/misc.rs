@@ -516,6 +516,7 @@ impl Meta {
     /// The inodes with a pending-upload row for `hash` (a prefix of the
     /// hash-first table).
     pub fn pending_inos_for_hash(&self, hash: &ChunkHash) -> Result<Vec<Ino>, MetaError> {
+        super::read_faults::check("pending_inos_for_hash")?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
         for guard in r.prefix(&self.pending_upload, hash.0) {

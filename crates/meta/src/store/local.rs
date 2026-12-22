@@ -716,6 +716,7 @@ impl Meta {
         }
         journal::PendingLockTag::check_at_write(&self.locks)?;
         let start = journal::peek_next_seq(tx, &self.local)?;
+        journal::NamingRows::begin();
         let epoch = self.holder_epoch.load(Ordering::SeqCst);
         // A holder always captures; a non-holder only while speculation
         // exists — answered from two counters, not a scan of `spec`.
@@ -754,6 +755,7 @@ impl Meta {
         if end <= local.start {
             return Ok(());
         }
+        self.hold_chunks_of_rows(&*tx, &journal::NamingRows::take())?;
         // Plan 43 C2d (§5.1), plan 46 M1.1 step 4: the delegate fast path's
         // row is stamped now, under the writer lock, with the rule the core
         // has published for the generation, if the version of the
@@ -1832,6 +1834,7 @@ impl Meta {
         super::read_faults::check("delegate_txs_from")?;
         let r = self.db.read_tx();
         let mut pending = crate::store::remote::PendingView::new(&r, self)?;
+        let gate = self.ship_gate();
         let mut out = Vec::new();
         let mut rows = 0usize;
         // ADR-59 part B: the drops this node decided as the stream's holder.
@@ -1880,6 +1883,13 @@ impl Meta {
                 .collect();
             if pending.names_pending(&records)? {
                 break;
+            }
+            // In S3 once is not in S3 now (`store::ship_gate`).
+            if let Some(gate) = &gate {
+                let spec_seq = get_journal_tx_head(&r, self, first)?.and_then(|h| h.spec_seq);
+                if !self.gate_stream_tx(&r, &**gate, (first, spec_seq), &records)? {
+                    break;
+                }
             }
             rows += records.len();
             out.push(DelegateTx {
@@ -2404,7 +2414,7 @@ impl Meta {
 
     /// Plan 30 §M9 × §M4: [`Self::apply_records_journaled_completing`]
     /// for a transaction adopted from the predecessor's backup tail.
-    /// Every chunk an adopted `WriteManifest` names is enrolled as a
+    /// Every chunk an adopted manifest names is enrolled as a
     /// pending upload for its inode in the same transaction, because this
     /// node cannot know whether the predecessor uploaded it: a write-back
     /// close acknowledges before its chunks reach S3, and a holder's own
@@ -2835,10 +2845,13 @@ impl Meta {
             }
         }
         if adopted {
-            for rec in &applied {
-                if let LogRecord::WriteManifest { ino, manifest, .. } = rec {
-                    crate::store::held::enroll_adopted_manifest_tx(tx, self, *ino, manifest)?;
-                }
+            for write in applied.iter().flat_map(LogRecord::manifests) {
+                crate::store::held::enroll_adopted_manifest_tx(
+                    tx,
+                    self,
+                    write.ino,
+                    write.manifest,
+                )?;
             }
         }
         let (bytes, files) = staged.raw_delta();

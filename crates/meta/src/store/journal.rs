@@ -721,6 +721,32 @@ impl OwnRows {
     }
 }
 
+thread_local! {
+    static NAMING_ROWS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rows of the local transaction open on this thread that name chunks
+/// ([`LogRecord::manifests`]): `Meta::finish_local` has their chunks held in
+/// the cache (`store::ship_gate`). Emptied when a transaction begins, so what
+/// a dropped one left counts for none.
+pub(crate) struct NamingRows;
+
+impl NamingRows {
+    pub(crate) fn begin() {
+        NAMING_ROWS.with(|rows| rows.borrow_mut().clear());
+    }
+
+    fn note(seq: u64, record: &LogRecord) {
+        if record.manifests().next().is_some() {
+            NAMING_ROWS.with(|rows| rows.borrow_mut().push(seq));
+        }
+    }
+
+    pub(crate) fn take() -> Vec<u64> {
+        NAMING_ROWS.with(|rows| std::mem::take(&mut *rows.borrow_mut()))
+    }
+}
+
 pub(crate) struct OwnRowsGuard;
 
 impl OwnRowsGuard {
@@ -806,6 +832,7 @@ pub(crate) fn append_tx(
     let seq = next_seq_tx(tx, local)?;
     tx.insert(journal, seq_key(seq), record.to_postcard()?);
     OwnRows::note(seq, record);
+    NamingRows::note(seq, record);
     if matches!(record, LogRecord::DelegateNodeEnded { .. }) {
         // WP6.2b: counted until its row is acked or stranded
         // (`Meta::clear_marks_of_shipped_ends_tx`).

@@ -2352,6 +2352,8 @@ fn strand_local_tx(
     for (seq, _) in &rows {
         tx.remove(&meta.journal_ks, seq.to_be_bytes().to_vec());
     }
+    meta.ship_holds_stale
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     super::journal::note_rows_stranded_tx(tx, &meta.local, rows.iter().map(|(_, r)| r))?;
     tx.remove(&meta.journal_tx, local::tx_key(first));
     local::remove_journal_origin(tx, meta, row.gen, row.idx, first);
@@ -2733,7 +2735,7 @@ fn undone_grants(
 
 /// The manifest bytes an inode record references, if any.
 fn manifest_bytes(
-    tx: &SingleWriterWriteTx,
+    tx: &impl Readable,
     blobs: &SingleWriterTxKeyspace,
     rec: Option<&InodeRecord>,
 ) -> Result<Option<Vec<u8>>, MetaError> {
@@ -4814,6 +4816,31 @@ pub(crate) fn row_keys_and_origin(
     }
 }
 
+/// `ino`'s manifest just before the captured row `seq`, from the row's
+/// before-images. `None`: it had none, or the row did not capture the inode.
+pub(crate) fn manifest_before(
+    r: &impl Readable,
+    meta: &Meta,
+    seq: u64,
+    ino: constellation_fs_core::Ino,
+) -> Result<Option<Vec<u8>>, MetaError> {
+    let Some(v) = r.get(&meta.spec, seq_key(seq))? else {
+        return Ok(None);
+    };
+    let row: SpecRow = crate::record::from_bytes_exact(&v)?;
+    let key = keys::inode(ino);
+    let Some(value) = row
+        .before
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, value)| value.as_deref())
+    else {
+        return Ok(None);
+    };
+    let rec = InodeRecord::decode(value)?;
+    manifest_bytes(r, &meta.blobs, Some(&rec))
+}
+
 /// The merge entries of a captured row (ADR-59 tests).
 #[cfg(test)]
 pub(crate) struct SpecRowView {
@@ -5288,6 +5315,35 @@ impl Meta {
         Ok(out)
     }
 
+    /// This node's own operations whose outcome the log does not carry yet
+    /// ([`Self::forwarded_awaiting_log`]) and that it may have to send again.
+    pub(crate) fn own_ops_awaiting_log(&self) -> Result<Vec<(Rid, MutateOp)>, MetaError> {
+        let r = self.db.read_tx();
+        let mut out: Vec<(Rid, MutateOp)> = read_pending_replays(&r, self)?
+            .into_iter()
+            .map(|queued| (queued.rid, queued.op))
+            .collect();
+        for (seq, _) in live_non_local(&r, self)? {
+            let Some(row) = r.get(&self.spec, seq_key(seq))? else {
+                continue;
+            };
+            let row: SpecRow = crate::record::from_bytes_exact(&row)?;
+            match row.kind {
+                SpecKind::Shadow { rid, op, .. }
+                | SpecKind::Streamed {
+                    own: Some((rid, op, _)),
+                    ..
+                } => out.push((rid, op)),
+                // (A hint is a refusal: nothing of it is in any file.)
+                SpecKind::Hint { .. }
+                | SpecKind::Streamed { own: None, .. }
+                | SpecKind::Foreign { .. }
+                | SpecKind::Local { .. } => {}
+            }
+        }
+        Ok(out)
+    }
+
     /// ADR-87 (2.4.2): a replay of an acknowledged write settled refused or
     /// as a conflict copy: one record per inode the op mutates (at least
     /// one: `inos` empty records it under inode 0), kept until a barrier
@@ -5498,6 +5554,9 @@ impl Meta {
         if tx.get(&self.completed, rid.to_key())?.is_some() {
             return Ok(ShadowInstall::InLog);
         }
+        // Whatever becomes of it below: until the log has the rid, only this
+        // node may have the bytes.
+        self.hold_chunks_of_forward(rid, op);
         // Plan 30 §M9: the holder's pre-S3 stream may have carried this
         // very op here before its reply (the requester is a subscriber
         // too): it is installed already, as `Streamed`. Applying the
@@ -6860,6 +6919,8 @@ impl Meta {
         own_seqs.sort_unstable();
         if !own_seqs.is_empty() {
             self.ack_rows_tx(&mut tx, &own_seqs, seq)?;
+            self.ship_holds_stale
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             retired += own_txs.len();
         }
         // The cut of every generation this segment ends, kept for a restart

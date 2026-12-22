@@ -168,13 +168,14 @@ impl<'a, R: Readable> PendingView<'a, R> {
     }
 
     fn row(&self, hash: &ChunkHash, ino: Ino) -> Result<bool, MetaError> {
+        super::read_faults::check("pending row of a stream")?;
         Ok(self
             .r
             .get(&self.meta.pending_upload, cr_key(hash, ino))?
             .is_some())
     }
 
-    /// Whether any `WriteManifest` in `records` names a chunk that still
+    /// Whether any manifest in `records` names a chunk that still
     /// has a pending upload row for its inode (a spilled or undecodable
     /// manifest: whether its inode has any pending row at all).
     pub(crate) fn names_pending(&mut self, records: &[LogRecord]) -> Result<bool, MetaError> {
@@ -213,11 +214,9 @@ impl<'a, R: Readable> PendingView<'a, R> {
         if self.empty {
             return Ok(false);
         }
-        for rec in records {
-            let LogRecord::WriteManifest { ino, manifest, .. } = rec else {
-                continue;
-            };
-            let named: Vec<ChunkHash> = match Manifest::decode(manifest).map(|m| m.chunks) {
+        for write in records.iter().flat_map(LogRecord::manifests) {
+            let ino = &write.ino;
+            let named: Vec<ChunkHash> = match Manifest::decode(write.manifest).map(|m| m.chunks) {
                 Ok(ChunkInfo::Inline(chunks)) => chunks.into_values().collect(),
                 // The list is not in the record (or the record is
                 // unreadable): every pending row of the inode counts.

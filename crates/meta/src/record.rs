@@ -506,6 +506,90 @@ pub struct SubtreeGrant {
     pub kind: SubtreeKind,
 }
 
+/// A manifest that a record or an operation writes into an inode.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedManifest<'a> {
+    pub ino: Ino,
+    /// The version the writer built on, as the record says.
+    pub base: Option<&'a [u8]>,
+    pub manifest: &'a [u8],
+    pub size: u64,
+}
+
+impl LogRecord {
+    /// Every manifest this record writes: the one place that says which
+    /// records name chunks. What enrols, defers, holds or judges a record by
+    /// its chunks reads them here. (No wildcard: a new record must say
+    /// whether it names any.)
+    pub fn manifests(&self) -> impl Iterator<Item = NamedManifest<'_>> {
+        let (one, nodes): (_, &[CloneNode]) = match self {
+            LogRecord::WriteManifest {
+                ino,
+                base_manifest,
+                manifest,
+                size,
+                ..
+            } => (
+                Some(NamedManifest {
+                    ino: *ino,
+                    base: base_manifest.as_deref(),
+                    manifest,
+                    size: *size,
+                }),
+                &[],
+            ),
+            LogRecord::Clone { nodes, .. } => (None, nodes),
+            // These name a published metadata tree by its root, whose files
+            // name chunks. The tree's objects and chunks are kept by the
+            // `snaps/` object, written before the row; a row that ships
+            // later than GC's horizon can outlive it. That is not judged
+            // here (docs/explanation/DESIGN.md §14).
+            LogRecord::SnapCreate { .. } | LogRecord::SnapCreate2 { .. } => (None, &[]),
+            // Chunks that are lost, not ones it needs.
+            LogRecord::DropHeld { .. } => (None, &[]),
+            LogRecord::Mkdir { .. }
+            | LogRecord::Create { .. }
+            | LogRecord::Symlink { .. }
+            | LogRecord::Mknod { .. }
+            | LogRecord::Link { .. }
+            | LogRecord::Unlink { .. }
+            | LogRecord::Rmdir { .. }
+            | LogRecord::Rename { .. }
+            | LogRecord::Exchange { .. }
+            | LogRecord::Setattr { .. }
+            | LogRecord::SetXattr { .. }
+            | LogRecord::RemoveXattr { .. }
+            | LogRecord::SnapDelete { .. }
+            | LogRecord::SnapHold { .. }
+            | LogRecord::SetQuota { .. }
+            | LogRecord::Atime { .. }
+            | LogRecord::Completed { .. }
+            | LogRecord::Refused { .. }
+            | LogRecord::InboxAck { .. }
+            | LogRecord::TailFollows { .. }
+            | LogRecord::TailFollowsThrough { .. }
+            | LogRecord::TailOf { .. }
+            | LogRecord::GroupAbandoned { .. }
+            | LogRecord::DelegateNode { .. }
+            | LogRecord::DelegateNodeGroup { .. }
+            | LogRecord::DelegateNodeEnded { .. }
+            | LogRecord::SubtreeReleased { .. }
+            | LogRecord::StreamReleased { .. }
+            | LogRecord::ReleaseCut { .. }
+            | LogRecord::NodeLeaving { .. }
+            | LogRecord::RequesterFloor { .. } => (None, &[]),
+        };
+        one.into_iter().chain(nodes.iter().filter_map(|node| {
+            Some(NamedManifest {
+                ino: node.ino,
+                base: None,
+                manifest: node.manifest.as_deref()?,
+                size: node.size,
+            })
+        }))
+    }
+}
+
 impl LogRecord {
     /// A `DelegateNode` of one subtree: what the core writes for a grant's
     /// first directory (a later directory grows the live stream in place,
