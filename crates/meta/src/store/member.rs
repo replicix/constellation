@@ -422,34 +422,27 @@ pub(crate) fn note_shipped_tails_tx(
     meta: &Meta,
     seqs: &[u64],
 ) -> Result<(), MetaError> {
-    let mut marks = Vec::new();
-    for guard in tx.prefix(&meta.local, journal::TAIL_UNNOTED) {
-        let key = String::from_utf8_lossy(&guard.key()?).into_owned();
-        let seq = key
-            .strip_prefix(journal::TAIL_UNNOTED)
-            .and_then(|seq| seq.parse::<u64>().ok())
-            .ok_or_else(|| MetaError::Invalid("tail mark key".into()))?;
-        marks.push((key, seq));
+    // (By the seqs that ship, not by the marks: a long tail ships in many
+    // segments.)
+    let mut any = false;
+    for seq in seqs {
+        let key = journal::tail_unnoted_key(*seq);
+        if tx.contains_key(&meta.local, &key)? {
+            tx.remove(&meta.local, key);
+            any = true;
+        }
     }
-    if marks.is_empty() {
+    if !any {
         return Ok(());
     }
     let shipped: BTreeSet<u64> = seqs.iter().copied().collect();
-    if marks.iter().any(|(_, seq)| shipped.contains(seq)) {
-        let mut records = Vec::with_capacity(shipped.len());
-        for seq in &shipped {
-            if let Some(v) = tx.get(&meta.journal_ks, journal::seq_key(*seq))? {
-                records.push(LogRecord::from_postcard(&v)?);
-            }
-        }
-        note_log_tail_tx(tx, meta, 0, &records, None)?;
-    }
-    for (key, seq) in marks {
-        // (A row that left the journal otherwise says nothing.)
-        if shipped.contains(&seq) || !tx.contains_key(&meta.journal_ks, journal::seq_key(seq))? {
-            tx.remove(&meta.local, key);
+    let mut records = Vec::with_capacity(shipped.len());
+    for seq in &shipped {
+        if let Some(v) = tx.get(&meta.journal_ks, journal::seq_key(*seq))? {
+            records.push(LogRecord::from_postcard(&v)?);
         }
     }
+    note_log_tail_tx(tx, meta, 0, &records, None)?;
     Ok(())
 }
 

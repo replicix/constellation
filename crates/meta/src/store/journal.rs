@@ -856,6 +856,10 @@ impl Drop for PendingCompletionGuard {
 /// replica that applies the segment does.
 pub(crate) const TAIL_UNNOTED: &str = "tail_unnoted:";
 
+pub(crate) fn tail_unnoted_key(seq: u64) -> String {
+    format!("{TAIL_UNNOTED}{seq:020}")
+}
+
 /// Append `record` under a fresh seq, in the caller's write transaction.
 ///
 /// Plan 30 §M2: if `execute` (`mutate.rs`) has a rid pending completion
@@ -882,7 +886,7 @@ pub(crate) fn append_tx(
     OwnRows::note(seq, record);
     NamingRows::note(seq, record);
     if matches!(record, LogRecord::TailOf { .. }) {
-        crate::store::kv_set_tx(tx, local, &format!("{TAIL_UNNOTED}{seq:020}"), "");
+        crate::store::kv_set_tx(tx, local, &tail_unnoted_key(seq), "");
     }
     if matches!(record, LogRecord::DelegateNodeEnded { .. }) {
         // WP6.2b: counted until its row is acked or stranded
@@ -1298,6 +1302,7 @@ pub(crate) fn note_rows_stranded_tx<'a>(
             LogRecord::Unvouched { rid } => {
                 crate::store::trims::forget_stranded_unvouched_tx(tx, local, *rid, seq)?;
             }
+            LogRecord::TailOf { .. } => tx.remove(local, tail_unnoted_key(seq)),
             _ => {}
         }
     }

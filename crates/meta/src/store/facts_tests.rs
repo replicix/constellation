@@ -815,8 +815,27 @@ fn a_shipped_tail_is_known_to_its_shipper_as_to_the_others() {
         assert!(!log.is_empty(), "setup");
         assert_eq!(said, log, "after segment {seq}");
     }
-    let left = a.db.read_tx().prefix(&a.local, journal::TAIL_UNNOTED);
-    assert_eq!(left.count(), 0, "the marks are gone");
+    let left = |m: &Meta| {
+        let marks = m.db.read_tx().prefix(&m.local, journal::TAIL_UNNOTED);
+        marks.count()
+    };
+    assert_eq!(left(&a), 0, "the marks are gone");
+
+    // As are those of a tail that is stranded.
+    let c = Meta::open_in_memory().expect("open");
+    c.set_holder_epoch(3);
+    let rows = [
+        LogRecord::TailOf {
+            epoch: 1,
+            jseq: 1,
+            last: 2,
+        },
+        create(0),
+    ];
+    c.apply_records_journaled(&rows).expect("journal");
+    assert_eq!(left(&c), 1, "setup");
+    c.strand_below_epoch(4).expect("strand");
+    assert_eq!(left(&c), 0, "stranded");
 }
 
 /// An index put back to the start of a stream says nothing, and is no row.
@@ -930,5 +949,23 @@ fn a_rebuild_fails_on_a_fact_that_does_not_decode() {
             "{key}"
         );
         assert_ne!(b.applied_seq().expect("read"), 2, "{key}");
+    }
+}
+
+/// The cost of a ship does not grow with the tail that is still to ship.
+#[test]
+#[ignore = "a measurement"]
+fn cost_of_a_ship_with_a_long_tail_unshipped() {
+    let a = Meta::open_in_memory().expect("open");
+    let mut tx = a.db.write_tx();
+    for seq in 1_000_000..1_100_000 {
+        crate::store::kv_set_tx(&mut tx, &a.local, &journal::tail_unnoted_key(seq), "");
+    }
+    tx.commit().expect("commit");
+    for at in 1..=5 {
+        run(&a, at);
+        let t = std::time::Instant::now();
+        ship(&a, at);
+        println!("ship {at}: {:?}", t.elapsed());
     }
 }
