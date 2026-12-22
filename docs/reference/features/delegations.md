@@ -1098,8 +1098,11 @@ every grant it holds
   and nobody has taken over. The other members still name it, so a takeover
   waits for its answer, which never comes: nothing is lost, and
   `repair abandon --epoch E` on the node that waits ends it;
-  Not covered yet: an epoch the node promised to and never heard of again keeps
-  it a member until that epoch closes;
+  An epoch the node promised to and never heard of again counts as open until
+  another member says what became of it
+  ([ADR-99](../../explanation/DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer)):
+  `status` names the nodes it waits for, and `leave --node-id N` here gives up
+  one that is gone for good;
 - `leave --node-id N` is for a node that is gone. What only that node has is
   lost with it, and no other node can say what that is: if it can come back,
   start it and run the leave there. The root refuses without `--force` a node

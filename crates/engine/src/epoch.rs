@@ -1772,6 +1772,30 @@ mod tests {
         assert!(m.begin_leave().is_none());
     }
 
+    /// A node that promised an epoch and never heard of it again does not begin
+    /// to leave: the epoch may be active, with it as a member. The refusal
+    /// says what ends the wait, and the leave can begin once the proposer is
+    /// given up and nobody else has heard of the epoch.
+    #[test]
+    fn a_leave_begins_once_a_promise_is_settled() {
+        let (two, _) = manager(2, 0);
+        let two = Arc::new(two);
+        let (three, _) = manager(3, 0);
+        assert!(accepted(&propose(&two, "1-1", 1, None)));
+        two.set_roster(vec![1, 2, 3]);
+        ask(&two, &[(1, None), (3, Some(&three))]);
+        assert!(two.begin_leave().is_none());
+        assert_eq!(two.status().waits_for, [1]);
+        let refusal = crate::leave::LeaveError::OpenEpoch.to_string();
+        assert!(refusal.contains("whose answer"), "{refusal}");
+        assert!(refusal.contains("`leave --node-id`"), "{refusal}");
+        assert!(two.give_up(1));
+        ask(&two, &[(3, None)]);
+        assert!(two.begin_leave().is_none(), "node 3 may be in it");
+        ask(&two, &[(3, Some(&three))]);
+        assert!(two.begin_leave().is_some());
+    }
+
     /// Plan 30 §M10: the members of an epoch whose carrier was retired
     /// (admin leave fenced its lease) abandon it — unless they own the
     /// hold, which flushes (its re-claim fails on the fence) — and may

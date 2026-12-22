@@ -94,7 +94,7 @@ impl fmt::Display for LeaveError {
         match self {
             Self::OpenEpoch => write!(
                 f,
-                "cannot leave while a continuation epoch is open; wait for S3 to return and the epoch to drain (if the node that carries its lease is gone for good, run `leave --node-id` for that node here first, then this again)"
+                "cannot leave while a continuation epoch is open; wait for S3 to return and the epoch to drain (if the node that carries its lease, or one whose answer this node waits for according to `status`, is gone for good, run `leave --node-id` for that node here first, then this again)"
             ),
             Self::LiveGrant {
                 node_id,
