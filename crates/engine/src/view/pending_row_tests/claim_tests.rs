@@ -98,6 +98,44 @@ fn a_copy_stays_dirty_while_its_row_is_being_written() {
     assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
 }
 
+/// An upload is skipped only on a good proof and a row that was read. With the
+/// row unreadable a good proof is not enough, and the name is refused; with the
+/// proof expired the row does not matter: the chunk is enrolled, and its copy
+/// stays `Dirty` while nobody can tell that no row needs it.
+#[test]
+fn neither_an_unreadable_row_nor_an_expired_proof_skips_an_upload() {
+    use constellation_meta::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
+    const ROWS: &str = "upload_pending_for_hash";
+    let e = env();
+    let (ino, bytes) = uploaded_file(&e, "f", 1);
+    let hash = ChunkHash::of(&bytes);
+    let manifest = e.fs.load_manifest(ino).unwrap();
+    assert!(e.fs.chunk_known_durable(&hash).unwrap(), "setup");
+
+    fail_reads_on_this_thread_for_tests(ROWS, 0, 1);
+    assert!(e.fs.enrol_unproven_chunks(ino, &manifest).is_err());
+    assert_eq!(armed_read_faults_for_tests(ROWS), 0);
+    assert_eq!(claims(&e, ino), 0);
+
+    time_passes(&e, DAY);
+    fail_reads_on_this_thread_for_tests(ROWS, 0, 1);
+    e.fs.enrol_unproven_chunks(ino, &manifest).unwrap();
+    assert_eq!(armed_read_faults_for_tests(ROWS), 0);
+    assert_eq!(claims(&e, ino), 1);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+
+    // The same for an enrolment given up: with no row at all, the copy stays.
+    e.upload_round();
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Clean));
+    time_passes(&e, DAY);
+    let given_up = Enrol::begin(&e.cache, &e.meta, &hash);
+    e.cache.make_dirty(&hash).unwrap();
+    fail_reads_on_this_thread_for_tests(ROWS, 0, 1);
+    drop(given_up);
+    assert_eq!(armed_read_faults_for_tests(ROWS), 0);
+    assert_eq!(e.cache.state_of(&hash), Some(ChunkState::Dirty));
+}
+
 /// The review's case: the sealed chunk was in S3 already, old and
 /// unreferenced; the round deletes it while the session is open, and the
 /// cache wants its room.

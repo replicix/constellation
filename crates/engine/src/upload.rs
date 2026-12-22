@@ -2890,6 +2890,47 @@ pub(crate) mod pending_upload_tests {
         assert_eq!(pass(), 1, "a report that names no pointer proves nothing");
     }
 
+    /// A report judged by a look that has expired, for a chunk whose remote
+    /// mark cannot be read: neither proves the chunk up, nor lost. It is
+    /// awaited, and S3 is asked.
+    #[test]
+    fn an_expired_look_and_an_unreadable_mark_prove_nothing() {
+        let f = fixture();
+        let upload = UploadRuntime::for_test(true);
+        let hash = ChunkHash::of(b"overtaken, then too late");
+        let acked = rt().block_on(ack_reported(
+            &f.cache,
+            &f.meta,
+            &f.store,
+            &upload,
+            vec![hash],
+            f.store.pointer_seen(),
+        ));
+        assert_eq!(acked, 0, "nothing awaits it yet");
+        f.meta.enroll_remote_chunks(77, &[hash], 2).unwrap();
+        let ttl = i64::try_from(crate::lease::lease_ttl_ms()).unwrap();
+        f.store.age_pointer_look(ttl);
+        let heads = f.failing.heads.load(Ordering::SeqCst);
+        constellation_meta::fail_reads_on_this_thread_for_tests("remote_chunk", 0, 1);
+        let pass = rt().block_on(upload_dirty_chunks_report(
+            &f.cache,
+            &f.meta,
+            &f.store,
+            CompressionSetting::RAW,
+            &upload,
+            None,
+            None,
+        ));
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("remote_chunk"),
+            0
+        );
+        assert_eq!(pass.unwrap().awaiting, 1);
+        assert!(f.failing.heads.load(Ordering::SeqCst) > heads, "S3 asked");
+        assert!(f.meta.upload_pending_for_hash(&hash).unwrap());
+        assert!(f.meta.unrecoverable_chunks().unwrap().is_empty());
+    }
+
     /// A condemned chunk is in S3 and must not be relied on, whoever
     /// reported it.
     #[test]
