@@ -16830,7 +16830,7 @@ impl Core {
             gen,
             replica.stream_drop_pending(gen),
             replica.journal_held_back(),
-            |seqs| replica.journal_origins(seqs),
+            |seqs| replica.try_journal_origins(seqs),
         )
     }
 
@@ -16846,7 +16846,7 @@ impl Core {
         gen: u64,
         drop_pending: bool,
         held: Result<std::collections::BTreeSet<u64>, constellation_meta::MetaError>,
-        origins: impl FnOnce(&[u64]) -> Vec<(u64, u64)>,
+        origins: impl FnOnce(&[u64]) -> Result<Vec<(u64, u64)>, constellation_meta::MetaError>,
     ) -> Option<ClaimWait> {
         if drop_pending {
             return Some(ClaimWait::DropPending);
@@ -16867,7 +16867,19 @@ impl Core {
             return None;
         }
         let seqs: Vec<u64> = back.into_iter().collect();
-        origins(&seqs)
+        let origins = match origins(&seqs) {
+            Ok(origins) => origins,
+            // (As "of no stream", the end would cut below an unshipped row.)
+            Err(error) => {
+                tracing::debug!(
+                    gen = %constellation_meta::delegation::GenLabel::of(gen),
+                    %error,
+                    "the origins of a claimed own stream's rows could not be read: its end waits"
+                );
+                return Some(ClaimWait::Unknown);
+            }
+        };
+        origins
             .iter()
             .filter(|(g, _)| *g == gen)
             .map(|(_, idx)| *idx)

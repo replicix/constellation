@@ -845,3 +845,46 @@ fn the_journals_bounds_are_not_zero_on_an_unreadable_row() {
     h.meta.fail_journal_emptiness_reads_for_tests(1);
     assert_eq!(Replica::journal_own_gens_known(&h.meta), vec![7]);
 }
+
+/// The end of a claimed stream waits while the held rows' origins cannot be
+/// read. Fails before: taken as another stream's, the end cut below them.
+#[test]
+fn a_claims_end_waits_on_unreadable_origins() {
+    let held = Ok([3u64].into_iter().collect());
+    let unreadable = |_: &[u64]| Err(constellation_meta::MetaError::Invalid("unreadable".into()));
+    assert_eq!(
+        Core::claim_wait_from(7, false, held, unreadable),
+        Some(super::super::delegate::ClaimWait::Unknown)
+    );
+}
+
+/// A refusal is not delivered over a row that cannot be read; with no row at
+/// all nothing is withheld.
+#[test]
+fn a_refusal_waits_on_an_unreadable_outcome() {
+    let h = Harness::new(2);
+    let rid = rid_of(2, 1);
+    assert!(h.core.executed_row_stands(rid, &h.meta).is_none());
+    let got = with_fault("completed_outcome", || {
+        h.core.executed_row_stands(rid, &h.meta)
+    });
+    assert!(got.is_some());
+}
+
+/// Where a settle's refusal came from decides what its answer waits for:
+/// unreadable, the op is held.
+#[test]
+fn a_refusal_of_unknown_origin_holds_the_op() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let rid = rid_of(1, 1);
+    h.meta
+        .journal_refusal(rid, crate::ABANDONED_CODE, None)
+        .unwrap();
+    let mut out = Vec::new();
+    let now = h.clk();
+    let got = with_fault("outcome_from_log", || {
+        h.core.own_completed_answer(now, rid, 1, &h.meta, &mut out)
+    });
+    assert_eq!(got, Some(MutateOutcome::held(0)));
+}

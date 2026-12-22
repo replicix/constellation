@@ -107573,7 +107573,7 @@ mod root_own_sticky {
     #[test]
     fn a_claim_whose_ship_plan_cannot_be_read_waits() {
         let err = constellation_meta::MetaError::Invalid("unreadable".into());
-        let wait = Core::claim_wait_from(7, false, Err(err), |_| Vec::new());
+        let wait = Core::claim_wait_from(7, false, Err(err), |_| Ok(Vec::new()));
         assert_eq!(wait, Some(super::super::delegate::ClaimWait::Unknown));
     }
 
@@ -107583,7 +107583,7 @@ mod root_own_sticky {
     fn a_claim_waits_for_a_held_back_row_of_its_own_stream_only() {
         use super::super::delegate::ClaimWait;
         let held = |seqs: &[u64]| Ok(seqs.iter().copied().collect());
-        let origins = |_: &[u64]| vec![(9, 4), (7, 6), (7, 5)];
+        let origins = |_: &[u64]| Ok(vec![(9, 4), (7, 6), (7, 5)]);
         assert_eq!(
             Core::claim_wait_from(7, false, held(&[3, 4, 5]), origins),
             Some(ClaimWait::RowsUnshipped { first: 5 })

@@ -764,7 +764,7 @@ impl super::Core {
 /// ADR-88 (DF2): where the requester's S-check found that a rid executed
 /// (`Core::executed_row_stands`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExecutedRow {
+pub(super) enum ExecutedRow {
     /// The applied log's row.
     Log,
     /// This node's own unshipped journal (or `recent`) while it holds the
@@ -5606,7 +5606,16 @@ impl Core {
                 pending: replica.journal_position(epoch),
                 streams: Default::default(),
             };
-            let class = if replica.outcome_from_log(rid) {
+            let Ok(from_log) = replica.try_outcome_from_log(rid) else {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    "where the rid's refusal came from could not be read: the op is held"
+                );
+                self.stats.unreadable_held += 1;
+                return Some(self.own_answer_unrecorded(now, rid, out));
+            };
+            let class = if from_log {
                 Ok(constellation_meta::RowCommit::ARCHIVE)
             } else {
                 self.journaled_answer_class_for(replica, rid, super::Asker::Remote)
@@ -5618,7 +5627,7 @@ impl Core {
                 return Some(self.own_answer_unrecorded(now, rid, out));
             };
             self.stats.forward_indoubt_resolved += 1;
-            if !replica.outcome_from_log(rid) {
+            if !from_log {
                 let shipped = replica.journal_acked_seq().unwrap_or(0);
                 if let Some(need) =
                     self.answer_need(&position, class, super::Asker::Remote, shipped)
@@ -9854,11 +9863,19 @@ impl Core {
     /// node's own journal (or its `recent` outcomes) while it holds the
     /// lease. The log's row is named first: it is the one no recovery
     /// rolls back.
-    fn executed_row_stands(&self, rid: Rid, replica: &dyn Replica) -> Option<ExecutedRow> {
-        let executed = matches!(
-            replica.completed_outcome(rid),
-            Ok(Some(CompletedOutcome::Executed { .. }))
-        );
+    pub(super) fn executed_row_stands(
+        &self,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> Option<ExecutedRow> {
+        let executed = match replica.completed_outcome(rid) {
+            Ok(done) => matches!(done, Some(CompletedOutcome::Executed { .. })),
+            // (The row may stand: a refusal waits, as for this node's own.)
+            Err(error) => {
+                tracing::warn!(?rid, %error, "the rid's outcome could not be read: a refusal waits");
+                return Some(ExecutedRow::OwnJournal);
+            }
+        };
         if executed && replica.outcome_from_log(rid) {
             return Some(ExecutedRow::Log);
         }
