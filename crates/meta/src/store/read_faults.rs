@@ -19,6 +19,13 @@ pub fn fail_reads_on_this_thread_for_tests(what: &'static str, skip: u32, n: u32
     armed::arm(what, skip, n);
 }
 
+/// Tests only (`test-util`): run `then` once, on this thread, at the head of
+/// its next read named `what`, so that a test can write between two reads.
+#[cfg(any(test, feature = "test-util"))]
+pub fn run_before_read_on_this_thread_for_tests(what: &'static str, then: Box<dyn FnOnce()>) {
+    armed::before(what, then);
+}
+
 /// Tests only (`test-util`): how many of the reads armed as `what` are left
 /// to fail (0: the read under test met them all).
 #[cfg(any(test, feature = "test-util"))]
@@ -37,6 +44,17 @@ mod armed {
             const { RefCell::new(BTreeMap::new()) };
     }
 
+    type Then = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static BEFORE: RefCell<BTreeMap<&'static str, Then>> =
+            const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub(super) fn before(what: &'static str, then: Then) {
+        BEFORE.with(|b| b.borrow_mut().insert(what, then));
+    }
+
     pub(super) fn arm(what: &'static str, skip: u32, n: u32) {
         ARMED.with(|a| a.borrow_mut().insert(what, (skip, n)));
     }
@@ -46,6 +64,10 @@ mod armed {
     }
 
     pub(super) fn take(what: &'static str) -> Result<(), MetaError> {
+        // Taken out first: it reads and writes the store itself.
+        if let Some(then) = BEFORE.with(|b| b.borrow_mut().remove(what)) {
+            then();
+        }
         ARMED.with(|a| {
             let mut a = a.borrow_mut();
             let Some((skip, n)) = a.get_mut(what) else {

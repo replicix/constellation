@@ -148,11 +148,12 @@ impl Meta {
 
     /// The attributes and the manifest of `ino` as one commit left them.
     pub fn attr_and_manifest(&self, ino: Ino) -> Result<Option<AttrAndManifest>, MetaError> {
-        super::read_faults::check("manifest")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_any(&r, &self.ns, &self.orphans, ino)? else {
             return Ok(None);
         };
+        // Past the attributes: a write here must not reach the manifest.
+        super::read_faults::check("manifest")?;
         let at = atime::get_atime(&r, &self.atime, ino)?;
         let manifest = match &rec.manifest {
             Some(p) => Some(ns::resolve_payload(&r, &self.blobs, p)?),

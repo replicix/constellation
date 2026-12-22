@@ -121,11 +121,17 @@ fn symlink_of(meta: &Meta, ino: Ino) -> anyhow::Result<CopyKind> {
     Ok(CopyKind::Symlink(target))
 }
 
-/// Directories and special files are not copied from an inode: a regular
-/// file would not be them.
-fn no_copy(ino: Ino, kind: InodeKind) -> Option<ConflictCopy> {
-    tracing::warn!(ino, ?kind, "no conflict copy: not a file or a symlink");
-    None
+/// The inode and kind of an op that may leave no copy although it is about a
+/// file's content or name: a directory or special file (a regular file would
+/// not be them), or an inode that is gone. For the log line.
+fn uncopied(op: &MutateOp) -> Option<(Ino, &'static str)> {
+    match op {
+        MutateOp::Setattr { ino, .. } => Some((*ino, "setattr")),
+        MutateOp::SetManifest { ino, .. } => Some((*ino, "set_manifest")),
+        MutateOp::Link { ino, .. } => Some((*ino, "link")),
+        MutateOp::Mknod { ino, .. } => Some((*ino, "mknod")),
+        _ => None,
+    }
 }
 
 /// The name, directory and owner a queued create gave `ino`.
@@ -195,7 +201,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
      -> anyhow::Result<Option<ConflictCopy>> {
         let kind = match &attr {
             Some(a) if a.kind == InodeKind::Symlink => symlink_of(meta, ino)?,
-            Some(a) if a.kind != InodeKind::File => return Ok(no_copy(ino, a.kind)),
+            Some(a) if a.kind != InodeKind::File => return Ok(None),
             _ => CopyKind::File,
         };
         let manifest = match kind {
@@ -261,8 +267,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
                 .with_context(|| format!("unknown kind {kind} of inode {ino}"))?
                 != InodeKind::File =>
         {
-            let kind = InodeKind::from_u8(*kind).context("checked above")?;
-            return Ok(no_copy(*ino, kind));
+            return Ok(None);
         }
         MutateOp::Create {
             parent,
@@ -308,7 +313,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             let attr = meta.getattr(*ino)?;
             let kind = match &attr {
                 Some(a) if a.kind == InodeKind::Symlink => symlink_of(meta, *ino)?,
-                Some(a) if a.kind != InodeKind::File => return Ok(no_copy(*ino, a.kind)),
+                Some(a) if a.kind != InodeKind::File => return Ok(None),
                 _ => CopyKind::File,
             };
             ConflictCopy {
@@ -357,10 +362,6 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
         MutateOp::Setattr { ino, mtime_ns, .. } => {
             // One read: the size is the manifest's own.
             let Some((attr, manifest)) = meta.attr_and_manifest(*ino)? else {
-                tracing::warn!(
-                    ino,
-                    "no conflict copy: the inode is gone, with nothing to copy"
-                );
                 return Ok(None);
             };
             let manifest = manifest.map(|m| (m, attr.size));
@@ -752,6 +753,14 @@ async fn export(
     roots: &[Ino],
 ) -> anyhow::Result<bool> {
     let Some(mut copy) = conflict_copy(meta, op)? else {
+        if let Some((ino, op)) = uncopied(op) {
+            tracing::warn!(
+                ino,
+                op,
+                ?rid,
+                "no conflict copy: not a file or a symlink, or gone"
+            );
+        }
         return Ok(true);
     };
     let ts_unix = refused_at(meta, queue_seq, rid, refusal)?;
@@ -2992,5 +3001,40 @@ mod tests {
             published,
             Err(constellation_meta::MetaError::Invalid(_))
         ));
+    }
+
+    /// A write between the read of a file's size and of its manifest: the
+    /// copy is one version or the other, never one's size with the other's
+    /// content.
+    #[test]
+    fn a_setattrs_copy_is_of_one_version() {
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        let f = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        meta.set_manifest(f, b"old", 3).unwrap();
+        let chmod = MutateOp::Setattr {
+            ino: f,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (writer, done) = (meta.clone(), ran.clone());
+        constellation_meta::run_before_read_on_this_thread_for_tests(
+            "manifest",
+            Box::new(move || {
+                writer.set_manifest(f, b"newer", 5).unwrap();
+                done.set(true);
+            }),
+        );
+        let copy = conflict_copy(&meta, &chmod).unwrap().unwrap();
+        assert!(ran.get(), "nothing was written between the reads");
+        let (manifest, size) = copy.manifest.unwrap();
+        assert!(
+            [(&b"old"[..], 3), (&b"newer"[..], 5)].contains(&(&manifest[..], size)),
+            "mixed: {manifest:?} of {size}"
+        );
     }
 }
