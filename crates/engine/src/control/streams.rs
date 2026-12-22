@@ -213,6 +213,40 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
         "staging_damaged_files_total",
         status.cache.staging_damaged_files,
     );
+    c("held_acked_lost_total", status.held.acked_lost_total);
+    c(
+        "ack_read_holds_refused_total",
+        status.ack.read_holds_refused,
+    );
+    c(
+        "ack_read_holds_abandoned_total",
+        status.ack.read_holds_abandoned,
+    );
+    c(
+        "speculation_committed_rolled_back_total",
+        status.speculation.committed_rolled_back,
+    );
+    c(
+        "speculation_replay_conflicts_total",
+        status.speculation.replay_conflicts,
+    );
+    c(
+        "locks_writeback_refused_total",
+        status.locks.writeback_refused,
+    );
+    c(
+        "delegation_append_over_refusal_total",
+        status.delegation.append_over_refusal,
+    );
+    c(
+        "delegation_append_skipped_total",
+        status.delegation.append_skipped,
+    );
+    c(
+        "delegation_reads_errors_total",
+        status.delegation.reads.errors,
+    );
+    c("reship_tail_diverged_total", status.reship.tail_diverged);
     // Plan 38 §5: the FUSE transport counters, their labelled series
     // summed as the op metrics' are.
     c(
@@ -237,6 +271,20 @@ pub(crate) fn sample_of(status: &StatusReport) -> StatsSample {
     };
     g("spool_backlog", status.spool.journal_backlog as f64);
     g("spool_head_sequence", status.spool.head_seq as f64);
+    g(
+        "gc_unpublished_chunks_lost",
+        status.gc.unpublished_chunks_lost as f64,
+    );
+    g("held_transactions", status.held.transactions as f64);
+    g("held_set_aside", status.held.set_aside.len() as f64);
+    g(
+        "speculation_copies_stalled",
+        status.speculation.copies_stalled as f64,
+    );
+    g(
+        "speculation_refused_settles_stalled",
+        status.speculation.refused_settles_stalled as f64,
+    );
     g("cache_used_bytes", status.cache.used_bytes as f64);
     g("cache_budget_bytes", status.cache.budget_bytes as f64);
     g("cache_chunks", status.cache.chunks as f64);
@@ -423,6 +471,7 @@ pub(super) fn register_browse_read(r: &mut Router, svc: &Arc<EngineControl>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use constellation_control::proto::types::MountInfo;
     use constellation_control::web::render_metrics;
 
     /// Sampled numbers `/metrics` does not have under the same name, and why.
@@ -452,6 +501,28 @@ mod tests {
         status.fuse_requests.in_flight = number();
         status.fuse_requests.stalled = number();
         status.fuse_requests.stalled_total = number();
+        status.held.acked_lost_total = number();
+        status.held.transactions = number();
+        status.ack.read_holds_refused = number();
+        status.ack.read_holds_abandoned = number();
+        status.speculation.committed_rolled_back = number();
+        status.speculation.replay_conflicts = number();
+        status.speculation.copies_stalled = number();
+        status.speculation.refused_settles_stalled = number();
+        status.locks.writeback_refused = number();
+        status.delegation.append_over_refusal = number();
+        status.delegation.append_skipped = number();
+        status.delegation.reads.errors = number();
+        status.reship.tail_diverged = number();
+        status.gc.unpublished_chunks_lost = number();
+        status.held.set_aside = vec![Default::default(); 2];
+        status.mounts = vec![MountInfo {
+            id: 1,
+            subtree: "/".into(),
+            mountpoint: "/mnt/a".into(),
+            mounted_ms_ago: 0,
+            transport: None,
+        }];
         status
     }
 

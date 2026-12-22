@@ -523,6 +523,16 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.speculation.copies_stalled
     );
     gauge!(
+        "constellation_speculation_refused_settles_stalled",
+        "Refused entries of `repair drop-held` that have waited 10 s or more to be settled.",
+        status.speculation.refused_settles_stalled
+    );
+    gauge!(
+        "constellation_speculation_committed_rolled_back_total",
+        "Acknowledged entries rolled back and replayed after an operator's abandon.",
+        status.speculation.committed_rolled_back
+    );
+    gauge!(
         "constellation_fsync_waiting",
         "fsyncs waiting out an unreachable S3 after a failed attempt (plan 39).",
         status.fsync.waiting
@@ -581,6 +591,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         "constellation_held_set_aside",
         "Acknowledged operations kept aside because they may have run before.",
         status.held.set_aside.len()
+    );
+    gauge!(
+        "constellation_held_acked_lost_total",
+        "Acknowledged operations `repair drop-held` rolled back for good.",
+        status.held.acked_lost_total
     );
     gauge!(
         "constellation_inbox_submitted_ops_total",
@@ -731,6 +746,46 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         "constellation_staging_damaged_files_total",
         "Files with staged bytes the local disk lost since the daemon started (alert on any).",
         status.cache.staging_damaged_files
+    );
+    gauge!(
+        "constellation_gc_unpublished_chunks_lost",
+        "Chunks of this node's unpublished files that neither its cache nor S3 has.",
+        status.gc.unpublished_chunks_lost
+    );
+    gauge!(
+        "constellation_locks_writeback_refused_total",
+        "Page writebacks refused because the lock grant that covered them had ended.",
+        status.locks.writeback_refused
+    );
+    gauge!(
+        "constellation_ack_read_holds_refused_total",
+        "Reads refused because an acknowledged row they need did not come back.",
+        status.ack.read_holds_refused
+    );
+    gauge!(
+        "constellation_ack_read_holds_abandoned_total",
+        "Acknowledged rows given up by an operator's abandon.",
+        status.ack.read_holds_abandoned
+    );
+    gauge!(
+        "constellation_delegation_append_over_refusal_total",
+        "Delegates' rows not appended because the log refused their request id.",
+        status.delegation.append_over_refusal
+    );
+    gauge!(
+        "constellation_delegation_append_skipped_total",
+        "Records of delegates' rows journaled but not applied.",
+        status.delegation.append_skipped
+    );
+    gauge!(
+        "constellation_delegation_reads_errors_total",
+        "Failed reads of the state directory's store.",
+        status.delegation.reads.errors
+    );
+    gauge!(
+        "constellation_reship_tail_diverged_total",
+        "Passes of a takeover gate held closed by a tail that does not apply.",
+        status.reship.tail_diverged
     );
     gauge!(
         "constellation_writeback_dirty_bytes",

@@ -22,6 +22,7 @@ opt-in.
   - [Pre-S3 streaming](#pre-s3-streaming)
   - [`--fsync-mode` and `--write-mode`](#--fsync-mode-and---write-mode)
   - [fsync during an S3 outage](#fsync-during-an-s3-outage)
+  - [What to alert on](#what-to-alert-on)
   - [When to use `--write-mode back`](#when-to-use---write-mode-back)
   - [Flexible continuation epochs](#flexible-continuation-epochs)
   - [Epochs and fast takeovers](#epochs-and-fast-takeovers)
@@ -1164,12 +1165,40 @@ once per inode, and "done waiting" when it ends.
 
 ### What to alert on
 
-Alert on `constellation_staging_damaged_files_total > 0` (`/metrics`): the
-node's local disk lost bytes of a file staged for upload, so the disk is
-probably failing. Nothing damaged was uploaded, but writes that had not reached
-S3 are lost, and their `fsync` or close answered `EIO`. `constellation status`
-names the latest files (`cache.staging_damaged_latest`). The number counts from
-the daemon's start, so a restart clears the alert, not the cause.
+These are the numbers of `node.status` that say data or an acknowledged change
+was lost, damaged, refused or given up. All are on `/metrics` and in
+`stats.subscribe`; alert on any that is not 0. When one is, **keep the node and
+its state directory**: what is missing elsewhere may still be there. Then look
+at `constellation status` and the daemon's log.
+
+| Metric (`constellation_...`) | What happened, and what to do |
+|---|---|
+| `staging_damaged_files_total` | The local disk lost bytes of files staged for upload, so it is probably failing: write the files `status` names (`cache.staging_damaged_latest`) again and replace the disk. Nothing damaged was uploaded. |
+| `gc_unpublished_chunks_lost` | Neither the chunk cache nor S3 has some chunks of files still open for writing or in scratch: check the disk under the state directory and write those files again. |
+| `held_transactions` | Changes wait behind chunks that were lost before their upload: find the files in `status` (`held.inodes`), and bring back the node or disk that has the chunks before you consider [`repair drop-held`](write-path-hygiene.md#constellation-repair-drop-held). |
+| `held_acked_lost_total` | `repair drop-held` undid acknowledged operations for good: repeat the operations its output listed (`acked_lost`). This one survives a restart, so alert on an increase. |
+| `held_set_aside` | Acknowledged operations may or may not have run and will not run again: compare each in `status` (`held.set_aside`) with the file system and repeat it if it is missing. |
+| `ack_read_holds_refused_total` | Reads got `EIO` because an acknowledged change they need has not come back: bring back the nodes that are down, one of them has it (`ack.read_holds` in `status` falls to 0 when it is back). |
+| `ack_read_holds_abandoned_total` | An operator's `repair abandon` gave up acknowledged changes: check the files that were being changed at that time and repeat what is missing. |
+| `speculation_committed_rolled_back_total` | After an operator's `repair abandon`, acknowledged changes were taken back and run again: keep the node up until `speculation.pending_replay` in `status` is 0, then look for conflict copies. |
+| `speculation_replay_conflicts_total` | A change, acknowledged or in doubt, could not be run again after a failover and was kept as a copy: compare the copies in `.constellation-conflict/` with the files and merge them by hand. |
+| `speculation_copies_stalled` | Such a copy could not be made for 10 s or more: keep the node up and restore its connection to S3 and to the other nodes; it retries by itself. |
+| `speculation_refused_settles_stalled` | Changes refused after a `repair drop-held` have waited 10 s or more for their copy: do the same. |
+| `locks_writeback_refused_total` | Pages written through a memory map were refused because the file's lock had ended first; the program got `EIO` at `fsync` or close: have it take the lock and write again, and check in `status` (`locks`) why the lock ended. |
+| `delegation_append_over_refusal_total` | A delegate's change was refused by the log and its delegation is stopped: keep the delegate, find the generation in `status` (`delegation.gens`) and report it as a bug before you use `repair abandon`, which can lose the change. |
+
+Except for `held_acked_lost_total`, the `_total` numbers count from the
+daemon's start: a restart clears the alert, not the cause. The others show the
+state now.
+
+These must stay 0 too. When one does not, report it, with the node's log and the
+output of `constellation status`:
+
+| Metric (`constellation_...`) | What happened, and what to do |
+|---|---|
+| `delegation_append_skipped_total` | A delegate's change is in the log but could not be applied on this node, so the nodes' copies may differ: keep the state directories of this node and the delegate. |
+| `reship_tail_diverged_total` | This node holds the lease, but its takeover waits on a tail that does not apply, so it takes no new changes: keep its state directory and stop it, so that another node can fetch the tail and take the lease. `repair abandon` also ends the wait, but can lose the tail's changes. |
+| `delegation_reads_errors_total` | Reads of the node's own store failed (`delegation.reads.last_error` in `status`): check the disk of the state directory. |
 
 ### When to use `--write-mode back`
 
