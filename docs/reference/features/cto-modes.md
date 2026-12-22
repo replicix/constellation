@@ -370,7 +370,13 @@ root's restart or takeover quarantine runs (delegations it or the
 tenure it took over may have granted that no table lists), a first
 renewal waits for it as well, and no designation is journaled; that
 includes a generation the root inherited, whose delegate says in its
-renewal whether any root granted it yet. A delegate's off-core renewal
+renewal whether any root granted it yet. A delegate whose window has run
+out counts as one that was never granted: the root may have ended the
+generation meanwhile, granted reads under the directory, and lost the end
+with its unsynced journal. Only the answer of the root's core to a renewal
+sent after that opens the window again, not one that was still on its way
+and not an off-core one. A delegate that was only slow, its window not
+over, goes on without a wait. A delegate's off-core renewal
 lane (a stuck driver) never renews a generation before its first
 grant, and the root leaves such a renewal unanswered while either wait
 runs. In the

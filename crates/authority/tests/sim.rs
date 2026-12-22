@@ -498,6 +498,7 @@ fn replay_seed() {
         Ok("delegated-designated") => delegated_designated_config(),
         Ok("delegated-placement") => delegated_placement_config(),
         Ok("delegated-strict") => delegated_strict_config(),
+        Ok("delegated-strict-renewed-late") => delegated_strict_renewed_late_config(),
         Ok("shared-dir") => shared_dir_config(),
         Ok("delegated-fast-path") => delegated_fast_path_config(),
         Ok("delegated-fast-path-unchecked") => delegated_fast_path_unchecked_config(),
@@ -9622,6 +9623,7 @@ fn base_config(label: &str) -> SimConfig {
         "delegated-marker" => delegated_marker_config(),
         "delegated-placement" => delegated_placement_config(),
         "delegated-strict" => delegated_strict_config(),
+        "delegated-strict-renewed-late" => delegated_strict_renewed_late_config(),
         "long-delegated" => long_delegated_config(),
         "long-backup" => long_backup_config(),
         "holder-cut" => holder_cut_crash_config(true),
@@ -11961,6 +11963,79 @@ fn delegated_strict_config() -> SimConfig {
     SimConfig {
         strict: true,
         read_ratio: 0.6,
+        ..delegated_config()
+    }
+}
+
+/// A delegation renewed after its window. Node 1 outwaits node 2's, ends it,
+/// and grants node 5 a strict read of `d1`; it dies, and the end was in no
+/// uploaded segment. Node 4 takes over, inherits the delegation and renews
+/// node 2, which writes in `d1` while node 5, cut off since the grant, still
+/// serves reads under it. Node 2 has to wait those reads out first.
+fn delegated_strict_renewed_late_config() -> SimConfig {
+    const DEATH: u64 = 7_600;
+    let at = |at_ms, kind| ScheduledFault { at_ms, kind };
+    let cut = |a, b| {
+        let for_ms = 15_000;
+        at(1_000, FaultKind::Partition { a, b, for_ms })
+    };
+    let for_ms = 14_000;
+    SimConfig {
+        nodes: 5,
+        strict: true,
+        read_ratio: 0.4,
+        dirs: vec!["d1".into(), "d2".into(), "d3".into()],
+        delegations: vec![("d1".into(), 2)],
+        cross_ratio: 0.0,
+        clients_per_node: 1,
+        clock_faults: false,
+        reader_nodes: vec![5],
+        ops_per_client: 300,
+        // (Node 4's op, in `d3`, makes it the next root; node 2 writes once
+        // that has renewed it.)
+        client_plan: vec![
+            (1, 0, 0),
+            (2, 10_500, 40),
+            (3, 0, 0),
+            (4, 7_800, 1),
+            (5, 500, 300),
+        ],
+        core: std::sync::Arc::new(|id, inc| {
+            let mut c = sim::run::ack_s3_core_config(id, inc);
+            // (Else node 2 renews over S3.)
+            c.inbox = false;
+            // (Longer than the takeover, in a lease that allows it.)
+            c.ttl_ms = 30_000;
+            c.read_delegation_ttl_ms = 12_000;
+            c
+        }),
+        faults: vec![
+            cut(1, 2),
+            // (Node 3 is its backup, and would tell it of the seal.)
+            cut(2, 3),
+            at(
+                1_500,
+                FaultKind::S3RuleFor {
+                    rule: Rule::new(
+                        Some(1),
+                        OpKind::Put,
+                        "log/",
+                        When::From(1),
+                        Fault::Status(500),
+                    ),
+                    for_ms: 20_000,
+                },
+            ),
+            at(DEATH - 100, FaultKind::IsolateReader { node: 5, for_ms }),
+            at(DEATH - 100, FaultKind::CutS3 { node: 5, for_ms }),
+            at(
+                DEATH,
+                FaultKind::CrashHolder {
+                    restart_ms: None,
+                    keep_journal: false,
+                },
+            ),
+        ],
         ..delegated_config()
     }
 }
@@ -15911,6 +15986,26 @@ fn delegated_strict_reads_are_served_by_the_delegate() {
         t.deleg_reads > 0,
         "no strict read reached a delegate: {t:?}"
     );
+}
+
+/// Reads of `d1` missed what node 2 had done, when a renewal after its window
+/// gave it its tree back at once (79 of seeds 0..200, these among them).
+#[test]
+fn regression_delegated_strict_renewed_late() {
+    for seed in [1, 4, 5, 6, 9] {
+        let report = run_seed(seed, delegated_strict_renewed_late_config()).unwrap_or_else(|e| {
+            panic!(
+                "delegated-strict-renewed-late seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=delegated-strict-renewed-late"
+            )
+        });
+        let waits: u64 = report
+            .stats
+            .values()
+            .map(|s| s.deleg_renew_read_waits)
+            .sum();
+        assert!(waits > 0, "seed {seed}: no renewal waited for reads");
+    }
 }
 
 /// Plan 30 §M11 (single-node-unchanged / p2p-off-no-delegation): the
@@ -23215,8 +23310,9 @@ fn regression_a_grant_handed_back_past_an_unproven_window_is_lost() {
              AUTHORITY_SIM_CONFIG=locks-unlinked-delegated-blips"
         )
     });
-    let sum =
-        |f: fn(&constellation_authority::Stats) -> u64| -> u64 { report.stats.values().map(f).sum() };
+    let sum = |f: fn(&constellation_authority::Stats) -> u64| -> u64 {
+        report.stats.values().map(f).sum()
+    };
     assert!(
         sum(|s| s.lock_returned_in_release) > 0,
         "no grant was handed back during a release"

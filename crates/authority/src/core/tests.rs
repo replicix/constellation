@@ -43306,6 +43306,246 @@ mod locks {
         let req = renew_req(&out, 7).unwrap_or_else(|| panic!("no renewal: {out:?}"));
         d.advance(answered - sent);
         handoff_to(d, req, Vec::new(), Vec::new());
+        // (An answer that crossed the end of the window opened none: the
+        // delegate asked again.)
+        if let Some((again, _)) = d.core.dl.mine[&7].renew {
+            handoff_to(d, again, Vec::new(), Vec::new());
+        }
+        assert!(d.core.dl.mine[&7].until > d.honour(), "no window");
+    }
+
+    /// The delegate's renewal of generation 7 now: the message as sent.
+    fn asks_to_renew(d: &mut Harness) -> PeerMsg {
+        d.core.dl.mine.get_mut(&7).expect("installed").renew = None;
+        let mut out = Vec::new();
+        d.core.deleg_renew_now(d.clk(), 7, &mut out);
+        for id in timers(&out, TimerKind::DelegRenew) {
+            out.extend(d.step(Event::Timer { id }));
+        }
+        renewal_in(&out).unwrap_or_else(|| panic!("no renewal: {out:?}"))
+    }
+
+    fn renewal_in(out: &[Action]) -> Option<PeerMsg> {
+        sends(out)
+            .into_iter()
+            .find_map(|(_, m)| matches!(m, PeerMsg::DelegRenew { .. }).then(|| m.clone()))
+    }
+
+    /// A restarted root may have ended the generation and lost the end, after
+    /// it gave a node a read grant under the subtree: the delegate's window
+    /// had run out by then. Back after such a gap, the delegate may write only
+    /// once the root's read quarantine is over; one that was only slow goes on
+    /// at once.
+    #[test]
+    fn a_delegate_back_after_its_window_waits_out_the_roots_read_quarantine() {
+        for (gap, broke) in [(3_999, false), (4_000, true)] {
+            let (mut d, _, _, req) = carry_delegate(3_000);
+            handoff_to(&mut d, req, Vec::new(), Vec::new());
+            delegation_left(&mut d, 4_000);
+            d.advance(gap);
+
+            let mut r = Harness::new(1);
+            r.core.cfg.delegation = true;
+            r.core.cfg.p2p = true;
+            r.hold(1, None);
+            delegated_file(&r.meta);
+            r.now = d.now;
+            r.set_lease_end(r.now.plus(3_600_000));
+            let q = r.clk().wait.plus(3_000);
+            r.meta.read_delegations().set_quarantine(q);
+            let mut out = Vec::new();
+            r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+
+            let msg = asks_to_renew(&mut d);
+            let out = r.step(Event::Peer { from: 3, msg });
+            assert_eq!(deleg_renewed_ttl_of(&out) == 0, broke, "gap {gap}: {out:?}");
+            if !broke {
+                continue;
+            }
+            for h in [&mut d, &mut r] {
+                h.advance(3_001);
+            }
+            let msg = asks_to_renew(&mut d);
+            let out = r.step(Event::Peer { from: 3, msg });
+            assert!(deleg_renewed_ttl_of(&out) > 0, "still waits: {out:?}");
+        }
+    }
+
+    /// An answer that comes after the window it was to extend opens no new
+    /// one: its root was asked before the window ran out, and did not wait for
+    /// the reads. The delegate asks again, as after any gap.
+    #[test]
+    fn an_answer_that_crossed_the_end_of_the_window_does_not_reopen_it() {
+        for (answered, late, opens) in [
+            (3_999, false, true),
+            (3_999, true, true),
+            (4_000, false, false),
+            (4_000, true, false),
+        ] {
+            let (mut d, _, _, req) = carry_delegate(3_000);
+            handoff_to(&mut d, req, Vec::new(), Vec::new());
+            delegation_left(&mut d, 4_000);
+            let end = d.core.dl.mine[&7].until;
+            d.advance(1_000);
+            let PeerMsg::DelegRenew { req, .. } = asks_to_renew(&mut d) else {
+                unreachable!()
+            };
+            if late {
+                // (Given up on: its answer is a late one.)
+                d.advance(2_000);
+                d.core.deleg_renew_now(d.clk(), 7, &mut Vec::new());
+                assert!(d.core.deleg_late_reqs().contains(&req));
+            }
+            d.advance(answered - if late { 3_000 } else { 1_000 });
+            let answer = super::renewed(&d, req, 7, 60_000);
+            let out = d.step(answer);
+            let open = d.core.dl.mine[&7].until > end;
+            assert_eq!(open, opens, "at {answered}, late {late}: {out:?}");
+            if opens || late {
+                continue;
+            }
+            let Some(PeerMsg::DelegRenew { req, first, .. }) = renewal_in(&out) else {
+                panic!("it does not ask again: {out:?}");
+            };
+            assert!(first, "the root is not told to wait");
+            d.advance(5);
+            let answer = super::renewed(&d, req, 7, 60_000);
+            d.step(answer);
+            assert!(d.core.dl.mine[&7].until > d.honour(), "no window");
+        }
+    }
+
+    /// A round trip longer than what is left of the window, again and again: the
+    /// answers of what was asked before its end open nothing, the first one to a
+    /// renewal sent after it does, and the root is not asked more than that.
+    #[test]
+    fn a_window_lost_to_a_slow_round_trip_is_back_with_the_next_answer() {
+        const TRIP: u64 = 1_500;
+        const STEP: u64 = 10;
+        let (mut d, _, _, req) = carry_delegate(3_000);
+        // (A request is not given up on, or repeated, within the round trip.)
+        d.core.cfg.forward_timeout_ms = 10_000;
+        handoff_to(&mut d, req, Vec::new(), Vec::new());
+        for round in 0..5 {
+            delegation_left(&mut d, 1_000);
+            let end = d.core.dl.mine[&7].until;
+            // (due, request) on their way to the root and back.
+            let mut on_the_way: Vec<(HonourMs, OpId)> = Vec::new();
+            let mut sent: Vec<HonourMs> = Vec::new();
+            let mut out = Vec::new();
+            d.core.deleg_renew_now(d.clk(), 7, &mut out);
+            // 6 s: the window is open again well before, and stays so.
+            for _ in 0..6_000 / STEP {
+                for (_, m) in sends(&out) {
+                    if let PeerMsg::DelegRenew { req, first, .. } = m {
+                        on_the_way.push((d.honour().plus(TRIP), *req));
+                        sent.push(d.honour());
+                        // (Also one repeated before the first is answered.)
+                        let gone = d.honour() >= d.core.dl.mine[&7].until;
+                        assert_eq!(*first, gone, "round {round}; sent {sent:?}");
+                    }
+                }
+                d.advance(STEP);
+                out = Vec::new();
+                let due: Vec<TimerId> = d
+                    .core
+                    .timers
+                    .iter()
+                    .filter(|(_, (_, at))| match at {
+                        TimerAt::Wait(w) => *w <= d.clk().wait,
+                        TimerAt::Honour(h) => *h <= d.honour(),
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in due {
+                    out.extend(d.step(Event::Timer { id }));
+                }
+                let now = d.honour();
+                let (answered, rest) = on_the_way.into_iter().partition(|(due, _)| *due <= now);
+                on_the_way = rest;
+                for (_, req) in answered {
+                    let answer = super::renewed(&d, req, 7, 8_000);
+                    out.extend(d.step(answer));
+                }
+                let after = sent.iter().find(|at| **at >= end);
+                let back = after.is_some_and(|at| now >= at.plus(TRIP));
+                assert_eq!(
+                    d.core.dl.mine[&7].until > now,
+                    now < end || back,
+                    "round {round}, {} ms after the end; sent {sent:?}",
+                    now.0 - end.0
+                );
+            }
+            let after = sent.iter().find(|at| **at >= end).expect("asked again");
+            assert!(*after < end.plus(TRIP), "round {round}: {sent:?}");
+            assert!(
+                sent.len() <= 6,
+                "round {round}: it floods the root: {sent:?}"
+            );
+        }
+    }
+
+    /// The same for a core that takes the answer late: its arrival counts. And
+    /// a renewal of the lane never tells the root to wait, so no answer to one
+    /// opens a window again, whenever it was sent.
+    #[test]
+    fn an_answer_opens_no_window_that_had_run_out_when_it_arrived() {
+        for (sent, arrival, opens) in [
+            (2_500, Some(3_999), true),
+            (2_500, Some(4_000), false),
+            (2_500, None, false),
+            (4_500, Some(4_510), false),
+        ] {
+            for off_core in [false, true] {
+                let (mut d, _, _, req) = carry_delegate(3_000);
+                handoff_to(&mut d, req, Vec::new(), Vec::new());
+                delegation_left(&mut d, 4_000);
+                let start = d.honour();
+                d.advance(6_000);
+                d.step(super::lane_sent(&d, 1, start.plus(sent)));
+                d.arrived = arrival.map_or(Stamp::Missing, |at| Stamp::At(start.plus(at)));
+                let answer = if off_core {
+                    Event::Peer {
+                        from: 1,
+                        msg: PeerMsg::DelegRenewedOffCore {
+                            req: OpId(crate::deleg_lane::LANE_REQ_BIT | 1),
+                            gen: 7,
+                            round: round_of(&d, 7),
+                            ttl_ms: 10_000,
+                            arrived: None,
+                        },
+                    }
+                } else {
+                    super::lane_answer(&d, 1, 10_000)
+                };
+                let out = d.step(answer);
+                assert_eq!(
+                    d.core.dl.mine[&7].until > d.honour(),
+                    opens,
+                    "sent {sent}, arrived {arrival:?}, off-core {off_core}: {out:?}"
+                );
+            }
+        }
+        // The core's own, sent inside the window.
+        for (arrival, opens) in [(3_999, true), (4_000, false)] {
+            let (mut d, _, _, req) = carry_delegate(3_000);
+            handoff_to(&mut d, req, Vec::new(), Vec::new());
+            delegation_left(&mut d, 4_000);
+            let start = d.honour();
+            d.advance(2_500);
+            let PeerMsg::DelegRenew { req, .. } = asks_to_renew(&mut d) else {
+                unreachable!()
+            };
+            d.advance(3_500);
+            d.arrived = Stamp::At(start.plus(arrival));
+            let answer = super::renewed(&d, req, 7, 10_000);
+            let out = d.step(answer);
+            assert_eq!(
+                d.core.dl.mine[&7].until > d.honour(),
+                opens,
+                "arrived {arrival}: {out:?}"
+            );
+        }
     }
 
     /// A delegate vouches for a grant whose holder comes back late only while
@@ -43453,9 +43693,8 @@ mod locks {
     }
 
     /// Between a window that ran out and the word of the root's core on what may
-    /// be out, a delegate grants nothing: an answer of its off-core lane opens
-    /// the window, and says nothing of the root's grace. A window that never
-    /// broke needs no word.
+    /// be out, a delegate grants nothing: an answer off the root's core extends
+    /// a window and opens none. A window that never broke needs no word.
     #[test]
     fn a_delegate_grants_after_a_gap_only_on_the_word_of_the_roots_core() {
         for (at, broke) in [(3_999, false), (4_000, true)] {
@@ -43485,7 +43724,8 @@ mod locks {
                         arrived: None,
                     },
                 });
-                assert!(d.core.dl.mine[&7].until > d.honour(), "no window");
+                let open = d.core.dl.mine[&7].until > d.honour();
+                assert_eq!(open, !broke, "off-core at {at}");
                 let out = request(&mut d, 2, 7, f, X, false);
                 assert_eq!(granted_any(&out), !broke, "off-core at {at}: {out:?}");
                 if !broke {
@@ -55121,10 +55361,13 @@ fn deleg_off_core_renewal_keeps_the_grant() {
             h.core.deleg_renew_certs()[0].next_due,
             hm(t0.plus(at + 2_500))
         );
+        // (Its service took the answer in time.)
+        h.arrived = Stamp::At(hm(t0.plus(at + 5)));
         h.step(lane_answer(&h, n, 5_000));
         // Honoured from that send: sent + ttl − margin.
         assert_eq!(h.core.deleg_mine_until(7), Some(hm(t0.plus(at + 4_000))));
     }
+    h.arrived = Stamp::Now;
     assert_eq!(h.core.stats.deleg_renewals_off_core, 3);
     // The old watch (it fired at t0 + 6 s, while the core was stuck) is
     // stale: the answers re-armed it.
@@ -67418,6 +67661,9 @@ mod deleg_windows_tests {
         // (The daemon's forward timeout is seconds; the harness's 500 ms
         // would give up before the early resend.)
         h.core.cfg.forward_timeout_ms = 10_000;
+        // (And the window lasts to the end of the test: past its end the first
+        // one's answer would open nothing.)
+        h.core.dl.mine.get_mut(&7).unwrap().until = hm(t0.plus(5_000));
         let resend = h.core.deleg_resend_ms();
         assert_eq!(resend, 750, "a quarter of a 2.5 s period, plus the slack");
         h.advance(resend as u64 - 50);

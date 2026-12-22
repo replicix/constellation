@@ -1167,11 +1167,12 @@ pub enum PeerMsg {
         /// can run ahead of the root's, and never the moment the root heard
         /// the renewal, which follows the send.
         stream_head_at: i64,
-        /// No renewal of `gen` has been granted to the delegate yet (it
-        /// executes nothing until one is): a root that does not know
-        /// whether its predecessor granted one, and may still be honouring
-        /// that predecessor's read delegations under the subtree, answers
-        /// it only once those are outwaited (`Core::on_deleg_renew`).
+        /// The delegate has no window on `gen`, because none was granted yet
+        /// or because it ran out (it executes nothing until this is
+        /// answered): a root that does not know whether its predecessor
+        /// granted or ended the generation, and may still be honouring that
+        /// predecessor's read delegations under the subtree, answers it only
+        /// once those are outwaited (`Core::on_deleg_renew`).
         first: bool,
         /// ADR-88: the sender's stamp (`Core::stamp_sends` only).
         stamp: Option<Stamp>,

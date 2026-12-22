@@ -5524,6 +5524,29 @@ impl Core {
         d.locks_reopening = true;
     }
 
+    /// The answer to the renewal `req`, sent at `sent`, came after the window
+    /// it was to extend had run out ([`Self::deleg_answer_arrived`]). Sent
+    /// before that, or by the lane (which knows of no wait), it did not tell
+    /// the root to wait for its reads (`DelegRenew::first`), and the root may
+    /// have been without the generation meanwhile: it opens nothing, a renewal
+    /// the core sends now does. (Never so for a first grant: there was no
+    /// window.)
+    fn deleg_answer_crossed(
+        &mut self,
+        now: Now,
+        arrived: Option<HonourMs>,
+        gen: u64,
+        req: OpId,
+        sent: HonourMs,
+    ) -> bool {
+        let at = self.deleg_answer_arrived(now, arrived, gen);
+        let lane = req.0 & crate::deleg_lane::LANE_REQ_BIT != 0;
+        self.dl
+            .mine
+            .get(&gen)
+            .is_some_and(|d| d.until <= at && (lane || sent < d.until))
+    }
+
     /// This node won the lease: from here on it vouches for its own streams
     /// itself ([`Self::deleg_locks_proven`]), and what the roots before it may
     /// have granted is judged by their last answers.
@@ -10030,7 +10053,7 @@ impl Core {
         d.renew = Some((req, now.honour));
         d.renew_sent_wait = now.wait;
         d.renew_resent = std::mem::take(&mut d.renew_resend_next);
-        let first = !d.renew_resent;
+        let may_resend = !d.renew_resent;
         if let Some(t) = d.renew_timer.take() {
             self.cancel_timer(t, out);
         }
@@ -10042,8 +10065,11 @@ impl Core {
         let backup = Self::deleg_requested_backup(d);
         d.renew_backup = backup;
         let round = d.stream_round;
-        // Honoured until 0: never granted (a grant sets it).
-        let ungranted = d.until == HonourMs(0);
+        // Never granted (`until` is 0), or not honoured any more: this node
+        // executes nothing until the answer, and since its window ran out the
+        // root may have ended the generation, granted reads under it, and lost
+        // the end in a restart. It waits for those reads first.
+        let first = now.honour >= d.until;
         tracing::debug!(
             node = self.cfg.node_id,
             gen = %constellation_meta::delegation::GenLabel::of(gen),
@@ -10071,13 +10097,13 @@ impl Core {
                         .filter(|(from, _)| *from == root)
                         .map_or(i64::MIN, |(_, at)| at)
                 },
-                first: ungranted,
+                first,
                 stamp: None,
             },
         });
         // The stream step that sends the early resend (`deleg_expire_inflight`)
         // runs on events and on the stream tick: make sure one comes.
-        if first {
+        if may_resend {
             let at = now.wait.plus(self.deleg_resend_ms().max(1) as u64);
             self.arm_stream_at(at, out);
         }
@@ -11227,6 +11253,10 @@ impl Core {
             self.deleg_renewal_refused(now, gen, ends, replica, out);
             return true;
         }
+        if self.deleg_answer_crossed(now, arrived, gen, req, sent) {
+            self.deleg_renew_now(now, gen, out);
+            return true;
+        }
         self.deleg_granted(now, arrived, gen, sent, ttl_ms, replica, out);
         true
     }
@@ -11438,7 +11468,12 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         let root = self.holder_root();
-        let serving = self.deleg_mine_until(gen).is_some();
+        // (Not past the window's end: the root's core may have granted an
+        // older renewal without waiting for the reads, and its lane goes by
+        // that. Only the core's answer to a new one reopens it,
+        // [`Self::deleg_answer_crossed`].)
+        let at = self.deleg_answer_arrived(now, arrived, gen);
+        let serving = self.deleg_mine_until(gen).is_some_and(|until| at < until);
         let sent = match self.dl.mine.get(&gen) {
             Some(d)
                 if ttl_ms > 0
@@ -11513,7 +11548,11 @@ impl Core {
         let Some(late) = self.deleg_take_late(req, ReqKind::Renew, gen, None) else {
             return;
         };
-        if ttl_ms == 0 || late.to.is_none() || late.to != root {
+        if ttl_ms == 0
+            || late.to.is_none()
+            || late.to != root
+            || self.deleg_answer_crossed(now, arrived, gen, req, late.sent)
+        {
             return;
         }
         if let Some(d) = self.dl.mine.get_mut(&gen) {
@@ -18010,10 +18049,11 @@ impl Core {
     /// A delegate's renewal of `gen` must wait for the root's read
     /// delegations on the subtree to be recalled
     /// ([`GenState::read_recalls`]), or, for a first renewal (the delegate
-    /// was granted none yet, so it executed nothing), for this root's
-    /// read-delegation quarantine to pass: a root does not know whether a
-    /// generation it inherited was granted by its predecessor, whose
-    /// grants under the subtree the quarantine bounds. `true` if it was
+    /// was granted none yet, or its window ran out, so it executes nothing),
+    /// for this root's read-delegation quarantine to pass: a root does not
+    /// know whether a generation it inherited was granted by its predecessor,
+    /// or ended by it and the end lost, and the quarantine bounds the
+    /// predecessor's grants under the subtree. `true` if it was
     /// set aside, to be answered when the wait is over.
     #[allow(clippy::too_many_arguments)]
     fn deleg_renew_waits_for_reads(
