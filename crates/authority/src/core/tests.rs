@@ -90268,6 +90268,34 @@ mod step9_one_stream_per_node {
         );
     }
 
+    /// Two operators retire the node. The first one's time runs out: the node
+    /// is granted nothing all the same, because the second one still waits and
+    /// retires it. Fails when the first takes the mark back.
+    #[test]
+    fn a_failed_leave_of_a_node_leaves_the_mark_to_another_one_that_waits() {
+        let (mut r, d1) = root_with_dir();
+        assert!(delegate(&mut r, 900, d1, 3));
+        let wait = r.core.leave_wait_ms() as u64;
+        for op in [910, 911] {
+            r.step(Event::Control {
+                op: OpId(op),
+                req: Control::EndGrantsOf { node: 3 },
+            });
+            r.advance(wait / 2);
+        }
+        r.advance(1_000);
+        r.hold(2, None);
+        let out = leave_tick(&mut r, 600);
+        assert!(matches!(control_answer(&out, 910), Some(Err(_))), "{out:?}");
+        assert!(control_answer(&out, 911).is_none(), "{out:?}");
+        assert!(r.core.is_leaving(3, &r.meta), "may be granted again");
+        r.advance(wait / 2);
+        r.hold(2, None);
+        let out = leave_tick(&mut r, 600);
+        assert!(matches!(control_answer(&out, 911), Some(Err(_))), "{out:?}");
+        assert!(!r.core.is_leaving(3, &r.meta));
+    }
+
     /// The note is sent again until it is acknowledged, and an
     /// acknowledgement of a root that has since changed is no
     /// acknowledgement of the new one.
@@ -94508,6 +94536,71 @@ mod step5_sticky_release {
         deliver_stream(&mut r, 3, 7, vec![released_row(dirs[0], 1)], None);
         assert_eq!(r.core.lock_grace_until(), until);
         assert_eq!(r.core.stats.lock_unknown_fences, 1);
+    }
+
+    /// The release row of one of two subtrees reached this root with the log,
+    /// before the holder's batch: no batch appends it, and the note that does
+    /// not know its locks still fences the subtree, once and only it. Fails
+    /// with the note judged at the appended rows alone.
+    #[test]
+    fn a_note_that_does_not_know_its_locks_fences_a_row_the_log_brought() {
+        let (mut r, dirs) = root_of_two_subtrees();
+        let note = constellation_meta::locks::ReleaseNote {
+            dirs: dirs[..1].to_vec(),
+            locks_unknown: true,
+            ..Default::default()
+        };
+        // Not gone yet: its row, when it is appended, is what fences it.
+        deliver_stream(&mut r, 3, 7, Vec::new(), Some(note.clone()));
+        assert!(!fenced(&r, dirs[0]) && r.core.stats.lock_unknown_fences == 0);
+        let g = r.core.dl.gens.get_mut(&7).unwrap();
+        g.dirs.remove(&dirs[0]);
+        g.cursor = 1;
+        let row = || vec![released_row(dirs[0], 1)];
+        deliver_stream(&mut r, 3, 7, row(), Some(note.clone()));
+        assert!(fenced(&r, dirs[0]) && !fenced(&r, dirs[1]));
+        let until = r.core.lock_grace_until();
+        assert!(until.since(r.clk().wait) >= r.core.cfg.lock_ttl_ms as i64);
+        r.advance(1_000);
+        deliver_stream(&mut r, 3, 7, row(), Some(note));
+        assert_eq!(r.core.lock_grace_until(), until, "a copy fenced again");
+        assert_eq!(r.core.stats.lock_unknown_fences, 1);
+    }
+
+    /// An acknowledged release joined by one that waits for a recall of its
+    /// reads: the hold is the pending one's alone, and its last recall lets
+    /// both go out. Fails with a hold that outlives the recalls it counts.
+    #[test]
+    fn a_kept_release_joined_by_a_held_one_goes_out_when_the_hold_ends() {
+        let (mut h, _a, _) = answered_and_released_to_root_1(|_, _| ());
+        let d = h.core.dl.mine.get_mut(&7).unwrap();
+        let acked = d.acked_release.clone().expect("not acknowledged");
+        assert!(!acked.held && acked.holds == 0, "acknowledged while held");
+        let mut pending = acked.clone();
+        (pending.held, pending.holds) = (true, 2);
+        d.release = Some(pending);
+        d.release_acked = false;
+        h.core.lease.cached_holder = Some(2);
+        let sent = |out: &[Action]| {
+            sends(out).iter().any(|(to, m)| {
+                *to == 2
+                    && matches!(m, PeerMsg::DelegateStream { txs, released: Some(_), .. }
+                        if !txs.is_empty())
+            })
+        };
+        let out = poke(&mut h);
+        let merged = h.core.dl.mine[&7].release.as_ref().expect("not pending");
+        assert_eq!((merged.held, merged.holds), (true, 2));
+        assert!(!sent(&out), "{out:?}");
+        for last in [false, true] {
+            let mut out = Vec::new();
+            h.advance(10_000);
+            let now = h.clk();
+            h.core.deleg_release_unheld(now, 7, &h.meta, &mut out);
+            let held = h.core.dl.mine[&7].release.as_ref().map(|r| r.held);
+            assert_eq!(held, Some(!last), "one recall of two was left");
+            assert_eq!(sent(&out), last, "{out:?}");
+        }
     }
 
     /// The note of a later release names its own subtree, not the one of the

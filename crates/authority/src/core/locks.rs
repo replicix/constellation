@@ -8796,6 +8796,20 @@ impl Core {
         self.lock_take_grace_dirs(now, &under, ttl);
     }
 
+    /// Root: a release that does not know its locks names `dirs`. Those that
+    /// have left this table (the log brought their release row, so no batch
+    /// appends it) are fenced as in [`Self::lock_fence_unknown`], once each.
+    pub(crate) fn lock_fence_gone(&mut self, now: Now, gen: u64, dirs: &[Ino]) {
+        let Some(g) = self.dl.gens.get_mut(&gen).filter(|g| !g.ended) else {
+            return;
+        };
+        let mut gone: BTreeSet<Ino> = dirs.iter().copied().collect();
+        gone.retain(|d| !g.dirs.contains_key(d) && g.gone_fenced.insert(*d));
+        if !gone.is_empty() {
+            self.lock_fence_rows(now, &gone);
+        }
+    }
+
     /// Root: release rows of `dirs` were appended without a word on what had
     /// been granted under them: fenced as in [`Self::lock_fence_unknown`]. A
     /// row is appended once, so a batch sent again does not repeat it, and a

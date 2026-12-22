@@ -487,6 +487,9 @@ pub(crate) struct GenState {
     /// The holder released the stream without knowing which locks it had
     /// granted under it ([`Core::lock_fence_unknown`], once a generation).
     pub locks_fenced: bool,
+    /// Subtrees such a release named that had left this table before it came
+    /// (their release row came with the log), fenced once each.
+    pub gone_fenced: BTreeSet<Ino>,
     /// When that answer first came (the waiver is a whole window later).
     pub release_answered_at: Option<WaitMs>,
     pub ended: bool,
@@ -4410,6 +4413,7 @@ impl Core {
                         release_group_answered: false,
                         release_cut_waived: false,
                         locks_fenced: false,
+                        gone_fenced: BTreeSet::new(),
                         release_answered_at: None,
                         ended: false,
                         expiry: None,
@@ -16506,9 +16510,12 @@ impl Core {
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
             self.lock_install_returned(now, gen, note.locks.clone(), &dirs, replica);
-            // (A note that comes with release rows is judged at them, below.)
+            // (A note that comes with release rows is judged at them, below.
+            // But a row the log brought here first is appended by no batch.)
             if note.locks_unknown && note.end_at.is_some() {
                 self.lock_fence_unknown(now, gen, &dirs);
+            } else if note.locks_unknown {
+                self.lock_fence_gone(now, gen, &dirs);
             }
         }
         for tx in txs {
@@ -17168,6 +17175,7 @@ impl Core {
                 release_group_answered: false,
                 release_cut_waived: false,
                 locks_fenced: false,
+                gone_fenced: BTreeSet::new(),
                 release_answered_at: None,
                 ended: false,
                 expiry: None,
@@ -20095,6 +20103,12 @@ impl Core {
         let me = self.me();
         let resend = self.dl_t().leave_resend;
         let mut waits = std::mem::take(&mut self.dl.leave_waits);
+        // Whose leave waits on, whatever another leave of the same node does.
+        let waiting: BTreeSet<NodeId> = waits
+            .iter()
+            .filter(|w| now.wait < w.deadline)
+            .map(|w| w.who)
+            .collect();
         let mut keep = Vec::new();
         for mut w in waits.drain(..) {
             let streams = self.leave_streams_of(w.who, replica);
@@ -20209,8 +20223,11 @@ impl Core {
                 let mut stuck = None;
                 if w.who != me {
                     // (The retirement does not follow: the node is not
-                    // leaving, and may be granted again.)
-                    self.leave_fail_operator(now, w.who, replica);
+                    // leaving, and may be granted again. Not while another
+                    // operator's leave of it still waits: that one retires it.)
+                    if !waiting.contains(&w.who) {
+                        self.leave_fail_operator(now, w.who, replica);
+                    }
                     let held = self.non_stealable_live_dirs_of(w.who);
                     if !held.is_empty() {
                         stuck = Some(Self::leave_abandon_first(w.who, &held));
