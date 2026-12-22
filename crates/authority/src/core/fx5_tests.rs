@@ -3431,3 +3431,154 @@ fn a_nudge_is_ignored_under_ack_s3() {
     assert!(lease_request(&out).is_none(), "{out:?}");
     assert_eq!(c.node(2).core.stats.epoch_hold_nudges_ignored_unfit, 1);
 }
+
+/// What a node does about the lease object `object` with S3 back: whether it
+/// closed its epoch, whom it asked for promises or kept rows, and whether it
+/// sent a lease CAS (answered as landed). Its poll runs, then an
+/// acquisition.
+fn claim_of(h: &mut Harness, key: Carrier, object: &Lease) -> (bool, BTreeSet<NodeId>, bool) {
+    let (mut closed, mut asked, mut swapped) = (false, BTreeSet::new(), false);
+    h.step(roster_ev(vec![1, 2], h.clk().wait));
+    h.core
+        .lease
+        .observe(h.clk(), Some(&(object.clone(), tag())));
+    h.advance(10);
+    let mut out = h.step(roster_ev(vec![1, 2], h.clk().wait));
+    h.core.start(h.clk(), &h.meta, &mut out);
+    for round in 0..200 {
+        if round == 100 {
+            out.extend(h.step(Event::Control {
+                op: OpId(900),
+                req: Control::Acquire,
+            }));
+        }
+        for (to, m) in sends(&out) {
+            if matches!(m, PeerMsg::SealTail { .. } | PeerMsg::PromiseRequest { .. }) {
+                asked.insert(to);
+            }
+        }
+        let mut next = Vec::new();
+        for action in std::mem::take(&mut out) {
+            match action {
+                Action::EpochClose { .. } => {
+                    closed = true;
+                    next.extend(h.step(epoch_report(key, false, false, false, true)));
+                }
+                Action::UploadDirtyChunks { op, .. } => next.extend(h.step(Event::UploadsDone {
+                    op,
+                    result: UploadResult::Done { held: 0 },
+                })),
+                Action::S3 { op, req } => {
+                    let result = match req {
+                        S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                        S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                        S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((object.clone(), tag())))),
+                        S3Op::HeartbeatRead => S3Result::Heartbeats(Ok(Vec::new())),
+                        S3Op::LeaseSwap { .. } => {
+                            swapped = true;
+                            S3Result::LeasePut(Ok(tag()))
+                        }
+                        _ => continue,
+                    };
+                    next.extend(h.step(Event::S3 { op, result }));
+                }
+                Action::SetTimer {
+                    id,
+                    kind: TimerKind::Poll,
+                    ..
+                } if round < 100 => next.extend(h.step(Event::Timer { id })),
+                _ => {}
+            }
+        }
+        if swapped {
+            break;
+        }
+        // (Past the object's end: a taker claims too.)
+        h.advance(200);
+        out = next;
+    }
+    (closed, asked, swapped)
+}
+
+/// A carrier's power loss under its hold: a row a member acknowledged was not
+/// on the carrier's disk yet. The restart takes the hold up again from its
+/// record and closes the epoch, but that record no longer proves that its
+/// journal has every row: with a CAS that was in doubt still landing, the
+/// claim asks the member. Fails without the rule for a hold from before the
+/// start: the claim went over the member's rows. Without a power loss the
+/// hold owner asks nobody.
+#[test]
+fn a_hold_taken_up_again_after_a_power_loss_is_no_proof_of_its_rows() {
+    for power_loss in [false, true] {
+        let mut c = Cluster::new(&[1, 2]);
+        let (key, held) = (c.key, c.held(0, 1));
+        let carried = c.node(1).core.lease.held.as_ref().unwrap().0.clone();
+        let earlier = Lease {
+            expires_unix_ms: carried.expires_unix_ms - 1,
+            holder_wait_ms: carried.holder_wait_ms - 1,
+            ..carried.clone()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = |h: &mut Harness| {
+            h.meta = Meta::open(dir.path()).unwrap();
+            h.meta.set_node_prefix(1).unwrap();
+            h.meta.settle_deleg_grant_horizon(h.clk()).unwrap();
+        };
+        let h = c.node(1);
+        on_disk(h);
+        h.meta.set_holder_epoch(1);
+        h.meta
+            .persist_epoch(
+                "1-1",
+                &[1, 2],
+                &Default::default(),
+                0,
+                "active",
+                Some((1, 1)),
+            )
+            .unwrap();
+        h.meta.persist_epoch_hold_record(Some(&held)).unwrap();
+        h.meta.arm_power_loss_for_tests().unwrap();
+
+        // A client's op, answered once member 2 has its row.
+        let (rid, op) = (h.rid(1), h.create("kept"));
+        h.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        let through = h.meta.journal_tip().unwrap();
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::StreamAheadAck { epoch: 1, through },
+        });
+        let answered = |a: &Action| matches!(a, Action::Reply { rid: r, .. } if *r == rid);
+        assert!(out.iter().any(answered), "{out:?}");
+
+        if power_loss {
+            let gone = Meta::open_in_memory().unwrap();
+            std::mem::replace(&mut h.meta, gone).drop_losing_unsynced_for_tests();
+            on_disk(h);
+            c.restart(1);
+            c.report(1, true, true, false);
+            assert_eq!(c.holders(), [1], "the hold is taken up again");
+        }
+        let h = c.node(1);
+        let kept = h.meta.journal_tip().unwrap() == through;
+        assert_eq!(kept, !power_loss);
+
+        // S3 is back and shows the lease before the carried one, whose CAS is
+        // in doubt; the owner closes the epoch. Then that CAS lands.
+        h.core.lease.held = None;
+        h.core.lease.last_seen = Some(earlier);
+        assert!(h.core.end_epoch_hold(&h.meta, true));
+        h.step(epoch_report(key, false, false, false, true));
+        h.core.lease.note_object(&carried);
+        h.core.cfg.kept_fetch_skipped = false;
+        h.core.cfg.takeover_promise_check = false;
+        let (_, asked, swapped) = claim_of(h, key, &carried);
+        let want = BTreeSet::from_iter(power_loss.then_some(2));
+        assert_eq!((asked, swapped), (want, !power_loss), "{power_loss}");
+    }
+}

@@ -434,6 +434,7 @@ impl Core {
             HoldRecState::Unreadable => match replica.epoch_hold_record() {
                 Ok(rec) => {
                     self.pr.hold_rec = HoldRecState::Known(rec);
+                    self.pr.hold_before_start = rec.map(|r| r.key());
                     self.pr.restore_pending =
                         matches!(rec, Some(HoldRecord::Held { .. })) && !self.lease.epoch_held();
                     None

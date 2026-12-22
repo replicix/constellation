@@ -88132,6 +88132,81 @@ mod kept_fetch {
         );
     }
 
+    /// The carrier (node 1) closed an epoch, held its lease `X` again in the
+    /// next one and gave that hold to node 2, which journaled `rows`
+    /// transactions at the epoch above. Its claim of `X` asks node 2 and its
+    /// CAS is in doubt. The epoch claim it makes then would, carried, put a
+    /// record of the later object in place of the `Given` one, and the close
+    /// of that hold would pass for the close of the given one: node 2's rows
+    /// would not be asked for. A give ends the closed tenure, so nothing of
+    /// it is claimed again, and the claim still asks.
+    #[test]
+    fn a_given_hold_is_not_claimed_again_after_a_reclaim_in_doubt() {
+        for rows in [2, 0] {
+            let mut h = Harness::new(1);
+            h.core.cfg.kept_fetch_skipped = false;
+            h.hold(1, None);
+            let object = h.core.lease.held.as_ref().expect("held").0.clone();
+            let carrier = carrier_of(&object);
+            for (open, active) in [(true, true), (false, false), (true, true)] {
+                h.step(super::epoch_report(carrier, open, active, false, false));
+            }
+            assert!(h.core.lease.epoch_held(), "held again after the close");
+            assert!(!h.core.pr.closed_tenure.is_empty(), "vacuous");
+            h.step(Event::Peer {
+                from: 2,
+                msg: PeerMsg::LeaseRequest {
+                    req: OpId(77),
+                    epoch_applied: Some(0),
+                },
+            });
+            let given = |h: &Harness| {
+                matches!(h.core.hold_record(),
+                    Some(HoldRecord::Given { key, to: 2, .. }) if *key == carrier)
+            };
+            assert!(given(&h), "not given: {:?}", h.core.hold_record());
+            h.step(super::epoch_report(carrier, false, false, false, false));
+
+            let floor = Default::default();
+            h.meta
+                .persist_epoch("E", &[1, 2], &floor, 0, "active", Some((1, object.epoch)))
+                .unwrap();
+            // (A roster read issued after the lease was first seen.)
+            h.advance(10);
+            h.step(roster_ev(vec![1, 2], h.clk().wait));
+            let out = acquire(&mut h, &object);
+            let a = asks(&out);
+            assert!(!a.is_empty(), "the claim asks nobody: {out:?}");
+            let _ = win(&mut h, out, &object);
+            let mut out = Vec::new();
+            for (n, req, e) in a {
+                let above = e == object.epoch + 1;
+                let txs = named_rows("t", if above { rows } else { 0 });
+                let mut answer = answer_at(n, req, e, txs, vec![vec![1, 2]]);
+                if let Event::Peer {
+                    msg: PeerMsg::SealedTail { sealed, .. },
+                    ..
+                } = &mut answer
+                {
+                    if above {
+                        sealed.push((e, 2));
+                    }
+                }
+                out.extend(h.step(answer));
+            }
+            let failed = crate::event::CasFailure::Failed("timed out".into());
+            let sent = win_until_cas_fails(&mut h, out, &object, failed);
+            assert_eq!(sent.holder, 1);
+
+            let claim = h.core.epoch_claim_view(h.clk()).claim(&[1, 2]);
+            assert_eq!(claim, None, "{rows} rows: claimed again");
+            assert!(given(&h), "{rows} rows: the give is forgotten");
+            // (A restart: what was collected is forgotten in memory.)
+            h.core.bk.kept_ready = None;
+            assert!(h.core.kept_needed(&object), "{rows} rows: asks no longer");
+        }
+    }
+
     /// Answers every S3 request from the bucket holding `body` until the
     /// claim's CAS is issued; that CAS is answered `failure` (`Conflict`
     /// although it applied: the sim's `Fault::AppliedThen`). The lease it
@@ -89542,6 +89617,55 @@ mod kept_member {
         assert!(h
             .core
             .hold_ended_is(h.core.pr.carried.unwrap(), Reclaim::Settled));
+    }
+
+    /// `flex-tight-late-applied-all+unsettled` seed 6179: the lease the epoch
+    /// carried is one its carrier wrote and never read (the CAS timed out,
+    /// in doubt, and had landed), so the body last seen is the object before
+    /// it. Taken for a move, that settled the re-claim owed at the close; the
+    /// read that then showed the carried lease ran the kept phase, and the
+    /// member whose epoch waits for the lease to move refused it for good.
+    /// Only a later object is a move: of a later epoch, or of the carried one
+    /// released or with a later end.
+    #[test]
+    fn only_an_object_past_the_carried_lease_settles_the_owed_reclaim() {
+        let at = |epoch: Epoch, expires: i64| Lease {
+            // (Ordered by the holder's clock too, as its writes are.)
+            holder_wait_ms: (epoch * 100_000) as i64 + expires,
+            ..lease_of(1, epoch, expires)
+        };
+        let carried = at(2, 15_946);
+        let released = Lease {
+            released: true,
+            ..carried.clone()
+        };
+        for (what, seen, moved) in [
+            ("an earlier end", at(2, 14_906), false),
+            ("an earlier epoch, a later end", at(1, 20_000), false),
+            ("the carried lease", carried.clone(), false),
+            ("its release", released, true),
+            ("a later end", at(2, 15_947), true),
+            ("a later epoch, an earlier end", at(3, 9_000), true),
+        ] {
+            let mut h = Harness::new(1);
+            h.core.pr.carried = Some(carrier_of(&carried));
+            poke_ended(&mut h, Reclaim::Owed);
+            h.core.lease.note_object(&seen);
+            assert_eq!(h.core.epoch_reclaim_due(), !moved, "{what}: due");
+            let mut out = Vec::new();
+            h.core.promise_after_event(h.clk(), &h.meta, &mut out);
+            let owed = h.core.hold_ended_is(carrier_of(&carried), Reclaim::Owed);
+            assert_eq!(owed, !moved, "{what}: owed");
+            if moved {
+                continue;
+            }
+            // The claim's own read shows the carried lease, unmoved: no
+            // member is asked, and one that is hears of the close.
+            h.core.lease.note_object(&carried);
+            h.core.promise_after_event(h.clk(), &h.meta, &mut out);
+            assert!(!h.core.kept_needed(&carried), "{what}: asks the members");
+            assert!(h.core.owner_closed(&carried), "{what}: the close untold");
+        }
     }
 
     /// `delegated-epoch` seeds 340, 610 and 1532 under slow lease reads: the

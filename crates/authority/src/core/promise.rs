@@ -219,6 +219,11 @@ pub(crate) struct PromiseState {
     /// whose hold this node let go (flex-crash seeds 166, 2236) is an
     /// `Ended` or `Given` record, and is never re-adopted.
     pub hold_rec: HoldRecState,
+    /// The carried lease of the record this process found at its start. Its
+    /// hold ran, at least in part, before the start; if that was a power
+    /// loss, the journal may lack rows of it that members acknowledged
+    /// (`carried_lease_seen_moved`).
+    pub hold_before_start: Option<Carrier>,
     /// The last failure to read or roll back the record was logged (until
     /// one succeeds): the log line is once per run of failures, the counter
     /// counts every event blocked.
@@ -1313,14 +1318,40 @@ impl Core {
         else {
             return false;
         };
-        let (epoch, expires) = (key.epoch, key.expires_unix_ms);
         let carried_mine = key.node == self.cfg.node_id && self.pr.carried == Some(key);
-        let moved = self.lease.last_seen.as_ref().is_some_and(|l| {
-            l.released
-                || l.holder != self.cfg.node_id
-                || (l.epoch, l.expires_unix_ms) != (epoch, expires)
-        });
+        let moved = self.carried_lease_seen_moved(key);
         carried_mine && !moved && !self.lease.lost && !self.epoch.open && self.lease.held.is_none()
+    }
+
+    /// The body last seen shows that the lease object has moved past the
+    /// carried lease `key`, this node's own. An earlier object is no move:
+    /// the carried one may be a lease this node wrote and never read (its CAS
+    /// was in doubt), and the body last seen is then the one before it. Taken
+    /// for a move, that settled the re-claim owed at the close, and the claim
+    /// asked the members, whose epochs wait for that very lease to move
+    /// (`flex-tight-late-applied-all+unsettled` seed 6179). At the carried
+    /// epoch the end alone tells a later object, as for the members
+    /// (`jobs::epoch_carrier_checked`): `LeaseState::wall_end` keeps it past
+    /// the carried one.
+    ///
+    /// Not for a hold from before this process started: a power loss may have
+    /// taken rows of it that members have. There any other object counts, as
+    /// a claim that then reads the carried lease asks the members. (One that
+    /// still reads the object before it asks nobody, under either rule.)
+    ///
+    /// The key of that hold is enough: no later lease this process carries
+    /// rests on the same journal unasked. A restart holds no lease, so the
+    /// close of that hold leaves none for the next epoch to carry
+    /// (`epoch_closed_latest`) before this node has claimed again.
+    fn carried_lease_seen_moved(&self, key: Carrier) -> bool {
+        let before_start = self.pr.hold_before_start == Some(key);
+        self.lease.last_seen.as_ref().is_some_and(|l| {
+            (before_start
+                && (l.holder, l.epoch, l.expires_unix_ms)
+                    != (key.node, key.epoch, key.expires_unix_ms))
+                || l.epoch > key.epoch
+                || (l.epoch == key.epoch && (l.released || l.expires_unix_ms > key.expires_unix_ms))
+        })
     }
 
     /// The re-claim `epoch_reclaim_due` asked for is done (or moot): the
@@ -1342,15 +1373,12 @@ impl Core {
         if !(key.node == self.cfg.node_id && self.pr.carried == Some(key)) {
             return;
         }
-        let moved = self.lease.last_seen.as_ref().is_some_and(|l| {
-            l.released
-                || l.holder != self.cfg.node_id
-                || (l.epoch, l.expires_unix_ms) != (epoch, expires)
-        }) || self
-            .lease
-            .held
-            .as_ref()
-            .is_some_and(|(l, _)| (l.epoch, l.expires_unix_ms) != (epoch, expires));
+        let moved = self.carried_lease_seen_moved(key)
+            || self
+                .lease
+                .held
+                .as_ref()
+                .is_some_and(|(l, _)| (l.epoch, l.expires_unix_ms) != (epoch, expires));
         if moved {
             // (A failed write is retried at the next event.)
             let _ = self.persist_hold_rec(

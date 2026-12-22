@@ -16806,6 +16806,26 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
     }
 }
 
+/// `flex-tight-late-applied-all+unsettled` lr seed 6179: a continuation epoch
+/// carries a lease whose CAS timed out in doubt and had landed. Its holder
+/// closed the epoch, took the object before it for a move of the lease and
+/// settled the re-claim it owed; its claim then asked the members, whose
+/// epochs waited for that lease to move, and the cluster never came to rest.
+/// The directed test is
+/// `only_an_object_past_the_carried_lease_settles_the_owed_reclaim`.
+#[test]
+fn a_carried_lease_its_holder_never_read_is_claimed_again_after_the_close() {
+    let label = "flex-tight-late-applied-all+unsettled";
+    let report = run_seed(6179, lr_config(label)).unwrap_or_else(|e| {
+        panic!(
+            "{label} lr 6179: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+             AUTHORITY_SIM_LEASE_READS=0:0:800:1000"
+        )
+    });
+    let exempt: u64 = report.stats.values().map(|s| s.promise_flush_exempt).sum();
+    assert!(exempt > 0, "no closed epoch's lease was claimed again");
+}
+
 /// Brehold, `flex-tight-late-applied-nocut` lr seed 63 (1350 before ADR-78, which the settle's tick moved off the path; of seeds 0..1,499 the finder gives 63, 296, 330, 331 and more): the same re-hold
 /// with a pending gate dropped (the other main seed of the class in 2000);
 /// here an op answered in doubt lands late (I4). Passes with the gate carried.
