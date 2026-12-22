@@ -3,7 +3,7 @@
 //! and that `assert_exhausted` rejects the cut-off searches.
 
 use constellation_model::exhaustive::{assert_exhausted, Caps};
-use stateright::{Checker, HasDiscoveries, Model, Property};
+use stateright::{Checker, HasDiscoveries, Model, Path, Property};
 use std::time::{Duration, Instant};
 
 /// A binary tree of depth `last`; at 40 far too large to walk.
@@ -130,18 +130,23 @@ fn a_search_with_every_property_discovered_is_not_exhausted() {
 /// some, and one thread shares none: the timeout passes and the search runs
 /// on to the state cap. In a one-thread search only the state and depth caps
 /// bound anything.
+///
+/// The worker must have its first job before the market closes, or it ends
+/// with the initial state alone: hence the long timeout, and the slow visit
+/// that keeps the search running well past it.
 #[test]
 fn the_timeout_does_not_stop_a_one_thread_search() {
-    let timeout = Duration::from_millis(1);
+    let timeout = Duration::from_millis(500);
     let started = Instant::now();
     let checker = HUGE
         .checker()
-        .target_state_count(200_000)
+        .visitor(|_: Path<(u32, u64), u64>| std::thread::sleep(Duration::from_millis(1)))
+        .target_state_count(2_000)
         .timeout(timeout)
         .spawn_bfs()
         .join();
     assert!(started.elapsed() > timeout);
-    assert!(checker.state_count() >= 200_000, "it ran to the state cap");
+    assert!(checker.state_count() >= 2_000, "it ran to the state cap");
 }
 
 /// `finish_when` stops the search far below every cap; it is done, and the

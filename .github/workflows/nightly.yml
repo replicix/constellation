@@ -33,6 +33,13 @@ jobs:
       # Model runs too large for the per-push suite (plan 41 L0: renewal
       # freshness clean at the sizes the old rule is violated at).
       - run: cargo test -p constellation-model --release --test locks -- --ignored 2>&1 | tee -a unit.log
+      # The three-node backup searches, capped at 30 M states (not
+      # exhaustive): up to 9 GB and a minute each, so one at a time.
+      - run: |
+          set -o pipefail
+          cargo test -p constellation-model --release --test backup -- --ignored --exact --test-threads=1 \
+            backup_three_nodes_with_reconfiguration_is_clean \
+            commit_rule_three_nodes_all_writing_is_clean 2>&1 | tee -a unit.log
       - run: cargo install cargo-audit --locked && cargo audit 2>&1 | tee audit.log
       - uses: actions/upload-artifact@v4
         if: always()

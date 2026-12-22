@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const CAPS: Caps = Caps::time(Duration::from_secs(2400));
 
 const TRACES: &[(&str, &str, usize)] = &[
+    ("clears_alone", "only_registered_node_keeps_its_mark", 6),
     ("a7", "acked_row_has_a_home", 11),
     ("abandon_any_tag", "no_answer_after_tenure", 10),
     ("abandon_without_wait", "no_answer_after_tenure", 5),
@@ -226,6 +227,16 @@ fn idle(m: LoneModel) -> LoneModel {
     }
 }
 
+/// The clear of an idle node as it was decided: only a node that knows of
+/// another registered one clears. Node 1 registers at any time.
+fn idle_with_peer(m: LoneModel) -> LoneModel {
+    LoneModel {
+        idle_clear_needs_peer: true,
+        peer_joins: true,
+        ..idle(m)
+    }
+}
+
 // --------------------------------------------------------------- the design
 
 #[test]
@@ -274,6 +285,46 @@ fn clear_when_idle() {
 #[ignore = "17 M states, about 2 min with 4 threads"]
 fn abandon_and_takeover_clear_when_idle() {
     assert_clean("idle_timed", idle(timed(Rules::FIXED)), &[], &[]);
+}
+
+/// The only registered node keeps its mark
+/// (`only_registered_node_keeps_its_mark`), and one that knows of another still
+/// clears it.
+#[test]
+#[ignore = "the five runs of `clear_when_idle`, with a node that registers"]
+fn clear_when_idle_with_a_peer() {
+    let cleared = &["idle_mark_cleared_with_a_peer"];
+    for (label, m) in [
+        ("peer_core", core(Rules::FIXED)),
+        ("peer_cuts", cuts(Rules::FIXED)),
+        ("peer_copies", copies(Rules::FIXED)),
+        ("peer_legacy", legacy(Rules::FIXED)),
+        ("peer_chunks", chunks(Rules::FIXED)),
+    ] {
+        assert_clean(label, idle_with_peer(m), cleared, &[]);
+    }
+}
+
+#[test]
+#[ignore = "`abandon_and_takeover_clear_when_idle`, with a node that registers"]
+fn abandon_and_takeover_clear_when_idle_with_a_peer() {
+    let m = idle_with_peer(timed(Rules::FIXED));
+    assert_clean(
+        "peer_idle_timed",
+        m,
+        &["idle_mark_cleared_with_a_peer"],
+        &[],
+    );
+}
+
+/// The control: an idle node that clears whoever is registered.
+#[test]
+fn idle_clear_of_the_only_registered_node() {
+    let m = LoneModel {
+        peer_joins: true,
+        ..idle(core(Rules::FIXED))
+    };
+    assert_found("clears_alone", m, "only_registered_node_keeps_its_mark");
 }
 
 #[test]

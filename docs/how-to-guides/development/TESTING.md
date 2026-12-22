@@ -3561,7 +3561,12 @@ capped (no violation among the states visited, nothing more): the marked
 double seal, `fast_takeover_floor_rate_within_the_budget`, the fast takeover
 with horizon and probe, under drift and with a successor far ahead, both
 `the_observed_claim_is_clean_*` and the beat cap's four. So are `backup`'s
-three-node reconfiguration and three-writer commit-rule runs (30 M).
+three-node reconfiguration and three-writer commit-rule runs (30 M), which
+the nightly workflow runs by name.
+
+The workspace `Cargo.toml` builds `constellation-model` with `opt-level = 3` in
+the `dev` profile, which `test` inherits: unoptimized, its searches take about
+an hour. Debug assertions and overflow checks stay on.
 
 Plan 43 C7b's models carry the claim rule as a knob (`claim_rule: ClaimRule
 { Wall, Observed }`, `crates/model/src/clk.rs`; `lease_claim` in `flex`, whose

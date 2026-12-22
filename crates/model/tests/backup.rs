@@ -206,7 +206,7 @@ fn backup_three_nodes_is_clean() {
 
 /// Three nodes with a reconfiguration (the third node added as a backup,
 /// or the first removed) and a crash. Over the budget: a capped search, not
-/// exhaustive (it stops at `CAP`'s states). Run by hand with `--ignored`.
+/// exhaustive (it stops at `CAP`'s states). The nightly workflow runs it.
 #[test]
 #[ignore]
 fn backup_three_nodes_with_reconfiguration_is_clean() {
@@ -476,7 +476,8 @@ fn dropping_the_member_copy_at_the_marker_loses_an_acked_write() {
 
 /// Plan 43 C1-4: the same chain with the three nodes all writing is over the
 /// budget: a capped search, not exhaustive (it stops at `CAP`'s 30M
-/// states; a depth-first run did not finish in 300 s either).
+/// states; a depth-first run did not finish in 300 s either). The nightly
+/// workflow runs it.
 #[test]
 #[ignore]
 fn commit_rule_three_nodes_all_writing_is_clean() {

@@ -9,10 +9,15 @@
 //! whether an acknowledged change can get lost on the way, take effect twice,
 //! or land on top of a later tenure's change.
 //!
-//! The rule names (A-1 to A-14, E-1, E-2, 3a, 3.1) are those of the stage 2
-//! spec. [`Rules::R2`] to [`Rules::R4`] are its earlier revisions, each with
-//! counterexamples; [`Rules::FIXED`] is the rule as it stands. [`Knobs`] are planted bugs. The base keeps the mark until
-//! the clean unmount; [`LoneModel::idle_clear`] adds the clear of an idle node.
+//! The short labels in this file (A-1 to A-14, E-1, E-2, 3a, 3.1) name the
+//! rules of this design of plan 46 stage 2; what a rule requires is said where
+//! the model implements it. [`Rules::R2`] to [`Rules::R4`] are earlier forms of
+//! the design, each with counterexamples; [`Rules::FIXED`] is the rule as it
+//! stands. [`Knobs`] are planted bugs. The base keeps the mark until the clean
+//! unmount; [`LoneModel::idle_clear`] adds the clear of an idle node, and
+//! [`LoneModel::idle_clear_needs_peer`] limits it to a node that knows of
+//! another registered node: the only registered one keeps its mark, so it goes
+//! on answering alone while S3 is unreachable.
 //!
 //! # What is modelled
 //!
@@ -109,6 +114,9 @@ pub struct Put {
     /// What the sender takes the mark to be once it is confirmed (differs from
     /// the body under [`Knobs::renewal_drops_mark`] only).
     pub believes: bool,
+    /// It takes the mark off a node that goes on running
+    /// ([`LoneModel::peer_joins`] only).
+    pub idle_clear: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -228,6 +236,9 @@ pub struct Proc {
     /// In a continuation epoch of one member.
     pub epoch_of_one: bool,
     pub stopping: bool,
+    /// It has read node 1's registration. A new process has not, and until it
+    /// has it takes itself to be alone.
+    pub sees_peer: bool,
 }
 
 impl Proc {
@@ -245,6 +256,7 @@ impl Proc {
             permits: 0,
             epoch_of_one: false,
             stopping,
+            sees_peer: false,
         }
     }
 
@@ -293,6 +305,8 @@ pub enum Violation {
     OriginalRefused,
     /// The mark went while rows waited in the outbox.
     ClearedWithExports,
+    /// The only registered node lost its mark while it went on running.
+    ClearedAlone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -345,6 +359,10 @@ pub struct LoneState {
     pub copy_mounted: bool,
     pub rejournaled: bool,
     pub violation: Option<Violation>,
+    /// Node 1 is in the registry.
+    pub registered: bool,
+    /// An idle clear landed ([`LoneModel::peer_joins`] only).
+    pub idle_cleared: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -409,6 +427,10 @@ pub enum Action {
     WriteB,
     ReleaseB,
     Gc,
+    /// Node 1 registers ([`LoneModel::peer_joins`]).
+    Register,
+    /// Node 0 reads the registry and finds node 1 in it.
+    SeePeer,
 }
 
 /// Deviations from the rules: each is a planted bug, or (`hot_copy`) an event
@@ -584,6 +606,11 @@ pub struct LoneModel {
     /// The mark also goes when the node is idle and everything is in S3. Off
     /// (the base), it goes with the clean unmount only.
     pub idle_clear: bool,
+    /// An idle clear also needs [`Proc::sees_peer`].
+    pub idle_clear_needs_peer: bool,
+    /// Node 1 is not registered at the start: it registers at any time, and
+    /// only then watches, claims or abandons. Off, it is registered throughout.
+    pub peer_joins: bool,
     pub knobs: Knobs,
     /// Rows node 0 may execute.
     pub max_rows: u8,
@@ -613,6 +640,8 @@ impl LoneModel {
             start: Start::Holding,
             rules,
             idle_clear: false,
+            idle_clear_needs_peer: false,
+            peer_joins: false,
             knobs: Knobs::default(),
             max_rows: 2,
             max_b_rows: 0,
@@ -645,6 +674,10 @@ impl LoneModel {
 
     fn wait_b(&self, s: &LoneState) -> i16 {
         self.clock().wait(s.t, &s.clks[1])
+    }
+
+    fn idle_clear_due(&self, p: &Proc) -> bool {
+        self.idle_clear && (!self.idle_clear_needs_peer || p.sees_peer)
     }
 
     /// Node 0 may execute under its lease, or its continuation epoch, now.
@@ -781,6 +814,7 @@ impl LoneModel {
             expect: reg.tag,
             body,
             believes: lone,
+            idle_clear: false,
         });
         Some(())
     }
@@ -796,7 +830,7 @@ impl LoneModel {
         if !lone && !(release && k.release_with_work) {
             // r2: the core judges the answered rows in this step.
             let judged = !self.rules.clear_procedure
-                && (p.stopping || self.idle_clear)
+                && (p.stopping || self.idle_clear_due(p))
                 && d.unshipped() & s.acked == 0
                 && (in_log(&s.log) & !s.uploaded == 0 || k.clear_without_chunks);
             let cleared = matches!(p.clear, Clear::Judged | Clear::Sent) || judged;
@@ -822,6 +856,7 @@ impl LoneModel {
                 stamp: honour,
             },
             believes: lone,
+            idle_clear: self.peer_joins && !lone && !release && !p.stopping,
         };
         (!s.net.contains(&put)).then_some(())?;
         if !lone {
@@ -844,6 +879,13 @@ impl LoneModel {
             let was_marked = s.reg.lone;
             s.reg = put.body;
             s.reg.tag = put.expect + 1;
+            if put.idle_clear && was_marked && !s.reg.lone {
+                if s.registered {
+                    s.idle_cleared = true;
+                } else {
+                    s.violation = Some(Violation::ClearedAlone);
+                }
+            }
             let exports = |d: &Dir| d.current && d.outbox != 0;
             if was_marked && !s.reg.lone && s.dirs.iter().any(exports) {
                 s.violation = Some(Violation::ClearedWithExports);
@@ -945,12 +987,22 @@ impl LoneModel {
                     | Action::Tail
                     | Action::Strand
                     | Action::Export(_)
+                    | Action::SeePeer
                     | Action::Land { reply: true, .. }
             )
         {
             return None;
         }
         match a {
+            Action::Register => {
+                (!s.registered).then_some(())?;
+                s.registered = true;
+            }
+            Action::SeePeer => {
+                let p = s.proc.as_mut()?;
+                (self.idle_clear_needs_peer && s.registered && !p.sees_peer).then_some(())?;
+                p.sees_peer = true;
+            }
             Action::Tick => {
                 (s.t < self.max_t).then_some(())?;
                 s.t += 1;
@@ -1064,7 +1116,7 @@ impl LoneModel {
                 let p = s.proc.as_ref()?;
                 (p.phase == Phase::Open && p.clear == Clear::No).then_some(())?;
                 let d = s.dirs.get(p.dir as usize)?;
-                let due = p.stopping || self.idle_clear;
+                let due = p.stopping || self.idle_clear_due(p);
                 // r3 begins with everything shipped, later revisions wait for it.
                 let ready = self.all_shipped(s, d, d.tip);
                 let begins = ready || (self.rules.clear_waits && !k.tip_before_flag);
@@ -1189,7 +1241,7 @@ impl LoneModel {
             }
             Action::Watch => {
                 let seen = s.b_seen.is_some_and(|w| w.tag == s.reg.tag);
-                (s.reg.holder == 0 && !seen).then_some(())?;
+                (s.registered && s.reg.holder == 0 && !seen).then_some(())?;
                 s.b_seen = Some(Watch {
                     tag: s.reg.tag,
                     since: self.wait_b(s),
@@ -1463,6 +1515,8 @@ impl Model for LoneModel {
                 uncounted: false,
                 copy_mounted: false,
                 rejournaled: false,
+                registered: !self.peer_joins,
+                idle_cleared: false,
                 violation: None,
             })
             .collect()
@@ -1506,6 +1560,8 @@ impl Model for LoneModel {
             Action::WriteB,
             Action::ReleaseB,
             Action::Gc,
+            Action::Register,
+            Action::SeePeer,
         ]);
         for i in 0..s.dirs.len() as u8 {
             out.extend([Action::MountCheck(i), Action::Copy(i)]);
@@ -1612,6 +1668,9 @@ impl Model for LoneModel {
                 all.windows(2)
                     .all(|w| (w[0].0, w[0].1) != (w[1].0, w[1].1) || w[0].2 == w[1].2)
             }),
+            Property::always("only_registered_node_keeps_its_mark", |_, s: &LoneState| {
+                not(s, Violation::ClearedAlone)
+            }),
             // Witnesses: the runs the properties are about do happen.
             Property::sometimes("shipped_then_taken_over", |_, s: &LoneState| {
                 s.b_phase == Phase::Open && s.acked != 0 && s.forced == 0
@@ -1625,6 +1684,9 @@ impl Model for LoneModel {
             }),
             Property::sometimes("abandon_misses_uncounted_rows", |_, s: &LoneState| {
                 s.uncounted
+            }),
+            Property::sometimes("idle_mark_cleared_with_a_peer", |_, s: &LoneState| {
+                s.idle_cleared
             }),
         ]
     }

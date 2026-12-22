@@ -162,6 +162,11 @@ netwatch = { path = "vendor/netwatch" }
 # replicix-platform-lite = { path = "../replicix-core/crates/platform-lite" }
 # replicix-csi-common = { path = "../replicix-core/crates/csi-common" }
 
+# The model tests are exhaustive state searches: unoptimized they take an hour.
+# `test` inherits this; debug assertions and overflow checks stay on.
+[profile.dev.package.constellation-model]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 strip = true
