@@ -1103,13 +1103,25 @@ mod tests {
     /// open: the queue's own entries say what holds an op.
     #[test]
     fn a_restart_counts_the_undecided_replays_again() {
-        for stored in [None, Some(0u64), Some(7)] {
+        let (pending, undecided) = (
+            super::super::KV_PENDING_REPLAY_COUNT,
+            super::super::KV_UNDECIDED_REPLAY_COUNT,
+        );
+        let cases = [
+            (undecided, None),
+            (undecided, Some(0u64)),
+            (undecided, Some(7)),
+        ];
+        // (A count of the whole queue that is too low hid the entries.)
+        for (key, stored) in cases
+            .into_iter()
+            .chain([(pending, None), (pending, Some(0))])
+        {
             let dir = tempfile::tempdir().unwrap();
             {
                 let meta = Meta::open(dir.path()).unwrap();
                 meta.queue_replay(rid(1, 1), &create(1), &LockTag::NONE)
                     .unwrap();
-                let key = super::super::KV_UNDECIDED_REPLAY_COUNT;
                 let mut tx = meta.db.write_tx();
                 match stored {
                     None => tx.remove(&meta.local, key),
@@ -1118,8 +1130,8 @@ mod tests {
                 tx.commit().unwrap();
             }
             let meta = Meta::open(dir.path()).unwrap();
-            assert_eq!(meta.undecided_replays().unwrap(), 1, "{stored:?}");
-            assert!(!meta.stream_causes_shipped(), "{stored:?}");
+            assert_eq!(meta.undecided_replays().unwrap(), 1, "{key} {stored:?}");
+            assert!(!meta.stream_causes_shipped(), "{key} {stored:?}");
             let early = run(&meta, &create(2), 2, Position::ZERO);
             assert!(matches!(early, Err(MetaError::NotAdmitted)), "{early:?}");
             meta.forget_replay(meta.pending_replays().unwrap()[0].queue_seq)

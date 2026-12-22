@@ -5237,10 +5237,15 @@ fn count_undecided(queue: &[StrandedOp]) -> u64 {
 }
 
 fn read_queue(r: &impl Readable, meta: &Meta) -> Result<Vec<StrandedOp>, MetaError> {
-    let mut out = Vec::new();
     if counter_get(r, &meta.local, KV_PENDING_REPLAY_COUNT)? == 0 {
-        return Ok(out);
+        return Ok(Vec::new());
     }
+    scan_queue(r, meta)
+}
+
+/// [`read_queue`] from the rows alone, whatever the counters say.
+fn scan_queue(r: &impl Readable, meta: &Meta) -> Result<Vec<StrandedOp>, MetaError> {
+    let mut out = Vec::new();
     for guard in r.iter(&meta.pending_replay) {
         let (k, v) = guard.into_inner()?;
         let row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
@@ -9319,20 +9324,26 @@ impl Meta {
         Ok(stranded)
     }
 
-    /// At open: count the undecided own changes in the replay queue itself. A
-    /// stored count that is too low would let an op overtake its cause without
-    /// a word; a restart puts it right.
+    /// At open: count the replay queue, and the undecided own changes in it,
+    /// from its rows. A stored count that is too low would let an op overtake
+    /// its cause without a word; a restart puts it right.
     pub(crate) fn init_replays_queued(&self) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        let undecided = count_undecided(&read_queue(&tx, self)?);
-        let stored = counter_get(&tx, &self.local, KV_UNDECIDED_REPLAY_COUNT)?;
-        if stored != undecided {
-            tracing::warn!(
-                stored,
-                undecided,
-                "the count of the undecided replays was wrong"
-            );
-            counter_set_tx(&mut tx, &self.local, KV_UNDECIDED_REPLAY_COUNT, undecided);
+        let queue = scan_queue(&tx, self)?;
+        let undecided = count_undecided(&queue);
+        let mut wrong = false;
+        for (key, count) in [
+            (KV_PENDING_REPLAY_COUNT, queue.len() as u64),
+            (KV_UNDECIDED_REPLAY_COUNT, undecided),
+        ] {
+            let stored = counter_get(&tx, &self.local, key)?;
+            if stored != count {
+                tracing::warn!(key, stored, count, "a count of the replay queue was wrong");
+                counter_set_tx(&mut tx, &self.local, key, count);
+                wrong = true;
+            }
+        }
+        if wrong {
             tx.commit()?;
         }
         self.replays_queued
