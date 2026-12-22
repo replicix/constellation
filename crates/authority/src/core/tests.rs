@@ -695,6 +695,31 @@ fn sends(actions: &[Action]) -> Vec<(NodeId, &PeerMsg)> {
         .collect()
 }
 
+/// The stream of generation 7 is over: marked for a restarted process, and
+/// no execution journals into it.
+fn assert_fenced(h: &Harness, dir: constellation_fs_core::Ino) {
+    assert!(h.meta.released_whole(7).unwrap(), "no released-whole mark");
+    let refused = h.meta.delegate_execute(
+        &MutateOp::Create {
+            parent: dir,
+            name: "late".into(),
+            ino: h.meta.allocate_ino(dir).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        },
+        None,
+        7,
+        constellation_meta::Position::ZERO,
+        &Default::default(),
+        h.clk(),
+    );
+    assert!(
+        matches!(refused, Err(constellation_meta::MetaError::NotAdmitted)),
+        "{refused:?}"
+    );
+}
+
 /// Plan 46 M1.2 step 10: the release a delegate sent to `to`: the note its
 /// stream batch carries.
 fn release_note_to(out: &[Action], to: NodeId) -> Option<constellation_meta::locks::ReleaseNote> {
@@ -87010,6 +87035,7 @@ mod step9_one_stream_per_node {
     /// index as its end, so it waits for a tagged write of another subtree
     /// that passed its check and is still in its transaction once its
     /// window is over. Fails without the settle: the stream ends at the
+
     /// index before the write, which then lands past the root's cut.
     #[test]
     fn a_due_cut_ending_the_stream_rowless_cuts_after_a_pinned_write() {
@@ -87042,6 +87068,7 @@ mod step9_one_stream_per_node {
             Some(before + 1),
             "the rowless cut lacks the pinned write: {note:?}"
         );
+        super::assert_fenced(&h, d2);
     }
 
     /// ADR-64 (review S-1): a stopped stream takes no row of a part of it: a
@@ -97890,6 +97917,7 @@ mod step14_release_seal {
             Some(before + 1),
             "the cut lacks the pinned write: {note:?}"
         );
+        super::assert_fenced(&h, dir);
     }
 
     /// A stream this node never installed but held on another boot (its grant
