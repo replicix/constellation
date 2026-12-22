@@ -326,7 +326,13 @@ impl Meta {
                 return Err(MetaError::PremiseNotMet(StreamPremise::Unproven));
             }
             AppendGuard::Core { group_through } => {
-                match self.stream_premise(gen, deps, Some(op), group_through)? {
+                // (Evidence that cannot be read is absent, as in the core's own
+                // check: the op waits, and no refusal is journaled for it.)
+                let premise = self.stream_premise(gen, deps, Some(op), group_through);
+                match premise.unwrap_or_else(|error| {
+                    tracing::warn!(gen, %error, "an op's premise cannot be read; it waits");
+                    StreamPremise::Absent
+                }) {
                     StreamPremise::Holds => true,
                     why => return Err(MetaError::PremiseNotMet(why)),
                 }
@@ -609,7 +615,10 @@ mod tests {
                 run(&meta, &op, 1, Position::ZERO)
             };
             crate::fail_store_reads_after_on_this_thread_for_tests(0, 0);
-            assert!(ran.is_err(), "read {read}: ran");
+            assert!(
+                matches!(ran, Err(MetaError::PremiseNotMet(StreamPremise::Absent))),
+                "read {read}: {ran:?}"
+            );
             assert!(meta.lookup(ROOT_INO, "f").unwrap().is_some());
         }
     }
