@@ -398,13 +398,10 @@ impl View {
         Ok(manifest)
     }
 
-    pub(super) fn read_frozen(
-        &self,
-        ino: Ino,
-        zc: Option<&super::zero_copy::ZeroCopyHandle>,
-        offset: u64,
-        size: u64,
-    ) -> Result<ReadData, Code> {
+    /// The manifest of a snapshot's file, its chunks and the size the
+    /// snapshot has of it. The manifest is shorter than the size when a
+    /// truncate had made the file longer: the rest reads as zeros.
+    pub(super) fn frozen_file(&self, ino: Ino) -> Result<(Arc<Manifest>, SparseChunks, u64), Code> {
         let node = self.synthetic_node(ino).ok_or(Code::Stale)?;
         if !self.synthetic_active(&node) {
             return Err(Code::Stale);
@@ -412,6 +409,7 @@ impl View {
         let SyntheticNode::Frozen {
             kind: InodeKind::File,
             object: Some(manifest_hash),
+            size,
             ..
         } = node
         else {
@@ -423,17 +421,29 @@ impl View {
                 tracing::debug!(%error, ino, "frozen read: manifest load failed");
                 Code::Io
             })?;
-        let hashes = self.chunk_list(&manifest)?;
+        let chunks = self.chunk_list(&manifest)?;
         tracing::debug!(
             ino,
+            size,
             file_len = manifest.file_len,
-            chunks = hashes.len(),
+            chunks = chunks.len(),
             "frozen read: manifest loaded"
         );
-        if offset >= manifest.file_len {
+        Ok((manifest, chunks, size))
+    }
+
+    pub(super) fn read_frozen(
+        &self,
+        ino: Ino,
+        zc: Option<&super::zero_copy::ZeroCopyHandle>,
+        offset: u64,
+        size: u64,
+    ) -> Result<ReadData, Code> {
+        let (manifest, hashes, file_len) = self.frozen_file(ino)?;
+        if offset >= file_len {
             return Ok(ReadData::default());
         }
-        let len = size.min(manifest.file_len - offset);
+        let len = size.min(file_len - offset);
         // Plan 38 §3(d): one slice of one verified, resident chunk goes to
         // the frontend's kernel as the chunk file, as for a live file
         // (`zero_copy`'s module doc); a frozen file has nothing to overlay.
@@ -446,32 +456,45 @@ impl View {
                     &manifest,
                     &hashes,
                     manifest.layout.chunk_size,
-                    manifest.file_len,
+                    file_len,
                     &slice,
                 ) {
                     return Ok(data);
                 }
             }
         }
-        let mut out = Vec::with_capacity(len as usize);
+        let chunk_size = u64::from(manifest.layout.chunk_size);
+        let mut out = ReadData::default();
         for slice in manifest.layout.slices(offset, len) {
-            let chunk = self
-                .read_committed_chunk(ino, &hashes, slice.index)
-                .inspect_err(|code| {
-                    tracing::debug!(
-                        ino,
-                        index = slice.index,
-                        %code,
-                        "frozen read: chunk read failed"
-                    )
-                })?;
             let start = slice.offset as usize;
             let end = (slice.offset + slice.len) as usize;
-            if chunk.len() < end {
-                return Err(Code::Io);
-            }
-            out.extend_from_slice(&chunk[start..end]);
+            // Zeros only where the manifest says so: no chunk is named there,
+            // or it lies past the manifest's length. A chunk that is named
+            // and cannot be had is an error.
+            let content = manifest.file_len.saturating_sub(slice.index * chunk_size);
+            let valid = end.min(usize::try_from(content).unwrap_or(usize::MAX));
+            let have = match hashes.get(&slice.index) {
+                Some(hash) if valid > start => {
+                    let chunk =
+                        self.fetch_chunk_for_inode(Some(ino), hash)
+                            .inspect_err(|code| {
+                                tracing::debug!(
+                                    ino,
+                                    index = slice.index,
+                                    %code,
+                                    "frozen read: chunk read failed"
+                                )
+                            })?;
+                    if chunk.len() < valid {
+                        return Err(Code::Io);
+                    }
+                    out.push(chunk.slice(start..valid));
+                    valid - start
+                }
+                _ => 0,
+            };
+            super::io::push_zeros(&mut out, end - start - have);
         }
-        Ok(ReadData::from_vec(out))
+        Ok(out)
     }
 }

@@ -138,7 +138,7 @@ fn valid_below_from(floor: u64, chunk_start: u64, from: usize, bytes: &[u8]) -> 
 }
 
 /// Zeros, from a static page rather than an allocation.
-fn push_zeros(out: &mut ReadData, mut n: usize) {
+pub(super) fn push_zeros(out: &mut ReadData, mut n: usize) {
     static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
     while n > 0 {
         let k = n.min(ZEROS.len());
@@ -361,8 +361,8 @@ impl View {
         Ok(out)
     }
 
-    /// [`Self::read_committed_chunk`] for `[start, end)` only (clipped to
-    /// the chunk's length).
+    /// `[start, end)` of committed chunk `idx`, clipped to the chunk's
+    /// length; empty for a hole.
     fn read_committed_range(
         &self,
         ino: Ino,
@@ -373,18 +373,6 @@ impl View {
     ) -> Result<Bytes, Code> {
         match hashes.get(&idx) {
             Some(h) => self.fetch_chunk_range_for_inode(ino, h, start, end),
-            None => Ok(Bytes::new()),
-        }
-    }
-
-    pub(super) fn read_committed_chunk(
-        &self,
-        ino: Ino,
-        hashes: &constellation_fs_core::manifest::SparseChunks,
-        idx: u64,
-    ) -> Result<Bytes, Code> {
-        match hashes.get(&idx) {
-            Some(h) => self.fetch_chunk_for_inode(Some(ino), h),
             None => Ok(Bytes::new()),
         }
     }

@@ -9,8 +9,7 @@
 use super::*;
 use constellation_fs_core::types::ROOT_INO;
 use constellation_vfs::{
-    Blocking, CopyFlags, Fh, LockOwner, Name, OpCtx, OpKind, OpenOwner, SetAttr, Vfs, VfsResult,
-    WriteData,
+    Blocking, CopyFlags, Fh, LockOwner, Name, OpCtx, OpKind, OpenOwner, SetAttr, Vfs, WriteData,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -63,7 +62,36 @@ impl Mount {
             _dir: dir,
         }
     }
+
+    /// The first `lseek` of `ino` that answers otherwise than `want`.
+    fn seeks_differ(&self, ino: Ino, want: &Seeks) -> Option<String> {
+        let size = Blocking::run(|r| {
+            let cx = OpCtx::new(OpKind::Getattr, &self.caller);
+            self.view.getattr(&cx, ino, None, r)
+        })
+        .unwrap()
+        .size;
+        want.iter().find_map(|&(off, data, want)| {
+            let whence = if data {
+                SeekWhence::Data
+            } else {
+                SeekWhence::Hole
+            };
+            let cx = OpCtx::new(OpKind::Seek, &self.caller);
+            let got = Blocking::run(|r| self.view.seek(&cx, ino, Fh(0), off, whence, r));
+            let got = match got {
+                Ok(at) if data => Some(at),
+                Ok(at) => Some(at.next_multiple_of(CS).min(size)),
+                Err(e) if e.code() == Code::NoDeviceOrAddress => None,
+                Err(e) => return Some(format!("{whence:?} from {off}: {e:?}")),
+            };
+            (got != want).then(|| format!("{whence:?} from {off}: {got:?}, not {want:?}"))
+        })
+    }
 }
+
+/// `(offset, SEEK_DATA?, the answer; None for ENXIO)`.
+type Seeks = Vec<(u64, bool, Option<u64>)>;
 
 struct Pair<'m> {
     mount: &'m Mount,
@@ -73,8 +101,8 @@ struct Pair<'m> {
 }
 
 impl Pair<'_> {
-    /// Both files hold `chunks` chunks of nonzero bytes, closed.
-    fn new(mount: &Mount, chunks: u64) -> Pair<'_> {
+    /// Both files hold `len` nonzero bytes, closed.
+    fn new(mount: &Mount, len: u64) -> Pair<'_> {
         let mut pair = Pair {
             mount,
             ino: 0,
@@ -83,7 +111,7 @@ impl Pair<'_> {
         };
         let (ino, fh) = pair.create();
         (pair.ino, pair.fh) = (ino, Some(fh));
-        pair.write(0, chunks * CS);
+        pair.write(0, len);
         pair.close();
         pair
     }
@@ -189,11 +217,6 @@ impl Pair<'_> {
         all
     }
 
-    fn seek(&self, fh: Fh, off: u64, whence: SeekWhence) -> VfsResult<u64> {
-        let cx = self.cx(OpKind::Seek);
-        Blocking::run(|r| self.mount.view.seek(&cx, self.ino, fh, off, whence, r))
-    }
-
     /// The host's answer, in chunks: its holes are finer than a chunk.
     fn local_seek(&self, off: u64, data: bool) -> Option<u64> {
         let whence = if data {
@@ -214,6 +237,14 @@ impl Pair<'_> {
         } else {
             at.next_multiple_of(CS).min(self.local_len())
         })
+    }
+
+    /// The host's answers, from every chunk's start to past the end.
+    fn local_seeks(&self) -> Seeks {
+        (0..=self.local_len().div_ceil(CS) + 1)
+            .flat_map(|i| [(i * CS, true), (i * CS, false)])
+            .map(|(off, data)| (off, data, self.local_seek(off, data)))
+            .collect()
     }
 
     fn local_fallocate(&self, mode: FallocateMode, off: u64, len: u64) {
@@ -340,23 +371,7 @@ impl Pair<'_> {
                 want.len()
             ));
         } else if seeks {
-            found = (0..=size.div_ceil(CS) + 1)
-                .flat_map(|i| [(i * CS, true), (i * CS, false)])
-                .find_map(|(off, data)| {
-                    let whence = if data {
-                        SeekWhence::Data
-                    } else {
-                        SeekWhence::Hole
-                    };
-                    let got = match self.seek(fh, off, whence) {
-                        Ok(at) if data => Some(at),
-                        Ok(at) => Some(at.next_multiple_of(CS).min(size)),
-                        Err(e) if e.code() == Code::NoDeviceOrAddress => None,
-                        Err(e) => return Some(format!("{whence:?} from {off}: {e:?}")),
-                    };
-                    let want = self.local_seek(off, data);
-                    (got != want).then(|| format!("{whence:?} from {off}: {got:?}, not {want:?}"))
-                });
+            found = self.mount.seeks_differ(self.ino, &self.local_seeks());
         }
         if !was_open {
             self.close();
@@ -364,6 +379,11 @@ impl Pair<'_> {
         found
     }
 }
+
+/// The lengths a file starts with: two whole chunks; a last chunk that is
+/// stored short; and more chunks than a manifest lists in itself, so that the
+/// list is an object of its own, which a truncate cannot cut.
+const LENS: [u64; 3] = [2 * CS, CS + 100, 10 * CS];
 
 /// The sizes a file of `chunks` chunks is truncated to, one after the other.
 fn truncations(chunks: u64) -> [Vec<u64>; 6] {
@@ -389,9 +409,8 @@ fn compare(seeks: bool, only: impl Fn(&Call) -> bool) {
     let mount = Mount::new();
     let mut failed = Vec::new();
     let mut ran = 0;
-    // (Ten chunks: the manifest's list is an object of its own, which a
-    // truncate cannot cut.)
-    for chunks in [2, 10] {
+    for len in LENS {
+        let chunks = len.div_ceil(CS);
         let long = (chunks + 3) * CS;
         let sizes = truncations(chunks);
         let calls = [
@@ -416,13 +435,13 @@ fn compare(seeks: bool, only: impl Fn(&Call) -> bool) {
             for sizes in &sizes {
                 for call in calls.iter().filter(|call| only(call)) {
                     ran += 1;
-                    let mut pair = Pair::new(&mount, chunks);
+                    let mut pair = Pair::new(&mount, len);
                     let mut steps: Vec<Call> = sizes.iter().map(|s| Truncate(by, *s)).collect();
                     steps.extend([*call, Close]);
                     for (i, step) in steps.iter().enumerate() {
                         pair.run(*step);
                         if let Some(what) = pair.differs(seeks) {
-                            failed.push(format!("{chunks} chunks, {:?}: {what}", &steps[..=i]));
+                            failed.push(format!("{len} bytes, {:?}: {what}", &steps[..=i]));
                             break;
                         }
                     }
@@ -459,4 +478,231 @@ fn writes_to_a_truncated_file_go_by_its_size() {
 #[test]
 fn copies_of_a_truncated_file_go_by_its_size() {
     compare(false, |call| matches!(call, Call::Copy));
+}
+
+/// A file of the host as it was when the snapshot was taken.
+struct Kept {
+    /// How it came to be, for a failure.
+    what: String,
+    /// Its inode in the snapshot.
+    frozen: Ino,
+    size: u64,
+    bytes: Vec<u8>,
+}
+
+/// Files of every length, truncated every way, and one with a hole between
+/// two writes, in a snapshot of the whole file system.
+fn snapshot_of_truncated_files() -> (Mount, Vec<Kept>, tempfile::TempDir) {
+    let mut mount = Mount::new();
+    let mut files: Vec<(String, Kept)> = Vec::new();
+    let mut keep = |mount: &Mount, mut pair: Pair<'_>, what: String| {
+        pair.close();
+        let kept = Kept {
+            what,
+            frozen: 0,
+            size: pair.local_len(),
+            bytes: pair.local_bytes(),
+        };
+        files.push((format!("f{}", mount.files.get()), kept));
+    };
+    for len in LENS {
+        let chunks = len.div_ceil(CS);
+        for by in [By::Fd, By::Path, By::Row] {
+            for sizes in truncations(chunks) {
+                let mut pair = Pair::new(&mount, len);
+                for size in &sizes {
+                    pair.run(Call::Truncate(by, *size));
+                }
+                keep(&mount, pair, format!("{len} bytes, {by:?} to {sizes:?}"));
+            }
+        }
+        let mut pair = Pair::new(&mount, len);
+        pair.write((chunks + 2) * CS + 9, 100);
+        keep(&mount, pair, format!("{len} bytes, a write past the end"));
+    }
+    let (manager, nodes) =
+        crate::snapshot::test_manager(mount.meta.clone(), mount.view.store.clone(), CS as u32);
+    let rows = mount.meta.take_journal(usize::MAX).unwrap();
+    let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
+    mount.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(manager.create("/", "snap"))
+        .unwrap();
+    mount.view.snapshots = Arc::new(manager);
+    let mut dir = ROOT_INO;
+    for name in [".constellation", "snapshot", "snap"] {
+        dir = mount.view.lookup_synthetic(dir, name).unwrap().unwrap().0;
+    }
+    let kept = files
+        .into_iter()
+        .map(|(name, mut kept)| {
+            let (ino, attr) = mount.view.lookup_synthetic(dir, &name).unwrap().unwrap();
+            assert_eq!(attr.size, kept.size, "{}", kept.what);
+            kept.frozen = ino;
+            kept
+        })
+        .collect();
+    (mount, kept, nodes)
+}
+
+fn no_file_differs(files: &[Kept], differs: impl Fn(&Kept) -> Option<String>) {
+    let failed: Vec<String> = files
+        .iter()
+        .filter_map(|file| differs(file).map(|how| format!("{}: {how}", file.what)))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} files:\n{}",
+        failed.len(),
+        files.len(),
+        failed.join("\n")
+    );
+}
+
+/// A snapshot has the size and the bytes the file had, holes included.
+#[test]
+fn a_snapshot_of_a_truncated_file_reads_like_the_file() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    no_file_differs(&files, |file| {
+        let mut got = Vec::new();
+        let error = loop {
+            let at = got.len() as u64;
+            match mount.view.read_frozen(file.frozen, None, at, 3 * CS / 2) {
+                Ok(part) if part.is_empty() => break None,
+                Ok(part) => got.extend_from_slice(&part.contiguous().unwrap()),
+                Err(code) => break Some(code),
+            }
+        };
+        let (n, of) = (got.len(), file.bytes.len());
+        (got != file.bytes).then(|| format!("{n} of {of} bytes, then {error:?}"))
+    });
+}
+
+impl Mount {
+    /// `f1`, `f2`, ... are the live files of a [`Kept`] list, in its order.
+    fn live(&self, i: usize) -> Ino {
+        let name = format!("f{}", i + 1);
+        self.meta.lookup(ROOT_INO, &name).unwrap().unwrap().ino
+    }
+
+    /// What `copy_file_range` makes of the whole of `ino`.
+    fn copy_of(&self, ino: Ino, len: u64) -> Vec<u8> {
+        let pair = Pair {
+            mount: self,
+            ino,
+            fh: None,
+            local: tempfile::tempfile().unwrap(),
+        };
+        let cx = pair.cx(OpKind::Open);
+        let read = OpenFlags::READ;
+        let from = Blocking::run(|r| self.view.open(&cx, ino, read, OpenOwner::NONE, r));
+        let from = from.unwrap().fh;
+        let (dst, to) = pair.create();
+        let mut done = 0;
+        loop {
+            let cx = pair.cx(OpKind::CopyFileRange);
+            let n = Blocking::run(|r| {
+                let none = CopyFlags::empty();
+                self.view
+                    .copy_file_range(&cx, ino, from, done, dst, to, done, len + CS, none, r)
+            })
+            .unwrap();
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        let bytes = pair.bytes_of(dst, to);
+        pair.close_of(dst, to);
+        bytes
+    }
+}
+
+/// Whatever became of the file since: longer, shorter, written over, gone.
+/// The snapshot answers from its own manifest, never from the live file.
+#[test]
+fn a_file_changed_after_its_snapshot_is_the_old_one_there() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    for (i, file) in files.iter().enumerate() {
+        let live = mount.live(i);
+        let row = |size| {
+            let set = mount
+                .meta
+                .setattr(live, None, None, None, Some(size), None, None);
+            set.unwrap();
+        };
+        match i % 4 {
+            0 => row(file.size + 5 * CS),
+            1 => row(1),
+            2 => {
+                let mut pair = Pair {
+                    mount: &mount,
+                    ino: live,
+                    fh: None,
+                    local: tempfile::tempfile().unwrap(),
+                };
+                pair.run(Call::Truncate(By::Fd, 0));
+                pair.write(3 * CS, 2 * CS);
+                pair.close();
+            }
+            _ => {
+                let cx = OpCtx::new(OpKind::Unlink, &mount.caller);
+                let name = format!("f{}", i + 1);
+                Blocking::run(|r| mount.view.unlink(&cx, ROOT_INO, Name::new(&name), r)).unwrap();
+            }
+        }
+    }
+    no_file_differs(&files, |file| {
+        let cx = OpCtx::new(OpKind::Getattr, &mount.caller);
+        let attr = Blocking::run(|r| mount.view.getattr(&cx, file.frozen, None, r)).unwrap();
+        if (attr.size, attr.blocks) != (file.size, file.size.div_ceil(512)) {
+            return Some(format!("{attr:?}"));
+        }
+        let read = |at, len| mount.view.read_frozen(file.frozen, None, at, len).unwrap();
+        let all = read(0, 100 * CS);
+        if !read(file.size, CS).is_empty() || all.contiguous().unwrap() != file.bytes {
+            return Some("a read".to_owned());
+        }
+        (mount.copy_of(file.frozen, file.size) != file.bytes).then(|| "a copy".to_owned())
+    });
+}
+
+/// Zeros are for what the manifest names no chunk for. A chunk it names and
+/// the store does not have is an error, next to a hole as anywhere.
+#[test]
+fn a_lost_chunk_of_a_snapshot_is_an_error_and_a_hole_is_zeros() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    let gap = files
+        .iter()
+        .find(|f| f.what.contains("past the end"))
+        .unwrap();
+    let (_, chunks, _) = mount.view.frozen_file(gap.frozen).unwrap();
+    let last = gap.size / CS;
+    assert_eq!(chunks.keys().copied().collect::<Vec<_>>(), [0, 1, last]);
+    let read = |at: u64, len: u64| {
+        mount
+            .view
+            .read_frozen(gap.frozen, None, at, len)
+            .map(|d| d.contiguous().unwrap().into_owned())
+    };
+    assert_eq!(read(0, gap.size).unwrap(), gap.bytes);
+    // Its first and last chunks are gone from the cache, and the store never
+    // had them.
+    for index in [0, last] {
+        let hash = chunks[&index];
+        mount.view.cache.set_state(&hash, ChunkState::Clean);
+        mount.view.cache.remove(&hash).unwrap();
+    }
+    assert_eq!(read(0, CS), Err(Code::Io), "a lost chunk");
+    assert_eq!(read(CS / 2, 10), Err(Code::Io), "a part of it");
+    assert_eq!(read(last * CS, 1), Err(Code::Io), "zeros in a lost chunk");
+    assert_eq!(read(2 * CS, 2 * CS + 1), Err(Code::Io), "a hole, then it");
+    assert_eq!(read(2 * CS, CS).unwrap(), vec![0; CS as usize], "a hole");
+    assert_eq!(
+        read(CS, CS).unwrap(),
+        gap.bytes[CS as usize..2 * CS as usize]
+    );
 }
