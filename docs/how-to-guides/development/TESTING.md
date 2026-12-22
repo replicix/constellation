@@ -6779,3 +6779,17 @@ echo bind only what it bound before DF4. The ADR-55 controls
 `the_own_stream_observer_oracle_fails_the_control_seeds`) set it: DF4's echo
 masks the fault they inject, and the control arm exists to prove the oracle
 still detects that fault.
+
+### Own-stream ops beside appends that cannot ship (ADR-55 amendment)
+
+- `far-root-own-appends`: the root loses S3 alone, goes on appending its peers'
+  rows and serving its own clients in `d1`, and is deposed; nodes 2 and 3 cannot
+  reach each other around the takeover, so the new root has the old root's own
+  stream before a peer's rows. An own-stream op answered on an unshipped append
+  fails as a causal cut.
+- `far-root-own-appends-dark`: S3 is gone for every node for longer than an op's
+  deadline, so a waiting op ends at its deadline.
+
+Unit tests: `an_own_stream_op_waits_for_an_unshipped_append_it_depends_on`,
+`a_deposition_takes_back_no_answered_op_of_the_own_stream` (core),
+`the_fast_path_leaves_an_op_on_an_unshipped_append_to_the_core` (engine).

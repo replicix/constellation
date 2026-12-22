@@ -5231,6 +5231,44 @@ invariant moves: no grant leaves the root's own ops on the archive wait (the
 allows the local answer exactly while `singleton_now()` holds, which is the
 condition of the release).
 
+**Amended (2026-12-22, an own-stream op waits for the appends it rests on)**:
+an op of the root's own stream is executed and answered only once every row of
+another node's stream that its session names has left this node's journal for
+the log, or is committed on a group (`Core::unshipped_append_cap`: the cap
+fix 1810 gave a holder without a tenure,
+[ADR-39](#adr-39-a-delegates-group-acknowledgement-waits-for-the-rows-dependencies-on-its-other-generations)).
+Before, a root with its tenure counted a peer's row as reached as soon as it
+had appended it. A deposition takes the append back but keeps the own stream's
+answered row, so the new root met an answered row without its cause: it refused
+the stream until the peer's row arrived, and if the peer's stream ended without
+that row, the answered op was lost.
+
+- *Where*: the core (`Core::stream_deps_reached`) and the fast path, which
+  leaves such an op to the core (`Meta::appends_shipped`).
+- *What gets slower, and when*: the root's own ops in its own sticky subtree,
+  while a peer writes in **another** subtree. A session names every row its
+  node applied, read or not, so the op waits for the peer's latest append to
+  reach S3 even when the two are unrelated. In the simulation (S3 5 to 40 ms)
+  30 % of the own ops waited; p90 went from 0 to 24 ms and p99 from 0 to 55 ms.
+  Nothing changes when no peer writes, or when the peer writes in the root's
+  own subtree (its forwards are rows of the same stream).
+- *When S3 is unreachable* and a peer has written since the last ship, own ops
+  wait until S3 is back, a new root takes over, or their deadline passes;
+  before, they were answered at once.
+- *Seen in* `status.delegation.deps_waits`.
+- *Already answered ops*: the rule holds from the first op a node runs with it.
+  A row answered earlier on an unshipped append keeps the old exposure until
+  that append ships.
+- *Rejected*: ending the peer's stream by a forced abandon (it cannot be made
+  safe). *Not now*: waiting only for rows the op touched or its node read. A
+  local read leaves no trace today, so "read" cannot be told from "applied".
+- *Known limit, harmless with this rule*: a deposed root asked to seal a
+  peer's stream answers "nothing held" while the append is still in its journal,
+  because the seal reads the copies and the strand has not run
+  (`Core::on_deleg_seal`). The peer was never told the row is committed (that
+  takes the log or a group), so it still has the row and streams it again, and
+  no answered own-stream op rests on the row any more.
+
 **May revert**: yes, by `CONSTELLATION_DELEGATION_ROOT_STICKY=off`.
 
 See: `crates/authority/src/core/delegate.rs` (`delegate_dir_from`,

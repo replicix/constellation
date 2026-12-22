@@ -829,7 +829,9 @@ and node, and evaluates it every tenth of the window:
   `/`. The root is then the holder of its own stream: its ops in the subtree
   are answered `Final` at local speed after one archive wait for the grant
   record (the first op parks for it; `status.ack.classes.final` counts the
-  rest), and its messages to itself are delivered in the same step. Ops in `/`
+  rest), except that an op waits until the rows of other nodes' streams this node
+  has appended have shipped (a peer writing in another subtree makes the root's
+  own ops wait for S3 now and then), and its messages to itself are delivered in the same step. Ops in `/`
   and in other nodes' subtrees still wait for the archive. The root releases
   its own grant only as the holder: after the long dwell below the floor, as soon
   as it is a singleton again, at an
@@ -1638,7 +1640,8 @@ subtree_ops)`. Counters include `executed`, `fast_path_executed`, `lapsed`,
 a live delegation owned their keys), `fast_path_fenced` (ops the delegate's
 fast path sent through the core because its generation ended at this
 node's takeover gate while the op waited for the store's writer lock),
-`forwarded_to_delegate`, `deps_waits`,
+`forwarded_to_delegate`, `deps_waits` (ops held for a row they depend on; at a root,
+also its own-stream ops while a peer's appended row has not shipped, ADR-55),
 `streamed_txs`, `appended_txs`, `append_skipped` (records of an appended
 row the root's tolerant apply could not apply: the row is journaled as
 streamed all the same, and the count must stay 0), `cross_subtree`, `recalls_sent`,
