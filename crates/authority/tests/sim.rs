@@ -25144,11 +25144,17 @@ fn c2_a_settled_eio_never_lands_late() {
 /// `a_settle_from_the_start_is_held_for_a_generations_outwait`, not a seed.)
 /// (ADR-88's stamps before the first forward moved 1419 off the path: no settle
 /// was held; 618 of 0 to 5,999 holds one.)
+/// (4275 and 618, as all six of 0 to 5,999 that reached the hold, had a
+/// delegate that was up but never sent the rows a new root recalled it for. It
+/// streams them now, so the root waits for none of these; a delegate that is
+/// cut off from the new root is still outwaited, and the partition of nodes 2
+/// and 3 makes it so: 15 and 207 of 0 to 299, with 39, 80 and 293.)
 #[test]
 fn a_settle_waiting_for_a_generations_outwait_is_held_and_never_lands_late() {
-    for seed in [4275, 618] {
-        let r = run_seed(seed, strict(long_delegated_config(), "settle"))
-            .unwrap_or_else(|e| panic!("long-delegated+settle seed {seed}: {e}"));
+    for seed in [15, 207] {
+        let label = "long-delegated+settle+part3-2_1000_16000";
+        let r = run_seed(seed, label_config(label))
+            .unwrap_or_else(|e| panic!("{label} seed {seed}: {e}"));
         assert!(
             r.stats
                 .values()
@@ -25192,8 +25198,10 @@ fn long_delegated_settle_is_not_bounced_to_a_silent_inherited_delegate() {
     // round at once (`Core::ship_wanted_now`, vfix), which moved 181 off the
     // path; 126 takes its place, from the finder over seeds 0..999. Plan 46
     // M1.4 R4 moved 126 off it in turn: of seeds 0..999 the finder gives 757,
-    // 863 and 925, and 863 takes its place.)
-    for seed in [863, 1279, 1618] {
+    // 863 and 925, and 863 takes its place. A delegate without state that is
+    // recalled streams its rows and so is heard, which moved 863 off it: of
+    // seeds 0..999 the finder gives 757, 912 and 925, and 757 takes its place.)
+    for seed in [757, 1279, 1618] {
         let r = run_seed(seed, strict(long_delegated_config(), "unsettled"))
             .unwrap_or_else(|e| panic!("long-delegated+unsettled seed {seed}: {e}"));
         assert!(
@@ -29237,8 +29245,11 @@ fn avail2_a_commit_wait_holds_the_settle() {
 #[test]
 fn avail2_a_releasing_root_holds_the_settle() {
     // (The ADR-90 bound moved seed 38's schedule: of seeds 0..399 the finder (no late
-    // landing, a releasing `Held`) gives 48, 71, 109 and more; 71 takes its place.)
-    let (label, seed) = ("sticky-s4-idle+unsettled+part2-1_4000_12000", 71);
+    // landing, a releasing `Held`) gives 48, 71, 109 and more; 71 takes its place.
+    // A new root that is not told of a released stream's locks grants none there for
+    // one lock TTL, which moved 71 off the path: 37, 62, 93, 151 and seven more of
+    // seeds 0..399 reach it, and 151 takes its place.)
+    let (label, seed) = ("sticky-s4-idle+unsettled+part2-1_4000_12000", 151);
     let config = SimConfig {
         lease_reads: SLOW_LEASE_READS,
         ..label_config(label)
@@ -29262,12 +29273,15 @@ fn avail2_a_releasing_root_holds_the_settle() {
 /// `sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000` (the same shape: a
 /// releasing `Held` heard in `Forwarded`, the settle then on the lease
 /// path). Non-vacuous: releasing `Held`s were heard.
+/// (A new root that is not told of a released stream's locks grants none there
+/// for one lock TTL, which moved 743 of the second label off the path: 175 of 0
+/// to 999, one of 15, takes its place.)
 #[test]
 fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
     let (mut failed, mut held) = (Vec::new(), 0);
     for (label, seed) in [
         ("sticky-s4-idle+unsettled+part2-1_4000_12000", 1606),
-        ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 743),
+        ("sticky-s4-idle+unsettled+s3ack+part2-1_4000_12000", 175),
     ] {
         let config = SimConfig {
             lease_reads: SLOW_LEASE_READS,
