@@ -287,6 +287,7 @@ where
 {
     if !force && target != self_id {
         gone.await.map_err(LeaveError::Other)?;
+        refuse_unhearable(store.clone(), target).await?;
     }
     // A member of a frozen epoch the target carries: no node can take over
     // while the epoch is open, so no root can retire the target (ADR-22,
@@ -305,6 +306,22 @@ where
         return Err(fence_awaited(store, epochs, target, force).await?);
     }
     Ok(())
+}
+
+/// Without `--force`: this node takes `target` for gone because it hears
+/// nothing from it. That says nothing of a node that publishes no P2P address.
+pub async fn refuse_unhearable(store: Arc<dyn ObjectStore>, target: u64) -> Result<(), LeaveError> {
+    let record = constellation_store_s3::get_node(store, target)
+        .await
+        .map_err(|e| LeaveError::Other(format!("reading node {target}'s record: {e}")))?;
+    match record {
+        Some(r) if !r.retired && r.p2p_addr.is_none() => Err(LeaveError::Other(format!(
+            "node {target} has no P2P address, so no node can tell whether it is alive: run \
+             `leave` on that node, which makes sure that nothing only it has is lost (or pass \
+             --force to give that up)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// What the operator who retired `target` from here is told: what nobody but
@@ -472,17 +489,59 @@ pub struct LeaveGate {
     moved: Condvar,
     /// Whether the node was retired is not known: S3 did not answer.
     unknown: AtomicBool,
+    /// The local store could not say, at a leave's end, whether the node left.
+    unreadable: AtomicBool,
+    /// A leave of this node runs, from before it gives a grant back until it
+    /// is over ([`Leaving`]).
+    busy: AtomicBool,
 }
+
+/// The one leave of this node that runs. Only its owner shuts the gate
+/// ([`Shut::new`]), so only it retires the node or takes the leave back: a
+/// second one that failed would give the grants back under the first. Dropped
+/// (the leave is over, failed, or its task is gone), the next may start.
+#[derive(Debug)]
+pub struct Leaving(Arc<crate::lease::LeaseView>);
+
+impl Leaving {
+    /// `Err`: what the leave there is does (or what it left behind).
+    pub fn begin(view: &Arc<crate::lease::LeaseView>) -> Result<Self, &'static str> {
+        let gate = &view.leave_gate;
+        if gate.busy.swap(true, Ordering::SeqCst) {
+            return Err(gate.state().unwrap_or(UNDER_WAY));
+        }
+        let leaving = Self(view.clone());
+        gate.shut_state().map_or(Ok(leaving), Err)
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.leave_gate.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+const UNDER_WAY: &str = "leave: under way";
 
 impl LeaveGate {
     /// What `status` says about a leave that is under way.
     pub fn state(&self) -> Option<&'static str> {
+        let busy = self.busy.load(Ordering::SeqCst);
+        self.shut_state().or(busy.then_some(UNDER_WAY))
+    }
+
+    fn shut_state(&self) -> Option<&'static str> {
         if !self.is_shut() {
             None
+        } else if self.unreadable.load(Ordering::SeqCst) {
+            Some(
+                "leave: the local store could not be read at its end, so writes are refused: \
+                 restart this node, which finds out whether it has left",
+            )
         } else if self.unknown.load(Ordering::SeqCst) {
             Some("leave: outcome unknown, waiting for S3")
         } else {
-            Some("leave: under way")
+            Some(UNDER_WAY)
         }
     }
 
@@ -548,18 +607,17 @@ impl Drop for Entered<'_> {
 /// The gate shut by a leave. Dropped, it opens again only if the store says
 /// that the node has not left and that no retirement of it is unsettled.
 pub struct Shut {
-    view: Arc<crate::lease::LeaseView>,
+    leaving: Arc<Leaving>,
     meta: Arc<Meta>,
 }
 
 impl Shut {
-    /// `None`: another leave has it shut.
-    pub fn new(view: Arc<crate::lease::LeaseView>, meta: Arc<Meta>) -> Option<Self> {
-        let left = view.leave_gate.lock();
-        let was_shut = view.leave_gate.shut.swap(true, Ordering::SeqCst);
+    pub fn new(leaving: Arc<Leaving>, meta: Arc<Meta>) -> Self {
+        let gate = &leaving.0.leave_gate;
+        let left = gate.lock();
+        gate.shut.store(true, Ordering::SeqCst);
         drop(left);
-        // (Lazily: one that is made and dropped would open the other's gate.)
-        (!was_shut).then(|| Self { view, meta })
+        Self { leaving, meta }
     }
 
     /// The retirement's outcome is unknown: whoever has waited long enough
@@ -567,15 +625,24 @@ impl Shut {
     pub fn outcome_unknown(&self) {
         // (Wakes nobody: a waiter looks when its patience ends, and every
         // 100 ms after that.)
-        self.view.leave_gate.unknown.store(true, Ordering::SeqCst);
+        let gate = &self.leaving.0.leave_gate;
+        gate.unknown.store(true, Ordering::SeqCst);
     }
 }
 
 impl Drop for Shut {
     fn drop(&mut self) {
-        let gate = &self.view.leave_gate;
-        let member = matches!(self.meta.kv_get("left"), Ok(v) if v.as_deref() != Some("1"))
-            && matches!(self.meta.kv_get(UNSETTLED), Ok(None));
+        let gate = &self.leaving.0.leave_gate;
+        let read = (self.meta.kv_get("left"), self.meta.kv_get(UNSETTLED));
+        let member = matches!(&read, (Ok(v), Ok(None)) if v.as_deref() != Some("1"));
+        if let (Err(error), _) | (_, Err(error)) = &read {
+            // (Refused, not guessed; a start reads the same two marks again.)
+            tracing::error!(
+                %error,
+                "cannot read whether this node has left: its writes are refused; restart it"
+            );
+            gate.unreadable.store(true, Ordering::SeqCst);
+        }
         let mut left = gate.lock();
         *left = !member;
         if member {
@@ -649,7 +716,7 @@ pub fn refuse_lost_chunks(
 pub async fn settle_shut<D, F>(
     first: tokio::sync::oneshot::Receiver<Result<(), String>>,
     shut: &std::sync::OnceLock<Shut>,
-    (view, meta): (Arc<crate::lease::LeaseView>, Arc<Meta>),
+    (leaving, meta): (Arc<Leaving>, Arc<Meta>),
     bound: Duration,
     drain: D,
 ) -> Result<(), String>
@@ -662,11 +729,8 @@ where
         Ok(Err(e)) => return Err(format!("is S3 reachable? {e}")),
         Err(_) => return Err("the flush was dropped; run the leave again".into()),
     }
-    let Some(gate) = Shut::new(view.clone(), meta.clone()) else {
-        return Err("another leave of this node is under way".into());
-    };
-    let _ = shut.set(gate);
-    settle(bound, drain, || Owed::read(&meta, &view)).await
+    let _ = shut.set(Shut::new(leaving.clone(), meta.clone()));
+    settle(bound, drain, || Owed::read(&meta, &leaving.0)).await
 }
 
 /// The note of [`finish_leave`].
@@ -801,6 +865,102 @@ mod tests {
             .expect("still waiting at the gate")
     }
 
+    fn leaving(view: &Arc<crate::lease::LeaseView>) -> Arc<Leaving> {
+        Arc::new(Leaving::begin(view).expect("another leave runs"))
+    }
+
+    /// A leave is refused from the moment another starts, also while that one
+    /// flushes with the gate open: the second one's failure would take the
+    /// first back (grants given out again) while it still retires the node.
+    /// However the first ends (its flush fails, its task is cut off, it is
+    /// dropped unstarted), the next can start.
+    #[tokio::test]
+    async fn one_leave_at_a_time_and_every_end_lets_the_next_start() {
+        let view = Arc::new(crate::lease::LeaseView::default());
+        let (meta, bound) = (open_meta(), Duration::from_secs(20));
+        let under_way = Some("leave: under way");
+        for end in ["failed", "cut off", "unstarted"] {
+            let first = leaving(&view);
+            assert!(!view.leave_gate.is_shut() && passes(&view), "{end}");
+            assert_eq!(view.leave_gate.state(), under_way, "{end}");
+            assert_eq!(Leaving::begin(&view).unwrap_err(), "leave: under way");
+            // (The refused one took nothing away from the first.)
+            assert_eq!(Leaving::begin(&view).unwrap_err(), "leave: under way");
+            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+            let shut = std::sync::OnceLock::new();
+            let own = (first.clone(), meta.clone());
+            let tail = settle_shut(rx, &shut, own, bound, || async { Ok(()) });
+            match end {
+                "failed" => {
+                    tx.send(Err("s3 down".into())).unwrap();
+                    tail.await.unwrap_err();
+                }
+                "cut off" => {
+                    let cut = tokio::time::timeout(Duration::from_millis(50), tail).await;
+                    assert!(cut.is_err(), "ended without its flush");
+                }
+                _ => drop(tail),
+            }
+            assert!(Leaving::begin(&view).is_err(), "{end}: free too early");
+            drop(first);
+            assert_eq!(view.leave_gate.state(), None, "{end}");
+        }
+        // With the gate shut too, and after a leave that took place no more.
+        let shut = Shut::new(leaving(&view), meta.clone());
+        assert!(Leaving::begin(&view).is_err());
+        meta.kv_set("left", "1").unwrap();
+        drop(shut);
+        assert!(Leaving::begin(&view).is_err(), "left, and leaves again");
+    }
+
+    /// The local store cannot say at a leave's end whether the node has left:
+    /// nothing is written, no leave starts, and `status` says that a restart
+    /// finds out.
+    #[tokio::test]
+    async fn a_leave_whose_end_cannot_be_read_says_that_a_restart_helps() {
+        for skip in [0, 1] {
+            let view = Arc::new(crate::lease::LeaseView::default());
+            let shut = Shut::new(leaving(&view), open_meta());
+            constellation_meta::fail_reads_on_this_thread_for_tests("kv_get", skip, 1);
+            drop(shut);
+            let state = view.leave_gate.state().expect("opened unread");
+            assert!(state.contains("restart this node"), "{state}");
+            assert_eq!(Leaving::begin(&view).err(), Some(state));
+            assert!(!passes(&view));
+        }
+    }
+
+    /// Only this node's silence says that another is gone, and a node without
+    /// a P2P address is always silent.
+    #[tokio::test]
+    async fn a_node_no_peer_can_hear_is_not_retired_without_force() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let id = claim_node_id(store.clone()).await.unwrap();
+        let e = refuse_unhearable(store.clone(), id).await.unwrap_err();
+        assert!(e.to_string().contains("no P2P address"), "{e}");
+        let addr = serde_json::json!({"id": "x"});
+        constellation_store_s3::publish_p2p(store.clone(), id, "00", addr, "v")
+            .await
+            .unwrap();
+        refuse_unhearable(store.clone(), id).await.unwrap();
+        // One that is retired already, or was never there, is no question.
+        let epochs = EpochManager::new(id + 7, open_meta(), Peers::disabled());
+        let nodes = |target| (id + 7, target);
+        let other = claim_node_id(store.clone()).await.unwrap();
+        constellation_store_s3::leave_node(store.clone(), other)
+            .await
+            .unwrap();
+        refuse_unhearable(store.clone(), other).await.unwrap();
+        refuse_unhearable(store.clone(), other + 1).await.unwrap();
+        // It is asked before anything is fenced, and `--force` does not ask.
+        let mute = claim_node_id(store.clone()).await.unwrap();
+        for (force, refused) in [(false, true), (true, false)] {
+            let gone = async { Ok(()) };
+            let r = before_the_root(store.clone(), &epochs, nodes(mute), force, gone).await;
+            assert_eq!(r.is_err(), refused, "force {force}: {r:?}");
+        }
+    }
+
     fn open_meta() -> Arc<Meta> {
         Arc::new(Meta::open_in_memory().unwrap())
     }
@@ -842,11 +1002,7 @@ mod tests {
             let id = claim_node_id(store.clone()).await.unwrap();
             let meta = open_meta();
             let view = Arc::new(crate::lease::LeaseView::default());
-            let shut = Shut::new(view.clone(), meta.clone()).unwrap();
-            assert!(
-                Shut::new(view.clone(), meta.clone()).is_none(),
-                "a second leave"
-            );
+            let shut = Shut::new(leaving(&view), meta.clone());
             assert_eq!(view.leave_gate.state(), Some("leave: under way"));
 
             dark.set_fail_puts(true);
@@ -863,6 +1019,8 @@ mod tests {
             drop(shut);
             assert_eq!(view.leave_gate.state(), state, "opened without knowing");
             assert!(view.admit().is_none());
+            // (Its leave is gone, and no other may start meanwhile.)
+            assert_eq!(Leaving::begin(&view).err(), state);
 
             dark.set_get_failure(PutFailure::None);
             dark.set_fail_puts(false);
@@ -872,7 +1030,7 @@ mod tests {
                     .unwrap();
             }
             let shut = Shut {
-                view: view.clone(),
+                leaving: Arc::new(Leaving(view.clone())),
                 meta: meta.clone(),
             };
             let shut = std::sync::OnceLock::from(shut);
@@ -1238,9 +1396,14 @@ mod tests {
             .await
             .unwrap();
         let alive = async { Err("node 2 is alive".into()) };
-        before_the_root(store, &epochs, (1, 2), false, alive)
+        before_the_root(store.clone(), &epochs, (1, 2), false, alive)
             .await
             .unwrap_err();
+        // This node's own id is no question for its peers.
+        let alive = async { Err("node 1 is alive".into()) };
+        before_the_root(store, &epochs, (1, 1), false, alive)
+            .await
+            .unwrap();
     }
 
     /// Plan 30 §M10: an admin leave fences the retired node's lease — the
@@ -1587,7 +1750,7 @@ mod tests {
         let shut = std::sync::OnceLock::new();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(Err("s3 down".to_string())).unwrap();
-        let both = || (view.clone(), meta.clone());
+        let both = || (leaving(&view), meta.clone());
         let e = settle_shut(rx, &shut, both(), bound, || async { Ok(()) })
             .await
             .unwrap_err();
@@ -1623,7 +1786,7 @@ mod tests {
         let meta = open_meta();
         let patience = Duration::from_secs(30);
         for left in [false, true] {
-            let shut = Shut::new(view.clone(), meta.clone()).unwrap();
+            let shut = Shut::new(leaving(&view), meta.clone());
             assert_eq!(view.leave_gate.state(), Some("leave: under way"));
             shut.outcome_unknown();
             let started = std::time::Instant::now();
@@ -1647,7 +1810,7 @@ mod tests {
     #[test]
     fn a_write_out_of_patience_is_refused_only_when_the_outcome_is_unknown() {
         let view = Arc::new(crate::lease::LeaseView::default());
-        let shut = Shut::new(view.clone(), open_meta()).unwrap();
+        let shut = Shut::new(leaving(&view), open_meta());
         std::thread::scope(|scope| {
             let waits = scope.spawn(|| view.leave_gate.enter(Duration::ZERO).is_some());
             std::thread::sleep(Duration::from_millis(400));

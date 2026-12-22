@@ -760,7 +760,11 @@ enum ControlReply {
     LeaveFlush(oneshot::Sender<std::result::Result<(), String>>),
     /// A leave's first half: its grants released and ended. On success the
     /// flush follows ([`ControlReply::LeaveFlush`]).
-    LeaveGrants(oneshot::Sender<std::result::Result<String, String>>),
+    /// (With the token of the leave, freed when the answer is dropped.)
+    LeaveGrants(
+        oneshot::Sender<std::result::Result<String, String>>,
+        crate::leave::Leaving,
+    ),
     /// `repair drop-held`: what the core's drop did, in words.
     DropHeld(oneshot::Sender<std::result::Result<constellation_meta::DroppedHeld, String>>),
     /// Plan 30 §M8.
@@ -4859,10 +4863,14 @@ impl Driver {
                 ControlReply::DropHeld(reply),
             ),
             SyncRequest::Leave { force, reply } => {
-                if let Some(state) = self.deps.view.leave_gate.state() {
-                    let _ = reply.send(Err(state.into()));
-                    return None;
-                }
+                // One leave at a time, from here to its end.
+                let leaving = match crate::leave::Leaving::begin(&self.deps.view) {
+                    Ok(leaving) => leaving,
+                    Err(state) => {
+                        let _ = reply.send(Err(state.into()));
+                        return None;
+                    }
+                };
                 if let Err(e) = crate::leave::refuse_open_epoch(&self.deps.epochs) {
                     let _ = reply.send(Err(e.to_string()));
                     return None;
@@ -4908,7 +4916,7 @@ impl Driver {
                             // and the registry's retirement.
                             let _ = tx.send(Internal::Control {
                                 req: Control::ReleaseGrants,
-                                reply: ControlReply::LeaveGrants(reply),
+                                reply: ControlReply::LeaveGrants(reply, leaving),
                             });
                         }
                         Err(e) => {
@@ -7513,15 +7521,15 @@ impl Driver {
                     let _ = tx.send(Err(e));
                 }
             },
-            ControlReply::LeaveGrants(tx) => match result {
+            ControlReply::LeaveGrants(tx, leaving) => match result {
                 Ok(_) => {
+                    let leaving = Arc::new(leaving);
                     let (ftx, first) = oneshot::channel();
                     let _ = self.int_tx.send(Internal::Control {
                         req: Control::Flush,
                         reply: ControlReply::LeaveFlush(ftx),
                     });
                     let store = self.deps.store_inner.clone();
-                    let view = self.deps.view.clone();
                     let uploader = self.uploader();
                     let meta = self.deps.meta.clone();
                     let upload = self.deps.upload.clone();
@@ -7564,7 +7572,7 @@ impl Driver {
                             let result = crate::leave::settle_shut(
                                 first,
                                 &shut,
-                                (view.clone(), gate_meta.clone()),
+                                (leaving.clone(), gate_meta.clone()),
                                 Duration::from_millis(2 * crate::lease::lease_ttl_ms()),
                                 || leave_drain(uploader.clone(), int_tx.clone()),
                             )

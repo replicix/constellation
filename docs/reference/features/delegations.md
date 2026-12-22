@@ -1082,8 +1082,11 @@ every grant it holds
   lost with it, and no other node can say what that is: if it can come back,
   start it and run the leave there. The root refuses without `--force` a node
   that is linked or was heard from within `abandon_heard_window`, and one it
-  can't judge: its own links are younger than that window, or it does not
-  know who its peers are;
+  can't judge: its own links are younger than that window, it does not know
+  who its peers are, or the node publishes no P2P address. That is judged by
+  P2P alone: a node that runs and reaches **only S3** (cut off from its peers)
+  looks dead. Retired, it loses every change it had accepted and not shipped
+  yet, so make sure that it is down;
 - `leave --node-id N` on the root of a node that is gone: a sticky or
   designated grant has no expiry, so a holder the root has not heard from
   within `abandon_heard_window` (the window of `repair abandon` below) is

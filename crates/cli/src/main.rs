@@ -474,7 +474,11 @@ enum Command {
         target: String,
         #[arg(long)]
         state_dir: Option<PathBuf>,
-        /// Admin form: retire a different node id.
+        /// Admin form: retire a different node id. Without `--force` a node
+        /// that is or may be alive is refused, but that is judged by P2P
+        /// alone: a node that runs and reaches only S3 looks dead. Retired,
+        /// it loses every change it had accepted and not shipped to S3 yet.
+        /// Make sure that it is down.
         #[arg(long)]
         node_id: Option<u64>,
         /// Skip courtesy refusals (live designation / live foreign lease)
