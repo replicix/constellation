@@ -447,6 +447,13 @@ kubectl -n constellation-csi exec <node-plugin-pod> -c constellation-csi -- \
 `DATA_LOSS` / `VolumeRemoved` means the volume's directory or record is
 gone (step 9).
 
+A controller-owned engine pod keeps its state in an `emptyDir`. An eviction,
+a `kubectl drain` or a `kubectl delete pod` does not ask the controller: the
+engine gets `SIGTERM` and up to 10 minutes to ship what it holds, and there is
+no `preStop` hook or disruption budget for it. If it cannot ship in that time
+(object store unreachable, a hard eviction with no grace period, a lost node),
+what only it held is lost, and no event says so.
+
 **Common failures:**
 
 | Symptom | Cause |
@@ -458,4 +465,5 @@ gone (step 9).
 | Engine pod waiting, log says the credentials were refused | Wrong key pair or passphrase in the Secret. The pod keeps waiting and never starts on bad credentials |
 | `kubectl drain` waits on engine pods | Expected while their volumes are still mounted: the workload pods go first, then the node plugin removes the idle engine pods (`node.drain.*`) |
 | Node plugin logs `the spent node identity ... is kept` | The retired engine's state dir (under `<hostRoot>/node-identity/`) holds changes that are not in the bucket, or cannot be read. The plugin deletes it only once it reads as holding nothing (looked at again on each idle-GC pass); delete it by hand only if that data may be lost |
+| A controller-owned engine pod stays after a delete, condition `constellation.replicix.com/DeletionBlocked` | Its engine did not leave the pool and does not report that everything is shipped; the event says what it holds. The controller retries with back-off; usually the object store has to be reachable again. To delete it and lose what only it holds: `kubectl -n <namespace> annotate pod <pod> constellation.replicix.com/force-delete=discard-unshipped` |
 | Deleted volumes' space comes back late | The purge worker empties `/.trash` every `purge.interval` after `purge.grace`, within `purge.opsPerSecond` / `bytesPerSecond`, then bucket GC reclaims the chunks |
