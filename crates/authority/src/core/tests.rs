@@ -41299,6 +41299,17 @@ mod locks {
         });
     }
 
+    /// The window of the root's granting renewal answer in `out`, 0 without.
+    fn deleg_renewed_ttl_of(out: &[Action]) -> u64 {
+        sends(out)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                PeerMsg::DelegRenewed { ttl_ms, .. } => Some(*ttl_ms),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     /// The end of `id`'s record in `h`'s table.
     fn record_end(h: &Harness, id: GrantId) -> i64 {
         h.meta
@@ -42968,6 +42979,223 @@ mod locks {
         let back = handback_of(g, f, r.now.0, Some(u64::MAX));
         recalled(&mut r, recall, back);
         assert_eq!(record_end(&r, g), restamp);
+    }
+
+    /// Root `r` of generation 7 over `f`, whose delegate (the harness returned)
+    /// names a backup and goes silent, its client, node 2, inside its lock on
+    /// `f` (the grant returned). The generation is waited out and then
+    /// abandoned, and once the grace of its end is over the lock is granted to
+    /// node 4, until the time returned: for the short rest of the root's
+    /// lease, inside the horizon a renewal of the lock on `g` wrote before the
+    /// end.
+    fn ended_then_granted_to_node_4(r: &mut Harness, f: Ino, g: Ino) -> (Harness, GrantId, Ms) {
+        // The delegate names a backup, then goes silent, its client (node 2)
+        // inside its lock.
+        let (mut d, _, df, req) = carry_delegate(5_000);
+        assert_eq!(df, f);
+        handoff_to(&mut d, req, Vec::new(), Vec::new());
+        delegation_left(&mut d, 20_000);
+        let out = request(&mut d, 2, 7, f, X, false);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        let out = r.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegRenew {
+                req: OpId(1),
+                gen: 7,
+                round: 1,
+                backup: Some(4),
+                stream_head: 0,
+                stream_head_at: 0,
+                first: false,
+                stamp: None,
+            },
+        });
+        assert!(deleg_renewed_ttl_of(&out) > 0, "{out:?}");
+        // Waited out: its backup is asked, and does not answer either.
+        for _ in 0..40 {
+            r.advance(1_000);
+            if let Some(id) = r.core.dl.gens[&7].expiry {
+                r.step(Event::Timer { id });
+            }
+        }
+        assert!(r.core.dl.gens[&7].waiting_for_group);
+        assert!(!r.core.dl.gens[&7].ended);
+        // Another lock is granted and renewed: the horizon is durable a little
+        // past what a grant made now needs.
+        // (The root has renewed its lease all along.)
+        r.hold(1, None);
+        r.set_lease_end(r.now.plus(3_600_000));
+        let out = request(r, 4, 8, g, X, false);
+        let (g4, _) = granted(&lock_replies(&out)[0].2);
+        r.advance(1_100);
+        assert!(matches!(
+            renew_from(r, 4, 9, g, g4, false),
+            LockRenewResult::Ok { .. }
+        ));
+        r.step(Event::Control {
+            op: OpId(911),
+            req: Control::Abandon {
+                target: crate::AbandonTarget::Gen(7),
+                force: true,
+            },
+        });
+        assert!(r.core.dl.gens[&7].ended, "not abandoned");
+        // The grace of the end passes, and the lease ends soon: a short grant,
+        // inside the horizon the renewal wrote before the end.
+        let margin = r.core.lock_margin_ms() as u64;
+        r.advance(r.core.lock_ttl_ms() as u64 + margin + 1);
+        r.hold(1, None);
+        r.set_lease_end(r.now.plus(1_500));
+        let out = request(r, 4, 10, f, X, false);
+        let (_, left) = granted(&lock_replies(&out)[0].2);
+        assert!(horizon_writes(&out).is_empty(), "the grant synced: {out:?}");
+        let node_4_until = r.now.plus(left);
+
+        (d, g2, node_4_until)
+    }
+
+    /// Delegate `d` is back at the time of root `r` and renews generation 7.
+    fn delegate_renews(d: &mut Harness, r: &mut Harness) {
+        assert!(
+            r.core.dl.gens.get(&7).is_some_and(|g| !g.ended),
+            "the root knows of the end: this test shows nothing"
+        );
+        let root = r.core.node_id();
+        d.core.lease.cached_holder = Some(root);
+        d.now = r.now;
+        let mut out = Vec::new();
+        d.core.deleg_renew_now(d.clk(), 7, &mut out);
+        for id in timers(&out, TimerKind::DelegRenew) {
+            out.extend(d.step(Event::Timer { id }));
+        }
+        let renew = sends(&out)
+            .into_iter()
+            .find_map(|(_, m)| matches!(m, PeerMsg::DelegRenew { .. }).then(|| m.clone()))
+            .unwrap_or_else(|| panic!("no renewal: {out:?}"));
+        let out = r.step(Event::Peer {
+            from: 3,
+            msg: renew,
+        });
+        for (_, m) in sends(&out).into_iter().filter(|(to, _)| *to == 3) {
+            d.step(Event::Peer {
+                from: root,
+                msg: m.clone(),
+            });
+        }
+        assert!(
+            d.core.dl.mine[&7].until > d.honour(),
+            "the delegate has no window: {out:?}"
+        );
+    }
+
+    /// A generation is waited out and then abandoned, and once the grace of its
+    /// end is over its file's lock is granted to another node, for the short
+    /// rest of the root's lease: another lock moved the restart horizon past
+    /// that before the end, so nothing syncs the journal between the end and
+    /// the grant. The root loses power,
+    /// and the end with it. It takes its epoch up again and with it the
+    /// generation, renews it, and the old delegate admits the late renewal of
+    /// its own client: two nodes hold the lock.
+    #[test]
+    fn a_generation_ended_before_a_power_loss_does_not_grant_its_locks_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("m.db");
+        // A process of node 1 over the store at `path`, holding epoch 1.
+        let root_at = |now: Ms| {
+            let mut r = Harness::new(1);
+            r.now = now;
+            r.meta = Meta::open(&path).unwrap();
+            r.meta.set_node_prefix(1).unwrap();
+            r.meta.settle_deleg_grant_horizon(r.clk()).unwrap();
+            let mut cfg = r.core.cfg.clone();
+            cfg.delegation = true;
+            cfg.p2p = true;
+            r.core = Core::new(cfg);
+            r.core.start(r.clk(), &r.meta, &mut Vec::new());
+            let links = (2..=4)
+                .map(|node| crate::event::PeerLink {
+                    node,
+                    connected: false,
+                    last_seen: None,
+                    rtt_ms: None,
+                    since: None,
+                })
+                .collect();
+            r.step(Event::Peers {
+                registry_complete: true,
+                links,
+                lapses: 0,
+            });
+            r.core.roster.make_singleton_for_test(1);
+            r.core.roster.set_read_only_for_test((2..=8).collect());
+            r.hold(1, None);
+            r.set_lease_end(r.now.plus(3_600_000));
+            r
+        };
+        let mut r = root_at(Ms(1_000_000));
+        let (_, f) = delegated_file(&r.meta);
+        let g = second_file(&mut r);
+        // (This tenure granted the generation: it knows what was granted
+        // under it.)
+        r.core.lock_on_delegated(7, &r.meta);
+        let mut out = Vec::new();
+        r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+        r.meta.arm_power_loss_for_tests().unwrap();
+        let (mut d, g2, node_4_until) = ended_then_granted_to_node_4(&mut r, f, g);
+
+        // Power loss; back at once.
+        let now = r.now.plus(200);
+        let Harness { meta, .. } = r;
+        meta.drop_losing_unsynced_for_tests();
+        let mut r = root_at(now);
+        let mut out = Vec::new();
+        r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+        assert!(r.now < node_4_until, "node 4's window is over");
+
+        // The delegate is back too and renews.
+        delegate_renews(&mut d, &mut r);
+        let late = renew_from(&mut d, 2, 20, f, g2, true);
+        assert!(
+            !matches!(late, LockRenewResult::Ok { .. }),
+            "node 2 is given its lock back while node 4 holds it: {late:?}"
+        );
+    }
+
+    /// The same at a failover: the row that ended the generation was never
+    /// shipped, so the next root inherits it as live and renews it. Node 4 has
+    /// had the lock since: node 2's critical section does not go on.
+    #[test]
+    fn a_generation_ended_before_a_failover_does_not_grant_its_locks_again() {
+        let mut r = Harness::new(1);
+        r.core.cfg.delegation = true;
+        r.core.cfg.p2p = true;
+        r.hold(1, None);
+        r.set_lease_end(r.now.plus(3_600_000));
+        let (_, f) = delegated_file(&r.meta);
+        let g = second_file(&mut r);
+        r.core.lock_on_delegated(7, &r.meta);
+        let mut out = Vec::new();
+        r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+        let (mut d, g2, _) = ended_then_granted_to_node_4(&mut r, f, g);
+
+        // Node 4 takes over once the lease is over, with the shipped log.
+        let mut n = Harness::new(4);
+        n.meta.set_node_prefix(1).unwrap();
+        n.core.cfg.delegation = true;
+        n.core.cfg.p2p = true;
+        n.now = r.now.plus(20_000);
+        assert_eq!(delegated_file(&n.meta).1, f);
+        n.hold(2, None);
+        n.core.lease.prev_holder = Some(1);
+        n.set_lease_end(n.now.plus(3_600_000));
+        let mut out = Vec::new();
+        n.core.delegation_sync(n.clk(), &n.meta, &mut out);
+        delegate_renews(&mut d, &mut n);
+        let late = renew_from(&mut d, 2, 20, f, g2, true);
+        assert!(
+            !matches!(late, LockRenewResult::Ok { .. }),
+            "node 2 is given its lock back after node 4 had it: {late:?}"
+        );
     }
 
     /// Core test 7: an expired record the sender had not dropped yet moves
