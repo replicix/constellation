@@ -34,7 +34,7 @@ fn log_row(meta: &Meta, rid: Rid) {
     tx.insert(
         &meta.completed,
         rid.to_key(),
-        Meta::encode_completed_row(0, 0),
+        Meta::encode_completed_row(0, 0, &meta.local),
     );
     tx.commit().expect("commit the log's row");
 }

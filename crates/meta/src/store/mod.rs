@@ -1364,7 +1364,9 @@ impl Meta {
     }
 
     pub(crate) fn report_rolled_back(&self) {
-        // Past the delegation-origin keys the pass removed.
+        // Past the delegation-origin keys the pass removed. Takes the writer
+        // lock when a floor is dirty: every caller is past its commit, with
+        // no write transaction of its thread open.
         self.raise_origin_floors();
         // The holds of the copy rows this thread's transaction took out,
         // now that it committed.
@@ -2556,9 +2558,13 @@ impl Meta {
     /// the rest of the system already gives cross-node clocks (e.g.
     /// atime's skew guard) — retention only needs a rough age, not a
     /// linearizable one.
-    pub(crate) fn encode_completed_row(position: u64, recorded_at_ms: i64) -> Vec<u8> {
+    pub(crate) fn encode_completed_row(
+        position: u64,
+        recorded_at_ms: i64,
+        local: &SingleWriterTxKeyspace,
+    ) -> Vec<u8> {
         let mut v = Self::completed_row_base(position, recorded_at_ms);
-        Self::push_tx_first(&mut v, position);
+        Self::push_tx_first(&mut v, position, local);
         v
     }
 
@@ -2571,8 +2577,8 @@ impl Meta {
 
     /// A row of this node's own journal written inside a local-write bracket
     /// ends in the bracket's `journal_tx` key.
-    fn push_tx_first(v: &mut Vec<u8>, position: u64) {
-        if let Some(first) = journal::TxFirstGuard::current() {
+    fn push_tx_first(v: &mut Vec<u8>, position: u64, local: &SingleWriterTxKeyspace) {
+        if let Some(first) = journal::TxFirstGuard::current(local) {
             if position != 0 && first <= position {
                 v.extend_from_slice(&first.to_be_bytes());
             }
@@ -2589,12 +2595,23 @@ impl Meta {
         position: u64,
         recorded_at_ms: i64,
         code: constellation_types::Code,
+        local: &SingleWriterTxKeyspace,
     ) -> Vec<u8> {
         let mut v = Self::completed_row_base(position, recorded_at_ms);
         v.push(inbox::ROW_TAG_REFUSED);
         v.extend_from_slice(&code.to_wire().to_be_bytes());
-        Self::push_tx_first(&mut v, position);
+        Self::push_tx_first(&mut v, position, local);
         v
+    }
+
+    /// A `completed` row of another store, as this one may keep it: without
+    /// the other journal's transaction key.
+    pub(crate) fn strip_tx_first(row: &[u8]) -> &[u8] {
+        match row.len() {
+            24 => &row[..16],
+            27 => &row[..19],
+            _ => row,
+        }
     }
 
     /// The holder's in-memory answer for `rid`, if it executed it as
@@ -3654,12 +3671,12 @@ mod tests {
             tx.insert(
                 &meta.completed,
                 old_rid.to_key(),
-                Meta::encode_completed_row(0, now - retention_ms - 1),
+                Meta::encode_completed_row(0, now - retention_ms - 1, &meta.local),
             );
             tx.insert(
                 &meta.completed,
                 fresh_rid.to_key(),
-                Meta::encode_completed_row(0, now - retention_ms + 1),
+                Meta::encode_completed_row(0, now - retention_ms + 1, &meta.local),
             );
             tx.commit().unwrap();
         }

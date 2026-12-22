@@ -4373,6 +4373,22 @@ fn journal_from(r: &impl Readable, meta: &Meta) -> Result<u64, MetaError> {
     Ok(crate::store::journal::acked_watermark(r, &meta.local)?.saturating_add(1))
 }
 
+/// Whether a journal row of `first..=last` is still here and not in `set`.
+fn rows_stay(
+    tx: &SingleWriterWriteTx,
+    meta: &Meta,
+    first: u64,
+    last: u64,
+    set: &HashSet<u64>,
+) -> Result<bool, MetaError> {
+    for seq in first..=last {
+        if !set.contains(&seq) && tx.get(&meta.journal_ks, seq_key(seq))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Plan 30 §M3b retirement of this node's own work: the journal rows up
 /// to `upto` just shipped (in the segment at `applied_seq`), so every
 /// transaction ending at or before it is durable. Called in the ack's
@@ -4414,7 +4430,12 @@ pub(crate) fn retire_local_tx(
         let first = local::decode_tx_key(&k)?;
         let in_ship = match only {
             Some(Shipped::Run(start)) => first >= start,
-            Some(Shipped::Set(set)) => set.contains(&first),
+            // A ship carries whole transactions. A set that names only some
+            // of one's rows leaves its head for the rows that stay:
+            // `local::completed_tx_head` answers from it.
+            Some(Shipped::Set(set)) => {
+                set.contains(&first) && !rows_stay(tx, meta, first, row.last, set)?
+            }
             None => true,
         };
         if row.last <= upto && in_ship {
@@ -7004,8 +7025,8 @@ impl Meta {
                     continue;
                 }
                 let row = match refused {
-                    Some(code) => Meta::encode_refused_row(0, now_ms, code),
-                    None => Meta::encode_completed_row(0, now_ms),
+                    Some(code) => Meta::encode_refused_row(0, now_ms, code, &self.local),
+                    None => Meta::encode_completed_row(0, now_ms, &self.local),
                 };
                 tx.insert(&self.completed, rid.to_key(), row);
             }

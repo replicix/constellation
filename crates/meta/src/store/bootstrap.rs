@@ -695,7 +695,11 @@ impl Meta {
         // carries it"), as applying the segment would have.
         for guard in side_snap.iter(&side.completed) {
             let (k, v) = guard.into_inner()?;
-            tx.insert(&self.completed, k.to_vec(), v.to_vec());
+            tx.insert(
+                &self.completed,
+                k.to_vec(),
+                Meta::strip_tx_first(&v).to_vec(),
+            );
         }
         // Plan 43 C1-4: what the rebuilt log says of each epoch's tail, and
         // how far it reaches, so that a committed entry the reset keeps is

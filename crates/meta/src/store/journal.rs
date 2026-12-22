@@ -63,28 +63,44 @@ pub(crate) fn peek_next_seq(
 }
 
 thread_local! {
-    static TX_FIRST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// (The store, as the address of its `local` keyspace; the key.)
+    static TX_FIRST: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The `journal_tx` key of the local-write bracket open on this thread
 /// (`Meta::begin_local`), for the `completed` rows written inside it: each
 /// records it, so its transaction's head is a point read
 /// (`store::local::completed_tx_head`). Held by the bracket's `LocalTx`.
-pub(crate) struct TxFirstGuard(Option<u64>);
+pub(crate) struct TxFirstGuard {
+    mine: (usize, u64),
+    before: Option<(usize, u64)>,
+    /// The value is this thread's: the guard stays on it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
 
 impl TxFirstGuard {
-    pub(crate) fn set(first: u64) -> Self {
-        TxFirstGuard(TX_FIRST.with(|c| c.replace(Some(first))))
+    pub(crate) fn set(local: &SingleWriterTxKeyspace, first: u64) -> Self {
+        let mine = (std::ptr::from_ref(local) as usize, first);
+        TxFirstGuard {
+            mine,
+            before: TX_FIRST.with(|c| c.replace(Some(mine))),
+            _thread: std::marker::PhantomData,
+        }
     }
 
-    pub(crate) fn current() -> Option<u64> {
-        TX_FIRST.with(|c| c.get())
+    /// The bracket open on this thread for the store `local` belongs to.
+    pub(crate) fn current(local: &SingleWriterTxKeyspace) -> Option<u64> {
+        TX_FIRST
+            .with(|c| c.get())
+            .filter(|(store, _)| *store == std::ptr::from_ref(local) as usize)
+            .map(|(_, first)| first)
     }
 }
 
 impl Drop for TxFirstGuard {
     fn drop(&mut self) {
-        TX_FIRST.with(|c| c.set(self.0));
+        let was = TX_FIRST.with(|c| c.replace(self.before));
+        debug_assert_eq!(was, Some(self.mine), "brackets close in reverse order");
     }
 }
 
@@ -873,7 +889,7 @@ pub(crate) fn append_tx(
         tx.insert(
             completed,
             rid.to_key(),
-            Meta::encode_completed_row(cseq, now_ms),
+            Meta::encode_completed_row(cseq, now_ms, local),
         );
         PendingCompletion::note_position(rid, cseq);
     }
@@ -909,7 +925,7 @@ pub(crate) fn append_completion_tx(
     tx.insert(
         completed,
         rid.to_key(),
-        Meta::encode_completed_row(cseq, now_ms),
+        Meta::encode_completed_row(cseq, now_ms, local),
     );
     positions.note(rid, cseq);
     if let Some(ack) = PendingInboxAck::take() {

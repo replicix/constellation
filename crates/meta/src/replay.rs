@@ -1246,7 +1246,7 @@ fn apply_one(
             tx.insert(
                 &meta.completed,
                 rid.to_key(),
-                crate::store::Meta::encode_completed_row(0, now_ms),
+                crate::store::Meta::encode_completed_row(0, now_ms, &meta.local),
             );
             Ok(Applied::Done)
         }
@@ -1259,7 +1259,7 @@ fn apply_one(
             tx.insert(
                 &meta.completed,
                 rid.to_key(),
-                crate::store::Meta::encode_refused_row(0, now_ms, *code),
+                crate::store::Meta::encode_refused_row(0, now_ms, *code, &meta.local),
             );
             Ok(Applied::Done)
         }

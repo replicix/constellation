@@ -137,7 +137,11 @@ fn prune_drops_what_the_walk_dropped() {
                 3 => {
                     if let Some(r) = executed.get(rng.below(executed.len().max(1) as u64) as usize)
                     {
-                        set_row(&meta, *r, Some(Meta::encode_completed_row(0, 0)));
+                        set_row(
+                            &meta,
+                            *r,
+                            Some(Meta::encode_completed_row(0, 0, &meta.local)),
+                        );
                     }
                 }
                 4 => {
@@ -150,6 +154,7 @@ fn prune_drops_what_the_walk_dropped() {
                                 1 + rng.below(max_pos),
                                 0,
                                 constellation_types::Code::NotFound,
+                                &meta.local,
                             ))
                         };
                         set_row(&meta, *r, row);
@@ -229,7 +234,11 @@ fn prune_table_of_rows_and_positions() {
     let own_pos = p(own);
     let pinned_pos = p(pinned);
     let later_pos = p(later);
-    set_row(&meta, logged, Some(Meta::encode_completed_row(0, 0)));
+    set_row(
+        &meta,
+        logged,
+        Some(Meta::encode_completed_row(0, 0, &meta.local)),
+    );
     set_row(
         &meta,
         refused,
@@ -237,6 +246,7 @@ fn prune_table_of_rows_and_positions() {
             2,
             0,
             constellation_types::Code::NotFound,
+            &meta.local,
         )),
     );
     set_row(&meta, removed, None);
@@ -376,8 +386,16 @@ fn a_corrupt_row_fails_the_prune_until_it_reads() {
         "still unreadable"
     );
     assert_eq!(held(&meta).len(), 2);
-    set_row(&meta, a, Some(Meta::encode_completed_row(pos_a, 0)));
-    set_row(&meta, b, Some(Meta::encode_completed_row(pos_b, 0)));
+    set_row(
+        &meta,
+        a,
+        Some(Meta::encode_completed_row(pos_a, 0, &meta.local)),
+    );
+    set_row(
+        &meta,
+        b,
+        Some(Meta::encode_completed_row(pos_b, 0, &meta.local)),
+    );
     assert_eq!(checked_prune(&meta, u64::MAX), 2);
 }
 
@@ -413,7 +431,11 @@ fn a_row_that_moved_past_upto_is_noted_again() {
     execute(&meta, &create("mv", 1), Some(r)).expect("execute");
     meta.remember_outcome(r, &[]);
     let p1 = meta.completed_position(r).expect("read").expect("row");
-    set_row(&meta, r, Some(Meta::encode_completed_row(p1 + 10, 0)));
+    set_row(
+        &meta,
+        r,
+        Some(Meta::encode_completed_row(p1 + 10, 0, &meta.local)),
+    );
     assert_eq!(checked_prune(&meta, p1), 0);
     assert_eq!(checked_prune(&meta, p1 + 10), 1);
 }
@@ -425,7 +447,11 @@ fn a_write_after_the_remember_is_noted_by_the_writer() {
     let meta = Meta::open_in_memory().expect("open");
     let r = rid(1, 1);
     execute(&meta, &create("w1", 1), Some(r)).expect("execute");
-    set_row(&meta, r, Some(Meta::encode_completed_row(0, 0)));
+    set_row(
+        &meta,
+        r,
+        Some(Meta::encode_completed_row(0, 0, &meta.local)),
+    );
     meta.remember_outcome(r, &[]);
     execute(&meta, &create("w2", 2), Some(r)).expect("execute again");
     assert_eq!(checked_prune(&meta, u64::MAX), 1);
@@ -473,7 +499,11 @@ fn prune_under_concurrent_writers() {
                         mine.push(r);
                         let other = mine[rng.below(mine.len() as u64) as usize];
                         match rng.below(4) {
-                            0 => set_row(&meta, other, Some(Meta::encode_completed_row(0, 0))),
+                            0 => set_row(
+                                &meta,
+                                other,
+                                Some(Meta::encode_completed_row(0, 0, &meta.local)),
+                            ),
                             1 => rejournal(&meta, other),
                             2 => {
                                 let m = n + 50_000;
@@ -548,6 +578,7 @@ fn every_writer_of_a_positioned_row_is_known() {
         "store/journal.rs",
         "store/floor.rs",
         "store/lock_bench.rs",
+        "store/originwalk_tests.rs",
         "store/recent_prune_tests.rs",
     ]
     .iter()
@@ -573,7 +604,11 @@ fn a_candidate_survives_a_failed_prune() {
     let pos = meta.completed_position(r).expect("read").expect("row");
     set_row(&meta, r, Some(vec![1, 2, 3]));
     assert!(meta.prune_recent_shipped(u64::MAX).is_err());
-    set_row(&meta, r, Some(Meta::encode_completed_row(pos, 0)));
+    set_row(
+        &meta,
+        r,
+        Some(Meta::encode_completed_row(pos, 0, &meta.local)),
+    );
     assert_eq!(checked_prune(&meta, u64::MAX), 1);
 }
 

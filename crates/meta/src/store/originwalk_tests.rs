@@ -175,11 +175,37 @@ fn old_awaiting(r: &impl Readable, meta: &Meta, live: &BTreeSet<u64>) -> Vec<u64
 
 #[derive(Default)]
 struct Seen {
+    held: u64,
     cut: u64,
     rows: u64,
     no_rows: u64,
     appends: u64,
     awaiting: u64,
+}
+
+/// The oracle that asks no head: a rid whose completion is still a journal
+/// row, written by a transaction that had a head (every one but `headless`),
+/// is answered with a transaction at or below it.
+fn check_held(meta: &Meta, headless: &BTreeSet<Rid>, seen: &mut Seen, at: &str) {
+    let r = meta.db.read_tx();
+    for g in r.iter(&meta.journal_ks) {
+        let (k, v) = g.into_inner().expect("row");
+        let seq = u64::from_be_bytes(k[..].try_into().expect("seq"));
+        let (LogRecord::Completed { rid } | LogRecord::Refused { rid, .. }) =
+            LogRecord::from_postcard(&v).expect("record")
+        else {
+            continue;
+        };
+        if headless.contains(&rid) || meta.completed_position(rid).expect("row") != Some(seq) {
+            continue;
+        }
+        let got = meta.outcome_row(rid).expect("outcome_row");
+        assert!(
+            got.is_some_and(|o| o.jseq <= seq),
+            "{at}: {rid:?} is a journal row at {seq} and not held"
+        );
+        seen.held += 1;
+    }
 }
 
 fn check(meta: &Meta, rids: u64, seen: &mut Seen, at: &str) {
@@ -257,6 +283,7 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
         let (mut n, mut seg, mut epoch) = (0u64, 0u64, 1u64);
         let mut next_idx = [1u64; 3];
         meta.set_holder_epoch(epoch);
+        let mut headless = BTreeSet::new();
         for step in 0..80 {
             match rng.below(22) {
                 0 | 1 => {
@@ -304,6 +331,7 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
                 13 => {
                     let mut tx = meta.db.write_tx();
                     n += 1;
+                    headless.insert(rid(n));
                     journal::append_completion_tx(
                         &mut tx,
                         &meta.journal_ks,
@@ -391,6 +419,12 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
                 }
             }
             check(&meta, n, &mut seen, &format!("seed {seed} step {step}"));
+            check_held(
+                &meta,
+                &headless,
+                &mut seen,
+                &format!("seed {seed} step {step}"),
+            );
         }
     }
     assert!(
@@ -398,8 +432,10 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
             && seen.no_rows > 1000
             && seen.appends > 1000
             && seen.awaiting > 100
-            && seen.cut > 20,
-        "the journals were too thin: {} rows, {} without, {} appends, {} awaiting",
+            && seen.cut > 20
+            && seen.held > 1000,
+        "the journals were too thin: {} held, {} rows, {} without, {} appends, {} awaiting",
+        seen.held,
         seen.rows,
         seen.no_rows,
         seen.appends,
@@ -407,11 +443,12 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
     );
 }
 
-/// A partial ack that takes the completion's own row, or its neighbour, and
-/// leaves the head: the answer stays "wait for that transaction".
+/// A partial ack that takes the completion's own row, its neighbour, or the
+/// transaction's first and a later one, leaves the head: the answer stays
+/// "wait for that transaction".
 #[test]
 fn a_partial_ack_keeps_the_answer() {
-    for (take_completion, upto) in [(true, false), (false, false), (true, true)] {
+    for case in 0..4 {
         let meta = Meta::open_in_memory().expect("open");
         root_create(&meta, 1);
         meta.journal_inbox_ack(inbox_ack(1)).expect("ack row");
@@ -419,22 +456,17 @@ fn a_partial_ack_keeps_the_answer() {
         let (first, head) = (all[0].0, all[0].1.last);
         let position = meta.completed_position(rid(1)).expect("row").expect("run");
         assert!(first < position && position <= head);
-        if upto {
-            // (The inbox-ack transaction stays above; the head at `first`
-            // goes only if the whole of it shipped.)
-            meta.ack_journal(position - 1).expect("ack");
-        } else if take_completion {
-            meta.ack_journal_rows_at(&[position], 1).expect("ack");
-        } else {
-            meta.ack_journal_rows_at(&[first + 1], 1).expect("ack");
+        match case {
+            0 => meta.ack_journal_rows_at(&[position], 1),
+            1 => meta.ack_journal_rows_at(&[first + 1], 1),
+            // The set names the head's key and not the completion.
+            2 => meta.ack_journal_rows_at(&[first, all[1].0], 1),
+            _ => meta.ack_journal(position - 1),
         }
-        let kept = heads_at(&meta, first);
+        .expect("ack");
+        assert!(heads_at(&meta, first), "case {case}");
         let row = meta.outcome_row(rid(1)).expect("read");
-        assert_eq!(
-            row.map(|o| o.jseq),
-            kept.then_some(first),
-            "{take_completion} {upto}"
-        );
+        assert_eq!(row.map(|o| o.jseq), Some(first), "case {case}");
     }
 }
 
@@ -471,6 +503,19 @@ fn a_journaled_completion_names_its_transaction() {
         ],
     );
     assert_eq!(positioned(&meta, 6), (6, 6));
+    let all = heads(&meta);
+    for n in 1..=6 {
+        let row = completed(&meta, rid(n));
+        let position = u64::from_be_bytes(row[..8].try_into().expect("position"));
+        let holds = all
+            .iter()
+            .find(|(f, h)| *f <= position && position <= h.last);
+        assert_eq!(
+            row[row.len() - 8..],
+            holds.expect("head").0.to_be_bytes(),
+            "rid {n}"
+        );
+    }
     assert_eq!(
         meta.refused_code(rid(6)).expect("code"),
         Some(Code::from_wire(2))
@@ -658,4 +703,194 @@ fn a_parked_reader_never_mixes_an_old_floor_with_a_new_snapshot() {
         ship_idx(meta, 9, 1);
     });
     assert_eq!(seen, vec![5, 9]);
+}
+
+fn completed(meta: &Meta, r_id: Rid) -> Vec<u8> {
+    meta.db
+        .read_tx()
+        .get(&meta.completed, r_id.to_key())
+        .expect("read")
+        .expect("row")
+        .to_vec()
+}
+
+fn put_completed(meta: &Meta, r_id: Rid, row: Vec<u8>) {
+    let mut tx = meta.db.write_tx();
+    tx.insert(&meta.completed, r_id.to_key(), row);
+    tx.commit().expect("commit");
+}
+
+/// Rows from before the transaction's key was recorded, and rows of an
+/// unknown length.
+#[test]
+fn a_row_without_the_key_is_found_by_the_seek() {
+    let meta = Meta::open_in_memory().expect("open");
+    root_create(&meta, 1);
+    let mut tx = meta.db.write_tx();
+    meta.journal_refusal_tx(&mut tx, rid(2), Code::from_wire(2))
+        .expect("refusal");
+    tx.commit().expect("commit");
+    for (n, len) in [(1, 16), (2, 19)] {
+        let mut row = completed(&meta, rid(n));
+        let want = meta.outcome_row(rid(n)).expect("read");
+        assert!(want.is_some());
+        row.truncate(len);
+        put_completed(&meta, rid(n), row);
+        probe::HEAD_SEEKS.with(|c| c.set(0));
+        assert_eq!(meta.outcome_row(rid(n)).expect("read"), want, "{len}");
+        assert_eq!(probe::HEAD_SEEKS.with(|c| c.get()), 1, "{len}");
+    }
+    let mut row = completed(&meta, rid(1));
+    row.push(0);
+    put_completed(&meta, rid(1), row);
+    assert!(meta.outcome_row(rid(1)).is_err());
+    assert!(meta.refused_code(rid(1)).is_err());
+}
+
+/// Rid 2's row naming the older transaction's head, or a key with none.
+fn forged(shift_to_older: bool) -> (Meta, Option<u64>) {
+    let meta = Meta::open_in_memory().expect("open");
+    root_create(&meta, 1);
+    root_create(&meta, 2);
+    let all = heads(&meta);
+    let mut row = completed(&meta, rid(2));
+    let key = if shift_to_older {
+        all[0].0
+    } else {
+        all[1].0 + 1
+    };
+    row.truncate(16);
+    row.extend_from_slice(&key.to_be_bytes());
+    put_completed(&meta, rid(2), row);
+    (meta, Some(all[1].0))
+}
+
+#[test]
+fn a_recorded_key_that_does_not_answer_falls_back_to_the_seek() {
+    for older in [false, true] {
+        let answer = std::panic::catch_unwind(|| {
+            let (meta, want) = forged(older);
+            let got = meta.outcome_row(rid(2)).expect("read").map(|o| o.jseq);
+            (got, want)
+        });
+        if cfg!(debug_assertions) {
+            assert!(answer.is_err(), "older {older}: not caught");
+        } else {
+            let (got, want) = answer.expect("no panic");
+            assert_eq!(got, want, "older {older}");
+        }
+    }
+}
+
+/// The lookup reads the row and its head from one snapshot.
+#[test]
+fn a_lookup_parked_before_its_head_keeps_its_snapshot() {
+    let meta = Arc::new(Meta::open_in_memory().expect("open"));
+    root_create(&meta, 1);
+    let all = heads(&meta);
+    let (first, last) = (all[0].0, all[0].1.last);
+    let writer = meta.clone();
+    probe::HEAD_GAP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let writer = writer.clone();
+            std::thread::spawn(move || ship(&writer, &[(first, last)], &mut 0))
+                .join()
+                .expect("ship");
+        }))
+    });
+    let got = meta.outcome_row(rid(1)).expect("read");
+    assert_eq!(got.map(|o| o.jseq), Some(first));
+    assert!(!heads_at(&meta, first), "the ship ran");
+}
+
+/// A strand gives no journal seq back.
+#[test]
+fn a_stranded_seq_is_not_used_again() {
+    let meta = Meta::open_in_memory().expect("open");
+    meta.set_holder_epoch(1);
+    for idx in 1..=5 {
+        append(&meta, 7, idx, idx);
+    }
+    let top = seqs(&meta).into_iter().max().expect("rows");
+    meta.strand_deposed(2).expect("strand");
+    assert!(seqs(&meta).is_empty());
+    let next = journal::peek_next_seq(&meta.db.read_tx(), &meta.local).expect("next");
+    assert!(next > top, "{next} <= {top}");
+    assert_eq!(positioned(&meta, 5), (0, 0));
+}
+
+/// A bracket stamps the rows of its own store only.
+#[test]
+fn a_bracket_of_another_store_stamps_nothing() {
+    let (a, b) = (
+        Meta::open_in_memory().expect("open"),
+        Meta::open_in_memory().expect("open"),
+    );
+    let _bracket = journal::TxFirstGuard::set(&a.local, 1);
+    assert_eq!(Meta::encode_completed_row(5, 0, &b.local).len(), 16);
+    assert_eq!(Meta::encode_completed_row(5, 0, &a.local).len(), 24);
+}
+
+/// A rebuild's copy leaves the other journal's key behind.
+#[test]
+fn a_rebuild_copies_no_transaction_key() {
+    let side = Meta::open_in_memory().expect("open");
+    root_create(&side, 1);
+    let mut tx = side.db.write_tx();
+    side.journal_refusal_tx(&mut tx, rid(2), Code::from_wire(2))
+        .expect("refusal");
+    tx.commit().expect("commit");
+    let meta = Meta::open_in_memory().expect("open");
+    meta.replace_ns_from_rebuilt(&side, &Default::default())
+        .expect("rebuild");
+    for (n, len) in [(1, 16), (2, 19)] {
+        assert_eq!(completed(&meta, rid(n)).len(), len, "rid {n}");
+    }
+}
+
+/// The floors rise when a delegate's own transactions come back in a segment.
+#[test]
+fn the_apply_of_its_own_rows_raises_the_floors() {
+    let meta = Meta::open_in_memory().expect("open");
+    let (mut records, mut origins) = (Vec::new(), Vec::new());
+    for n in 1..=5 {
+        let op = MutateOp::Create {
+            parent: ROOT_INO,
+            name: format!("f{n}"),
+            ino: (2 << 40) | n,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let (recs, idx) = meta
+            .delegate_execute(
+                &op,
+                Some(rid(n)),
+                7,
+                Default::default(),
+                &Default::default(),
+                constellation_types::clock::Now::same(0),
+            )
+            .expect("execute");
+        if n < 5 {
+            origins.extend(recs.iter().map(|_| (7, idx)));
+            records.extend(recs);
+        }
+    }
+    let rows: Vec<u64> = (1000..1000 + records.len() as u64).collect();
+    let through = *rows.last().expect("rows");
+    meta.apply_segment_rows(
+        1,
+        1,
+        through,
+        &rows,
+        &origins,
+        &records,
+        &Default::default(),
+    )
+    .expect("apply");
+    walks();
+    assert_eq!(floor_of(&meta, 7), Some(5));
+    let _ = meta.holder_appends(7).expect("appends");
+    assert_eq!(walks(), vec![(7, 5)]);
 }

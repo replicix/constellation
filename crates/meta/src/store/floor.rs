@@ -223,7 +223,7 @@ mod tests {
         tx.insert(
             &meta.completed,
             rid.to_key(),
-            Meta::encode_completed_row(position, recorded_at),
+            Meta::encode_completed_row(position, recorded_at, &meta.local),
         );
         tx.commit().unwrap();
     }

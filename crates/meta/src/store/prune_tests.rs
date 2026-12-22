@@ -32,7 +32,7 @@ fn put(meta: &Meta, rows: impl IntoIterator<Item = (u64, i64)>) {
         tx.insert(
             &meta.completed,
             rid(seq).to_key(),
-            Meta::encode_completed_row(0, at),
+            Meta::encode_completed_row(0, at, &meta.local),
         );
     }
     tx.commit().unwrap();

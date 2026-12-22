@@ -105,9 +105,11 @@ fn decode_outcome(v: &[u8]) -> Result<CompletedOutcome, MetaError> {
             .and_then(|s| s.try_into().ok())
             .ok_or_else(|| MetaError::Invalid("completed row".into()))?,
     );
-    // (The length too: byte 16 of an executed row is its `first`'s.)
-    match v.get(16).filter(|_| matches!(v.len(), 19 | 27)) {
-        Some(&ROW_TAG_REFUSED) => {
+    // By length (`Meta::encode_completed_row`, `encode_refused_row`): byte 16
+    // of an executed row is its `first`'s.
+    match (v.len(), v.get(16)) {
+        (16 | 24, _) => Ok(CompletedOutcome::Executed { position }),
+        (19 | 27, Some(&ROW_TAG_REFUSED)) => {
             let wire = u16::from_be_bytes(
                 v.get(17..19)
                     .and_then(|s| s.try_into().ok())
@@ -117,7 +119,7 @@ fn decode_outcome(v: &[u8]) -> Result<CompletedOutcome, MetaError> {
                 code: Code::from_wire(wire),
             })
         }
-        _ => Ok(CompletedOutcome::Executed { position }),
+        _ => Err(MetaError::Invalid("completed row".into())),
     }
 }
 
@@ -372,7 +374,7 @@ impl Meta {
         tx.insert(
             &self.completed,
             rid.to_key(),
-            Meta::encode_refused_row(position, now_ms, code),
+            Meta::encode_refused_row(position, now_ms, code, &self.local),
         );
         self.finish_local(tx, local)
     }

@@ -3056,7 +3056,7 @@ impl Meta {
                 tx.insert(
                     &self.completed,
                     rid.to_key(),
-                    Meta::encode_refused_row(position, now_ms, DROPPED_CODE),
+                    Meta::encode_refused_row(position, now_ms, DROPPED_CODE, &self.local),
                 );
             }
             self.finish_local(&mut tx, local)?;

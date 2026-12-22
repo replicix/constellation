@@ -490,10 +490,12 @@ pub(crate) fn put_journal_tx(
 /// journal seq `position`, as `(first, head)` (`None`: it left the journal).
 ///
 /// A row written inside a local-write bracket ends in that bracket's
-/// `journal_tx` key: one point read. Transactions never overlap and seqs are
-/// not reused, so with no head there no other one holds `position`; which
-/// journal rows are still here is not asked. A row without it takes the
-/// reverse seek, which steps over every deleted head below `position`.
+/// `journal_tx` key: a point read. A head leaves only with the last of its
+/// journal rows (`spec::retire_local_tx`, the strands), and seqs are not
+/// used twice. With no head under the key, the row at `position` is looked
+/// at, and only a row without the key, or one the head does not answer for,
+/// takes the reverse seek, which steps over every deleted head below
+/// `position`.
 pub(crate) fn completed_tx_head(
     r: &impl Readable,
     meta: &Meta,
@@ -501,31 +503,45 @@ pub(crate) fn completed_tx_head(
     position: u64,
 ) -> Result<Option<(u64, JournalTxHead)>, MetaError> {
     let recorded = match row.len() {
+        16 | 19 => None,
         24 => row.get(16..24),
         27 => row.get(19..27),
-        _ => None,
+        _ => return Err(MetaError::Invalid("completed row".into())),
     }
     .and_then(|s| s.try_into().ok())
     .map(u64::from_be_bytes);
-    let (first, head) = match recorded {
-        Some(first) => match r.get(&meta.journal_tx, tx_key(first))? {
-            Some(v) => (first, postcard::from_bytes::<JournalTxHead>(&v)?),
-            None => return Ok(None),
-        },
-        None => {
-            #[cfg(test)]
-            probe::HEAD_SEEKS.with(|c| c.set(c.get() + 1));
-            let Some(guard) = r.range(&meta.journal_tx, ..=tx_key(position)).next_back() else {
-                return Ok(None);
-            };
-            let (k, v) = guard.into_inner()?;
-            (
-                decode_tx_key(&k)?,
-                postcard::from_bytes::<JournalTxHead>(&v)?,
-            )
+    if let Some(first) = recorded {
+        #[cfg(test)]
+        probe::head_gap();
+        match r.get(&meta.journal_tx, tx_key(first))? {
+            Some(v) => {
+                let head = postcard::from_bytes::<JournalTxHead>(&v)?;
+                if first <= position && head.last >= position {
+                    return Ok(Some((first, head)));
+                }
+                debug_assert!(false, "head {first} does not cover {position}");
+            }
+            None => {
+                if r.get(&meta.journal_ks, journal::seq_key(position))?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                debug_assert!(false, "journal row {position} has no head at {first}");
+            }
         }
+    }
+    #[cfg(test)]
+    probe::HEAD_SEEKS.with(|c| c.set(c.get() + 1));
+    let Some(guard) = r.range(&meta.journal_tx, ..=tx_key(position)).next_back() else {
+        return Ok(None);
     };
-    Ok((first <= position && head.last >= position).then_some((first, head)))
+    let (k, v) = guard.into_inner()?;
+    let (first, head) = (
+        decode_tx_key(&k)?,
+        postcard::from_bytes::<JournalTxHead>(&v)?,
+    );
+    Ok((head.last >= position).then_some((first, head)))
 }
 
 /// Tests only: what the reads here did on this thread, and a place to park a
@@ -544,6 +560,17 @@ pub(crate) mod probe {
         /// Run between the snapshot and the floor read of `origin_snapshot`.
         pub(crate) static SNAPSHOT_GAP: RefCell<Option<Box<dyn Fn()>>> =
             const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// Run between a lookup's read of the `completed` row and of its head.
+        pub(crate) static HEAD_GAP: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn head_gap() {
+        if let Some(hook) = HEAD_GAP.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
     }
 
     pub(crate) fn snapshot_gap() {
@@ -939,10 +966,50 @@ impl Meta {
             start,
             epoch,
             capture,
-            _first: journal::TxFirstGuard::set(start),
+            _first: journal::TxFirstGuard::set(&self.local, start),
             execution: true,
             _no_wait: crate::NoWait::enter(),
         })
+    }
+
+    /// What [`completed_tx_head`] rests on: the key this bracket's head goes
+    /// under is the one its `completed` rows recorded, and their positions
+    /// lie inside it.
+    #[cfg(debug_assertions)]
+    fn check_stamped_rows(
+        &self,
+        tx: &SingleWriterWriteTx,
+        start: u64,
+        end: u64,
+    ) -> Result<(), MetaError> {
+        debug_assert_eq!(journal::TxFirstGuard::current(&self.local), Some(start));
+        for (_, rec) in journal_records(tx, self, start, end - 1)? {
+            let (crate::LogRecord::Completed { rid } | crate::LogRecord::Refused { rid, .. }) = rec
+            else {
+                continue;
+            };
+            let Some(row) = tx.get(&self.completed, rid.to_key())? else {
+                continue;
+            };
+            let word = |at: usize| {
+                row.get(at..at + 8)
+                    .and_then(|s| s.try_into().ok())
+                    .map(u64::from_be_bytes)
+            };
+            let recorded = match row.len() {
+                24 => word(16),
+                27 => word(19),
+                _ => None,
+            };
+            if let Some(first) = recorded {
+                let position = word(0).unwrap_or(0);
+                debug_assert!(
+                    first == start && position >= start && position < end,
+                    "a completed row at {position} names {first}, bracket {start}..{end}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Close the bracket: record the transaction's `journal_tx` row and,
@@ -959,6 +1026,8 @@ impl Meta {
             return Ok(());
         }
         self.hold_chunks_of_rows(&*tx, &journal::NamingRows::take())?;
+        #[cfg(debug_assertions)]
+        self.check_stamped_rows(tx, local.start, end)?;
         // Plan 43 C2d (§5.1), plan 46 M1.1 step 4: the delegate fast path's
         // row is stamped now, under the writer lock, with the rule the core
         // has published for the generation, if the version of the
@@ -2956,7 +3025,7 @@ impl Meta {
                         tx.insert(
                             &self.completed,
                             rid.to_key(),
-                            Meta::encode_refused_row(seq, now_ms, *code),
+                            Meta::encode_refused_row(seq, now_ms, *code, &self.local),
                         );
                     }
                     _ => {
@@ -3040,7 +3109,7 @@ impl Meta {
                         tx.insert(
                             &self.completed,
                             rid.to_key(),
-                            Meta::encode_refused_row(seq, now_ms, *code),
+                            Meta::encode_refused_row(seq, now_ms, *code, &self.local),
                         );
                     }
                     LogRecord::InboxAck { .. } => {
