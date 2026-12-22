@@ -5879,9 +5879,13 @@ impl Core {
                 // ends the refusal of a carrier-less active epoch too.)
                 let refused_before = self.epoch_refuses_writes();
                 let was_frozen = self.epoch.frozen;
-                self.pr.carried = carrier;
+                // ADR-99: a merely promised epoch has no carrier yet: the one
+                // reported is the previous epoch's.
+                let promised = open && !active && !frozen;
+                self.pr.carried = carrier.filter(|_| !promised);
                 // (Also what a restarted process starts from: the driver
-                // reports the epoch it finds persisted.)
+                // reports the epoch it finds persisted. Promised as well, or
+                // the end the last epoch carried would be lost to it.)
                 if let Some(c) = carrier.filter(|c| c.node == self.cfg.node_id) {
                     self.lease.note_carried_end(c.epoch, c.expires_unix_ms);
                 }

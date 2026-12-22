@@ -57033,6 +57033,44 @@ mod honour_clock {
         assert_eq!(taken.expires_unix_ms, clock_end(&h));
     }
 
+    /// A process that starts promised to an epoch learns from the driver's
+    /// report what the epoch before carried: its leases end past it. It does not
+    /// take it for what the promised epoch carries (ADR-99).
+    #[test]
+    fn a_lease_ends_past_the_last_epochs_carrier_after_a_start_in_a_promise() {
+        let mut h = Harness::new(1);
+        let cfg = h.core.cfg.clone();
+        let own = h
+            .core
+            .lease
+            .granted_lease(h.clk(), &cfg, None, false, false);
+        h.now = Ms(h.now.0 - 10_000);
+        h.step(Event::Control {
+            op: OpId(1 << 40),
+            req: Control::Epoch {
+                epoch_id: Some("2-1".into()),
+                open: true,
+                active: false,
+                frozen: false,
+                flushing: false,
+                base: 0,
+                members: vec![1, 2],
+                carrier: Some(crate::event::Carrier {
+                    node: 1,
+                    epoch: own.epoch,
+                    expires_unix_ms: own.expires_unix_ms,
+                }),
+                stale_below: 0,
+            },
+        });
+        assert_eq!(h.core.pr.carried, None, "not what this epoch carries");
+        let claimed = h
+            .core
+            .lease
+            .granted_lease(h.clk(), &cfg, Some(&own), false, false);
+        assert_eq!(claimed.expires_unix_ms, own.expires_unix_ms + 1);
+    }
+
     /// With no such epoch, a day's forward step is gone from the lease with the
     /// first renewal after the clock is corrected.
     #[test]

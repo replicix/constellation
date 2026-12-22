@@ -160,9 +160,7 @@ impl SimEpoch {
             base: self.base,
             members: self.members.clone(),
             // (While promised, it is the previous epoch's.)
-            carrier: self
-                .carrier
-                .filter(|_| !self.open || self.active || self.frozen),
+            carrier: self.carrier,
             stale_below: self.stale_below,
         }
     }

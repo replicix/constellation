@@ -3929,8 +3929,7 @@ impl Driver {
         let last = self.last_epoch_reported.as_ref();
         for (epoch_id, state) in epoch_reports(last, status.epoch_id, state, applied, force) {
             self.last_epoch_reported = Some((epoch_id.clone(), state));
-            // Merely promised, the carrier is the previous epoch's.
-            let carrier = carrier.filter(|_| !state.promised());
+            // (Merely promised, it is the previous epoch's: the core knows.)
             let _ = self.int_tx.send(Internal::Control {
                 req: Control::Epoch {
                     epoch_id,
