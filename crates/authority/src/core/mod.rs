@@ -4364,6 +4364,11 @@ impl Core {
         replica.set_ownership_wait(self.ownership_wait());
         let step = constellation_meta::StepWaits::begin(self.ownership_wait(), now.wait.0);
         self.clear_holder_epoch(replica);
+        // ADR-47's must-fail controls break the rules the append's stop
+        // rests on; their oracles need the row in the log.
+        replica.set_append_over_refusal_stop(
+            !(self.cfg.root_ignores_touched || self.cfg.fence_accepts_unrouted),
+        );
         self.ship.last_publish = now.wait;
         let applied = replica.applied_seq_known();
         self.ship.next_seq = applied + 1;

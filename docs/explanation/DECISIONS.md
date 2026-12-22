@@ -4190,7 +4190,10 @@ Should a row arrive all the same, `apply_delegate_tx` appends nothing from it
 on: the generation's cursor stops there, an error names the rid, `status`
 counts it (`append_over_refusal`), and the operator ends the generation with
 `repair abandon`. The drain does not wait for the ex-holder's stream: no
-known execution needs it, and the wait would cost every takeover.
+known execution needs it, and the wait would cost every takeover. The two
+must-fail controls that break rules 1 and 4 (`root_ignores_touched`,
+`fence_accepts_unrouted`) turn the stop off, so their oracles still see the
+row; with it on they hang instead.
 
 A drain's refusal covers only `EROFS`. Other codes it logs for an inbox rid
 are the op's own verdict at the root, which holds the subtree again only after

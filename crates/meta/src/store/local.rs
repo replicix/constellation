@@ -1971,9 +1971,10 @@ impl Meta {
                 // excludes one; should one arrive all the same, nothing is
                 // appended, so the generation stops at this row.
                 Some(CompletedOutcome::Refused { code })
-                    if records
-                        .iter()
-                        .any(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid)) =>
+                    if !self.over_refusal_appends.load(Ordering::Relaxed)
+                        && records
+                            .iter()
+                            .any(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid)) =>
                 {
                     let first = self
                         .over_refusal_rows

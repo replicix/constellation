@@ -87035,7 +87035,6 @@ mod step9_one_stream_per_node {
     /// index as its end, so it waits for a tagged write of another subtree
     /// that passed its check and is still in its transaction once its
     /// window is over. Fails without the settle: the stream ends at the
-
     /// index before the write, which then lands past the root's cut.
     #[test]
     fn a_due_cut_ending_the_stream_rowless_cuts_after_a_pinned_write() {

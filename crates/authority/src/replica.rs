@@ -591,6 +591,8 @@ pub trait Replica {
     fn take_deleg_append_skipped(&self) -> u64;
     /// Appended delegate rows with a rid and no completion for it (must stay 0).
     fn take_deleg_append_uncompleted(&self) -> u64;
+    /// `Meta::set_append_over_refusal_stop`.
+    fn set_append_over_refusal_stop(&self, stop: bool);
     /// `Meta::take_deleg_append_over_refusal`.
     fn take_deleg_append_over_refusal(&self) -> u64;
     /// ADR-88 (DF0): outcomes kept past the per-requester cap in `recent`
@@ -1963,6 +1965,10 @@ impl Replica for Meta {
 
     fn take_deleg_append_uncompleted(&self) -> u64 {
         Meta::take_deleg_append_uncompleted(self)
+    }
+
+    fn set_append_over_refusal_stop(&self, stop: bool) {
+        Meta::set_append_over_refusal_stop(self, stop)
     }
 
     fn take_deleg_append_over_refusal(&self) -> u64 {

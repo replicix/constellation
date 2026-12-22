@@ -1210,6 +1210,9 @@ pub struct Meta {
     /// ([`Meta::take_deleg_append_over_refusal`]), and which (each counts
     /// once however often it is streamed again).
     deleg_append_over_refusal: AtomicU64,
+    /// Off only under ADR-47's must-fail controls
+    /// ([`Meta::set_append_over_refusal_stop`]).
+    over_refusal_appends: AtomicBool,
     over_refusal_rows: std::sync::Mutex<std::collections::BTreeSet<(u64, u64)>>,
     /// Streams this process ended ([`Meta::end_stream_at_release`], a whole
     /// release row): no further execution in them.
@@ -1556,6 +1559,13 @@ impl Meta {
 
     /// Records the root's verbatim appends of delegate transactions could
     /// not apply since the last call (and reset).
+    /// Whether a stream row that runs a refused rid stops the append (the
+    /// default). The core turns it off only under the simulation's controls
+    /// that break ADR-47, whose oracles need the row in the log.
+    pub fn set_append_over_refusal_stop(&self, stop: bool) {
+        self.over_refusal_appends.store(!stop, Ordering::Relaxed);
+    }
+
     /// Rows not appended since the last call because the log refused their
     /// rid (must stay 0).
     pub fn take_deleg_append_over_refusal(&self) -> u64 {
@@ -1950,6 +1960,7 @@ impl Meta {
             deleg_append_skipped: AtomicU64::new(0),
             deleg_append_uncompleted: AtomicU64::new(0),
             deleg_append_over_refusal: AtomicU64::new(0),
+            over_refusal_appends: AtomicBool::new(false),
             over_refusal_rows: Default::default(),
             fenced_streams: Default::default(),
             dentries_read: AtomicU64::new(0),
