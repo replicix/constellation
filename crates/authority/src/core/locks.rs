@@ -5212,15 +5212,15 @@ impl Core {
     }
 
     /// No root answers a renewal: this node names none, the one it names is
-    /// out of its reach over P2P, or its lease is there to claim.
+    /// out of its reach over P2P, or its lease is there to claim (this node's
+    /// own too, once it gave it back: it still names itself then). A root whose lease
+    /// is usable is kept out by [`Self::lock_lease_look_due`], not here.
     fn lock_root_gone(&mut self, now: Now) -> bool {
-        let me = self.cfg.node_id;
         if !self.cfg.p2p {
             return false;
         }
         match self.lease.cached_holder.filter(|h| *h != 0) {
             None => true,
-            Some(root) if root == me => false,
             Some(root) => self.lease.claimable_observed(now, &self.cfg) || !self.reaches(now, root),
         }
     }
@@ -5250,19 +5250,18 @@ impl Core {
     /// holder it cannot reach costs one read per ttl. A look that found the
     /// lease run out and still got this node none (a rule holds the takeover
     /// back, the acquisition failed) doubles the wait for the next, from an
-    /// unreachable holder's retry up to the ttl
-    /// ([`Self::lock_look_again_ms`]). Not while an acquisition runs, not at
+    /// unreachable holder's retry up to a quarter of the ttl
+    /// ([`Self::lock_look_again_ms`]), unless another read has shown the lease
+    /// changed since. Not while an acquisition runs, not at
     /// the root itself, and not on a node that may take over no lease: it
     /// learns a successor from what that one ships or says.
     pub(super) fn lock_lease_look_due(&self, now: Now) -> bool {
         !self.lease.usable(now, &self.cfg)
             && self.job() != Some(super::jobs::JobKind::Acquire)
             && self.lock_may_take_over()
-            && self
-                .lk
-                .holder_done
-                .as_ref()
-                .is_none_or(|d| now.wait >= d.at.plus(d.again_ms))
+            && self.lk.holder_done.as_ref().is_none_or(|d| {
+                d.key != self.lease.obs.as_ref().map(|o| o.key) || now.wait >= d.at.plus(d.again_ms)
+            })
             && self
                 .lease
                 .claim_due(&self.cfg)
@@ -5286,9 +5285,11 @@ impl Core {
                 .is_some_and(|o| o.body.retired.contains(&self.cfg.node_id))
     }
 
-    /// The wait after a lease read answered at `now`: twice the last one's when
-    /// the lease had run out by this node's observation, or waits for no ttl,
-    /// and shows the same tenure and renewal as that read did.
+    /// The wait after a lease read answered at `now`: twice the last one's, up to
+    /// a quarter of the ttl, when the lease had run out by this node's
+    /// observation, or waits for no ttl, and shows the same tenure and renewal as
+    /// that read did. The cap is what a program may wait on after the lease came
+    /// free at last, against four reads per ttl for as long as it does not.
     fn lock_look_again_ms(&self, now: Now) -> u64 {
         let first = self.cfg.forward_timeout_ms.max(10);
         let obs = self.lease.obs.as_ref();
@@ -5300,7 +5301,9 @@ impl Core {
             super::lease::LeaseState::ttl_of(&o.body, &self.cfg)
         });
         match &self.lk.holder_done {
-            Some(d) if due && d.key == obs.map(|o| o.key) => (d.again_ms * 2).min(ttl).max(first),
+            Some(d) if due && d.key == obs.map(|o| o.key) => {
+                (d.again_ms * 2).min(ttl / 4).max(first)
+            }
             _ => first,
         }
     }
