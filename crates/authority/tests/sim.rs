@@ -28645,6 +28645,35 @@ fn the_handover_inflight_oracle_reads_the_nodes_wait_clock() {
     );
 }
 
+/// `handover_inflight` across a reboot of the holder: its wait clock starts
+/// again, so the op of the old boot is no op in flight on the new one. The
+/// control, whose holder writes on after the reboot, still fails.
+#[test]
+fn the_handover_inflight_oracle_compares_no_waits_of_two_boots() {
+    let named = |ignores| {
+        (0..40u64)
+            .filter(|seed| {
+                let config = SimConfig {
+                    trickle: vec![(2, 1_000, 8_900, 250)],
+                    faults: vec![ScheduledFault {
+                        at_ms: 6_000,
+                        kind: FaultKind::RebootNode {
+                            node: 2,
+                            restart_ms: 200,
+                            step_ms: 0,
+                        },
+                    }],
+                    handover_ignores_inflight: ignores,
+                    ..sticky_handover_busy_config()
+                };
+                run_seed(*seed, config).is_err_and(|e| e.contains("handover_inflight"))
+            })
+            .count()
+    };
+    assert_eq!(named(false), 0);
+    assert!(named(true) > 0, "the control never failed");
+}
+
 /// WP6.3 (ADR-61): a successor root granted a sticky subtree to a node that
 /// was leaving. The leaving node answered its own leave from a released
 /// lease while no root had acknowledged its note (the root that refused the

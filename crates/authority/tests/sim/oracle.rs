@@ -175,6 +175,9 @@ impl Default for EchoAudit {
     }
 }
 
+/// `(run ms, (boot id, node wait ms), node, event)`.
+pub type HandRecord = (u64, (u64, i64), u64, constellation_authority::HandEvent);
+
 pub struct Oracles {
     pub bucket: Arc<Bucket>,
     /// Node id -> the node's current `Meta`, updated by every
@@ -351,9 +354,9 @@ pub struct Oracles {
     /// run's clock and with the stamping node's own wait clock
     /// (`Core::take_hand_events`): `handover_tenure` and `one_off_no_handover`
     /// judge them by the run's, `handover_inflight` by the node's wait clock
-    /// (the one the core times an op's flight on): `(run ms, node wait ms,
-    /// node, event)`.
-    pub hand_events: Mutex<Vec<(u64, i64, u64, constellation_authority::HandEvent)>>,
+    /// (the one the core times an op's flight on), which starts again at a
+    /// boot.
+    pub hand_events: Mutex<Vec<HandRecord>>,
     /// The delegation table as the lease holder had it, each time it changed
     /// (`(at_ms, holder, table)`): the generation history (install, recall,
     /// end) that decides who owns an op's keys at each instant.

@@ -11716,14 +11716,14 @@ pub struct HandoverFindings {
     pub inflight: Vec<String>,
 }
 
-/// Judge the root's handover record, `(run ms, node wait ms, node, event)` in
-/// order.
+/// Judge the root's handover record, in order.
 ///
 /// `handover_inflight` (H-I5) is measured on the node's own wait clock, the
 /// clock the core times an op's flight on (`Config::emulated_inflight_ms`),
 /// for both instants; the run's milliseconds differ from it by the node's
 /// clock rate, which made an exact release look one ms short. The bound is
-/// otherwise exact.
+/// otherwise exact. A boot starts that clock again, so a reading of another boot
+/// says nothing about the time since; the op ended with the boot it ran on.
 ///
 /// `handover_tenure` (H-I3): the grants of one directory; a grant that follows
 /// its holder's release row (`handover`) comes at least the minimum tenure
@@ -11732,7 +11732,7 @@ pub struct HandoverFindings {
 /// two grants), so the bound is the tenure less that error; the request the
 /// grant answers was itself a round trip later.
 pub fn judge_handover(
-    events: &[(u64, i64, NodeId, constellation_authority::HandEvent)],
+    events: &[super::oracle::HandRecord],
     tenure_ms: u64,
     one_off: &[NodeId],
     inflight_ms: u64,
@@ -11741,15 +11741,15 @@ pub fn judge_handover(
     let mut f = HandoverFindings::default();
     let bound = tenure_ms.saturating_sub(tenure_ms / 250);
     let mut last: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut own_op: BTreeMap<(NodeId, u64), i64> = BTreeMap::new();
+    let mut own_op: BTreeMap<(NodeId, u64), (u64, i64)> = BTreeMap::new();
     let mut min_gap: Option<u64> = None;
-    for (ms, wait, node, e) in events {
+    for (ms, (boot, wait), node, e) in events {
         match *e {
             HandEvent::OwnOp { dir } => {
-                own_op.insert((*node, dir), *wait);
+                own_op.insert((*node, dir), (*boot, *wait));
             }
             HandEvent::HandoverReleased { dir } => {
-                if let Some(at) = own_op.get(&(*node, dir)) {
+                if let Some((_, at)) = own_op.get(&(*node, dir)).filter(|(b, _)| b == boot) {
                     let flown = *wait - *at;
                     if flown < inflight_ms as i64 {
                         f.inflight.push(format!(
@@ -11789,6 +11789,26 @@ pub fn judge_handover(
     }
     f.min_gap_ms = min_gap.unwrap_or(0);
     f
+}
+
+#[cfg(test)]
+mod handover_inflight_tests {
+    use super::judge_handover;
+    use constellation_authority::HandEvent::{HandoverReleased, OwnOp};
+
+    /// An op at 5 s of boot 1; the release, by the node's wait clock, 300 ms
+    /// later on the same boot, or 300 ms into the next one.
+    #[test]
+    fn an_op_is_in_flight_on_its_own_boot_only() {
+        for (release, found) in [((1, 5_300), 1), ((2, 300), 0), ((2, 5_300), 0)] {
+            let events = [
+                (5_000, (1, 5_000), 2, OwnOp { dir: 7 }),
+                (5_300, release, 2, HandoverReleased { dir: 7 }),
+            ];
+            let f = judge_handover(&events, 1_000, &[], 800);
+            assert_eq!(f.inflight.len(), found, "released at {release:?}");
+        }
+    }
 }
 
 #[cfg(test)]
