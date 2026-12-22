@@ -11486,7 +11486,9 @@ the rows, and ops the holder had answered were lost.
   `status.epoch.waits_for` names the nodes, `status.epoch.unblock` the
   command. On such a member `leave --node-id` of a node it waits for fences
   that node's leases and stops waiting for it, since there may be no root to
-  retire it.
+  retire it. Without `--force` only once the node is gone (silent for
+  `abandon_heard_window`): a fence can't be taken back, and a node that lives
+  ends the wait by its answer.
 - The lease object proves nothing: one that has moved or was released may be
   ahead of a conditional write still under way. One exception: a lease held by
   a node *outside* the epoch, which no epoch without it can carry. The member

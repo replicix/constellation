@@ -101,6 +101,9 @@ pub(crate) struct Roster {
     peers_lapses: u64,
     /// A directory snapshot has arrived at all.
     peers_seen: bool,
+    /// Since when the directory has shown this node its peers without a lapse
+    /// of its own in between ([`Self::links_since`]).
+    links_since: Option<WaitMs>,
     /// A snapshot has arrived whose directory a complete registry scan
     /// filled; it stays set.
     peers_complete: bool,
@@ -128,6 +131,7 @@ impl Roster {
             lapses_seen: 0,
             peers_lapses: 0,
             peers_seen: false,
+            links_since: None,
             peers_complete: false,
             lapse_reread: None,
             audience: BTreeSet::new(),
@@ -199,6 +203,20 @@ impl Roster {
         self.peers_lapses = self.peers_lapses.max(lapses);
     }
 
+    /// The directory snapshot just installed arrived at `at`.
+    pub(crate) fn note_links_at(&mut self, at: WaitMs) {
+        if self.links_since.is_none() && self.peers_lapses >= self.lapses_seen {
+            self.links_since = Some(at);
+        }
+    }
+
+    /// Since when this node would have heard from a peer that is alive:
+    /// `None` before the first directory snapshot and after a lapse of its
+    /// own until the next one.
+    pub(crate) fn links_since(&self) -> Option<WaitMs> {
+        self.links_since
+    }
+
     /// A request from `node` reached this node (the one door every peer
     /// message passes). `true` if the node was not heard from already. A node the installed read lists as
     /// read-only is not evidence: it cannot take the lease over.
@@ -212,6 +230,7 @@ impl Roster {
     /// This node handled an `Event::OwnLag`.
     pub(crate) fn note_lapse(&mut self) {
         self.lapses_seen += 1;
+        self.links_since = None;
     }
 
     /// Grow the audience by the roster and the directory's links, once a

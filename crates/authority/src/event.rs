@@ -586,6 +586,12 @@ pub enum Control {
     /// flush, or the registry's retirement): the node is not leaving any
     /// more, takes grants again, and tells its root so. Answered `Done`.
     LeaveFailed,
+    /// Whether `node` is gone, asked before an operator retires it from here
+    /// without `--force`: what only it has goes with it, and it alone can
+    /// say what that is (its own leave does). Answered `Text` when this node
+    /// has not heard from it for `Deadlines::abandon_heard_window`, else an
+    /// error that says why not; that this node cannot tell is one, too.
+    NodeGone { node: NodeId },
     /// Plan 46 M1.2 step 11: `node` is being retired by an operator; the
     /// root recalls and ends every stream of it, by its release if it
     /// answers, else at the expiry, and answers (`Text`) once the log has

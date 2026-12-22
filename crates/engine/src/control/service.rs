@@ -1442,39 +1442,27 @@ impl EngineControl {
     ) -> std::result::Result<String, String> {
         match node_id {
             Some(target) => {
-                // A member of a frozen epoch the target carries: no node
-                // can take over while the epoch is open, so no root can
-                // retire the target (ADR-22, ADR-61). Fence it and leave
-                // the epoch; the root that then takes over retires it.
-                if self.epochs.frozen_carrier() == Some(target) {
-                    let store = self.store.clone();
-                    let epochs = self.epochs.clone();
-                    let self_id = self.node_id;
-                    let partitions = tokio::task::block_in_place(|| {
-                        self.rt.block_on(leave::fence_frozen_carrier(
-                            store, &epochs, self_id, target, force,
-                        ))
-                    })
-                    .map_err(|e| e.to_string())?;
-                    return Err(leave::LeaveError::CarrierFenced {
-                        node_id: target,
-                        partitions,
-                    }
-                    .to_string());
-                }
-                // Nor may there be a root while members wait for its word on
-                // an epoch they only promised (ADR-99).
-                if self.epochs.awaits(target) {
-                    let fenced = tokio::task::block_in_place(|| {
-                        self.rt.block_on(leave::fence_awaited(
-                            self.store.clone(),
-                            &self.epochs,
-                            target,
-                            force,
-                        ))
-                    });
-                    return Err(fenced.unwrap_or_else(|e| e).to_string());
-                }
+                // (Its own id is refused below.)
+                let gone = async {
+                    let (reply, receive) = tokio::sync::oneshot::channel();
+                    self.sync_tx
+                        .send(sync::SyncRequest::NodeGone {
+                            node: target,
+                            reply,
+                        })
+                        .map_err(|_| "sync task is not running".to_string())?;
+                    receive
+                        .await
+                        .map_err(|_| "sync task stopped".to_string())?
+                        .map(|_| ())
+                };
+                let (store, epochs) = (self.store.clone(), &self.epochs);
+                let nodes = (self.node_id, target);
+                tokio::task::block_in_place(|| {
+                    self.rt
+                        .block_on(leave::before_the_root(store, epochs, nodes, force, gone))
+                })
+                .map_err(|e| e.to_string())?;
                 // Leave ends grants first (plan 46 M1.2 step 11): the root
                 // ends every delegation of the node, by its release if it
                 // is alive, else at the expiry, before its registry entry
@@ -1510,7 +1498,7 @@ impl EngineControl {
                     self.rt.block_on(async move {
                         leave::admin_leave(store, &designations, self_id, target, force)
                             .await
-                            .map(|_| format!("retired node {target} in the registry"))
+                            .map(|()| leave::retired_text(target))
                             .map_err(|e| e.to_string())
                     })
                 })

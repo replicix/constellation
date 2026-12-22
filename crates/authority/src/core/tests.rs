@@ -94748,6 +94748,65 @@ mod step5_sticky_release {
         assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
 
+    /// An operator's leave of another node asks first whether that node is
+    /// gone. Only silence that this node could have heard counts: not while
+    /// the link is up, not within the window after the last word, not before
+    /// this node has had its links for the window (again after a lapse of its
+    /// own), and not when it does not know its peers.
+    #[test]
+    fn a_node_is_gone_only_after_silence_that_could_be_heard() {
+        let mut h = Harness::new(1);
+        h.core.cfg.p2p = true;
+        let window = h.core.dl_t().abandon_heard_window;
+        let peers = |h: &mut Harness, connected: bool, lapses: u64| {
+            h.step(Event::Peers {
+                registry_complete: true,
+                links: vec![PeerLink {
+                    node: 3,
+                    connected,
+                    rtt_ms: None,
+                    since: None,
+                    last_seen: None,
+                }],
+                lapses,
+            });
+        };
+        let gone = |h: &mut Harness| {
+            let out = h.step(Event::Control {
+                op: OpId(77),
+                req: Control::NodeGone { node: 3 },
+            });
+            answer(&out, 77).expect("answered at once")
+        };
+        let refused = |r: Result<String, String>, why: &str| {
+            let e = r.expect_err("taken for gone");
+            assert!(e.contains(why), "{e}");
+        };
+        refused(gone(&mut h), "cannot tell");
+        peers(&mut h, true, 0);
+        h.advance(2 * window);
+        refused(gone(&mut h), "its link is up");
+        peers(&mut h, false, 0);
+        gone(&mut h).expect("silent for the window");
+        // A word from it, over a link that is down again.
+        let at = h.clk().wait;
+        h.core.note_peer_heard(3, at);
+        h.advance(window - 1);
+        refused(gone(&mut h), "heard from");
+        h.advance(1);
+        gone(&mut h).expect("silent for the window");
+        // A lapse of this node's own: it heard nobody meanwhile.
+        h.core.roster.note_lapse();
+        refused(gone(&mut h), "cannot tell");
+        peers(&mut h, false, 1);
+        h.advance(window - 1);
+        refused(gone(&mut h), "cannot tell");
+        h.advance(1);
+        gone(&mut h).expect("silent for the window");
+        h.core.cfg.p2p = false;
+        refused(gone(&mut h), "cannot tell");
+    }
+
     /// Whether a released stream's rows still have to reach the log is asked
     /// of the journal; one that can't be read is not an empty one. A leave
     /// does not end on it, and says so.

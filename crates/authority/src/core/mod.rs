@@ -4763,6 +4763,7 @@ impl Core {
                 }
                 self.note_rtt_samples(now.wait, &links);
                 self.roster.install_links(links, registry_complete, lapses);
+                self.roster.note_links_at(now.wait);
                 self.stream_on_peers(now);
                 self.deleg_on_peers();
                 self.inbox_reroute_if_linked(now, replica, &mut out);
@@ -5988,6 +5989,12 @@ impl Core {
                     result: Ok(ControlOk::Done),
                 });
             }
+            Control::NodeGone { node } => out.push(Action::ControlDone {
+                op,
+                result: self
+                    .node_gone(now, node)
+                    .map(|()| ControlOk::Text(format!("node {node} is gone"))),
+            }),
             Control::EndGrantsOf { node } => {
                 self.on_control_end_grants_of(now, op, node, replica, out)
             }

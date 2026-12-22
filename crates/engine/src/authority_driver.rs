@@ -4523,6 +4523,9 @@ impl Driver {
                 Control::StickyRelease { dirs, wait, why },
                 ControlReply::Text(reply),
             ),
+            SyncRequest::NodeGone { node, reply } => {
+                control(Control::NodeGone { node }, ControlReply::Text(reply))
+            }
             SyncRequest::EndGrantsOf { node, reply } => {
                 control(Control::EndGrantsOf { node }, ControlReply::Text(reply))
             }

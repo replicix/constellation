@@ -629,6 +629,12 @@ pub enum SyncRequest {
         why: constellation_authority::StickyReleaseWhy,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
+    /// Whether `node` is gone as far as this node can tell; the error says
+    /// why it may not be ([`constellation_authority::Control::NodeGone`]).
+    NodeGone {
+        node: u64,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
     /// Plan 46 M1.2 step 11 ("Leave ends grants first"): before the
     /// registry retires `node`, the root ends every delegation it holds
     /// (answered once the log has).

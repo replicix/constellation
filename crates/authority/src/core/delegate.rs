@@ -19543,6 +19543,34 @@ impl Core {
         dirs
     }
 
+    /// `Control::NodeGone { node }`: `Err` says why `node` may be alive. This
+    /// node judges by silence, so it must have been able to hear: linked to
+    /// peers, and knowing who they are, for the whole window.
+    pub(crate) fn node_gone(&self, now: Now, node: NodeId) -> Result<(), String> {
+        let window = i64::try_from(self.dl_t().abandon_heard_window).unwrap_or(i64::MAX);
+        let ago = |at: WaitMs| now.wait.since(at).max(0);
+        let linked = self.roster.links().get(&node).is_some_and(|l| l.connected);
+        let heard = self.link_heard(node).map(ago).filter(|ms| *ms < window);
+        if linked || heard.is_some() {
+            return Err(format!(
+                "node {node} is alive ({}): run `leave` on that node, which makes sure that \
+                 nothing only it has is lost (or pass --force to give that up)",
+                heard.map_or("its link is up".to_string(), |ms| format!(
+                    "heard from {ms} ms ago"
+                ))
+            ));
+        }
+        let listening = self.roster.links_since().map(ago);
+        if !self.cfg.p2p || self.roster.peers_unknown() || listening.is_none_or(|ms| ms < window) {
+            return Err(format!(
+                "this node cannot tell yet whether node {node} is alive; if it is, run `leave` \
+                 there; else try again in {} s (or pass --force)",
+                self.dl_t().abandon_heard_window.div_ceil(1_000)
+            ));
+        }
+        Ok(())
+    }
+
     /// `Control::EndGrantsOf { node }` (the admin form of leave, for a node
     /// that cannot release its own grants, or any node retired by an
     /// operator): the root recalls every stream of `node` and ends it, by

@@ -1064,6 +1064,12 @@ every grant it holds
   with `repair drop-held` first. Not covered: rows the node holds as a
   backup for others. Their owner has them too, but if it loses its disk
   before it ships them and this node has left, they are gone;
+- `leave --node-id N` is for a node that is gone. What only that node has is
+  lost with it, and no other node can say what that is: if it can come back,
+  start it and run the leave there. The root refuses without `--force` a node
+  that is linked or was heard from within `abandon_heard_window`, and one it
+  can't judge: its own links are younger than that window, or it does not
+  know who its peers are;
 - `leave --node-id N` on the root of a node that is gone: a sticky or
   designated grant has no expiry, so a holder the root has not heard from
   within `abandon_heard_window` (the window of `repair abandon` below) is

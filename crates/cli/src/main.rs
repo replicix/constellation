@@ -465,7 +465,9 @@ enum Command {
     },
     /// Permanently leave the cluster (tombstone the registry record).
     /// Omit `--node-id` to leave this mount; pass `--node-id` to retire
-    /// a different (unreachable) member via a still-mounted peer. The
+    /// a different (unreachable) member via a still-mounted peer: changes
+    /// that only that node has can't be recovered afterwards, so if it can
+    /// come back, start it and run the leave there. The
     /// node's delegations are ended first (the admin form runs on the node
     /// that holds the root lease).
     Leave {
@@ -475,8 +477,11 @@ enum Command {
         /// Admin form: retire a different node id.
         #[arg(long)]
         node_id: Option<u64>,
-        /// Skip courtesy refusals (live designation / live foreign lease).
-        /// Never skips an open epoch or a stranded deposed journal.
+        /// Skip courtesy refusals (live designation / live foreign lease)
+        /// and, with `--node-id`, the refusal of a node that is or may be
+        /// alive, which gives up what only it has. Never skips an open
+        /// epoch, a stranded deposed journal or, for this mount's own leave,
+        /// the check that nothing is left behind.
         #[arg(long)]
         force: bool,
     },

@@ -270,6 +270,53 @@ pub async fn fence_frozen_carrier(
     Ok(fenced)
 }
 
+/// Admin form, before the root is asked. A node that may be alive leaves by
+/// itself: only it can tell what it still has, so without `force` it must be
+/// `gone` before anything is fenced. A fence cannot be taken back, and a live
+/// node's answer ends what the two fences below are for. `Err` also says what
+/// was fenced: the leave is then run again on the root there will be.
+pub async fn before_the_root<G>(
+    store: Arc<dyn ObjectStore>,
+    epochs: &EpochManager,
+    (self_id, target): (u64, u64),
+    force: bool,
+    gone: G,
+) -> Result<(), LeaveError>
+where
+    G: std::future::Future<Output = Result<(), String>>,
+{
+    if !force && target != self_id {
+        gone.await.map_err(LeaveError::Other)?;
+    }
+    // A member of a frozen epoch the target carries: no node can take over
+    // while the epoch is open, so no root can retire the target (ADR-22,
+    // ADR-61). Fence it and leave the epoch; the root that then takes over
+    // retires it.
+    if epochs.frozen_carrier() == Some(target) {
+        let partitions = fence_frozen_carrier(store, epochs, self_id, target, force).await?;
+        return Err(LeaveError::CarrierFenced {
+            node_id: target,
+            partitions,
+        });
+    }
+    // Nor may there be a root while members wait for its word on an epoch they
+    // only promised (ADR-99).
+    if epochs.awaits(target) {
+        return Err(fence_awaited(store, epochs, target, force).await?);
+    }
+    Ok(())
+}
+
+/// What the operator who retired `target` from here is told: what nobody but
+/// that node can know.
+pub fn retired_text(target: u64) -> String {
+    format!(
+        "retired node {target} in the registry; changes that only node {target} had can't be \
+         recovered through constellation any more (a node that can come back should be started \
+         and leave by itself instead)"
+    )
+}
+
 /// Admin form: retire a *different* node via a still-mounted peer.
 pub async fn admin_leave(
     store: Arc<dyn ObjectStore>,
@@ -927,6 +974,91 @@ mod tests {
         assert_eq!(fenced, ["p0"]);
         assert!(!epochs.is_open(), "left the epoch");
         assert!(!get_node(store, b).await.unwrap().unwrap().retired);
+    }
+
+    /// Whatever this node waits for `b` with (an epoch it only promised, a
+    /// frozen one `b` carries): `b` is fenced and given up only once it is
+    /// gone, or by `--force`, which asks nobody. Alive, it keeps its lease and
+    /// this node its epoch. Fails with a fence before the question.
+    #[tokio::test]
+    async fn a_node_that_may_be_alive_is_fenced_only_by_force() {
+        use constellation_authority::EpochClaimView;
+        use constellation_net::{EpochActivation, EpochCarrier};
+        for (promised, alive, force) in [
+            (true, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let case = format!("promised {promised}, alive {alive}, force {force}");
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let ls = LeaseStore::new(store.clone(), "p0", LeaseMode::Cas);
+            // (Run out: only `gone` stands between a live node and the fence.)
+            ls.try_create(&Lease::granted("p0", 2, 3, 0)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let epochs = EpochManager::new(1, open_meta(), Peers::disabled());
+            epochs.set_roster(vec![1, 2, 3]);
+            epochs.set_slack(1);
+            epochs.set_claim_view(EpochClaimView {
+                advertised_slack: Some(1),
+                known: 1,
+                ..Default::default()
+            });
+            epochs.handle_propose("2-1".into(), vec![1, 2], vec![], 2, 1);
+            if !promised {
+                epochs.handle_activate(EpochActivation {
+                    epoch_id: "2-1".into(),
+                    members: vec![1, 2],
+                    base: vec![],
+                    carrier: Some(EpochCarrier {
+                        node: 2,
+                        epoch: 3,
+                        expires_unix_ms: 5,
+                    }),
+                    stale_below: 1,
+                });
+            }
+            epochs.check_liveness().await;
+            let waits = || (epochs.awaits(2), epochs.frozen_carrier());
+            let before = waits();
+            assert_eq!(before, (promised, (!promised).then_some(2)), "{case}");
+            let gone = async {
+                assert!(!force, "{case}: asked");
+                (!alive)
+                    .then_some(())
+                    .ok_or_else(|| "node 2 is alive".into())
+            };
+            let e = before_the_root(store.clone(), &epochs, (1, 2), force, gone)
+                .await
+                .unwrap_err();
+            let epoch = ls.get().await.unwrap().unwrap().0.epoch;
+            if alive && !force {
+                assert!(e.to_string().contains("is alive"), "{case}: {e}");
+                assert_eq!((epoch, waits()), (3, before), "{case}: fenced");
+                continue;
+            }
+            match e {
+                LeaveError::AwaitedFenced { .. } => assert!(promised, "{case}"),
+                LeaveError::CarrierFenced { .. } => assert!(!promised, "{case}"),
+                e => panic!("{case}: {e}"),
+            }
+            assert_eq!(epoch, 4, "{case}: not fenced");
+            epochs.check_liveness().await;
+            assert_eq!(waits(), (false, None), "{case}: still waits");
+        }
+        // Nothing to wait for: the root is asked, unless the node is alive.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let epochs = EpochManager::new(1, open_meta(), Peers::disabled());
+        let gone = async { Ok(()) };
+        before_the_root(store.clone(), &epochs, (1, 2), false, gone)
+            .await
+            .unwrap();
+        let alive = async { Err("node 2 is alive".into()) };
+        before_the_root(store, &epochs, (1, 2), false, alive)
+            .await
+            .unwrap_err();
     }
 
     /// Plan 30 §M10: an admin leave fences the retired node's lease — the

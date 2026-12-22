@@ -1395,7 +1395,8 @@ Operational rules:
   `constellation leave --node-id` for it (`status.epoch.unblock` gives the
   command) on a root, or, if there is none, on the waiting member: there it
   fences the node's leases without retiring it, and the leave is run again on
-  the root that takes over. Unshipped writes that only the lost node held are
+  the root that takes over. A node heard from within `abandon_heard_window` is
+  not fenced without `--force`. Unshipped writes that only the lost node held are
   lost, as at any leave
   ([ADR-99](../../explanation/DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer)).
 - After an upgrade from a version without this rule, a takeover may wait until
