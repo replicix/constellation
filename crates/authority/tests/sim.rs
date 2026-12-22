@@ -613,6 +613,7 @@ fn replay_seed() {
         Ok("locks-outwaited-end-lost") => locks_outwaited_end_lost_config(),
         Ok("locks-stale-note-new-root") => locks_stale_note_new_root_config(),
         Ok("locks-release-in-recall") => locks_release_in_recall_config(),
+        Ok("locks-only-dead-root") => locks_only_dead_root_config(),
         Ok("locks-released-writes") => with_lock_writes(locks_released_delegated_config(), "d2"),
         Ok("locks-failover-backup-writes") => with_lock_writes(locks_failover_backup_config(), ""),
         Ok("locks-writes") => with_lock_writes(locks_config(), ""),
@@ -10138,6 +10139,7 @@ fn base_config(label: &str) -> SimConfig {
         "locks-outwaited-end-lost" => locks_outwaited_end_lost_config(),
         "locks-stale-note-new-root" => locks_stale_note_new_root_config(),
         "locks-release-in-recall" => locks_release_in_recall_config(),
+        "locks-only-dead-root" => locks_only_dead_root_config(),
         "locks-released-delegated" => locks_released_delegated_config(),
         "locks-writes" => with_lock_writes(locks_config(), ""),
         "locks-delegated-writes" => with_lock_writes(locks_delegated_config(), "d2"),
@@ -23200,6 +23202,55 @@ fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
     // The grow's take left the stream's own record in place: the path ran.
     let kept: u64 = report.stats.values().map(|s| s.lock_move_kept_of_gen).sum();
     assert!(kept >= 1, "the grow kept no record of the stream: {kept}");
+}
+
+/// Every operation is a lock turn on a file of `d1` (node 2's). The root takes
+/// `d1` back, cannot upload that, and dies for good: its delegate has handed
+/// the locks to a dead root, and the next root inherits a delegation that is
+/// never renewed. No file operation comes along to make a node look at the
+/// lease or to make the next root ask for `d1`.
+fn locks_only_dead_root_config() -> SimConfig {
+    SimConfig {
+        delegations: vec![("d1".into(), 2)],
+        cross_ratio: 0.0,
+        lock_files: 1,
+        lock_ratio: 1.0,
+        lock_dir: Some("d1".into()),
+        ops_per_client: 12,
+        // A reboot would bring the root back, alive but unable to upload.
+        clock_faults: false,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 1_500,
+                kind: FaultKind::S3RuleFor {
+                    rule: Rule::new(
+                        Some(1),
+                        OpKind::Put,
+                        "log/",
+                        When::From(1),
+                        Fault::Status(500),
+                    ),
+                    for_ms: 60_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::UndelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 1_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 2_500,
+                kind: FaultKind::CrashNode {
+                    node: 1,
+                    restart_ms: None,
+                    keep_journal: false,
+                },
+            },
+        ],
+        ..delegated_config()
+    }
 }
 
 /// `locks-unlinked-delegated-partition` without the unlinks: the lock

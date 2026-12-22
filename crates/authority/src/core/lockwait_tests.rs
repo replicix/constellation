@@ -1,0 +1,278 @@
+//! A lock request that waits is demand, as a file operation is: a program that
+//! only takes locks must not wait for some other program's write to make a
+//! node look at the lease, or a root ask for a subtree back.
+//!
+//! Node 3 is the delegate of generation 7 over `/d` in the requester's tests,
+//! node 1 the root in the root's.
+
+use super::*;
+use crate::core::delegate::RecallPhase;
+use crate::core::jobs::JobKind;
+use crate::event::Control;
+use constellation_fs_core::Ino;
+use constellation_meta::locks::LockMode;
+
+const GEN: u64 = 7;
+const TTL_MS: u64 = 10_000;
+
+/// Node 3, whose generation the root (node 1) recalled before it died: the
+/// subtree's locks are the root's again, the log has not ended the stream, and
+/// nothing answers at node 1.
+fn delegate_of_a_dead_root() -> (Harness, Ino) {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.cfg.ttl_ms = TTL_MS;
+    h.core.cfg.inbox_p2p_grace_ms = 0;
+    h.core.lease.cached_holder = Some(1);
+    let dir = delegated_to_me(&h.meta, 3);
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    let wait = h.clk().wait;
+    h.core.dl.handed_back.insert(GEN, (1, wait, true));
+    h.core.dl.mine.get_mut(&GEN).expect("installed").stopped = true;
+    let now = h.clk();
+    h.core.note_p2p_result(now, 1, false);
+    assert!(!h.core.reaches(now, 1), "node 1 is reached");
+    (h, dir)
+}
+
+fn root_lease(expires: i64) -> Lease {
+    Lease {
+        ttl_ms: TTL_MS,
+        ..lease_of(1, 1, expires)
+    }
+}
+
+fn lock(h: &mut Harness, op: u64, ino: Ino) -> Vec<Action> {
+    h.step(Event::Control {
+        op: OpId(op),
+        req: Control::Lock {
+            ino,
+            mode: LockMode::Exclusive,
+            blocking: true,
+            waited_ms: 0,
+        },
+    })
+}
+
+/// What a waiting request did over `ms`: the times (from the start) of its
+/// lease reads, answered at once with `lease(t)`, and of the first acquisition
+/// it asked for. Nothing else happens on the node: only the request's own
+/// retries fire.
+fn wait_out(
+    h: &mut Harness,
+    mut out: Vec<Action>,
+    ms: u64,
+    lease: impl Fn(u64) -> Lease,
+) -> (Vec<u64>, Option<u64>) {
+    let mut reads = Vec::new();
+    let mut t = 0;
+    loop {
+        let mut retries = timers(&out, TimerKind::LockRetry);
+        while let Some((op, _)) = s3_ops(&out)
+            .into_iter()
+            .find(|(_, op)| matches!(op, S3Op::LeaseGet))
+        {
+            reads.push(t);
+            assert!(reads.len() < 1_000, "reads without a pause: {reads:?}");
+            out = h.step(Event::S3 {
+                op,
+                result: S3Result::LeaseGet(Ok(Some((lease(t), tag())))),
+            });
+            retries.extend(timers(&out, TimerKind::LockRetry));
+            if h.core.job() == Some(JobKind::Acquire) {
+                return (reads, Some(t));
+            }
+        }
+        if t >= ms {
+            return (reads, None);
+        }
+        let [retry] = retries[..] else {
+            panic!("the request has {} retries armed at {t} ms", retries.len());
+        };
+        h.advance(500);
+        t += 500;
+        out = h.step(Event::Timer { id: retry });
+    }
+}
+
+/// The root died for good: the request alone finds its lease run out, one ttl
+/// after it first saw it, and asks for the lease. It reads twice, not at every
+/// retry. Before, it read once and then only knocked at the dead root.
+#[test]
+fn a_waiting_lock_request_takes_over_from_a_dead_root() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let end = h.now.0 + TTL_MS as i64;
+    let out = lock(&mut h, 900, dir);
+    let (reads, acquired) = wait_out(&mut h, out, 60_000, |_| root_lease(end));
+    assert_eq!(acquired, Some(TTL_MS), "lease reads at {reads:?}");
+    assert_eq!(reads, vec![0, TTL_MS]);
+}
+
+/// A root that lives and renews, only out of this node's reach, keeps its
+/// lease: the request waits, at one read per ttl.
+#[test]
+fn a_waiting_lock_request_leaves_a_live_root_its_lease() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let start = h.now.0;
+    let out = lock(&mut h, 901, dir);
+    let (reads, acquired) = wait_out(&mut h, out, 60_000, |t| {
+        root_lease(start + t as i64 + TTL_MS as i64)
+    });
+    assert_eq!(acquired, None, "claimed a lease that is renewed");
+    assert_eq!(reads.len(), 7, "one read per ttl: {reads:?}");
+}
+
+/// With S3 away a read tells nothing: it is not repeated in the step that
+/// failed, nor sooner than an operation behind an unreachable holder retries.
+#[test]
+fn a_failed_lease_read_of_a_waiting_lock_request_is_paced() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    h.core.cfg.forward_timeout_ms = 2_000;
+    let end = h.now.0 + TTL_MS as i64;
+    let mut out = lock(&mut h, 902, dir);
+    let mut reads = 0;
+    for step in 0..41 {
+        let mut retries = timers(&out, TimerKind::LockRetry);
+        while let Some((op, _)) = s3_ops(&out)
+            .into_iter()
+            .find(|(_, op)| matches!(op, S3Op::LeaseGet))
+        {
+            reads += 1;
+            assert!(reads < 100, "reads without a pause");
+            let result = if step == 0 {
+                Ok(Some((root_lease(end), tag())))
+            } else {
+                Err(crate::event::S3Failure("away".into()))
+            };
+            out = h.step(Event::S3 {
+                op,
+                result: S3Result::LeaseGet(result),
+            });
+            retries.extend(timers(&out, TimerKind::LockRetry));
+        }
+        assert_eq!(retries.len(), 1, "step {step}: {out:?}");
+        h.advance(500);
+        out = h.step(Event::Timer { id: retries[0] });
+    }
+    // One at the start, then every 2 s from 10 s to 20 s.
+    assert!((5..=7).contains(&reads), "{reads} reads in 20 s");
+}
+
+/// The root the stream was handed back to is dead and another node has taken
+/// over: the request goes to the new root.
+#[test]
+fn a_lock_request_asks_the_new_root_when_the_old_one_is_gone() {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    h.core.lease.cached_holder = Some(2);
+    let out = lock(&mut h, 903, dir);
+    let asked: Vec<NodeId> = sends(&out)
+        .iter()
+        .filter(|(_, m)| matches!(m, PeerMsg::LockRequest { .. }))
+        .map(|(to, _)| *to)
+        .collect();
+    assert_eq!(asked, vec![2], "{out:?}");
+}
+
+/// Node 1, root since node 2 died, inherited node 3's generation. `blocked`:
+/// its window ran out and its end waits for node 2.
+fn root_behind_a_dead_one(blocked: bool) -> (Harness, Ino) {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.cfg.delegation_ttl_ms = 1_000;
+    h.hold(1, None);
+    h.core.lease.prev_holder = Some(2);
+    let dir = delegated_to_me(&h.meta, 3);
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    assert!(!h.core.dl.gens[&GEN].prev_roots.is_empty());
+    if blocked {
+        h.core.dw.set_until_for_tests(GEN, h.clk().wait);
+        h.core.on_deleg_expiry(h.clk(), GEN, &h.meta, &mut out);
+        assert!(h.core.dl.gens[&GEN].prev_blocked);
+    }
+    assert_eq!(h.core.dl.gens[&GEN].recall, RecallPhase::None);
+    (h, dir)
+}
+
+fn recalls(out: &[Action]) -> usize {
+    sends(out)
+        .iter()
+        .filter(|(to, m)| *to == 3 && matches!(m, PeerMsg::ReleaseRequest { gen: GEN, .. }))
+        .count()
+}
+
+fn peer_lock(h: &mut Harness, from: NodeId, req: u64, ino: Ino) -> Vec<Action> {
+    h.step(Event::Peer {
+        from,
+        msg: PeerMsg::LockRequest {
+            req: OpId(req),
+            ino,
+            mode: LockMode::Exclusive,
+            blocking: true,
+            sent: h.honour(),
+            clock: 1,
+            incarnation: 1,
+            waited_ms: 0,
+        },
+    })
+}
+
+/// The end of a silent generation waits for a dead previous root: a lock
+/// request, the root's own client's, the delegate's or a third node's, asks the
+/// delegate for the subtree, once. Nothing is granted or ended by it.
+#[test]
+fn a_lock_request_recalls_a_generation_whose_end_waits_for_a_dead_root() {
+    for from in [1, 3, 4] {
+        let (mut h, dir) = root_behind_a_dead_one(true);
+        let out = match from {
+            1 => lock(&mut h, 910, dir),
+            n => peer_lock(&mut h, n, 910, dir),
+        };
+        assert_eq!(recalls(&out), 1, "from node {from}: {out:?}");
+        assert!(!h.core.dl.gens[&GEN].ended);
+        assert!(h
+            .meta
+            .locks()
+            .conflicting(dir, 99, LockMode::Exclusive, h.clk().wait)
+            .is_empty());
+        let out = peer_lock(&mut h, 4, 911, dir);
+        assert_eq!(recalls(&out), 0, "asked twice: {out:?}");
+    }
+}
+
+/// The delegate's answer to that recall settles the dead root, the generation
+/// ends, and the subtree's locks are this root's to grant.
+#[test]
+fn the_delegates_answer_ends_the_wait() {
+    let (mut h, dir) = root_behind_a_dead_one(true);
+    let out = lock(&mut h, 920, dir);
+    assert_eq!(recalls(&out), 1);
+    h.core.dl.gens.get_mut(&GEN).unwrap().recall = RecallPhase::Drained(0);
+    let mut out = Vec::new();
+    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+    assert!(h.core.dl.gens[&GEN].ended);
+}
+
+/// Inside the window the delegate serves its locks: no recall. Nor by an
+/// expiry without a request, nor by a root whose lease has run out.
+#[test]
+fn a_generation_is_not_recalled_for_a_lock_without_need() {
+    let (mut h, dir) = root_behind_a_dead_one(false);
+    let out = peer_lock(&mut h, 4, 930, dir);
+    assert_eq!(recalls(&out), 0, "inside the window: {out:?}");
+
+    let (mut h, _) = root_behind_a_dead_one(true);
+    h.advance(2_000);
+    h.core.dw.set_until_for_tests(GEN, h.clk().wait);
+    let mut out = Vec::new();
+    h.core.on_deleg_expiry(h.clk(), GEN, &h.meta, &mut out);
+    assert_eq!(recalls(&out), 0, "without a request: {out:?}");
+
+    let (mut h, dir) = root_behind_a_dead_one(true);
+    h.advance(60_000);
+    let out = peer_lock(&mut h, 4, 931, dir);
+    assert_eq!(recalls(&out), 0, "with the lease run out: {out:?}");
+}

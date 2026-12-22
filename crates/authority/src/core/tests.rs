@@ -126937,3 +126937,6 @@ mod leftover_tests;
 
 #[path = "leavehold_tests.rs"]
 mod leavehold;
+
+#[path = "lockwait_tests.rs"]
+mod lockwait;
