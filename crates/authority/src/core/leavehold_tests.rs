@@ -1176,3 +1176,48 @@ fn an_operators_leave_waits_for_the_groups_that_name_the_node() {
         }
     }
 }
+
+/// A backup that sealed its root's epoch claims it, and the root comes back
+/// with its lease and without that backup: the watch, which looked while the
+/// claim was collecting, looks again after it lost, and the role ends. Kept,
+/// it held up the node's leave for good (label leave-holds, seed 1523).
+#[test]
+fn a_sealed_backup_whose_claim_lost_reads_that_it_is_not_listed() {
+    let mut p = Pair::new();
+    p.write(1, "a");
+    let b = &mut p.backup;
+    b.core.bk.sealed = 1;
+    let watch = |b: &mut Harness| {
+        b.advance(20_000);
+        let id = b.core.bk.watch_timer.expect("the watch is not armed");
+        b.step(Event::Timer { id })
+    };
+    // The claim has fetched a tail; the watch leaves it alone.
+    b.core.bk.fetched = vec![crate::core::seal_tail::FetchedTail {
+        epoch: 1,
+        config_version: 1,
+        members: vec![1, 2],
+        through: 0,
+        kept_owner: None,
+    }];
+    let out = watch(b);
+    assert_eq!(lease_gets(&out).len(), 0, "read under a claim: {out:?}");
+    // The claim won, and lost the lease before its gate took the tail in.
+    b.core.bk.fetched.clear();
+    b.hold(2, None);
+    let out = watch(b);
+    assert_eq!(lease_gets(&out).len(), 0, "read as the root: {out:?}");
+    b.core.lease.held = None;
+    // S3 does not answer the read.
+    let out = watch(b);
+    b.step(Event::S3 {
+        op: lease_gets(&out)[0],
+        result: S3Result::LeaseGet(Err(crate::event::S3Failure("away".into()))),
+    });
+    let out = watch(b);
+    let mut lease = root_lease(1, 1, Ms(b.now.0 + 30_000));
+    lease.config_version = 9;
+    answer_job_read(b, &out, lease);
+    assert_eq!(b.core.bk.role, None, "still a backup");
+    assert_eq!(tail_rids(b), [] as [Rid; 0]);
+}

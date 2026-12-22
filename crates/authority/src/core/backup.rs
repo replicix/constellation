@@ -7574,19 +7574,26 @@ impl Core {
         let Some(role) = self.bk.role else {
             return;
         };
+        if self.bk.takeover_get.is_some() || self.epoch.open {
+            // (The read's answer looks again. `epoch.open`: rule (b) — a member
+            // of an open epoch never seals; `backup_watch_after_epoch` resumes
+            // the watch.)
+            return;
+        }
+        // Plan 43 C1-3: a claim that fetched a group's tail holds it as
+        // a sealed backup's until its gate applies it; the seal watch
+        // must not read the lease and discard it as "not listed". It looks
+        // again for as long as there is the role, however the claim ends: one
+        // that lost to the holder, which came back and may not list this node
+        // any more, failed or was deposed in its gate leaves the role to the
+        // watch.
         if self.lease.held.is_some()
-            || self.bk.takeover_get.is_some()
-            || self.epoch.open
-            // Plan 43 C1-3: a claim that fetched a group's tail holds it as
-            // a sealed backup's until its gate applies it; the seal watch
-            // must not read the lease and discard it as "not listed".
             || !self.bk.fetched.is_empty()
             || self.bk.tf.is_some()
             || self.bk.kept.is_some()
             || self.bk.kept_union.is_some()
         {
-            // (`epoch.open`: rule (b) — a member of an open epoch never
-            // seals; `backup_watch_after_epoch` resumes the watch.)
+            self.arm_backup_watch(now, out);
             return;
         }
         // EC2 follow-up 3b: a restarted backup has heard nothing because
