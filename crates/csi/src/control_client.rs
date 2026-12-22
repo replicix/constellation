@@ -44,6 +44,15 @@ pub struct SubtreeQuotaParams {
     pub max_bytes: Option<u64>,
 }
 
+/// An engine's membership of its pool's registry, as `node.status` says it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Membership {
+    /// `false` once it left (`node.leave`) or was retired.
+    pub enrolled: bool,
+    /// A leave of it that is under way, or whose outcome is not known.
+    pub leave: Option<String>,
+}
+
 /// An async client of one engine pod's control protocol, scoped to exactly
 /// the methods plan 37's Controller/Node/Identity services need (§4, §5).
 /// Every method name matches its control-protocol method 1:1
@@ -167,10 +176,9 @@ pub trait ControlClient: Send + Sync {
     async fn peers_list(&self) -> Result<PeerListing, ControlError> {
         Err(ControlError::unsupported("peers.list is not wired here"))
     }
-    /// `node.status`'s `enrolled`: `false` once the engine left the pool's
-    /// registry (`node.leave`) — what the node plugin's idle GC asks after
-    /// a pass that died between its leave and its cleanup.
-    async fn node_enrolled(&self) -> Result<bool, ControlError> {
+    /// `node.status`'s `enrolled` and `leave`: what the node plugin and the
+    /// controller ask to learn how a `node.leave` ended.
+    async fn node_membership(&self) -> Result<Membership, ControlError> {
         Err(ControlError::unsupported("node.status is not wired here"))
     }
 }

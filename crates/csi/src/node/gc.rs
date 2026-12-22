@@ -37,19 +37,23 @@
 //! `node.leave{force: false}` (it flushes its journal, releases its leases
 //! and tombstones its registry record), then [`NodeEngines::forget_unit`]
 //! deletes the pod and removes the identity: the unit's next pod is a
-//! fresh node that replays the pool's log. A refused leave (an open
-//! continuation epoch, a stranded journal) puts the identity back and
-//! keeps the pod, and the next pass tries again.
+//! fresh node that replays the pool's log. A call that fails (a refusal, a
+//! timeout) does not say how the leave ended, so the engine is asked
+//! (`node.status`): still a member and no leave under way (an open
+//! continuation epoch, a stranded journal) puts the identity back and keeps
+//! the pod, and the next pass tries again; a leave still under way, or no
+//! answer, keeps the pod with the identity aside; left, and it goes.
 //!
 //! **A pass that ends between those steps** (the plugin stopped or
 //! crashed) leaves the identity aside. Each pass first settles such units:
-//! a pod still up is asked `node.status` — left already: forgotten;
-//! enrolled: the identity goes back. A fresh identity in place next to it
+//! a pod still up is asked `node.status` — left already: forgotten; a leave
+//! under way: left as it is; enrolled: the identity goes back. A fresh identity in place next to it
 //! (a stage started a pod on a new one first) means the aside one is an
 //! older incarnation's that can never go back: it is retired, the fresh
 //! one and its pod untouched (a ghost record of the old one is logged as
-//! possible). With no pod to ask (or none
-//! answering for five minutes) the unit is forgotten: a new pod then
+//! possible). With no pod to ask (or one not
+//! answering for five minutes whose state holds nothing the log does not;
+//! otherwise it stays, with a warning) the unit is forgotten: a new pod then
 //! starts as a fresh node, which at worst leaves the old record behind if
 //! the leave never ran — never a pod crash-looping on a state dir that
 //! has left. An engine still waiting
@@ -232,24 +236,50 @@ impl NodeService {
                 }
             }
             let has_pod = units.iter().any(|u| u.unit == unit);
-            let enrolled = match engines.existing(&unit).await {
-                Ok(Some(engine)) => engine.client.node_enrolled().await.ok(),
+            let asked = match engines.existing(&unit).await {
+                Ok(Some(engine)) => engine.client.node_membership().await.ok(),
                 _ => None,
             };
-            let outcome = match enrolled {
-                Some(true) => match engines.restore_identity(&unit).await {
+            let outcome = match asked {
+                // Its caller gave up, the engine did not: whatever it says
+                // about being enrolled is not the end of it.
+                Some(m) if m.leave.is_some() => {
+                    tracing::warn!(unit, "the engine's leave is still under way; asked again");
+                    Collected::Kept("its leave is still under way".into())
+                }
+                Some(m) if m.enrolled => match engines.restore_identity(&unit).await {
                     Ok(()) => {
                         tracing::info!(unit, "the engine never left; its node identity is back");
                         Collected::Kept("its leave never ran".into())
                     }
                     Err(e) => Collected::Kept(format!("restoring its identity: {e}")),
                 },
-                // Left already, or nothing (for long enough) to ask.
-                Some(false) => self.forget(engines, &unit, "it left already").await,
-                None if !has_pod || now >= since.saturating_add(300) => {
-                    self.forget(engines, &unit, "no engine to ask").await
+                // Left already, or no pod at all to ask.
+                Some(_) => self.forget(engines, &unit, "it left already").await,
+                None if !has_pod => self.forget(engines, &unit, "no engine to ask").await,
+                // A pod that has not answered for long: it goes only with a
+                // state that holds nothing the log does not.
+                None if now >= since.saturating_add(300) => {
+                    let kept = match engines.aside_holds(&unit).await {
+                        Ok(None) => None,
+                        Ok(Some(held)) => Some(format!("its state holds {held}")),
+                        Err(e) => Some(format!("its state cannot be read ({e})")),
+                    };
+                    match kept {
+                        None => self.forget(engines, &unit, "no engine to ask").await,
+                        Some(why) => {
+                            tracing::warn!(
+                                unit,
+                                "the engine pod cannot be asked and {why}; kept. \
+                                It is asked again every pass; its state is under node-identity/ \
+                                on this node"
+                            );
+                            Collected::Kept(format!("cannot ask its engine, and {why}"))
+                        }
+                    }
                 }
-                None => continue,
+                // Not yet: and `collect` is not to touch it meanwhile.
+                None => Collected::Kept("its engine does not answer yet".into()),
             };
             done.push((unit, outcome));
         }
@@ -348,12 +378,28 @@ impl NodeService {
             })
             .await
         {
-            tracing::warn!(unit, pod = %engine.pod, why, error = %e,
-                "the engine pod could not leave the registry; kept for the next pass");
-            if let Err(e) = engines.restore_identity(unit).await {
-                tracing::warn!(unit, error = %e, "restoring the node identity after a refused leave");
+            // The call failing does not say how the leave ended: ask.
+            let kept = match engine.client.node_membership().await {
+                Ok(m) if m.leave.is_some() => Some(format!(
+                    "node.leave: {e}; the leave is still under way, asked again"
+                )),
+                Ok(m) if m.enrolled => {
+                    if let Err(e) = engines.restore_identity(unit).await {
+                        tracing::warn!(unit, error = %e,
+                            "restoring the node identity after a refused leave");
+                    }
+                    Some(format!("node.leave: {e}"))
+                }
+                Ok(_) => None,
+                Err(status) => Some(format!(
+                    "node.leave: {e}; node.status: {status}, so how it ended is asked again"
+                )),
+            };
+            if let Some(kept) = kept {
+                tracing::warn!(unit, pod = %engine.pod, why,
+                    "the engine pod did not leave the registry; kept for the next pass: {kept}");
+                return Some(Collected::Kept(kept));
             }
-            return Some(Collected::Kept(format!("node.leave: {e}")));
         }
         tracing::info!(unit, pod = %engine.pod, why,
             "engine pod left the pool's registry; deleting it");

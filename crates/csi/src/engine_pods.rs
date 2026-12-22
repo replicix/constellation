@@ -2109,8 +2109,8 @@ impl EnginePodManager {
 
 fn retiring_error(name: &str) -> ControlError {
     ControlError::unavailable(format!(
-        "engine pod {name} is being retired (reaped or replaced) by another controller replica; \
-         retry"
+        "engine pod {name} is being retired (reaped or replaced), or its engine is leaving its \
+         pool; retry"
     ))
 }
 
@@ -2353,8 +2353,8 @@ async fn remove_spent(dir: &std::path::Path) -> Result<(), String> {
 
 /// Ask a controller-owned pod about to be deleted on purpose to leave the
 /// pool's registry (its state is an `emptyDir`: whatever runs next under its
-/// name is a new node). A refusal or no answer is the error; whether the pod
-/// goes anyway is `controller_pods::judge`'s.
+/// name is a new node). A refusal or no answer is the error; what became of
+/// the leave is `controller_pods::ask_to_go`'s to find out.
 async fn leave_before_delete(name: &str, client: &dyn ControlClient) -> Result<(), ControlError> {
     let left = client
         .node_leave(LeaveParams {
@@ -3078,6 +3078,20 @@ impl NodeEngines for NodeEnginePods {
             .collect())
     }
 
+    async fn aside_holds(&self, unit: &str) -> Result<Option<String>, ControlError> {
+        let db = self
+            .identities_dir()
+            .join(leaving_name(unit))
+            .join("meta.db");
+        let read = tokio::task::spawn_blocking(move || inspect_store(&db))
+            .await
+            .map_err(|e| ControlError::failed(format!("the task that reads the store: {e}")))?
+            .map_err(|e| ControlError::failed(e.to_string()))?;
+        Ok(read
+            .filter(|s| !s.unshipped.is_empty())
+            .map(|s| s.unshipped.to_string()))
+    }
+
     async fn forget_unit(&self, unit: &str) -> Result<(), ControlError> {
         let identities = self.identities_dir();
         // Aside first, atomically (a rename inside the root-owned
@@ -3573,6 +3587,23 @@ mod tests {
         plugin.forget_unit("unit-a").await.unwrap();
         plugin.forget_unit("unit-a").await.unwrap();
         assert!(entries(&identities).is_empty());
+    }
+
+    /// What an identity set aside holds is read from its store; a store
+    /// that is open cannot be read, which is not "nothing".
+    #[tokio::test]
+    async fn an_identity_aside_says_what_it_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let identities = root.path().join("node-identity");
+        let plugin = plugin_at(root.path()).await;
+        std::fs::create_dir_all(identities.join(leaving_name("unit-b"))).unwrap();
+        assert_eq!(plugin.aside_holds("unit-b").await.unwrap(), None);
+        let aside = identities.join(leaving_name("unit-a"));
+        identity_with_unshipped(&aside);
+        let held = plugin.aside_holds("unit-a").await.unwrap().expect("holds");
+        assert!(held.contains("journal rows"), "{held}");
+        let _open = constellation_meta::Meta::open(aside.join("meta.db")).unwrap();
+        assert!(plugin.aside_holds("unit-a").await.is_err());
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@
 //! §12: "a throwaway local `EngineProfile` ... so the sanity suite never
 //! touches real S3").
 
-use super::{ControlClient, Engines, Handle, PoolRef, SubtreeQuotaParams};
+use super::{ControlClient, Engines, Handle, Membership, PoolRef, SubtreeQuotaParams};
 use async_trait::async_trait;
 use constellation_control::fd::OwnedFd;
 use constellation_control::proto::types::{
@@ -16,7 +16,7 @@ use constellation_control::proto::types::{
     SnapshotStatus, UnshippedReport, ViewInfo, ViewListParams, ViewListing, ViewMountParams,
     ViewStatsParams, ViewStatsReport, ViewUnmountParams, XattrOp, XattrParams, XattrResult,
 };
-use constellation_control::proto::ControlError;
+use constellation_control::proto::{ControlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,6 +166,13 @@ pub struct InMemoryControl {
     readdir_failures: Mutex<BTreeMap<String, ControlError>>,
     /// How many of the next `node.leave` calls are refused.
     leave_refusals: AtomicU32,
+    /// The next `node.leave` outlives its caller's bound.
+    leave_hangs: std::sync::atomic::AtomicBool,
+    /// The next `node.leave` lands and its answer is lost; with `true`
+    /// inside, the engine cannot be reached after it.
+    leave_answer_lost: Mutex<Option<bool>>,
+    /// A leave is under way ([`InMemoryControl::hang_next_leave`]).
+    leave_running: std::sync::atomic::AtomicBool,
     unshipped: std::sync::Mutex<Option<UnshippedReport>>,
 }
 
@@ -249,6 +256,9 @@ impl InMemoryControl {
             leaves: Mutex::default(),
             readdir_failures: Mutex::default(),
             leave_refusals: AtomicU32::new(0),
+            leave_hangs: Default::default(),
+            leave_answer_lost: Default::default(),
+            leave_running: Default::default(),
             unshipped: Default::default(),
         }
     }
@@ -719,6 +729,25 @@ impl InMemoryControl {
     /// epoch does).
     pub fn refuse_next_leaves(&self, n: u32) {
         self.leave_refusals.store(n, Ordering::SeqCst);
+    }
+
+    /// The next `node.leave` times out for its caller and goes on, until
+    /// [`Self::finish_hung_leave`].
+    pub fn hang_next_leave(&self) {
+        self.leave_hangs.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `node.leave` is done but its caller sees an error; with
+    /// `then_unreachable`, every later question fails too.
+    pub fn lose_next_leave_answer(&self, then_unreachable: bool) {
+        *self.leave_answer_lost.lock().unwrap() = Some(then_unreachable);
+    }
+
+    /// The leave that outlived its caller ends.
+    pub fn finish_hung_leave(&self, left: bool) {
+        if self.leave_running.swap(false, Ordering::SeqCst) && left {
+            self.leaves.lock().unwrap().push(None);
+        }
     }
 
     /// The next `browse.readdir` of `path` fails with `error` (once).
@@ -1701,6 +1730,25 @@ impl ControlClient for InMemoryControl {
     async fn node_leave(&self, params: LeaveParams) -> Result<Ack, ControlError> {
         self.note("node.leave");
         self.gate_check()?;
+        if self.leave_running.load(Ordering::SeqCst) {
+            return Err(ControlError::failed(
+                "a leave of this node is already under way",
+            ));
+        }
+        if let Some(then_unreachable) = self.leave_answer_lost.lock().unwrap().take() {
+            self.leaves.lock().unwrap().push(params.node_id);
+            if then_unreachable {
+                self.mark_unreachable();
+            }
+            return Err(ControlError::unavailable("the connection closed"));
+        }
+        if self.leave_hangs.swap(false, Ordering::SeqCst) {
+            self.leave_running.store(true, Ordering::SeqCst);
+            return Err(ControlError::new(
+                ErrorKind::Timeout,
+                "node.leave did not finish within 30s",
+            ));
+        }
         if self
             .leave_refusals
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -1725,10 +1773,19 @@ impl ControlClient for InMemoryControl {
             .ok_or_else(|| ControlError::unsupported("no report set"))
     }
 
-    async fn node_enrolled(&self) -> Result<bool, ControlError> {
+    async fn node_membership(&self) -> Result<Membership, ControlError> {
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(ControlError::unavailable("engine pod is unreachable"));
+        }
         self.note("node.status");
         self.gate_check()?;
-        Ok(!self.leaves.lock().unwrap().contains(&None))
+        Ok(Membership {
+            enrolled: !self.leaves.lock().unwrap().contains(&None),
+            leave: self
+                .leave_running
+                .load(Ordering::SeqCst)
+                .then(|| "under way".to_string()),
+        })
     }
 
     async fn node_id(&self) -> Result<u64, ControlError> {

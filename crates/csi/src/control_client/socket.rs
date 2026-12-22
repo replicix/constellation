@@ -17,6 +17,7 @@
 //!   that stops answering must fail the CSI RPC (which the sidecar
 //!   retries), not park it until the gRPC deadline.
 
+use super::Membership;
 use super::{ControlClient, SubtreeQuotaParams};
 use async_trait::async_trait;
 use constellation_control::fd::OwnedFd;
@@ -262,8 +263,12 @@ impl ControlClient for SocketControlClient {
         self.call::<NodeUnshipped>(Default::default()).await
     }
 
-    async fn node_enrolled(&self) -> Result<bool, ControlError> {
-        Ok(self.call::<NodeStatus>(Default::default()).await?.enrolled)
+    async fn node_membership(&self) -> Result<Membership, ControlError> {
+        let status = self.call::<NodeStatus>(Default::default()).await?;
+        Ok(Membership {
+            enrolled: status.enrolled,
+            leave: status.leave,
+        })
     }
 }
 

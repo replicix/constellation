@@ -128,6 +128,14 @@ pub trait NodeEngines: Send + Sync {
     /// [`Self::discard_superseded_aside`] kept, once they can be.
     async fn sweep_spent(&self) {}
 
+    /// What the state of `unit`'s identity set aside holds that the log
+    /// does not, read from its store (`None`: nothing). An error when it
+    /// cannot be read, as while an engine has it open.
+    async fn aside_holds(&self, unit: &str) -> Result<Option<String>, ControlError> {
+        let _ = unit;
+        Ok(None)
+    }
+
     // ---- plan 37 §8: rollouts (crate::node::rollout) ----
 
     /// This node's engine pods (ready, serving) whose spec differs from the
@@ -300,6 +308,9 @@ pub struct InMemoryNodeEngines {
     fresh: Mutex<std::collections::BTreeSet<String>>,
     /// Units whose superseded aside identity was retired, in order.
     discarded: Mutex<Vec<String>>,
+    /// unit → what the store of its aside identity holds that the log
+    /// does not.
+    aside_holds: Mutex<BTreeMap<String, String>>,
 }
 
 fn unix_now() -> u64 {
@@ -330,6 +341,7 @@ impl InMemoryNodeEngines {
             forgotten: Mutex::default(),
             fresh: Mutex::default(),
             discarded: Mutex::default(),
+            aside_holds: Mutex::default(),
         }
     }
 
@@ -351,6 +363,14 @@ impl InMemoryNodeEngines {
     /// aside (the plugin and the pod died mid-collect; a stage came first).
     pub fn make_fresh_identity(&self, unit: &str) {
         self.fresh.lock().unwrap().insert(unit.to_string());
+    }
+
+    /// The aside identity of `unit` holds `what`, which the log does not.
+    pub fn set_aside_holds(&self, unit: &str, what: &str) {
+        self.aside_holds
+            .lock()
+            .unwrap()
+            .insert(unit.to_string(), what.to_string());
     }
 
     /// The units whose superseded aside identity was retired.
@@ -646,6 +666,10 @@ impl NodeEngines for InMemoryNodeEngines {
             .iter()
             .map(|(u, t)| (u.clone(), *t))
             .collect())
+    }
+
+    async fn aside_holds(&self, unit: &str) -> Result<Option<String>, ControlError> {
+        Ok(self.aside_holds.lock().unwrap().get(unit).cloned())
     }
 
     async fn forget_unit(&self, unit: &str) -> Result<(), ControlError> {

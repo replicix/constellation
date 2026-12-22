@@ -1799,6 +1799,97 @@ async fn the_identity_is_aside_through_the_leave_and_back_if_refused() {
     assert_eq!(rig.engines.forgotten(), vec![unit]);
 }
 
+/// A `node.leave` that outlives its caller's bound goes on at the engine:
+/// the identity stays aside until the engine says how it ended.
+#[tokio::test]
+async fn an_identity_stays_aside_while_its_leave_runs() {
+    for left in [true, false] {
+        let rig = Rig::new();
+        let control = rig.plant().await;
+        rig.stage(&rig.staging()).await.unwrap();
+        rig.unstage().await.unwrap();
+        let unit = rig.unit();
+        control.hang_next_leave();
+        for pass in 0..3 {
+            let done = rig.node.gc_once(&gc_cfg(), now() + 601 + pass * 400).await;
+            assert!(
+                matches!(&done[..], [(u, gc::Collected::Kept(_))] if *u == unit),
+                "{done:?}"
+            );
+            assert_eq!(rig.engines.aside(), vec![unit.clone()], "pass {pass}");
+            assert!(rig.engines.forgotten().is_empty());
+            assert!(rig.engines.is_running(&unit));
+        }
+        control.finish_hung_leave(left);
+        let done = rig.node.gc_once(&gc_cfg(), now() + 2000).await;
+        if left {
+            assert_eq!(done, vec![(unit.clone(), gc::Collected::Left)]);
+            assert_eq!(rig.engines.forgotten(), vec![unit]);
+        } else {
+            assert!(
+                matches!(&done[..], [(_, gc::Collected::Kept(_))]),
+                "{done:?}"
+            );
+            assert!(rig.engines.forgotten().is_empty());
+        }
+        assert!(rig.engines.aside().is_empty());
+    }
+}
+
+/// A leave whose answer is lost is done if the engine says so, and not
+/// known while it cannot be asked.
+#[tokio::test]
+async fn a_leave_whose_answer_is_lost_is_asked_about() {
+    for then_unreachable in [false, true] {
+        let rig = Rig::new();
+        let control = rig.plant().await;
+        rig.stage(&rig.staging()).await.unwrap();
+        rig.unstage().await.unwrap();
+        let unit = rig.unit();
+        control.lose_next_leave_answer(then_unreachable);
+        let done = rig.node.gc_once(&gc_cfg(), now() + 601).await;
+        if then_unreachable {
+            assert!(
+                matches!(&done[..], [(_, gc::Collected::Kept(why))] if why.contains("node.status")),
+                "{done:?}"
+            );
+            assert_eq!(rig.engines.aside(), vec![unit]);
+            assert!(rig.engines.forgotten().is_empty());
+        } else {
+            assert_eq!(done, vec![(unit.clone(), gc::Collected::Left)]);
+            assert_eq!(rig.engines.forgotten(), vec![unit]);
+        }
+    }
+}
+
+/// An engine that cannot be asked has not said its leave is done: its pod
+/// stays while its state holds what the log does not.
+#[tokio::test]
+async fn an_unreachable_engine_holding_unshipped_changes_is_not_forgotten() {
+    let rig = Rig::new();
+    let control = rig.plant().await;
+    rig.stage(&rig.staging()).await.unwrap();
+    rig.unstage().await.unwrap();
+    let unit = rig.unit();
+    rig.engines.set_identity_aside(&unit).await.unwrap();
+    rig.engines.set_aside_holds(&unit, "3 journal rows");
+    control.mark_unreachable();
+    // Not long unanswered: nothing is concluded, and nothing else touches it.
+    let done = rig.node.gc_once(&gc_cfg(), now()).await;
+    assert!(
+        matches!(&done[..], [(u, gc::Collected::Kept(_))] if *u == unit),
+        "{done:?}"
+    );
+    assert!(control.leaves().is_empty());
+    let done = rig.node.gc_once(&gc_cfg(), now() + 10_000).await;
+    assert!(
+        matches!(&done[..], [(u, gc::Collected::Kept(why))] if *u == unit && why.contains("3 journal rows")),
+        "{done:?}"
+    );
+    assert!(rig.engines.forgotten().is_empty());
+    assert!(rig.engines.is_running(&unit));
+}
+
 /// A pass that ended with the identity aside is settled by the next: an
 /// engine that never left gets it back; one that left is forgotten; with
 /// no engine to ask, the unit is forgotten (a fresh node next).
