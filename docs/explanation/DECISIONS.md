@@ -5270,22 +5270,11 @@ without that row, the answered op was lost.
   to its requester, which asks again until its own deadline.
 - *What gets slower, and when*: the root's own ops in its own sticky subtree,
   while a peer writes in **another** subtree: they wait for the peer's latest
-  append to reach S3, even when the two are unrelated. Measured with two real
-  daemons (S3 emulated at 30 ms ± 20, WAN link, a create on the peer every 5 ms;
-  4 runs of 300 ops of each kind, medians of the runs):
-
-  | The root's own op | before: p50 / p90 / p99 | now: p50 / p90 / p99 |
-  |---|---|---|
-  | 4 KiB write + fsync | 3.2 / 3.4 / 4.8 ms | 3.3 / 103 / 142 ms |
-  | create | 0.15 / 0.18 / 0.20 ms | 0.19 / 92 / 136 ms |
-
-  17 % of the ops waited (before: none), each for about one ship, and the same
-  sequence of ops took about three times as long. With no active peer no op waits
-  and nothing changed. A root with a backup has no own stream (its ops wait for
-  the backup), so the rule never applies there; nothing changed either. The
-  simulation has a peer that writes in the root's own subtree: no change. (By the
-  rule, a peer that forwards ops there and also has a stream of its own waits in
-  the same way; not measured.)
+  append to reach S3, even when the two are unrelated. The measured cost, and why
+  the rule is not narrower, are in ADR-101. A root with a backup has no own
+  stream (its ops wait for the backup), so the rule never applies there. (By the
+  rule, a peer that forwards ops into the root's subtree and also has a stream of
+  its own waits in the same way; not measured.)
 - *When S3 is unreachable* and a peer has written since the last ship, own ops
   wait until S3 is back, their premise is settled by a new root, or their deadline passes;
   before, they were answered at once. An op whose deadline passes is refused for
@@ -5294,8 +5283,8 @@ without that row, the answered op was lost.
 - *Seen in* `status.delegation.deps_waits`.
 - *Rejected*: ending the peer's stream by a forced abandon (it cannot be made
   safe); holding an op while **any** append is unshipped (under a steady peer
-  there always is one). *Not now*: waiting only for rows the op touched or its
-  client read; a local read leaves no trace today.
+  there always is one); waiting only for the rows the op itself touches or
+  names (ADR-101).
 
 *What stays exposed*:
 
@@ -11655,6 +11644,84 @@ See: `crates/net/src/epoch.rs` (`resolve_promise`), `crates/engine/src/epoch.rs`
 (`EpochEnd`, `epochs_possibly_carrying`), `crates/authority/src/core/jobs.rs`
 (`epoch_carrier_checked`), the sim labels `lost-activation`,
 `lost-activation-3` and `lost-activation-4`.
+
+## ADR-101: An own-stream op waits for every peer append its client could have read
+
+**Status**: proposed in December 2026. The rule is implemented (ADR-55, amendment
+of 2026-12-22); its cost without a backup is for the maintainer to accept.
+
+**Context**: a root with its own sticky stream (ADR-55) answers its ops at local
+speed, and such an answer is final. It also serves its clients the rows it
+appended for its peers, before they are in S3. When it is deposed, those appends
+are taken back and its own answered rows stay. An own op that rests on a peer's
+unshipped append is then an effect without its cause, or is lost with the
+peer's stream.
+
+**Decision**: an own-stream op runs only when every append of another node's
+stream that this node held unshipped at the op's submission is in the log, and
+no unshipped append touches what the op acts on. It does not matter whether the
+op and the append have a key in common. An append that comes after the submission
+and touches nothing of the op does not hold it. The details are in ADR-55.
+
+**Why not only the op's own keys**: the narrower rule makes an op wait only for
+unsafe rows that its own transaction touches or names. That is enough only if no
+client can learn of an unsafe row in another way, because a program that saw
+such a row acts on it under any key. The rule that a read never shows an
+uncommitted change (ADR-102, proposed, not in force) closes most ways, not all.
+Judged from the code of that proposal; the combination was not tested.
+
+| Way to learn of a peer's unsafe row at the root | With ADR-102 |
+|---|---|
+| lookup, getattr of a file, open, readlink, xattrs, `read`, listing pages, strict or not | closed |
+| the same reads under a lock that another node handed over | closed |
+| `stat` of a directory: its times and link count | open, on purpose |
+| `read` of a file this node has open for writing, and the kernel page cache such a read fills | open |
+| `copy_file_range`: one wait at its start, none for a row that comes during the copy | open |
+| `statfs`: counts uncommitted rows | open |
+| any read on a root that counts as alone | open |
+| an op's refusal (`EEXIST`, `ENOENT`, `ENOTEMPTY`) | closed only while the refusal waits for the whole watermark; a rule by keys has to keep that, or count what the refusal read |
+| control answers, reads of a snapshot, a program that sees an invalidation itself | not examined |
+
+One open way is enough to lose the cause of an answered op, so the wide rule
+stays. To narrow it, every open row must be closed, or counted among the op's
+dependencies, and the last row must be examined.
+
+**Cost, without a backup**: two real daemons, S3 emulated at 30 ms ± 20, a WAN
+link, a create on the peer every 5 ms in another subtree; 4 runs of 300 ops of
+each kind, medians of the runs, p50 / p90 / p99:
+
+| The root's own op | without the rule | with it |
+|---|---|---|
+| 4 KiB write + fsync | 3.2 / 3.4 / 4.8 ms | 3.3 / 103 / 142 ms |
+| create | 0.15 / 0.18 / 0.20 ms | 0.19 / 92 / 136 ms |
+
+17 % of the own ops waited (before: none), and the same sequence of ops took
+about three times as long. With no active peer no op waited: the medians did not
+change, and the p99 of write + fsync was 4.1 ms before and 4.5 ms with the rule.
+With a backup the root has no own stream, no op waited, and nothing changed.
+
+**What the wait is made of**: S3 time. An append asks for a ship at once, a
+running round goes on until the journal is empty, and a waiting op is judged
+again in the step in which the segment lands; there is no back-off to remove. An
+append that comes while a segment PUT runs waits for the rest of that PUT and
+then for its own. A round's wait for the chunk upload is not a part that counts:
+cut from 250 ms to 1 ms, the p99 of write + fsync stayed at 140 ms.
+
+**Later**: segment PUTs that overlap, so that an append does not wait for the PUT
+before it. That would take out the first part of the wait, not the op's own PUT.
+It is not designed. The log is read in sequence order today, so the design must
+say what a segment means whose predecessor never landed, and nothing may count as
+shipped before every segment below it is.
+
+**Rejected**: the rule by keys, as above; no rule, because an answered op could
+lose its cause.
+
+**May revert**: only to a narrower rule that closes every way in the table.
+`CONSTELLATION_DELEGATION_ROOT_STICKY=off` takes away the own stream, and the
+rule and its cost with it: the root's own ops then wait for the archive.
+
+See: `crates/meta/src/store/premise.rs`, `Core::stream_turn` and
+`Core::fresh_deps` in `crates/authority/src/core/`.
 
 ## ADR-106: Staged bytes carry a checksum in memory
 
