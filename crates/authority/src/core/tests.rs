@@ -115074,6 +115074,57 @@ mod root_own_sticky {
         }
     }
 
+    /// A peer's answered change is held behind a lost chunk so long that its rid is
+    /// dead and later outcomes of the peer were trimmed. `drop-held` queues it, and
+    /// it is not run: it may have run before. That decides it as a refusal does: an op
+    /// from before is lost with it, and the stream's later ops go on.
+    #[test]
+    fn a_dropped_change_that_is_not_run_again_does_not_stop_the_stream() {
+        let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+        let of_peer = |seq| Rid {
+            node: 2,
+            incarnation: 1,
+            seq,
+        };
+        let floor = constellation_meta::FloorPins {
+            floor: 10,
+            pins: Vec::new(),
+        };
+        let seq = Replica::applied_seq(&h.meta).unwrap() + 1;
+        let done = [LogRecord::Completed { rid: of_peer(5) }];
+        Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &done).unwrap();
+        h.meta.journal_requester_floor(2, 1, &floor).unwrap();
+        ship_all(&mut h);
+        let file = a_write_to_drop(&mut h);
+        {
+            let class = constellation_meta::RowCommit::ROOT_GROUP;
+            let _class = constellation_meta::PendingClass::set(class);
+            let op = truncate_to(file, 3);
+            constellation_meta::execute_mutate(&h.meta, &op, Some(of_peer(3))).unwrap();
+        }
+        assert!(
+            h.meta.prune_completed(i64::MAX / 2, 1).unwrap() > 0,
+            "premise"
+        );
+        let (early, mut all) = submit_in(&mut h, 2, dirs[0], "early");
+        h.meta.drop_held(file, 1234).unwrap();
+        for _ in 0..20 {
+            all.extend(drain_for(&mut h, 1));
+            all.extend(some_ticks(&mut h));
+            all.extend(ship_all(&mut h));
+        }
+        assert_eq!(runs_of(&h, of_peer(3)), 0);
+        assert_eq!(h.meta.replays_set_aside().unwrap().len(), 1, "premise");
+        assert!(!accepted(&all, early), "it ran without its cause");
+        assert!(h.meta.lookup(dirs[0], "early").unwrap().is_none());
+        // (The root is busy: the op names a position past the change.)
+        h.meta.create(ROOT_INO, "other", 0o644, 0, 0).unwrap();
+        let (rid, mut all) = submit_in(&mut h, 1, dirs[0], "marker");
+        all.extend(ship_all(&mut h));
+        all.extend(some_ticks(&mut h));
+        assert!(accepted(&all, rid), "the stream still waits: {all:?}");
+    }
+
     /// An op whose position cannot be read when it comes is not taken for one that
     /// rests on nothing: it ends with `EIO` and does not run, also once the log
     /// has refused the change it could have read.

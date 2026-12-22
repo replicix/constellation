@@ -492,6 +492,8 @@ impl Meta {
             };
             let (rid, refused) = match LogRecord::from_postcard(&v)? {
                 LogRecord::Refused { rid, .. } => (rid, true),
+                // (It never runs again: gone for good, as if refused.)
+                LogRecord::Unvouched { rid } => (rid, true),
                 LogRecord::Completed { rid } => (rid, false),
                 _ => continue,
             };

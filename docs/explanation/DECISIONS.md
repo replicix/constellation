@@ -11710,6 +11710,15 @@ it named at its submission (`ClientOp::rests_on`), also when it waited and takes
 its `deps` afresh; a peer's op carries that position with it. A refusal whose
 place in the journal of the tenure is not known counts as later than every op.
 
+**A queued replay** may have been answered, so it is not refused for such a
+change. It waits for the changes queued ahead of it, not for its own or a later
+one, which run after it. Before this change a replay in the root's own stream
+never ran: the stream asked the root whether the op had run, and the root, which
+is the same node, held the op for the stream. The op came back only with a
+restart, and until then this node's later ops that waited for it ended with
+`EIO`. A change that the log says is not run again (`Unvouched`) counts as
+refused.
+
 **Known limit**: a position is one node's, not one program's. An op submitted after
 the refusal runs, also if its program read the change before. The log then holds
 the op without the change it was based on. In a running tenure only
