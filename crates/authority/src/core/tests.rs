@@ -95393,6 +95393,63 @@ mod step5_sticky_release {
         assert_eq!(content(&r.meta, winner).0, None);
     }
 
+    /// The root gave the holder's rows up (an abandon ended the stream below
+    /// them) and may have given the name to another file since. A late copy of
+    /// its recall makes the holder, which has no state and has not seen the
+    /// end, stream the rows all the same: the root takes none of them. They run
+    /// by their rids once the holder learns of the end, once, or become a
+    /// conflict copy beside the file that took the name. Fails when the root
+    /// appends rows to a stream it ended.
+    #[test]
+    fn rows_a_late_recall_streams_to_a_root_that_gave_them_up_are_not_taken() {
+        for taken in [false, true] {
+            let (mut h, a, grant, _) = released_to_a_root_that_never_ships();
+            h.core.dl.mine.remove(&7);
+            let mut r = successor_root(&grant);
+            let end = [LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen: 7,
+                through: 0,
+            }];
+            Replica::apply_segment(&r.meta, 2, 2, 0, &[], &[], &end).unwrap();
+            let mut out = Vec::new();
+            r.core.delegation_sync(r.clk(), &r.meta, &mut out);
+            if taken {
+                r.meta.create(a, "f1", 0o644, 0, 0).unwrap();
+            }
+            let winner = name_f1(&r, a);
+            let creates = |r: &Harness| {
+                let txs = Replica::journal_txs_from(&r.meta, 0, usize::MAX);
+                let recs = txs.iter().flat_map(|t| &t.records);
+                recs.filter(|x| is_create_f1(x)).count()
+            };
+            let before = creates(&r);
+            let out = recall_from(&mut h, 2, a);
+            stream_to_root_2(&mut h, &mut r, out);
+            assert_eq!(h.core.stats.deleg_release_rows_restreamed, 1);
+            assert!(h.core.stats.deleg_streamed_txs > 0, "nothing was streamed");
+            assert_eq!(creates(&r), before, "taken {taken}: a row given up");
+            assert_eq!(name_f1(&r, a), winner, "taken {taken}");
+            assert!(records(&h).iter().any(is_create_f1), "let go of");
+            // The end reaches the holder: the row is queued by its rid.
+            let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+            Replica::apply_segment(&h.meta, seq, 2, 0, &[], &[], &end).unwrap();
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            let queued = h.meta.pending_replays().unwrap();
+            assert_eq!(queued.iter().filter(|q| q.rid == h.rid(1)).count(), 1);
+            let copies = replay_through(&mut h, &mut r);
+            assert!(h.meta.pending_replays().unwrap().is_empty());
+            assert_eq!(copies.len(), usize::from(taken), "{copies:?}");
+            if taken {
+                assert_eq!(name_f1(&r, a), winner, "the later file was replaced");
+            } else {
+                assert!(name_f1(&r, a).is_some(), "the answered row is gone");
+                assert!(r.meta.completed_outcome(h.rid(1)).unwrap().is_some());
+            }
+        }
+    }
+
     /// WP6.2 (sim `sticky-s4-merge` seed 1264, idle release): a holder that
     /// released its whole stream takes up none of its subtrees again while
     /// the stream is live. The root's grow of the stream by a subtree came
