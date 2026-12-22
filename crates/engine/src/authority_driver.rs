@@ -8666,7 +8666,8 @@ async fn rebuild_keeping_open_orphans(
 /// `keep_orphans` is asked right before the swap for the orphans some
 /// view still has open (`Holds::open_orphans`): those records survive it
 /// (`Meta::replace_ns_from_rebuilt`), so an open handle on an unlinked
-/// file keeps reading through a rebuild.
+/// file keeps reading through a rebuild. It runs beside the core, whose only
+/// job slot it holds: no root tenure begins before `Event::RebuildDone`.
 pub(crate) async fn rebuild_replica(
     meta: &Meta,
     log: &LogStore,
