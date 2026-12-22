@@ -3755,13 +3755,17 @@ mix, at seeds 1961, 2777 and 2994, and with
 (`locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle`;
 core pins `a_rowless_release_cuts_after_a_pinned_write_once_its_window_is_over`,
 `a_due_cut_ending_the_stream_rowless_cuts_after_a_pinned_write` and
-`a_release_of_a_stream_not_taken_up_cuts_after_a_pinned_write`). The label was
+`a_release_of_a_stream_not_taken_up_cuts_after_a_pinned_write`,
+`a_rowless_release_cuts_after_a_pinned_write_inside_its_window` and
+`a_rowless_release_cuts_after_a_pinned_write_under_its_own_tables_grant`).
+The label was
 not clean over every mix: seed 2578 under the lease-reads knob failed (on
 main too), and was clean in the settled label `locks-writer-hold-delegated`
 and with `settle_tagged_writes: true`. A release settle that waits for every
-pinned write, window open or not (the release settle since plan 46 W7(3)), did
-not clear it either (tried on a branch; the logs of that run were not kept). The failure was later found to be an artefact
-of the checker (below, ADR-71).
+pinned write, window open or not (since plan 46 W7(3) the rowless release
+reads its end under the writer lock), did not clear it either (tried on a
+branch; the logs of that run were not kept). The failure was later found to be
+an artefact of the checker (below, ADR-71).
 The three seeds that stayed pinned, clean, after step 11 are in
 `locks_writer_hold_delegated_without_the_settle_stays_clean_under_the_roots_cut`
 (they fail again with the cut taken from the delegate's clock). `locks-writer-hold-delegated-doubt` has the

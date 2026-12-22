@@ -1562,6 +1562,9 @@ pub struct Stats {
     /// Appended delegate rows with a rid and no `Completed`/`Refused` for
     /// it (must stay 0; the sim fails a seed that has one).
     pub deleg_append_uncompleted: u64,
+    /// Delegate rows not appended because the log refused their rid
+    /// (`Meta::apply_delegate_tx`; must stay 0): the generation stops there.
+    pub deleg_append_over_refusal: u64,
     /// Root: a sealed tail's drain stopped at a row whose dependency it
     /// does not hold yet (another generation of the dead delegate).
     pub deleg_drain_deps_waits: u64,
@@ -4437,6 +4440,7 @@ impl Core {
         self.rearm_settle_asks(now, &mut out);
         self.stamp_sends(now, &mut out);
         self.stats.recent_over_cap += replica.take_recent_over_cap();
+        self.stats.deleg_append_over_refusal += replica.take_deleg_append_over_refusal();
         self.stats.deps_capped += self
             .deps_capped
             .swap(0, std::sync::atomic::Ordering::Relaxed);

@@ -1692,6 +1692,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "append_over_refusal": {
+          "description": "Stream rows not appended because the log refused their rid (must\nstay 0): the generation is stopped until `repair abandon`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "append_skipped": {
           "description": "Records of a delegate's row the root journaled verbatim but could not\napply (must stay 0).",
           "format": "uint64",
@@ -2435,6 +2441,7 @@
         "append_deps_lost",
         "append_skipped",
         "append_uncompleted",
+        "append_over_refusal",
         "drain_deps_waits",
         "designee_syncs",
         "designee_sync_failures",

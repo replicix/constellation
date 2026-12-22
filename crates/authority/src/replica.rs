@@ -567,9 +567,9 @@ pub trait Replica {
     /// WP6.2b: this node released its own stream `gen` whole and the log
     /// has not ended it (node-local, durable). `Err`: unreadable.
     fn deleg_released_whole(&self, gen: u64) -> Result<bool, MetaError>;
+    fn mark_deleg_released_whole(&self, gen: u64) -> Result<(), MetaError>;
     /// WP6.2b: mark own stream `gen` released whole without a release row
     /// (a recall answered rowless for a stream never installed here).
-    fn mark_deleg_released_whole(&self, gen: u64) -> Result<(), MetaError>;
     /// ADR-64: the raw fold of the table, this node's own cut subtrees
     /// still listed as its stream's (the holder's re-drive reads it).
     fn delegation_table_folded(&self) -> DelegationTable;
@@ -592,6 +592,8 @@ pub trait Replica {
     fn take_deleg_append_skipped(&self) -> u64;
     /// Appended delegate rows with a rid and no completion for it (must stay 0).
     fn take_deleg_append_uncompleted(&self) -> u64;
+    /// `Meta::take_deleg_append_over_refusal`.
+    fn take_deleg_append_over_refusal(&self) -> u64;
     /// ADR-88 (DF0): outcomes kept past the per-requester cap in `recent`
     /// for want of a dead one to evict, since the last call.
     fn take_recent_over_cap(&self) -> u64;
@@ -673,6 +675,9 @@ pub trait Replica {
     /// (`Meta::settle_tagged_writes_at_release`): the simulation's
     /// settle-off controls do not switch it off, its own knob does.
     fn settle_tagged_writes_at_release(&self) -> bool;
+    /// `Meta::end_stream_at_release`: the end of this node's stream `gen`
+    /// for a release without a row, the stream fenced and marked there.
+    fn end_stream_at_release(&self, gen: u64) -> Result<u64, MetaError>;
     /// This node's takeover gate ended its own generation `gen`
     /// (`Meta::deleg_ended_at_gate`): the generation is never executed in
     /// here again.
@@ -1965,6 +1970,10 @@ impl Replica for Meta {
         Meta::take_deleg_append_uncompleted(self)
     }
 
+    fn take_deleg_append_over_refusal(&self) -> u64 {
+        Meta::take_deleg_append_over_refusal(self)
+    }
+
     fn take_recent_over_cap(&self) -> u64 {
         Meta::take_recent_over_cap(self)
     }
@@ -2192,6 +2201,10 @@ impl Replica for Meta {
 
     fn settle_tagged_writes_at_release(&self) -> bool {
         Meta::settle_tagged_writes_at_release(self)
+    }
+
+    fn end_stream_at_release(&self, gen: u64) -> Result<u64, MetaError> {
+        Meta::end_stream_at_release(self, gen)
     }
 
     fn deleg_ended_at_gate_known(&self, gen: u64) -> bool {

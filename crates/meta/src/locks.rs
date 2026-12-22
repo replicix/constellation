@@ -3754,8 +3754,14 @@ impl LockTables {
     }
 
     /// Whether any tagged write holds a pin here. One atomic load.
-    fn has_pins(&self) -> bool {
+    pub(crate) fn has_pins(&self) -> bool {
         self.pinned.load(Ordering::SeqCst) != 0
+    }
+
+    /// Tests only: the pins held, which no finished write may leave.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn pins_for_tests(&self) -> usize {
+        self.pinned.load(Ordering::SeqCst)
     }
 
     /// F1: a tagged write is in its transaction here under a grant whose
@@ -3777,7 +3783,7 @@ impl LockTables {
     /// that one. One atomic load while no tagged write is in a
     /// transaction.
     pub fn unsettled_writes(&self) -> bool {
-        if !self.has_pins() {
+        if self.pinned.load(Ordering::SeqCst) == 0 {
             return false;
         }
         let g = self.lock();
@@ -7365,23 +7371,19 @@ impl crate::Meta {
     }
 
     pub fn settle_tagged_writes(&self) -> bool {
-        self.settle_if(self.locks.settles() && self.locks.unsettled_writes())
+        self.settle_if(self.locks.settles())
     }
 
-    /// [`Self::settle_tagged_writes`] for a delegate's release cut, which
-    /// also waits for a tagged write whose window is still open: the cut ends
-    /// the stream, so no later barrier on it waits for that write, while the
-    /// release hands its grant back. A release by a row is ordered behind the
-    /// write by the writer lock; this orders the rowless one the same way. The
+    /// [`Self::settle_tagged_writes`] for a delegate's release cut. The
     /// simulation's settle-off controls (`LockTables::set_settle_for_tests`)
     /// do not switch it off; only its own knob does
     /// ([`LockTables::set_settle_at_release_for_tests`]).
     pub fn settle_tagged_writes_at_release(&self) -> bool {
-        self.settle_if(self.locks.settles_at_release() && self.locks.has_pins())
+        self.settle_if(self.locks.settles_at_release())
     }
 
-    fn settle_if(&self, needed: bool) -> bool {
-        if !needed {
+    fn settle_if(&self, enabled: bool) -> bool {
+        if !enabled || !self.locks.unsettled_writes() {
             return false;
         }
         drop(self.db.write_tx());

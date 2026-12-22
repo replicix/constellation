@@ -96,6 +96,7 @@ use crate::mutate::MutateOp;
 use crate::record::LogRecord;
 use crate::replay::{apply_batch_tx, ApplyCx, TouchSet};
 use crate::rid::Rid;
+use crate::store::inbox::CompletedOutcome;
 use crate::store::{
     adjust_usage_tx, counter_add_get_tx, counter_add_tx, counter_get, journal, kv_get_tx,
     kv_number_tx, kv_set_tx, ns, spec, usage_note_begin, usage_note_take, Meta, UsageTracker,
@@ -935,10 +936,13 @@ impl Meta {
         // (`idx: Some`) is not an execution of this node's, and neither is
         // a release row (`release_only`: it executes no op and touches no
         // namespace key, ADR-60).
+        // Nor after this node ended the stream
+        // (`Meta::end_stream_at_release`, `Meta::delegate_release`).
         if let Some(d) = journal::PendingDelegate::peek() {
             if d.idx.is_none()
                 && !d.is_release_only()
-                && kv_get_tx(tx, &self.local, &deleg_ended_at_gate_key(d.gen))?.is_some()
+                && (self.stream_fenced(d.gen)
+                    || kv_get_tx(tx, &self.local, &deleg_ended_at_gate_key(d.gen))?.is_some())
             {
                 return Err(MetaError::NotAdmitted);
             }
@@ -1957,9 +1961,43 @@ impl Meta {
             return Ok(true);
         }
         if let Some(rid) = rid {
-            if self.completed_position(rid)?.is_some() {
-                self.note_log_idx(gen, idx)?;
-                return Ok(false);
+            match self.completed_outcome(rid)? {
+                Some(CompletedOutcome::Executed { .. }) => {
+                    self.note_log_idx(gen, idx)?;
+                    return Ok(false);
+                }
+                // The log refused the rid, and its requester may have been
+                // told: a stream row that runs it contradicts that. ADR-47
+                // excludes one; should one arrive all the same, nothing is
+                // appended, so the generation stops at this row.
+                Some(CompletedOutcome::Refused { code })
+                    if records
+                        .iter()
+                        .any(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid)) =>
+                {
+                    let first = self
+                        .over_refusal_rows
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((gen, idx));
+                    if first {
+                        self.deleg_append_over_refusal
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(
+                            ?rid,
+                            %code,
+                            gen = %crate::delegation::GenLabel::of(gen),
+                            idx,
+                            "a delegate's stream runs an op the log refused: nothing from this \
+                             row on is appended; end the generation with `constellation repair \
+                             abandon --gen` (`--force` for a sticky stream; its rows from here on are discarded)"
+                        );
+                    }
+                    return Err(MetaError::Invalid(
+                        "stream row contradicts a logged refusal".into(),
+                    ));
+                }
+                Some(CompletedOutcome::Refused { .. }) | None => {}
             }
         }
         let _d = journal::PendingDelegate::set(gen, Some(idx), deps);
@@ -2022,12 +2060,85 @@ impl Meta {
         // but release records, before a row.
         let _d = journal::PendingDelegate::set_release(gen, deps, records)?;
         // WP6.2b: a whole release marks the stream in this transaction.
-        let _w = records
+        let whole = records
             .iter()
-            .any(|r| matches!(r, LogRecord::StreamReleased { .. }))
-            .then(|| journal::PendingOwnRelease::set(gen));
-        self.apply_records_journaled_inner(records, None, Journaled::Plain)?;
+            .any(|r| matches!(r, LogRecord::StreamReleased { .. }));
+        let _w = whole.then(|| journal::PendingOwnRelease::set(gen));
+        // Fenced before the writer lock is asked for, so that a write queued
+        // for it is refused whether it is served before the row or after.
+        let fenced = whole && self.fence_stream(gen);
+        let done = self.apply_records_journaled_inner(records, None, Journaled::Plain);
+        if done.is_err() && fenced {
+            self.unfence_stream(gen);
+        }
+        done?;
         self.delegate_idx(gen)
+    }
+
+    /// The end of this node's stream `gen` for a release that writes no row
+    /// (its cut). Under the writer lock: fences `gen` against any later
+    /// execution (`Meta::begin_local`), writes the released-whole mark (what
+    /// keeps a restarted process from taking the stream up again,
+    /// [`Meta::released_whole`]) and only then reads the index of its last
+    /// execution. So every write in its transaction, tagged or not, has
+    /// committed at or below the index, and every one still queued for the
+    /// lock is refused unwritten and goes through the core: nothing lands
+    /// above an end that is reported and whose lock grants are handed back.
+    /// The mark is synced; `Err` (nothing is released, no fence stays): the
+    /// caller answers nothing and the root asks again. Blocks for the
+    /// transaction that holds the lock, as every journal write of the core
+    /// does, and for one sync. Must not be called inside a write transaction
+    /// of this thread. `set_settle_at_release_for_tests(false)`, the
+    /// control, reads the index first and fences nothing.
+    pub fn end_stream_at_release(&self, gen: u64) -> Result<u64, MetaError> {
+        if !self.locks.settles_at_release() {
+            let early = self.delegate_idx(gen)?;
+            self.mark_released_whole(gen)?;
+            return Ok(early);
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        self.take_released_mark_write_fault()?;
+        let pinned = self.locks.has_pins();
+        let mut tx = self.db.write_tx();
+        if pinned {
+            self.locks.with_stats(|s| s.settle_waits += 1);
+        }
+        let fenced = self.fence_stream(gen);
+        // Raised before the commit, as `mark_released_whole` does.
+        self.released_whole_any.store(true, Ordering::Release);
+        mark_released_whole_tx(&mut tx, &self.local, gen);
+        let done = tx.commit().map_err(MetaError::from).and_then(|()| {
+            #[cfg(any(test, feature = "test-util"))]
+            self.take_released_mark_sync_fault()?;
+            self.sync()
+        });
+        if done.is_err() && fenced {
+            self.unfence_stream(gen);
+        }
+        done?;
+        self.delegate_idx(gen)
+    }
+
+    /// `true`: newly fenced.
+    fn fence_stream(&self, gen: u64) -> bool {
+        self.fenced_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gen)
+    }
+
+    fn unfence_stream(&self, gen: u64) {
+        self.fenced_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&gen);
+    }
+
+    pub(crate) fn stream_fenced(&self, gen: u64) -> bool {
+        self.fenced_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&gen)
     }
 
     /// Plan 46 M1.3 step 15b (ADR-64): the delegate of `gen` journals its
@@ -4545,6 +4656,124 @@ mod root_substitution_tests {
         let (root, _, _) = cut_fixture();
         root.apply_records_journaled(&[whole_release(5)]).unwrap();
         assert!(!root.released_whole(5).unwrap());
+    }
+
+    /// W7(3): the end of a stream released without a row is a fence: no
+    /// execution of any kind journals into the generation afterwards, and
+    /// the mark is there for a restarted process.
+    #[test]
+    fn an_end_without_a_row_fences_every_execution() {
+        let (meta, d, e) = cut_fixture();
+        let tag = crate::locks::LockTag::default();
+        let create = |name: &str| MutateOp::Create {
+            parent: d,
+            name: name.into(),
+            ino: meta.allocate_ino(d).unwrap(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let rid = |seq| Rid {
+            node: 2,
+            incarnation: 1,
+            seq,
+        };
+        let run = |name: &str, seq, gen| {
+            meta.delegate_execute(
+                &create(name),
+                Some(rid(seq)),
+                gen,
+                Default::default(),
+                &tag,
+                Now::same(0),
+            )
+        };
+        run("a", 1, 5).unwrap();
+        // A sync that fails releases nothing and leaves no fence.
+        meta.fail_released_whole_syncs_for_tests(1);
+        assert!(meta.end_stream_at_release(5).is_err());
+        run("b", 2, 5).unwrap();
+        assert_eq!(meta.end_stream_at_release(5).unwrap(), 2);
+        assert!(meta.released_whole(5).unwrap());
+        let journal = meta.journal_len().unwrap();
+        let fenced = |r: Result<(), MetaError>| {
+            assert!(matches!(r, Err(MetaError::NotAdmitted)), "{r:?}");
+            assert_eq!(meta.journal_len().unwrap(), journal);
+            assert_eq!(meta.delegate_idx(5).unwrap(), 2);
+        };
+        fenced(run("c", 3, 5).map(drop));
+        fenced(
+            meta.delegate_execute_admitted(
+                &create("c"),
+                Some(rid(3)),
+                5,
+                Default::default(),
+                &tag,
+                Now::same(0),
+                Box::new(|| true),
+            )
+            .map(drop),
+        );
+        fenced(
+            meta.delegate_refusal(
+                rid(3),
+                constellation_types::Code::Exists,
+                5,
+                Default::default(),
+            )
+            .map(drop),
+        );
+        fenced(
+            meta.delegate_cut(1, 5, &[e], 2, Default::default())
+                .map(drop),
+        );
+        // Another generation is not fenced.
+        run("c", 3, 9).unwrap();
+    }
+
+    /// The same for a release by its row; a release of a part leaves the
+    /// generation running.
+    #[test]
+    fn a_whole_release_row_fences_and_a_part_does_not() {
+        let (meta, d, e) = cut_fixture();
+        let run = |name: &str| {
+            meta.delegate_execute(
+                &MutateOp::Create {
+                    parent: e,
+                    name: name.into(),
+                    ino: meta.allocate_ino(e).unwrap(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+                None,
+                5,
+                Default::default(),
+                &Default::default(),
+                Now::same(0),
+            )
+        };
+        meta.delegate_release(
+            &[LogRecord::SubtreeReleased {
+                node: 1,
+                gen: 5,
+                dir: d,
+                at: 0,
+            }],
+            5,
+            Default::default(),
+        )
+        .unwrap();
+        run("a").unwrap();
+        meta.delegate_release(&[whole_release(5)], 5, Default::default())
+            .unwrap();
+        let journal = meta.journal_len().unwrap();
+        let refused = run("b");
+        assert!(
+            matches!(refused, Err(MetaError::NotAdmitted)),
+            "{refused:?}"
+        );
+        assert_eq!(meta.journal_len().unwrap(), journal);
     }
 
     /// WP6.2b: the mark is durable: a store reopened over the same disk

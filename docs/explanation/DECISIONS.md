@@ -4162,6 +4162,52 @@ dedup by rid makes a retried op of the requester run once). The root does not
 end, abandon or expire a live non-stealable generation by itself, and ADR-77's
 hold is unchanged: the op is answered once the generation ends.
 
+**Amendment (one outcome per inbox rid, 2026-12-22).** A root that is told a
+rid was refused may have answered its client, so no stream row may run that
+rid afterwards. Nothing at the append can undo an execution, so the safety
+rests on this chain, which keeps the row from existing:
+
+1. *Sent to a designee first.* A requester raises `touched_gen` before a
+   forward leaves (`send_forward`), and its inbox batch carries it
+   (`inbox.rs`, the batch's `touched_gen`). The root's drain halts, and never
+   refuses `EROFS`, a touched op under a non-stealable grant
+   (`inbox_halts_touched`). Pins:
+   `a_batch_after_a_forward_says_what_the_op_touched`,
+   `the_inbox_drain_halts_a_touched_op_under_a_designation`.
+2. *In the inbox first.* `inbox_enqueue` marks the record `inbox_ever` before
+   any batch is written; a later forward tombstones the batch first and says
+   `inbox_ever`, and a designee of a non-stealable generation refuses it
+   unexecuted. Pin:
+   `a_designee_refuses_an_inbox_ever_forward_whatever_its_route`.
+3. *The requester forgot* (a restart, a replay, an older incarnation, an
+   evicted record): the rid is `TOUCHED_UNKNOWN` and `inbox_ever`, so both
+   rules above apply. Pin:
+   `a_batch_after_a_forward_says_what_the_op_touched` (the forgotten case).
+4. *The executor is new* (a designee or root that started from a commit): both
+   decisions read the message's own fields, never a local history.
+
+Should a row arrive all the same, `apply_delegate_tx` appends nothing from it
+on: the generation's cursor stops there, an error names the rid, `status`
+counts it (`append_over_refusal`), and the operator ends the generation with
+`repair abandon`. The drain does not wait for the ex-holder's stream: no
+known execution needs it, and the wait would cost every takeover.
+
+A drain's refusal covers only `EROFS`. Other codes it logs for an inbox rid
+are the op's own verdict at the root, which holds the subtree again only after
+the stream's rows are in the log (release and end append them first).
+
+**Amendment (the end of a released stream is a fence, 2026-12-22).** A release
+without a row reports the index of the stream's last execution as its end and
+hands the subtrees' lock grants back with it. A write still queued for the
+store's writer lock would journal above that end. So the end is read by
+`Meta::end_stream_at_release`: under the writer lock it fences the generation
+(`begin_local` refuses every later execution into it, unwritten, and the op
+goes through the core), writes the synced released-whole mark, then reads the
+index. A whole release row fences too. The fence is per process; the mark
+keeps a restarted process from taking the stream up again. A failed mark
+releases nothing and leaves no fence. A release of a part of a stream does not
+fence.
+
 See: `crates/authority/src/core/delegate.rs` (`delegate_try_execute`),
 `crates/authority/src/core/holder.rs` (`mutate_request`),
 `crates/authority/src/core/client.rs` (`send_forward`, `on_mutate_reply`),

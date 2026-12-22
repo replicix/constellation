@@ -3030,6 +3030,7 @@ impl Meta {
         let stream_live = match plan.stream {
             Some((gen, _)) => {
                 super::kv_get_tx(&tx, &self.local, &local::deleg_void_cut_key(gen))?.is_none()
+                    && !self.stream_fenced(gen)
             }
             None => false,
         };

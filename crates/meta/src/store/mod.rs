@@ -1206,6 +1206,14 @@ pub struct Meta {
     /// Appended rows with a rid whose records carry no `Completed` or
     /// `Refused` for it ([`Meta::take_deleg_append_uncompleted`]).
     deleg_append_uncompleted: AtomicU64,
+    /// Stream rows refused because the log refused their rid
+    /// ([`Meta::take_deleg_append_over_refusal`]), and which (each counts
+    /// once however often it is streamed again).
+    deleg_append_over_refusal: AtomicU64,
+    over_refusal_rows: std::sync::Mutex<std::collections::BTreeSet<(u64, u64)>>,
+    /// Streams this process ended ([`Meta::end_stream_at_release`], a whole
+    /// release row): no further execution in them.
+    fenced_streams: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// Plan 40: dentries decoded by the directory reads (`readdir`,
     /// `readdir_after` and their scratch twins) — what a page costs
     /// ([`Meta::dentries_read`]).
@@ -1548,6 +1556,12 @@ impl Meta {
 
     /// Records the root's verbatim appends of delegate transactions could
     /// not apply since the last call (and reset).
+    /// Rows not appended since the last call because the log refused their
+    /// rid (must stay 0).
+    pub fn take_deleg_append_over_refusal(&self) -> u64 {
+        self.deleg_append_over_refusal.swap(0, Ordering::Relaxed)
+    }
+
     pub fn take_deleg_append_uncompleted(&self) -> u64 {
         self.deleg_append_uncompleted.swap(0, Ordering::Relaxed)
     }
@@ -1935,6 +1949,9 @@ impl Meta {
             deleg_append_replay: std::sync::atomic::AtomicBool::new(false),
             deleg_append_skipped: AtomicU64::new(0),
             deleg_append_uncompleted: AtomicU64::new(0),
+            deleg_append_over_refusal: AtomicU64::new(0),
+            over_refusal_rows: Default::default(),
+            fenced_streams: Default::default(),
             dentries_read: AtomicU64::new(0),
             snapshot_gen: AtomicU64::new(0),
             snapshot_hook: std::sync::RwLock::new(None),

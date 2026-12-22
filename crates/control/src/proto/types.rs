@@ -616,6 +616,9 @@ pub struct DelegationReport {
     pub append_skipped: u64,
     /// Appended rows with a rid and no completion for it (must stay 0).
     pub append_uncompleted: u64,
+    /// Stream rows not appended because the log refused their rid (must
+    /// stay 0): the generation is stopped until `repair abandon`.
+    pub append_over_refusal: u64,
     pub drain_deps_waits: u64,
     /// A designee's journal syncs before its stream sends rows (off the
     /// core), and those that failed (the stream waits and asks again).

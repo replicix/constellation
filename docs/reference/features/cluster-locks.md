@@ -988,9 +988,10 @@ written under it. So the check also happens where the write is recorded
     commit outlasted its window, not for every one in flight.
     The one exception is a delegate's rowless release (a stream that
     cannot take a release row): its cut ends the stream and the release
-    hands the grants back, so no later cut waits for anything, and it
-    waits for every pinned write, window open or not, as the writer lock
-    orders a release row behind them.
+    hands the grants back, so no later cut waits for anything. It reads
+    the end under the writer lock, behind every pinned write, window open
+    or not, and fences the stream there: a write still queued for the lock
+    is refused unwritten (ADR-47's amendment).
   - A sequencer whose table holds the grant live (the minter, or the
     delegate a grant moved to) judges it exactly: it accepts the token
     whatever its `until` says, since nothing conflicting can be granted

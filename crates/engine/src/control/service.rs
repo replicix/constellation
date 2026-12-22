@@ -682,6 +682,7 @@ impl EngineControl {
                     append_deps_lost: stats.deleg_append_deps_lost,
                     append_skipped: stats.deleg_append_skipped,
                     append_uncompleted: stats.deleg_append_uncompleted,
+                    append_over_refusal: stats.deleg_append_over_refusal,
                     drain_deps_waits: stats.deleg_drain_deps_waits,
                     designee_syncs: stats.deleg_designee_syncs,
                     designee_sync_failures: stats.deleg_designee_sync_failures,

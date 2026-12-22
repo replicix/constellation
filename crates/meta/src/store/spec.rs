@@ -8920,13 +8920,6 @@ impl Meta {
         if stranded.shadows > 0 {
             drop_queued_of_rids_tx(&mut tx, self, &HashSet::from([rid]))?;
         }
-        // One outcome per rid: a rid refused already (this root's drain,
-        // beside the ex-holder's stream) keeps its first code. The row is
-        // journaled all the same: it is what carries the stream's index.
-        let code = match super::inbox::completed_outcome_tx(&tx, self, rid)? {
-            Some(super::inbox::CompletedOutcome::Refused { code: first }) => first,
-            Some(super::inbox::CompletedOutcome::Executed { .. }) | None => code,
-        };
         self.journal_refusal_tx(&mut tx, rid, code)?;
         if stranded.any() {
             let from = journal_from(&tx, self)?;

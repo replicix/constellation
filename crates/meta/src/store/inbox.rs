@@ -362,6 +362,13 @@ impl Meta {
         rid: Rid,
         code: Code,
     ) -> Result<(), MetaError> {
+        // One outcome per rid, whoever writes the refusal: a rid refused
+        // already keeps its first code (apply is last-wins). The row is
+        // journaled all the same.
+        let code = match completed_outcome_tx(tx, self, rid)? {
+            Some(CompletedOutcome::Refused { code: first }) => first,
+            Some(CompletedOutcome::Executed { .. }) | None => code,
+        };
         let local = self.begin_local(tx)?;
         let position = journal::append_tx(
             tx,
