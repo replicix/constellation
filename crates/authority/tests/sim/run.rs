@@ -2149,6 +2149,10 @@ pub struct Report {
     /// of, and those that still did after the wait: `[an operation another node
     /// answered, a row held for another node]` each.
     pub unmount_copies: [[u64; 2]; 2],
+    /// Chunks a `LoseDirtyChunks` took.
+    pub chunks_lost: u64,
+    /// Handover requests that met a held row at the holder.
+    pub handovers_over_held: u64,
     /// `handover_tenure`: the shortest time between a grant of a directory and
     /// the handover grant that followed it (ms; `0`: no handover).
     pub handover_min_gap_ms: u64,
@@ -10504,6 +10508,10 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     report.unmount_copies = *cluster.unmount_copies.lock().unwrap();
     report.unmounts_with_rows = cluster
         .unmounts_with_rows
+        .load(std::sync::atomic::Ordering::Relaxed);
+    report.chunks_lost = cluster.env.world.chunks_lost();
+    report.handovers_over_held = oracles
+        .handovers_over_held
         .load(std::sync::atomic::Ordering::Relaxed);
     report.handover_min_gap_ms = handover.min_gap_ms;
     report.sticky_driver = *cluster.sticky_driver.lock().unwrap();

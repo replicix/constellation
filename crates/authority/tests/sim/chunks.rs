@@ -197,6 +197,11 @@ impl ChunkWorld {
             .is_some_and(|t| *t >= at)
     }
 
+    /// How many chunks `lose_dirty` took.
+    pub fn chunks_lost(&self) -> u64 {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     /// ADR-58 C3's global truth: some chunk exists nowhere now: lost from a
     /// disk (`lose_dirty`), or dirty only on a node gone for good and in no
     /// bucket.

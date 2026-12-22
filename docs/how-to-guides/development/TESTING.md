@@ -2066,14 +2066,26 @@ and its neighbours, `a_peer_read_showing_the_lease_standing_does_not_lift_the_fe
 `a_shutdown_queued_before_the_wait_gives_up_at_once`, and the lock lane's
 `no_lock_grant_is_made_while_an_unresolved_release_waits_for_a_read`).
 
-The variant `+lost-chunk-late` is not for the bases whose windows alone write
-(`sticky-handover-*`, `ops_per_client` 0), and refuses them. Node 1, whose
-chunk it loses, writes nothing there before the loss (0 of 100 seeds lose a
-chunk). With the variant's 24 operations node 1 is no longer the one-off writer
-that the base declares, and `one_off_no_handover` fails for a handover that is
-right; given to another node, the chunk was still there to lose in 1 of 100
-seeds. The one find of those labels, a restarted holder that left the free
-lease alone, is the test `a_restarted_holder_takes_the_free_lease_for_its_row`.
+The variants `+lost-chunk` and `+lost-chunk-late` are not for the bases whose
+windows alone write (`sticky-handover-*`, `ops_per_client` 0), and refuse them.
+Node 1, whose chunk they lose, writes nothing there before the loss (0 of 500
+seeds of each base lose a chunk). With operations of its own node 1 is no longer
+the one-off writer that the base declares, and `one_off_no_handover` fails for a
+handover that is right. `+lost-chunk-held` is for three of these bases,
+`sticky-handover-ping-pong`, `-ping-pong-root-writes` and `-crash`: the first
+window's writer loses the chunks it has not uploaded yet, with their rows held in
+its stream when the next writer asks for the directory. The one find of the old
+labels, a restarted holder that left the free lease alone, is
+the test `a_restarted_holder_takes_the_free_lease_for_its_row`.
+
+A sweep of 500 seeds or more of a `+lost-chunk*` label in which no seed loses a
+chunk prints `SWEEP-FLOOR-MISSED … chunk_lost_seeds`: the label tested nothing.
+For `+lost-chunk-held` the floor is on the seeds in which a request for a handover
+met a held row (`handover_over_held_seeds`): 428 of 500 for each of the three. For
+`sticky-handover-root`, `-busy` and `-busy-patient` it is 0, so do not use it there.
+It does not reach ADR-59 part B's cleanup of a handover (ADR-56).
+The rarest labels lose one in about 1 of 80 seeds (`far-placement-release`, 6 and
+7 of 500); fewer seeds are not judged.
 
 ADR-89's urged renewal changes latency only: a refused commit under a
 recalled grant with nothing pinning it asks for the renewal at once, where

@@ -2900,6 +2900,23 @@ impl Driver {
             }
             self.note_peer_forward(&event);
             if let Event::Peer {
+                msg:
+                    PeerMsg::ReleaseRequest {
+                        why: constellation_authority::ReleaseWhy::Handover,
+                        ..
+                    },
+                ..
+            } = &event
+            {
+                let holds = self
+                    .meta
+                    .unrecoverable_chunks()
+                    .is_ok_and(|c| !c.is_empty());
+                self.oracles
+                    .handovers_over_held
+                    .fetch_add(u64::from(holds), std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Event::Peer {
                 from,
                 msg: PeerMsg::MutateReply { req, outcome, .. },
             } = &event

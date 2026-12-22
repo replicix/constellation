@@ -315,6 +315,8 @@ pub struct Oracles {
     /// was applied there: such an end may be a cut the delegate reported
     /// (`LockGhost::check_landings`).
     pub released_before_end: Mutex<BTreeSet<u64>>,
+    /// Handover requests that met a held row at the holder.
+    pub handovers_over_held: AtomicU64,
     /// ADR-88 (stamps before the first forward): the promise of each own
     /// client op (its node's clock and the WAIT instant it may answer in
     /// doubt from), and the audit of every forward an echo bound
@@ -1041,6 +1043,7 @@ impl Oracles {
             causal_cut: Mutex::new(Vec::new()),
             sticky_released: Mutex::new(BTreeMap::new()),
             released_before_end: Mutex::new(BTreeSet::new()),
+            handovers_over_held: AtomicU64::new(0),
             echo_promises: Mutex::new(BTreeMap::new()),
             echo_audit: Mutex::new(EchoAudit::default()),
             held_releases: Mutex::new(HeldReleases::default()),

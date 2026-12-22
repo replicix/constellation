@@ -13187,12 +13187,35 @@ struct FloorSums {
     /// that did not decide it first).
     stale_root_dedups: u64,
     stale_root_gate_holding: u64,
+    /// Seeds in which a chunk was lost ([`loses_a_chunk`]).
+    chunk_lost_seeds: u64,
+    /// Seeds in which a handover request met a held row (`+lost-chunk-held`).
+    handover_over_held_seeds: u64,
 }
+
+/// The variants of a label that are for a chunk lost with the only disk that
+/// had it.
+fn loses_a_chunk(label: &str) -> bool {
+    label
+        .split('+')
+        .skip(1)
+        .any(|v| v.starts_with("lost-chunk"))
+}
+
+/// Why `+lost-chunk` and `+lost-chunk-late` refuse such a base.
+const NO_CHUNK_TO_LOSE: &str =
+    "node 1 of a base whose windows alone write has no chunk to lose: see +lost-chunk-held in TESTING.md";
+
+/// From how many seeds on such a label must have lost one: the rarest do in
+/// about 1 of 80.
+const LOST_CHUNK_FLOOR_SEEDS: u64 = 500;
 
 impl FloorSums {
     fn add(&mut self, r: &Report) {
         self.r2_told += u64::from(r.r2.eio_at_ms.is_some());
         self.r2_dark += r.landings_r2_dark_holder as u64;
+        self.chunk_lost_seeds += u64::from(r.chunks_lost > 0);
+        self.handover_over_held_seeds += u64::from(r.handovers_over_held > 0);
         self.unsettled_nonstealable += r.unsettled_nonstealable_holder as u64;
         for st in r.stats.values() {
             self.held_for_holder_commit += st.unsettled_held_for_holder_commit;
@@ -13326,6 +13349,8 @@ impl FloorSums {
             "unsettled_violations" => self.unsettled_violations,
             "stale_root_dedups" => self.stale_root_dedups,
             "stale_root_gate_holding" => self.stale_root_gate_holding,
+            "chunk_lost_seeds" => self.chunk_lost_seeds,
+            "handover_over_held_seeds" => self.handover_over_held_seeds,
             other => panic!("unknown floor {other}"),
         }
     }
@@ -13333,8 +13358,18 @@ impl FloorSums {
     /// The bounds of `label` these sums miss, as sweep lines
     /// (`SWEEP-FLOOR-MISSED`, `SWEEP-CEILING-EXCEEDED`).
     fn misses(&self, label: &str, seeds: u64) -> Vec<String> {
+        let lost_chunk = (loses_a_chunk(label) && seeds >= LOST_CHUNK_FLOOR_SEEDS).then(|| {
+            let held = label.split('+').any(|v| v == "lost-chunk-held");
+            let what = if held {
+                "handover_over_held_seeds"
+            } else {
+                "chunk_lost_seeds"
+            };
+            (what, Bound::Floor(1))
+        });
         floor_bounds(label)
             .into_iter()
+            .chain(lost_chunk)
             .filter_map(|(name, bound)| {
                 let v = self.value(name);
                 match bound {
@@ -19189,30 +19224,46 @@ fn config_variant(cfg: SimConfig, variant: &str) -> SimConfig {
         // The same through a lost chunk: node 1's own client's write under
         // `d1` is poisoned (held) at 1.2 s, shortly before the root dominates
         // `d1`; the liveness bound releases the grant if the row never ships.
-        "lost-chunk" => SimConfig {
-            chunk_writes: 0.6,
-            chunk_write_nodes: vec![1],
-            faults: {
-                let mut f = cfg.faults.clone();
-                f.push(ScheduledFault {
-                    at_ms: 1_200,
-                    kind: FaultKind::LoseDirtyChunks { node: 1 },
-                });
-                f
-            },
-            ..cfg
-        },
+        // Not for a base whose windows alone write (`ops_per_client` 0):
+        // node 1 has written nothing by then.
+        "lost-chunk" => {
+            assert!(cfg.ops_per_client > 0, "{NO_CHUNK_TO_LOSE}");
+            let mut faults = cfg.faults.clone();
+            faults.push(ScheduledFault {
+                at_ms: 1_200,
+                kind: FaultKind::LoseDirtyChunks { node: 1 },
+            });
+            SimConfig {
+                chunk_writes: 0.6,
+                chunk_write_nodes: vec![1],
+                faults,
+                ..cfg
+            }
+        }
         // The same, later and with one name per directory: the chunk is lost
         // after the root's own sticky stream's write of it (WP3's `+exp`).
-        // Not for a base whose windows alone write (`ops_per_client` 0): its
-        // node 1 has nothing to lose this early, and with ops it is another
-        // configuration (TESTING.md).
+        // Not for a base whose windows alone write, either (TESTING.md).
         "lost-chunk-late" => {
-            assert!(
-                cfg.ops_per_client > 0,
-                "lost-chunk-late loses no chunk of a base whose windows alone write"
-            );
+            assert!(cfg.ops_per_client > 0, "{NO_CHUNK_TO_LOSE}");
             lost_chunk_late(cfg)
+        }
+        // For the bases with writers' windows: the first window's writer loses
+        // the chunks of its last 3 s, not up yet, with its rows still in its
+        // stream when the next writer asks for the directory.
+        "lost-chunk-held" => {
+            let (node, _, end) = cfg.writer_phases[0];
+            let mut faults = cfg.faults.clone();
+            faults.push(ScheduledFault {
+                at_ms: end,
+                kind: FaultKind::LoseDirtyChunks { node },
+            });
+            SimConfig {
+                chunk_writes: 0.6,
+                chunk_write_nodes: vec![node],
+                upload_hold_ms: 3_000,
+                faults,
+                ..cfg
+            }
         }
         // Plan 46 M1.4 step 0: the durability oracle strict (`+durability`).
         "durability" => SimConfig {
@@ -32354,6 +32405,17 @@ fn ackfix_floor_bounds_report_what_is_missed() {
         ["SWEEP-CEILING-EXCEEDED sticky-r2-part: r2_told 2 over 7 seeds (ceiling 0)"]
     );
     assert!(told.misses("flex", 7).is_empty(), "a label without floors");
+    assert_eq!(
+        empty.misses("flex+lost-chunk", 500),
+        ["SWEEP-FLOOR-MISSED flex+lost-chunk: chunk_lost_seeds 0 over 500 seeds (floor 1)"]
+    );
+    assert!(empty.misses("flex+lost-chunk", 499).is_empty(), "too few");
+    let lost = FloorSums {
+        chunk_lost_seeds: 1,
+        ..FloorSums::default()
+    };
+    assert!(lost.misses("flex+lost-chunk", 500).is_empty());
+    assert_eq!(lost.misses("flex+lost-chunk-held", 500).len(), 1);
     // The directed label has no refused-forward or wait floors.
     let held = FloorSums {
         held_for_holder_commit: 1,
