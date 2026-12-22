@@ -263,6 +263,8 @@ impl Meta {
         let r = self.db.read_tx();
         let marked = kv_get_u64(&r, &self.local, &mark_key(rid.node, rid.incarnation))?
             .is_some_and(|mark| rid.seq <= mark);
+        // (`scope_trims` could put rows after this snapshot and then say that
+        // they are there. It runs at the mount, before anything asks here.)
         let may_be = marked
             || match TrimsKnown::load(self) {
                 TrimsKnown::All => false,

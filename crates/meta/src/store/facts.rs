@@ -682,7 +682,9 @@ impl Unshipped {
             return Ok((idx > 0).then(|| idx.to_string().into_bytes()));
         }
         if k.starts_with(local::DELEG_VOID_CUT_PREFIX.as_bytes()) {
-            // (A cut past every unshipped end's is one the log raised.)
+            // (A cut past every unshipped end's is one the log raised. One
+            // below is none of the log's: a sequencer ends a generation once,
+            // and none that the log ended is in its table.)
             let ended = self.ended.get(&gen_of(k, local::DELEG_VOID_CUT_PREFIX)?);
             if ended.is_some_and(|through| number(v).is_ok_and(|cut| cut <= *through)) {
                 return Ok(None);
