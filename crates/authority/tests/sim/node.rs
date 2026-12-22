@@ -3720,13 +3720,8 @@ impl Driver {
                     // the rid's outcome by the sequencer it retried at (a
                     // paused holder's refusal, journaled and parked, is
                     // another thing than the answer its client heard).
-                    let answered_here = self
-                        .oracles
-                        .acks
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|a| a.node == self.id && a.rid == *rid && a.kind.is_refusal());
+                    let answered_here =
+                        answered_here(&self.oracles.acks.lock().unwrap(), self.id, *rid);
                     if answered_here && !self.meta.member_copy_carries(*rid).unwrap_or(false) {
                         if debug {
                             eprintln!(
@@ -5991,4 +5986,48 @@ pub fn meta_holds_rid(meta: &Meta, rid: Rid) -> bool {
         carries(&Replica::backup_tail(meta, e).unwrap_or_default())
             || Replica::member_copy(meta, e).is_some_and(|(_, txs)| carries(&txs))
     })
+}
+
+/// Whether `node` itself answered `rid` with a refusal. An answer it only
+/// relays is the sequencer's, not its own.
+/// No longer seen: a journaled refusal that goes at a node which only relayed
+/// it is not marked rolled back there.
+fn answered_here(acks: &[super::oracle::AckEntry], node: NodeId, rid: Rid) -> bool {
+    acks.iter()
+        .any(|a| a.node == node && a.rid == rid && a.kind.is_refusal() && !a.is_relay())
+}
+
+#[cfg(test)]
+mod answered_here_tests {
+    use super::super::oracle::{AckEntry, OutcomeKind};
+    use super::*;
+
+    /// A node's own refusal counts, so its row going is a rollback; a relay,
+    /// another node's answer, another rid and a success do not.
+    #[test]
+    fn only_a_nodes_own_refusal_is_answered_here() {
+        let rid = Rid {
+            node: 3,
+            incarnation: 1,
+            seq: 1,
+        };
+        let ack = |node, kind, relay_from| AckEntry {
+            node,
+            rid,
+            tick: 0,
+            at_ms: 0,
+            kind,
+            reply: false,
+            relay_from,
+            claimed: None,
+            judged: None,
+        };
+        let refused = OutcomeKind::Exists;
+        assert!(answered_here(&[ack(2, refused, None)], 2, rid));
+        assert!(!answered_here(&[ack(2, refused, Some(1))], 2, rid));
+        assert!(!answered_here(&[ack(1, refused, None)], 2, rid));
+        assert!(!answered_here(&[ack(2, OutcomeKind::Ok, None)], 2, rid));
+        let other = Rid { seq: 2, ..rid };
+        assert!(!answered_here(&[ack(2, refused, None)], 2, other));
+    }
 }
