@@ -113727,6 +113727,61 @@ mod root_own_sticky {
         assert!(h.meta.lookup(dirs[0], "forwarded").unwrap().is_none());
     }
 
+    /// An append the session does not name yet, readable when the op was
+    /// submitted: the op waits for it too, by the append tip at its
+    /// submission. One appended after that does not hold it, or a peer that
+    /// never stops writing would.
+    #[test]
+    fn an_own_stream_op_waits_for_the_appends_of_its_submission_and_no_later_one() {
+        let (mut h, dirs, _own, far) = own_stream_beside_an_unshipped_append();
+        let append = |h: &Harness, idx: u64| {
+            let rid = Rid {
+                node: 2,
+                incarnation: 1,
+                seq: idx,
+            };
+            let row = [
+                LogRecord::Create {
+                    parent: dirs[1],
+                    name: format!("data-{idx}"),
+                    ino: (2 << 40) | idx,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 5,
+                },
+                LogRecord::Completed { rid },
+            ];
+            let none = constellation_meta::Position::ZERO;
+            assert!(h
+                .meta
+                .apply_delegate_tx(&row, Some(rid), far, idx, none)
+                .unwrap());
+            h.meta.journal_tip().unwrap()
+        };
+        let named = h.meta.journal_tip().unwrap();
+        let unnamed = append(&h, 2);
+        let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+        assert!(!accepted(&out, rid), "premise: the op waits");
+        assert_eq!(
+            h.core.clients[&rid].deps.streams.get(far),
+            Some(1),
+            "premise: its deps miss row 2"
+        );
+        append(&h, 3);
+        let ship = |h: &mut Harness, through: u64| {
+            constellation_meta::MetaStore::ack_journal(&h.meta, through).unwrap();
+            h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: vec![through],
+            })
+        };
+        let out = ship(&mut h, named);
+        assert!(!accepted(&out, rid), "row 2 was readable and is not shipped");
+        let out = ship(&mut h, unnamed);
+        assert!(accepted(&out, rid), "held by a later append: {out:?}");
+    }
+
     /// A subtree that came from another stream whose last rows are appended
     /// and not shipped: an op on what those rows made waits, whether or not
     /// its `deps` name them.

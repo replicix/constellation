@@ -391,6 +391,19 @@ mod tests {
         assert!(matches!(r, Err(MetaError::NotAdmitted)), "{r:?}");
     }
 
+    /// Under a root tenure the session's word is not enough: the store's own
+    /// index of the stream has to reach what the op names.
+    #[test]
+    fn a_row_only_the_session_names_is_absent() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        meta.session().note_stream(FAR, 1);
+        assert_eq!(
+            meta.stream_premise(OWN, &deps(FAR, 1), None, 0, 0).unwrap(),
+            StreamPremise::Absent
+        );
+    }
+
     /// A refusal runs no op and rests on nothing: it is journaled while an
     /// append waits (a settle ends an op without waiting for it).
     #[test]
