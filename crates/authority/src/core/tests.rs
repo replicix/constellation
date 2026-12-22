@@ -58792,6 +58792,7 @@ fn submit_the_replay(
         q.op.clone(),
         Policy::Client,
         q.lock_tag.clone(),
+        None,
         crate::core::client::Origin::Replay {
             queue_seq: q.queue_seq,
             deps,
@@ -105560,6 +105561,7 @@ mod route_fence_carriage {
             op,
             Policy::Client,
             Default::default(),
+            None,
             client::Origin::Replay {
                 queue_seq: 1,
                 deps: Default::default(),
@@ -105644,6 +105646,7 @@ mod route_fence_carriage {
             op,
             Policy::Client,
             Default::default(),
+            None,
             client::Origin::Replay {
                 queue_seq: 1,
                 deps: Default::default(),
@@ -111517,6 +111520,7 @@ mod late_landing_inbox {
             op,
             Policy::Client,
             Default::default(),
+            None,
             crate::core::client::Origin::Replay {
                 queue_seq: 1,
                 deps: Default::default(),
@@ -111566,6 +111570,7 @@ mod late_landing_inbox {
             op,
             Policy::Client,
             Default::default(),
+            None,
             crate::core::client::Origin::Replay {
                 queue_seq: 1,
                 deps: Default::default(),
@@ -114851,6 +114856,50 @@ mod root_own_sticky {
                 replies(&all).iter().any(|(r, _)| *r == rid),
                 "{overflow}: it hangs"
             );
+        }
+    }
+
+    /// An op held back for the rotation of its lock's grant was submitted when it
+    /// came, not when it goes on.
+    #[test]
+    fn an_op_deferred_for_a_rotation_rests_on_a_change_dropped_meanwhile() {
+        use constellation_meta::locks::{LockMode, LockTag, LockToken};
+        for dropped in [false, true] {
+            let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+            let file = a_write_to_drop(&mut h);
+            let (now, far) = (h.clk(), h.now.plus(10_000_000));
+            let ino = dirs[0];
+            let grant = (h.meta.locks()).grant(1, 1, ino, LockMode::Exclusive, w(far), 0);
+            let held = crate::core::tests::lockspan::held_of(&h, grant);
+            h.meta.locks().install_held(ino, held);
+            let tag = LockTag(vec![LockToken::window(grant, 10_000_000)]);
+            h.meta.locks().rotate_doubted(&tag, h.rid(60), &[ino], now);
+            assert!(h.meta.locks().rotation_pending(grant), "premise");
+            let rid = h.rid(1);
+            let mut all = h.step(Event::Submit {
+                policy: Policy::Client,
+                rid,
+                op: value_of(dirs[0], "marker"),
+                tag,
+            });
+            assert_eq!(h.core.stats.lock_rotation_deferred_ops, 1, "premise");
+            if dropped {
+                all.extend(drop_and_ship(&mut h, file));
+            }
+            h.meta.create(ROOT_INO, "later", 0o644, 0, 0).unwrap();
+            // The rotation is over: the grant is gone from here.
+            assert!(h.meta.locks().drop_held(ino, grant));
+            for _ in 0..5 {
+                let (now, mut out) = (h.clk(), Vec::new());
+                h.core.lock_release_deferred(now, &h.meta, &mut out);
+                all.extend(out);
+                all.extend(some_ticks(&mut h));
+                all.extend(ship_all(&mut h));
+            }
+            assert!(h.core.lk.rotation_deferred.is_empty(), "premise: it left");
+            assert!(replies(&all).iter().any(|(r, _)| *r == rid), "it hangs");
+            assert_eq!(accepted(&all, rid), !dropped, "{all:?}");
+            assert_eq!(value_at(&h, dirs[0]).is_some(), !dropped);
         }
     }
 
@@ -120949,6 +120998,7 @@ mod deps_overflow {
             },
             Policy::Client,
             Default::default(),
+            None,
             (crate::core::client::Origin::Client, true),
             &h.meta,
             &mut out,
@@ -122333,7 +122383,7 @@ mod readopt_after_deposition {
             let (now, rid) = (r.clk(), q.rid);
             let (policy, tag) = (Policy::Client, Default::default());
             r.core
-                .submit(now, rid, q.op, policy, tag, origin, &r.meta, &mut out);
+                .submit(now, rid, q.op, policy, tag, None, origin, &r.meta, &mut out);
             r.core.inbox_enqueue(now, rid, 1, &r.meta, &mut out);
         }
         let (_, mut puts) = super::land_inbox_puts(&mut r, out);
@@ -125381,6 +125431,7 @@ mod echo_requester {
             op,
             Policy::Client,
             Default::default(),
+            None,
             crate::core::client::Origin::Replay {
                 queue_seq: 1,
                 deps: constellation_meta::Streams::NONE,

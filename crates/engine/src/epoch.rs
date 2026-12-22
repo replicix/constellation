@@ -2950,7 +2950,7 @@ mod tests {
 
     enum Msg {
         Propose(String, Option<EpochOver>),
-        Ack(Payload),
+        Ack(Box<Payload>),
         Activate(EpochActivation),
         Abort(String),
         Query(String, bool),
@@ -3088,7 +3088,7 @@ mod tests {
                         false,
                         closed.as_ref(),
                     );
-                    self.send(to, from, Msg::Ack(ack));
+                    self.send(to, from, Msg::Ack(Box::new(ack)));
                 }
                 Msg::Ack(ack) => {
                     let Payload::EpochAck {
@@ -3097,7 +3097,7 @@ mod tests {
                         claim,
                         known,
                         ..
-                    } = ack
+                    } = &**ack
                     else {
                         unreachable!()
                     };

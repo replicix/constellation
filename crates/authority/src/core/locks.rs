@@ -370,6 +370,8 @@ pub(crate) struct DeferredSubmit {
     pub(crate) op: constellation_meta::MutateOp,
     pub(crate) policy: crate::event::Policy,
     pub(crate) tag: LockTag,
+    /// As at the first submission: the op was waiting since.
+    pub(crate) rests_on: Option<constellation_meta::JournalPos>,
 }
 
 #[derive(Debug, Default)]
@@ -6931,6 +6933,7 @@ impl Core {
                 d.op,
                 d.policy,
                 d.tag,
+                d.rests_on,
                 (super::client::Origin::Client, false),
                 replica,
                 out,

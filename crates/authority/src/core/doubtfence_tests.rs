@@ -1010,6 +1010,7 @@ fn doubtfence_d11g_a_requester_pins_what_may_still_run_and_flags_replays() {
         op,
         Policy::Client,
         Default::default(),
+        None,
         crate::core::client::Origin::Replay {
             queue_seq: 1,
             deps: constellation_meta::Streams::NONE,
@@ -1326,6 +1327,7 @@ fn doubtfence_d11b4_an_own_replay_by_inbox_below_the_floor_runs() {
         op,
         Policy::Client,
         Default::default(),
+        None,
         crate::core::client::Origin::Replay {
             queue_seq: 1,
             deps: constellation_meta::Streams::NONE,
@@ -1499,6 +1501,7 @@ fn doubtfence_d11k_a_replay_of_an_earlier_incarnation_carries_no_floor() {
         op,
         Policy::Client,
         Default::default(),
+        None,
         crate::core::client::Origin::Replay {
             queue_seq: 1,
             deps: constellation_meta::Streams::NONE,

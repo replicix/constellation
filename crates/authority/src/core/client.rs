@@ -1053,7 +1053,9 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        self.submit(now, rid, op, policy, tag, Origin::Client, replica, out);
+        let rests_on = self.named_position(now, replica);
+        let origin = Origin::Client;
+        self.submit(now, rid, op, policy, tag, rests_on, origin, replica, out);
     }
 
     /// Plan 30 §M9 (`Event::SubmitInDoubt`): `rid` is a resubmission of
@@ -1137,6 +1139,8 @@ impl Core {
         }
     }
 
+    /// `rests_on`: see [`ClientOp::rests_on`]. An argument, so that every way in
+    /// says where the op's first submission was.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit(
         &mut self,
@@ -1145,11 +1149,13 @@ impl Core {
         op: MutateOp,
         policy: Policy,
         tag: LockTag,
+        rests_on: Option<constellation_meta::JournalPos>,
         origin: Origin,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        self.submit_as(now, rid, op, policy, tag, (origin, false), replica, out);
+        let how = (origin, false);
+        self.submit_as(now, rid, op, policy, tag, rests_on, how, replica, out);
     }
 
     /// Plan 46 M0.2 (R5): settle the rid of the placeholder at `queue_seq`
@@ -1177,6 +1183,8 @@ impl Core {
             op,
             Policy::Client,
             LockTag::NONE,
+            // (A settle runs nothing, so it rests on nothing.)
+            None,
             (
                 Origin::Replay {
                     queue_seq,
@@ -1197,6 +1205,7 @@ impl Core {
         op: MutateOp,
         policy: Policy,
         tag: LockTag,
+        rests_on: Option<constellation_meta::JournalPos>,
         (origin, settle): (Origin, bool),
         replica: &dyn Replica,
         out: &mut Vec<Action>,
@@ -1287,6 +1296,7 @@ impl Core {
                     op,
                     policy,
                     tag,
+                    rests_on,
                 });
             // (The tick polls while it is held: its release does not
             // always follow a renewal answer, e.g. a gate's end.)
@@ -1429,7 +1439,7 @@ impl Core {
                 inbox_since: None,
                 inbox_durable_at: None,
                 inbox_keys,
-                rests_on: deps.pending,
+                rests_on,
                 deps,
                 also_client: false,
                 deps_held: false,
@@ -1756,19 +1766,7 @@ impl Core {
                 }
             }
         }
-        // The root's own journal (its local executions, the streams it
-        // appended) is ahead of what it shipped: a delegate orders after
-        // all of it. (Its tenure over, what it left there is still visible, so
-        // the op's client can have read it: ADR-101.)
-        let here = match self.lease.ship_epoch(now, &self.cfg) {
-            Some(epoch) => replica.journal_position(epoch),
-            None if !self.cfg.delegation => None,
-            None => replica.past_tenure_position().unwrap_or_else(|error| {
-                // (The op's own premise reads the same rows, and waits.)
-                tracing::warn!(node = self.cfg.node_id, %error, "cannot read the last tenure's rows");
-                None
-            }),
-        };
+        let here = self.position_here(now, replica);
         if here > deps.pending {
             deps.pending = here;
             if let Some(w) = wide.as_mut() {
@@ -1776,6 +1774,40 @@ impl Core {
             }
         }
         (deps, wide)
+    }
+
+    /// The root's own journal (its local executions, the streams it appended)
+    /// is ahead of what it shipped: a delegate orders after all of it. (Its
+    /// tenure over, what it left there is still visible, so the op's client can
+    /// have read it: ADR-101.)
+    fn position_here(
+        &self,
+        now: Now,
+        replica: &dyn Replica,
+    ) -> Option<constellation_meta::JournalPos> {
+        match self.lease.ship_epoch(now, &self.cfg) {
+            Some(epoch) => replica.journal_position(epoch),
+            None if !self.cfg.delegation => None,
+            None => replica.past_tenure_position().unwrap_or_else(|error| {
+                // (The op's own premise reads the same rows, and waits.)
+                tracing::warn!(node = self.cfg.node_id, %error, "cannot read the last tenure's rows");
+                None
+            }),
+        }
+    }
+
+    /// What an op submitted now names of a root's journal
+    /// ([`ClientOp::rests_on`]): all its client can have read.
+    pub(crate) fn named_position(
+        &self,
+        now: Now,
+        replica: &dyn Replica,
+    ) -> Option<constellation_meta::JournalPos> {
+        let session = match replica.deps() {
+            Some(deps) => deps.pending,
+            None => replica.deps_wide().pending,
+        };
+        session.max(self.position_here(now, replica))
     }
 
     /// The unshipped appends of the streams this node does not execute

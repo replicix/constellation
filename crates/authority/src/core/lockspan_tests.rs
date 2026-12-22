@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 
 type Cell = std::sync::Arc<std::sync::Mutex<Now>>;
 
-fn held_of(r: &Harness, id: GrantId) -> HeldGrant {
+pub(super) fn held_of(r: &Harness, id: GrantId) -> HeldGrant {
     HeldGrant {
         id,
         mode: LockMode::Exclusive,
@@ -705,6 +705,44 @@ fn lockspan_l7_a_write_during_the_rotation_waits_and_goes_under_the_new_id() {
         })
         .unwrap_or_else(|| panic!("the held write was not sent: {out:?}"));
     assert_eq!(sent.0.first().map(|t| t.grant), Some(new));
+}
+
+/// ADR-101: the write names what its client could read when it was submitted,
+/// not when the rotation is over. Red when the position is taken as it leaves.
+#[test]
+fn a_write_held_for_a_rotation_names_the_journal_as_at_its_submission() {
+    let mut d = doubted(7, 7, false);
+    let (_, req, entry) = until_rotation(&mut d.r, &d.cell, 2_000).expect("no rotation");
+    let hears_of = |r: &Harness, jseq: u64| {
+        let mut p = constellation_meta::Position::ZERO;
+        p.pending = Some(constellation_meta::JournalPos { epoch: 1, jseq });
+        r.meta.session().note_frontier(&p);
+        p.pending
+    };
+    let early = hears_of(&d.r, 1_010);
+    let rid = d.r.rid(2);
+    sync(&d.cell, &d.r);
+    d.r.step(Event::Submit {
+        policy: Policy::Client,
+        rid,
+        op: setattr(7),
+        tag: LockTag(vec![LockToken::window(d.gx, 1_000_000)]),
+    });
+    assert_eq!(d.r.core.stats.lock_rotation_deferred_ops, 1, "premise");
+    let late = hears_of(&d.r, 1_025);
+    let reply = owner_answers(&mut d.holder, &d.hcell, req, entry, d.r.clk().honour);
+    sync(&d.cell, &d.r);
+    let out = d.r.step(Event::Peer {
+        from: 1,
+        msg: reply,
+    });
+    let named = sends(&out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::MutateRequest {
+            rid: x, deps, df, ..
+        } if *x == rid => Some((deps.pending, df.rests_on)),
+        _ => None,
+    });
+    assert_eq!(named, Some((late, early)), "{out:?}");
 }
 
 /// ADR-91 R2 (F1): a write held for a rotation was registered at its
@@ -1790,6 +1828,7 @@ fn lockspan_f2_a_sent_unfinished_op_holds_the_rotation() {
         setattr(7),
         Policy::Client,
         tag,
+        None,
         (crate::core::client::Origin::Client, true),
         &d.r.meta,
         &mut out,

@@ -11714,7 +11714,8 @@ the refusal runs, also if its program read the change before. The log then holds
 the op without the change it was based on. In a running tenure only
 `repair drop-held` does this, and it says so in its documentation. A file system
 does not learn what a program remembers. To refuse every op until the tenure ends
-does not help: the same op of the same program runs in the next tenure.
+does not help: the same op of the same program runs in the next tenure. (Before this rule
+it ran in both.)
 
 **With nothing pending** the rule costs an own op one atomic load and a comparison
 with zero (`Meta::causes_pending`): no lock, no read of the journal. The mark is

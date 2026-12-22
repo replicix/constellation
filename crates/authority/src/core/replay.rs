@@ -506,12 +506,14 @@ impl Core {
                 return;
             }
             self.replay.in_flight = Some(head.queue_seq);
+            let rests_on = self.named_position(now, replica);
             self.submit(
                 now,
                 head.rid,
                 head.op.clone(),
                 Policy::Client,
                 head.lock_tag.clone(),
+                rests_on,
                 Origin::Replay {
                     queue_seq: head.queue_seq,
                     deps: head.deps,

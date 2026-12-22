@@ -1044,6 +1044,7 @@ fn qsla_k11_a_replays_op_on_the_lease_path_is_not_probed() {
         op,
         Policy::Client,
         Default::default(),
+        None,
         crate::core::client::Origin::Replay {
             queue_seq: 1,
             deps: Default::default(),
