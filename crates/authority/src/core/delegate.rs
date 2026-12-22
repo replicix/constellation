@@ -4142,7 +4142,16 @@ impl Core {
                     }
                     // Plan 46 M1.3 step 12 (claim = release): a non-stealable
                     // holder's claim is its release, the stream's next row.
-                    self.claim_releases(now, d.gen, d.non_stealable(), replica);
+                    // (ADR-64: a cut whose release row still waits for its reads
+                    // left the stream no subtree in this node's own view: its
+                    // kind is the raw fold's, as at the install.)
+                    let non_stealable = d.non_stealable()
+                        || (d.dirs.is_empty()
+                            && replica
+                                .delegation_table_folded()
+                                .stream(me, d.gen)
+                                .is_some_and(|raw| StreamView::of(&raw).non_stealable()));
+                    self.claim_releases(now, d.gen, non_stealable, replica);
                     cursor = cursor.max(replica.delegate_idx(d.gen));
                 }
                 tracing::info!(

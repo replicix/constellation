@@ -92362,6 +92362,119 @@ mod step5_sticky_release {
         );
     }
 
+    /// The holder cut its whole stream (ADR-64: a read delegation lies under
+    /// it, so the release row waits) and claims the lease before the reads
+    /// clear, its previous root dead (sim `sticky-abandon-root-failover-slow`
+    /// idle, seed 215). The cut left the stream no subtree in the holder's
+    /// view, but the claim still releases it by the stream's next row, and
+    /// the end follows it, with the process state kept and with it lost.
+    /// Fails on the parent: the claim took the stream for a stealable one and
+    /// ended it with no release row.
+    #[test]
+    fn a_claim_over_a_cut_of_the_whole_stream_journals_its_release_row() {
+        for restart in [false, true] {
+            let (mut h, dirs) = sticky_holder(&["a"]);
+            h.core.cfg.read_delegations = true;
+            let out = create_in(&mut h, dirs[0], 1);
+            drain_stream(&mut h, out);
+            let until = h.clk().wait.plus(5_000);
+            h.meta.read_delegations().grant(2, dirs[0], until);
+            release(&mut h, 50, Vec::new(), false);
+            assert_eq!(h.core.stats.deleg_cuts, 1);
+            assert!(!has_release_row(&h), "the release did not wait");
+            let cut_idx = Replica::delegate_idx(&h.meta, 7);
+            if restart {
+                forget_process_state(&mut h);
+            }
+            h.hold(3, None);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert!(
+                h.core.dl.gens.get(&7).is_some_and(|g| g.ended),
+                "restart {restart}: the claimed stream was not ended"
+            );
+            assert_eq!(h.core.stats.claim_released, 1, "restart {restart}");
+            assert_end_follows_release_row(&h);
+            let released: Vec<u64> = rows(&h)
+                .iter()
+                .filter(|t| {
+                    t.records
+                        .iter()
+                        .any(|r| matches!(r, LogRecord::StreamReleased { gen: 7, .. }))
+                })
+                .map(|t| t.idx)
+                .collect();
+            assert_eq!(released, vec![cut_idx + 1], "restart {restart}");
+        }
+    }
+
+    /// The same claim over a cut of a placed (stealable) stream: its end
+    /// needs no release of the holder, and no row is journaled.
+    #[test]
+    fn a_claim_over_a_cut_of_a_placed_stream_journals_no_release_row() {
+        let (mut h, dirs) = holder_of(&["a"], SubtreeKind::Placed);
+        h.core.cfg.read_delegations = true;
+        // (The cut as its recall would journal it.)
+        Replica::delegate_cut(&h.meta, 3, 7, &dirs, 0, Position::ZERO).unwrap();
+        assert!(h.meta.delegation_table().get(dirs[0]).is_none());
+        h.hold(3, None);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        assert_eq!(h.core.stats.claim_released, 0);
+        assert!(!has_release_row(&h));
+    }
+
+    /// The claimant of a cut stream is deposed before its end ships: the
+    /// row it answered in the stream, the cut and the release row stay in its
+    /// journal in order, and it holds the state that streams them to the next
+    /// root, whether the process state was kept or lost.
+    #[test]
+    fn a_claimant_of_a_cut_stream_deposed_before_the_end_ships_keeps_its_rows() {
+        for restart in [false, true] {
+            let (mut h, dirs) = sticky_holder(&["a"]);
+            h.core.cfg.read_delegations = true;
+            let out = create_in(&mut h, dirs[0], 1);
+            drain_stream(&mut h, out);
+            let until = h.clk().wait.plus(5_000);
+            h.meta.read_delegations().grant(2, dirs[0], until);
+            release(&mut h, 50, Vec::new(), false);
+            let cut_idx = Replica::delegate_idx(&h.meta, 7);
+            assert!(cut_idx >= 2, "no answered row below the cut");
+            // The claim, under a tenure of epoch 3.
+            h.meta.set_holder_epoch(3);
+            h.hold(3, None);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert!(h.core.dl.gens.get(&7).is_some_and(|g| g.ended));
+            // The deposition: node 1 takes the lease, nothing shipped.
+            h.core.deposed(h.clk(), 1, 4, 3, &h.meta, &mut out);
+            h.meta.strand_deposed(4).unwrap();
+            h.meta.set_holder_epoch(0);
+            h.core.lease.clear_lost();
+            h.core.lease.held = None;
+            h.core.lease.last_seen = None;
+            h.core.lease.cached_holder = Some(1);
+            if restart {
+                forget_process_state(&mut h);
+            }
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert!(
+                h.core.dl.mine.contains_key(&7),
+                "restart {restart}: no state streams the answered rows to the next root"
+            );
+            assert!(
+                h.meta.pending_replays().unwrap().is_empty(),
+                "restart {restart}: an answered row was queued for replay"
+            );
+            let idx: Vec<u64> = rows(&h).iter().map(|t| t.idx).collect();
+            assert_eq!(
+                idx,
+                (1..=cut_idx + 1).collect::<Vec<_>>(),
+                "restart {restart}"
+            );
+        }
+    }
+
     /// The node is deposed between the end it journaled and the end's
     /// shipping: nothing is lost (the release row and the end stay in the
     /// journal, in order, with the mark), and nothing executes under the
