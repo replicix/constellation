@@ -610,11 +610,13 @@ async fn export(
         tracing::debug!(?outcome, "conflict copy step not accepted yet");
         Ok(false)
     };
+    // `Ok(true)`: this step made the entry; `Ok(false)`: the holder had one.
     let create = |op: MutateOp| async move {
         match send(op).await {
-            Some(MutateOutcome::Accepted { .. })
-            | Some(MutateOutcome::Exists { .. })
-            | Some(MutateOutcome::Errno(Code::Exists)) => Ok(()),
+            Some(MutateOutcome::Accepted { .. }) => Ok(true),
+            Some(MutateOutcome::Exists { .. }) | Some(MutateOutcome::Errno(Code::Exists)) => {
+                Ok(false)
+            }
             other => Err(other),
         }
     };
@@ -649,10 +651,13 @@ async fn export(
             }
             None => format!("{fallback}{:x}", meta.allocate_ino(dir)?),
         };
-        let made = lookup_ino(meta, dir, &dest)?.is_none();
-        if made {
-            if let Err(outcome) = create(copy_op(meta, &copy, dir, &dest)?).await {
-                return not_yet(outcome);
+        // Not found here says nothing of a lagging replica: only the
+        // holder's answer makes the entry this attempt's.
+        let mut made = false;
+        if lookup_ino(meta, dir, &dest)?.is_none() {
+            match create(copy_op(meta, &copy, dir, &dest)?).await {
+                Ok(new) => made = new,
+                Err(outcome) => return not_yet(outcome),
             }
         }
         let Some(ino) = lookup_ino(meta, dir, &dest)? else {
@@ -2324,5 +2329,46 @@ mod tests {
             names_in(&x.meta, dir.ino),
             vec![conflict_dentry_name("f", 2, 7, x.rid.seq)]
         );
+    }
+
+    /// This replica lags: the name it saw as free is another's file at the
+    /// holder, whose `Exists` answer brings it here. Nothing is written into
+    /// it.
+    #[tokio::test]
+    async fn a_file_the_replica_had_not_seen_is_not_written_into() {
+        let mut x = Export::new();
+        x.meta
+            .mkdir(x.parent, CONFLICT_DIR, 0o700, 1000, 1000)
+            .unwrap();
+        x.holder = x.successor();
+        let name = conflict_dentry_name("f", 2, 7, x.rid.seq);
+        let theirs = x.holder.create(x.dir(), &name, 0o600, 2000, 2000);
+        let theirs = theirs.unwrap().ino;
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (meta, holder) = (x.meta.clone(), x.holder.clone());
+        tokio::spawn(async move {
+            while let Some(req) = sync_rx.recv().await {
+                let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                    continue;
+                };
+                let outcome = match execute_mutate(&holder, &op, Some(rid)) {
+                    Ok(records) => {
+                        meta.apply_records(&records).unwrap();
+                        MutateOutcome::Accepted { epoch: 1, records }
+                    }
+                    Err(e) => {
+                        // As the holder's answer installs what is there.
+                        meta.apply_records(&records(&holder)).unwrap();
+                        constellation_authority::refused_outcome(&e)
+                    }
+                };
+                let _ = reply.send(ClientReply::Outcome(outcome));
+            }
+        });
+        assert!(run_on(&x, sync_tx).await);
+        assert_eq!(x.holder.manifest(theirs).unwrap(), None);
+        let beside = x.holder.lookup(x.dir(), &format!("{name}~1")).unwrap();
+        let beside = beside.expect("the next name").ino;
+        assert_eq!(x.holder.manifest(beside).unwrap(), some(EXPORT));
     }
 }
