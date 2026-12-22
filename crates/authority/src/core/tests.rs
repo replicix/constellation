@@ -92704,6 +92704,98 @@ mod step5_sticky_release {
         }
     }
 
+    /// A holder abandoned by mistake returns: the log's end is below the row it
+    /// answered. It replays the row by its rid to the root, to the end, with
+    /// every request and every answer delivered twice: the root journals the op
+    /// once, and the holder's queue is empty.
+    #[test]
+    fn an_abandoned_living_holders_row_is_replayed_once_though_delivered_twice() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        let out = create_in(&mut h, dirs[0], 1);
+        drain_stream(&mut h, out);
+        let answered: Vec<Rid> = rows(&h).iter().filter_map(|t| t.rid).collect();
+        assert_eq!(answered.len(), 1, "one answered row");
+        // (Back in contact with the root.)
+        h.step(Event::Peers {
+            registry_complete: true,
+            links: vec![crate::event::PeerLink {
+                node: 1,
+                connected: true,
+                last_seen: Some(WaitMs(h.now.0)),
+                rtt_ms: Some(1),
+                since: Some(WaitMs(0)),
+            }],
+            lapses: 0,
+        });
+        let mut root = Harness::new(1);
+        root.hold(1, None);
+        let made = LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: "a".into(),
+            ino: dirs[0],
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        Replica::install_streamed(&root.meta, 1, 1, 1, 1, &[made], true, (0, 0)).unwrap();
+        let end = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: 0,
+        };
+        let payload = crate::segment::encode(1, 4, 0, &[], &[], &[end]).unwrap();
+        let (seq, mut out) = (h.core.ship.next_seq, Vec::new());
+        h.core
+            .apply_incoming(h.clk(), seq, &payload, &h.meta, &mut out)
+            .unwrap();
+        assert_eq!(h.meta.pending_replays().unwrap().len(), 1);
+        let created = |root: &Harness| {
+            Replica::journal_txs_from(&root.meta, 0, usize::MAX)
+                .iter()
+                .flat_map(|t| &t.records)
+                .filter(|r| matches!(r, LogRecord::Create { parent, .. } if *parent == dirs[0]))
+                .count()
+        };
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let mut out = Vec::new();
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+            for (to, msg) in sends(&out) {
+                let PeerMsg::MutateRequest { rid, .. } = msg else {
+                    continue;
+                };
+                assert_eq!((to, *rid), (1, answered[0]));
+                requests.push(msg.clone());
+                for _ in 0..2 {
+                    let answer = root.step_archived(Event::Peer {
+                        from: 3,
+                        msg: msg.clone(),
+                    });
+                    for (_, reply) in sends(&answer) {
+                        for _ in 0..2 {
+                            h.step(Event::Peer {
+                                from: 1,
+                                msg: reply.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            h.advance(250);
+            root.advance(250);
+        }
+        assert!(!requests.is_empty(), "nothing was replayed");
+        assert_eq!(created(&root), 1, "the root ran the replay once");
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        // A copy that arrives after all of it.
+        root.step_archived(Event::Peer {
+            from: 3,
+            msg: requests[0].clone(),
+        });
+        assert_eq!(created(&root), 1, "a late copy ran again");
+    }
+
     /// The node is deposed between the end it journaled and the end's
     /// shipping: nothing is lost (the release row and the end stay in the
     /// journal, in order, with the mark), and nothing executes under the
