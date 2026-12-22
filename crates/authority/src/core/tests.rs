@@ -92577,6 +92577,239 @@ mod step5_sticky_release {
         }
     }
 
+    /// The claim's writes fail (the release row and the end): the end waits
+    /// and both are written later, the release row first, however long it takes.
+    /// Fails on the parent: the root took the cut stream on as a stealable one,
+    /// and its expiry ended it with no release row.
+    #[test]
+    fn a_claimed_cut_stream_whose_rows_failed_does_not_end_by_its_expiry() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        h.core.cfg.read_delegations = true;
+        let until = h.clk().wait.plus(5_000);
+        h.meta.read_delegations().grant(2, dirs[0], until);
+        release(&mut h, 50, Vec::new(), false);
+        h.hold(3, None);
+        let mut out = Vec::new();
+        constellation_meta::fail_journal_writes_on_this_thread_for_tests(2);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        constellation_meta::fail_journal_writes_on_this_thread_for_tests(0);
+        assert!(!has_release_row(&h), "the write did not fail");
+        assert!(h.core.dl.gens.get(&7).is_some_and(|g| !g.ended));
+        for _ in 0..40 {
+            h.advance(1_000);
+            h.hold(3, None);
+            let expiry = h.core.dl.gens.get(&7).and_then(|g| g.expiry);
+            for id in [expiry, h.core.dl.sticky_timer].into_iter().flatten() {
+                h.step(Event::Timer { id });
+            }
+        }
+        assert!(
+            h.core.dl.gens.get(&7).is_none_or(|g| g.ended),
+            "never ended"
+        );
+        assert_end_follows_release_row(&h);
+        assert_eq!(h.core.stats.claim_release_rowless, 0);
+    }
+
+    /// The cut row is in the log already (the old root appended it) when the
+    /// holder claims: a cut is a mark, the raw table still lists the subtree
+    /// and its kind, and the claim journals the release row after it. The row
+    /// is journaled once: not again when the reads end, and not by a second
+    /// claim after a deposition.
+    #[test]
+    fn a_claim_over_a_logged_cut_journals_one_release_row() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        h.core.cfg.read_delegations = true;
+        let out = create_in(&mut h, dirs[0], 1);
+        drain_stream(&mut h, out);
+        let until = h.clk().wait.plus(5_000);
+        h.meta.read_delegations().grant(2, dirs[0], until);
+        release(&mut h, 50, Vec::new(), false);
+        let cut_idx = Replica::delegate_idx(&h.meta, 7);
+        ship_journal(&mut h);
+        assert!(rows(&h).is_empty(), "the cut did not ship");
+        let releases = |h: &Harness| -> Vec<u64> {
+            rows(h)
+                .iter()
+                .filter(|t| {
+                    t.records
+                        .iter()
+                        .any(|r| matches!(r, LogRecord::StreamReleased { gen: 7, .. }))
+                })
+                .map(|t| t.idx)
+                .collect()
+        };
+        h.meta.set_holder_epoch(3);
+        h.hold(3, None);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        assert!(h.core.dl.gens[&7].ended);
+        assert_eq!(releases(&h), vec![cut_idx + 1]);
+        assert!(h.meta.released_whole(7).unwrap());
+        // The reads the cut waited for lapse.
+        h.advance(6_000);
+        h.hold(3, None);
+        h.core.complete_ready(h.clk(), &h.meta, &mut out);
+        h.core.deleg_after_event(h.clk(), &h.meta, &mut out);
+        assert_eq!(releases(&h), vec![cut_idx + 1], "released twice");
+        // Deposed with nothing shipped, and the root again.
+        h.core.deposed(h.clk(), 1, 4, 3, &h.meta, &mut out);
+        h.meta.strand_deposed(4).unwrap();
+        h.core.lease.clear_lost();
+        h.core.lease.held = None;
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        h.meta.set_holder_epoch(5);
+        h.hold(5, None);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        assert_eq!(releases(&h), vec![cut_idx + 1], "the second claim's row");
+        assert!(h.core.dl.gens[&7].ended);
+    }
+
+    /// Every subtree of the stream left it by rows in the log, so no table
+    /// tells its kind when the holder claims. It is taken for a non-stealable
+    /// one: no expiry is armed, and an end that could not be written is tried
+    /// again. (It has no release row: the holder has dropped the stream, with
+    /// nothing left in it to release; counted.)
+    #[test]
+    fn a_claimed_stream_of_unknown_kind_has_no_expiry_and_ends() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        let released = LogRecord::SubtreeReleased {
+            node: 3,
+            gen: 7,
+            dir: dirs[0],
+            at: 1,
+        };
+        apply_from_root(&mut h, &[released], &[(7, 1)]);
+        let raw = h.meta.delegation_table_folded();
+        assert!(raw.stream(3, 7).is_some_and(|s| s.subtrees.is_empty()));
+        h.meta.set_holder_epoch(5);
+        h.hold(5, None);
+        let mut out = Vec::new();
+        constellation_meta::fail_journal_writes_on_this_thread_for_tests(2);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        constellation_meta::fail_journal_writes_on_this_thread_for_tests(0);
+        let g = &h.core.dl.gens[&7];
+        assert!(!g.ended, "the write did not fail");
+        assert!(g.kind_unknown && g.expiry.is_none(), "an expiry is armed");
+        assert_eq!(h.core.stats.claim_release_rowless, 1);
+        for _ in 0..5 {
+            h.advance(1_000);
+            h.hold(5, None);
+            if let Some(id) = h.core.dl.sticky_timer {
+                h.step(Event::Timer { id });
+            }
+        }
+        assert!(
+            h.core.dl.gens.get(&7).is_none_or(|g| g.ended),
+            "never ended"
+        );
+    }
+
+    /// A segment of the root (node 1, epoch 4) with `records`, each at its
+    /// stream position in `origins` (none: the root's own rows).
+    fn apply_from_root(h: &mut Harness, records: &[LogRecord], origins: &[(u64, u64)]) {
+        let payload = crate::segment::encode(1, 4, 0, &[], origins, records).unwrap();
+        let (seq, mut out) = (h.core.ship.next_seq, Vec::new());
+        h.core
+            .apply_incoming(h.clk(), seq, &payload, &h.meta, &mut out)
+            .unwrap();
+    }
+
+    /// The abandon as the root journals it (the end and `GroupAbandoned`),
+    /// with the cut between two rows the holder answered: the row the log has
+    /// stays, the one above the cut is queued for replay, once.
+    #[test]
+    fn an_abandon_between_two_answered_rows_replays_only_the_later_one() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        for i in 1..=2 {
+            let out = create_in(&mut h, dirs[0], i);
+            drain_stream(&mut h, out);
+        }
+        let answered: Vec<Rid> = rows(&h).iter().filter_map(|t| t.rid).collect();
+        assert_eq!(answered.len(), 2);
+        // The root appended the first row, and the log carries it.
+        let (first, logged) = (rows(&h)[0].idx, rows(&h)[0].records.clone());
+        apply_from_root(&mut h, &logged, &vec![(7, first); logged.len()]);
+        let pair = [
+            LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen: 7,
+                through: first,
+            },
+            LogRecord::GroupAbandoned {
+                epoch: 0,
+                gen: 7,
+                through_known: first,
+            },
+        ];
+        apply_from_root(&mut h, &pair, &[]);
+        let queued: Vec<Rid> = h
+            .meta
+            .pending_replays()
+            .unwrap()
+            .iter()
+            .map(|r| r.rid)
+            .collect();
+        assert_eq!(queued, answered[1..], "answered {answered:?}");
+    }
+
+    /// The whole of it: the holder answered a peer's op, was abandoned, and
+    /// the root ran the op's rid (the requester's probe) before the holder
+    /// came back and was granted the subtree again as a new generation. The
+    /// holder's own copy of the op, now under its own grant, does not run.
+    #[test]
+    fn a_regranted_holder_does_not_run_its_replay_of_a_rid_the_root_ran() {
+        let (mut h, dirs) = sticky_holder(&["a"]);
+        let out = create_in(&mut h, dirs[0], 1);
+        drain_stream(&mut h, out);
+        let (rid, ran) = {
+            let row = &rows(&h)[0];
+            (row.rid.expect("an op's row"), row.records.clone())
+        };
+        let mut log = vec![
+            LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen: 7,
+                through: 0,
+            },
+            LogRecord::GroupAbandoned {
+                epoch: 0,
+                gen: 7,
+                through_known: 0,
+            },
+        ];
+        log.extend(
+            ran.iter()
+                .filter(|r| matches!(r, LogRecord::Create { .. }))
+                .cloned(),
+        );
+        log.push(LogRecord::Completed { rid });
+        apply_from_root(&mut h, &log, &[]);
+        let grant = LogRecord::DelegateNode {
+            node: 3,
+            gen: 9,
+            dirs: vec![constellation_meta::SubtreeGrant {
+                dir: dirs[0],
+                kind: SubtreeKind::Sticky,
+            }],
+        };
+        apply_from_root(&mut h, &[grant], &[]);
+        h.advance(2_000);
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        assert!(h.core.dl.mine.contains_key(&9), "not granted again");
+        for _ in 0..8 {
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+            h.advance(250);
+        }
+        assert!(h.meta.pending_replays().unwrap().is_empty(), "still queued");
+        let again: Vec<_> = Replica::journal_txs_from(&h.meta, 0, usize::MAX)
+            .into_iter()
+            .filter(|t| t.origin.0 == 9)
+            .collect();
+        assert!(again.is_empty(), "the replay ran again: {again:?}");
+    }
+
     /// The same claim over a cut of a placed (stealable) stream: its end
     /// needs no release of the holder, and no row is journaled.
     #[test]

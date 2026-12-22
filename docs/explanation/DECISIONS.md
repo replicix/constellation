@@ -6218,7 +6218,12 @@ ahead of rows it covers.
   `claim_own_rows_halted_non_stealable`, which the sim fails), when the stream
   is not installed, when a release row is in the journal already, or when the
   stream cannot release by a row (a lost dependency; counted in
-  `claim_release_rowless`). Rows the tenure has not committed are no reason for
+  `claim_release_rowless`). A row that could not be written is tried again and
+  the end waits for it, at most `drop_held_await`, then the end is rowless and
+  counted. The stream's kind is what the raw table lists, with this node's own
+  cuts still in it; with no subtree listed the kind is unknown and taken for
+  non-stealable, for the row and for the expiry (none is armed). Rows the
+  tenure has not committed are no reason for
   no row (`release_subtrees` goes rowless above its cap to protect a capped cut
   and the L2b seal; the claim's end caps nothing, its cut is the release row).
 - **The gate-fence exemption.** A claim through a stranding takeover gate (a

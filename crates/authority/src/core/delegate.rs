@@ -336,6 +336,9 @@ struct ReleaseDirs {
 /// The root's view of one generation.
 #[derive(Debug, Clone)]
 pub(crate) struct GenState {
+    /// This node's own stream, taken on at a claim with no subtree listed to
+    /// tell its kind by: the TTL leaves it alone, as a non-stealable one.
+    pub kind_unknown: bool,
     /// The subtrees the stream holds and why each was granted (phase 2b:
     /// an operator, the placement, a designation). Plan 46 M1.2 step 9: one
     /// stream per node, grown in place by a later grant (`DelegateNode`
@@ -551,6 +554,39 @@ impl StreamView {
 
     pub(crate) fn dir_list(&self) -> Vec<Ino> {
         self.dirs.iter().map(|(d, _)| *d).collect()
+    }
+}
+
+/// What a stream was granted, as a root that takes it on reads it.
+enum GrantedKind {
+    Known(StreamView),
+    /// No subtree of it is listed anywhere: it is taken for a non-stealable
+    /// stream, which only its holder's release or an operator ends.
+    Unknown,
+}
+
+impl GrantedKind {
+    fn of_raw(raw: Option<StreamView>) -> Self {
+        raw.filter(|s| !s.dirs.is_empty())
+            .map_or(GrantedKind::Unknown, GrantedKind::Known)
+    }
+
+    fn non_stealable(&self) -> bool {
+        match self {
+            GrantedKind::Known(s) => s.non_stealable(),
+            GrantedKind::Unknown => true,
+        }
+    }
+
+    fn sticky(&self) -> bool {
+        matches!(self, GrantedKind::Known(s) if s.sticky())
+    }
+
+    fn dirs(&self) -> &[(Ino, SubtreeKind)] {
+        match self {
+            GrantedKind::Known(s) => &s.dirs,
+            GrantedKind::Unknown => &[],
+        }
     }
 }
 
@@ -1459,6 +1495,9 @@ pub(super) enum ClaimWait {
     /// The journal's ship plan could not be read: nothing is known, so the
     /// end waits (an error under load adds latency, never misorders).
     Unknown,
+    /// The claim's release row could not be written: tried again, so that a
+    /// non-stealable stream does not end without its holder's release.
+    ReleaseRow,
 }
 
 /// Plan 46 M1.2 step 11 (maintainer decision 2026-11-06, "Leave ends grants
@@ -1770,6 +1809,8 @@ pub(crate) struct DelegationState {
     /// Plan 46 M1.3 step 12: the claimed own streams whose end waits for the
     /// stream's rows (the wall time the wait began).
     pub(crate) claim_waits: BTreeMap<u64, WaitMs>,
+    /// Those whose release row could not be written yet.
+    pub(crate) claim_row_failed: BTreeSet<u64>,
     /// Plan 46 M1.3 step 6: when the idle release next looks (the earliest
     /// time a held sticky subtree can have been idle long enough).
     pub(crate) idle_due: Option<WaitMs>,
@@ -4140,22 +4181,29 @@ impl Core {
                 // ships in its segments. The cut it ends the stream at
                 // is what it assigned, not the log's index alone: a lower one
                 // would void answers it gave `Final`.
+                //
+                // (ADR-64: a cut whose release row still waits for its reads
+                // left the stream no subtree in this node's own view. What it
+                // was granted, and so its kind, is the raw fold's, as at the
+                // install; with no subtree there either the kind is unknown,
+                // and it is taken for a non-stealable one.)
+                let granted = if d.node == me && d.dirs.is_empty() {
+                    GrantedKind::of_raw(
+                        replica
+                            .delegation_table_folded()
+                            .stream(me, d.gen)
+                            .map(|raw| StreamView::of(&raw)),
+                    )
+                } else {
+                    GrantedKind::Known(StreamView::of(&st))
+                };
                 if d.node == me {
                     if d.dirs.is_empty() {
                         self.stats.claim_own_empty_streams += 1;
                     }
                     // Plan 46 M1.3 step 12 (claim = release): a non-stealable
                     // holder's claim is its release, the stream's next row.
-                    // (ADR-64: a cut whose release row still waits for its reads
-                    // left the stream no subtree in this node's own view: its
-                    // kind is the raw fold's, as at the install.)
-                    let non_stealable = d.non_stealable()
-                        || (d.dirs.is_empty()
-                            && replica
-                                .delegation_table_folded()
-                                .stream(me, d.gen)
-                                .is_some_and(|raw| StreamView::of(&raw).non_stealable()));
-                    self.claim_releases(now, d.gen, non_stealable, replica);
+                    self.claim_releases(now, d.gen, granted.non_stealable(), replica);
                     cursor = cursor.max(replica.delegate_idx(d.gen));
                 }
                 tracing::info!(
@@ -4175,12 +4223,18 @@ impl Core {
                     d.node,
                     inherited_until,
                     inherited_until,
-                    !(d.non_stealable() && !(self.cfg.ttl_reclaims_sticky && d.sticky())),
+                    !(granted.non_stealable()
+                        && !(self.cfg.ttl_reclaims_sticky && granted.sticky())),
                 );
                 self.dl.gens.insert(
                     d.gen,
                     GenState {
-                        dirs: d.dirs.iter().map(|(dir, k)| (*dir, kind_of(*k))).collect(),
+                        dirs: granted
+                            .dirs()
+                            .iter()
+                            .map(|(dir, k)| (*dir, kind_of(*k)))
+                            .collect(),
+                        kind_unknown: matches!(granted, GrantedKind::Unknown),
                         node: d.node,
                         group: GroupState::of(group_row),
                         redelegate_dirs: BTreeMap::new(),
@@ -14136,7 +14190,7 @@ impl Core {
     }
 
     fn ttl_exempt(&self, g: &GenState) -> bool {
-        g.non_stealable() && self.ttl_exempt_kind(g.kind())
+        g.kind_unknown || (g.non_stealable() && self.ttl_exempt_kind(g.kind()))
     }
 
     fn arm_gen_expiry(&mut self, now: Now, gen: u64, out: &mut Vec<Action>) {
@@ -15655,6 +15709,11 @@ impl Core {
                 if let Some(g) = self.dl.gens.get_mut(&gen) {
                     g.expiry = Some(t);
                 }
+            } else if node == self.me() {
+                // (A claimed stream of this node's own has no expiry: its end
+                // is tried again as one that waits is.)
+                self.dl.claim_waits.entry(gen).or_insert(now.wait);
+                self.sticky_release_arm(now, out);
             } else {
                 self.arm_gen_expiry(now.plus(500), gen, out);
             }
@@ -16627,6 +16686,7 @@ impl Core {
         self.dl.gens.insert(
             gen,
             GenState {
+                kind_unknown: false,
                 dirs: BTreeMap::from([(dir, kind)]),
                 node,
                 group: GroupState::default(),
@@ -16738,6 +16798,7 @@ impl Core {
         replica: &dyn Replica,
     ) {
         let me = self.me();
+        self.dl.claim_row_failed.remove(&gen);
         // (Durable: the re-ship's transaction marks the generations whose
         // rows it left to the replay, `Meta::deleg_claim_replayed`.)
         let replayed = replica.deleg_claim_replayed(gen);
@@ -16833,8 +16894,10 @@ impl Core {
                 }
             }
             Err(error) => {
-                // The end cuts at what the node assigned, as before.
-                self.stats.claim_release_rowless += 1;
+                // Tried again while the end waits (`ClaimWait::ReleaseRow`);
+                // when the wait runs out the end cuts at what the node
+                // assigned.
+                self.dl.claim_row_failed.insert(gen);
                 tracing::warn!(
                     node = me,
                     gen = %constellation_meta::delegation::GenLabel::of(gen),
@@ -16924,7 +16987,16 @@ impl Core {
     /// (step 12, [`Self::claim_end_of`]), at most `drop_held_await` (then the
     /// end proceeds as before, counted).
     fn claim_end(&mut self, now: Now, gen: u64, replica: &dyn Replica, out: &mut Vec<Action>) {
-        let Some(wait) = self.claim_end_of(gen, replica) else {
+        if self.dl.claim_waits.contains_key(&gen) && self.dl.claim_row_failed.contains(&gen) {
+            // (Only a non-stealable stream's claim writes the row.)
+            self.claim_releases(now, gen, true, replica);
+        }
+        let wait = if self.dl.claim_row_failed.contains(&gen) {
+            Some(ClaimWait::ReleaseRow)
+        } else {
+            self.claim_end_of(gen, replica)
+        };
+        let Some(wait) = wait else {
             self.dl.claim_waits.remove(&gen);
             self.end_generation(now, gen, None, replica, out);
             return;
@@ -16934,7 +17006,7 @@ impl Core {
         if now.wait.since(since).max(0) as u64 >= self.dl_t().drop_held_await {
             match wait {
                 ClaimWait::DropPending => self.stats.claim_end_drop_cancelled += 1,
-                ClaimWait::RowsUnshipped { .. } | ClaimWait::Unknown => {
+                ClaimWait::RowsUnshipped { .. } | ClaimWait::Unknown | ClaimWait::ReleaseRow => {
                     self.stats.claim_end_rows_outrun += 1
                 }
             }
@@ -16945,6 +17017,9 @@ impl Core {
                 "a claimed own stream ends before its held rows: the wait ran out"
             );
             self.dl.claim_waits.remove(&gen);
+            if self.dl.claim_row_failed.remove(&gen) {
+                self.stats.claim_release_rowless += 1;
+            }
             self.end_generation(now, gen, None, replica, out);
             return;
         }
