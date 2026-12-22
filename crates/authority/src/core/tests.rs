@@ -115836,3 +115836,6 @@ mod echo_requester {
         core.op_id(); // the last one is not handed out
     }
 }
+
+#[path = "leftover_tests.rs"]
+mod leftover_tests;

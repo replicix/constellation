@@ -1959,8 +1959,11 @@ impl Core {
             Some(e) if !self.lease.fenced() && !self.lease.epoch_held() => e,
             _ => {
                 self.inbox.holder = None;
-                // Still in the bucket: the next holder's gate drains them.
-                self.inbox.leftover = None;
+                // The drain's leftovers stay: this tenure can go on without a
+                // claim (its gate still pending after a failed round, its
+                // lease past the margin and then renewed), and a requester's
+                // newer batches must not run before them. Every claim's drain
+                // replaces them (`inbox_drain`).
                 self.inbox.recall_waiters.clear();
                 return;
             }
