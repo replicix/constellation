@@ -26957,6 +26957,17 @@ fn the_roots_own_replay_under_a_live_sticky_holder_goes_to_it() {
     .unwrap_or_else(|e| panic!("far-root-writes-paused+lost-chunk seed 1310: {e}"));
 }
 
+/// The root grants itself a subtree after quiescence was judged, while the
+/// harness reads the bucket: the grant's row ships before the replicas are
+/// held against the log. Failed on 5a9b2e27a ("did not converge").
+#[test]
+fn a_grant_made_after_quiescence_ships_before_replicas_are_compared() {
+    for seed in [217, 1270] {
+        run_seed(seed, config_variant(far_placement_config(), "lost-chunk"))
+            .unwrap_or_else(|e| panic!("far-placement+lost-chunk seed {seed}: {e}"));
+    }
+}
+
 /// ADR-55/59 (lcres ruling B): the root's own sticky stream row held behind a
 /// lost chunk, its later root rows shipped past it (the write-back
 /// relaxation), the root deposed, and the row reaching the log through the

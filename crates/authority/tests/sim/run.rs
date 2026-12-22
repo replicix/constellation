@@ -6998,6 +6998,64 @@ pub fn last_run_sim_ms() -> u64 {
 /// quiescence judgements); a wait measured in steps is exact to it.
 pub const SETTLE_POLL_MS: u64 = 250;
 
+/// Simulated time a quiescent run may still take to ship a journal row made
+/// after its last settle poll.
+const UNSHIPPED_WAIT_MS: u64 = 30_000;
+
+/// The first thing a live node holds that a log read up to `head` lacks: an
+/// unshipped journal row, or an applied position past `head`.
+fn ahead_of_log(cluster: &Cluster, head: u64) -> Option<String> {
+    cluster
+        .ids()
+        .into_iter()
+        .map(|id| cluster.get(id))
+        .filter(|n| n.alive())
+        .find_map(|n| {
+            let rows = n.meta.peek_journal_after(0).expect("journal");
+            if let Some((jseq, row)) = rows.first() {
+                return Some(format!(
+                    "node {}: unshipped journal row jseq {jseq}: {row:?}",
+                    n.id
+                ));
+            }
+            let applied = constellation_authority::Replica::applied_seq(&*n.meta).expect("applied");
+            (applied > head)
+                .then(|| format!("node {}: applied {applied}, log head read {head}", n.id))
+        })
+}
+
+/// The log, and every live replica dumped at an instant when no node was
+/// ahead of it. The nodes run on while the harness reads the bucket, so a
+/// quiescent cluster can journal a row after its last settle poll (a
+/// placement grant): read the log again until that row has shipped. A row
+/// that does not ship within [`UNSHIPPED_WAIT_MS`] is an error.
+async fn replicas_level_with_log(
+    cluster: &Cluster,
+    bucket: &Bucket,
+) -> Result<(check::Oracle, Vec<(u64, check::Dump)>), String> {
+    let mut waited = 0u64;
+    loop {
+        let log = check::replay_log(bucket.raw(), &BTreeSet::new()).await;
+        let Some(ahead) = ahead_of_log(cluster, log.head) else {
+            let replicas = cluster
+                .ids()
+                .into_iter()
+                .map(|id| cluster.get(id))
+                .filter(|n| n.alive())
+                .map(|n| (n.id, n.meta.ns_dump().expect("dump")))
+                .collect();
+            return Ok((log, replicas));
+        };
+        if waited >= UNSHIPPED_WAIT_MS {
+            return Err(format!(
+                "a quiescent cluster did not ship within {UNSHIPPED_WAIT_MS}ms: {ahead}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(SETTLE_POLL_MS)).await;
+        waited += SETTLE_POLL_MS;
+    }
+}
+
 /// The delegation streams a usable root's table lists with no subtree left.
 /// A root is usable when it holds the lease epoch and is neither lost nor has
 /// a gate open or a release CAS out: only then does the product end such a
@@ -9521,14 +9579,10 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     });
     let converged_checkable = quiescent && !failover_pending;
     if converged_checkable {
-        let replicas: Vec<(u64, check::Dump)> = cluster
-            .ids()
-            .into_iter()
-            .map(|id| cluster.get(id))
-            .filter(|n| n.alive())
-            .map(|n| (n.id, n.meta.ns_dump().expect("dump")))
-            .collect();
-        check::check_convergence(&replicas, &oracle).map_err(|e| lin_context(e.to_string()))?;
+        let (log, replicas) = replicas_level_with_log(&cluster, &bucket)
+            .await
+            .map_err(&lin_context)?;
+        check::check_convergence(&replicas, &log).map_err(|e| lin_context(e.to_string()))?;
         report.converged_checked = true;
         // Plan 46 M0.3: the overwrites' final state (`tloss-two-node`).
         if cfg.trunc_commit_ratio > 0.0 {
