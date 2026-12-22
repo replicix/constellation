@@ -516,13 +516,13 @@ impl View {
             // manifest commit has not happened, or never will) leaves the
             // manifest's `file_len` and chunks as they were. Below it the
             // manifest's content is valid; past it, it is dead.
+            // (An unreadable size fails the write: the manifest's would
+            // bring the dead bytes back, committed.)
             let size = self
                 .meta
                 .getattr(ino)
-                .ok()
-                .flatten()
-                .map(|a| a.size)
-                .unwrap_or(manifest.file_len);
+                .map_err(|e| e.code())?
+                .map_or(manifest.file_len, |a| a.size);
             let gen = self.staging_gen.next();
             let mut staging = Staging::create(
                 &self.staging_dir,
@@ -1133,10 +1133,24 @@ impl View {
     /// for its open descriptors. Unlike [`Self::unlinked`], an inode the
     /// replica lacks altogether is not one.
     pub(super) fn orphaned(&self, ino: Ino) -> bool {
-        if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-            return false;
+        self.try_orphaned(ino).unwrap_or(false)
+    }
+
+    /// [`Self::orphaned`] for a caller that lets go of what an orphan keeps.
+    pub(super) fn try_orphaned(&self, ino: Ino) -> Result<bool, constellation_meta::MetaError> {
+        if self.meta.scratch_getattr(ino)?.is_some() {
+            return Ok(false);
         }
-        matches!(self.meta.getattr(ino), Ok(Some(attr)) if attr.nlink == 0)
+        Ok(self.meta.getattr(ino)?.is_some_and(|attr| attr.nlink == 0))
+    }
+
+    /// Whether `name` under `parent` is an entry of the node-private scratch
+    /// area.
+    pub(super) fn scratch_has(&self, parent: Ino, name: &str) -> Result<bool, Code> {
+        let has = |parent| -> Result<bool, constellation_meta::MetaError> {
+            Ok(self.meta.in_scratch(parent)? && self.meta.scratch_lookup(parent, name)?.is_some())
+        };
+        has(parent).map_err(|e| e.code())
     }
 
     /// Whether `ino` (a shared-namespace inode, not a scratch one) has no

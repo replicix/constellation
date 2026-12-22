@@ -674,8 +674,10 @@ impl Core {
     /// answers it), nor is a settle (it executes nothing). One counter read
     /// when the queue is empty.
     pub(crate) fn queue_gate_blocks(&self, rid: Rid, op: &MutateOp, replica: &dyn Replica) -> bool {
+        // An unreadable queue holds the op, parked until it can be read: run
+        // now, it could overtake an acknowledged op queued on its keys.
         let Ok(snap) = replica.queue_snapshot() else {
-            return false;
+            return true;
         };
         if snap.is_empty() {
             return false;
@@ -1032,9 +1034,11 @@ impl Core {
     /// rested on rolled back at the deposition. Here an own row counts once
     /// the archive carries it, or the group does outside an epoch hold; a
     /// lone tenure's row, once shipped.
-    fn copy_row_committed(&self, rid: Rid, replica: &dyn Replica) -> bool {
-        match replica.outcome_row(rid) {
-            Some(row) if row.gen == 0 => {
+    /// (An unreadable row is not committed: the entry is looked at again.)
+    pub(super) fn copy_row_committed(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        match replica.try_outcome_row(rid) {
+            Err(_) => false,
+            Ok(Some(row)) if row.gen == 0 => {
                 let shipped = replica.journal_acked_seq().unwrap_or(0);
                 self.archive_covers(row.jseq, shipped)
                     || (!self.lease.epoch_held()
@@ -1047,10 +1051,11 @@ impl Core {
 
     /// Whether `rid`'s `completed` row is this node's own journal row
     /// that its commit point (the group or the archive, as for a remote
-    /// asker) does not hold yet.
-    fn outcome_uncommitted(&self, rid: Rid, replica: &dyn Replica) -> bool {
-        match replica.outcome_row(rid) {
-            Some(row) if row.gen == 0 => {
+    /// asker) does not hold yet. An unreadable row counts as one.
+    pub(super) fn outcome_uncommitted(&self, rid: Rid, replica: &dyn Replica) -> bool {
+        match replica.try_outcome_row(rid) {
+            Err(_) => true,
+            Ok(Some(row)) if row.gen == 0 => {
                 let shipped = replica.journal_acked_seq().unwrap_or(0);
                 !self.park_durable(row.jseq, true, shipped)
             }

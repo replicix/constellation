@@ -209,6 +209,19 @@ fn refused(stats: &PruneStats, why: &str) -> PruneReport {
     }
 }
 
+/// Why nothing under the policy root `ino` is deleted yet, `None` when its
+/// grace is over.
+fn grace_note(meta: &Meta, ino: Ino, now_ns: i64, grace_ns: i64) -> Option<&'static str> {
+    match meta.getattr(ino) {
+        Ok(Some(attr)) if now_ns.saturating_sub(attr.ctime_ns) < grace_ns => {
+            Some("within grace period")
+        }
+        Ok(_) => None,
+        // Nothing is deleted under a grace that cannot be judged.
+        Err(_) => Some("skipped: its attributes could not be read"),
+    }
+}
+
 async fn run_held(
     deps: &PruneDeps,
     only: Option<Vec<Ino>>,
@@ -278,13 +291,10 @@ async fn run_held(
 
         // Grace: the marked directory's own ctime is "policy installed
         // at"; SetXattr bumps it. Any unrelated change only delays us.
-        if let Ok(Some(attr)) = deps.meta.getattr(root_ino) {
-            if now_ns.saturating_sub(attr.ctime_ns) < grace_ns {
-                report
-                    .roots
-                    .push(root_report_note(&path, &policy, "within grace period"));
-                continue;
-            }
+        let note = grace_note(&deps.meta, root_ino, now_ns, grace_ns);
+        if let Some(note) = note {
+            report.roots.push(root_report_note(&path, &policy, note));
+            continue;
         }
 
         let mut rr = RootReport {
@@ -483,15 +493,16 @@ fn walk(
         if entry.kind == InodeKind::Dir {
             // Skip scratch roots and any nested directory carrying its own
             // policy (that subtree gets its own pass).
-            if meta.is_scratch_dir(entry.ino).unwrap_or(false) {
+            // (One whose marks cannot be read is skipped too: this policy
+            // must not delete what the directory's own protects.)
+            if !matches!(meta.is_scratch_dir(entry.ino), Ok(false)) {
                 continue;
             }
             if entry.ino != root_ino
-                && meta
-                    .get_xattr(entry.ino, constellation_meta::prune::PRUNE_XATTR)
-                    .ok()
-                    .flatten()
-                    .is_some()
+                && !matches!(
+                    meta.get_xattr(entry.ino, constellation_meta::prune::PRUNE_XATTR),
+                    Ok(None)
+                )
             {
                 continue;
             }
@@ -913,6 +924,35 @@ mod tests {
         let ts = now_ns - secs_ago * S;
         meta.setattr(ino, None, None, None, None, Some(ts), Some(ts))
             .unwrap();
+    }
+
+    /// Nothing is deleted while the root's grace cannot be judged.
+    #[test]
+    fn a_grace_that_cannot_be_read_is_not_over() {
+        let meta = Meta::open_in_memory().unwrap();
+        let root = meta.mkdir(1, "data", 0o755, 0, 0).unwrap().ino;
+        assert_eq!(grace_note(&meta, root, i64::MAX, S), None);
+        constellation_meta::fail_reads_on_this_thread_for_tests("getattr", 0, 1);
+        assert!(grace_note(&meta, root, i64::MAX, S).is_some());
+    }
+
+    /// A directory whose own policy or scratch mark cannot be read is skipped.
+    /// Fails before: the outer policy selected what the inner one keeps.
+    #[test]
+    fn a_walk_skips_a_directory_whose_marks_cannot_be_read() {
+        let meta = Meta::open_in_memory().unwrap();
+        let now = 1_000_000 * S;
+        let root = meta.mkdir(1, "data", 0o755, 0, 0).unwrap().ino;
+        let sub = meta.mkdir(root, "sub", 0o755, 0, 0).unwrap().ino;
+        let old = meta.create(sub, "old", 0o644, 0, 0).unwrap().ino;
+        backdate(&meta, old, 100 * 86_400, now);
+        let select = || select_victims(&meta, root, "age(30d)", now);
+        assert_eq!(select(), vec![(sub, "old".to_string())]);
+        for read in ["get_xattr", "is_scratch_dir"] {
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 1);
+            assert!(select().is_empty(), "{read}");
+            assert_eq!(constellation_meta::armed_read_faults_for_tests(read), 0);
+        }
     }
 
     #[test]

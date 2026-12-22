@@ -1025,7 +1025,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         let error = if ok {
-            let applied = replica.applied_seq().unwrap_or(0);
+            let applied = replica.applied_seq_known();
             self.ship.next_seq = applied + 1;
             self.ship.head_seq = applied;
             // The fencing floor follows the rebuilt position too (Q20 (h)).
@@ -1190,7 +1190,7 @@ impl Core {
                 .collect();
             let seqs = match replica.journal_head_matching(&rows)? {
                 Some(seqs) => {
-                    let origins = replica.journal_origins(&seqs);
+                    let origins = replica.try_journal_origins(&seqs)?;
                     replica.ack_journal(&seqs, &origins, seq, Some(seg.journal_pos()))?;
                     seqs
                 }
@@ -1494,7 +1494,9 @@ impl Core {
             .journal_through_after(&seqs)
             .map_err(|e| e.to_string())?;
         // Plan 30 §M11: each row's delegation origin rides the envelope.
-        let origins = replica.journal_origins(&seqs);
+        let origins = replica
+            .try_journal_origins(&seqs)
+            .map_err(|e| e.to_string())?;
         if origins.iter().any(|o| o.0 != 0) {
             tracing::trace!(
                 node = self.cfg.node_id,
@@ -2946,7 +2948,7 @@ impl Core {
         // tail to head extend. The cursor restarts there, as after a
         // retention rebuild — left behind, the next tail applied those
         // segments a second time over a namespace that already held them.
-        let applied = replica.applied_seq().unwrap_or(0);
+        let applied = replica.applied_seq_known();
         self.ship.next_seq = applied + 1;
         self.ship.head_seq = self.ship.head_seq.max(applied);
         self.ship.max_epoch = self.ship.max_epoch.max(replica.applied_epoch());
@@ -5619,28 +5621,38 @@ impl Core {
         // is never the way out: a hold of this lease after a restart would
         // settle and execute ahead of the tail its gate has yet to re-ship.
         // (The tail epoch the gate names is added where the gate is built.)
-        let prior_fact = replica.takeover_gate_pending().ok().flatten();
-        let kept_tail = prior_fact
-            .filter(|f| f.epoch == sent.epoch)
-            .and_then(|f| f.tail);
-        if let Err(error) = self.gate_fact_write(
-            Some(GateFact {
-                epoch: sent.epoch,
-                tail: kept_tail,
-            }),
-            replica,
-        ) {
-            self.stats.gate_fact_write_failed += 1;
-            tracing::error!(
-                node = self.cfg.node_id,
-                epoch = sent.epoch,
-                %error,
-                "the takeover gate fact could not be written: the claim that landed is not adopted"
-            );
-            self.note_acquire_cas_in_doubt(&plan, &sent);
-            self.finish_acquire(now, false, replica, out);
-            return;
-        }
+        // A prior fact that cannot be read ends it too: written without the
+        // tail it names, that tail would never be re-shipped.
+        let prior_fact = replica.takeover_gate_pending();
+        let kept_tail = match &prior_fact {
+            Ok(Some(f)) if f.epoch == sent.epoch => f.tail,
+            _ => None,
+        };
+        let written = prior_fact.and_then(|prior| {
+            self.gate_fact_write(
+                Some(GateFact {
+                    epoch: sent.epoch,
+                    tail: kept_tail,
+                }),
+                replica,
+            )
+            .map(|()| prior)
+        });
+        let prior_fact = match written {
+            Ok(prior) => prior,
+            Err(error) => {
+                self.stats.gate_fact_write_failed += 1;
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    epoch = sent.epoch,
+                    %error,
+                    "the takeover gate fact could not be read or written: the claim that landed is not adopted"
+                );
+                self.note_acquire_cas_in_doubt(&plan, &sent);
+                self.finish_acquire(now, false, replica, out);
+                return;
+            }
+        };
         self.bk.gate_fact_clear_failed = None;
         // A re-adoption of this node's own kept union that cannot read the
         // union's tails from the store ends here, as a re-adoption that is

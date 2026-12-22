@@ -1557,7 +1557,7 @@ fn a_drop_held_the_log_lacks_is_fenced() {
         "{report:?}"
     );
     assert!(meta.lookup(ROOT_INO, "x").unwrap().is_some());
-    assert!(!meta.row_retired(EPOCH_PREV, 1));
+    assert!(!meta.row_retired(EPOCH_PREV, 1).unwrap());
 }
 
 /// ADR-59 part B, 846's shape (one hole writer for the backup tail): the

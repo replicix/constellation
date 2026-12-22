@@ -51,7 +51,10 @@ pub(crate) fn resolve_payload(
 ) -> Result<Vec<u8>, MetaError> {
     match payload {
         Payload::Inline(bytes) => Ok(bytes.clone()),
-        Payload::Spilled(hash) => Ok(Meta::get_blob(r, blobs, hash)?.unwrap_or_default()),
+        // (A body that is gone is not an empty one: an op over it would
+        // commit the loss.)
+        Payload::Spilled(hash) => Meta::get_blob(r, blobs, hash)?
+            .ok_or_else(|| MetaError::Invalid("the body of a spilled payload is missing".into())),
     }
 }
 

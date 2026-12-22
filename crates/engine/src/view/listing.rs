@@ -1461,8 +1461,10 @@ impl View {
             listing.rewind(ino, key);
         }
         let key = listing.key();
-        let scratch = self.meta.is_scratch_dir(ino).unwrap_or(false)
-            || self.meta.scratch_getattr(ino).ok().flatten().is_some();
+        let scratch = self
+            .meta
+            .in_scratch(ino)
+            .map_err(|e| PageError::Meta(e.code()))?;
         let read = |after: Option<&[u8]>| -> Result<Vec<RawDirEntry>, MetaError> {
             if scratch {
                 self.meta.scratch_readdir_after(ino, after, BATCH)

@@ -535,7 +535,7 @@ pub(crate) fn log_passed_tx(
     epoch: u64,
     last: u64,
 ) -> Result<bool, MetaError> {
-    if super::applied_pos_at(r, &meta.local).is_some_and(|p| p.epoch == epoch && p.jseq >= last) {
+    if super::applied_pos_at(r, &meta.local)?.is_some_and(|p| p.epoch == epoch && p.jseq >= last) {
         return Ok(true);
     }
     Ok(kv_u64(r, meta, &shipped_key(epoch))?.is_some_and(|s| last <= s))
@@ -944,6 +944,7 @@ impl Meta {
 
     /// Every epoch this node holds a member copy of.
     pub fn member_copy_epochs(&self) -> Result<Vec<u64>, MetaError> {
+        super::read_faults::check("member_copy_epochs")?;
         let r = self.db.read_tx();
         epochs_in(&r, self)
     }
@@ -1346,17 +1347,26 @@ impl Meta {
     /// the index (a transaction that indexed its hold was dropped and no
     /// flush followed). Under the writer lock, so that no transaction is in
     /// flight whose holds are not committed yet. Returns whether any went.
+    /// When the committed set cannot be read every hold stays: a read waits
+    /// longer, or is refused, and is not served without an acknowledged row.
     pub fn reconcile_read_holds(&self) -> bool {
         if !self.any_held() {
             return false;
         }
         let tx = self.db.write_tx();
         self.staged_holds.lock().unwrap().clear();
-        let present: std::collections::HashSet<(u64, u64)> = tx
-            .prefix(&self.local, b"read_hold:")
-            .filter_map(|g| g.into_inner().ok())
-            .filter_map(|(k, _)| parse_read_hold_key(&k))
-            .collect();
+        let present = super::read_faults::check("read holds").and_then(|()| {
+            tx.prefix(&self.local, b"read_hold:")
+                .map(|g| Ok(g.into_inner()?.0))
+                .collect::<Result<Vec<_>, MetaError>>()
+        });
+        let present: std::collections::HashSet<(u64, u64)> = match present {
+            Ok(keys) => keys.iter().filter_map(|k| parse_read_hold_key(k)).collect(),
+            Err(error) => {
+                tracing::warn!(%error, "the committed read holds could not be read: every hold stays");
+                return false;
+            }
+        };
         drop(tx);
         let mut held = self.held_copies.lock().unwrap();
         let before = held.len();
@@ -2525,13 +2535,13 @@ impl Meta {
 
     /// Whether the transaction `(epoch, jseq)` (by the identity a member
     /// keys it by) was retired by a `DropHeld` in the log.
-    pub fn row_retired(&self, epoch: u64, jseq: u64) -> bool {
-        self.db
+    pub fn row_retired(&self, epoch: u64, jseq: u64) -> Result<bool, MetaError> {
+        super::read_faults::check("retired row")?;
+        Ok(self
+            .db
             .read_tx()
-            .get(&self.local, retired_key(epoch, jseq))
-            .ok()
-            .flatten()
-            .is_some()
+            .get(&self.local, retired_key(epoch, jseq))?
+            .is_some())
     }
 }
 

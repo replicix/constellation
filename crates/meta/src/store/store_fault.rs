@@ -60,6 +60,12 @@ pub enum FaultRow {
     Names { ino: Ino },
     /// The manifest of `ino`.
     Manifest { ino: Ino },
+    /// The value of `key` in the store's key-value rows (a promise, a mark).
+    Value { key: String },
+    /// How far the log is applied here.
+    Applied,
+    /// The epoch this node promised to.
+    OpenEpoch,
     /// A read the open cannot repeat: its record stands until an operator
     /// removes it.
     Other { what: String },
@@ -74,6 +80,9 @@ impl std::fmt::Display for FaultRow {
             Self::Parent { ino } => write!(f, "the parent of inode {ino}"),
             Self::Names { ino } => write!(f, "the names of inode {ino}"),
             Self::Manifest { ino } => write!(f, "the manifest of inode {ino}"),
+            Self::Value { key } => write!(f, "the value {key:?}"),
+            Self::Applied => write!(f, "the applied log position"),
+            Self::OpenEpoch => write!(f, "the open epoch"),
             Self::Other { what } => write!(f, "{what}"),
         }
     }
@@ -280,6 +289,41 @@ impl Meta {
         }
     }
 
+    /// The value of `key`, for a caller that cannot take it as unset
+    /// ([`Self::must_read`]).
+    pub fn must_kv_get(&self, key: &str) -> Option<String> {
+        self.must_read(|| {
+            self.kv_get(key).map_err(|error| ReadFault {
+                row: FaultRow::Value { key: key.into() },
+                error,
+            })
+        })
+    }
+
+    /// The applied log sequence and position ([`Self::must_read`]): from "none"
+    /// the log would be applied again over itself.
+    pub fn must_applied(&self) -> (u64, Option<crate::session::JournalPos>) {
+        self.must_read(|| {
+            let applied = self
+                .applied_seq()
+                .and_then(|seq| Ok((seq, self.applied_pos()?)));
+            applied.map_err(|error| ReadFault {
+                row: FaultRow::Applied,
+                error,
+            })
+        })
+    }
+
+    /// The epoch this node promised to ([`Self::must_read`]).
+    pub fn must_open_epoch(&self) -> Option<super::EpochRow> {
+        self.must_read(|| {
+            self.load_open_epoch().map_err(|error| ReadFault {
+                row: FaultRow::OpenEpoch,
+                error,
+            })
+        })
+    }
+
     /// [`Self::must_read`] for a read the open cannot repeat: `what` names it
     /// in the log and in the recorded fault, which then stands until an
     /// operator removes it. A read that places keys or names an owner has a
@@ -461,6 +505,9 @@ impl Meta {
                 .names_prefix_at(&self.db.read_tx(), *ino, usize::MAX)
                 .map(drop),
             FaultRow::Manifest { ino } => crate::MetaStore::manifest(self, *ino).map(drop),
+            FaultRow::Value { key } => self.kv_get(key).map(drop),
+            FaultRow::Applied => self.applied_seq().and(self.applied_pos()).map(drop),
+            FaultRow::OpenEpoch => self.load_open_epoch().map(drop),
             FaultRow::Other { .. } => Err(MetaError::Invalid(
                 "the open cannot repeat this read".into(),
             )),

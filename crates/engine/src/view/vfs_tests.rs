@@ -1219,6 +1219,85 @@ fn lookup_and_create_of_an_existing_file_report_the_pending_size() {
     c.close(ino, o.fh).unwrap();
 }
 
+/// Whether a directory is a scratch one cannot be read: the op fails, in
+/// neither namespace. Fails before: it ran in the shared one, for every node.
+#[test]
+fn an_op_does_not_run_in_the_shared_namespace_on_an_unreadable_mark() {
+    let c = client();
+    let scratch = c.mkdir(ROOT_INO, "tmp").unwrap().attr.ino;
+    let mark = SetXattrFlags::default();
+    c.setxattr(scratch, constellation_meta::SCRATCH_XATTR, b"1", mark)
+        .unwrap();
+    let (e, o) = c.create(scratch, "f").unwrap();
+    c.close(e.attr.ino, o.fh).unwrap();
+    let dir = c.mkdir(scratch, "d").unwrap().attr.ino;
+    let failing = |op: &dyn Fn() -> Option<Code>| {
+        constellation_meta::fail_reads_on_this_thread_for_tests("scratch area", 0, 1);
+        let got = op();
+        let left = constellation_meta::armed_read_faults_for_tests("scratch area");
+        assert_eq!((got.is_some(), left), (true, 0), "{got:?}");
+        assert_ne!(got, Some(Code::NotFound));
+    };
+    failing(&|| c.create(scratch, "g").err().map(|e| e.code()));
+    failing(&|| c.mkdir(scratch, "g").err().map(|e| e.code()));
+    failing(&|| c.unlink(scratch, "f").err().map(|e| e.code()));
+    failing(&|| c.rmdir(scratch, "d").err().map(|e| e.code()));
+    assert!(c._meta.lookup(scratch, "g").unwrap().is_none(), "shared");
+    c.unlink(scratch, "f").unwrap();
+    c.rmdir(scratch, "d").unwrap();
+    assert_eq!(code(c.lookup(scratch, "d")), Code::NotFound, "{dir}");
+}
+
+/// The size a write session begins at cannot be read: the write fails. Fails
+/// before: the session began at the manifest's length, and its flush brought
+/// back the bytes a truncate had cut.
+#[test]
+fn a_write_does_not_begin_at_a_size_that_cannot_be_read() {
+    let c = client();
+    let (e, o) = c.create(ROOT_INO, "f").unwrap();
+    let ino = e.attr.ino;
+    let mut failed = 0;
+    for skip in 0.. {
+        constellation_meta::fail_reads_on_this_thread_for_tests("getattr", skip, 1);
+        let wrote = c.write(ino, o.fh, 0, b"x");
+        let left = constellation_meta::armed_read_faults_for_tests("getattr");
+        constellation_meta::fail_reads_on_this_thread_for_tests("getattr", 0, 0);
+        failed += u32::from(wrote.is_err());
+        if wrote.is_ok() || left > 0 {
+            break;
+        }
+        assert!(
+            !c.view.writes.lock(ino).contains_key(&ino),
+            "a session began"
+        );
+    }
+    assert!(failed > 0);
+    c.close(ino, o.fh).unwrap();
+}
+
+/// A file whose record cannot be read as its last name goes is kept for the
+/// kernel's reference, as an orphan is. Fails before: it was reaped under it.
+#[test]
+fn an_unlinked_file_is_kept_while_its_record_cannot_be_read() {
+    let c = fuse_client();
+    let (e, o) = c.create(ROOT_INO, "f").unwrap();
+    let f = e.attr.ino;
+    c.close(f, o.fh).unwrap();
+    c._meta.unlink(ROOT_INO, "f").unwrap();
+    constellation_meta::fail_reads_on_this_thread_for_tests("scratch_getattr", 0, 1);
+    assert!(!c.view.reap_after_unlink(f));
+    assert_eq!(c.view.unlinked_refs_len(), 1);
+    constellation_meta::fail_reads_on_this_thread_for_tests("scratch_getattr", 0, 1);
+    c.view.unlink_failed(f);
+    assert_eq!(c.view.unlinked_refs_len(), 1);
+    assert_eq!(
+        constellation_meta::armed_read_faults_for_tests("scratch_getattr"),
+        0
+    );
+    c.view.forget(f);
+    assert_eq!(c.view.unlinked_refs_len(), 0);
+}
+
 /// In a scratch directory `rmdir` removes an empty directory and `unlink`
 /// a file, as anywhere else: the two were swapped (`rmdir` of a scratch
 /// directory answered `EISDIR`, so `rm -r` of one failed on a mount, and

@@ -118,6 +118,7 @@ use crate::replay::{apply_batch_tx, apply_record, ApplyCx, TouchSet};
 use crate::rid::Rid;
 use crate::session::{JournalPos, Position, Streams};
 use crate::store::local::{self, GroupOn, LogPrefixView, RowCommit};
+use crate::store::read_faults;
 use crate::store::{
     adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, kv_set_tx, misc, ns,
     Meta, UsageTracker, KV_APPLIED_SEQ, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ,
@@ -2124,7 +2125,7 @@ fn enqueue_replay_as_tx(
     before: &Before,
     acked: bool,
 ) -> Result<(), MetaError> {
-    let truncate_base = truncate_pre_manifest(tx, meta, &op, before);
+    let truncate_base = truncate_pre_manifest(tx, meta, &op, before)?;
     let row = QueuedReplay {
         rid,
         op,
@@ -2174,18 +2175,29 @@ fn size_only_truncate(op: &MutateOp) -> Option<u64> {
 
 /// For a size-only `setattr`, the manifest its inode had just before it
 /// (from the stranded row's before-images); `None` for any other op, or
-/// when the inode had no manifest (nothing a truncate could cut).
+/// when the inode had no manifest (nothing a truncate could cut). `Err`: it
+/// could not be read, and a replay queued without its base would cut the
+/// content of whoever wrote since.
 fn truncate_pre_manifest(
     tx: &SingleWriterWriteTx,
     meta: &Meta,
     op: &MutateOp,
     before: &Before,
-) -> Option<Vec<u8>> {
-    let ino = size_only_truncate(op)?;
+) -> Result<Option<Vec<u8>>, MetaError> {
+    let Some(ino) = size_only_truncate(op) else {
+        return Ok(None);
+    };
     let key = keys::inode(ino);
-    let (_, value) = before.iter().find(|(k, _)| *k == key)?;
-    let rec = InodeRecord::decode(value.as_deref()?).ok()?;
-    manifest_bytes(tx, &meta.blobs, Some(&rec)).ok().flatten()
+    let Some(value) = before
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, value)| value.as_deref())
+    else {
+        return Ok(None);
+    };
+    read_faults::check("truncate base")?;
+    let rec = InodeRecord::decode(value)?;
+    manifest_bytes(tx, &meta.blobs, Some(&rec))
 }
 
 // --------------------------------------------------- stranded local work
@@ -4164,7 +4176,7 @@ fn hint_reached(
         return Ok(false);
     }
     if let Some(pending) = at.pending {
-        let applied = crate::store::applied_pos_at(r, &meta.local).max(segment);
+        let applied = crate::store::applied_pos_at(r, &meta.local)?.max(segment);
         if applied < Some(pending) {
             return Ok(false);
         }
@@ -5654,6 +5666,7 @@ impl Meta {
     /// stream-ahead need not deliver again. A scan of the live set,
     /// which is small; one counter read when it is empty.
     pub fn streamed_tip(&self, epoch: u64) -> Result<Option<u64>, MetaError> {
+        super::read_faults::check("streamed_tip")?;
         let r = self.db.read_tx();
         streamed_tip_tx(&r, self, epoch)
     }
@@ -6273,7 +6286,7 @@ impl Meta {
                 _ => None,
             })
             .collect();
-        let prev_applied = crate::store::applied_pos_at(&self.db.read_tx(), &self.local);
+        let prev_applied = crate::store::applied_pos_at(&self.db.read_tx(), &self.local)?;
         let first_of_epoch = prev_applied.is_none_or(|pos| pos.epoch < epoch);
         let mut tx = self.db.write_tx();
         // Seed 2560: this node's appends, as a root of an earlier tenure, of
@@ -6439,21 +6452,21 @@ impl Meta {
         let own_rows: HashMap<u64, Option<u64>> = if own_txs.is_empty() {
             HashMap::new()
         } else {
-            rows.iter()
-                .zip(origins.iter())
-                .filter(|(_, o)| o.0 != 0)
-                .filter_map(|(r, o)| {
-                    own_txs
-                        .iter()
-                        .find(|(first, last, _)| {
-                            local::get_journal_tx_head(&tx, self, *first)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|h| (h.gen, h.idx) == *o && h.last == *last)
-                        })
-                        .map(|(_, _, spec_seq)| (*r, *spec_seq))
-                })
-                .collect()
+            // (A head that cannot be read fails the segment: an own row
+            // taken for another node's would be applied a second time.)
+            let mut own_rows = HashMap::new();
+            for (r, o) in rows.iter().zip(origins.iter()).filter(|(_, o)| o.0 != 0) {
+                for (first, last, spec_seq) in &own_txs {
+                    read_faults::check("own row of a segment")?;
+                    if local::get_journal_tx_head(&tx, self, *first)?
+                        .is_some_and(|h| (h.gen, h.idx) == *o && h.last == *last)
+                    {
+                        own_rows.insert(*r, *spec_seq);
+                        break;
+                    }
+                }
+            }
+            own_rows
         };
         // Every outstanding entry — or, with no holder's own captured
         // transaction outstanding, every one but the delegation origins'
@@ -6955,7 +6968,7 @@ impl Meta {
         let from = journal_from(&tx, self)?;
         compact_tx(&mut tx, self, from)?;
         kv_set_tx(&mut tx, &self.local, KV_APPLIED_SEQ, &seq.to_string());
-        crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos);
+        crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
         let (bytes, files) = staged.raw_delta();
         adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
         tx.commit()?;
@@ -8841,10 +8854,13 @@ impl Meta {
     ///
     /// One counter read (`store::KV_SPEC_LIVE_COUNT`): `spec_live`'s own
     /// first key would walk the tombstones of every retired shadow.
-    /// Whether any stranded op is queued for replay (one counter read).
+    /// Whether any stranded op is queued for replay (one counter read). An
+    /// unreadable counter counts as one.
     pub fn has_pending_replays(&self) -> bool {
         let r = self.db.read_tx();
-        counter_get(&r, &self.local, KV_PENDING_REPLAY_COUNT).is_ok_and(|n| n > 0)
+        read_faults::check("replay queue count")
+            .and_then(|()| counter_get(&r, &self.local, KV_PENDING_REPLAY_COUNT))
+            .map_or(true, |n| n > 0)
     }
 
     /// Whether an outstanding streamed transaction, shadow or hint (not
@@ -8867,9 +8883,12 @@ impl Meta {
         Ok(false)
     }
 
+    /// An unreadable counter counts as outstanding: nothing is published.
     pub fn has_outstanding_speculation(&self) -> bool {
         let r = self.db.read_tx();
-        counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT).is_ok_and(|n| n > 0)
+        read_faults::check("speculation count")
+            .and_then(|()| counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT))
+            .map_or(true, |n| n > 0)
     }
 
     /// Outstanding entries and queued replays, for `status` (polled as
@@ -8946,6 +8965,7 @@ impl Meta {
     /// The replay queue as a [`QueueSnapshot`], decoded once per
     /// generation of the queue. One counter read when it is empty.
     pub fn queue_snapshot(&self) -> Result<std::sync::Arc<QueueSnapshot>, MetaError> {
+        read_faults::check("replay queue")?;
         let r = self.db.read_tx();
         if counter_get(&r, &self.local, KV_PENDING_REPLAY_COUNT)? == 0 {
             return Ok(std::sync::Arc::new(QueueSnapshot::default()));
@@ -8965,19 +8985,24 @@ impl Meta {
     /// completed in the log, that touches a key of `op`: an own op (a FUSE
     /// write, the fast path) must not run ahead of it. The fast path asks
     /// before it executes (`root_fast_path`); a refused answer sends the op
-    /// through the core, which parks it behind the entries ahead of it.
+    /// through the core, which parks it behind the entries ahead of it. What
+    /// cannot be read overlaps: the core decides.
     pub fn queue_overlaps_op(&self, op: &MutateOp) -> bool {
         let Ok(snap) = self.queue_snapshot() else {
-            return false;
+            return true;
         };
         if snap.is_empty() {
             return false;
         }
-        let lookup = |p: u64, n: &str| {
-            crate::MetaStore::lookup(self, p, n)
-                .ok()
-                .flatten()
-                .map(|a| a.ino)
+        let unreadable = std::cell::Cell::new(false);
+        let lookup = |p: u64, n: &str| match read_faults::check("queue key")
+            .and_then(|()| self.child_ino(p, n))
+        {
+            Ok(ino) => ino,
+            Err(_) => {
+                unreadable.set(true);
+                None
+            }
         };
         let mut keys = TouchSet::from_op_in(op, &lookup);
         keys.inos.extend(created_ino_of(op));
@@ -8986,12 +9011,13 @@ impl Meta {
             e.refused.is_none()
                 && snap.keys_of(i, &lookup).overlaps(&keys)
                 && !matches!(self.completed_outcome(e.rid), Ok(Some(_)))
-        })
+        }) || unreadable.get()
     }
 
     /// Every queued replay, oldest (original acceptance order) first. The
     /// replay drain asks every 250 ms; an empty queue is one counter read.
     pub fn pending_replays(&self) -> Result<Vec<StrandedOp>, MetaError> {
+        read_faults::check("replay queue")?;
         let r = self.db.read_tx();
         read_pending_replays(&r, self)
     }

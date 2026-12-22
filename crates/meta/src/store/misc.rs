@@ -419,6 +419,7 @@ impl Meta {
     // --------------------------------------------------------- pending_upload
 
     pub fn pending_uploads(&self) -> Result<Vec<(ChunkHash, Ino)>, MetaError> {
+        super::read_faults::check("pending_uploads")?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
         for guard in r.iter(&self.pending_upload) {
@@ -833,6 +834,7 @@ impl Meta {
     }
 
     pub fn load_open_epoch(&self) -> Result<Option<EpochRow>, MetaError> {
+        super::read_faults::check("open epoch")?;
         let r = self.db.read_tx();
         let mut best: Option<(String, EpochRowEnc)> = None;
         for guard in r.iter(&self.epochs) {

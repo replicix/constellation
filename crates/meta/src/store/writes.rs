@@ -1493,6 +1493,7 @@ impl MetaStore for Meta {
     }
 
     fn getattr(&self, ino: Ino) -> Result<Option<FileAttr>, MetaError> {
+        super::read_faults::check("getattr")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_any(&r, &self.ns, &self.orphans, ino)? else {
             return Ok(None);
@@ -1534,6 +1535,7 @@ impl MetaStore for Meta {
     }
 
     fn manifest(&self, ino: Ino) -> Result<Option<Vec<u8>>, MetaError> {
+        super::read_faults::check("manifest")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_any(&r, &self.ns, &self.orphans, ino)? else {
             return Ok(None);
@@ -1545,6 +1547,7 @@ impl MetaStore for Meta {
     }
 
     fn get_xattr(&self, ino: Ino, name: &str) -> Result<Option<Vec<u8>>, MetaError> {
+        super::read_faults::check("get_xattr")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_record(&r, &self.ns, ino)? else {
             if r.get(&self.orphans, ino.to_be_bytes())?.is_none() {

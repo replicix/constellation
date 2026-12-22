@@ -470,7 +470,7 @@ pub(crate) struct LockState {
     /// Plan 43 C7-H1 (R8): the end, on this node's wait clock, of each
     /// token window of its own queued replays (by grant and wall end), for
     /// the release that waits for them (`replay_blocks_release`).
-    replay_pins: BTreeMap<(GrantId, i64), WaitMs>,
+    pub(super) replay_pins: BTreeMap<(GrantId, i64), WaitMs>,
     /// ADR-91 (M6): own tagged replays of an incarnation before
     /// `file_tokens_since` (one token per minter: maybe without their
     /// file's grant) are held until this end, a token memory from this
@@ -2559,7 +2559,7 @@ impl Core {
                         s.raise(d.gen, idx);
                     }
                     return Position {
-                        seq: replica.applied_seq().unwrap_or(0),
+                        seq: replica.applied_seq_known(),
                         pending: None,
                         streams: s,
                     };
@@ -6824,7 +6824,7 @@ impl Core {
     /// restart) has no twin: it is taken when first seen here, which is the
     /// wall comparison of that moment (plan 43 Appendix B row 14, C7a's
     /// boot-id form).
-    fn replay_blocks_release(
+    pub(super) fn replay_blocks_release(
         &mut self,
         grant: GrantId,
         now: Now,
@@ -6832,7 +6832,9 @@ impl Core {
     ) -> Option<WaitMs> {
         match self.queued_replays(replica) {
             Some(queued) => self.note_replay_pins(now, &queued),
-            None => self.lk.replay_pins.clear(),
+            // Unreadable: the release looks again at the next poll; one of
+            // these replays may still land under the grant.
+            None => return Some(now.wait.plus(RELEASE_WAIT_POLL_MS as u64)),
         }
         // The grant's older ids too (it went on under a newer id).
         let ids = replica.locks().lineage(grant);
@@ -6850,11 +6852,17 @@ impl Core {
     /// forget the windows that are over, and those of replays no longer
     /// queued (resolved).
     pub(crate) fn lock_note_replay_pins(&mut self, now: Now, replica: &dyn Replica) {
+        // (Unreadable: the pins stay; `replay_blocks_release` reads the queue
+        // again before any release.)
         let Ok(queued) = replica.pending_replays() else {
-            self.lk.replay_pins.clear();
             return;
         };
         self.note_replay_pins(now, &queued);
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_replay_cache_for_test(&mut self) {
+        self.lk.replay_cache = None;
     }
 
     /// The replay queue, read once for the release decision under way
@@ -6917,10 +6925,10 @@ impl Core {
     /// F1: one of this node's own stranded ops tagged with `grant` is
     /// still queued for its replay, unresolved, its token's window over (a
     /// release waited for that): it may be executing at its new sequencer
-    /// already, as an op in doubt may.
-    fn replay_unresolved(&mut self, grant: GrantId, replica: &dyn Replica) -> bool {
+    /// already, as an op in doubt may. An unreadable queue counts as one.
+    pub(super) fn replay_unresolved(&mut self, grant: GrantId, replica: &dyn Replica) -> bool {
         let ids = replica.locks().lineage(grant);
-        self.queued_replays(replica).is_some_and(|queued| {
+        self.queued_replays(replica).is_none_or(|queued| {
             queued
                 .iter()
                 .filter(|q| q.refused.is_none() && !q.foreign)

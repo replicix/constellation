@@ -73570,3 +73570,21 @@ Mutations, each turned red by the named test (the mutation run's raw logs are ke
   reads in the core (completion, replay queue, journal positions) are not covered here.
 - `HANDED_BACK_UNSEEN_MS`: the durable released-whole mark refuses the install whatever the bound, so
   its expiry cannot bring a handed-back stream up.
+
+## Plan 46 M1.3 W9, second part: no other failed read is "nothing there" (2026-12-22)
+
+An audit of the store reads of `meta`, `authority` and `engine` whose error
+became a default. Fixed where the default could harm integrity (ADR-65, "Other
+reads a decision rests on"); among them:
+
+- a rid's outcome read as none ran a settled or completed op again;
+- a backup's batch built from an unreadable journal was one hole up to the tip,
+  which the backup then acknowledged as held;
+- an unreadable replay queue let an op overtake an acknowledged one, and freed
+  a lock with this node's tagged write still to land;
+- an unreadable prior gate fact lost the inherited tail it named;
+- a stranded truncate was queued without the content it cut;
+- a refused op's conflict copy was made without its content;
+- an op on a scratch directory ran in the shared namespace;
+- a restarted node forgot the open epoch it had promised to.
+

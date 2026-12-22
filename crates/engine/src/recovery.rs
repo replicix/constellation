@@ -67,24 +67,22 @@ struct ConflictCopy {
 
 /// The conflict copy for `op`, mirroring `reintegrate::materialize`'s
 /// choices. `None` for ops that leave nothing worth copying (a rename, an
-/// xattr edit, an atime batch): those are counted and logged only.
-fn conflict_copy(meta: &Meta, op: &MutateOp) -> Option<ConflictCopy> {
-    let at_ino = |ino: Ino, manifest: Option<(Vec<u8>, u64)>| {
-        let parent = meta.parent_of(ino).ok().flatten().unwrap_or(ROOT_INO);
-        let path = meta.path_of(ino).unwrap_or_else(|_| format!("ino-{ino}"));
+/// xattr edit, an atime batch): those are counted and logged only. `Err`:
+/// the copy cannot be made whole now; the entry stays queued and is tried
+/// again, for its copy is what is left of the op.
+fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCopy>> {
+    let at_ino = |ino: Ino, manifest: Option<(Vec<u8>, u64)>| -> anyhow::Result<ConflictCopy> {
+        let parent = meta.parent_of(ino)?.unwrap_or(ROOT_INO);
+        let path = meta.path_of(ino)?;
         let name = path.rsplit('/').next().unwrap_or("file").to_string();
-        let owner = meta
-            .getattr(ino)
-            .ok()
-            .flatten()
-            .map(|a| (a.uid, a.gid, a.mode));
-        ConflictCopy {
+        let owner = meta.getattr(ino)?.map(|a| (a.uid, a.gid, a.mode));
+        Ok(ConflictCopy {
             parent,
             name,
             dir: false,
             manifest,
             owner,
-        }
+        })
     };
     let copy = match op {
         MutateOp::Mkdir {
@@ -141,11 +139,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> Option<ConflictCopy> {
             name: name.clone(),
             dir: false,
             manifest: None,
-            owner: meta
-                .getattr(*ino)
-                .ok()
-                .flatten()
-                .map(|a| (a.uid, a.gid, a.mode)),
+            owner: meta.getattr(*ino)?.map(|a| (a.uid, a.gid, a.mode)),
         },
         MutateOp::Publish {
             parent,
@@ -168,18 +162,10 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> Option<ConflictCopy> {
             manifest,
             size,
             ..
-        } => at_ino(*ino, Some((manifest.clone(), *size))),
+        } => at_ino(*ino, Some((manifest.clone(), *size)))?,
         MutateOp::Setattr { ino, .. } => {
-            let manifest = meta.manifest(*ino).ok().flatten().map(|m| {
-                let size = meta
-                    .getattr(*ino)
-                    .ok()
-                    .flatten()
-                    .map(|a| a.size)
-                    .unwrap_or(0);
-                (m, size)
-            });
-            at_ino(*ino, manifest)
+            let size = meta.getattr(*ino)?.map_or(0, |a| a.size);
+            at_ino(*ino, meta.manifest(*ino)?.map(|m| (m, size)))?
         }
         MutateOp::Unlink { .. }
         | MutateOp::Rmdir { .. }
@@ -188,14 +174,14 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> Option<ConflictCopy> {
         | MutateOp::SetXattr { .. }
         | MutateOp::RemoveXattr { .. }
         | MutateOp::AtimeBatch { .. }
-        | MutateOp::Records { .. } => return None,
+        | MutateOp::Records { .. } => return Ok(None),
     };
-    let parent = if meta.getattr(copy.parent).ok().flatten().is_some() {
+    let parent = if meta.getattr(copy.parent)?.is_some() {
         copy.parent
     } else {
         ROOT_INO
     };
-    Some(ConflictCopy { parent, ..copy })
+    Ok(Some(ConflictCopy { parent, ..copy }))
 }
 
 /// A file's whole path as one name (`/` escaped as `%2F`, `%` as `%25`),
@@ -225,31 +211,32 @@ pub(crate) fn conflict_name_for_path(path: &str) -> String {
 /// `.git/refs/heads/master.lock` a copy is a ref with a bad name, and
 /// `git fsck` fails). No mounted view above it (or no `roots`): beside
 /// the file, as for any refused replay.
-fn under_view_root(meta: &Meta, copy: ConflictCopy, roots: &[Ino]) -> ConflictCopy {
-    let path = |ino: Ino| -> Option<String> {
+fn under_view_root(meta: &Meta, copy: ConflictCopy, roots: &[Ino]) -> anyhow::Result<ConflictCopy> {
+    let path = |ino: Ino| -> anyhow::Result<String> {
         if ino == ROOT_INO {
-            return Some(String::new());
+            return Ok(String::new());
         }
-        let p = meta.path_of(ino).ok()?;
-        Some(p.trim_end_matches('/').to_string())
+        Ok(meta.path_of(ino)?.trim_end_matches('/').to_string())
     };
-    let Some(dir) = path(copy.parent) else {
-        return copy;
-    };
-    let root = roots
-        .iter()
-        .filter_map(|&r| Some((r, path(r)?)))
-        .filter(|(_, rp)| dir == *rp || dir.starts_with(&format!("{rp}/")))
-        .max_by_key(|(_, rp)| rp.len());
+    let dir = path(copy.parent)?;
+    let mut root: Option<(Ino, String)> = None;
+    for &r in roots {
+        let rp = path(r)?;
+        if (dir == rp || dir.starts_with(&format!("{rp}/")))
+            && root.as_ref().is_none_or(|(_, best)| rp.len() >= best.len())
+        {
+            root = Some((r, rp));
+        }
+    }
     let Some((root, rp)) = root else {
-        return copy;
+        return Ok(copy);
     };
     let below = format!("{}/{}", &dir[rp.len()..], copy.name);
-    ConflictCopy {
+    Ok(ConflictCopy {
         parent: root,
         name: conflict_name_for_path(&below),
         ..copy
-    }
+    })
 }
 
 /// The op that creates `copy` under `dir` as `dest` (its manifest, if
@@ -302,8 +289,8 @@ fn conflict_dir_op(meta: &Meta, parent: Ino) -> anyhow::Result<MutateOp> {
     })
 }
 
-fn lookup_ino(meta: &Meta, parent: Ino, name: &str) -> Option<Ino> {
-    meta.lookup(parent, name).ok().flatten().map(|a| a.ino)
+fn lookup_ino(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<Option<Ino>> {
+    Ok(meta.lookup(parent, name)?.map(|a| a.ino))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -317,10 +304,10 @@ pub(crate) async fn materialize_remote(
     refusal: &Refusal,
     roots: &[Ino],
 ) -> anyhow::Result<bool> {
-    let Some(copy) = conflict_copy(meta, op) else {
+    let Some(copy) = conflict_copy(meta, op)? else {
         return Ok(true);
     };
-    let copy = under_view_root(meta, copy, roots);
+    let copy = under_view_root(meta, copy, roots)?;
     // Each step is a system-generated op with its own rid: an entry that
     // already exists (an earlier interrupted attempt, or another node's
     // conflict directory) is as good as a fresh one.
@@ -337,20 +324,20 @@ pub(crate) async fn materialize_remote(
             None => false,
         }
     };
-    if lookup_ino(meta, copy.parent, CONFLICT_DIR).is_none()
+    if lookup_ino(meta, copy.parent, CONFLICT_DIR)?.is_none()
         && !step(conflict_dir_op(meta, copy.parent)?).await
     {
         return Ok(false);
     }
-    let Some(dir) = lookup_ino(meta, copy.parent, CONFLICT_DIR) else {
+    let Some(dir) = lookup_ino(meta, copy.parent, CONFLICT_DIR)? else {
         return Ok(false);
     };
     let dest = conflict_dentry_name(&copy.name, node_id, refusal.ts_unix, rid.seq);
-    if lookup_ino(meta, dir, &dest).is_none() && !step(copy_op(meta, &copy, dir, &dest)?).await {
+    if lookup_ino(meta, dir, &dest)?.is_none() && !step(copy_op(meta, &copy, dir, &dest)?).await {
         return Ok(false);
     }
     if let Some((manifest, size)) = &copy.manifest {
-        let Some(ino) = lookup_ino(meta, dir, &dest) else {
+        let Some(ino) = lookup_ino(meta, dir, &dest)? else {
             return Ok(false);
         };
         let set = MutateOp::SetManifest {
@@ -387,6 +374,33 @@ mod tests {
             mode: 0o644,
             uid: 0,
             gid: 0,
+        }
+    }
+
+    /// The refused op's content is what the copy keeps: where the replica
+    /// cannot be read for it, there is no copy yet (the entry stays queued).
+    /// Fails before: an unreadable manifest gave a copy without content, and
+    /// the entry was closed.
+    #[test]
+    fn a_conflict_copy_is_not_made_from_what_cannot_be_read() {
+        let meta = Meta::open_in_memory().unwrap();
+        let f = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        meta.set_manifest(f, b"M", 5).unwrap();
+        let chmod = MutateOp::Setattr {
+            ino: f,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        let whole = conflict_copy(&meta, &chmod).unwrap();
+        assert!(whole.is_some_and(|c| c.manifest.is_some()));
+        for read in ["getattr", "manifest"] {
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 1);
+            assert!(conflict_copy(&meta, &chmod).is_err(), "{read}");
+            assert_eq!(constellation_meta::armed_read_faults_for_tests(read), 0);
         }
     }
 

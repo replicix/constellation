@@ -279,6 +279,11 @@ struct Parked {
 pub(crate) type RecallWait = (BTreeSet<u64>, Option<WaitMs>);
 
 impl ReadState {
+    #[cfg(test)]
+    pub(super) fn parked_len(&self) -> usize {
+        self.parked.len()
+    }
+
     pub(crate) fn container_sizes(&self) -> Vec<(&'static str, usize)> {
         vec![
             ("rd_parked", self.parked.len()),
@@ -1505,7 +1510,9 @@ impl Core {
         };
         for (ino, jseq, epoch, shipped) in plans {
             // A stream holder's drop waits for its stream, whatever the lease.
-            if matches!(replica.drop_plan_of(ino), Some(Some(_))) {
+            // (A plan that cannot be read is taken as one: parked, looked at
+            // again there, never cancelled here.)
+            if !matches!(replica.drop_plan_of(ino), Ok(None | Some(None))) {
                 if shipped {
                     self.apply_drop(now, None, ino, Default::default(), replica, out);
                 } else {
@@ -2090,7 +2097,8 @@ impl Core {
                     // ADR-59 part B: a stream holder's drop does not rest on
                     // the lease; its record is fenced with the stream (the
                     // plan goes when the stream ends without it).
-                    if matches!(replica.drop_plan_of(ino), Some(Some(_))) {
+                    // (Nor is one that cannot be read cancelled.)
+                    if !matches!(replica.drop_plan_of(ino), Ok(None | Some(None))) {
                         self.rd.parked.insert(
                             id,
                             Parked {
@@ -2302,16 +2310,28 @@ impl Core {
 
     /// Plan 43 C2f: keep `rid`'s `completed` row with its reply parked for
     /// durability (`ParkedWhat::Reply::completed`).
-    pub(crate) fn keep_parked_completed(&mut self, rid: Rid, replica: &dyn Replica) {
-        let Some(id) = self.rd.parked_rids.get(&rid) else {
+    /// Unreadable: the reply is not kept, the requester is answered `Busy`
+    /// and asks again by rid.
+    pub(crate) fn keep_parked_completed(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(&id) = self.rd.parked_rids.get(&rid) else {
+            return;
+        };
+        let Ok(now_completed) = replica.completed_outcome(rid) else {
+            self.abort_park_busy(now, id, replica, out);
             return;
         };
         if let Some(Parked {
             what: ParkedWhat::Reply { completed, .. },
             ..
-        }) = self.rd.parked.get_mut(id)
+        }) = self.rd.parked.get_mut(&id)
         {
-            *completed = replica.completed_outcome(rid).ok().flatten();
+            *completed = now_completed;
         }
     }
 
@@ -2926,11 +2946,12 @@ impl Core {
                     match replica.drop_plan_of(*ino) {
                         // A stream holder's: fenced with its stream (the strand of
                         // its unshipped record took the plan).
-                        Some(Some(_)) => false,
-                        None => true,
-                        Some(None) => {
+                        // (A plan that cannot be read may be decided: it waits.)
+                        Err(_) | Ok(Some(Some(_))) => false,
+                        Ok(None) => true,
+                        Ok(Some(None)) => {
                             !self.archive_covers(j, shipped)
-                                && !replica.drop_plan_shipped(*ino)
+                                && matches!(replica.drop_plan_shipped(*ino), Ok(false))
                                 && replica.applied_epoch() > *epoch
                         }
                     }
@@ -3011,7 +3032,11 @@ impl Core {
                     },
                 ) = (ready, p.durable, &p.what)
                 {
-                    match replica.completed_outcome(*rid).ok().flatten() {
+                    // (Unreadable: it stays parked and is looked at again.)
+                    let Ok(completed) = replica.completed_outcome(*rid) else {
+                        return false;
+                    };
+                    match completed {
                         Some(now) if now == *c => {}
                         Some(constellation_meta::CompletedOutcome::Refused { code }) => {
                             refused.push((**id, code));
@@ -3032,18 +3057,25 @@ impl Core {
                 if let (true, Some(_), ParkedWhat::Finish { rid, outcome, .. }) =
                     (ready, p.durable, &p.what)
                 {
-                    match replica.completed_outcome(*rid).ok().flatten() {
+                    let Ok(completed) = replica.completed_outcome(*rid) else {
+                        return false;
+                    };
+                    match completed {
                         // (A settle's own refusal is its answer already.)
                         Some(constellation_meta::CompletedOutcome::Refused { code })
                             if matches!(outcome, MutateOutcome::Accepted { .. }) =>
                         {
                             refused.push((**id, code));
                         }
-                        None if replica.journal_class_of_rid(*rid).is_none() => {
-                            gone.push(**id);
-                            return false;
-                        }
-                        _ => {}
+                        None => match replica.try_journal_class_of_rid(*rid) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                gone.push(**id);
+                                return false;
+                            }
+                            Err(_) => return false,
+                        },
+                        Some(_) => {}
                     }
                 }
                 ready

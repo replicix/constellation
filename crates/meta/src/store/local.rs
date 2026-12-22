@@ -1053,6 +1053,7 @@ impl Meta {
     /// Plan 43 C1-2: the class of the journal transaction that holds
     /// journal seq `seq` (`None`: no such unshipped transaction).
     pub fn journal_tx_class(&self, seq: u64) -> Result<Option<RowCommit>, MetaError> {
+        super::read_faults::check("journal_tx_class")?;
         let r = self.db.read_tx();
         match r.range(&self.journal_tx, ..=tx_key(seq)).next_back() {
             Some(guard) => {
@@ -1078,6 +1079,7 @@ impl Meta {
     /// Plan 43 C1-2: `(first journal seq, class)` of the unshipped
     /// transactions that carry `rid`, oldest first.
     pub fn journal_rows_of_rid(&self, rid: Rid) -> Result<Vec<(u64, RowCommit)>, MetaError> {
+        super::read_faults::check("journal_rows_of_rid")?;
         let r = self.db.read_tx();
         let rows = read_journal_txs(&r, self)?;
         let by_rid: Vec<(u64, RowCommit)> = rows
@@ -1198,6 +1200,7 @@ impl Meta {
 
     /// The highest stream index this node assigned under `gen` (0: none).
     pub fn delegate_idx(&self, gen: u64) -> Result<u64, MetaError> {
+        super::read_faults::check("delegate_idx")?;
         let r = self.db.read_tx();
         Ok(kv_get_tx(&r, &self.local, &deleg_idx_key(gen))?
             .and_then(|v| v.parse::<u64>().ok())
@@ -1829,6 +1832,7 @@ impl Meta {
         from_idx: u64,
         max_rows: usize,
     ) -> Result<Vec<DelegateTx>, MetaError> {
+        super::read_faults::check("delegate_txs_from")?;
         let r = self.db.read_tx();
         let mut pending = crate::store::remote::PendingView::new(&r, self)?;
         let mut out = Vec::new();
@@ -1924,6 +1928,7 @@ impl Meta {
     /// the heads between their ends; others take a seek per transaction
     /// they fall in. Never a walk of every outstanding head per seq.
     pub fn journal_origins(&self, seqs: &[u64]) -> Result<Vec<(u64, u64)>, MetaError> {
+        super::read_faults::check("journal_origins")?;
         let r = self.db.read_tx();
         let from = journal::acked_watermark(&r, &self.local)?.saturating_add(1);
         let origin = |found: Option<(u64, JournalTxHead)>, seq: u64| {

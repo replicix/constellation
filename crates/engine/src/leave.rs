@@ -277,10 +277,11 @@ pub fn pre_leave_checks(
     node_id: u64,
     force: bool,
 ) -> Result<(), LeaveError> {
-    if matches!(
-        meta.kv_get("lease_lost").ok().flatten().as_deref(),
-        Some("1")
-    ) {
+    // (A mark that cannot be read may be set: the journal is checked.)
+    let lost = meta
+        .kv_get("lease_lost")
+        .map_or(true, |v| v.as_deref() == Some("1"));
+    if lost {
         let stranded = meta.unmarked_journal_len().map(|n| n > 0).unwrap_or(true);
         if stranded {
             return Err(LeaveError::StrandedJournal);
@@ -401,6 +402,28 @@ mod tests {
         assert_eq!(meta.kv_get("left").unwrap().as_deref(), Some("1"));
         // (Another node's record is untouched.)
         assert!(!get_node(store, a).await.unwrap().unwrap().retired);
+    }
+
+    /// Whether the lease was lost cannot be read: the unshipped journal is
+    /// looked at as if it had been. Fails before: the leave went on, and the
+    /// rows a lost holder had acknowledged went with the store.
+    #[tokio::test]
+    async fn a_leave_does_not_take_an_unreadable_mark_for_none() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let meta = open_meta();
+        meta.create(1, "f", 0o644, 0, 0).unwrap();
+        let designations = DesignationManager::new(
+            DesignationStore::new(store, DesignationMode::Cas),
+            meta.clone(),
+            Peers::disabled(),
+            2,
+        );
+        let check = || pre_leave_checks(&meta, &designations, 2, false);
+        check().unwrap();
+        constellation_meta::fail_reads_on_this_thread_for_tests("kv_get", 0, 1);
+        assert!(check().is_err());
+        meta.kv_set("lease_lost", "1").unwrap();
+        assert!(check().is_err(), "as when the mark is read");
     }
 
     #[tokio::test]

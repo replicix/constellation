@@ -2186,16 +2186,19 @@ fn a_drop_held_applied_from_the_log_retires_the_identities_it_names() {
         ],
     )
     .unwrap();
-    assert!(!meta.row_retired(1, 3));
+    assert!(!meta.row_retired(1, 3).unwrap());
     let seg = vec![
         drop_held_rec(vec![(1, 3), (9, 9)]),
         create("b", ino(2), 11),
         completed(rid(2)),
     ];
     apply_rows(&meta, 1, 2, 6, &[4, 5, 6], &seg);
-    assert!(meta.row_retired(1, 3), "named: retired");
-    assert!(meta.row_retired(9, 9), "named without a copy: retired too");
-    assert!(!meta.row_retired(1, 4), "not named: not retired");
+    assert!(meta.row_retired(1, 3).unwrap(), "named: retired");
+    assert!(
+        meta.row_retired(9, 9).unwrap(),
+        "named without a copy: retired too"
+    );
+    assert!(!meta.row_retired(1, 4).unwrap(), "not named: not retired");
     let (_, rows) = meta.member_copy_rows(1).unwrap().expect("a copy is left");
     assert!(
         rows.iter()

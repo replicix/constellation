@@ -1,0 +1,434 @@
+//! Reads of the local store that fail (an injected I/O error) where the answer
+//! "nothing there" would run an op twice, let an answer leave early, invert
+//! two ops or forget a promise. Each test arms one failure of one named read
+//! and states what the core does instead; the retry then succeeds.
+
+use super::await_retry::{
+    chmod, create_in, drop_held_decide_via_core, exec_as, holder_with_a_seed, rid_of,
+};
+use super::*;
+use constellation_meta::locks::{GrantId, LockTag, LockToken};
+use constellation_meta::InboxAck;
+use constellation_meta::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
+
+/// Run `call` with the next read named `what` failing.
+fn with_fault<T>(what: &'static str, call: impl FnOnce() -> T) -> T {
+    fail_reads_on_this_thread_for_tests(what, 0, 1);
+    let got = call();
+    assert_eq!(
+        armed_read_faults_for_tests(what),
+        0,
+        "the read under test ({what}) was not met"
+    );
+    got
+}
+
+/// Fail each `completed_outcome` read `call` makes, one per run; whether one
+/// of the runs answered `Busy`.
+fn busy_at_some_read(mut call: impl FnMut() -> Option<MutateOutcome>) -> bool {
+    let mut busy = false;
+    for skip in 0.. {
+        fail_reads_on_this_thread_for_tests("completed_outcome", skip, 1);
+        let got = call();
+        let met = armed_read_faults_for_tests("completed_outcome") == 0;
+        fail_reads_on_this_thread_for_tests("completed_outcome", 0, 0);
+        if !met {
+            assert!(skip > 0, "no read of the outcome");
+            break;
+        }
+        busy |= got == Some(MutateOutcome::Busy);
+    }
+    busy
+}
+
+fn executed(h: &Harness, name: &str) -> bool {
+    h.meta.lookup(ROOT_INO, name).unwrap().is_some()
+}
+
+fn accepted(out: &[Action], req: u64) -> bool {
+    matches!(
+        forward_outcome(out, req),
+        Some(MutateOutcome::Accepted { .. })
+    )
+}
+
+/// A copy of an op its requester settled (answered `Abandoned` for good)
+/// meets an unreadable `completed` row: `Busy`, not run. Fails before: the op
+/// ran after its caller was told it never would.
+#[test]
+fn a_forward_whose_outcome_cannot_be_read_is_not_run() {
+    let settled = || {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        h.meta
+            .journal_refusal(rid_of(2, 1), crate::ABANDONED_CODE, None)
+            .unwrap();
+        h
+    };
+    let busy = busy_at_some_read(|| {
+        let mut h = settled();
+        let out = forward_from_2(&mut h, 1, "f");
+        assert!(!executed(&h, "f"), "a settled op ran");
+        forward_outcome(&out, 1)
+    });
+    assert!(busy);
+    let mut h = settled();
+    let mut out = forward_from_2(&mut h, 1, "f");
+    out.extend(h.archive_lands());
+    assert_eq!(forward_outcome(&out, 1), Some(MutateOutcome::Abandoned));
+    assert!(!executed(&h, "f"));
+}
+
+/// The probes before an execution (a lost dependency, the recall of read
+/// delegations) refuse on an unreadable outcome, whichever read it is: the op
+/// is not run without the check that the probe stands for.
+#[test]
+fn a_probe_that_cannot_read_the_outcome_refuses_the_op() {
+    for (deps_lost, recall) in [(true, false), (false, true)] {
+        let busy = busy_at_some_read(|| {
+            let mut h = Harness::new(1);
+            h.core.cfg.delegation = deps_lost;
+            h.core.cfg.recall_before_ack = recall;
+            h.hold(1, None);
+            let mut event = forward_event(&mut h, 1, "f");
+            if deps_lost {
+                h.meta.session().void_stream(5, 2);
+                let Event::Peer {
+                    msg: PeerMsg::MutateRequest { deps, .. },
+                    ..
+                } = &mut event
+                else {
+                    unreachable!()
+                };
+                deps.streams.raise(5, 3);
+                assert!(Replica::deps_lost(&h.meta, deps));
+            }
+            let got = forward_outcome(&h.step(event), 1);
+            assert!(!deps_lost || !executed(&h, "f"));
+            // (A `Busy` after the execution is the answer's, not the probe's.)
+            got.filter(|_| !executed(&h, "f"))
+        });
+        assert!(busy, "{deps_lost} {recall}");
+    }
+}
+
+/// A rid whose outcome cannot be read counts as one that took effect: its
+/// settle is held, never answered `Abandoned`.
+#[test]
+fn an_unreadable_rid_is_not_settled_as_never_run() {
+    let h = Harness::new(1);
+    let ask = || crate::core::holder::took_effect_here(&h.meta, rid_of(2, 1));
+    assert!(!ask());
+    assert!(with_fault("completed_outcome", ask));
+}
+
+/// An op of an inbox batch that an earlier tenure answered is not run when
+/// the watermark that says so cannot be read. Fails before: it ran again.
+#[test]
+fn an_inbox_op_is_not_run_over_an_unreadable_watermark() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let op = h.create("f");
+    let batch = inbox_batch(2, 4, 9, &op);
+    h.meta
+        .journal_inbox_ack(InboxAck {
+            epoch: batch.epoch,
+            node: 2,
+            n: 4,
+            i: 0,
+        })
+        .unwrap();
+    let now = h.clk();
+    let run = |h: &mut Harness| {
+        h.core
+            .execute_inbox_batch(now, &batch, now.wait, true, &h.meta, &mut Vec::new())
+            .is_ok()
+    };
+    assert!(!with_fault("inbox_ack", || run(&mut h)), "it went on");
+    assert!(!executed(&h, "f"));
+    assert!(run(&mut h));
+    assert!(!executed(&h, "f"), "covered by the watermark");
+}
+
+/// An unreadable replay queue holds an op, as an entry ahead of it does. Fails
+/// before: the op overtook an acknowledged one queued on its keys.
+#[test]
+fn an_unreadable_replay_queue_blocks_an_op() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let op = h.create("f");
+    let ask = || h.core.queue_gate_blocks(rid_of(2, 1), &op, &h.meta);
+    assert!(!ask(), "an empty queue holds nothing");
+    assert!(with_fault("replay queue", ask));
+}
+
+/// A lock's release waits while this node's queued replays cannot be read, and
+/// one of them that is unresolved stays so. Fails before: the pins were
+/// cleared and the lock went to the next owner with this node's tagged write
+/// still to land.
+#[test]
+fn an_unreadable_replay_queue_keeps_a_lock_held() {
+    let mut h = Harness::new(1);
+    let now = h.clk();
+    let grant = GrantId { node: 2, seq: 1 };
+    let until = HonourMs(now.honour.0 + 5_000);
+    let tag = LockTag(vec![LockToken::minted(
+        grant,
+        until,
+        now,
+        h.core.cfg.clock_id,
+    )]);
+    let op = h.create("f");
+    h.meta.queue_replay(rid_of(1, 1), &op, &tag).unwrap();
+    h.core.lock_note_replay_pins(now, &h.meta);
+    let pins = h.core.lk.replay_pins.len();
+    assert_eq!(pins, 1);
+    with_fault("replay queue", || {
+        h.core.lock_note_replay_pins(now, &h.meta)
+    });
+    assert_eq!(h.core.lk.replay_pins.len(), pins, "a pin was forgotten");
+    // (A process that has not read the queue yet has no pin to go by.)
+    h.core.lk.replay_pins.clear();
+    assert!(with_fault("replay queue", || {
+        h.core.replay_blocks_release(grant, now, &h.meta)
+    })
+    .is_some());
+    h.core.forget_replay_cache_for_test();
+    assert!(with_fault("replay queue", || {
+        h.core.replay_unresolved(grant, &h.meta)
+    }));
+}
+
+/// The outcome row a refused replay's copy rests on cannot be read: it is not
+/// committed, and the copy waits. Fails before: taken as in the log.
+#[test]
+fn an_unreadable_outcome_row_is_not_committed() {
+    let h = Harness::new(1);
+    let rid = rid_of(1, 1);
+    assert!(h.core.copy_row_committed(rid, &h.meta), "no row: the log's");
+    assert!(!with_fault("outcome_row", || {
+        h.core.copy_row_committed(rid, &h.meta)
+    }));
+    assert!(with_fault("outcome_row", || {
+        h.core.outcome_uncommitted(rid, &h.meta)
+    }));
+}
+
+/// The emission gate holds an answer whose own row it cannot read (the
+/// second of its two reads), and an outcome whose kind it cannot read is
+/// judged by the remote rule.
+#[test]
+fn the_emission_gate_holds_what_it_cannot_read() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let op = h.create("f");
+    exec_as(&h, RowCommit::ARCHIVE, rid_of(1, 1), &op);
+    let hold = with_fault("outcome_row", || {
+        h.core.root_row_hold(rid_of(1, 1), true, &h.meta)
+    });
+    assert!(hold.is_some_and(|hold| hold.unreadable), "{hold:?}");
+    // A refusal's row, this node's own: another node's rule.
+    h.meta
+        .journal_refusal(rid_of(1, 2), crate::ABANDONED_CODE, None)
+        .unwrap();
+    let first = h.meta.journal_rows_of_rid(rid_of(1, 2)).unwrap()[0].0;
+    h.meta
+        .reclass_journal_tx(first, RowCommit::ARCHIVE)
+        .unwrap();
+    let ask = || h.core.row_answers_remote(rid_of(1, 2), &h.meta);
+    assert!(ask());
+    assert!(with_fault("completed_outcome", ask));
+}
+
+/// The class an answer leaves under is not guessed from a row that cannot be
+/// read: the caller answers in doubt.
+#[test]
+fn an_answers_class_is_not_guessed() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let op = h.create("f");
+    let rid = rid_of(1, 1);
+    exec_as(&h, RowCommit::LONE, rid, &op);
+    assert!(h.core.completed_source(&h.meta, rid).is_ok());
+    for read in ["completed_outcome", "journal_rows_of_rid"] {
+        let source = with_fault(read, || h.core.completed_source(&h.meta, rid));
+        assert!(source.is_err(), "{read}");
+    }
+}
+
+/// A forward executed and its answer parked for the archive.
+fn parked_answer() -> Harness {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let out = forward_from_2(&mut h, 1, "f");
+    assert!(!accepted(&out, 1), "answered before the archive: vacuous");
+    assert_eq!(h.core.rd.parked_len(), 1);
+    h
+}
+
+/// A parked answer whose rid cannot be read at the moment it would leave stays
+/// parked. Fails before: its row counted as gone and the answer was aborted.
+#[test]
+fn a_parked_answer_that_cannot_be_checked_stays_parked() {
+    let mut h = parked_answer();
+    let tip = h.meta.journal_tip().unwrap();
+    h.core.note_shipped(&[], tip);
+    let mut out = Vec::new();
+    with_fault("completed_outcome", || {
+        h.core.complete_ready(h.clk(), &h.meta, &mut out)
+    });
+    assert_eq!(h.core.rd.parked_len(), 1, "{out:?}");
+    assert!(forward_outcome(&out, 1).is_none(), "{out:?}");
+    h.core.complete_ready(h.clk(), &h.meta, &mut out);
+    assert!(accepted(&out, 1), "{out:?}");
+}
+
+/// The outcome a parked answer is checked against cannot be read when it
+/// parks: the requester is answered `Busy` and asks again, the answer is not
+/// kept without its check.
+#[test]
+fn an_answer_that_cannot_be_remembered_is_not_parked() {
+    let mut h = parked_answer();
+    let mut out = Vec::new();
+    with_fault("completed_outcome", || {
+        h.core
+            .keep_parked_completed(h.clk(), rid_of(2, 1), &h.meta, &mut out)
+    });
+    assert!(h.core.rd.parked_len() == 0);
+    assert_eq!(forward_outcome(&out, 1), Some(MutateOutcome::Busy));
+}
+
+/// A decided drop whose plan cannot be read is not taken as fenced. Fails
+/// before: no plan, so the drop was cancelled with its record in the journal.
+#[test]
+fn a_drop_whose_plan_cannot_be_read_is_not_cancelled() {
+    let (mut h, broken) = holder_with_a_seed();
+    h.meta.set_parent_taint_conservative(false);
+    exec_as(&h, RowCommit::LONE, rid_of(1, 6), &chmod(broken, 0o600));
+    let out = drop_held_decide_via_core(&mut h, broken);
+    let done = |out: &[Action]| {
+        out.iter()
+            .any(|a| matches!(a, Action::ControlDone { op: OpId(900), .. }))
+    };
+    assert!(!done(&out), "decided and waiting for the log: {out:?}");
+    let parked = h.core.rd.parked_len();
+    let mut out = Vec::new();
+    with_fault("drop plan", || {
+        h.core.complete_ready(h.clk(), &h.meta, &mut out)
+    });
+    assert!(!done(&out), "cancelled: {out:?}");
+    assert_eq!(h.core.rd.parked_len(), parked);
+    assert_eq!(h.meta.drop_plans().unwrap().len(), 1);
+}
+
+/// The core's cursor and its fencing floor at a start are the replica's, read
+/// until they can be. Fails before: the cursor went back to segment 1 and the
+/// log was applied over itself.
+#[test]
+fn a_start_does_not_take_an_unreadable_position_for_zero() {
+    let mut h = Harness::new(1);
+    let now = h.clk();
+    let theirs = crate::segment::encode(1, 3, 5, &[], &[], &[]).unwrap();
+    h.core
+        .apply_incoming(now, 1, &theirs, &h.meta, &mut Vec::new())
+        .unwrap();
+    for read in ["applied_seq", "applied position"] {
+        h.core = Core::new(h.core.cfg.clone());
+        with_fault(read, || h.core.start(now, &h.meta, &mut Vec::new()));
+        assert_eq!(h.core.ship().next_seq, 2, "{read}");
+        assert_eq!(h.core.ship().max_epoch, 3, "{read}");
+    }
+}
+
+/// What this node promised, lost or owes survives one failed read of it: the
+/// port reads again instead of answering that there is nothing.
+#[test]
+fn the_ports_persisted_facts_are_not_forgotten() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let op = h.create("f");
+    let rid = rid_of(1, 1);
+    exec_as(&h, RowCommit::LONE, rid, &op);
+    let m = &h.meta;
+    Replica::persist_lost(m, true).unwrap();
+    m.persist_epoch_owes_move(Some((3, 4))).unwrap();
+    m.persist_lease_released(Some((5, 6))).unwrap();
+    let marker = [LogRecord::Completed { rid }];
+    m.persist_gate_marker(Some((7, &marker))).unwrap();
+    m.persist_gate_orphan_proof(Some((8, Default::default())))
+        .unwrap();
+    let rows = m.journal_txs_from(0, usize::MAX).unwrap();
+    Meta::member_copy_put(m, 9, 1, &rows).unwrap();
+    assert!(with_fault("kv_get", || Replica::lost_persisted(m)));
+    let owed = with_fault("kv_get", || Replica::epoch_owes_move(m));
+    assert_eq!(owed, Some((3, 4)));
+    let released = with_fault("kv_get", || Replica::lease_released(m));
+    assert_eq!(released, Some((5, 6)));
+    assert!(with_fault("kv_get", || Replica::gate_marker_persisted(m)).is_some());
+    assert!(with_fault("kv_get", || Replica::gate_orphan_proof_persisted(m)).is_some());
+    let epochs = with_fault("member_copy_epochs", || Replica::member_copy_epochs(m));
+    assert_eq!(epochs, vec![9]);
+    assert!(with_fault("outcome_row", || Replica::outcome_row(m, rid)).is_some());
+    let class = with_fault("journal_rows_of_rid", || {
+        Replica::journal_class_of_rid(m, rid)
+    });
+    assert!(class.is_some());
+    let txs = with_fault("journal_txs_from", || {
+        Replica::journal_txs_from(m, 0, usize::MAX)
+    });
+    assert!(!txs.is_empty());
+    let origins = with_fault("journal_origins", || Replica::try_journal_origins(m, &[1]));
+    assert!(origins.is_err());
+}
+
+/// A delegate's own rows are not taken as shipped, nor its stream as empty,
+/// when they cannot be read.
+#[test]
+fn a_streams_rows_do_not_vanish() {
+    let h = Harness::new(3);
+    let dir = h.meta.mkdir(ROOT_INO, "a", 0o755, 0, 0).unwrap().ino;
+    let grant = [LogRecord::DelegateNode {
+        node: 3,
+        gen: 7,
+        dirs: vec![constellation_meta::SubtreeGrant {
+            dir,
+            kind: constellation_meta::SubtreeKind::Placed,
+        }],
+    }];
+    h.meta
+        .apply_segment_rows(1, 1, 1, &[1], &[(0, 0)], &grant, &Default::default())
+        .unwrap();
+    let op = create_in(dir, "f", h.meta.allocate_ino(dir).unwrap());
+    let none = constellation_meta::Position::ZERO;
+    Replica::delegate_execute(
+        &h.meta,
+        &op,
+        Some(rid_of(3, 1)),
+        7,
+        none,
+        &LockTag::NONE,
+        h.clk(),
+    )
+    .unwrap();
+    let idx = with_fault("delegate_idx", || Replica::delegate_idx(&h.meta, 7));
+    assert_eq!(idx, 1);
+    let rows = with_fault("delegate_txs_from", || {
+        Replica::delegate_txs_from(&h.meta, 7, 1, 1)
+    });
+    assert_eq!(rows.len(), 1);
+    // The segment that carries the row back: with the journal unreadable it is
+    // refused whole, never applied beside the own copy.
+    let records = &rows[0].records;
+    let seqs: Vec<u64> = (2..).take(records.len()).collect();
+    let origins = vec![(7, 1); records.len()];
+    let through = *seqs.last().unwrap();
+    let apply = || {
+        let none = Default::default();
+        h.meta
+            .apply_segment_rows(2, 1, through, &seqs, &origins, records, &none)
+    };
+    assert!(with_fault("own row of a segment", apply).is_err());
+    assert_eq!(h.meta.applied_seq().unwrap(), 1);
+    apply().unwrap();
+    assert_eq!(Replica::delegate_idx(&h.meta, 7), 1);
+}

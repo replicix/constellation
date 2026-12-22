@@ -133,6 +133,9 @@ pub(crate) mod primaries;
 mod primaries_tests;
 #[cfg(test)]
 mod prune_tests;
+pub(crate) mod read_faults;
+#[cfg(test)]
+mod read_faults_tests;
 mod reads;
 #[cfg(test)]
 mod recent_prune_perf_tests;
@@ -1966,8 +1969,8 @@ impl Meta {
         // naming the holder's journal (a lock grant's floor) stays
         // unreached until the next segment arrives — for good on an idle
         // cluster (EC2 campaign 7 B-2).
-        let applied_seq = meta.applied_seq().unwrap_or(0);
-        meta.session.seed_applied(applied_seq, meta.applied_pos());
+        meta.session
+            .seed_applied(meta.applied_seq()?, meta.applied_pos()?);
         meta.closed.store(false, Ordering::Release);
         Ok(meta)
     }
@@ -1996,12 +1999,20 @@ impl Meta {
         self.session.seed_ended_before_open(table.max_gen(), &live);
         let mut gens = self.persisted_generations()?;
         gens.extend(live.iter().copied());
+        // Read before the session is seeded: a cut read as none would have a
+        // dependency lost with its generation wait, or pass, instead of being
+        // refused.
+        let mut seeds = std::collections::BTreeMap::new();
+        for &gen in &gens {
+            read_faults::check("generation seed")?;
+            seeds.insert(gen, (self.log_stream_idx(gen)?, self.void_cut(gen)?));
+        }
         self.session.seed_generations(
             table.max_gen(),
             &gens,
             &live,
-            &|gen| self.log_stream_idx(gen).unwrap_or(0),
-            &|gen| self.void_cut(gen).ok().flatten(),
+            &|gen| seeds.get(&gen).map_or(0, |(idx, _)| *idx),
+            &|gen| seeds.get(&gen).and_then(|(_, cut)| *cut),
         );
         // ADR-69: what the log carries of each generation, for what a
         // requester's `deps` may leave out. The persisted index also counts
@@ -2168,6 +2179,7 @@ impl Meta {
     // ---- generic kv (the `local` keyspace) ----
 
     pub fn kv_get(&self, key: &str) -> Result<Option<String>, MetaError> {
+        read_faults::check("kv_get")?;
         let r = self.db.read_tx();
         kv_get_tx(&r, &self.local, key)
     }
@@ -2800,6 +2812,7 @@ impl Meta {
     // ---- applied seq ----
 
     pub fn applied_seq(&self) -> Result<u64, MetaError> {
+        read_faults::check("applied_seq")?;
         let r = self.db.read_tx();
         applied_seq_at(&r, &self.local)
     }
@@ -2817,7 +2830,7 @@ impl Meta {
 
     /// The journal position the last applied or shipped segment reached
     /// (`KV_APPLIED_POS`), if any was recorded.
-    pub fn applied_pos(&self) -> Option<crate::session::JournalPos> {
+    pub fn applied_pos(&self) -> Result<Option<crate::session::JournalPos>, MetaError> {
         let r = self.db.read_tx();
         applied_pos_at(&r, &self.local)
     }
@@ -2826,7 +2839,7 @@ impl Meta {
     /// recorded one (the holder's own shipped segment: `ack_journal`).
     pub fn note_applied_pos(&self, pos: crate::session::JournalPos) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if applied_pos_at(&tx, &self.local).is_none_or(|cur| cur < pos) {
+        if applied_pos_at(&tx, &self.local)?.is_none_or(|cur| cur < pos) {
             kv_set_tx(
                 &mut tx,
                 &self.local,
@@ -3084,13 +3097,19 @@ pub(crate) fn kv_set_tx(
 pub(crate) fn applied_pos_at(
     r: &impl Readable,
     local: &SingleWriterTxKeyspace,
-) -> Option<crate::session::JournalPos> {
-    let raw = kv_get_tx(r, local, KV_APPLIED_POS).ok().flatten()?;
-    let (epoch, jseq) = raw.split_once(':')?;
-    Some(crate::session::JournalPos {
-        epoch: epoch.parse().ok()?,
-        jseq: jseq.parse().ok()?,
-    })
+) -> Result<Option<crate::session::JournalPos>, MetaError> {
+    read_faults::check("applied position")?;
+    let Some(raw) = kv_get_tx(r, local, KV_APPLIED_POS)? else {
+        return Ok(None);
+    };
+    let pos = raw.split_once(':').and_then(|(epoch, jseq)| {
+        Some(crate::session::JournalPos {
+            epoch: epoch.parse().ok()?,
+            jseq: jseq.parse().ok()?,
+        })
+    });
+    pos.map(Some)
+        .ok_or_else(|| MetaError::Invalid(format!("{KV_APPLIED_POS} is not a position: {raw:?}")))
 }
 
 /// `apply_segment_rows`' share of the above, inside its transaction.
@@ -3098,8 +3117,8 @@ pub(crate) fn note_applied_pos_tx(
     tx: &mut SingleWriterWriteTx,
     local: &SingleWriterTxKeyspace,
     pos: crate::session::JournalPos,
-) {
-    if applied_pos_at(tx, local).is_none_or(|cur| cur < pos) {
+) -> Result<(), MetaError> {
+    if applied_pos_at(tx, local)?.is_none_or(|cur| cur < pos) {
         kv_set_tx(
             tx,
             local,
@@ -3107,6 +3126,7 @@ pub(crate) fn note_applied_pos_tx(
             &format!("{}:{}", pos.epoch, pos.jseq),
         );
     }
+    Ok(())
 }
 
 fn kv_get_u64(

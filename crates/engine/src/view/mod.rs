@@ -903,8 +903,10 @@ impl View {
     pub(crate) fn reap_after_unlink(&self, ino: Ino) -> bool {
         // An orphan, or a last name whose unlink this replica has yet to
         // apply ([`View::unlinking`]): it becomes one there.
+        // (An unreadable record counts as one: its data stays until the
+        // platform lets go of it.)
         let referenced = self.keeps_referenced()
-            && (self.orphaned(ino)
+            && (self.try_orphaned(ino).unwrap_or(true)
                 || (self.unlinked_referenced(ino)
                     && matches!(self.meta.getattr(ino), Ok(Some(_)))));
         {
@@ -971,8 +973,9 @@ impl View {
 
     /// The unlink [`View::unlinking`] announced failed: drop the report
     /// unless `ino` is an orphan after all (a concurrent unlink won).
+    /// Unless that cannot be read, too: the `forget` settles it.
     pub(crate) fn unlink_failed(&self, ino: Ino) {
-        if !self.orphaned(ino) {
+        if matches!(self.try_orphaned(ino), Ok(false)) {
             self.unlinked_refs.lock().unwrap().remove(&ino);
         }
     }

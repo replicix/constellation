@@ -214,6 +214,7 @@ impl Meta {
     /// it appended as the root), which says nothing of the log until that
     /// seq has shipped (ADR-87, 2.4.3).
     pub fn completed_entry(&self, rid: Rid) -> Result<Option<(CompletedOutcome, u64)>, MetaError> {
+        super::read_faults::check("completed_entry")?;
         let r = self.db.read_tx();
         match r.get(&self.completed, rid.to_key())? {
             Some(v) => {
@@ -231,6 +232,7 @@ impl Meta {
     /// Everything the log (or this holder's own unshipped journal) says
     /// about `rid`: executed, refused, or nothing yet.
     pub fn completed_outcome(&self, rid: Rid) -> Result<Option<CompletedOutcome>, MetaError> {
+        super::read_faults::check("completed_outcome")?;
         let r = self.db.read_tx();
         match r.get(&self.completed, rid.to_key())? {
             Some(v) => Ok(Some(decode_outcome(&v)?)),
@@ -256,6 +258,7 @@ impl Meta {
     /// rid has no `completed` row, or it came from the log (position 0), or
     /// the transaction left the journal (shipped, retired, stranded).
     pub fn outcome_row(&self, rid: Rid) -> Result<Option<OutcomeRow>, MetaError> {
+        super::read_faults::check("outcome_row")?;
         let r = self.db.read_tx();
         let Some(v) = r.get(&self.completed, rid.to_key())? else {
             return Ok(None);
@@ -295,6 +298,7 @@ impl Meta {
     /// The highest inbox position of `(epoch, node)` this replica knows
     /// to be answered, if any.
     pub fn inbox_ack(&self, epoch: u64, node: u64) -> Result<Option<InboxAck>, MetaError> {
+        super::read_faults::check("inbox_ack")?;
         let r = self.db.read_tx();
         Ok(
             get_inbox_ack_tx(&r, &self.local, &InboxAck::key(epoch, node))?

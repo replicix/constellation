@@ -16730,6 +16730,28 @@ mod pipelined_appends {
         })
     }
 
+    /// The journal cannot be read for a batch: nothing goes out, and the next
+    /// pass sends the rows. Fails before: the batch was one hole up to the
+    /// journal's tip, which the backup acknowledged as held.
+    #[test]
+    fn a_batch_whose_rows_cannot_be_read_is_not_sent_as_a_hole() {
+        let mut h = holder_with_candidate();
+        journal(&h, "a", 1);
+        constellation_meta::fail_reads_on_this_thread_for_tests("journal_txs_from", 0, 1);
+        let out = journaled(&mut h, 900);
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("journal_txs_from"),
+            0
+        );
+        assert!(appends(&out).is_empty(), "{out:?}");
+        let out = journaled(&mut h, 901);
+        let live = out.iter().any(|a| {
+            matches!(a, Action::Send { msg: PeerMsg::BackupAppend { txs, .. }, .. }
+                if txs.iter().any(|t| !t.records.is_empty()))
+        });
+        assert!(live, "{out:?}");
+    }
+
     /// Plan 43 C7b, row 24: an append carries the holder's readings of its
     /// own wait clock — when it built it, where its lease ends, the clock's
     /// id — never a wall expiry.
@@ -76142,7 +76164,7 @@ mod await_retry {
         succ.meta
             .apply_segment_rows(1, 1, through, &row_seqs, &[], &records, &Default::default())
             .unwrap();
-        assert!(succ.meta.row_retired(1, sealed[1].first));
+        assert!(succ.meta.row_retired(1, sealed[1].first).unwrap());
         assert_eq!(live_copy_rows(&succ.meta), 0, "a hole at the survivor");
         assert!(succ.meta.read_holds().is_empty());
         // Its gate re-ships the sealed tail (the rows of the dropper's journal).
@@ -76218,7 +76240,7 @@ mod await_retry {
                     ))),
             "nothing it holds names the retired identity or refuses"
         );
-        assert!(r.meta.row_retired(1, sealed[1].first));
+        assert!(r.meta.row_retired(1, sealed[1].first).unwrap());
         assert_eq!(
             live_copy_rows(&r.meta),
             0,
@@ -77230,7 +77252,10 @@ mod await_retry {
         constellation_meta::fail_drop_applies_on_this_thread_for_tests(0);
         assert_eq!(h.core.stats.drop_apply_errors, 1);
         assert_eq!(h.core.stats.drops_applied, 0);
-        assert!(h.meta.drop_plan_shipped(broken), "the record shipped");
+        assert!(
+            h.meta.drop_plan_shipped(broken).unwrap(),
+            "the record shipped"
+        );
         refresh_the_plan(&h);
         assert!(
             h.meta.rid_released_by_decided_drop(p),
@@ -79378,6 +79403,23 @@ mod hold_ack {
         // The owner streams everything again: held already, acknowledged
         // again through the same seq, nothing installed twice.
         let installed = sub.core.stats.streamed_installed;
+        // (Nor while what is held cannot be read, by either reader of it: the
+        // batch is dropped, unacknowledged.)
+        for cursor in [Some((1, through + 1)), None] {
+            sub.core.bk.ahead_next = cursor;
+            constellation_meta::fail_reads_on_this_thread_for_tests("streamed_tip", 0, 1);
+            let out = sub.step(Event::Peer {
+                from: 1,
+                msg: batch(1, vec![txs[0].clone()]),
+            });
+            assert_eq!(
+                constellation_meta::armed_read_faults_for_tests("streamed_tip"),
+                0
+            );
+            assert!(acks(&out).is_empty(), "{out:?}");
+            assert_eq!(sub.core.stats.streamed_installed, installed, "twice");
+            assert_eq!(sub.core.bk.ahead_next, None);
+        }
         sub.core.bk.ahead_next = Some((1, through + 1));
         let out = sub.step(Event::Peer {
             from: 1,
@@ -81312,6 +81354,27 @@ mod kept_fetch {
         assert_eq!(got, vec![(1, txs[1].first), (1, txs[2].first)], "once each");
     }
 
+    /// Whether the log retired a copy cannot be read: the claim ends, and the
+    /// copy is not merged as a live row. Fails before: it counted as live and
+    /// the claimant re-shipped a transaction the log had rolled back.
+    #[test]
+    fn a_claim_that_cannot_read_what_was_retired_ends() {
+        let (mut h, out, txs) = claimant_with_a_retired_first_row();
+        let a = asks(&out);
+        let _ = win(&mut h, out, &fenced());
+        constellation_meta::fail_reads_on_this_thread_for_tests("retired row", 0, 1);
+        let out = answer_all(&mut h, &a, 2, 1, txs, vec![vec![1, 2]]);
+        let written = finish(&mut h, out, &fenced());
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("retired row"),
+            0,
+            "the read under test was not met"
+        );
+        assert!(written.is_none(), "the claim went on");
+        assert_eq!(h.core.stats.kept_install_unreadable, 1);
+        assert!(reshipped(&h).is_empty(), "{:?}", reshipped(&h));
+    }
+
     /// B3 (i), 1529's tail shape: the dropper decided and was deposed before
     /// the record shipped; its sealed tail is its journal as the drop left
     /// it, the members' copies are the rows as they were. Under D4 the two
@@ -82085,7 +82148,7 @@ mod kept_fetch {
                 &Default::default(),
             )
             .unwrap();
-        assert!(h.meta.row_retired(7, 40));
+        assert!(h.meta.row_retired(7, 40).unwrap());
         txs[0].records.insert(
             0,
             LogRecord::TailOf {
@@ -93019,7 +93082,7 @@ mod step5_sticky_release {
         }
         assert_eq!(h.core.stats.drops_decided, 1, "{out:?}");
         assert_eq!(
-            Replica::drop_plan_of(&h.meta, broken),
+            Replica::drop_plan_of(&h.meta, broken).unwrap(),
             Some(Some((7, seed_idx)))
         );
     }
@@ -93090,7 +93153,11 @@ mod step5_sticky_release {
                 "{name}: {err}"
             );
             assert_eq!(h.core.stats.drops_decided, 0, "{name}");
-            assert_eq!(Replica::drop_plan_of(&h.meta, broken), None, "{name}");
+            assert_eq!(
+                Replica::drop_plan_of(&h.meta, broken).unwrap(),
+                None,
+                "{name}"
+            );
         }
     }
 
@@ -112389,6 +112456,9 @@ mod relunr;
 
 #[path = "lockspan_tests.rs"]
 mod lockspan;
+
+#[path = "unreadable_tests.rs"]
+mod unreadable;
 
 #[path = "abread_tests.rs"]
 mod abread;

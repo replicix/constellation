@@ -2924,7 +2924,10 @@ fn a_strand_keeps_a_stream_index_the_log_fills() {
             &[],
         )
         .unwrap());
-    assert!(meta.row_retired(1, row2), "row 2 ({row2}) is not retired");
+    assert!(
+        meta.row_retired(1, row2).unwrap(),
+        "row 2 ({row2}) is not retired"
+    );
     meta.strand_deposed(2).unwrap();
     assert_eq!(meta.journal_len().unwrap(), 0);
     assert_eq!(

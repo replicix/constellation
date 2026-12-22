@@ -104,8 +104,7 @@ impl View {
         w: &mut super::lock_gate::Waiter<'_>,
     ) -> Result<(FileAttr, bool), Code> {
         let excl = flags.contains(OpenFlags::EXCL);
-        let scratch = self.meta.is_scratch_dir(parent).unwrap_or(false)
-            || self.meta.scratch_getattr(parent).ok().flatten().is_some();
+        let scratch = self.meta.in_scratch(parent).map_err(|e| e.code())?;
         let (uid, gid, mode) = self.new_owner(caller, parent, mode, false);
         let mut attempt = 0;
         loop {

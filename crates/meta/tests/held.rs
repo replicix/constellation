@@ -1698,13 +1698,13 @@ fn the_dropper_holes_its_own_copies_of_what_its_record_names_when_it_ships_it() 
         1,
         "nothing is holed before the ship"
     );
-    assert!(!meta.row_retired(1, seed));
+    assert!(!meta.row_retired(1, seed).unwrap());
     let rows = batch(&meta);
     assert!(rows
         .iter()
         .any(|(_, r)| matches!(r, LogRecord::DropHeld { .. })));
     ship(&meta, &rows, 2);
-    assert!(meta.row_retired(1, seed));
+    assert!(meta.row_retired(1, seed).unwrap());
     // (The copy became a hole, and the ship's own coverage pass swept it:
     // no row with records lies above it. `member_copies_drained` counts
     // holes too.)
@@ -1729,7 +1729,7 @@ fn a_copy_streamed_after_its_identity_was_retired_is_stored_as_a_hole() {
     )
     .unwrap();
     ship(&meta, &batch(&meta), 2);
-    assert!(meta.row_retired(1, seed));
+    assert!(meta.row_retired(1, seed).unwrap());
     // A backup brought up in the window gets the row after the record.
     meta.backup_append(1, std::slice::from_ref(&tx)).unwrap();
     let tail = meta.backup_tail(1).unwrap();
@@ -2573,7 +2573,7 @@ fn a_drop_of_a_re_shipped_tail_row_leaves_nothing_of_its_identity_to_ship() {
         .any(|(_, r)| matches!(r, LogRecord::DropHeld { .. })));
     assert!(!whether_shipped_manifest(&rows), "{rows:?}");
     ship(&meta, &rows, 2);
-    assert!(meta.row_retired(1, 3) && meta.row_retired(1, 5));
+    assert!(meta.row_retired(1, 3).unwrap() && meta.row_retired(1, 5).unwrap());
     let done = meta
         .drop_held_apply(
             file,
@@ -2639,7 +2639,7 @@ fn a_replay_of_a_re_shipped_row_whose_identity_was_retired_journals_without_it()
         &Default::default(),
     )
     .unwrap();
-    assert!(meta.row_retired(1, 3));
+    assert!(meta.row_retired(1, 3).unwrap());
     meta.set_holder_epoch(2);
     meta.apply_records_journaled(&[
         LogRecord::TailOf {

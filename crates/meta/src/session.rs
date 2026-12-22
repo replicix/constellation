@@ -2724,7 +2724,9 @@ impl crate::store::Meta {
         if !self.has_pending_replays() {
             return false;
         }
-        self.pending_replays().is_ok_and(|queue| {
+        // (An unreadable queue touches everything: the read waits, never
+        // serves a state one of this node's own ops was rolled back from.)
+        self.pending_replays().map_or(true, |queue| {
             queue.iter().any(|q| {
                 // A placeholder (plan 46 M0.2) has no op: the keys of the
                 // row it stands for, which its requester's retry will
@@ -2761,9 +2763,16 @@ impl crate::store::Meta {
         // stranding deletes rows without moving the acked watermark, and
         // a position past every remaining row would wait for a ship that
         // has nothing to ship (plan 30 §M9's durability parks found it).
-        let r = self.db.read_tx();
-        let last = crate::store::journal::max_seq(&r, &self.journal_ks, &self.local).ok()?;
-        let acked = self.journal_acked_seq().ok()?;
+        //
+        // `None` lets an answer leave, so a failed read is not one.
+        let (last, acked) = self.must_read_row("the journal's position", || {
+            crate::store::read_faults::check("journal position")?;
+            let r = self.db.read_tx();
+            Ok((
+                crate::store::journal::max_seq(&r, &self.journal_ks, &self.local)?,
+                self.journal_acked_seq()?,
+            ))
+        });
         (last > acked).then_some(JournalPos { epoch, jseq: last })
     }
 }

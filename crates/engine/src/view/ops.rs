@@ -254,13 +254,13 @@ impl Vfs for View {
                 return;
             }
         }
-        let scratch_parent = self.meta.is_scratch_dir(parent).unwrap_or(false)
-            || self
-                .meta
-                .scratch_getattr(parent)
-                .ok()
-                .flatten()
-                .is_some_and(|attr| attr.kind == InodeKind::Dir);
+        let scratch_parent = match self.meta.in_scratch(parent) {
+            Ok(in_scratch) => in_scratch,
+            Err(e) => {
+                r.done(err(e.code()));
+                return;
+            }
+        };
         let scratch = scratch_parent
             .then(|| self.meta.scratch_lookup(parent, &name))
             .transpose();
@@ -723,9 +723,11 @@ impl Vfs for View {
             Err(e) => return r.done(err(e.code())),
         };
         let (uid, gid, mode) = self.new_owner(cx.caller, parent, mode, true);
-        if self.meta.is_scratch_dir(parent).unwrap_or(false)
-            || self.meta.scratch_getattr(parent).ok().flatten().is_some()
-        {
+        let in_scratch = match self.meta.in_scratch(parent) {
+            Ok(in_scratch) => in_scratch,
+            Err(e) => return r.done(err(e.code())),
+        };
+        if in_scratch {
             return match self.meta.scratch_mkdir(parent, &name, ino, mode, uid, gid) {
                 Ok(attr) => r.done(Ok(self.entry_out(&attr))),
                 Err(e) => r.done(err(e.code())),
@@ -848,15 +850,11 @@ impl Vfs for View {
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let target = self.meta.lookup(parent, &name);
-        let result = if (self.meta.is_scratch_dir(parent).unwrap_or(false)
-            || self.meta.scratch_getattr(parent).ok().flatten().is_some())
-            && self
-                .meta
-                .scratch_lookup(parent, &name)
-                .ok()
-                .flatten()
-                .is_some()
-        {
+        let in_scratch = match self.scratch_has(parent, &name) {
+            Ok(in_scratch) => in_scratch,
+            Err(code) => return r.done(err(code)),
+        };
+        let result = if in_scratch {
             // unlink(2) of a directory is `EISDIR`; `rmdir` removes one
             // (the two branches were swapped from the scratch area's
             // start, f11c20e: `unlink` removed an empty scratch directory
@@ -913,15 +911,11 @@ impl Vfs for View {
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let target = self.meta.lookup(parent, &name);
-        let result = if (self.meta.is_scratch_dir(parent).unwrap_or(false)
-            || self.meta.scratch_getattr(parent).ok().flatten().is_some())
-            && self
-                .meta
-                .scratch_lookup(parent, &name)
-                .ok()
-                .flatten()
-                .is_some()
-        {
+        let in_scratch = match self.scratch_has(parent, &name) {
+            Ok(in_scratch) => in_scratch,
+            Err(code) => return r.done(err(code)),
+        };
+        let result = if in_scratch {
             // rmdir(2): `ENOTDIR` for anything but a directory,
             // `ENOTEMPTY` for one with entries (see `unlink`).
             match self.meta.scratch_lookup(parent, &name) {
@@ -1011,15 +1005,13 @@ impl Vfs for View {
         // the operation itself).
         let name = checked_name!(self, name, r).into_owned();
         let newname = checked_name!(self, new_name, r).into_owned();
-        let src_scratch = self.meta.is_scratch_dir(parent).unwrap_or(false)
-            || self.meta.scratch_getattr(parent).ok().flatten().is_some();
-        let dst_scratch = self.meta.is_scratch_dir(newparent).unwrap_or(false)
-            || self
-                .meta
-                .scratch_getattr(newparent)
-                .ok()
-                .flatten()
-                .is_some();
+        let (src_scratch, dst_scratch) = match (
+            self.meta.in_scratch(parent),
+            self.meta.in_scratch(newparent),
+        ) {
+            (Ok(src), Ok(dst)) => (src, dst),
+            (Err(e), _) | (_, Err(e)) => return r.done(err(e.code())),
+        };
         if exchange && (src_scratch || dst_scratch) {
             // The node-local scratch area keeps its own namespace; a swap
             // there (or across its boundary) is not implemented.

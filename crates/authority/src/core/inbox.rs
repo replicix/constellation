@@ -533,7 +533,7 @@ impl InboxState {
 }
 
 /// Why an inbox op could not be executed right now.
-enum Halt {
+pub(super) enum Halt {
     /// The lease view is closed (releasing, or the takeover gate is
     /// pending): stop at this batch and re-fetch it next round.
     Fenced,
@@ -2532,7 +2532,7 @@ impl Core {
     /// is the poll path (through the lease view like every other local
     /// mutation); the takeover gate passes `false` (the view is
     /// deliberately closed and the gate itself is the authority).
-    fn execute_inbox_batch(
+    pub(super) fn execute_inbox_batch(
         &mut self,
         now: Now,
         batch: &InboxBatch,
@@ -2570,7 +2570,7 @@ impl Core {
             };
             // The position watermark first: answered by an earlier
             // tenure, past whatever `completed` still remembers.
-            if replica.inbox_ack_covers(ack) {
+            if replica.inbox_ack_covers(ack)? {
                 self.stats.inbox_deduped_ops += 1;
                 continue;
             }

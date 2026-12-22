@@ -99,10 +99,10 @@ const PROPOSE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 impl EpochManager {
     pub fn new(node_id: u64, meta: Arc<Meta>, peers: constellation_net::Peers) -> Self {
+        // The promise of an epoch, and its carrier, bind this node across a
+        // restart: started without them it could help elect a second holder.
         let loaded = meta
-            .load_open_epoch()
-            .ok()
-            .flatten()
+            .must_open_epoch()
             .map(|(id, members, base, at, state)| {
                 let mut p = EpochPromise::new(id, members, base, at);
                 p.state = match state.as_str() {
@@ -115,9 +115,7 @@ impl EpochManager {
             });
         let machine = loaded.map(EpochMachine::from_promise).unwrap_or_default();
         let carrier = meta
-            .kv_get(CARRIER_KEY)
-            .ok()
-            .flatten()
+            .must_kv_get(CARRIER_KEY)
             .and_then(|v| decode_carrier(&v))
             .unwrap_or((None, 0));
         let mgr = Self {
@@ -954,6 +952,30 @@ mod tests {
 
     fn accepted(p: &Payload) -> bool {
         matches!(p, Payload::EpochAck { accepted: true, .. })
+    }
+
+    /// The epoch this node promised to, and its carrier, survive a start whose
+    /// first read of them fails. Fails before: the manager started unbound,
+    /// and could promise another epoch beside it.
+    #[test]
+    fn a_start_does_not_forget_the_open_epoch() {
+        let (m, meta) = manager(1, 1);
+        assert!(accepted(&m.handle_propose(
+            "e".into(),
+            vec![1, 2],
+            vec![],
+            1,
+            1
+        )));
+        m.set_carrier(None, 7);
+        for read in ["open epoch", "kv_get"] {
+            constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 1);
+            let peers = constellation_net::Peers::disabled();
+            let again = EpochManager::new(1, meta.clone(), peers);
+            assert_eq!(constellation_meta::armed_read_faults_for_tests(read), 0);
+            assert!(again.machine.lock().unwrap().current().is_some(), "{read}");
+            assert_eq!(again.carrier().1, 7, "{read}");
+        }
     }
 
     /// Plan 30 §M10: a member acks an epoch of `N − f` under its own

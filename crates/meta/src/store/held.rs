@@ -1825,7 +1825,7 @@ impl Meta {
                     rolled_back_ident(head_epoch, *first, std::slice::from_ref(rec))
                 {
                     debug_assert!(
-                        !self.row_retired(e, j),
+                        !self.row_retired(e, j)?,
                         "the ship plan carries the transaction ({e}, {j}), which a DropHeld retired"
                     );
                 }
@@ -2388,21 +2388,26 @@ impl Meta {
 
     /// ADR-59 part B: whether this node decided a drop as the holder of
     /// stream `gen` that is not applied yet (it holds the stream's release).
+    /// Plans that cannot be read count as pending: the release waits.
     pub fn stream_drop_pending(&self, gen: u64) -> bool {
-        stream_drops_tx(&self.db.read_tx(), self)
-            .map(|drops| drops.iter().any(|(g, _, _)| *g == gen))
-            .unwrap_or(false)
+        super::read_faults::check("stream drops")
+            .and_then(|()| stream_drops_tx(&self.db.read_tx(), self))
+            .map_or(true, |drops| drops.iter().any(|(g, _, _)| *g == gen))
     }
 
     /// ADR-59 part B: whether a drop of `ino` is decided and not yet applied,
     /// and if it is a stream holder's, the stream position of its record.
-    pub fn drop_plan_of(&self, ino: Ino) -> Option<Option<(u64, u64)>> {
+    pub fn drop_plan_of(&self, ino: Ino) -> Result<Option<Option<(u64, u64)>>, MetaError> {
+        Ok(self.drop_plan(ino)?.map(|plan| plan.stream))
+    }
+
+    fn drop_plan(&self, ino: Ino) -> Result<Option<DropPlan>, MetaError> {
+        super::read_faults::check("drop plan")?;
         let r = self.db.read_tx();
-        r.get(&self.local, drop_plan_key(ino))
-            .ok()
-            .flatten()
-            .and_then(|raw| postcard::from_bytes::<DropPlan>(&raw).ok())
-            .map(|plan| plan.stream)
+        match r.get(&self.local, drop_plan_key(ino))? {
+            Some(raw) => Ok(Some(postcard::from_bytes(&raw)?)),
+            None => Ok(None),
+        }
     }
 
     /// ADR-59 part B (D2, D4): a segment of this node's own that carries a
@@ -2603,13 +2608,8 @@ impl Meta {
     }
 
     /// Whether the decided drop of `ino` has its record shipped from this node.
-    pub fn drop_plan_shipped(&self, ino: Ino) -> bool {
-        let r = self.db.read_tx();
-        r.get(&self.local, drop_plan_key(ino))
-            .ok()
-            .flatten()
-            .and_then(|raw| postcard::from_bytes::<DropPlan>(&raw).ok())
-            .is_some_and(|plan| plan.shipped)
+    pub fn drop_plan_shipped(&self, ino: Ino) -> Result<bool, MetaError> {
+        Ok(self.drop_plan(ino)?.is_some_and(|plan| plan.shipped))
     }
 
     /// The `DropHeld` record of `ino` at journal seq `jseq` shipped (the
@@ -4426,7 +4426,7 @@ mod tests {
         meta.apply_segment_rows(1, 1, 0, &[50], &[(gen, 2)], &record, &Default::default())
             .unwrap();
         assert!(
-            meta.drop_plan_shipped(files[1]),
+            meta.drop_plan_shipped(files[1]).unwrap(),
             "the record's row is acknowledged"
         );
         let applied = meta
@@ -4778,7 +4778,7 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        assert!(meta.drop_plan_shipped(files[1]));
+        assert!(meta.drop_plan_shipped(files[1]).unwrap());
         let applied = meta
             .drop_held_apply(files[1], 0, &none, &no_ops, &sessions, false)
             .unwrap();

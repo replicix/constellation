@@ -4357,7 +4357,7 @@ impl Core {
         self.clk = now;
         self.clear_holder_epoch(replica);
         self.ship.last_publish = now.wait;
-        let applied = replica.applied_seq().unwrap_or(0);
+        let applied = replica.applied_seq_known();
         self.ship.next_seq = applied + 1;
         self.ship.head_seq = applied;
         // Plan 43 §11 Q20 (h): the fencing floor is the replica's, not 0 —

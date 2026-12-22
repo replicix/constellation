@@ -2543,6 +2543,45 @@ fn a_completed_gate_is_not_carried_to_a_later_rehold() {
     }
 }
 
+/// The fact of an earlier attempt of the same claim cannot be read: the claim
+/// that landed is not adopted, and the fact stays as it is. Fails before: it
+/// was written again without the tail it named, which no gate then re-ships.
+#[test]
+fn a_claim_whose_prior_gate_fact_cannot_be_read_is_not_adopted() {
+    let _faults = Faults;
+    let mut h = Harness::new(1);
+    h.core.cfg.takeover_promise_check = false;
+    let prior = GateFact {
+        epoch: 2,
+        tail: Some(1),
+    };
+    h.meta.persist_takeover_gate_pending(Some(prior)).unwrap();
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    let (get, _) = only_s3(&out);
+    let acts = h.step(Event::S3 {
+        op: get,
+        result: S3Result::LeaseGet(Ok(Some((lease_of(3, 1, h.now.0 - 1), tag())))),
+    });
+    hold_faults::GATE_READ.with(|f| f.set(true));
+    let seen = drive_job_from(&mut h, acts);
+    hold_faults::GATE_READ.with(|f| f.set(false));
+    assert!(seen.contains("LeaseSwap"), "the CAS never went out: {seen}");
+    assert!(h.core.lease.held.is_none(), "the claim was adopted");
+    assert_eq!(
+        h.meta.takeover_gate_pending().expect("read the fact"),
+        Some(prior)
+    );
+}
+
 /// MUST1: a claim whose "takeover gate pending" write fails is not adopted.
 /// The real claim job (tail read, gap check, CAS) lands the lease, the fact
 /// cannot be written, and the node adopts nothing, ships no marker, claims

@@ -22,7 +22,23 @@ use constellation_mtree::record::{Attrs, Kind};
 use fjall::Readable;
 
 impl Meta {
+    /// Whether the names under `ino` are this node's private scratch ones: a
+    /// marked directory, or one inside the scratch area. `Err`: it cannot be
+    /// said, and the op must not run in either namespace (in the shared one
+    /// it could meet another file of the same name).
+    pub fn in_scratch(&self, ino: Ino) -> Result<bool, MetaError> {
+        super::read_faults::check("scratch area")?;
+        match self.is_scratch_dir(ino) {
+            Ok(true) => Ok(true),
+            // (An inode of the scratch area is not one of the shared
+            // namespace.)
+            Ok(false) | Err(MetaError::NoEnt(_)) => Ok(self.scratch_getattr(ino)?.is_some()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn is_scratch_dir(&self, ino: Ino) -> Result<bool, MetaError> {
+        super::read_faults::check("is_scratch_dir")?;
         Ok(self.get_xattr(ino, crate::store::SCRATCH_XATTR)?.as_deref() == Some(b"1"))
     }
 
@@ -191,6 +207,7 @@ impl Meta {
     }
 
     pub fn scratch_getattr(&self, ino: Ino) -> Result<Option<FileAttr>, MetaError> {
+        super::read_faults::check("scratch_getattr")?;
         let r = self.db.read_tx();
         let Some(rec) = ns::get_inode_record(&r, &self.scratch, ino)? else {
             return Ok(None);

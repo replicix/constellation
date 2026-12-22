@@ -447,6 +447,7 @@ impl Meta {
         hash: &ChunkHash,
         ino: Ino,
     ) -> Result<Option<RemoteChunk>, MetaError> {
+        super::read_faults::check("remote_chunk")?;
         let r = self.db.read_tx();
         let key = remote_key(hash, ino);
         let Some(value) = r.get(&self.local, &key)? else {

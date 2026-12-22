@@ -255,13 +255,28 @@ pub fn remote_chunk_wait() -> std::time::Duration {
 /// (`meta::store::remote`): empty for any other op, and for a close that
 /// uploaded first (`--write-mode through`). A spilled manifest's chunk
 /// list comes from the local cache, where this node's flush put it.
+///
+/// A chunk left out is one the holder takes as uploaded, so a failed read of
+/// the pending rows is not "none": it is read again.
 pub(crate) fn forwarded_pending_chunks(
     meta: &Meta,
     cache: &DiskCache,
     op: &constellation_meta::MutateOp,
 ) -> Vec<replicix_chunkfmt::ChunkHash> {
+    meta.must_read_row("a forward's pending chunks", || {
+        try_forwarded_pending_chunks(meta, cache, op)
+    })
+}
+
+/// [`forwarded_pending_chunks`] for a caller that can refuse, or runs on an
+/// async worker.
+pub(crate) fn try_forwarded_pending_chunks(
+    meta: &Meta,
+    cache: &DiskCache,
+    op: &constellation_meta::MutateOp,
+) -> Result<Vec<replicix_chunkfmt::ChunkHash>, constellation_meta::MetaError> {
     let constellation_meta::MutateOp::SetManifest { ino, manifest, .. } = op else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut named = std::collections::BTreeSet::new();
     let spilled = match constellation_fs_core::Manifest::decode(manifest).map(|m| m.chunks) {
@@ -283,14 +298,17 @@ pub(crate) fn forwarded_pending_chunks(
         // The list may not be readable here (the blob uploaded and
         // evicted): every chunk still pending for the inode counts too.
         // Rare (files past the inline limit) and a local scan.
-        if let Ok(rows) = meta.pending_uploads() {
-            named.extend(rows.into_iter().filter(|(_, i)| i == ino).map(|(h, _)| h));
-        }
+        named.extend(
+            meta.pending_uploads()?
+                .into_iter()
+                .filter(|(_, i)| i == ino)
+                .map(|(h, _)| h),
+        );
     }
-    named
+    Ok(named
         .into_iter()
         .filter(|hash| meta.upload_pending_for_hash(hash).unwrap_or(true))
-        .collect()
+        .collect())
 }
 
 /// `CONSTELLATION_PROBE_MIN_BYTES` (default 256 KiB; `0` lets every
@@ -1166,9 +1184,12 @@ async fn upload_dirty_chunks_pass(
                 // reports it once it is up. Until then it is awaited, not
                 // lost; S3 is checked here only now and then, in case the
                 // report never comes.
-                let remote = inos
-                    .iter()
-                    .any(|ino| meta.remote_chunk(&hash, *ino).ok().flatten().is_some());
+                // (Nor does a failed read say it is lost: the drain ends, the
+                // next one looks again.)
+                let mut remote = false;
+                for ino in &inos {
+                    remote |= meta.remote_chunk(&hash, *ino)?.is_some();
+                }
                 if remote {
                     let reported = upload.take_reported(&hash);
                     let seen = reported.as_ref().and_then(Option::as_ref);
@@ -2595,6 +2616,60 @@ pub(crate) mod pending_upload_tests {
             "a condemned hit is re-uploaded"
         );
         assert!(f.meta.pending_uploads().unwrap().is_empty());
+    }
+
+    /// The pending rows of a forward whose manifest names no chunk here (its
+    /// list is not in the cache) cannot be read: they are read again, or the
+    /// caller gets the error. Fails before: the forward said "all uploaded".
+    #[test]
+    fn a_forward_does_not_call_chunks_uploaded_on_an_unreadable_row() {
+        let f = fixture();
+        let pending = queue(&f, "p", b"pending here");
+        let root = constellation_fs_core::types::ROOT_INO;
+        let op = constellation_meta::MutateOp::SetManifest {
+            ino: f.meta.lookup(root, "p").unwrap().unwrap().ino,
+            base_manifest: None,
+            manifest: b"M".to_vec(),
+            size: 12,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let arm =
+            || constellation_meta::fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
+        arm();
+        assert!(try_forwarded_pending_chunks(&f.meta, &f.cache, &op).is_err());
+        arm();
+        assert_eq!(
+            forwarded_pending_chunks(&f.meta, &f.cache, &op),
+            vec![pending]
+        );
+    }
+
+    /// Whether a chunk missing here is on its way from a forwarder cannot be
+    /// read: the drain fails, and does not record the chunk as lost.
+    #[test]
+    fn a_chunk_is_not_lost_because_its_remote_row_cannot_be_read() {
+        let f = fixture();
+        let root = constellation_fs_core::types::ROOT_INO;
+        let file = f.meta.create(root, "fwd", 0o644, 0, 0).unwrap();
+        let hash = ChunkHash::of(b"uploading on the forwarder");
+        f.meta.enroll_remote_chunks(file.ino, &[hash], 2).unwrap();
+        constellation_meta::fail_reads_on_this_thread_for_tests("remote_chunk", 0, 1);
+        let drained = rt().block_on(upload_dirty_chunks_report(
+            &f.cache,
+            &f.meta,
+            &f.store,
+            CompressionSetting::RAW,
+            &UploadRuntime::for_test(true),
+            None,
+            None,
+        ));
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("remote_chunk"),
+            0
+        );
+        assert!(drained.is_err());
+        assert!(f.meta.unrecoverable_chunks().unwrap().is_empty());
     }
 
     /// The sequencer's side of a non-owner's `back` close: a chunk the

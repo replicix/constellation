@@ -197,7 +197,8 @@ impl Core {
         let mut expired = 0;
         let mut kept = BTreeMap::new();
         for (rid, e) in std::mem::take(&mut self.owed_settles) {
-            if tenure != Some(e.epoch) || self.rid_has_outcome(rid, replica) {
+            // (Unreadable: the hold stays, for its span at most.)
+            if tenure != Some(e.epoch) || self.rid_has_outcome(rid, replica).unwrap_or(false) {
                 continue;
             }
             if e.until <= now.wait {
@@ -275,9 +276,47 @@ impl Core {
 
     /// Whether `rid` has an outcome here: executed or refused already, by
     /// any path (this tenure's `recent`, the journal or the log).
-    pub(crate) fn rid_has_outcome(&self, rid: Rid, replica: &dyn Replica) -> bool {
-        replica.recent_outcome(rid).is_some()
-            || replica.completed_outcome(rid).ok().flatten().is_some()
+    /// `Err`: unreadable; the op is refused (`Busy`), neither run nor deduped
+    /// on a guess.
+    pub(crate) fn rid_has_outcome(
+        &self,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> Result<bool, constellation_meta::MetaError> {
+        Ok(replica.recent_outcome(rid).is_some() || replica.completed_outcome(rid)?.is_some())
+    }
+
+    /// The answer to a peer's op whose rid's outcome cannot be read: `Busy`,
+    /// the op not run. The requester sends it again.
+    fn answer_outcome_unreadable(
+        &mut self,
+        from: NodeId,
+        req: OpId,
+        rid: Rid,
+        out: &mut Vec<Action>,
+    ) {
+        tracing::warn!(
+            node = self.cfg.node_id,
+            ?rid,
+            "the rid's outcome could not be read: the forwarded op is not run"
+        );
+        if req != OpId(0) {
+            out.push(Action::Send {
+                to: from,
+                msg: PeerMsg::MutateReply {
+                    req,
+                    outcome: MutateOutcome::Busy,
+                    base: None,
+                    position: Position::ZERO,
+                    gen: 0,
+                    own_chunks: OwnChunks::None,
+                    own_rows: None,
+                    committed: false,
+                    non_stealable: false,
+                    stamp: None,
+                },
+            });
+        }
     }
 
     /// ADR-87 (2.3.2): whether this node, the owner of a continuation epoch of
@@ -674,34 +713,39 @@ impl Core {
             && !settle
             && self.lease.ship_epoch(now, &self.cfg).is_some()
             && replica.deps_lost(&deps)
-            && replica.recent_outcome(rid).is_none()
-            && replica.completed_outcome(rid).ok().flatten().is_none()
         {
-            self.stats.deps_lost_refused += 1;
-            tracing::debug!(
-                node = self.cfg.node_id,
-                ?rid,
-                ?deps,
-                "an execution whose deps were lost with their generation is refused"
-            );
-            if req != OpId(0) {
-                out.push(Action::Send {
-                    to: from,
-                    msg: PeerMsg::MutateReply {
-                        req,
-                        outcome: MutateOutcome::held(self.cfg.delegation_stream_tick_ms.max(10)),
-                        base: None,
-                        position: Position::ZERO,
-                        gen: 0,
-                        own_chunks: OwnChunks::None,
-                        own_rows: None,
-                        committed: false,
-                        non_stealable: false,
-                        stamp: None,
-                    },
-                });
+            let Ok(done) = self.rid_has_outcome(rid, replica) else {
+                return self.answer_outcome_unreadable(from, req, rid, out);
+            };
+            if !done {
+                self.stats.deps_lost_refused += 1;
+                tracing::debug!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    ?deps,
+                    "an execution whose deps were lost with their generation is refused"
+                );
+                if req != OpId(0) {
+                    out.push(Action::Send {
+                        to: from,
+                        msg: PeerMsg::MutateReply {
+                            req,
+                            outcome: MutateOutcome::held(
+                                self.cfg.delegation_stream_tick_ms.max(10),
+                            ),
+                            base: None,
+                            position: Position::ZERO,
+                            gen: 0,
+                            own_chunks: OwnChunks::None,
+                            own_rows: None,
+                            committed: false,
+                            non_stealable: false,
+                            stamp: None,
+                        },
+                    });
+                }
+                return;
             }
-            return;
         }
         // Plan 46 M0.3 (S1): a settle on a key this node's takeover gate owns
         // is answered by the gate (below), not held for a grant that never
@@ -1057,8 +1101,15 @@ impl Core {
                     // A refusal is answered from, whatever the grant's kind:
                     // the delegate may not have applied the root's refusal
                     // row yet, and would run the op.
-                    answered_from_outcome = redirects
-                        && self.rid_has_outcome(rid, replica)
+                    let done = if redirects {
+                        self.rid_has_outcome(rid, replica)
+                    } else {
+                        Ok(false)
+                    };
+                    let Ok(done) = done else {
+                        return self.answer_outcome_unreadable(from, req, rid, out);
+                    };
+                    answered_from_outcome = done
                         && (non_stealable || from == d.node || self.rid_refused_here(rid, replica));
                     if answered_from_outcome {
                         self.stats.redirect_answered_from_outcome += 1;
@@ -1127,7 +1178,9 @@ impl Core {
                 // anew for the designation (seed 136 of `delegated-designated`:
                 // answered `EXDEV` at once while the drain's journaled copy of
                 // the same refusal was unshipped).
-                let has_outcome = self.rid_has_outcome(rid, replica);
+                let Ok(has_outcome) = self.rid_has_outcome(rid, replica) else {
+                    return self.answer_outcome_unreadable(from, req, rid, out);
+                };
                 let plan = if answered_from_outcome || cut_settle {
                     // (Nothing runs: no recall for the delegation the
                     // requester's table lacked, nor for a settle at a cut.)
@@ -1355,12 +1408,12 @@ impl Core {
             // op parks as a delegation recall's does (`ExecuteReply`): the
             // requester is answered `Held` and re-attaches; a lost lease
             // answers it `Busy`, the op never run.
-            let touched = if !settle
-                && self.cfg.recall_before_ack
-                && replica.recent_outcome(rid).is_none()
-                && replica.completed_outcome(rid).ok().flatten().is_none()
-            {
-                replica.recall_inos_of_op(&op)
+            let touched = if !settle && self.cfg.recall_before_ack {
+                match self.rid_has_outcome(rid, replica) {
+                    Ok(false) => replica.recall_inos_of_op(&op),
+                    Ok(true) => Vec::new(),
+                    Err(_) => return self.answer_outcome_unreadable(from, req, rid, out),
+                }
             } else {
                 Vec::new()
             };
@@ -1595,7 +1648,7 @@ impl Core {
                 self.keep_parked_blockers(now, rid, b);
             }
             if durable.is_some() {
-                self.keep_parked_completed(rid, replica);
+                self.keep_parked_completed(now, rid, replica, out);
             }
             if durable.is_some() && upload && req != OpId(0) {
                 self.held_for_upload(rid, own_chunks, out);
@@ -1925,7 +1978,20 @@ impl Core {
             self.stats.forward_dedup_hits += 1;
             return (MutateOutcome::Accepted { epoch, records }, None);
         }
-        match replica.completed_outcome(rid).ok().flatten() {
+        let completed = match replica.completed_outcome(rid) {
+            Ok(completed) => completed,
+            Err(error) => {
+                // Run on a guess, an op already done would run twice.
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    %error,
+                    "the rid's outcome could not be read: not run, answered busy"
+                );
+                return (MutateOutcome::Busy, None);
+            }
+        };
+        match completed {
             Some(constellation_meta::CompletedOutcome::Executed { .. }) => {
                 self.stats.forward_dedup_hits += 1;
                 return (
@@ -2488,12 +2554,12 @@ pub(crate) enum GateSettle {
 
 /// Whether `rid` took effect on this replica (a recorded outcome, or an
 /// executed completion in the log or the journal): never settled
-/// `Abandoned`.
+/// `Abandoned`. An unreadable outcome counts as one: the settle is held.
 pub(crate) fn took_effect_here(replica: &dyn Replica, rid: Rid) -> bool {
     replica.recent_outcome(rid).is_some()
         || matches!(
-            replica.completed_outcome(rid).ok().flatten(),
-            Some(constellation_meta::CompletedOutcome::Executed { .. })
+            replica.completed_outcome(rid),
+            Err(_) | Ok(Some(constellation_meta::CompletedOutcome::Executed { .. }))
         )
 }
 
@@ -2653,8 +2719,10 @@ impl Core {
                     // rid, re-shipped) is answered from it, not sent to a
                     // holder that may not have applied it and would refuse
                     // the settle `ABANDONED` beside it (the 1206 signature).
-                    if self.rid_has_outcome(rid, replica) {
-                        return Some(GateSettle::Answer(g.epoch));
+                    match self.rid_has_outcome(rid, replica) {
+                        Ok(true) => return Some(GateSettle::Answer(g.epoch)),
+                        Ok(false) => {}
+                        Err(_) => return Some(GateSettle::Held),
                     }
                     // Only a delegate this tenure has granted owns the
                     // generation again: one that lapsed while the gate was

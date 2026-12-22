@@ -233,6 +233,7 @@ impl Meta {
     /// kept a candidate backup at its first hole forever). A row outside
     /// any `journal_tx` head is a transaction of its own.
     pub fn journal_txs_from(&self, from: u64, max_rows: usize) -> Result<Vec<BackupTx>, MetaError> {
+        super::read_faults::check("journal_txs_from")?;
         let r = self.db.read_tx();
         let mut out: Vec<BackupTx> = Vec::new();
         let mut rows = 0usize;

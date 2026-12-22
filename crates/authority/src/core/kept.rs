@@ -930,7 +930,23 @@ impl Core {
                         } else {
                             let ident = constellation_meta::tail_identity(&tx.records)
                                 .unwrap_or((*e, tx.first));
-                            if replica.row_retired(ident.0, ident.1) {
+                            let retired = match replica.row_retired(ident.0, ident.1) {
+                                Ok(retired) => retired,
+                                Err(error) => {
+                                    self.stats.kept_install_unreadable += 1;
+                                    tracing::error!(
+                                        node = me,
+                                        epoch = e,
+                                        first = tx.first,
+                                        %error,
+                                        "whether a kept row was rolled back could not be read: \
+                                         the attempt ends"
+                                    );
+                                    self.end_tail_fetch_attempt(now, replica, out);
+                                    return false;
+                                }
+                            };
+                            if retired {
                                 std::borrow::Cow::Owned(BackupTx {
                                     first: tx.first,
                                     last: tx.last,
@@ -1016,7 +1032,7 @@ impl Core {
                             constellation_meta::tail_identity(&t.records).unwrap_or((*e, t.first));
                         debug_assert!(
                             replica.row_in_log(*e, t.last)
-                                || replica.row_retired(ident.0, ident.1)
+                                || replica.row_retired(ident.0, ident.1).unwrap_or(true)
                                 || t.last <= carried_through(*e),
                             "a hole {hf}..={} of epoch {e} covers the live copy {}..={}",
                             h.last,

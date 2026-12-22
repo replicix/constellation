@@ -7235,6 +7235,20 @@ is removed and rebuilt from the log, which loses what the node had not shipped.
 A key that names no parent still ends the walk at the root: in one snapshot that
 inode is unlinked, and no subtree covers it.
 
+**Other reads a decision rests on** (2026-12-22): the same rule for every read
+of the store whose default runs an op twice, lets an answer leave before its
+row is held, inverts two ops, drops data, or forgets a promise. A caller that
+can refuse gets the error: a forward is answered `Busy`, a parked answer stays
+parked, a backup's batch is not sent, a segment is not applied, a claim ends, a
+namespace op returns its errno. A predicate answers with the side that blocks:
+an unreadable replay queue holds the op and the lock's release, an unreadable
+drop plan is not a cancelled one. Only the core's steps that cannot refuse (the
+cursor and the fencing floor of a start, what the node promised, lost or owes,
+a stream's own rows) read again, as above, and a lasting failure is a store
+fault. A spilled payload whose body is
+missing is an error, not an empty one. Tests:
+`fail_reads_on_this_thread_for_tests` fails one named read.
+
 ## ADR-66: A write-through close retries like an fsync
 
 **Status**: decided on 2026-11-20 by the maintainer, after the `stress-ng-fs-faults`

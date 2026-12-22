@@ -136,7 +136,7 @@ async fn replay_from(meta: &Meta, log: &LogStore, part: &str, start: u64) -> Res
     let part_log = log.with_partition(part);
     let mut applied = start;
     let mut replayed = 0usize;
-    let mut pos = meta.applied_pos();
+    let mut pos = meta.applied_pos()?;
     let mut max_epoch = pos.map_or(0, |pos| pos.epoch);
     let seqs = part_log.list_segments_from(start + 1).await?;
     // A first segment past `start + 1` means retention already pruned the
@@ -764,7 +764,7 @@ mod tests {
         assert!(fresh.lookup(root, "after").unwrap().is_some());
         assert_eq!(fresh.applied_seq().unwrap(), 3);
         assert_eq!(
-            fresh.applied_pos(),
+            fresh.applied_pos().unwrap(),
             Some(constellation_meta::JournalPos { epoch: 3, jseq: 8 })
         );
     }

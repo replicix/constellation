@@ -703,7 +703,7 @@ impl Meta {
         crate::store::member::adopt_log_tail_facts_tx(&mut tx, self, &side_snap, side)?;
         // ... and the member copies already here are judged by it.
         crate::store::member::drop_settled_rows_tx(&mut tx, self)?;
-        let side_pos = crate::store::applied_pos_at(&side_snap, &side.local);
+        let side_pos = crate::store::applied_pos_at(&side_snap, &side.local)?;
         crate::store::spec::reset_for_rebuilt_ns_tx(&mut tx, self, side_pos)?;
         // The reset moved this node's acknowledged rows the rebuilt log lacks
         // to member copies and held reads of their keys (ADR-57); a row the

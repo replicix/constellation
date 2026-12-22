@@ -2354,7 +2354,9 @@ impl Core {
             // (Not `row_in_log`: for a closed epoch that is a coverage test,
             // true for a record that never shipped once a successor sealed
             // the tenure past its seq.)
-            return self.archive_covers(jseq, shipped) || replica.drop_plan_shipped(*ino);
+            // (A plan that cannot be read has not shipped: it waits.)
+            return self.archive_covers(jseq, shipped)
+                || matches!(replica.drop_plan_shipped(*ino), Ok(true));
         }
         // (An answer to this node's own client is committed by the remote
         // rule too when its row says so, not only when the outcome it is told
@@ -2598,22 +2600,24 @@ impl Core {
         // weaker) and a delegate-group row (named for the root's rule, its
         // version a delegation's generation, not a configuration's).
         if self.hold_group()
-            && replica.journal_class_of_rid(rid).is_some_and(|(_, class)| {
-                class.is_singleton()
-                    || class.is_archive()
-                    || class.is_hold()
-                    || matches!(
-                        class,
-                        constellation_meta::RowCommit::Group {
-                            on: GroupOn::Root,
-                            ..
-                        }
-                    )
-            })
+            && replica
+                .try_journal_class_of_rid(rid)?
+                .is_some_and(|(_, class)| {
+                    class.is_singleton()
+                        || class.is_archive()
+                        || class.is_hold()
+                        || matches!(
+                            class,
+                            constellation_meta::RowCommit::Group {
+                                on: GroupOn::Root,
+                                ..
+                            }
+                        )
+                })
         {
             return self.hold_answer_class(replica, rid);
         }
-        Ok(match replica.journal_class_of_rid(rid) {
+        Ok(match replica.try_journal_class_of_rid(rid)? {
             // Plan 46 M1.1 step 5: a row keeps the rule it was journaled
             // under. A gated row whose group is gone is not re-tagged
             // `Lone`: the configuration that replaced it commits under old
@@ -2781,7 +2785,7 @@ impl Core {
         // no member: no `FINAL` re-tag, and a row of the hold, `Final` or
         // `Hold`, is labelled as the answer that waits for the archive.
         if self.epoch_one_waits(true) {
-            return Ok(match replica.journal_class_of_rid(rid) {
+            return Ok(match replica.try_journal_class_of_rid(rid)? {
                 Some((first, class)) if class.is_final() || class.is_hold() => {
                     self.ended_hold_label(first, class, true)
                 }
@@ -2790,7 +2794,7 @@ impl Core {
             });
         }
         if self.lease.epoch_held() {
-            if let Some((first, class)) = replica.journal_class_of_rid(rid) {
+            if let Some((first, class)) = replica.try_journal_class_of_rid(rid)? {
                 if !class.is_final() {
                     replica
                         .reclass_journal_tx(first, constellation_meta::RowCommit::FINAL)
@@ -2801,7 +2805,7 @@ impl Core {
             }
             return Ok(constellation_meta::RowCommit::Final);
         }
-        Ok(match replica.journal_class_of_rid(rid) {
+        Ok(match replica.try_journal_class_of_rid(rid)? {
             Some((first, class)) if class.is_singleton() => {
                 if rid.node != self.cfg.node_id {
                     replica
@@ -2866,7 +2870,7 @@ impl Core {
     ) -> Result<constellation_meta::RowCommit, constellation_meta::MetaError> {
         debug_assert!(self.hold_group(), "the hold's class outside a hold group");
         let want: constellation_meta::RowCommit = self.root_rule(Asker::Own).into();
-        if let Some((first, class)) = replica.journal_class_of_rid(rid) {
+        if let Some((first, class)) = replica.try_journal_class_of_rid(rid)? {
             if class != want {
                 replica.reclass_journal_tx(first, want).inspect_err(|error| {
                     tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered in a hold: EIO");
@@ -2929,8 +2933,8 @@ impl Core {
         rid: Rid,
     ) -> Result<AnswerSource, constellation_meta::MetaError> {
         let settled = matches!(
-            replica.completed_outcome(rid),
-            Ok(Some(constellation_meta::CompletedOutcome::Refused { code }))
+            replica.completed_outcome(rid)?,
+            Some(constellation_meta::CompletedOutcome::Refused { code })
                 if code == super::client::ABANDONED_CODE
                     || code == constellation_meta::DROPPED_CODE
         );
@@ -3068,7 +3072,22 @@ impl Core {
         if pos == 0 || self.archive_covers(pos, shipped) {
             return None;
         }
-        let row = replica.outcome_row(rid).filter(|r| r.gen == 0)?;
+        let row = match replica.try_outcome_row(rid) {
+            Ok(row) => row.filter(|r| r.gen == 0)?,
+            Err(error) => {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    ?rid,
+                    %error,
+                    "the emission gate could not read the rid's row: held"
+                );
+                return Some(RootRowHold {
+                    seq: pos,
+                    tenure,
+                    unreadable: true,
+                });
+            }
+        };
         if self.archive_covers(row.jseq, shipped) {
             return None;
         }
@@ -3103,11 +3122,12 @@ impl Core {
     /// as it was (`a_folded_truncate_refused_elsewhere_leaves_without_a_copy`).
     /// A refusal journaled under a group keeps that group's rule
     /// (`park_durable`), which the class alone decides.
+    /// (An unreadable outcome is judged by the stronger rule.)
     pub(crate) fn row_answers_remote(&self, rid: Rid, replica: &dyn Replica) -> bool {
         rid.node == self.cfg.node_id
             && matches!(
                 replica.completed_outcome(rid),
-                Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }))
+                Err(_) | Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }))
             )
             && replica
                 .journal_class_of_rid(rid)
@@ -3361,7 +3381,7 @@ impl Core {
                         class,
                         out,
                     );
-                    self.keep_parked_completed(rid, replica);
+                    self.keep_parked_completed(now, rid, replica, out);
                     if self.lease.lost {
                         // Deposed already: nothing else would release or
                         // abort it; the requester retries by rid.
@@ -3394,7 +3414,7 @@ impl Core {
                         class,
                         out,
                     );
-                    self.keep_parked_completed(rid, replica);
+                    self.keep_parked_completed(now, rid, replica, out);
                     return;
                 }
                 self.stats.ack_classes[ack_counter(class)] += 1;
@@ -4995,7 +5015,21 @@ impl Core {
             // needs them.
             let start = p.sent_through.max(p.acked).max(through) + 1;
             let mut txs = if start <= tip {
-                replica.journal_txs_from(start, self.cfg.backup_batch_rows)
+                match replica.try_journal_txs_from(start, self.cfg.backup_batch_rows) {
+                    Ok(txs) => txs,
+                    // Not "no row left": the hole below would tell the backup
+                    // that it holds them. The next tick reads again.
+                    Err(error) => {
+                        tracing::warn!(
+                            node = self.cfg.node_id,
+                            to = n,
+                            start,
+                            %error,
+                            "the journal could not be read for a backup's batch: not sent"
+                        );
+                        continue;
+                    }
+                }
             } else {
                 Vec::new()
             };
@@ -5843,7 +5877,8 @@ impl Core {
         }
         let rows = self.cfg.backup_batch_rows.max(1);
         let txs: Vec<BackupTx> = replica
-            .journal_txs_from(cursor + 1, rows)
+            .try_journal_txs_from(cursor + 1, rows)
+            .unwrap_or_default()
             .into_iter()
             .filter(|t| t.last <= through)
             .collect();
@@ -5951,7 +5986,8 @@ impl Core {
         }
         let window = |from: u64| -> Vec<BackupTx> {
             replica
-                .journal_txs_from(from, self.cfg.backup_batch_rows)
+                .try_journal_txs_from(from, self.cfg.backup_batch_rows)
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|t| t.last <= to)
                 .collect()
@@ -6201,7 +6237,8 @@ impl Core {
         let tip = replica.journal_tip();
         let acked = self.ack.hold_acked.get(&n).copied().unwrap_or(0).min(tip);
         let txs: Vec<BackupTx> = replica
-            .journal_txs_from(acked + 1, self.cfg.backup_batch_rows)
+            .try_journal_txs_from(acked + 1, self.cfg.backup_batch_rows)
+            .unwrap_or_default()
             .into_iter()
             .filter(|t| t.last <= tip)
             .collect();
@@ -7495,7 +7532,9 @@ impl Core {
         // own copy, `apply_backup_tail`. Kept, it outlived every segment that
         // carried it: delegated-holder-cut seed 170. A subscriber's committed
         // stream entry of it retires by its rid then.)
-        let shipped = replica.applied_jseq_of(role.epoch);
+        let Ok(shipped) = replica.applied_jseq_of(role.epoch) else {
+            return false;
+        };
         let Some(tail) = replica.backup_tail(role.epoch) else {
             return false;
         };
@@ -8050,11 +8089,11 @@ impl Core {
         // after what the store holds of this epoch; the batch must still
         // follow it (anything else is parked as before).
         if self.epoch.open && self.bk.ahead_next.is_none_or(|(e, _)| e != epoch) {
-            let lo = replica
-                .streamed_tip(epoch)
-                .ok()
-                .flatten()
-                .map_or(1, |t| t + 1);
+            let Ok(held) = replica.streamed_tip(epoch) else {
+                self.stats.streamed_dropped += txs.len() as u64;
+                return;
+            };
+            let lo = held.map_or(1, |t| t + 1);
             // The rows before the batch's first are in the log (a segment
             // carries a prefix of an epoch's journal): the batch continues it.
             let next = match txs.first() {
@@ -8100,7 +8139,13 @@ impl Core {
             // those rows unshipped and re-streams them to a (re)subscriber
             // (flex-backup seed 1230: node 1 re-applied the epoch journal
             // it held on top of itself). The replica is the truth.
-            let held_tip = replica.streamed_tip(epoch).ok().flatten();
+            // (Unreadable: dropped like a batch past a gap; the stream or the
+            // segment brings it again.)
+            let Ok(held_tip) = replica.streamed_tip(epoch) else {
+                self.stats.streamed_dropped += 1;
+                self.bk.ahead_next = None;
+                continue;
+            };
             if held_tip.is_some_and(|tip| tx.first <= tip) {
                 self.stats.streamed_held_already += 1;
                 held_through = held_through.max(Some(tx.last.min(held_tip.unwrap_or(0))));
