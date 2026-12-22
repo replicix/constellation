@@ -114947,10 +114947,71 @@ mod root_own_sticky {
             }
             assert_eq!(value_at(&h, dirs[0]), None, "{in_doubt}: it ran");
             let answers = replies(&all);
-            assert_eq!(answers.len(), 1, "{in_doubt}: {answers:?}");
-            let said_in_doubt = matches!(answers[0].1, ClientReply::InDoubt);
-            assert_eq!((answers[0].0, said_in_doubt), (rid, in_doubt));
-            assert!(!accepted(&all, rid));
+            assert!(
+                matches!(answers[..], [(r, ClientReply::InDoubt)] if r == rid),
+                "{in_doubt}: {answers:?}"
+            );
+        }
+    }
+
+    /// Refused so, a rid is never said to have run nowhere: an earlier attempt of
+    /// it may have run (its mark was evicted, or an earlier process sent it), or
+    /// waits here for a rotation. The grant of a tagged op is rotated, as for any
+    /// op that ends in doubt.
+    #[test]
+    fn an_op_refused_for_its_unread_position_is_in_doubt_and_rotates_its_grant() {
+        use constellation_meta::locks::{LockMode, LockTag, LockToken};
+        for case in ["evicted", "earlier", "deferred", "new"] {
+            let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+            lone_mkdir(&h, "cause");
+            tenure_ends(&mut h);
+            let (now, far) = (h.clk(), h.now.plus(10_000_000));
+            let ino = dirs[0];
+            let grant = (h.meta.locks()).grant(1, 1, ino, LockMode::Exclusive, w(far), 0);
+            let held = crate::core::tests::lockspan::held_of(&h, grant);
+            h.meta.locks().install_held(ino, held);
+            let tag = LockTag(vec![LockToken::window(grant, 10_000_000)]);
+            let mut rid = h.rid(1);
+            let submit = |h: &mut Harness, rid| {
+                let tag = tag.clone();
+                h.step(Event::Submit {
+                    policy: Policy::Client,
+                    rid,
+                    op: value_of(ino, "marker"),
+                    tag,
+                })
+            };
+            match case {
+                "evicted" => {
+                    for seq in 0..=super::client::MAX_IN_DOUBT_RIDS as u64 {
+                        h.core.note_in_doubt(h.rid(1 + seq));
+                    }
+                    assert!(!h.core.in_doubt_rids.contains(&rid), "premise");
+                }
+                "earlier" => rid.incarnation -= 1,
+                "deferred" => {
+                    h.meta.locks().rotate_doubted(&tag, h.rid(60), &[ino], now);
+                    submit(&mut h, rid);
+                    assert_eq!(h.core.lk.rotation_deferred.len(), 1, "premise");
+                }
+                _ => {}
+            }
+            constellation_meta::fail_reads_on_this_thread_for_tests("past tenure position", 0, 1);
+            let out = submit(&mut h, rid);
+            assert_eq!(
+                constellation_meta::armed_read_faults_for_tests("past tenure position"),
+                0,
+                "premise: the read failed"
+            );
+            let answers = replies(&out);
+            assert!(
+                matches!(answers[..], [(r, ClientReply::InDoubt)] if r == rid),
+                "{case}: {answers:?}"
+            );
+            assert!(h.meta.locks().rotation_wanted(grant), "{case}");
+            let deferred = case == "deferred";
+            assert_eq!(h.meta.locks().has_op(rid), deferred, "{case}");
+            assert_eq!(h.core.lk.rotation_deferred.len(), usize::from(deferred));
         }
     }
 

@@ -1058,17 +1058,20 @@ impl Core {
             // (The op's record is here, or its replay's, with its own position.)
             Err(_) if self.clients.contains_key(&rid) => None,
             // What the op rests on is not known, and it must not run as one that
-            // rests on nothing: `EIO`, and nothing of this attempt runs.
+            // rests on nothing: `EIO`, and nothing of this attempt runs. In doubt,
+            // as an earlier attempt may have run or may still run.
             Err(error) => {
                 tracing::warn!(node = self.cfg.node_id, ?rid, %error, "an op is refused: what it rests on cannot be read");
-                let reply = if self.in_doubt_rids.contains(&rid) {
-                    ClientReply::InDoubt
-                } else {
-                    ClientReply::Outcome(MutateOutcome::Abandoned)
-                };
+                if Self::holds_lock_op(Origin::Client, rid, self.cfg.node_id, &tag) {
+                    // (As in `finish_in_doubt`.)
+                    self.lock_rotate_doubted(now, rid, &tag, &op, replica, out);
+                    if !self.lk.rotation_deferred.iter().any(|d| d.rid == rid) {
+                        self.end_tagged_hold(now, rid, false, replica);
+                    }
+                }
                 out.push(Action::Reply {
                     rid,
-                    reply,
+                    reply: ClientReply::InDoubt,
                     source: AnswerSource::None,
                 });
                 return;
