@@ -806,15 +806,16 @@ impl SnapshotManager {
 
     /// Every chunk a snapshot keeps alive, as hex keys.
     pub async fn refs(&self, id: &str) -> Result<Vec<String>> {
-        let record = self
-            .records
-            .get(id)
-            .await?
+        // From the row: an object under `snaps/` may be a deleted
+        // snapshot's.
+        let row = self
+            .meta
+            .snapshot_by_id(id)?
             .with_context(|| format!("snapshot {id} does not exist"))?;
         let refs = snapshot_chunk_refs(
             &self.chunks,
             self.tree()?,
-            &SnapshotRoot::of_record(&record)?,
+            &SnapshotRoot::parse(&row.root_hash)?,
         )
         .await?;
         let mut hex: Vec<String> = refs.into_iter().map(|hash| hash.to_hex()).collect();

@@ -348,29 +348,49 @@ async fn run_inner(
     // A publisher defers for as long as a blob it names is listed, and a
     // round that stopped between condemning and clearing leaves the list
     // behind. Rounds that condemn no blob must still clear it.
-    if !blobs_on
-        && !constellation_store_s3::read_condemned_blobs(&store)
-            .await?
-            .is_empty()
-    {
-        lease
-            .renew()
-            .await
-            .context("metadata GC stopped before clearing a left-over condemned-blob list")?;
-        constellation_store_s3::publish_condemned_blobs(&store, &HashSet::new(), now as u64, now)
-            .await?;
+    // An unreadable or contended list is left for the next round: nothing
+    // here is worth losing this one.
+    if !blobs_on {
+        match constellation_store_s3::read_condemned_blobs(&store).await {
+            Ok(list) if list.is_empty() => {}
+            Ok(_) => {
+                lease.renew().await.context(
+                    "metadata GC stopped before clearing a left-over condemned-blob list",
+                )?;
+                if let Err(error) = constellation_store_s3::publish_condemned_blobs(
+                    &store,
+                    &HashSet::new(),
+                    now as u64,
+                    now,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "left-over condemned-blob list not cleared");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "unreadable condemned-blob list"),
+        }
     }
-    if !packs_on
-        && !constellation_store_s3::read_condemned_packs(&store)
-            .await?
-            .is_empty()
-    {
-        lease
-            .renew()
-            .await
-            .context("metadata GC stopped before clearing a left-over condemned-pack list")?;
-        constellation_store_s3::publish_condemned_packs(&store, &HashSet::new(), now as u64, now)
-            .await?;
+    if !packs_on {
+        match constellation_store_s3::read_condemned_packs(&store).await {
+            Ok(list) if list.is_empty() => {}
+            Ok(_) => {
+                lease.renew().await.context(
+                    "metadata GC stopped before clearing a left-over condemned-pack list",
+                )?;
+                if let Err(error) = constellation_store_s3::publish_condemned_packs(
+                    &store,
+                    &HashSet::new(),
+                    now as u64,
+                    now,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "left-over condemned-pack list not cleared");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "unreadable condemned-pack list"),
+        }
     }
     if condemned.is_empty() && eligible_blobs.is_empty() {
         save_blob_candidates(&store, &blob_candidates).await?;
@@ -704,7 +724,7 @@ async fn mark_roots(
         }
     }
     for record in constellation_store_s3::SnapshotStore::new(store.clone())
-        .list()
+        .list_all_objects()
         .await?
     {
         roots.push(crate::snapshot::SnapshotRoot::of_record(&record)?.root);

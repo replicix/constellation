@@ -43,6 +43,10 @@ use std::time::Duration;
 pub struct Request {
     pub method: String,
     pub target: String,
+    /// Sent with `If-None-Match`: a `PUT` that only creates.
+    pub create_only: bool,
+    /// The keys a bulk delete (`POST ?delete`) names.
+    pub deleted_keys: Vec<String>,
 }
 
 impl Request {
@@ -510,6 +514,8 @@ fn would_block(e: &std::io::Error) -> bool {
 struct RequestParser {
     buf: Vec<u8>,
     state: ParseState,
+    /// A bulk delete, held until its body has named its keys.
+    bulk: Option<(Request, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -550,10 +556,12 @@ impl RequestParser {
                     {
                         return None;
                     }
-                    found.push(Request {
+                    let mut request = Request {
                         method: method.to_string(),
                         target: target.to_string(),
-                    });
+                        create_only: false,
+                        deleted_keys: Vec::new(),
+                    };
                     let mut length = 0usize;
                     let mut chunked = false;
                     for line in lines {
@@ -561,13 +569,27 @@ impl RequestParser {
                             continue;
                         };
                         let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
-                        if name == "content-length" {
+                        if name == "if-none-match" {
+                            request.create_only = true;
+                        } else if name == "content-length" {
                             length = value.parse().ok()?;
                         } else if name == "transfer-encoding"
                             && value.to_ascii_lowercase().contains("chunked")
                         {
                             chunked = true;
                         }
+                    }
+                    let bulk = request.method == "POST"
+                        && request
+                            .query()
+                            .split('&')
+                            .any(|p| p == "delete" || p == "delete=");
+                    if bulk && !chunked && length > 0 {
+                        self.bulk = Some((request, Vec::new()));
+                    } else {
+                        // A bulk delete whose body is not read names no
+                        // keys, which a check must not take for none.
+                        found.push(request);
                     }
                     self.state = if chunked {
                         ParseState::ChunkHead
@@ -579,7 +601,22 @@ impl RequestParser {
                 }
                 ParseState::Body(remaining) => {
                     let take = remaining.min(self.buf.len());
-                    self.buf.drain(..take);
+                    let body = self.buf.drain(..take);
+                    match &mut self.bulk {
+                        Some((_, kept)) => kept.extend(body),
+                        None => drop(body),
+                    }
+                    if take == remaining {
+                        if let Some((mut request, kept)) = self.bulk.take() {
+                            request.deleted_keys = String::from_utf8_lossy(&kept)
+                                .split("<Key>")
+                                .skip(1)
+                                .filter_map(|rest| rest.split_once("</Key>"))
+                                .map(|(key, _)| key.to_string())
+                                .collect();
+                            found.push(request);
+                        }
+                    }
                     self.state = match remaining - take {
                         0 => ParseState::Head,
                         left => ParseState::Body(left),

@@ -1129,11 +1129,21 @@ fn apply_one(
             creator,
             refer_bytes,
         } => {
+            let key = keys::subsystem(keys::Subsystem::Snapshot, id.as_bytes());
+            // A name is taken until its delete: a create of another
+            // creation never replaces the row (ADR-95).
+            if let Some(value) = tx.get(&meta.ns, &key)? {
+                let row = crate::store::parse_snapshot_record(id, &value)?;
+                if row.created_unix_ms != *created_unix_ms {
+                    tracing::warn!(%id, %path, %name, "a snapshot name is already taken; second create refused");
+                    return Ok(Applied::Skipped("snapshot name already taken"));
+                }
+            }
             ns::ns_insert(
                 tx,
                 &meta.ns,
                 dirty,
-                keys::subsystem(keys::Subsystem::Snapshot, id.as_bytes()),
+                key,
                 crate::store::snapshot_record(&crate::SnapshotRow {
                     id: id.clone(),
                     path: path.clone(),
@@ -2127,6 +2137,39 @@ mod tests {
     use crate::store::Meta;
     use crate::MetaStore;
     use constellation_fs_core::types::ROOT_INO;
+
+    /// ADR-95: a name is taken until its delete. A create of another
+    /// creation of it does not replace the row.
+    #[test]
+    fn a_second_create_of_a_taken_snapshot_name_is_refused() {
+        let create = |created_unix_ms: i64, root: &str| LogRecord::SnapCreate2 {
+            id: "id".into(),
+            path: "/d".into(),
+            name: "s".into(),
+            root_hash: root.into(),
+            created_unix_ms,
+            origin: 0,
+            policy_ino: 0,
+            creator: 0,
+            refer_bytes: None,
+        };
+        let meta = Meta::open_in_memory().unwrap();
+        let root = |meta: &Meta| meta.snapshot_by_id("id").unwrap().unwrap().root_hash;
+        meta.apply_records(&[create(1, "first"), create(2, "second")])
+            .unwrap();
+        assert_eq!(root(&meta), "first");
+        meta.apply_records(&[create(1, "first")]).unwrap();
+        meta.apply_records(&[
+            LogRecord::SnapDelete {
+                id: "id".into(),
+                path: "/d".into(),
+                name: "s".into(),
+            },
+            create(2, "second"),
+        ])
+        .unwrap();
+        assert_eq!(root(&meta), "second");
+    }
 
     /// A record stamped far ahead of this node's clock — a delegate or a
     /// former lease holder with a bad clock — is applied as is (it is in

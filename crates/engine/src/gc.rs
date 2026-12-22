@@ -14,6 +14,7 @@ use constellation_control::proto::types::{GcStatus, GcWaiting};
 use constellation_meta::Meta;
 use constellation_store_s3::{
     append_journal, publish_condemned, GcJournalEntry, LogStore, SnapshotRecord, SnapshotStore,
+    StoredSnapshot,
 };
 use futures::TryStreamExt;
 use object_store::path::Path;
@@ -455,7 +456,11 @@ async fn run_held(
             .renew()
             .await
             .context("GC stopped before replacing the condemned chunks")?;
-        replace_old_pointer(&store, config.lease_ttl_ms).await?;
+        // Another node may have just replaced it, or it may be unreadable:
+        // neither is a reason to lose the round.
+        if let Err(error) = replace_old_pointer(&store, config.lease_ttl_ms).await {
+            tracing::warn!(%error, "GC: the old condemned pointer was not replaced");
+        }
     }
     // Chunks first: their snapshot roots are read from the metadata tree,
     // which the second phase compacts.
@@ -984,16 +989,33 @@ async fn reconcile_snapshots(
         .collect();
     let objects = records.list_stored().await?;
     // An object belongs to a row when it is the one that row's creation
-    // wrote; a name deleted and taken again has one per creation.
-    let of_row = |record: &SnapshotRecord| {
-        rows.get(&record.id())
-            .is_some_and(|row| row.created_unix_ms == record.created_unix_ms)
+    // wrote (a name deleted and taken again has one per creation), or
+    // when an older version wrote it: it had one object per name.
+    let of_row = |stored: &StoredSnapshot| {
+        let id = stored.record.id();
+        rows.get(&id).is_some_and(|row| {
+            row.created_unix_ms == stored.record.created_unix_ms
+                || stored.key == constellation_store_s3::layout::unversioned_snapshot_object(&id)
+        })
     };
+    for stored in objects.iter().filter(|stored| of_row(stored)) {
+        let id = stored.record.id();
+        if let Some(row) = rows.get(&id) {
+            if row.created_unix_ms != stored.record.created_unix_ms {
+                tracing::info!(
+                    key = %stored.key,
+                    row_created = row.created_unix_ms,
+                    object_created = stored.record.created_unix_ms,
+                    "GC: an older version's snapshot object and its row differ in creation time; taken as the row's"
+                );
+            }
+        }
+    }
     let now = replicix_objcas::lease::now_unix_ms();
     let floor_ms = config.horizon_ms.max(config.lease_ttl_ms as i64);
     let mut found = SnapFindings::default();
 
-    for stored in objects.iter().filter(|stored| !of_row(&stored.record)) {
+    for stored in objects.iter().filter(|stored| !of_row(stored)) {
         let record = &stored.record;
         let id = &record.id();
         if !config.deletes.allows(ObjectClass::Chunk) {
@@ -1026,7 +1048,7 @@ async fn reconcile_snapshots(
             // Re-read the row just before deleting: one written on this
             // node since the scan (no tail runs in between, so only a
             // local create can) keeps its object.
-            if meta.snapshot_by_id(id)?.is_some() && of_row(record) {
+            if meta.snapshot_by_id(id)?.is_some() && of_row(stored) {
                 continue;
             }
             lease.renew().await.with_context(|| {
@@ -1053,10 +1075,10 @@ async fn reconcile_snapshots(
     }
 
     let mut missing = Vec::new();
-    for (id, row) in rows.iter().filter(|(id, row)| {
-        !objects.iter().any(|stored| {
-            stored.record.id() == **id && stored.record.created_unix_ms == row.created_unix_ms
-        })
+    for (id, row) in rows.iter().filter(|(id, _)| {
+        !objects
+            .iter()
+            .any(|stored| stored.record.id() == **id && of_row(stored))
     }) {
         let root = match SnapshotRoot::parse(&row.root_hash) {
             Ok(root) => root,
@@ -1245,7 +1267,7 @@ async fn snapshot_roots_by_chain(
             .and_modify(|(_, at)| *at = (*at).min(created))
             .or_insert((root, created));
     };
-    let records = snaps.roots_of(SnapshotStore::new(store.clone()).list().await?);
+    let records = snaps.roots_of(SnapshotStore::new(store.clone()).list_all_objects().await?);
     for record in records.iter().chain(&snaps.kept) {
         note(SnapshotRoot::of_record(record)?, record.created_unix_ms);
     }
@@ -1304,7 +1326,7 @@ async fn snapshot_roots_full(
     snaps: &SnapFindings,
 ) -> Result<HashSet<ChunkHash>> {
     use crate::snapshot::{snapshot_chunk_refs, SnapshotRoot, TreeAccess};
-    let mut records = snaps.roots_of(SnapshotStore::new(store.clone()).list().await?);
+    let mut records = snaps.roots_of(SnapshotStore::new(store.clone()).list_all_objects().await?);
     records.extend(snaps.kept.iter().cloned());
     let mut roots = HashSet::new();
     if records.is_empty() {
@@ -2446,9 +2468,9 @@ mod tests {
         let stored = records.list_stored().await.unwrap();
         assert_eq!(stored.len(), 2, "{stored:?}");
         let row = meta.snapshots(None).unwrap().remove(0);
-        let newest = records.get(&old.record.id()).await.unwrap().unwrap();
-        assert_eq!(newest.created_unix_ms, row.created_unix_ms);
-        assert_ne!(newest.created_unix_ms, old.record.created_unix_ms);
+        let newest = stored.iter().map(|s| s.record.created_unix_ms).max();
+        assert_eq!(newest, Some(row.created_unix_ms));
+        assert_ne!(newest, Some(old.record.created_unix_ms));
         assert!(
             manager.create("/vol", "s").await.is_err(),
             "the name is taken"
@@ -2498,9 +2520,11 @@ mod tests {
 
         async fn object(&self) -> Option<SnapshotRecord> {
             SnapshotStore::new(self.store.clone())
-                .get(&self.id)
+                .list_all_objects()
                 .await
                 .unwrap()
+                .into_iter()
+                .find(|record| record.id() == self.id)
         }
 
         /// Drop the row and keep the object: a delete interrupted between
@@ -2512,6 +2536,91 @@ mod tests {
             let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
             self.meta.ack_journal_rows_at(&seqs, 1_000).unwrap();
         }
+    }
+
+    /// A bucket in the old layout, one object `snaps/<id>.json` per name,
+    /// written here by hand: with its row it is that row's object, also
+    /// when the two differ in creation time; a row without one is restored;
+    /// one without a row waits; and the name can be deleted and taken
+    /// again.
+    #[tokio::test]
+    async fn an_older_versions_snapshot_object_survives_the_upgrade() {
+        let fx = snap_fixture().await;
+        let new_key = Path::from(fx.key());
+        let body = fx.store.get(&new_key).await.unwrap().bytes().await.unwrap();
+        let old_key = Path::from(format!("snaps/{}.json", fx.id));
+        fx.store.put(&old_key, body.clone().into()).await.unwrap();
+        fx.store.delete(&new_key).await.unwrap();
+        let records = SnapshotStore::new(fx.store.clone());
+        let keys = || async {
+            let stored = records.list_stored().await.unwrap();
+            stored.into_iter().map(|s| s.key).collect::<Vec<_>>()
+        };
+        let (manager, _nodes) =
+            crate::snapshot::test_manager(fx.meta.clone(), fx.chunks.clone(), 4096);
+        let frozen = [fx.frozen.to_hex()];
+        let config = GcConfig {
+            deletes: Deletes::production(),
+            ..fast_config()
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let quiet = |report: GcReport| {
+            assert!(report.deleted.is_empty(), "{:?}", report.deleted);
+            assert_eq!(rules(&report), []);
+        };
+
+        // Row and object.
+        assert_eq!(manager.refs(&fx.id).await.unwrap(), frozen);
+        quiet(fx.round(&config, false).await);
+        assert_eq!(keys().await, std::slice::from_ref(&old_key));
+
+        // The same, with another creation time in the object.
+        let mut differing: SnapshotRecord = serde_json::from_slice(&body).unwrap();
+        differing.created_unix_ms -= 1;
+        let differing = serde_json::to_vec(&differing).unwrap();
+        fx.store.put(&old_key, differing.into()).await.unwrap();
+        quiet(fx.round(&config, false).await);
+        assert_eq!(keys().await, std::slice::from_ref(&old_key));
+        crate::fsck::run(
+            fx.store.clone(),
+            fx.chunks.clone(),
+            &LogStore::new(fx.store.clone()),
+            fx.meta.clone(),
+            None,
+            replicix_chunkfmt::CompressionSetting::RAW,
+            LeaseMode::Cas,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(keys().await, std::slice::from_ref(&old_key));
+
+        // Row without an object.
+        fx.store.delete(&old_key).await.unwrap();
+        assert_eq!(manager.refs(&fx.id).await.unwrap(), frozen);
+        let report = fx.round(&config, false).await;
+        assert_eq!(rules(&report), [("snap-object-restored", new_key.as_ref())]);
+        assert_eq!(keys().await, std::slice::from_ref(&new_key));
+
+        // Object without a row: kept, never shown.
+        fx.store.put(&old_key, body.into()).await.unwrap();
+        fx.store.delete(&new_key).await.unwrap();
+        fx.orphan_the_object();
+        assert!(manager.refs(&fx.id).await.is_err());
+        assert!(fx.meta.snapshots(None).unwrap().is_empty());
+        quiet(fx.round(&config, false).await);
+        assert_eq!(keys().await, std::slice::from_ref(&old_key));
+        assert!(fx.chunks.has_chunk(&fx.frozen).await.unwrap());
+
+        // Taken again and deleted, the old object still beside it.
+        manager.create("/vol", "s1").await.unwrap();
+        assert_eq!(manager.refs(&fx.id).await.unwrap(), [fx.live.to_hex()]);
+        quiet(fx.round(&config, false).await);
+        assert_eq!(keys().await.len(), 2);
+        manager.delete("/vol", "s1", false).await.unwrap();
+        assert!(manager.refs(&fx.id).await.is_err());
+        assert_eq!(keys().await.len(), 2);
     }
 
     fn rules(report: &GcReport) -> Vec<(&str, &str)> {
@@ -3019,7 +3128,10 @@ mod tests {
                 .unwrap();
                 reader.cache.refresh_catalog().await.unwrap();
                 let tree = TreeAccess::from_reader(reader);
-                let records = SnapshotStore::new(store.clone()).list().await.unwrap();
+                let records = SnapshotStore::new(store.clone())
+                    .list_all_objects()
+                    .await
+                    .unwrap();
                 let started = Instant::now();
                 for record in records.iter().take(sample) {
                     let root = SnapshotRoot::of_record(record).unwrap();

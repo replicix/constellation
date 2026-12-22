@@ -41,8 +41,9 @@ fn protected(location: &Path) -> Option<ObjectClass> {
 fn refuse(what: &str, location: &Path) -> object_store::Error {
     REFUSED.fetch_add(1, Ordering::Relaxed);
     tracing::error!(%location, what, "refused: this object may never be deleted or replaced (ADR-95)");
-    object_store::Error::Generic {
-        store: "guard",
+    // Not `Generic`: nothing may take a refusal for a passing fault.
+    object_store::Error::PermissionDenied {
+        path: location.to_string(),
         source: format!(
             "{what} of {location} refused: it may never be deleted or replaced (ADR-95)"
         )

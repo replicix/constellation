@@ -100,6 +100,12 @@ pub fn snapshot_object(id: &str, body_hash: &str) -> Path {
     Path::from(format!("snaps/{id}/{body_hash}.json"))
 }
 
+/// Where versions before ADR-95 put a snapshot's object. Such objects stay
+/// and are read; none is written any more.
+pub fn unversioned_snapshot_object(id: &str) -> Path {
+    Path::from(format!("snaps/{id}.json"))
+}
+
 pub fn snapshots_prefix() -> Path {
     Path::from("snaps")
 }

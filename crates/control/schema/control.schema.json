@@ -3982,6 +3982,7 @@
           "description": "Log segments past retention."
         },
         "pack_indexes": {
+          "default": 0,
           "description": "Pack indexes in the bucket, every one of which a mount reads.",
           "format": "uint64",
           "minimum": 0,
@@ -3992,6 +3993,7 @@
           "description": "Dead packs, partially dead ones and old bodies without an index;\nbytes are the dead bytes."
         },
         "refused_writes": {
+          "default": 0,
           "description": "DELETEs and overwrites this process's object store refused; anything\nbut 0 is a bug.",
           "format": "uint64",
           "minimum": 0,
@@ -4018,9 +4020,7 @@
         "packs",
         "snapshot_objects",
         "log_segments",
-        "commits",
-        "pack_indexes",
-        "refused_writes"
+        "commits"
       ],
       "type": "object"
     },

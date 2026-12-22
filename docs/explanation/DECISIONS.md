@@ -10810,7 +10810,10 @@ chunk upload is one create-only `PUT`, and a snapshot object has a key of
 its own per creation (`snaps/<id>/<hash of the body>.json`). Which
 `path@name` is taken is decided by the replicated rows alone; a snapshot
 delete (user, schedule expiry, prune, CSI) drops the row and nothing else,
-so no late `DELETE` or `PUT` of an old creation can meet a new one. No
+so no late `DELETE` or `PUT` of an old creation can meet a new one. An
+object an older version wrote at `snaps/<id>.json` stays and is read; with a
+row of that name it is that row's object, also if their creation times
+differ. A replica refuses a second create of a name it still has a row for. No
 legitimate replace of a kept object exists. `fsck --repair` only uploads a
 chunk that is missing.
 

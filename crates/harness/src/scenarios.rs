@@ -3285,12 +3285,33 @@ fn never_deletes(_seed: u64) -> Result<()> {
     nothing_lost(&endpoint, &prefix, &mut kept, "fsck --repair")?;
 
     counter.ensure_sane()?;
-    let deletes: Vec<_> = counter
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "DELETE" && KEPT_AREAS.contains(&r.area().as_str()))
+    let kept_key = |key: &str| {
+        KEPT_AREAS
+            .iter()
+            .any(|area| key.contains(&format!("{prefix}/{area}/")))
+    };
+    let requests = counter.requests();
+    let harmful: Vec<_> = requests
+        .iter()
+        .filter(|r| match r.method.as_str() {
+            "DELETE" => kept_key(r.path()),
+            "PUT" => kept_key(r.path()) && !r.create_only,
+            "POST" if r.query().starts_with("delete") => {
+                r.deleted_keys.is_empty() || r.deleted_keys.iter().any(|key| kept_key(key))
+            }
+            _ => false,
+        })
         .collect();
-    anyhow::ensure!(deletes.is_empty(), "DELETEs sent: {deletes:?}");
+    anyhow::ensure!(
+        harmful.is_empty(),
+        "DELETEs or replacing PUTs sent: {harmful:?}"
+    );
+    anyhow::ensure!(
+        requests
+            .iter()
+            .any(|r| r.method == "PUT" && kept_key(r.path()) && r.create_only),
+        "the proxy saw no create of a kept object, so the check saw nothing"
+    );
     anyhow::ensure!(
         !client
             .log_text()

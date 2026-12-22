@@ -175,22 +175,6 @@ impl SnapshotStore {
         Ok(stored)
     }
 
-    /// The record of the newest creation of `id` that has an object.
-    pub async fn get(&self, id: &str) -> Result<Option<SnapshotRecord>, StoreError> {
-        let mut stream = self.store.list(Some(&layout::snapshot_objects_of(id)));
-        let mut newest: Option<SnapshotRecord> = None;
-        while let Some(item) = stream.next().await {
-            let record = self.read(&item?.location).await?;
-            if newest
-                .as_ref()
-                .is_none_or(|n| n.created_unix_ms <= record.created_unix_ms)
-            {
-                newest = Some(record);
-            }
-        }
-        Ok(newest)
-    }
-
     /// Lose every object of `path@name`, for tests.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn delete(&self, path: &str, name: &str) -> Result<bool, StoreError> {
@@ -204,7 +188,10 @@ impl SnapshotStore {
         Ok(any)
     }
 
-    pub async fn list(&self) -> Result<Vec<SnapshotRecord>, StoreError> {
+    /// Every object's record, one per creation, those of deleted snapshots
+    /// included: what protects data. Which snapshots exist is the
+    /// replicated rows' answer, never this one.
+    pub async fn list_all_objects(&self) -> Result<Vec<SnapshotRecord>, StoreError> {
         Ok(self
             .list_stored()
             .await?
@@ -260,13 +247,13 @@ mod tests {
         assert_eq!(second.id(), record.id());
         snapshots.create(&second).await.unwrap();
         assert_eq!(
-            snapshots.list().await.unwrap(),
+            snapshots.list_all_objects().await.unwrap(),
             vec![record.clone(), second.clone()]
         );
         for stored in snapshots.list_stored().await.unwrap() {
             assert!(snapshots.delete_object(&stored.key).await.unwrap());
         }
-        assert!(snapshots.list().await.unwrap().is_empty());
+        assert!(snapshots.list_all_objects().await.unwrap().is_empty());
     }
 
     #[test]

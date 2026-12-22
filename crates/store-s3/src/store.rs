@@ -655,6 +655,7 @@ impl ChunkStore {
         // Taken before the existence request is sent: what a hit's
         // verdict compares the pointer with.
         let before = self.condemned.snapshot();
+        let overwrite_asked = mode == ChunkPutMode::Overwrite;
         let mut mode = if self.resurrects {
             mode
         } else if mode == ChunkPutMode::Probe {
@@ -710,6 +711,11 @@ impl ChunkStore {
             )
             .await?;
             if !existed || !self.resurrects {
+                // A caller that meant to replace gets success only for an
+                // object that is what it would have written.
+                if existed && overwrite_asked {
+                    self.get_chunk(hash).await?;
+                }
                 return Ok(ChunkPutResult { existed });
             }
             match self.condemned.verdict(&self.store, hash, before).await? {
