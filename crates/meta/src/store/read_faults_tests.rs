@@ -243,8 +243,8 @@ fn a_row_that_stays_unreadable_stops_the_store() {
     let write = |meta: &Meta, value: Option<&[u8]>| {
         let mut tx = meta.db.write_tx();
         match value {
-            Some(v) => tx.insert(&meta.completed, rid(1).to_key(), v),
-            None => tx.remove(&meta.completed, rid(1).to_key()),
+            Some(v) => meta.completed.put(&mut tx, rid(1), v.to_vec()),
+            None => meta.completed.drop_row(&mut tx, rid(1)),
         }
         tx.commit().unwrap();
         meta.sync().unwrap();
@@ -337,7 +337,7 @@ fn an_undecodable_value_is_not_an_unset_one() {
     assert!(meta.remote_chunk(&hash, f).is_err());
     assert!(uploaders().is_err());
     let mut tx = meta.db.write_tx();
-    tx.insert(&meta.completed, rid(4).to_key(), b"?");
+    meta.completed.put(&mut tx, rid(4), b"?".to_vec());
     tx.commit().unwrap();
     assert!(meta.outcome_from_log(rid(4)).is_err());
     // A decoder's: unset, empty, a value, and one it cannot read.

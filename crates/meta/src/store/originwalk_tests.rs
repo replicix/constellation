@@ -717,7 +717,7 @@ fn completed(meta: &Meta, r_id: Rid) -> Vec<u8> {
 
 fn put_completed(meta: &Meta, r_id: Rid, row: Vec<u8>) {
     let mut tx = meta.db.write_tx();
-    tx.insert(&meta.completed, r_id.to_key(), row);
+    meta.completed.put(&mut tx, r_id, row);
     tx.commit().expect("commit");
 }
 

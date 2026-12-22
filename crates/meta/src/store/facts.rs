@@ -614,13 +614,15 @@ impl Meta {
                 };
                 for i in 0..BLOCK_LEN {
                     if outcomes.executed[(i / 64) as usize] & (1 << (i % 64)) != 0 {
-                        let row = Meta::encode_completed_row(0, outcomes.recorded_at_ms, &self.local);
+                        let row =
+                            Meta::encode_completed_row(0, outcomes.recorded_at_ms, &self.local);
                         self.completed.put(&mut tx, at(i), row);
                     }
                 }
                 for (i, code) in &outcomes.refused {
                     let code = constellation_types::Code::from_wire(*code);
-                    let row = Meta::encode_refused_row(0, outcomes.recorded_at_ms, code, &self.local);
+                    let row =
+                        Meta::encode_refused_row(0, outcomes.recorded_at_ms, code, &self.local);
                     self.completed.put(&mut tx, at(u64::from(*i)), row);
                 }
             }

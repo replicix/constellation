@@ -585,7 +585,8 @@ impl LogRecord {
             | LogRecord::StreamReleased { .. }
             | LogRecord::ReleaseCut { .. }
             | LogRecord::NodeLeaving { .. }
-            | LogRecord::RequesterFloor { .. } => (None, &[]),
+            | LogRecord::RequesterFloor { .. }
+            | LogRecord::Unvouched { .. } => (None, &[]),
         };
         one.into_iter().chain(nodes.iter().filter_map(|node| {
             Some(NamedManifest {

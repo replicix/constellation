@@ -389,6 +389,38 @@ fn every_try_of_a_publish_reads_what_no_commit_has() {
     }
 }
 
+/// An outcome row that names its transaction's first journal row (one written
+/// with other rows of the op) is carried as any other.
+#[test]
+fn a_row_with_its_transactions_head_is_carried() {
+    let a = Meta::open_in_memory().expect("open");
+    run(&a, 1);
+    let mut tx = a.db.write_tx();
+    a.journal_refusal_tx(&mut tx, rid(2), Code::Exists)
+        .expect("refusal");
+    tx.commit().expect("commit");
+    let len = |seq: u64| {
+        let row = a.db.read_tx().get(&a.completed, rid(seq).to_key());
+        row.expect("read").expect("a row").len()
+    };
+    assert_eq!((len(1), len(2)), (24, 27), "setup");
+    ship(&a, 1);
+    let tree = publish(&a, None);
+    assert!(a.facts_unreadable() == 0, "setup");
+    let b = load(1, tree.as_ref());
+    assert!(b.log_facts_whole().expect("read"));
+    for seq in [1, 2] {
+        let outcome = |m: &Meta| match m.completed_outcome(rid(seq)).expect("read") {
+            Some(CompletedOutcome::Refused { code }) => Some(Some(code)),
+            Some(CompletedOutcome::Executed { .. }) => Some(None),
+            None => None,
+        };
+        assert!(outcome(&a).is_some(), "setup");
+        assert_eq!(outcome(&b), outcome(&a), "{seq}");
+        assert!(!b.unvouched(rid(seq)).expect("read"), "{seq}");
+    }
+}
+
 /// More changes than are remembered: the next publish reads every row.
 #[test]
 fn more_changes_than_are_remembered_lose_none() {
@@ -564,7 +596,7 @@ fn what_the_log_has_is_kept_over_a_later_row() {
     let pos = |epoch, jseq| crate::session::JournalPos { epoch, jseq };
     a.ack_shipped(&[], 2, Some(pos(3, 5))).expect("ack");
     a.ack_shipped(&[], 3, Some(pos(2, 90))).expect("ack");
-    assert_eq!(a.applied_pos(), Some(pos(3, 5)));
+    assert_eq!(a.applied_pos().expect("read"), Some(pos(3, 5)));
 }
 
 /// The claim marker and a `DropHeld` say what the log does not say yet.

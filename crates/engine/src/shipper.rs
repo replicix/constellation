@@ -1455,14 +1455,14 @@ mod tests {
         let mut a = node(&store, 1);
         a.meta.mkdir(1, "old", 0o755, 0, 0).unwrap();
         a.sync().await;
-        let old = a.meta.applied_pos().unwrap();
+        let old = a.meta.applied_pos().unwrap().unwrap();
         a.driver.shutdown().await.unwrap();
         let mut b = node(&store, 2);
         b.driver.tail_to_head().await.unwrap();
         b.meta.mkdir(1, "new", 0o755, 0, 0).unwrap();
         b.sync().await;
         b.driver.publish().await.unwrap();
-        let new = b.meta.applied_pos().unwrap();
+        let new = b.meta.applied_pos().unwrap().unwrap();
         assert!(new.epoch > old.epoch, "setup: {old:?} {new:?}");
         let head = b.meta.applied_seq().unwrap();
         let late = encode(1, old.epoch, 99, &[], &[], &[mkdir("late", 1_001)]).unwrap();
