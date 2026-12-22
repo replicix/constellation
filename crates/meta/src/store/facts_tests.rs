@@ -31,7 +31,7 @@ fn ack(n: u64, i: u32) -> InboxAck {
 fn run(meta: &Meta, seq: u64) {
     let op = MutateOp::Create {
         parent: ROOT_INO,
-        name: format!("f{seq}").into(),
+        name: format!("f{seq}"),
         ino: (1 << 40) | (seq + 1),
         mode: 0o644,
         uid: 0,
@@ -213,6 +213,8 @@ fn every_kind_of_tail_and_stream_row_is_carried() {
         "member_shipped:3",
         "member_through:3",
         "retired:3:9",
+        "trim_mark:0000000000000003:00000001",
+        "trims_upto:0000000000000003",
     ];
     let a = Meta::open_in_memory().expect("open");
     for key in rows {
@@ -480,6 +482,7 @@ fn a_row_that_does_not_decode_makes_the_facts_not_whole() {
         assert!(!b.log_facts_whole().expect("read"), "round {round}");
         assert!(b.completed_outcome(rid(1)).expect("read").is_some());
         assert_eq!(b.completed_outcome(rid(2)).expect("read"), None);
+        assert!(b.outcome_trimmed(rid(2)).expect("read"), "it ran");
         assert!(b.completed_outcome(rid(300)).expect("read").is_some());
     }
     let mut tx = a.db.write_tx();
@@ -583,4 +586,35 @@ fn a_rebuilt_store_takes_over_the_facts() {
             .expect("rebuild");
         assert_eq!(c.log_facts_whole().expect("read"), whole, "{applied}");
     }
+}
+
+/// What the publisher trimmed, and what a sequencer could not vouch for, are
+/// not run again by who starts from its commit; what is above the mark is.
+#[test]
+fn a_loaded_store_knows_what_was_trimmed() {
+    let a = Meta::open_in_memory().expect("open");
+    for seq in 1..=4 {
+        run(&a, seq);
+    }
+    let floor = FloorPins {
+        floor: 9,
+        pins: vec![(3, 3)],
+    };
+    a.journal_requester_floor(7, 2, &floor).expect("floor");
+    a.journal_unvouched(rid(20)).expect("journal");
+    ship(&a, 1);
+    a.journal_unvouched(rid(21)).expect("journal");
+    let now = constellation_fs_core::types::now_ns() / 1_000_000;
+    assert_eq!(a.prune_completed(now + 10_000_000, 1).expect("prune"), 3);
+    let b = load(1, publish(&a, None).as_ref());
+    assert!(!b.trims_unscoped());
+    let doubted = |seq| b.outcome_trimmed(rid(seq)).expect("read");
+    assert_eq!(
+        (1..=22).filter(|s| doubted(*s)).collect::<Vec<_>>(),
+        [1, 2, 4, 20]
+    );
+    assert!(b.unvouched_in_log(rid(20)).expect("read"), "at once");
+
+    let old = load(1, None);
+    assert!(old.trims_unscoped(), "a commit without facts says nothing");
 }

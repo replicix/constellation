@@ -37,7 +37,9 @@ const UPTO_PREFIX: &str = "trims_upto:";
 const MARK_PREFIX: &str = "trim_mark:";
 /// A rid some sequencer refused to run again; the value is the row's journal
 /// seq here, 0 once the log carried it ([`Meta::unvouched_in_log`]).
-const UNVOUCHED_PREFIX: &str = "unvouched:";
+pub(crate) const UNVOUCHED_PREFIX: &str = "unvouched:";
+/// The value of a row the log has.
+pub(crate) const LOGGED: &str = "0";
 
 fn mark_key(node: u64, incarnation: u32) -> String {
     format!("{MARK_PREFIX}{node:016x}:{incarnation:08x}")
@@ -47,7 +49,7 @@ fn upto_key(node: u64) -> String {
     format!("{UPTO_PREFIX}{node:016x}")
 }
 
-fn unvouched_key(rid: Rid) -> String {
+pub(crate) fn unvouched_key(rid: Rid) -> String {
     let Rid {
         node,
         incarnation,
@@ -228,7 +230,7 @@ impl Meta {
         }
         for guard in side_snap.prefix(&side.local, UNVOUCHED_PREFIX.as_bytes()) {
             let (k, _) = guard.into_inner()?;
-            tx.insert(&self.local, k, "0");
+            tx.insert(&self.local, k, LOGGED);
             self.any_unvouched.store(true, Ordering::Release);
         }
         Ok(())

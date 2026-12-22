@@ -9532,8 +9532,8 @@ never fenced.
     older version does not know what was trimmed and takes every rid a floor
     killed for one that may have been, if its requester incarnation may have
     begun before that: the engine reads which from the mount records at the next
-    mount or at once after a rebuild (`Meta::scope_trims`). An incarnation that began later has all its
-    outcomes in the log after the load. With pinned floors the exception never
+    mount, or at once in a rebuild (`Meta::scope_trims`). An incarnation that
+    began later has all its outcomes in the log after the load. With pinned floors the exception never
     applies, so O7 stands as it is.
 
     The refusal is no outcome: the rid may have a `Completed` in the log that
@@ -11321,7 +11321,8 @@ A node that had tailed the log was not affected.
   that names none.
 - A row of the publisher that does not decode stops no commit. The commit goes
   without it and says that its facts are not whole, until the row is gone
-  (`held.log_facts_unreadable`).
+  (`held.log_facts_unreadable`). If it is an outcome, the commit says of its rid
+  that nobody runs it again (`unvouched`, ADR-88).
 - A publish edits the facts tree of its parent. If another commit takes the
   slot, the batch is not spliced onto it, for a garbage collection that starts
   from that commit may let go of the nodes the two trees share: the next
@@ -11331,8 +11332,8 @@ A node that had tailed the log was not affected.
 which its prune limits: a row goes once the retention has passed *and* the
 requester's logged floor says that its rid is dead (ADR-88); without a floor
 the outcome stays. The floor is one of the facts, so a client's copy of a
-trimmed rid is discarded as dead. A journal replay is not: see "Not protected
-yet". The floors (one per requester and incarnation) and
+trimmed rid is discarded as dead, and a journal replay of it is refused by the
+trim mark, which is another of the facts. The floors (one per requester and incarnation) and
 the inbox positions (one per epoch and requester that used the inbox in it)
 are never removed, in the store or in the commit. A publish reads all of them
 and writes the tree nodes of those that changed.
@@ -11343,13 +11344,13 @@ yet: a node that starts from one of its commits can still run an answered
 request again. The second part (an anchor that bounds which requests may be
 from before the facts, and `Held` for them) closes that.
 
-Nor is a requester that was away for longer than the retention, on any file
-system. Its floor passes a rid when the caller is answered, not when the
-requester has seen the outcome in the log, so the outcome can be trimmed while
-the requester still has the op as a shadow or as a row of its own journal. If
-the log was pruned too, it rebuilds from the head commit, finds no outcome,
-and replays the op. No floor fences a replay, so the op runs again. (The same
-held before this change.)
+A requester that was away for longer than the retention is protected, wherever
+the commits have facts: it pins the ops it may still replay, so no store trims their
+outcomes, and where an older version did, the op is not run (ADR-88, "The one
+exception"). What a store trimmed is one of the facts, so a node that starts
+from its commit knows it too; one that starts from a commit without facts takes
+every op a floor killed for one that may have run, of the requester
+incarnations that existed then.
 
 **Rejected**: rebuilding the facts from the retained log (retention is not
 bounded by them); relying on the 900 s for which `completed` is kept (nothing

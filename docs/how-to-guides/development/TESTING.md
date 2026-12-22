@@ -4170,7 +4170,8 @@ exercises a restored counter, ino range and epoch.
 outcomes per label, and every restore that a directory is refused exactly when
 the node wrote its record after the copy. An empty directory gets a new id, as
 in the daemon; under an id that has mounted the run would fail.
-### Facts of a commit (ADR-97): labels and mutation rows
+
+## Facts of a commit (ADR-97): labels and mutation rows
 
 The sim labels `fresh-taker` (a forward sent again over P2P) and
 `fresh-taker-inbox` (inbox batches) crash the holder and let a node take over
@@ -4230,6 +4231,10 @@ and `cargo test -p constellation-authority --test sim fresh_taker` hold the test
 | `splice_forgets_packs` | a spliced commit does not name the pack of its facts | `a_spliced_commit_names_the_pack_of_its_facts` |
 | `unreadable_is_unknown` | a commit without facts stands in for one whose facts are unreadable | `a_commit_with_unreadable_facts_is_passed_over` |
 | `no_fallback` | unreadable facts fail the load at once | `a_commit_with_unreadable_facts_is_passed_over` |
+| `trims_not_carried`, `marks_not_carried`, `unvouched_not_carried` | a commit does not say what its author trimmed or could not vouch for | `a_loaded_store_knows_what_was_trimmed` |
+| `unshipped_unvouched_carried` | an `Unvouched` that has not shipped is carried | `a_loaded_store_knows_what_was_trimmed` |
+| `trims_not_read_after_load` | a loaded store goes on not knowing what was trimmed | `a_loaded_store_knows_what_was_trimmed` |
+| `bad_row_not_doubted` | an outcome that does not decode is as if it never was | `a_row_that_does_not_decode_makes_the_facts_not_whole` |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

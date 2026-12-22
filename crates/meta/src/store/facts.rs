@@ -34,7 +34,7 @@ use crate::record::LogRecord;
 use crate::rid::Rid;
 use crate::store::inbox::{InboxAck, ROW_TAG_REFUSED};
 use crate::store::{
-    journal, kv_get_tx, kv_set_tx, local, Meta, Snapshot, KV_APPLIED_POS, KV_BOOTSTRAPPING,
+    journal, kv_get_tx, kv_set_tx, local, trims, Meta, Snapshot, KV_APPLIED_POS, KV_BOOTSTRAPPING,
 };
 use fjall::{Keyspace, Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use serde::{Deserialize, Serialize};
@@ -66,7 +66,7 @@ pub(crate) const KV_LOG_FACTS: &str = "log_facts";
 pub(crate) const WHOLE: &str = "whole";
 
 /// The `local` rows a commit carries, by key prefix.
-const CARRIED: [&[u8]; 14] = [
+const CARRIED: [&[u8]; 17] = [
     b"deleg_fill:",
     b"deleg_log_idx:",
     b"deleg_void_cut:",
@@ -81,6 +81,10 @@ const CARRIED: [&[u8]; 14] = [
     b"member_through:",
     b"req_floor:",
     b"retired:",
+    // (`store::trims`: what this store trimmed, or does not know of.)
+    b"trim_mark:",
+    b"trims",
+    b"unvouched:",
 ];
 
 #[cfg(test)]
@@ -283,6 +287,8 @@ struct Unshipped {
     ended: BTreeMap<u64, u64>,
     /// The lowest index per generation stream.
     streams: BTreeMap<u64, u64>,
+    /// The `unvouched:` rows whose record it holds.
+    unvouched: BTreeSet<Vec<u8>>,
     /// It holds the marker of this node's claim.
     marker: bool,
     /// The journal seq of the last `DropHeld` it holds.
@@ -322,6 +328,9 @@ fn variants_read() -> Result<BTreeSet<u8>, MetaError> {
             fills: Vec::new(),
             queued: Vec::new(),
         },
+        LogRecord::Unvouched {
+            rid: block_start((0, 0, 0)),
+        },
     ];
     samples
         .iter()
@@ -353,6 +362,9 @@ impl Unshipped {
                 LogRecord::DelegateNodeEnded { gen, through, .. } => {
                     let cut = out.ended.entry(gen).or_insert(through);
                     *cut = (*cut).max(through);
+                }
+                LogRecord::Unvouched { rid } => {
+                    out.unvouched.insert(trims::unvouched_key(rid).into_bytes());
                 }
                 LogRecord::TailFollows { .. }
                 | LogRecord::TailFollowsThrough { .. }
@@ -511,6 +523,9 @@ impl Meta {
     ) -> Result<(), MetaError> {
         let Some((position, recorded_at_ms, refused)) = decode_outcome(row) else {
             facts.skip(&rid.to_key(), "no outcome");
+            // It ran or was refused: who starts from the commit runs it no more.
+            let doubt = local_key(trims::unvouched_key(rid).as_bytes());
+            facts.small.insert(doubt, trims::LOGGED.into());
             facts.again.note(block_of(rid));
             return Ok(());
         };
@@ -622,6 +637,7 @@ impl Meta {
         tx.commit()?;
         // What the open read from these rows, before they were here: the
         // replay of the log after the commit goes by it.
+        self.init_trims()?;
         self.read_log_state()?;
         Ok(true)
     }
@@ -680,6 +696,9 @@ impl Unshipped {
             };
             let (n, i) = before.min((ack.n, ack.i));
             return Ok(Some(InboxAck { n, i, ..ack }.value().into_bytes()));
+        }
+        if k.starts_with(trims::UNVOUCHED_PREFIX.as_bytes()) {
+            return Ok((!self.unvouched.contains(k)).then(|| trims::LOGGED.into()));
         }
         if k.starts_with(local::DELEG_LOG_IDX_PREFIX.as_bytes()) {
             let gen = gen_of(k, local::DELEG_LOG_IDX_PREFIX)?;

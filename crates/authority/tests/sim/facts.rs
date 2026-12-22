@@ -164,6 +164,38 @@ async fn acks_of(log_store: &LogStore) -> Result<Acks, String> {
     }
 }
 
+/// Whether `k` is a block of outcomes in which `commit` and `log` differ only
+/// in outcomes that a node loaded from the commit knows to be trimmed (ADR-88).
+fn trimmed_only(commit: &CommitRecord, log: &Meta, k: &[u8]) -> Result<bool, MetaError> {
+    let Some((node, incarnation, block)) = (k.len() == 21 && k[0] == b'o').then(|| {
+        let number =
+            |at: std::ops::Range<usize>| k[at].iter().fold(0u64, |n, b| (n << 8) | u64::from(*b));
+        (number(1..9), number(9..13) as u32, number(13..21))
+    }) else {
+        return Ok(false);
+    };
+    let said = Meta::open_in_memory()?;
+    said.begin_bootstrap()?;
+    let facts = LoadedFacts::parse(commit.applied, commit.facts.clone())?;
+    said.load_log_facts(commit.applied, Some(facts))?;
+    for seq in block * 256..(block + 1) * 256 {
+        let rid = constellation_meta::Rid {
+            node,
+            incarnation,
+            seq,
+        };
+        // (Ran or refused, and how: not where its row was.)
+        let outcome = |m: &Meta| -> Result<_, MetaError> {
+            Ok((m.completed_outcome(rid)?.is_some(), m.refused_code(rid)?))
+        };
+        let (here, there) = (outcome(&said)?, outcome(log)?);
+        if here != there && (here.0 || !said.outcome_trimmed(rid)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Every commit says of the log what a node says that applied every segment
 /// up to the commit's position.
 pub async fn check(log_store: LogStore, commits: &[CommitRecord]) -> Result<(), String> {
@@ -213,8 +245,20 @@ pub async fn check(log_store: LogStore, commits: &[CommitRecord]) -> Result<(), 
                 && !floor_ahead(k, v, log)
                 && !end_of_batch(k, v, log, commit.applied, &acks)
         };
-        let wrong = said.iter().find(differs).map(|(k, _)| k);
-        let missing = log.keys().find(|k| !said.contains_key(*k));
+        // Which outcomes a holder has trimmed is its own, and the commit says
+        // it: `trimmed_only`.
+        let own = |k: &Vec<u8>| k.starts_with(b"ktrim_mark:");
+        let trimmed = |k: &Vec<u8>| trimmed_only(commit, &meta, k).expect("the commit's facts");
+        let wrong = said
+            .iter()
+            .filter(|(k, _)| !own(k))
+            .filter(differs)
+            .map(|(k, _)| k)
+            .find(|k| !trimmed(k));
+        let missing = log
+            .keys()
+            .filter(|k| !said.contains_key(*k))
+            .find(|k| !trimmed(k));
         if let Some(key) = wrong.or(missing) {
             return Err(format!(
                 "commit {} by node {} at {}: its fact {} is {:?}, the log's is {:?}",

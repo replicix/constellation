@@ -801,6 +801,138 @@ mod tests {
         a_forward_is_retried_after_a_takeover(Taker::Fresh, true).await;
     }
 
+    /// Requester 7 is away while the outcome of its accepted op is trimmed
+    /// (its floor is past the op, the retention has passed) and the log is
+    /// pruned to the commit. `shadow`: the op ran at the holder and is a
+    /// shadow at the requester; else it is a row of the requester's own
+    /// tenure, whose segment landed without the requester hearing of it.
+    async fn an_op_is_trimmed_while_its_requester_is_away(shadow: bool, trim: bool) {
+        use constellation_authority::Replica;
+        let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
+        let rid = constellation_meta::Rid {
+            node: REQUESTER,
+            incarnation: 1,
+            seq: 1,
+        };
+        let floor = constellation_meta::FloorPins {
+            floor: 1,
+            pins: Vec::new(),
+        };
+        let none = constellation_meta::locks::LockTag::NONE;
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut a = node_on(backend.clone(), 1);
+        let mut r;
+        if shadow {
+            r = node_on(backend.clone(), REQUESTER);
+            a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
+            a.sync().await;
+            r.driver.tail_to_head().await.unwrap();
+            a.meta
+                .execute(&set_attr("one"), Some(rid), &none, crate::locks::now())
+                .unwrap();
+            let records = [constellation_meta::LogRecord::SetXattr {
+                ino: 1,
+                name: "user.v".into(),
+                value: b"one".to_vec(),
+                time_ns: 1,
+            }];
+            let _ = r
+                .meta
+                .install_shadow(rid, 1, &set_attr("one"), &records)
+                .unwrap();
+        } else {
+            let db = dirs.path().join("r");
+            let meta = Arc::new(Meta::open(&db).unwrap());
+            let mut first = node_with(meta, backend.clone(), REQUESTER);
+            first.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
+            first.sync().await;
+            first
+                .meta
+                .execute(&set_attr("one"), Some(rid), &none, crate::locks::now())
+                .unwrap();
+            first.meta.sync().unwrap();
+            // The crash: the state before the ack of the segment below.
+            let copy = dirs.path().join("copy");
+            copy_dir(&db, &copy);
+            first.sync().await;
+            expire_lease(&backend).await;
+            drop(first);
+            let meta = Arc::new(Meta::open(&copy).unwrap());
+            r = node_with(meta, backend.clone(), REQUESTER);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            while !a.driver.acquire().await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        a.meta.journal_requester_floor(7, 1, &floor).unwrap();
+        a.meta
+            .set_xattr(1, "user.v", b"two", constellation_meta::SetXattrMode::Set)
+            .unwrap();
+        a.sync().await;
+        if trim {
+            let now = constellation_fs_core::types::now_ns() / 1_000_000 + 10_000_000;
+            assert!(a.meta.prune_completed(now, 1).unwrap() > 0, "setup");
+        }
+        a.driver.publish().await.unwrap();
+        Taker::Rebuilt
+            .ready(&backend, &mut a, &mut r, dirs.path())
+            .await;
+
+        let known = r.meta.completed_outcome(rid).unwrap().is_some();
+        assert_eq!(known, !trim, "the commit has the outcomes the holder keeps");
+        if known {
+            return;
+        }
+        let queued = r.meta.pending_replays().unwrap();
+        let again = queued.iter().find(|q| q.rid == rid).expect("it asks again");
+        expire_lease(&backend).await;
+        let mut core = take_over(&a.meta, &backend, 1, false).await;
+        let outcome = forward(&mut core, &a.meta, rid, again.op.clone(), true);
+        let value = a.meta.get_xattr(1, "user.v").unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(value).unwrap(),
+            "two",
+            "an answered op ran again: {outcome:?}"
+        );
+        // A holder that starts from the commit after the trim knows as much.
+        let db = dirs.path().join("fresh");
+        bootstrap(&db, &LogStore::new(backend.clone()))
+            .await
+            .unwrap();
+        let fresh = Meta::open(&db).unwrap();
+        assert!(fresh.outcome_trimmed(rid).unwrap() && !fresh.trims_unscoped());
+        let later = constellation_meta::Rid { seq: 2, ..rid };
+        assert!(!fresh.outcome_trimmed(later).unwrap());
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        if from.is_dir() {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                copy_dir(&entry.path(), &to.join(entry.file_name()));
+            }
+        } else {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_requester_that_was_away_learns_an_outcome_from_the_commit() {
+        an_op_is_trimmed_while_its_requester_is_away(true, false).await;
+        an_op_is_trimmed_while_its_requester_is_away(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shadow_whose_outcome_was_trimmed_does_not_run_again() {
+        an_op_is_trimmed_while_its_requester_is_away(true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_own_row_whose_outcome_was_trimmed_does_not_run_again() {
+        an_op_is_trimmed_while_its_requester_is_away(false, true).await;
+    }
+
     #[tokio::test]
     async fn bootstrap_from_genesis_has_no_pending_upload() {
         let dir = tempfile::tempdir().unwrap();

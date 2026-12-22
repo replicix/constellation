@@ -2634,7 +2634,7 @@ pub struct HeldStatus {
     #[serde(default)]
     pub set_aside: Vec<SetAsideStatus>,
     /// Why `set_aside` could not be read; it is empty then.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub set_aside_error: Option<String>,
     /// ADR-59: acknowledged operations `repair drop-held` rolled back for
     /// good on this node since it was created (a seed's own acknowledged

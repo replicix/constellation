@@ -4522,6 +4522,18 @@
           },
           "type": "array"
         },
+        "log_facts_unknown": {
+          "default": false,
+          "description": "This node does not know everything the log said of requests before its\nposition (it started from a commit of an older version), and its\ncommits say so.",
+          "type": "boolean"
+        },
+        "log_facts_unreadable": {
+          "default": 0,
+          "description": "Rows of what the log said that this node cannot decode. The commits go\nwithout them and say that they are not whole.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "oldest_seq": {
           "description": "The oldest held journal seq.",
           "format": "uint64",
@@ -4551,6 +4563,22 @@
             "$ref": "#/$defs/RemoteChunkStatus"
           },
           "type": "array"
+        },
+        "set_aside": {
+          "default": [],
+          "description": "ADR-88: acknowledged operations of this node that may have run before\nand whose outcome is no longer kept: never run again, kept here whole.\nThey hold no other operation back.",
+          "items": {
+            "$ref": "#/$defs/SetAsideStatus"
+          },
+          "type": "array"
+        },
+        "set_aside_error": {
+          "default": null,
+          "description": "Why `set_aside` could not be read; it is empty then.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "transactions": {
           "description": "Journaled transactions held back (the seeds and everything that\ndepends on them).",
@@ -8276,6 +8304,35 @@
         "watermark_ttl_ms",
         "abandoned",
         "voided_ended"
+      ],
+      "type": "object"
+    },
+    "SetAsideStatus": {
+      "description": "One operation kept aside because it may have run before.",
+      "properties": {
+        "age_s": {
+          "description": "Seconds since it was set aside.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "description": "The operation, as text.",
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "rid": {
+          "description": "The op's request id, `node.incarnation.seq`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rid",
+        "op",
+        "reason",
+        "age_s"
       ],
       "type": "object"
     },

@@ -1713,20 +1713,11 @@ promises cannot gate it. Epochs are kept away from such leases instead:
   back over a newer, acknowledged one. Upgrading does not change this for an
   existing file system; its log says at every such mount "the commit does not
   say which requests the log answered". A file system created with this
-  version is protected against this, as long as no older version mounts it
-  (but see the next item). Until the fix
+  version is protected against this, as long as no older version mounts it.
+  Until the fix
   for existing file systems is released: do not let a new node, or one with a
   fresh state directory, take the lease while other nodes have requests under
   way.
-- **A node that comes back after a long absence can repeat an operation**, on
-  any file system
-  ([ADR-97](../../explanation/DECISIONS.md#adr-97-a-commit-carries-what-the-log-says-beside-the-namespace)).
-  This needs all of: the node went down or lost its connection right after an
-  operation was acknowledged, before it saw it in the log; it stayed away for
-  longer than the outcomes are kept (`CONSTELLATION_COMPLETION_RETENTION_S`,
-  900 s); and the log was pruned past that point meanwhile. The operation is
-  then run again, and an old value can come back over a newer one. Not fixed
-  yet.
 - A node that enrolls during an open epoch is not accounted for.
 - An epoch's hold owner that dies leaves the other members frozen until
   it returns, or a member fences it (`leave --node-id`) and the new root
