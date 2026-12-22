@@ -694,6 +694,58 @@ fn a_rebuilt_store_takes_over_the_facts() {
     }
 }
 
+/// The continuation epochs a node is in are its own word, not the log's: no
+/// commit carries them, a store loaded from one is in none, and a namespace
+/// rebuilt from one leaves this node's epoch row and the carrier noted beside
+/// it as they were, so the two still agree at the next start.
+#[test]
+fn a_nodes_epochs_stay_its_own() {
+    let member = |carrier: (u64, u64), note: &str| {
+        let meta = Meta::open_in_memory().expect("open");
+        meta.persist_epoch(
+            "1-1",
+            &[1, 2, 3],
+            &BTreeMap::new(),
+            7,
+            "active",
+            Some(carrier),
+        )
+        .expect("epoch");
+        meta.kv_set("epoch_carrier", note).expect("carrier");
+        meta
+    };
+    let evidence = |meta: &Meta, (node, epoch)| {
+        meta.epochs_possibly_carrying(node, epoch)
+            .expect("evidence")
+            .len()
+    };
+    let a = member((1, 5), "1:5:9:0");
+    a.apply_segment(1, 1, &[ack(4, 2).record()], &TouchSet::default())
+        .expect("apply");
+    let mut tree = publish(&a, None).expect("facts");
+
+    let side = load(1, Some(&tree));
+    assert!(side.load_open_epoch().expect("read").is_none());
+    assert_eq!(side.kv_get("epoch_carrier").expect("read"), None);
+    assert_eq!(evidence(&side, (1, 5)), 0);
+
+    let b = member((2, 6), "2:6:9:0");
+    let row = b.load_open_epoch().expect("read");
+    b.replace_ns_from_rebuilt(&side, &Default::default())
+        .expect("rebuild");
+    assert_eq!(b.inbox_ack(3, 7).expect("read"), Some(ack(4, 2)));
+    assert_eq!(b.load_open_epoch().expect("read"), row);
+    assert_eq!(
+        b.kv_get("epoch_carrier").expect("read").as_deref(),
+        Some("2:6:9:0")
+    );
+    assert_eq!((evidence(&b, (2, 6)), evidence(&b, (1, 5))), (1, 0));
+
+    // Nor is one taken from a commit that names it.
+    tree.insert(local_key(b"epoch_carrier"), b"1:5:9:0".to_vec());
+    assert!(parse(1, &tree).is_err());
+}
+
 /// What the publisher trimmed, and what a sequencer could not vouch for, are
 /// not run again by who starts from its commit; what is above the mark is.
 #[test]
