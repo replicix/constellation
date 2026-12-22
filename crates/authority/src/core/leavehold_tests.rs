@@ -416,6 +416,30 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
         why.contains("repair abandon --epoch 4") && why.contains("[1, 2]"),
         "{why}"
     );
+
+    // With delegation off any node answers. The lease does not name the members
+    // of an epoch: the node whose takeover waits for one's rows knows it. Fails
+    // before: it was retired, and the takeover went on without its rows.
+    h.core.cfg.delegation = false;
+    let mut of = |node: NodeId| {
+        let out = h.step(Event::Control {
+            op: OpId(9),
+            req: Control::EndGrantsOf { node },
+        });
+        control_answer(&out, 9).expect("answered")
+    };
+    let why = of(2).unwrap_err();
+    assert!(why.contains("repair abandon --epoch 4"), "{why}");
+    assert_eq!(of(5), Ok(()));
+
+    // Nor does its own leave end without a root to give its grants back to.
+    h.core.cfg.delegation = true;
+    let out = release_grants(&mut h, 8);
+    assert_eq!(control_answer(&out, 8), None);
+    let wait = h.core.leave_wait_ms() as u64 + 1_000;
+    let out = leave_tick(&mut h, wait);
+    let why = control_answer(&out, 8).expect("answered").unwrap_err();
+    assert!(why.contains("repair abandon --epoch 4"), "{why}");
 }
 
 /// S3 stays away while the leave waits: the engine gives it up, and it is

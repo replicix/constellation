@@ -20152,6 +20152,19 @@ impl Core {
                     "node {node} is a backup in this root's lease; stop it, and run the leave \
                      again once `status` does not list it as a backup"
                 ))
+            } else if let Some(wait) = self
+                .bk
+                .group_wait
+                .as_ref()
+                .filter(|w| w.sources.contains(&node))
+            {
+                Err(format!(
+                    "this node waits for node {node}'s rows to take over from node {}: they may \
+                     be the only copy of changes that were acknowledged. If node {node} can come \
+                     back, start it. If not, run repair abandon --epoch {} on this node (rows \
+                     only it had are lost), write something here, then run the leave again",
+                    wait.key.holder, wait.epoch
+                ))
             } else {
                 Ok(ControlOk::Text(format!("node {node} holds no delegation")))
             };
@@ -20843,9 +20856,24 @@ impl Core {
                                 format!(
                                     "this node still waits for {what}: they are not in the log \
                                      yet, and may be lost with it; it stays a member; run the \
-                                     leave again once their owners have shipped them (`status` \
-                                     names a claim that waits for a node: if that node is gone \
-                                     for good, `repair abandon` first, then the leave)"
+                                     leave again once their owners have shipped them (if an \
+                                     owner is gone, a write on this node has it take over and \
+                                     ship them; `status` names a claim that waits for a node: if \
+                                     that node is gone for good, `repair abandon` first, then \
+                                     the leave)"
+                                )
+                            })
+                        })
+                        .or_else(|| {
+                            // (No root to give the grants back to.)
+                            self.bk.group_wait.as_ref().map(|wait| {
+                                format!(
+                                    "no node has taken over from node {} yet: this node waits for \
+                                     the rows of its group (nodes {:?}). Start a member of it, or, \
+                                     if they are all gone for good, run repair abandon --epoch {} \
+                                     on this node (rows only they had are lost), then the leave \
+                                     again",
+                                    wait.key.holder, wait.sources, wait.epoch
                                 )
                             })
                         });

@@ -1089,7 +1089,8 @@ every grant it holds
   id that is used up is not replaced while the directory holds such rows;
 - a node in a continuation epoch does not begin to leave, and one that leaves
   neither proposes an epoch nor joins one (S3 away during a leave: with
-  `epoch_slack` 0 no epoch forms until the leave gives up, after 30 s). The
+  `epoch_slack` 0 no epoch forms until the leave gives up, 30 s after it began
+  to ask S3, and its first upload of what is queued comes before that). The
   leave waits until the log has all it held, when it began, of the streams it
   acknowledged as a member (noted on disk once per lease epoch, before the first
   acknowledgement).
@@ -1135,7 +1136,11 @@ every grant it holds
 - `leave --node-id N` also waits until neither the root's lease nor a
   delegate's group names the node. Whichever node runs it reads the lease in S3
   just before the retirement and refuses, with `--force` too, while that names
-  N as a backup or as a member whose copy a takeover may need. The rows it acknowledged for a node that is
+  N as a backup or as a member whose copy a takeover may need. The lease does
+  not name the members of a continuation epoch: with delegation off, only the
+  node whose own takeover waits for N's rows knows, and refuses, so run it
+  there. Nor does the check see a root that lists N after it: `--force` for a
+  node that still runs is not safe with delegation off. The rows it acknowledged for a node that is
   gone too are lost with it, and nobody can count them;
 - the leave is a log row (`NodeLeaving`, WP6.3). A root marks a leaving node
   by journaling `NodeLeaving { node, req, leaving: true }` and acknowledges

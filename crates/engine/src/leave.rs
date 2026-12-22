@@ -149,7 +149,7 @@ impl fmt::Display for LeaveError {
                 epoch,
             } => write!(
                 f,
-                "the lease of node {holder} names node {node_id} as a backup: it may have the only copy of rows that were acknowledged and are not in the log; nothing was changed. If node {node_id} can come back, start it and run `leave` there. While node {holder} runs, it drops node {node_id} once the log has them: run this again then. If node {holder} is gone, a write on this node has it take over; if `status` then shows it waiting for the group and nobody of it comes back, `repair abandon --epoch {epoch}` here (rows only they had are lost), then the leave again"
+                "the lease of node {holder} names node {node_id} as a backup: it may have the only copy of rows that were acknowledged and are not in the log; it was not retired. If node {node_id} can come back, start it and run `leave` there. While node {holder} runs, it drops node {node_id} once the log has them: run this again then. If node {holder} is gone, a write on this node has it take over; if `status` then shows it waiting for the group and nobody of it comes back, `repair abandon --epoch {epoch}` here (rows only they had are lost), then the leave again"
             ),
             Self::FencedEpochKept {
                 node_id,
@@ -383,7 +383,6 @@ pub async fn admin_leave(
     if target == self_id {
         return Err(LeaveError::SelfViaAdminForm);
     }
-    refuse_member(store.clone(), target).await?;
     if !force {
         if let Some(path) = designations_held_by(designations, target)
             .into_iter()
@@ -403,6 +402,9 @@ pub async fn admin_leave(
             .await
             .map_err(|e| LeaveError::Other(format!("releasing designations of {target}: {e}")))?;
     }
+    // (Last, for a root may list a target that runs at any time. One that does
+    // so from here on is not seen; only `--force` retires a node that runs.)
+    refuse_member(store.clone(), target).await?;
     constellation_store_s3::leave_node(store.clone(), target)
         .await
         .map_err(|e| LeaveError::Other(format!("retiring node {target}: {e}")))?;
@@ -2074,7 +2076,7 @@ mod tests {
 
     /// The operator's leave of a node the lease in S3 names as a member: its
     /// copy may be the only one, and no claimant asks a retired node. Any node
-    /// refuses, forced or not, and changes nothing. Fails before: only a root
+    /// refuses, forced or not, and does not retire it. Fails before: only a root
     /// looked, at its own lease.
     #[tokio::test]
     async fn an_operators_leave_of_a_member_of_the_lease_is_refused() {
