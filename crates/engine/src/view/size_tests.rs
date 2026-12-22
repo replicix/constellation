@@ -9,7 +9,8 @@
 use super::*;
 use constellation_fs_core::types::ROOT_INO;
 use constellation_vfs::{
-    Blocking, CopyFlags, Fh, LockOwner, Name, OpCtx, OpKind, OpenOwner, SetAttr, Vfs, WriteData,
+    Blocking, CopyFlags, Fh, LockOwner, Name, OpCtx, OpKind, OpenOwner, RenameFlags, SetAttr, Vfs,
+    VfsResult, WriteData,
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -101,8 +102,8 @@ struct Pair<'m> {
 }
 
 impl Pair<'_> {
-    /// Both files hold `len` nonzero bytes, closed.
-    fn new(mount: &Mount, len: u64) -> Pair<'_> {
+    /// Both files are there, and nothing was ever written to them.
+    fn empty(mount: &Mount) -> Pair<'_> {
         let mut pair = Pair {
             mount,
             ino: 0,
@@ -111,6 +112,13 @@ impl Pair<'_> {
         };
         let (ino, fh) = pair.create();
         (pair.ino, pair.fh) = (ino, Some(fh));
+        pair.close();
+        pair
+    }
+
+    /// Both files hold `len` nonzero bytes, closed.
+    fn new(mount: &Mount, len: u64) -> Pair<'_> {
+        let mut pair = Pair::empty(mount);
         pair.write(0, len);
         pair.close();
         pair
@@ -491,10 +499,31 @@ struct Kept {
     seeks: Seeks,
 }
 
+/// `mount` with a snapshot of all of it, whose directory is the inode given.
+fn snapshot(mut mount: Mount) -> (Mount, Ino, tempfile::TempDir) {
+    let (manager, nodes) =
+        crate::snapshot::test_manager(mount.meta.clone(), mount.view.store.clone(), CS as u32);
+    let rows = mount.meta.take_journal(usize::MAX).unwrap();
+    let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
+    mount.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(manager.create("/", "snap"))
+        .unwrap();
+    mount.view.snapshots = Arc::new(manager);
+    let mut dir = ROOT_INO;
+    for name in [".constellation", "snapshot", "snap"] {
+        dir = mount.view.lookup_synthetic(dir, name).unwrap().unwrap().0;
+    }
+    (mount, dir, nodes)
+}
+
 /// Files of every length, truncated every way, and one with a hole between
 /// two writes, in a snapshot of the whole file system.
 fn snapshot_of_truncated_files() -> (Mount, Vec<Kept>, tempfile::TempDir) {
-    let mut mount = Mount::new();
+    let mount = Mount::new();
     let mut files: Vec<(String, Kept)> = Vec::new();
     let mut keep = |mount: &Mount, mut pair: Pair<'_>, what: String| {
         pair.close();
@@ -522,22 +551,13 @@ fn snapshot_of_truncated_files() -> (Mount, Vec<Kept>, tempfile::TempDir) {
         pair.write((chunks + 2) * CS + 9, 100);
         keep(&mount, pair, format!("{len} bytes, a write past the end"));
     }
-    let (manager, nodes) =
-        crate::snapshot::test_manager(mount.meta.clone(), mount.view.store.clone(), CS as u32);
-    let rows = mount.meta.take_journal(usize::MAX).unwrap();
-    let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
-    mount.meta.ack_journal_rows_at(&seqs, 1).unwrap();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(manager.create("/", "snap"))
-        .unwrap();
-    mount.view.snapshots = Arc::new(manager);
-    let mut dir = ROOT_INO;
-    for name in [".constellation", "snapshot", "snap"] {
-        dir = mount.view.lookup_synthetic(dir, name).unwrap().unwrap().0;
+    keep(&mount, Pair::empty(&mount), "never written".to_owned());
+    for by in [By::Fd, By::Path, By::Row] {
+        let mut pair = Pair::empty(&mount);
+        pair.run(Call::Truncate(by, 40 * CS));
+        keep(&mount, pair, format!("never written, {by:?} to 40 chunks"));
     }
+    let (mount, dir, nodes) = snapshot(mount);
     let kept = files
         .into_iter()
         .map(|(name, mut kept)| {
@@ -743,4 +763,213 @@ fn an_unknown_snapshot_file_is_stale_and_not_empty() {
     }
     let got = mount.view.read_frozen(gone, None, 0, 1);
     assert_eq!(got.map(|d| d.len()).unwrap_err(), Code::Stale);
+}
+
+/// 1 GiB that nobody ever wrote, in a snapshot: zeros at both ends, no data.
+#[test]
+fn a_never_written_gibibyte_of_a_snapshot_is_a_hole() {
+    const GIB: u64 = 1 << 30;
+    let mount = Mount::new();
+    let mut pair = Pair::empty(&mount);
+    pair.run(Call::Truncate(By::Path, GIB));
+    let (mount, dir, _nodes) = {
+        drop(pair);
+        snapshot(mount)
+    };
+    let (ino, attr) = mount.view.lookup_synthetic(dir, "f1").unwrap().unwrap();
+    assert_eq!(attr.size, GIB);
+    for (at, want) in [(0, CS), (GIB - 10, 10), (GIB, 0)] {
+        let got = mount.view.read_frozen(ino, None, at, CS).unwrap();
+        assert_eq!(got.contiguous().unwrap(), vec![0; want as usize], "{at}");
+    }
+    let ends = [
+        (0, false, Some(0)),
+        (0, true, None),
+        (GIB - 1, true, None),
+        (GIB, false, None),
+    ];
+    assert_eq!(mount.seeks_differ(ino, &ends.to_vec()), None);
+}
+
+/// A file unlinked while open keeps its size with its handle: the row that
+/// `committed_size` asks for is the orphan's.
+#[test]
+fn an_unlinked_open_file_keeps_its_size() {
+    for by in [By::Fd, By::Row] {
+        for mode in [
+            FallocateMode::empty(),
+            FallocateMode::PUNCH_HOLE | FallocateMode::KEEP_SIZE,
+        ] {
+            let mount = Mount::new();
+            let mut pair = Pair::new(&mount, 2 * CS);
+            pair.run(Call::Truncate(by, 6 * CS));
+            pair.fh();
+            let cx = OpCtx::new(OpKind::Unlink, &mount.caller);
+            Blocking::run(|r| mount.view.unlink(&cx, ROOT_INO, Name::new("f1"), r)).unwrap();
+            assert_eq!(pair.differs(true), None, "{by:?}, unlinked");
+            pair.run(Call::Fallocate(mode, 0, CS));
+            assert_eq!(pair.differs(false), None, "{by:?}, then {mode:?}");
+            let hole = [(5 * CS, false, Some(5 * CS)), (6 * CS, false, None)];
+            assert_eq!(mount.seeks_differ(pair.ino, &hole.to_vec()), None, "{by:?}");
+            pair.close();
+        }
+    }
+}
+
+/// Every call that would change a file or a directory of a snapshot fails as
+/// on a read-only mount, and changes no row, no journal entry and no write
+/// session.
+#[test]
+fn no_call_changes_a_snapshot_or_the_live_tree_through_one() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    let (view, meta, caller) = (&mount.view, &mount.meta, &mount.caller);
+    let mut dir = ROOT_INO;
+    for name in [".constellation", "snapshot", "snap"] {
+        dir = view.lookup_synthetic(dir, name).unwrap().unwrap().0;
+    }
+    let live = mount.live(0);
+    let file = files[0].frozen;
+    let cx = |kind| OpCtx::new(kind, caller);
+    let (f1, new) = (Name::new("f1"), Name::new("new"));
+    let set = |set: SetAttr| {
+        Blocking::run(|r| view.setattr(&cx(OpKind::Setattr), file, None, &set, r)).map(|_| ())
+    };
+    let rename = |from, name, to, new_name, flags| {
+        let cx = cx(OpKind::Rename);
+        Blocking::run(|r| view.rename(&cx, from, name, to, new_name, flags, r)).map(|_| ())
+    };
+    let none = RenameFlags::empty();
+    let rw = OpenFlags::READ | OpenFlags::WRITE;
+    let calls: Vec<(&str, Code, Box<dyn Fn() -> VfsResult<()> + '_>)> = vec![
+        (
+            "chmod",
+            Code::ReadOnly,
+            Box::new(|| {
+                set(SetAttr {
+                    mode: Some(0o600),
+                    ..SetAttr::default()
+                })
+            }),
+        ),
+        (
+            "chown",
+            Code::ReadOnly,
+            Box::new(|| {
+                set(SetAttr {
+                    uid: Some(7),
+                    ..SetAttr::default()
+                })
+            }),
+        ),
+        (
+            "truncate",
+            Code::ReadOnly,
+            Box::new(|| {
+                set(SetAttr {
+                    size: Some(3),
+                    ..SetAttr::default()
+                })
+            }),
+        ),
+        (
+            "mkdir",
+            Code::ReadOnly,
+            Box::new(|| {
+                Blocking::run(|r| view.mkdir(&cx(OpKind::Mkdir), dir, new, 0o755, r)).map(|_| ())
+            }),
+        ),
+        (
+            "mknod",
+            Code::ReadOnly,
+            Box::new(|| {
+                let cx = cx(OpKind::Mknod);
+                Blocking::run(|r| view.mknod(&cx, dir, new, 0o010644, Default::default(), r))
+                    .map(|_| ())
+            }),
+        ),
+        (
+            "symlink",
+            Code::ReadOnly,
+            Box::new(|| {
+                Blocking::run(|r| view.symlink(&cx(OpKind::Symlink), dir, new, b"t", r)).map(|_| ())
+            }),
+        ),
+        (
+            "create",
+            Code::ReadOnly,
+            Box::new(|| {
+                let cx = cx(OpKind::Create);
+                let owner = OpenOwner::NONE;
+                Blocking::run(|r| view.create(&cx, dir, new, 0o100644, rw, owner, r)).map(|_| ())
+            }),
+        ),
+        (
+            "unlink",
+            Code::ReadOnly,
+            Box::new(|| Blocking::run(|r| view.unlink(&cx(OpKind::Unlink), dir, f1, r))),
+        ),
+        (
+            "rmdir",
+            Code::ReadOnly,
+            Box::new(|| Blocking::run(|r| view.rmdir(&cx(OpKind::Rmdir), dir, f1, r))),
+        ),
+        (
+            "link out",
+            Code::CrossDevice,
+            Box::new(|| {
+                Blocking::run(|r| view.link(&cx(OpKind::Link), file, ROOT_INO, new, r)).map(|_| ())
+            }),
+        ),
+        (
+            "link in",
+            Code::CrossDevice,
+            Box::new(|| {
+                Blocking::run(|r| view.link(&cx(OpKind::Link), live, dir, new, r)).map(|_| ())
+            }),
+        ),
+        (
+            "link within",
+            Code::ReadOnly,
+            Box::new(|| {
+                Blocking::run(|r| view.link(&cx(OpKind::Link), file, dir, new, r)).map(|_| ())
+            }),
+        ),
+        (
+            "rename out",
+            Code::CrossDevice,
+            Box::new(|| rename(dir, f1, ROOT_INO, new, none)),
+        ),
+        (
+            "rename in",
+            Code::CrossDevice,
+            Box::new(|| rename(ROOT_INO, f1, dir, new, none)),
+        ),
+        (
+            "rename within",
+            Code::ReadOnly,
+            Box::new(|| rename(dir, f1, dir, new, none)),
+        ),
+        (
+            "exchange",
+            Code::CrossDevice,
+            Box::new(|| rename(dir, f1, ROOT_INO, f1, RenameFlags::EXCHANGE)),
+        ),
+    ];
+    let state = || (meta.dump_replicated().unwrap(), meta.journal_len().unwrap());
+    let mut failed = Vec::new();
+    for (what, want, call) in &calls {
+        let before = state();
+        let got = call().map_err(|e| e.code());
+        if got != Err(*want) {
+            failed.push(format!("{what}: {got:?}, not {want:?}"));
+        }
+        if state() != before {
+            failed.push(format!("{what}: CHANGED THE LIVE TABLES"));
+        }
+        if view.writes.has_session(file) {
+            failed.push(format!("{what}: left a write session"));
+            view.writes.lock(file).remove(&file);
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

@@ -60,6 +60,22 @@ macro_rules! enter {
     };
 }
 
+/// Nothing changes a snapshot: a call that would change a file or directory
+/// of one answers `EROFS`, as on a read-only mount, and one between a snapshot
+/// and the live tree `EXDEV`, as between two file systems. Asked before
+/// anything else of the op: the live tables do not know these inodes, but a
+/// truncate, for one, would open a write session all the same.
+macro_rules! not_frozen {
+    ($r:ident, $($ino:expr),+) => {
+        let frozen = [$(View::is_synthetic($ino)),+];
+        if frozen.contains(&true) {
+            let all = !frozen.contains(&false);
+            $r.done(err(if all { Code::ReadOnly } else { Code::CrossDevice }));
+            return;
+        }
+    };
+}
+
 /// Per-view admission (`ViewQos`): held until the op has answered, or
 /// answer `Again`/`Intr` and return.
 macro_rules! admit {
@@ -452,6 +468,7 @@ impl Vfs for View {
         let _w = self.watch.enter("setattr", ino);
         admit!(self, cx, r, _admitted);
         let ino = enter!(self, ino, r);
+        not_frozen!(r, ino);
         let _inflight = self.inflight.enter(&[ino]);
         // An mtime set (`utimes`, `futimens`, `touch`) of a file with a
         // write session on this node changes the session, so it is one
@@ -649,6 +666,7 @@ impl Vfs for View {
         let _w = self.watch.enter("mknod", parent);
         admit!(self, cx, r, _admitted);
         let parent = enter!(self, parent, r);
+        not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let kind = match mode & S_IFMT {
@@ -716,6 +734,7 @@ impl Vfs for View {
         let _w = self.watch.enter("mkdir", parent);
         admit!(self, cx, r, _admitted);
         let parent = enter!(self, parent, r);
+        not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let ino = match self.meta.allocate_ino(parent) {
@@ -768,6 +787,7 @@ impl Vfs for View {
         let _w = self.watch.enter("symlink", parent);
         admit!(self, cx, r, _admitted);
         let parent = enter!(self, parent, r);
+        not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let target = constellation_vfs::name::stored_form(target);
@@ -812,11 +832,12 @@ impl Vfs for View {
         admit!(self, cx, r, _admitted);
         let ino = enter!(self, ino, r);
         let new_parent = enter!(self, new_parent, r);
+        not_frozen!(r, ino, new_parent);
         let _inflight = self.inflight.enter(&[ino, new_parent]);
         let name = checked_name!(self, new_name, r);
         // §6.12 `confine_links`: a second name only within one of the
         // inode's link domains (the view module doc's "Link domains").
-        if self.confine_links && !View::is_synthetic(ino) && !View::is_synthetic(new_parent) {
+        if self.confine_links {
             if let Err(code) = self.link_within_domain(ino, new_parent) {
                 r.done(self.ino_err(ino, code));
                 return;
@@ -847,6 +868,7 @@ impl Vfs for View {
         let _w = self.watch.enter("unlink", parent);
         admit!(self, cx, r, _admitted);
         let parent = enter!(self, parent, r);
+        not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let target = self.meta.lookup(parent, &name);
@@ -908,6 +930,7 @@ impl Vfs for View {
         let _w = self.watch.enter("rmdir", parent);
         admit!(self, cx, r, _admitted);
         let parent = enter!(self, parent, r);
+        not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let target = self.meta.lookup(parent, &name);
@@ -995,6 +1018,7 @@ impl Vfs for View {
         }
         let parent = enter!(self, parent, r);
         let newparent = enter!(self, new_parent, r);
+        not_frozen!(r, parent, newparent);
         let _inflight = self.inflight.enter(&[parent, newparent]);
         // Enforce NAME_MAX on both names, like every other name-taking op;
         // rename previously converted them with `to_string_lossy` directly
@@ -1378,6 +1402,7 @@ impl Vfs for View {
         let _w = self.watch.enter("create", parent);
         admit!(self, cx, r, _admitted);
         let parent = enter!(self, parent, r);
+        not_frozen!(r, parent);
         let _inflight = self.inflight.enter(&[parent]);
         let name = checked_name!(self, name, r);
         let started = std::time::Instant::now();
