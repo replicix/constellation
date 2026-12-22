@@ -6776,10 +6776,11 @@ impl Meta {
         // applied already. Re-applying their records would not converge
         // (a `Create` re-runs once a later speculation renamed the name
         // away: two dentries on one inode), so their rows are skipped —
-        // the outcome rows excepted: `Completed`, `Refused` and
-        // `InboxAck` touch no namespace key, and the streamed install
-        // (not durable) recorded none of them — the `completed` row and
-        // the inbox watermark only exist once the segment writes them.
+        // the outcome rows excepted: `Completed`, `Refused`, `InboxAck`,
+        // `RequesterFloor` and `Unvouched` touch no namespace key, and the
+        // streamed install (not durable) recorded none of them: the
+        // `completed` row, the inbox watermark, the floor and the
+        // `unvouched:` row only exist once the segment writes them.
         // (Long-backup seed 50412: a skipped `Refused` left the next
         // holder unaware of the refusal, and its inbox drain executed
         // the refused op.) The entry becomes a durable `Foreign` row
@@ -6995,6 +6996,8 @@ impl Meta {
                         LogRecord::Completed { .. }
                             | LogRecord::Refused { .. }
                             | LogRecord::InboxAck { .. }
+                            | LogRecord::RequesterFloor { .. }
+                            | LogRecord::Unvouched { .. }
                     ) || !jseq.is_some_and(|j| skipped_rows.contains(&j))
                 })
                 .cloned()

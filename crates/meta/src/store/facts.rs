@@ -701,11 +701,10 @@ impl Unshipped {
             return Ok((!self.unvouched.contains(k)).then(|| trims::LOGGED.into()));
         }
         if k.starts_with(local::DELEG_LOG_IDX_PREFIX.as_bytes()) {
-            let gen = gen_of(k, local::DELEG_LOG_IDX_PREFIX)?;
-            if let Some(low) = self.streams.get(&gen) {
-                let idx = number(v)?.min(low.saturating_sub(1));
-                return Ok(Some(idx.to_string().into_bytes()));
-            }
+            let low = self.streams.get(&gen_of(k, local::DELEG_LOG_IDX_PREFIX)?);
+            let idx = number(v)?.min(low.map_or(u64::MAX, |low| low.saturating_sub(1)));
+            // (0, an index put back to the start, is what no row says.)
+            return Ok((idx > 0).then(|| idx.to_string().into_bytes()));
         }
         if k.starts_with(local::DELEG_VOID_CUT_PREFIX.as_bytes()) {
             // (A cut past every unshipped end's is one the log raised.)

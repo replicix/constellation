@@ -503,21 +503,81 @@ fn an_own_trimmed_replay_becomes_a_copy_or_is_kept_aside() {
     assert!(h.meta.get_xattr(ROOT_INO, "user.v").unwrap().is_none());
 }
 
-/// An op nobody was answered for is forgotten, as any refused one is.
+/// A node that takes over runs its queue itself. The refused op stays in it
+/// for the drain, and a later one on its keys waits behind it.
+#[test]
+fn a_takeover_leaves_a_trimmed_replay_and_what_follows_it_to_the_drain() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    h.meta.begin_bootstrap().unwrap();
+    h.meta.finish_bootstrap().unwrap();
+    let floor = constellation_meta::FloorPins {
+        floor: 3,
+        pins: Vec::new(),
+    };
+    h.meta.journal_requester_floor(1, 1, &floor).unwrap();
+    let (trimmed, later) = (h.rid(3), h.rid(4));
+    let tag = Default::default();
+    h.meta.queue_replay(trimmed, &set("one"), &tag).unwrap();
+    h.meta.queue_replay(later, &set("two"), &tag).unwrap();
+    let clk = h.clk();
+    h.core
+        .replay_queue_locally(clk, &h.meta, &mut Vec::new())
+        .unwrap();
+    let queued = h.meta.pending_replays().unwrap();
+    let rids: Vec<Rid> = queued.iter().map(|q| q.rid).collect();
+    assert_eq!(rids, [trimmed, later]);
+
+    // What is kept aside is out of the queue for good.
+    let seq = queued[0].queue_seq;
+    let reason = "a test".to_string();
+    crate::replica::Replica::set_replay_aside(&h.meta, seq, reason).unwrap();
+    let left = h.meta.pending_replays().unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].rid, later);
+}
+
+/// An op nobody was answered for is forgotten, as any refused one is: known so
+/// from its queue row, or from this run's memory alone.
 #[test]
 fn an_unvouched_replay_nobody_was_answered_for_is_forgotten() {
-    let mut r = Harness::new(2);
-    let rid = r.rid(3);
-    r.meta
-        .queue_replay(rid, &set("one"), &Default::default())
-        .unwrap();
-    let queue_seq = r.meta.pending_replays().unwrap()[0].queue_seq;
-    r.meta.mark_replay_unacked(queue_seq).unwrap();
-    let row = [LogRecord::Unvouched { rid }];
-    crate::replica::Replica::apply_segment(&r.meta, 1, 1, 0, &[], &[], &row).unwrap();
-    r.core.on_drain_tick(r.clk(), &r.meta, &mut Vec::new());
-    assert!(r.meta.pending_replays().unwrap().is_empty());
-    assert!(r.meta.replays_set_aside().unwrap().is_empty());
+    for marked in [true, false] {
+        let mut r = Harness::new(2);
+        let rid = r.rid(3);
+        r.meta
+            .queue_replay(rid, &set("one"), &Default::default())
+            .unwrap();
+        let queue_seq = r.meta.pending_replays().unwrap()[0].queue_seq;
+        if marked {
+            r.meta.mark_replay_unacked(queue_seq).unwrap();
+        } else {
+            r.core.replay.unacked.insert(rid);
+        }
+        let row = [LogRecord::Unvouched { rid }];
+        crate::replica::Replica::apply_segment(&r.meta, 1, 1, 0, &[], &[], &row).unwrap();
+        r.core.on_drain_tick(r.clk(), &r.meta, &mut Vec::new());
+        assert!(r.meta.pending_replays().unwrap().is_empty(), "{marked}");
+        assert!(r.meta.replays_set_aside().unwrap().is_empty(), "{marked}");
+    }
+}
+
+/// A refusal of which the log would say nothing is no answer: the requester
+/// asks again.
+#[test]
+fn a_refusal_that_cannot_be_journaled_is_not_given() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let rid = h.rid(3);
+    constellation_meta::fail_journal_writes_on_this_thread_for_tests(1);
+    let refuse = |h: &mut Harness| {
+        let asker = super::Asker::Remote;
+        h.core.refuse_unvouched(rid, asker, &h.meta)
+    };
+    assert_eq!(refuse(&mut h), MutateOutcome::Busy);
+    assert_eq!(h.core.stats.unvouched_refusals, 0);
+    let refused = MutateOutcome::Errno(constellation_meta::OUTCOME_TRIMMED_CODE);
+    assert_eq!(refuse(&mut h), refused);
+    assert!(h.meta.unvouched(rid).unwrap());
 }
 
 /// Whose row of the requester's is held back.

@@ -1867,12 +1867,9 @@ impl Core {
                 self.stats.stranded_replayed += 1;
                 replica.forget_replay(queued.queue_seq)?;
             }
-            // (Left queued: the drain takes it aside once the log has the
-            // row. Held, the later entries on its keys wait with it.)
-            Err(constellation_meta::MetaError::OutcomeTrimmed) => {
-                self.refuse_unvouched(queued.rid, asker, replica);
-                held.hold();
-            }
+            // (Left to the drain, which has it refused and, once the log says
+            // so, takes it aside. The later entries on its keys wait with it.)
+            Err(constellation_meta::MetaError::OutcomeTrimmed) => held.hold(),
             Err(error) => {
                 // A refusal here is final (the replay is satisfied, or
                 // becomes a conflict copy), so it is the rid's outcome,

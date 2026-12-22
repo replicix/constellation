@@ -11305,6 +11305,11 @@ A node that had tailed the log was not affected.
   back but one without before-images, and a journal with such a row was never
   published. The log keeps all segments after the last commit meanwhile, and
   mounts replay them. `status` shows the wait (`held.publish_waits_drop`).
+- Every replica that holds the same log knows the same facts, however the rows
+  reached it. A backup that installed a holder's rows ahead of the log takes
+  the floors and the `unvouched` rows from the segment that carries them, and a
+  holder that ships its predecessor's tail again notes, as the rows ship, which
+  transactions of the tail the log names now.
 - A load puts the facts in before it replays the log, and replays the log as a
   tail applies it, fencing included.
 - **Not known is never taken for never happened.** A store records whether it

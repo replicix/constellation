@@ -2,7 +2,7 @@
 //! does: the namespace of the commit and what the commit says of the log
 //! (`Meta::load_log_facts`), and nothing else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use constellation_authority::NodeId;
@@ -30,6 +30,7 @@ fn is_fact(record: &LogRecord) -> bool {
             | LogRecord::Refused { .. }
             | LogRecord::InboxAck { .. }
             | LogRecord::RequesterFloor { .. }
+            | LogRecord::Unvouched { .. }
             | LogRecord::TailFollows { .. }
             | LogRecord::TailFollowsThrough { .. }
             | LogRecord::TailOf { .. }
@@ -138,15 +139,25 @@ fn end_of_batch(k: &[u8], said: &[u8], log: Option<&Vec<u8>>, applied: u64, acks
             .all(|(_, _, (n, i))| (*n, u64::from(*i)) > said)
 }
 
-async fn acks_of(log_store: &LogStore) -> Result<Acks, String> {
-    let (mut acks, mut next, mut max_epoch) = (Acks::new(), 1, 0);
+/// Whether `k` is the end of a delegation the log never grants: a node ends
+/// it once the log proves that (ADR-43), if it had heard of the grant.
+fn never_granted(k: &[u8], said: &[u8], log: Option<&Vec<u8>>, granted: &BTreeSet<u64>) -> bool {
+    let gen = k.strip_prefix(b"kdeleg_void_cut:");
+    let gen = gen.and_then(|k| std::str::from_utf8(k).ok()?.parse().ok());
+    gen.is_some_and(|gen| !granted.contains(&gen)) && said == b"0" && log.is_none()
+}
+
+/// The inbox positions of the whole log, and the delegations it grants.
+async fn read_log(log_store: &LogStore) -> Result<(Acks, BTreeSet<u64>), String> {
+    let (mut acks, mut granted) = (Acks::new(), BTreeSet::new());
+    let (mut next, mut max_epoch) = (1, 0);
     loop {
         let run = log_store
             .get_run(next, 8)
             .await
             .map_err(|e| e.to_string())?;
         if run.is_empty() {
-            return Ok(acks);
+            return Ok((acks, granted));
         }
         for (seq, payload) in run {
             next = seq + 1;
@@ -156,6 +167,10 @@ async fn acks_of(log_store: &LogStore) -> Result<Acks, String> {
                 continue;
             }
             max_epoch = max_epoch.max(seg.epoch);
+            granted.extend(seg.records.iter().filter_map(|r| match r {
+                LogRecord::DelegateNode { gen, .. } => Some(*gen),
+                _ => None,
+            }));
             acks.extend(seg.records.iter().filter_map(|r| match *r {
                 LogRecord::InboxAck { epoch, node, n, i } => Some((seq, (epoch, node), (n, i))),
                 _ => None,
@@ -205,7 +220,7 @@ pub async fn check(log_store: LogStore, commits: &[CommitRecord]) -> Result<(), 
     // (`JoinFrom::NamespaceOnly`: who knows only a part says so.)
     let whole = (b"klog_facts".to_vec(), b"whole".to_vec());
     commits.retain(|c| c.facts.contains(&whole));
-    let acks = acks_of(&log_store).await?;
+    let (acks, granted) = read_log(&log_store).await?;
     let meta = Meta::open_in_memory().map_err(|e| e.to_string())?;
     let (mut at, mut max_epoch) = (0, 0);
     for commit in commits {
@@ -244,6 +259,7 @@ pub async fn check(log_store: LogStore, commits: &[CommitRecord]) -> Result<(), 
             log != Some(*v)
                 && !floor_ahead(k, v, log)
                 && !end_of_batch(k, v, log, commit.applied, &acks)
+                && !never_granted(k, v, log, &granted)
         };
         // Which outcomes a holder has trimmed is its own, and the commit says
         // it: `trimmed_only`.

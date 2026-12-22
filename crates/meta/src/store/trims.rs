@@ -275,6 +275,8 @@ impl Meta {
         if kv_get_tx(&tx, &self.local, &unvouched_key(rid))?.is_some() {
             return Ok(());
         }
+        #[cfg(any(test, feature = "test-util"))]
+        super::backup::injected_journal_fault()?;
         let local = self.begin_local(&tx)?;
         let seq = journal::next_seq_tx(&mut tx, &self.local)?;
         tx.insert(

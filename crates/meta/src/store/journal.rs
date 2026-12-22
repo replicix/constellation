@@ -850,6 +850,12 @@ impl Drop for PendingCompletionGuard {
     }
 }
 
+/// `local`: this, then a journal seq: a `TailOf` row of this node's journal,
+/// of which nothing is noted yet. What it says of the log is true once it has
+/// shipped, and is noted then (`member::note_shipped_tails_tx`), as every
+/// replica that applies the segment does.
+pub(crate) const TAIL_UNNOTED: &str = "tail_unnoted:";
+
 /// Append `record` under a fresh seq, in the caller's write transaction.
 ///
 /// Plan 30 §M2: if `execute` (`mutate.rs`) has a rid pending completion
@@ -875,6 +881,9 @@ pub(crate) fn append_tx(
     tx.insert(journal, seq_key(seq), record.to_postcard()?);
     OwnRows::note(seq, record);
     NamingRows::note(seq, record);
+    if matches!(record, LogRecord::TailOf { .. }) {
+        crate::store::kv_set_tx(tx, local, &format!("{TAIL_UNNOTED}{seq:020}"), "");
+    }
     if matches!(record, LogRecord::DelegateNodeEnded { .. }) {
         // WP6.2b: counted until its row is acked or stranded
         // (`Meta::clear_marks_of_shipped_ends_tx`).

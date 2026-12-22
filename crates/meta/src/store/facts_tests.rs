@@ -205,8 +205,8 @@ fn every_kind_of_tail_and_stream_row_is_carried() {
         "deleg_fill:5:2",
         "deleg_log_idx:5",
         "deleg_void_cut:5",
-        "member_extent:3",
-        "member_named:3",
+        "member_extent:3:00000000000000000009",
+        "member_named:3:9",
         "member_reship:3",
         "member_reshipped:3",
         "member_settled_below",
@@ -617,4 +617,114 @@ fn a_loaded_store_knows_what_was_trimmed() {
 
     let old = load(1, None);
     assert!(old.trims_unscoped(), "a commit without facts says nothing");
+}
+
+/// The rows a backup installed ahead of the log are skipped in the segment
+/// that carries them, but not what only the log's word sets: a floor, or that
+/// nobody vouches for a rid.
+#[test]
+fn a_segment_installed_ahead_still_says_what_it_says_beside_the_namespace() {
+    let meta = Meta::open_in_memory().expect("open");
+    let floor = FloorPins {
+        floor: 9,
+        pins: vec![(4, 5)],
+    };
+    let rows = [
+        LogRecord::RequesterFloor {
+            node: 7,
+            incarnation: 2,
+            floor: floor.floor,
+            pins: floor.pins.clone(),
+        },
+        LogRecord::Unvouched { rid: rid(3) },
+    ];
+    for (seq, row) in (1..).zip(&rows) {
+        meta.install_streamed(3, 1, seq, seq, std::slice::from_ref(row))
+            .expect("install");
+    }
+    assert_eq!(meta.requester_floor(7, 2).expect("read"), None, "setup");
+    let origins = [(0, 0); 2];
+    meta.apply_segment_rows(1, 3, 2, &[1, 2], &origins, &rows, &TouchSet::default())
+        .expect("segment");
+    assert_eq!(meta.requester_floor(7, 2).expect("read"), Some(floor));
+    assert!(meta.unvouched(rid(3)).expect("read"));
+}
+
+/// A holder that ships its predecessor's tail again knows, once the log has
+/// it, what every replica that applies the segment knows: which transactions
+/// of the tail the log names. Not before.
+#[test]
+fn a_shipped_tail_is_known_to_its_shipper_as_to_the_others() {
+    let create = |seq: u64| LogRecord::Create {
+        parent: ROOT_INO,
+        name: format!("f{seq}"),
+        ino: (1 << 40) | (seq + 1),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        time_ns: 5,
+    };
+    let tail: Vec<crate::BackupTx> = (0..2)
+        .map(|n| crate::BackupTx {
+            first: 2 * n + 1,
+            last: 2 * n + 2,
+            records: vec![create(n), LogRecord::Completed { rid: rid(n) }],
+            origin: (0, 0),
+        })
+        .collect();
+    let a = Meta::open_in_memory().expect("open");
+    a.backup_append(1, &tail).expect("copy");
+    let args = crate::store::spec::TailArgs {
+        epoch: 1,
+        through: 4,
+        config_version: 3,
+        class: None,
+    };
+    let report = a.reship_at_takeover(None, Some(args)).expect("takeover");
+    assert_eq!(report.tail_applied, 2, "setup: {report:?}");
+    a.journal_inbox_ack(ack(1, 0), None).expect("ack");
+    let named = |tree: &Option<Tree>| {
+        let tree = tree.as_ref().expect("facts");
+        let member = tree.iter().filter(|(k, _)| k.starts_with(b"kmember_"));
+        member
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Tree>()
+    };
+    let journal = a.take_journal(usize::MAX).expect("journal");
+    assert_eq!(journal.len(), 7, "setup: {journal:?}");
+    assert_eq!(named(&publish(&a, None)), Tree::new(), "nothing shipped");
+
+    // The second segment ends in a position of the holder's own.
+    let (first, second) = journal.split_at(3);
+    let b = Meta::open_in_memory().expect("open");
+    for (seq, rows) in (1..).zip([first, second]) {
+        let (seqs, records): (Vec<u64>, Vec<LogRecord>) = rows.iter().cloned().unzip();
+        a.ack_journal_rows_at(&seqs, seq).expect("ack");
+        let origins = vec![(0, 0); seqs.len()];
+        let through = *seqs.last().expect("a row");
+        let none = TouchSet::default();
+        b.apply_segment_rows(seq, 2, through, &seqs, &origins, &records, &none)
+            .expect("segment");
+        let (said, log) = (named(&publish(&a, None)), named(&publish(&b, None)));
+        assert!(!log.is_empty(), "setup");
+        assert_eq!(said, log, "after segment {seq}");
+    }
+    let left = a.db.read_tx().prefix(&a.local, journal::TAIL_UNNOTED);
+    assert_eq!(left.count(), 0, "the marks are gone");
+}
+
+/// An index put back to the start of a stream says nothing, and is no row.
+#[test]
+fn a_stream_of_which_the_log_has_nothing_is_not_named() {
+    let a = Meta::open_in_memory().expect("open");
+    let gen = (3 << 32) | 1;
+    {
+        let position = crate::session::Position::ZERO;
+        let _g = journal::PendingDelegate::set(gen, Some(1), position);
+        run(&a, 1);
+    }
+    a.note_log_idx(gen, 1).expect("index");
+    let tree = publish(&a, None).expect("facts");
+    let key = format!("kdeleg_log_idx:{gen}");
+    assert_eq!(tree.get(key.as_bytes()), None);
 }

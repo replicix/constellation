@@ -63,7 +63,7 @@
 
 use super::backup::tail_key;
 use super::local::RowCommit;
-use super::{kv_get_tx, kv_set_tx, Meta};
+use super::{journal, kv_get_tx, kv_set_tx, Meta};
 use crate::error::MetaError;
 use crate::locks::LockTag;
 use crate::mutate::MutateOp;
@@ -396,6 +396,47 @@ pub(crate) fn note_log_tail_tx(
         changed |= kv_raise(tx, meta, settled_below_key(), lo)?;
     }
     Ok(changed)
+}
+
+/// [`note_log_tail_tx`] for the segment that carries this node's rows `seqs`,
+/// if one of them begins a re-shipped transaction: the node applies no segment
+/// of its own. Before the rows go. All of the segment's rows are read, as at a
+/// replica that applies it: what a `TailOf` says is taken from the rows after
+/// it, and both are to note the same.
+pub(crate) fn note_shipped_tails_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    seqs: &[u64],
+) -> Result<(), MetaError> {
+    let mut marks = Vec::new();
+    for guard in tx.prefix(&meta.local, journal::TAIL_UNNOTED) {
+        let key = String::from_utf8_lossy(&guard.key()?).into_owned();
+        let seq = key
+            .strip_prefix(journal::TAIL_UNNOTED)
+            .and_then(|seq| seq.parse::<u64>().ok())
+            .ok_or_else(|| MetaError::Invalid("tail mark key".into()))?;
+        marks.push((key, seq));
+    }
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let shipped: BTreeSet<u64> = seqs.iter().copied().collect();
+    if marks.iter().any(|(_, seq)| shipped.contains(seq)) {
+        let mut records = Vec::with_capacity(shipped.len());
+        for seq in &shipped {
+            if let Some(v) = tx.get(&meta.journal_ks, journal::seq_key(*seq))? {
+                records.push(LogRecord::from_postcard(&v)?);
+            }
+        }
+        note_log_tail_tx(tx, meta, 0, &records, None)?;
+    }
+    for (key, seq) in marks {
+        // (A row that left the journal otherwise says nothing.)
+        if shipped.contains(&seq) || !tx.contains_key(&meta.journal_ks, journal::seq_key(seq))? {
+            tx.remove(&meta.local, key);
+        }
+    }
+    Ok(())
 }
 
 /// Plan 46 M1.4 step 4 (SHOULD-3): how far a re-ship of `epoch`'s own tail

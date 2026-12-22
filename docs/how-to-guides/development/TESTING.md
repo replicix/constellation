@@ -4235,6 +4235,58 @@ and `cargo test -p constellation-authority --test sim fresh_taker` hold the test
 | `unshipped_unvouched_carried` | an `Unvouched` that has not shipped is carried | `a_loaded_store_knows_what_was_trimmed` |
 | `trims_not_read_after_load` | a loaded store goes on not knowing what was trimmed | `a_loaded_store_knows_what_was_trimmed` |
 | `bad_row_not_doubted` | an outcome that does not decode is as if it never was | `a_row_that_does_not_decode_makes_the_facts_not_whole` |
+| `stream_idx_zero_named` | a stream index put back to 0 is named | `a_stream_of_which_the_log_has_nothing_is_not_named` |
+| `streamed_floor_skipped`, `streamed_unvouched_skipped` | a backup that installed the row ahead of the log skips it in the segment | `a_segment_installed_ahead_still_says_what_it_says_beside_the_namespace` |
+| `shipped_tail_unnoted`, `unshipped_tail_noted`, `tail_noted_without_its_records`, `tail_mark_kept` | a holder that ships a tail again does not note what the log names now, notes it early, reads less than the segment, or keeps the mark | `a_shipped_tail_is_known_to_its_shipper_as_to_the_others` |
+
+## Trimmed outcomes (ADR-88): mutation rows
+
+`cargo test -p constellation-meta --lib trims_tests`,
+`cargo test -p constellation-authority --lib -- deadrid d11g` and
+`cargo test -p constellation-engine --lib mount_record` hold the tests of the
+trim marks, the pins and the rows nobody vouches for. No simulated run may
+refuse an op for a trimmed outcome (O7); `AUTHORITY_SIM_TRIM_MS` shortens the
+retention to have outcomes trimmed in one.
+
+| row | mutation | killer |
+|---|---|---|
+| `pin_not_published` | a requester does not name the ops it may still replay | `a_held_row_below_the_floor_is_pinned_and_runs_at_the_next_holder`, `a_requester_that_slept_does_not_run_an_answered_op_again` and 7 more |
+| `floor_not_held_to_read` | a floor rises though those ops cannot be read | `a_floor_waits_for_rows_that_cannot_be_read` |
+| `floor_moves_without_read` | a floor rises over ops that could not be read | `a_floor_waits_for_rows_that_cannot_be_read` |
+| `new_rows_not_read` | the kept list of those ops misses a new row | `the_rows_a_requester_may_replay_are_named` |
+| `queue_change_unnoticed` | the kept list misses a change of the replay queue | `the_rows_a_requester_may_replay_are_named` |
+| `pins_without_shadows` | an op with a live shadow is not pinned | `the_rows_a_requester_may_replay_are_named` |
+| `pins_without_queue` | a queued op is not pinned | `the_rows_a_requester_may_replay_are_named` |
+| `pins_without_journal` | an op in a held journal row is not pinned | `the_rows_a_requester_may_replay_are_named` |
+| `adopted_lost_on_error` | a read error loses the adopted rids | `the_rows_a_requester_may_replay_are_named` |
+| `adopted_not_named` | an adopted rid is not pinned | `the_rows_a_requester_may_replay_are_named` |
+| `trimmed_rid_runs` | an op at or below the mark runs | `a_holder_loaded_from_a_commit_does_not_run_a_queued_op_again`, `a_holder_that_knows_the_floor_from_the_log_does_not_run_a_queued_op_again` and 5 more |
+| `mark_not_moved` | a trim does not move the mark | `a_pinned_rid_below_the_mark_runs`, `a_rebuilt_store_takes_over_what_the_side_does_not_know` and 2 more |
+| `mark_ignored` | a rid at or below the mark counts as never seen | `a_pinned_rid_below_the_mark_runs`, `a_rebuilt_store_takes_over_what_the_side_does_not_know` and 2 more |
+| `mark_alone` | the mark kills a pinned rid too | `a_pinned_rid_below_the_mark_runs`, `a_store_from_a_commit_or_an_older_version_does_not_know` |
+| `outcome_not_looked_at` | a rid with an outcome counts as trimmed | `an_unvouched_rid_keeps_its_outcome_and_runs_nowhere` |
+| `unknown_of_all_after_scope` | a store that does not know what was trimmed doubts every later incarnation | `only_incarnations_from_before_the_load_are_in_doubt` |
+| `scope_doubts_nobody` | such a store doubts nobody | `only_incarnations_from_before_the_load_are_in_doubt` |
+| `scope_widened_again` | a later mount widens the doubt again | `only_incarnations_from_before_the_load_are_in_doubt` |
+| `load_keeps_known` | a load without facts goes on as if it knew | `a_rebuilt_store_takes_over_what_the_side_does_not_know`, `a_store_from_a_commit_or_an_older_version_does_not_know` and 1 more |
+| `old_store_known` | a store of an older version counts as knowing | `a_store_from_a_commit_or_an_older_version_does_not_know` |
+| `rebuild_drops_all` | a rebuild drops what was trimmed | `a_rebuilt_store_takes_over_what_the_side_does_not_know`, `an_unvouched_rid_keeps_its_outcome_and_runs_nowhere` and 1 more |
+| `rebuild_drops_unknown` | a rebuild drops the doubt | `a_rebuilt_store_takes_over_what_the_side_does_not_know` |
+| `rebuild_drops_scope` | a rebuild drops the scope of the doubt | `only_incarnations_from_before_the_load_are_in_doubt` |
+| `rebuild_drops_unvouched` | a rebuild drops the `unvouched` rows | `an_unvouched_rid_keeps_its_outcome_and_runs_nowhere` |
+| `unvouched_not_obeyed` | an op nobody vouches for runs | `an_unvouched_rid_keeps_its_outcome_and_runs_nowhere`, `an_unvouched_row_counts_once_the_log_has_it` |
+| `unvouched_not_applied` | an `Unvouched` of the log is not kept | `an_unvouched_rid_keeps_its_outcome_and_runs_nowhere` |
+| `unshipped_unvouched_counts` | an `Unvouched` that has not shipped settles the op | `an_unvouched_row_counts_once_the_log_has_it` |
+| `stranded_unvouched_stays` | one that never reached the log stays | `an_unvouched_row_counts_once_the_log_has_it` |
+| `outcome_after_unvouched` | the op is set aside though the log has its outcome | `a_holder_loaded_from_a_commit_does_not_run_a_queued_op_again`, `a_replay_nobody_can_vouch_for_is_kept_aside` and 3 more |
+| `unacked_set_aside` | an op nobody was answered for is kept aside | `an_unvouched_replay_nobody_was_answered_for_is_forgotten` |
+| `content_not_copied` | content is kept aside, not copied | `an_own_trimmed_replay_becomes_a_copy_or_is_kept_aside` |
+| `unjournaled_refusal_final` | a refusal that could not be journaled is given | `a_refusal_that_cannot_be_journaled_is_not_given` |
+| `inbox_position_not_answered` | a refused inbox op does not answer its position | `an_inbox_replay_of_a_trimmed_rid_is_logged_as_unvouched` |
+| `own_replay_forgotten` | a holder forgets its own refused op | `a_takeover_leaves_a_trimmed_replay_and_what_follows_it_to_the_drain` |
+| `aside_stays_queued` | an op kept aside stays in the queue | `a_takeover_leaves_a_trimmed_replay_and_what_follows_it_to_the_drain` |
+| `own_mount_doubted` | a node doubts its own current incarnation | `a_loaded_replica_doubts_only_the_incarnations_before_it` |
+| `no_record_not_doubted` | a node without a mount record doubts nobody | `a_loaded_replica_doubts_only_the_incarnations_before_it` |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 
@@ -6630,8 +6682,8 @@ on both and pin a rule the fix must keep.
 | floor range cap (meta) | past 256 pin ranges the floor is held back; every seq it covers is dead or listed; the most pins fit an eighth of a frame (engine `echo_wire`) |
 
 Oracles (strict on every configuration): **O2** a final refusal a requester is
-sent has the decider's row before it leaves (`unjournaled_refusals`, the
-forward-reply subset, except a frozen epoch's `EROFS`, which its requester
+sent has the decider's row before it leaves (an `Unvouched` for the one that
+decides nothing; `unjournaled_refusals`, the forward-reply subset, except a frozen epoch's `EROFS`, which its requester
 holds back); **O6** a rid with both an executed and a refusal row in the log
 (`refused_and_completed`); **O7** a journal replay (`DoubtFence::from_journal`)
 is never answered `Fenced { gen: 0 }`, the below-floor discard, and an inbox
