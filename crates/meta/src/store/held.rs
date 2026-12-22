@@ -3159,7 +3159,7 @@ impl Meta {
         };
         if !refused_rids.is_empty() && (sequencer || stream_live) {
             let _own = plan.stream.map(|(gen, _)| {
-                journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO)
+                journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO)
             });
             // (Of the stream's configuration, as the record: seed 435's next
             // row.)
@@ -4147,7 +4147,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }
@@ -4264,7 +4264,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }
@@ -4369,7 +4369,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }
@@ -4820,7 +4820,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }
@@ -4905,7 +4905,7 @@ mod tests {
         .encode();
         meta.enroll_remote_chunks(file, &[away], 1).unwrap();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_with_base(file, None, &manifest, 7, None, None)
                 .unwrap();
         }
@@ -4977,7 +4977,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }
@@ -5086,7 +5086,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }
@@ -5175,7 +5175,7 @@ mod tests {
                 chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
             }
             .encode();
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(ino, None, &manifest, 7, None, None, &[hash])
                 .unwrap();
             hash
@@ -5258,7 +5258,7 @@ mod tests {
         }
         .encode();
         {
-            let _g = journal::PendingDelegate::set(gen, None, crate::session::Position::ZERO);
+            let _g = journal::PendingDelegate::set_without_op(gen, crate::session::Position::ZERO);
             meta.set_manifest_dirty(files[1], None, &manifest, 7, None, None, &[hash])
                 .unwrap();
         }

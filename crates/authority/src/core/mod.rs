@@ -3833,7 +3833,7 @@ impl Timer {
 pub const SHIPPED_TOUCH_WINDOW: usize = 64;
 
 /// Fix 1810's sim statistic: the ops a binding unshipped-append cap holds
-/// ([`Core::stream_deps_reached_for`]) and the ones it let go since the last
+/// ([`Core::stream_turn`]) and the ones it let go since the last
 /// fold into [`Stats`], as `(held ms, class)`: 0 a strand came between, 1 none (shipped), 2 left
 /// the parked list unreached.
 #[derive(Default)]
@@ -4150,8 +4150,6 @@ pub struct Core {
     /// of the first binding check and the strand tally then. Resolved into
     /// `stats` by the check that reaches, at the end of the event.
     deps_cap_ops: std::sync::Mutex<DepsCapOps>,
-    /// Set by the last dependency check when the cap was what bound.
-    last_cap_bound: std::sync::atomic::AtomicBool,
     pub stats: Stats,
 }
 
@@ -4273,7 +4271,6 @@ impl Core {
             stopped: false,
             deps_capped: std::sync::atomic::AtomicU64::new(0),
             deps_cap_ops: std::sync::Mutex::new(DepsCapOps::default()),
-            last_cap_bound: std::sync::atomic::AtomicBool::new(false),
             stats: Stats::default(),
             cfg,
         }
@@ -5074,7 +5071,6 @@ impl Core {
                         echo,
                         run_by: None,
                         from_journal: df.from_journal,
-                        append_mark: None,
                     },
                     replica,
                     out,

@@ -68,6 +68,13 @@ pub enum MetaError {
     #[error("the operation may have run before; its outcome is no longer kept")]
     OutcomeTrimmed,
 
+    /// ADR-55: the core's own execution in a stream it holds, refused under
+    /// the writer lock because what the op rests on is not in the log
+    /// (`Meta::stream_premise`). Nothing was journaled; the core parks the
+    /// op. Never an answer to an application.
+    #[error("the op rests on a row that is not in the log ({0:?})")]
+    PremiseNotMet(crate::StreamPremise),
+
     /// Plan 46 M1.2 step 5 (c3-spec D3): a record of the predecessor's
     /// sealed tail that does not apply to the state the tail was built on.
     /// The takeover's re-ship is one store transaction (`Meta::
@@ -145,6 +152,7 @@ impl MetaError {
             OutcomeTrimmed => OUTCOME_TRIMMED_CODE,
             LockLapsed
             | NotAdmitted
+            | PremiseNotMet(_)
             | BootstrapInterrupted
             | StoreFault(_)
             | InoReserveExhausted { .. }

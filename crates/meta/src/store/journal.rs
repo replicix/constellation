@@ -142,8 +142,8 @@ impl PendingLocalOp {
     }
 
     /// The op of the execution under way, if it is one.
-    pub(crate) fn with<R>(f: impl FnOnce(&crate::mutate::MutateOp) -> R) -> Option<R> {
-        PENDING_OP.with(|c| c.borrow().as_ref().and_then(|(_, op)| op.as_ref()).map(f))
+    pub(crate) fn with<R>(f: impl FnOnce(Option<&crate::mutate::MutateOp>) -> R) -> R {
+        PENDING_OP.with(|c| f(c.borrow().as_ref().and_then(|(_, op)| op.as_ref())))
     }
 
     /// Taken by the first journaled transaction that finishes while it is
@@ -528,6 +528,10 @@ pub(crate) struct PendingDelegate {
     /// [`PendingDelegate::set_release`] sets it, and only after checking
     /// the records, so no caller can mark a row that carries an op.
     release_only: bool,
+    /// The row runs no op (a refusal, a cut), so it rests on nothing
+    /// (`Meta::check_stream_premise_at_write`); the gate fence holds for it.
+    /// Private, as `release_only`: [`PendingDelegate::set_without_op`].
+    without_op: bool,
 }
 
 impl PendingDelegate {
@@ -543,9 +547,30 @@ impl PendingDelegate {
                 deps,
                 own: false,
                 release_only: false,
+                without_op: false,
             }))
         });
         PendingDelegateGuard
+    }
+
+    /// [`Self::set`] for this node's own row of the stream that runs no op:
+    /// a refusal or a cut.
+    pub(crate) fn set_without_op(gen: u64, deps: crate::session::Position) -> PendingDelegateGuard {
+        PENDING_DELEGATE.with(|c| {
+            c.set(Some(PendingDelegate {
+                gen,
+                idx: None,
+                deps,
+                own: false,
+                release_only: false,
+                without_op: true,
+            }))
+        });
+        PendingDelegateGuard
+    }
+
+    pub(crate) fn runs_no_op(&self) -> bool {
+        self.without_op
     }
 
     /// Whether the row carries release records only (see
@@ -585,6 +610,7 @@ impl PendingDelegate {
                 deps,
                 own: false,
                 release_only: true,
+                without_op: true,
             }))
         });
         Ok(PendingDelegateGuard)
@@ -605,6 +631,7 @@ impl PendingDelegate {
                 deps,
                 own: true,
                 release_only: false,
+                without_op: false,
             }))
         });
         PendingDelegateGuard

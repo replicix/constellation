@@ -8139,9 +8139,14 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                     .chain(operator_failures.lock().unwrap().iter())
                     .cloned()
                     .collect();
+                let held: Vec<_> = (cluster.ids().into_iter())
+                    .map(|id| (id, cluster.get(id).view().stats))
+                    .map(|(id, st)| (id, st.deps_cap_open, st.deleg_not_admitted))
+                    .collect();
                 failures.lock().unwrap().push(format!(
                     "a client op was never answered within {client_cap:?} of simulated time; \
-                     waiting: {:?}{}",
+                     waiting: {:?}; held by the append rule (node, ops, refused at the write): \
+                     {held:?}{}",
                     super::node::WAITING.lock().unwrap(),
                     if recorded.is_empty() {
                         String::new()
@@ -9626,11 +9631,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         cfg.abandon_after_ms.is_some(),
     )?;
     // ADR-55's append rule: an own op it holds has a deadline that ends it.
-    if let Some((node, st)) = report
-        .stats
-        .iter()
-        .find(|(_, st)| st.deps_cap_undated > 0)
-    {
+    if let Some((node, st)) = report.stats.iter().find(|(_, st)| st.deps_cap_undated > 0) {
         return Err(format!(
             "append rule: node {node} held an op of its own past its deadline, {} time(s)",
             st.deps_cap_undated

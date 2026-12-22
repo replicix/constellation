@@ -765,6 +765,34 @@ pub(crate) struct ParkedDeleg {
     /// forwarded attempt (`from != 0`, not a settle) older than
     /// `Deadlines::inbox_read_fresh` is not executed when its wait ends.
     pub arrived: WaitMs,
+    /// ADR-55: what its premise was judged against when it rested on an
+    /// append with no proof; it is judged again once that has changed.
+    pub unproven_at: Option<PremiseStamp>,
+}
+
+/// What can change the verdict on an op that rests on an unshipped append
+/// ([`Core::premise_stamp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PremiseStamp {
+    /// The journal shipped through here, `None` when it cannot be read.
+    acked: Option<u64>,
+    group: u64,
+    /// (A strand runs at a newer tenure's segment, or in a takeover.)
+    applied: Option<u64>,
+    stranded: u64,
+    tenure: bool,
+}
+
+/// What an op of a stream this node holds does now ([`Core::stream_turn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamTurn {
+    Run,
+    /// It rests on an append with no proof yet.
+    Unproven,
+    /// This replica lacks what its `deps` name.
+    Absent,
+    /// What it rests on is gone for good: refused, journaled.
+    Refuse,
 }
 
 /// Why a released park is too old to run ([`Core::stale_park`]).
@@ -2888,43 +2916,54 @@ impl Core {
         deps: &Position,
         replica: &dyn Replica,
     ) -> bool {
-        self.stream_deps_reached_for(gen, deps, None, replica, None)
+        self.judge_stream_op(gen, 0, deps, None, replica) == StreamTurn::Run
     }
 
-    /// [`Self::stream_deps_reached`] for the op `(wait-clock ms now, from,
-    /// rid)`, whose time under a binding cap is tallied ([`Stats::deps_cap_open`]
-    /// and the fields beside it).
-    pub(crate) fn stream_deps_reached_for(
+    /// The turn of the op `rid` of `from` in stream `gen`; how long it waits
+    /// is tallied ([`Stats::deps_cap_open`] and the fields beside it). The
+    /// append rule and the own stream never hold a rid already decided here:
+    /// its outcome is answered.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_turn(
         &self,
+        now: Now,
         gen: u64,
+        from: NodeId,
+        rid: Rid,
+        op: &MutateOp,
         deps: &Position,
-        run: Option<(&MutateOp, u64)>,
         replica: &dyn Replica,
-        op: Option<(i64, NodeId, Rid)>,
-    ) -> bool {
-        self.last_cap_bound
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let reached = self.stream_deps_reached_inner(gen, deps, run, replica);
-        if let Some((at, from, rid)) = op {
-            let strands = self.stats.local_rolled_back + self.stats.rows_member_copied;
-            let capped = !reached
-                && self
-                    .last_cap_bound
-                    .load(std::sync::atomic::Ordering::Relaxed);
-            if let Ok(mut ops) = self.deps_cap_ops.lock() {
-                if capped {
-                    ops.open.entry((from, rid)).or_insert((at, strands));
-                } else if reached {
-                    if let Some((first, then)) = ops.open.remove(&(from, rid)) {
-                        ops.done.push((
-                            at.saturating_sub(first).max(0) as u64,
-                            u8::from(strands == then),
-                        ));
-                    }
-                }
+    ) -> StreamTurn {
+        let mut turn = self.judge_stream_op(gen, from, deps, Some(op), replica);
+        let held_by_rule =
+            turn == StreamTurn::Unproven || (turn != StreamTurn::Run && self.is_own_stream(gen));
+        if held_by_rule && Self::decided_here(rid, replica) {
+            turn = StreamTurn::Run;
+        }
+        let strands = self.stats.local_rolled_back + self.stats.rows_member_copied;
+        if let Ok(mut ops) = self.deps_cap_ops.lock() {
+            if matches!(turn, StreamTurn::Unproven | StreamTurn::Absent) {
+                let since = (now.wait.0, strands);
+                ops.open.entry((from, rid)).or_insert(since);
+            } else if let Some((first, then)) = ops.open.remove(&(from, rid)) {
+                ops.done.push((
+                    now.wait.0.saturating_sub(first).max(0) as u64,
+                    u8::from(strands == then),
+                ));
             }
         }
-        reached
+        turn
+    }
+
+    /// What [`Core::stream_turn`]'s verdict `Unproven` was given on.
+    fn premise_stamp(&self, replica: &dyn Replica) -> PremiseStamp {
+        PremiseStamp {
+            acked: replica.journal_acked_seq().ok(),
+            group: self.group_through(),
+            applied: replica.applied_seq().ok(),
+            stranded: self.stats.local_rolled_back + self.stats.rows_member_copied,
+            tenure: self.root_tenure(),
+        }
     }
 
     /// Fold the ops the cap let go since the last call into [`Stats`], and
@@ -2941,11 +2980,7 @@ impl Core {
                 .values()
                 .flat_map(|d| d.parked.iter().map(|p| (p.from, p.rid)))
                 .collect();
-            for (_, rid) in ops
-                .open
-                .keys()
-                .filter(|k| k.0 == 0 && parked.contains(*k))
-            {
+            for (_, rid) in ops.open.keys().filter(|k| k.0 == 0 && parked.contains(*k)) {
                 let armed = self
                     .clients
                     .get(rid)
@@ -2991,57 +3026,56 @@ impl Core {
         self.stats.deps_cap_open = ops.open.len() as u64;
     }
 
-    fn stream_deps_reached_inner(
+    pub(crate) fn judge_stream_op(
         &self,
         gen: u64,
+        from: NodeId,
         deps: &Position,
-        run: Option<(&MutateOp, u64)>,
+        op: Option<&MutateOp>,
         replica: &dyn Replica,
-    ) -> bool {
+    ) -> StreamTurn {
         use constellation_meta::StreamPremise;
-        let own = self.is_own_stream(gen) && self.root_tenure();
-        let here = if own {
+        let own = self.is_own_stream(gen);
+        // The premise is gone with its generation (R-H). This node's own op in
+        // its own stream does not run on `deps` taken afresh, which would
+        // forget the row its client may have read. Any other goes to the
+        // execution, which has a peer ask again, after its own replays, or
+        // takes the `deps` afresh (`delegate_execute_inner`).
+        let lost = if own && from == 0 {
+            StreamTurn::Refuse
+        } else {
+            StreamTurn::Run
+        };
+        if own && replica.deps_lost(deps) {
+            return lost;
+        }
+        let here = if own && self.root_tenure() {
             replica.reaches_streams(deps)
         } else {
             replica.reaches(deps)
         };
         if !here {
-            return false;
+            return StreamTurn::Absent;
         }
         // No append of this node's own as the root counts before the log or
         // its group has it: a restarted old root's appended rows raised its
         // session, and the newer tenure's log may never carry them (fix
         // 1810); under a tenure, a deposition strands the append, while the
         // stream's row, answered at once, stays.
-        let group = self.group_through();
-        // (No op given: the `deps` alone. A journal with no append needs no
-        // keys.)
-        let keys = run
-            .filter(|_| replica.holder_append_tip() != 0)
-            .map(|(op, _)| super::holder::keys_of_op_in(op, replica));
-        let mark = run.map_or(0, |(_, mark)| mark);
         let premise = replica
-            .stream_premise(gen, deps, keys.as_ref(), mark, group)
+            .stream_premise(gen, deps, op, self.group_through())
             .unwrap_or_else(|error| {
                 tracing::warn!(node = self.me(), %error, "cannot judge a stream op's premise; it waits");
-                StreamPremise::Unproven
+                StreamPremise::Absent
             });
         match premise {
-            StreamPremise::Holds => true,
-            // The own stream's premise is gone with its generation (R-H),
-            // under a tenure or after it: the op does not run on `deps`
-            // taken afresh, which would forget the row its client may have
-            // read. Its deadline refuses it for good. Elsewhere the
-            // execution refuses the op or takes its `deps` afresh
-            // (`delegate_execute_inner`).
-            StreamPremise::Lost => !self.is_own_stream(gen),
-            StreamPremise::Absent => false,
+            StreamPremise::Holds => StreamTurn::Run,
+            StreamPremise::Lost => lost,
+            StreamPremise::Absent => StreamTurn::Absent,
             StreamPremise::Unproven => {
                 self.deps_capped
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.last_cap_bound
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                false
+                StreamTurn::Unproven
             }
         }
     }
@@ -5202,19 +5236,10 @@ impl Core {
         acked_through: u64,
         tag: &LockTag,
         settle: bool,
-        mut fence: super::holder::Fence,
+        fence: super::holder::Fence,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> bool {
-        // ADR-55: the appends the op's client can have read (this node's own
-        // op carries the mark of its submission).
-        let mark = match self.clients.get(&rid) {
-            Some(c) if from == 0 => c.append_mark,
-            _ => fence
-                .append_mark
-                .unwrap_or_else(|| replica.holder_append_tip()),
-        };
-        fence.append_mark = Some(mark);
         // ADR-69: an op of this node held for its `deps` overflow is not
         // run here (the guard of every path that runs a client op).
         if from == 0 && self.held_for_overflow(now, rid, replica, out) {
@@ -5355,9 +5380,22 @@ impl Core {
             }
         }
         // The model's rule 1: the delegate waits for `deps` too.
-        let reaches = settle_like
-            || self.cfg.skip_deleg_dep_wait
-            || self.stream_deps_reached_for(gen, &deps, Some((op, mark)), replica, Some((now.wait.0, from, rid)));
+        // ADR-55: an op whose premise is gone for good is refused at once, as
+        // a settle is: its refusal is the rid's outcome.
+        let (mut settle, mut settle_like) = (settle, settle_like);
+        let mut unproven_at = None;
+        let reaches = if settle_like || self.cfg.skip_deleg_dep_wait {
+            true
+        } else {
+            let turn = self.stream_turn(now, gen, from, rid, op, &deps, replica);
+            if turn == StreamTurn::Refuse {
+                (settle, settle_like) = (true, true);
+            }
+            if turn == StreamTurn::Unproven {
+                unproven_at = Some(self.premise_stamp(replica));
+            }
+            matches!(turn, StreamTurn::Run | StreamTurn::Refuse)
+        };
         // Phase 2b (M8): the read delegations this delegate granted on
         // what the op touches are recalled first.
         let recalling = !settle_like
@@ -5413,6 +5451,7 @@ impl Core {
                 fence,
                 held: holding,
                 arrived: now.wait,
+                unproven_at,
             });
             if from == 0 {
                 if let Some(c) = self.clients.get_mut(&rid) {
@@ -6422,10 +6461,7 @@ impl Core {
                 let _appends = if self.cfg.skip_deleg_dep_wait {
                     constellation_meta::AppendGuardScope::off()
                 } else {
-                    constellation_meta::AppendGuardScope::core(
-                        fence.append_mark.unwrap_or(u64::MAX),
-                        self.group_through(),
-                    )
+                    constellation_meta::AppendGuardScope::core(self.group_through())
                 };
                 replica.delegate_execute(op, Some(rid), gen, deps, tag, now)
             };
@@ -6518,9 +6554,42 @@ impl Core {
                     exec_idx = Some(replica.delegate_idx(gen));
                     refused
                 }
-                // The store refused it at the write (`Meta::begin_local`):
-                // nothing ran, so there is no outcome to journal; the op
-                // is asked again.
+                // The store judged the premise otherwise under its writer
+                // lock: nothing ran. It waits as any op of an unproven
+                // premise does, to its own deadline, and is judged again
+                // when that can have changed.
+                Err(MetaError::PremiseNotMet(why)) => {
+                    self.stats.deleg_not_admitted += 1;
+                    tracing::debug!(node = self.me(), ?rid, ?why, "refused at the write; parked");
+                    let unproven_at = (why == constellation_meta::StreamPremise::Unproven)
+                        .then(|| self.premise_stamp(replica));
+                    if from == 0 {
+                        if let Some(c) = self.clients.get_mut(&rid) {
+                            c.phase = super::client::Phase::Recalling;
+                        }
+                    }
+                    if let Some(d) = self.dl.mine.get_mut(&gen) {
+                        d.parked.push(ParkedDeleg {
+                            from,
+                            req,
+                            rid,
+                            op: op.clone(),
+                            deps,
+                            acked_through: 0,
+                            tag: tag.clone(),
+                            settle,
+                            fence,
+                            held: false,
+                            arrived: now.wait,
+                            unproven_at,
+                        });
+                    }
+                    self.arm_stream_tick(now, out);
+                    return;
+                }
+                // The gate ended the generation: nothing ran, so there is no
+                // outcome to journal. The op is asked again, and not here
+                // (`my_generation_for` leaves such a generation out).
                 Err(MetaError::NotAdmitted) => {
                     self.stats.deleg_not_admitted += 1;
                     MutateOutcome::Busy
@@ -8705,31 +8774,73 @@ impl Core {
             }
             // ADR-46: only settles run inside the restart quarantine.
             let quarantined = self.deleg_restart_quarantined(now, gen);
-            let candidates: Vec<(usize, NodeId, MutateOp, bool)> = d
+            let stamp = d
                 .parked
                 .iter()
-                .enumerate()
-                .filter(|(_, p)| {
-                    p.settle
-                        || (!quarantined
-                            && self.stream_deps_reached_for(
-                                gen,
-                                &p.deps,
-                                Some((&p.op, p.fence.append_mark.unwrap_or(u64::MAX))),
-                                replica,
-                                Some((now.wait.0, p.from, p.rid)),
-                            )
-                            && !self.gated_by_queue(p.from, p.rid, &p.op, replica)
+                .any(|p| p.unproven_at.is_some())
+                .then(|| self.premise_stamp(replica));
+            let mut candidates: Vec<(usize, NodeId, MutateOp, bool)> = Vec::new();
+            let mut refused = Vec::new();
+            let mut judged = Vec::new();
+            for (i, p) in d.parked.iter().enumerate() {
+                if p.settle {
+                    candidates.push((i, p.from, p.op.clone(), true));
+                    continue;
+                }
+                if quarantined {
+                    continue;
+                }
+                // A peer's attempt is too old to run by now (`stale_park`):
+                // it is told so, not kept until the append ships.
+                let old = now.wait.since(p.arrived)
+                    >= i64::try_from(self.dl_t().inbox_read_fresh).unwrap_or(i64::MAX);
+                if p.unproven_at.is_some()
+                    && old
+                    && self.stale_park(now, gen, p, replica) == Some(StalePark::WaitAge)
+                {
+                    candidates.push((i, p.from, p.op.clone(), true));
+                    continue;
+                }
+                if p.unproven_at.is_some() && p.unproven_at == stamp {
+                    continue;
+                }
+                let turn = self.stream_turn(now, gen, p.from, p.rid, &p.op, &p.deps, replica);
+                let unproven = turn == StreamTurn::Unproven;
+                if unproven != p.unproven_at.is_some() || unproven {
+                    judged.push((i, unproven));
+                }
+                match turn {
+                    StreamTurn::Unproven | StreamTurn::Absent => {}
+                    StreamTurn::Refuse => {
+                        refused.push(i);
+                        candidates.push((i, p.from, p.op.clone(), true));
+                    }
+                    StreamTurn::Run => {
+                        if !self.gated_by_queue(p.from, p.rid, &p.op, replica)
                             && !(p.held
                                 && self.sticky_holds(
                                     now,
                                     gen,
                                     &super::holder::keys_of_op_in(&p.op, replica),
                                     replica,
-                                )))
-                })
-                .map(|(i, p)| (i, p.from, p.op.clone(), p.settle))
-                .collect();
+                                ))
+                        {
+                            candidates.push((i, p.from, p.op.clone(), false));
+                        }
+                    }
+                }
+            }
+            if !judged.is_empty() || !refused.is_empty() {
+                let stamp = stamp.unwrap_or_else(|| self.premise_stamp(replica));
+                if let Some(d) = self.dl.mine.get_mut(&gen) {
+                    for (i, unproven) in judged {
+                        d.parked[i].unproven_at = unproven.then_some(stamp);
+                    }
+                    for i in refused {
+                        d.parked[i].settle = true;
+                    }
+                }
+            }
             let mut ready = Vec::new();
             for (i, from, op, settle) in candidates {
                 if settle || !self.deleg_read_recall_pending(now, from, &op, replica, out) {

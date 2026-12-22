@@ -413,9 +413,6 @@ pub(crate) struct ClientOp {
     /// Plan 43 C7b: the deadline was moved once to cover this node's own
     /// claim of the lease ([`Core::on_client_deadline_timer`]).
     pub deadline_extended: bool,
-    /// This node's append tip when the op was submitted
-    /// (`Fence::append_mark`).
-    pub append_mark: u64,
     /// ADR-79, ADR-83: an outwait moved the deadline before its plan 43 C7b
     /// claim extension was spent (in any phase): the next firing of the
     /// deadline takes it, whatever the phase then, while this node's claim
@@ -1304,7 +1301,8 @@ impl Core {
         };
         let deadline =
             self.set_timer_wait(now.wait.plus(tries_for), Timer::ClientDeadline(rid), out);
-        let (mut deps, mut wide) = self.fresh_deps(now, replica);
+        let replay = matches!(origin, Origin::Replay { .. });
+        let (mut deps, mut wide) = self.fresh_deps(now, replay, replica);
         // Plan 30 §M11: a replay is ordered after this node's session
         // and after the delegate-stream rows its first execution was
         // (`StrandedOp::deps`). Those are kept when both do not fit. A
@@ -1420,7 +1418,6 @@ impl Core {
                 acquire_retries: 0,
                 deadline,
                 deadline_extended: false,
-                append_mark: replica.holder_append_tip(),
                 claim_owed: false,
                 outwaited: false,
                 timer: None,
@@ -1703,6 +1700,7 @@ impl Core {
     pub(crate) fn fresh_deps(
         &mut self,
         now: Now,
+        replay: bool,
         replica: &dyn Replica,
     ) -> (Position, Option<WideDeps>) {
         let (mut deps, mut wide) = match replica.deps() {
@@ -1725,6 +1723,33 @@ impl Core {
         if !self.cfg.delegation || self.cfg.skip_deps_overflow_hold {
             wide = None;
         }
+        // ADR-55: the rows of other streams that only this root's journal
+        // holds, by the store's own word: the op's client can have read each
+        // of them, and an op of a stream this node holds waits for them. (Not
+        // a replay: it rests on the rows recorded when it first ran.)
+        if self.cfg.delegation && !replay {
+            for (gen, idx) in self.append_tips(replica) {
+                if let Some(w) = wide.as_mut() {
+                    let e = w.streams.entry(gen).or_insert(0);
+                    *e = (*e).max(idx);
+                } else if deps.streams.get(gen).is_none_or(|named| named < idx) {
+                    let mut joined = deps.streams;
+                    if joined.raise(gen, idx) && joined.len() <= constellation_meta::deps_cap() {
+                        deps.streams = joined;
+                    } else if !self.cfg.skip_deps_overflow_hold {
+                        let mut w = WideDeps {
+                            seq: deps.seq,
+                            pending: deps.pending,
+                            streams: Default::default(),
+                        };
+                        w.raise_all(&deps.streams);
+                        w.streams.insert(gen, idx);
+                        deps.streams = Streams::NONE;
+                        wide = Some(w);
+                    }
+                }
+            }
+        }
         // The root's own journal (its local executions, the streams it
         // appended) is ahead of what it shipped: a delegate orders after
         // all of it.
@@ -1739,6 +1764,23 @@ impl Core {
             }
         }
         (deps, wide)
+    }
+
+    /// The unshipped appends of the streams this node does not execute
+    /// itself. When the store cannot say, the root's own cursors stand in:
+    /// they reach at least as far.
+    fn append_tips(&self, replica: &dyn Replica) -> Vec<(u64, u64)> {
+        let held = |gen: u64| {
+            self.dl
+                .mine
+                .get(&gen)
+                .is_some_and(|d| !d.stopped && !d.lapsed && !replica.deleg_ended_at_gate(gen))
+        };
+        replica.unshipped_append_tips(&held).unwrap_or_else(|error| {
+            tracing::warn!(node = self.cfg.node_id, %error, "cannot read the unshipped appends");
+            let cursors = self.dl.gens.iter().map(|(gen, g)| (*gen, g.cursor));
+            cursors.filter(|(gen, idx)| *idx > 0 && !held(*gen)).collect()
+        })
     }
 
     /// ADR-69: arm the tick at which a held op looks again
@@ -2015,7 +2057,7 @@ impl Core {
             self.clients.get_mut(&rid).expect("present").deps_held = true;
             return true;
         }
-        let (mut deps, fresh_wide) = self.fresh_deps(now, replica);
+        let (mut deps, fresh_wide) = self.fresh_deps(now, replay, replica);
         // A replay's recorded rows of the generations that are still live
         // stay owed (the delegate re-streams them to the log's root, and
         // the executor waits for them): only the rows of an ended
@@ -5809,7 +5851,6 @@ impl Core {
                     echo: None,
                     run_by: None,
                     from_journal: matches!(c.origin, Origin::Replay { .. }),
-                    append_mark: Some(c.append_mark),
                 },
             )
         }) else {

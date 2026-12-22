@@ -7,10 +7,11 @@
 
 use super::local::{
     decode_journal_origin_key, deleg_idx_key, deleg_log_idx_key, get_journal_tx_head,
-    journal_origin_key, journal_records,
+    journal_origin_key, journal_origins_from, journal_records,
 };
 use super::{journal, kv_get_tx, Meta};
 use crate::error::MetaError;
+use crate::mutate::MutateOp;
 use crate::replay::TouchSet;
 use crate::session::Position;
 use fjall::Readable;
@@ -34,10 +35,11 @@ pub(crate) enum AppendGuard {
     /// Any append not in the log refuses it: a thread that is not the core's
     /// may have read a row its `deps` do not name yet.
     Any,
-    /// The appends its `deps` name, those at or below `mark`, and those its
-    /// keys touch; the group holds the journal through `group_through`.
-    Core { mark: u64, group_through: u64 },
+    /// The appends its `deps` name and those its op touches; the group holds
+    /// the journal through `group_through`.
+    Core { group_through: u64 },
     /// Fault injection for the simulation's negative control.
+    #[cfg(any(test, feature = "test-util"))]
     Off,
 }
 
@@ -52,14 +54,13 @@ pub struct AppendGuardScope {
 }
 
 impl AppendGuardScope {
-    /// The core's executions. `mark`: the append tip when the op was
-    /// submitted. `group_through`: the last journal seq the root's group
-    /// holds under its own tenure (0: none). See [`Meta::stream_premise`].
-    pub fn core(mark: u64, group_through: u64) -> Self {
-        Self::set(AppendGuard::Core {
-            mark,
-            group_through,
-        })
+    /// The core's executions, whose `deps` name every append that was here
+    /// when the op was submitted ([`Meta::unshipped_append_tips`]).
+    /// `group_through`: the last journal seq the root's group holds under its
+    /// own tenure (0: none). Refused, the call returns
+    /// [`MetaError::PremiseNotMet`] with the reason.
+    pub fn core(group_through: u64) -> Self {
+        Self::set(AppendGuard::Core { group_through })
     }
 
     pub(crate) fn any() -> Self {
@@ -67,9 +68,13 @@ impl AppendGuardScope {
     }
 
     /// Fault injection for the simulation's negative control
-    /// (`Config::skip_deleg_dep_wait`): nothing is judged.
+    /// (`Config::skip_deleg_dep_wait`): nothing is judged. A build without
+    /// `test-util` has no such switch: there it is the strict rule.
     pub fn off() -> Self {
-        Self::set(AppendGuard::Off)
+        #[cfg(any(test, feature = "test-util"))]
+        return Self::set(AppendGuard::Off);
+        #[cfg(not(any(test, feature = "test-util")))]
+        Self::any()
     }
 
     fn set(guard: AppendGuard) -> Self {
@@ -86,10 +91,10 @@ impl Drop for AppendGuardScope {
 }
 
 impl Meta {
-    /// Whether a row of stream `gen` that depends on `deps`, and whose op
-    /// touches `keys`, may be journaled now. The one rule: the core asks it
-    /// before it runs or parks an op, and the store again under its writer
-    /// lock (`Meta::begin_local`), whoever executes.
+    /// Whether a row of stream `gen` that depends on `deps`, and that runs
+    /// `op`, may be journaled now. The one rule: the core asks it before it
+    /// runs or parks an op, and the store again under its writer lock
+    /// (`Meta::begin_local`), whoever executes.
     ///
     /// Everything the op rests on must be in the log. A row of another
     /// delegate's stream is *in the log* when this replica's index of the
@@ -98,14 +103,11 @@ impl Meta {
     /// row out of the journal and lowers the index in one transaction, so
     /// neither says it alone. (An append this root's group holds counts too:
     /// `group_through`.) The op rests on
-    /// - what its `deps` name;
-    /// - every append at or below `mark`, the append tip when it was
-    ///   submitted: a row is readable only once it is applied, so its client
-    ///   can have read those, whatever the `deps` name. The mark does not
-    ///   see an append that a strand took since; the `deps`, taken after the
-    ///   append was noted, do;
-    /// - an append its `keys` touch, however new: a subtree that came back
-    ///   from another stream, its last rows not shipped.
+    /// - what its `deps` name. They name every append that was here when the
+    ///   op was submitted ([`Self::unshipped_append_tips`]): a row is
+    ///   readable only once it is applied, so its client can have read those;
+    /// - an append `op` touches, however new: a subtree that came back from
+    ///   another stream, its last rows not shipped.
     ///
     /// A newer append it neither names nor touches does not hold it, so a
     /// peer that never stops writing does not either.
@@ -116,8 +118,7 @@ impl Meta {
         &self,
         gen: u64,
         deps: &Position,
-        keys: Option<&TouchSet>,
-        mark: u64,
+        op: Option<&MutateOp>,
         group_through: u64,
     ) -> Result<StreamPremise, MetaError> {
         if self.deps_lost_deps(deps) {
@@ -152,37 +153,38 @@ impl Meta {
         if self.holder_append_tip() <= proven || self.append_rule_off() {
             return Ok(StreamPremise::Holds);
         }
-        let own = journal_origin_key(gen, 0, 0)..=journal_origin_key(gen, u64::MAX, u64::MAX);
-        let below = r.range(&self.journal_origin, ..own.start().clone());
-        let above = r.range(
-            &self.journal_origin,
-            (
-                std::ops::Bound::Excluded(own.end().clone()),
-                std::ops::Bound::Unbounded,
-            ),
-        );
+        let mut keys: Option<TouchSet> = None;
         let mut left = false;
-        for guard in below.chain(above) {
-            let (g, idx, first) = decode_journal_origin_key(&guard.key()?)?;
-            let Some(head) = get_journal_tx_head(&r, self, first)? else {
-                continue;
-            };
-            if !head.appended {
+        let mut after = 0;
+        while let Some(g) = next_origin_gen(&r, self, after)? {
+            after = g;
+            if g == gen {
                 continue;
             }
-            left = true;
-            if head.last <= proven {
-                continue;
-            }
-            if first <= mark || deps.streams.get(g).is_some_and(|named| idx <= named) {
-                return Ok(StreamPremise::Unproven);
-            }
-            let Some(keys) = keys else {
-                continue;
-            };
-            let rows = journal_records(&r, self, first, head.last)?;
-            if TouchSet::from_records(rows.iter().map(|(_, rec)| rec)).overlaps(keys) {
-                return Ok(StreamPremise::Unproven);
+            // (One seek past what the applied log carries.)
+            let from = self.session().shipped_idx(g).saturating_add(1);
+            for row in journal_origins_from(&r, self, g, from)? {
+                let (idx, first) = row?;
+                let Some(head) = get_journal_tx_head(&r, self, first)?.filter(|h| h.appended)
+                else {
+                    continue;
+                };
+                left = true;
+                if head.last <= proven {
+                    continue;
+                }
+                if deps.streams.get(g).is_some_and(|named| idx <= named) {
+                    return Ok(StreamPremise::Unproven);
+                }
+                let Some(op) = op else {
+                    break;
+                };
+                let rows = journal_records(&r, self, first, head.last)?;
+                if TouchSet::from_records(rows.iter().map(|(_, rec)| rec))
+                    .overlaps(keys.get_or_insert_with(|| self.touch_set_of_op(op)))
+                {
+                    return Ok(StreamPremise::Unproven);
+                }
             }
         }
         if !left {
@@ -191,6 +193,62 @@ impl Meta {
             self.lower_holder_append_tip()?;
         }
         Ok(StreamPremise::Holds)
+    }
+
+    /// The keys `op` reads or writes, with the inodes it takes away or moves
+    /// looked up here.
+    pub fn touch_set_of_op(&self, op: &MutateOp) -> TouchSet {
+        TouchSet::from_op_in_names(
+            op,
+            &|parent, name| {
+                crate::MetaStore::lookup(self, parent, name)
+                    .ok()
+                    .flatten()
+                    .map(|a| a.ino)
+            },
+            &|ino, limit| self.names_of_ino(ino, limit),
+        )
+    }
+
+    /// The highest stream index of each generation this node appended as the
+    /// root and has not shipped, without those `held` says it executes
+    /// itself. An op submitted now depends on them, whatever the session
+    /// names: its client can have read each of those rows.
+    ///
+    /// # Errors
+    /// A store read that failed.
+    pub fn unshipped_append_tips(
+        &self,
+        held: &dyn Fn(u64) -> bool,
+    ) -> Result<Vec<(u64, u64)>, MetaError> {
+        if self.appends_shipped() {
+            return Ok(Vec::new());
+        }
+        let r = self.db.read_tx();
+        let floor = journal::acked_watermark(&r, &self.local)?;
+        let mut tips = Vec::new();
+        let mut after = 0;
+        while let Some(g) = next_origin_gen(&r, self, after)? {
+            after = g;
+            // (The log ended the stream: a row past its cut is void, as in
+            // the session's own `deps`.)
+            let cut = self.session().void_cut(g).unwrap_or(u64::MAX);
+            if held(g) || cut == 0 {
+                continue;
+            }
+            let rows = journal_origin_key(g, 0, 0)..=journal_origin_key(g, u64::MAX, u64::MAX);
+            for guard in r.range(&self.journal_origin, rows).rev() {
+                let (_, idx, first) = decode_journal_origin_key(&guard.key()?)?;
+                if first <= floor {
+                    continue;
+                }
+                if get_journal_tx_head(&r, self, first)?.is_some_and(|h| h.appended) {
+                    tips.push((g, idx.min(cut)));
+                    break;
+                }
+            }
+        }
+        Ok(tips)
     }
 
     /// Fault injection for the simulation's negative control: whether
@@ -206,6 +264,14 @@ impl Meta {
         false
     }
 
+    /// Tests only: the next call of the core's is refused at the write, as if
+    /// its premise had changed since the core judged it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn refuse_next_premise_for_tests(&self) {
+        self.premise_refused_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Tests only: take the rule out of this store.
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_append_rule_off_for_tests(&self) {
@@ -213,31 +279,44 @@ impl Meta {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The rule at the journaling, with the writer lock held: refused
-    /// unwritten ([`MetaError::NotAdmitted`]), the core orders the op.
+    /// The rule at the journaling, with the writer lock held. Refused
+    /// unwritten: a call of the core's with the reason
+    /// ([`MetaError::PremiseNotMet`]), any other [`MetaError::NotAdmitted`]
+    /// (the core orders the op). A row that comes without its op, and is not
+    /// one that runs none (`PendingDelegate::set_without_op`), is refused.
     pub(crate) fn check_stream_premise_at_write(
         &self,
         gen: u64,
         deps: &Position,
-        op: &crate::mutate::MutateOp,
+        op: Option<&MutateOp>,
     ) -> Result<(), MetaError> {
         // No scope: nobody vouched for the op's `deps`, the strict rule.
         let guard = GUARD.with(|c| c.get()).unwrap_or(AppendGuard::Any);
-        let premise = match guard {
-            AppendGuard::Off => return Ok(()),
-            AppendGuard::Any if !self.append_rule_off() && !self.appends_shipped() => {
-                StreamPremise::Unproven
+        let Some(op) = op else {
+            return Err(MetaError::NotAdmitted);
+        };
+        let holds = match guard {
+            #[cfg(any(test, feature = "test-util"))]
+            AppendGuard::Off => true,
+            AppendGuard::Any => {
+                (self.append_rule_off() || self.appends_shipped())
+                    && self.stream_premise(gen, deps, None, 0)? == StreamPremise::Holds
             }
-            AppendGuard::Any => self.stream_premise(gen, deps, None, 0, 0)?,
-            AppendGuard::Core {
-                mark,
-                group_through,
-            } => {
-                let keys = TouchSet::from_op(op);
-                self.stream_premise(gen, deps, Some(&keys), mark, group_through)?
+            #[cfg(any(test, feature = "test-util"))]
+            AppendGuard::Core { .. }
+                if (self.premise_refused_once)
+                    .swap(false, std::sync::atomic::Ordering::Relaxed) =>
+            {
+                return Err(MetaError::PremiseNotMet(StreamPremise::Unproven));
+            }
+            AppendGuard::Core { group_through } => {
+                match self.stream_premise(gen, deps, Some(op), group_through)? {
+                    StreamPremise::Holds => true,
+                    why => return Err(MetaError::PremiseNotMet(why)),
+                }
             }
         };
-        if premise == StreamPremise::Holds {
+        if holds {
             Ok(())
         } else {
             Err(MetaError::NotAdmitted)
@@ -245,15 +324,29 @@ impl Meta {
     }
 }
 
+/// The lowest delegation generation above `after` with a row in the journal.
+fn next_origin_gen(r: &impl Readable, meta: &Meta, after: u64) -> Result<Option<u64>, MetaError> {
+    let Some(from) = after.checked_add(1) else {
+        return Ok(None);
+    };
+    match r
+        .range(&meta.journal_origin, journal_origin_key(from, 0, 0)..)
+        .next()
+    {
+        Some(guard) => Ok(Some(decode_journal_origin_key(&guard.key()?)?.0)),
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::locks::LockTag;
-    use crate::mutate::MutateOp;
     use crate::rid::Rid;
     use crate::{LogRecord, MetaStore};
     use constellation_fs_core::types::ROOT_INO;
     use constellation_types::clock::Now;
+    use constellation_types::Code;
 
     const OWN: u64 = 5;
     const FAR: u64 = 9;
@@ -295,6 +388,14 @@ mod tests {
             .unwrap());
     }
 
+    fn append_at(meta: &Meta, gen: u64, idx: u64) {
+        let far = rid(gen, idx);
+        let row = [LogRecord::Completed { rid: far }];
+        assert!(meta
+            .apply_delegate_tx(&row, Some(far), gen, idx, Position::ZERO)
+            .unwrap());
+    }
+
     fn create(seq: u64) -> MutateOp {
         MutateOp::Create {
             parent: ROOT_INO,
@@ -307,8 +408,15 @@ mod tests {
     }
 
     fn run(meta: &Meta, op: &MutateOp, seq: u64, deps: Position) -> Result<u64, MetaError> {
-        meta.delegate_execute(op, Some(rid(1, seq)), OWN, deps, &LockTag::NONE, Now::same(0))
-            .map(|(_, idx)| idx)
+        meta.delegate_execute(
+            op,
+            Some(rid(1, seq)),
+            OWN,
+            deps,
+            &LockTag::NONE,
+            Now::same(0),
+        )
+        .map(|(_, idx)| idx)
     }
 
     /// A row that is readable before the session names it: an op that does
@@ -344,21 +452,17 @@ mod tests {
             mtime_ns: None,
         };
         {
-            let _core = AppendGuardScope::core(0, tip - 1);
+            let _core = AppendGuardScope::core(tip - 1);
             for (op, deps) in [(&create(1), deps(FAR, 1)), (&chmod, Position::ZERO)] {
                 let r = run(&meta, op, 1, deps);
-                assert!(matches!(r, Err(MetaError::NotAdmitted)), "{op:?}: {r:?}");
+                assert!(
+                    matches!(r, Err(MetaError::PremiseNotMet(StreamPremise::Unproven))),
+                    "{op:?}: {r:?}"
+                );
             }
             assert_eq!(run(&meta, &create(2), 2, Position::ZERO).unwrap(), 1);
         }
-        {
-            // Submitted once the append was readable: its client may have
-            // read it, though the op does not name it.
-            let _core = AppendGuardScope::core(tip, 0);
-            let r = run(&meta, &create(1), 1, Position::ZERO);
-            assert!(matches!(r, Err(MetaError::NotAdmitted)), "{r:?}");
-        }
-        let _core = AppendGuardScope::core(tip, tip);
+        let _core = AppendGuardScope::core(tip);
         assert_eq!(run(&meta, &create(1), 1, deps(FAR, 1)).unwrap(), 2);
         assert_eq!(run(&meta, &chmod, 3, Position::ZERO).unwrap(), 3);
     }
@@ -376,7 +480,7 @@ mod tests {
             meta.set_holder_epoch(epoch);
             assert!(meta.appends_shipped(), "premise: the journal has none");
             assert_eq!(
-                meta.stream_premise(OWN, &deps(FAR, 1), None, 0, 0).unwrap(),
+                meta.stream_premise(OWN, &deps(FAR, 1), None, 0).unwrap(),
                 StreamPremise::Absent
             );
             let r = run(&meta, &create(1), 1, deps(FAR, 1));
@@ -384,7 +488,7 @@ mod tests {
         }
         meta.session().void_stream(FAR, 0);
         assert_eq!(
-            meta.stream_premise(OWN, &deps(FAR, 1), None, 0, 0).unwrap(),
+            meta.stream_premise(OWN, &deps(FAR, 1), None, 0).unwrap(),
             StreamPremise::Lost
         );
         let r = run(&meta, &create(1), 1, deps(FAR, 1));
@@ -399,9 +503,58 @@ mod tests {
         meta.set_holder_epoch(1);
         meta.session().note_stream(FAR, 1);
         assert_eq!(
-            meta.stream_premise(OWN, &deps(FAR, 1), None, 0, 0).unwrap(),
+            meta.stream_premise(OWN, &deps(FAR, 1), None, 0).unwrap(),
             StreamPremise::Absent
         );
+    }
+
+    /// What an op submitted now depends on beside its session: the newest
+    /// unshipped append of each stream this node does not execute.
+    #[test]
+    fn the_tips_are_the_unshipped_appends_of_the_streams_not_held_here() {
+        let meta = Meta::open_in_memory().unwrap();
+        append(&meta);
+        append_at(&meta, FAR, 2);
+        append_at(&meta, FAR + 1, 7);
+        let none = |_: u64| false;
+        assert_eq!(
+            meta.unshipped_append_tips(&none).unwrap(),
+            vec![(FAR, 2), (FAR + 1, 7)]
+        );
+        assert_eq!(
+            meta.unshipped_append_tips(&|g| g == FAR).unwrap(),
+            vec![(FAR + 1, 7)]
+        );
+        meta.session().void_stream(FAR, 1);
+        meta.session().note_void_cut(FAR, 1);
+        assert_eq!(
+            meta.unshipped_append_tips(&none).unwrap(),
+            vec![(FAR, 1), (FAR + 1, 7)]
+        );
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
+        assert_eq!(meta.unshipped_append_tips(&none).unwrap(), vec![]);
+        meta.delegate_refusal(rid(1, 7), Code::TimedOut, OWN, Position::ZERO)
+            .unwrap();
+        append_at(&meta, FAR + 1, 8);
+        assert_eq!(
+            meta.unshipped_append_tips(&none).unwrap(),
+            vec![(FAR + 1, 8)]
+        );
+    }
+
+    /// A stream row that comes without its op is refused, unless it says
+    /// that it runs none.
+    #[test]
+    fn a_row_without_its_op_is_refused() {
+        let meta = Meta::open_in_memory().unwrap();
+        let journal = || meta.journal_refusal(rid(1, 1), Code::TimedOut, None);
+        {
+            let _d = journal::PendingDelegate::set(OWN, None, Position::ZERO);
+            let r = journal();
+            assert!(matches!(r, Err(MetaError::NotAdmitted)), "{r:?}");
+        }
+        let _d = journal::PendingDelegate::set_without_op(OWN, Position::ZERO);
+        assert!(journal().is_ok());
     }
 
     /// A refusal runs no op and rests on nothing: it is journaled while an
@@ -411,12 +564,7 @@ mod tests {
         let meta = Meta::open_in_memory().unwrap();
         append(&meta);
         let idx = meta
-            .delegate_refusal(
-                rid(1, 7),
-                constellation_types::Code::TimedOut,
-                OWN,
-                Position::ZERO,
-            )
+            .delegate_refusal(rid(1, 7), Code::TimedOut, OWN, Position::ZERO)
             .unwrap();
         assert_eq!(idx, 1);
     }

@@ -43,11 +43,6 @@ pub(crate) struct Fence {
     /// ADR-88: the forward is a replay of a journal row, which executed
     /// before and may have been acknowledged: no floor and no echo fences it.
     pub from_journal: bool,
-    /// ADR-55: this node's append tip when the op was submitted here (a
-    /// peer's op: when it arrived). Every append its client can have read
-    /// lies at or below it. `None` until the executor sets it; a park keeps
-    /// it, a retry never raises it.
-    pub append_mark: Option<u64>,
 }
 
 /// `Fence::touched_gen` of a rid whose send history is not known here (a

@@ -762,10 +762,15 @@ pub trait Replica {
         &self,
         gen: u64,
         deps: &Position,
-        keys: Option<&TouchSet>,
-        mark: u64,
+        op: Option<&MutateOp>,
         group_through: u64,
     ) -> Result<constellation_meta::StreamPremise, MetaError>;
+    /// ADR-55: the unshipped appends an op submitted now depends on
+    /// (`Meta::unshipped_append_tips`).
+    fn unshipped_append_tips(
+        &self,
+        held: &dyn Fn(u64) -> bool,
+    ) -> Result<Vec<(u64, u64)>, MetaError>;
     /// The highest journal seq of this node's unshipped journal, 0 for
     /// none (`Meta::max_journal_seq`); `None` when it cannot be read.
     fn max_journal_seq(&self) -> Option<u64>;
@@ -2157,11 +2162,17 @@ impl Replica for Meta {
         &self,
         gen: u64,
         deps: &Position,
-        keys: Option<&TouchSet>,
-        mark: u64,
+        op: Option<&MutateOp>,
         group_through: u64,
     ) -> Result<constellation_meta::StreamPremise, MetaError> {
-        Meta::stream_premise(self, gen, deps, keys, mark, group_through)
+        Meta::stream_premise(self, gen, deps, op, group_through)
+    }
+
+    fn unshipped_append_tips(
+        &self,
+        held: &dyn Fn(u64) -> bool,
+    ) -> Result<Vec<(u64, u64)>, MetaError> {
+        Meta::unshipped_append_tips(self, held)
     }
 
     fn max_journal_seq(&self) -> Option<u64> {

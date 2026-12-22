@@ -892,6 +892,8 @@ pub struct Meta {
     /// [`Self::holder_append_of`]: a plain delegate never pays its seek.
     pub(crate) holder_append_tip: AtomicU64,
     #[cfg(any(test, feature = "test-util"))]
+    pub(crate) premise_refused_once: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) append_rule_off: std::sync::atomic::AtomicBool,
     /// ADR-59 part B (D3): whether a drop plan may be stored here, as
     /// `generation << 1 | maybe`. Every write of a plan bumps the generation
@@ -1917,6 +1919,8 @@ impl Meta {
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
             holder_append_tip: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            premise_refused_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             append_rule_off: std::sync::atomic::AtomicBool::new(false),
             drop_plans_state: AtomicU64::new(1),

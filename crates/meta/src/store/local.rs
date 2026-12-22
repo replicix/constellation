@@ -978,11 +978,10 @@ impl Meta {
         // this root's journal holds (a refusal, a release or a cut runs
         // none). Here, whoever executes it.
         if let Some(d) = journal::PendingDelegate::peek() {
-            if d.idx.is_none() && !d.is_release_only() {
+            if d.idx.is_none() && !d.runs_no_op() {
                 journal::PendingLocalOp::with(|op| {
                     self.check_stream_premise_at_write(d.gen, &d.deps, op)
-                })
-                .transpose()?;
+                })?;
             }
         }
         journal::PendingLockTag::check_at_write(&self.locks)?;
@@ -2217,7 +2216,7 @@ impl Meta {
             dirs,
             at,
         };
-        let _d = journal::PendingDelegate::set(gen, None, deps);
+        let _d = journal::PendingDelegate::set_without_op(gen, deps);
         let _c = journal::PendingOwnCut::set(gen);
         // Raised before the commit: a reader that sees it clear is one the
         // commit has not reached.
@@ -2237,7 +2236,7 @@ impl Meta {
         gen: u64,
         deps: crate::session::Position,
     ) -> Result<u64, MetaError> {
-        let _d = journal::PendingDelegate::set(gen, None, deps);
+        let _d = journal::PendingDelegate::set_without_op(gen, deps);
         self.journal_refusal(rid, code, None)?;
         self.delegate_idx(gen)
     }
