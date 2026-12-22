@@ -113948,6 +113948,67 @@ mod root_own_sticky {
         )
     }
 
+    /// A row of the root's own journal, outside every stream, goes the same way
+    /// as an append when the root is deposed, and its reader is as free to act on
+    /// it: an own-stream op waits for the ones journaled before it, and for no
+    /// later one.
+    #[test]
+    fn an_own_stream_op_waits_for_the_roots_own_unshipped_rows() {
+        let (mut h, dirs, _own, _far) = own_stream_beside_an_unshipped_append();
+        let ship = |h: &mut Harness, through: u64| {
+            constellation_meta::MetaStore::ack_journal(&h.meta, through).unwrap();
+            h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: vec![through],
+            })
+        };
+        let append = h.meta.journal_tip().unwrap();
+        ship(&mut h, append);
+        assert!(h.meta.appends_shipped(), "premise: no append is left");
+        let mkdir = |h: &Harness, name: &str| {
+            let root = constellation_fs_core::types::ROOT_INO;
+            constellation_meta::MetaStore::mkdir(&h.meta, root, name, 0o755, 0, 0).unwrap();
+            h.meta.journal_tip().unwrap()
+        };
+        let named = mkdir(&h, "cause");
+        let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+        assert!(
+            !accepted(&out, rid),
+            "answered on a row only this root's journal holds"
+        );
+        mkdir(&h, "later");
+        let out = ship(&mut h, named);
+        assert!(accepted(&out, rid), "held by a later row: {out:?}");
+    }
+
+    /// A replay is an op this node may have acknowledged. One that waits in the
+    /// own stream when the log ends the stream of a row it names is not refused
+    /// for good: it takes its `deps` afresh and runs, as a replay anywhere does.
+    #[test]
+    fn a_replay_that_waits_in_the_own_stream_is_not_refused_when_its_premise_is_lost() {
+        let (mut h, dirs, _own, far) = own_stream_beside_an_unshipped_append();
+        let (rid, mut out) = submit_in(&mut h, 1, dirs[0], "marker");
+        assert!(!accepted(&out, rid), "premise: the op waits");
+        h.core.clients.get_mut(&rid).unwrap().origin = client::Origin::Replay {
+            queue_seq: 1,
+            deps: Default::default(),
+        };
+        h.meta.session().void_stream(far, 0);
+        h.meta.session().note_void_cut(far, 0);
+        for _ in 0..4 {
+            h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+            out.extend(h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: Vec::new(),
+            }));
+            out.extend(fire_due_waits(&mut h));
+        }
+        assert!(
+            h.meta.lookup(dirs[0], "marker").unwrap().is_some(),
+            "an acknowledged op was refused: {out:?}"
+        );
+    }
+
     /// A peer's op whose `deps` name a row its generation ended without is
     /// sent back: its requester replays its own rows first and asks again.
     #[test]

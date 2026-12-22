@@ -492,6 +492,43 @@ mod tests {
         assert_eq!(run(&meta, &chmod, 3, Position::ZERO).unwrap(), 3);
     }
 
+    /// A row of the root's own journal that changed a name is waited for like an
+    /// append, by an op whose `deps` reach it in this tenure's journal, and by
+    /// anyone but the core. One that changed none (a refusal) holds nobody.
+    #[test]
+    fn a_row_outside_every_stream_is_waited_for_when_it_changed_a_name() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(3);
+        let at = |epoch: u64| Position {
+            pending: meta.journal_position(epoch),
+            ..Position::ZERO
+        };
+        let premise = |deps: &Position| meta.stream_premise(OWN, deps, None, 0).unwrap();
+        meta.journal_refusal(rid(2, 1), Code::TimedOut, None)
+            .unwrap();
+        assert!(at(3).pending.is_some(), "premise: journaled");
+        assert_eq!(premise(&at(3)), StreamPremise::Holds, "a refusal");
+        assert_eq!(run(&meta, &create(1), 1, at(3)).unwrap(), 1);
+        let before = at(3);
+        meta.mkdir(ROOT_INO, "cause", 0o755, 0, 0).unwrap();
+        let tip = meta.journal_tip().unwrap();
+        assert_eq!(premise(&before), StreamPremise::Holds, "a later row");
+        assert_eq!(premise(&at(2)), StreamPremise::Holds, "another tenure's");
+        for _ in 0..2 {
+            assert_eq!(premise(&at(3)), StreamPremise::Unproven);
+        }
+        let early = run(&meta, &create(2), 2, Position::ZERO);
+        assert!(matches!(early, Err(MetaError::NotAdmitted)), "{early:?}");
+        {
+            let _core = AppendGuardScope::core(0);
+            assert_eq!(run(&meta, &create(2), 2, before).unwrap(), 2);
+        }
+        let named = at(3);
+        meta.ack_journal(tip).unwrap();
+        assert_eq!(premise(&named), StreamPremise::Holds, "shipped");
+        assert_eq!(run(&meta, &create(3), 3, named).unwrap(), 3);
+    }
+
     /// A strand empties the journal of the append without the log having it:
     /// the gone row is no proof. The op that names it is refused, before and
     /// after the log ends the generation without it.
