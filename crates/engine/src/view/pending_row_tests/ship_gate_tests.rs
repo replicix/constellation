@@ -584,6 +584,61 @@ fn an_unreadable_pending_row_stops_a_stream() {
     assert!(names_the_file(&stream(&e)));
 }
 
+/// A stream ended while the gate keeps one of its rows back: the end counts
+/// the row, which is sent once its chunks are proved again, and a write the
+/// fence refuses holds nothing.
+#[test]
+fn a_fenced_streams_end_counts_the_row_the_gate_keeps_back() {
+    const GEN: u64 = 5;
+    let e = writer();
+    let (ino, _) = uploaded_file(&e, "written", 1);
+    let (source, _) = uploaded_file(&e, "source", 2);
+    let write = |chunks: Ino, seq| {
+        let op = MutateOp::SetManifest {
+            ino,
+            base_manifest: e.meta.manifest(ino).unwrap(),
+            manifest: e.meta.manifest(chunks).unwrap().unwrap(),
+            size: e.meta.getattr(chunks).unwrap().unwrap().size,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let rid = Rid {
+            node: 1,
+            incarnation: 9,
+            seq,
+        };
+        e.meta.delegate_execute(
+            &op,
+            Some(rid),
+            GEN,
+            Position::ZERO,
+            &Default::default(),
+            constellation_types::clock::Now::same(0),
+        )
+    };
+    let sent = || -> Vec<u64> {
+        let txs = e.meta.delegate_txs_from(GEN, 0, 10_000).unwrap();
+        txs.iter().map(|tx| tx.idx).collect()
+    };
+    let (other, _) = uploaded_file(&e, "other", 3);
+    write(source, 1).unwrap();
+    assert_eq!(sent(), [1], "setup: fresh proofs");
+    time_passes(&e, 8 * DAY);
+    assert!(sent().is_empty(), "setup: kept back");
+
+    let holders = e.gate.holders();
+    assert_eq!(e.meta.end_stream_at_release(GEN).unwrap(), 1);
+    let refused = write(other, 2);
+    assert!(
+        matches!(refused, Err(constellation_meta::MetaError::NotAdmitted)),
+        "{refused:?}"
+    );
+    assert_eq!(e.gate.holders(), holders);
+    assert!(sent().is_empty());
+    e.upload_round();
+    assert_eq!(sent(), [1]);
+}
+
 /// Nor is a forward sent whose chunks could not be enrolled: the recipient
 /// would take them as uploaded.
 #[test]
