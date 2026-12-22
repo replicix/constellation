@@ -233,16 +233,17 @@
 //! `hold_answer_committed_or_final` and the knob `hold_answers_uncommitted`
 //! (today's answer on the owner's disk to members). `tests/flex_epochs.rs`.
 //!
-//! Plan 46 stage 2 has models of its own. [`lone`]: a node that is alone
+//! Plan 46 stage 2 has three models of its own. [`lone`]: a node that is alone
 //! answers from its disk under a mark in its lease; a crash, lost and late
 //! lease writes, an S3 outage, a forced abandon and the export of what it held
 //! lose no answered row, apply none twice and put none over a later change.
 //! [`admit`]: which state directory of a node id may mount, so that a copy of
 //! it never stands in for the node, and the marker that tells garbage
-//! collection of rows outside the log. Their earlier rules and planted bugs
-//! are kept with the counterexamples (`tests/lone.rs`, `tests/admit.rs`).
-//! [`exhaustive`] tells a search that saw every state from one that was cut
-//! off.
+//! collection of rows outside the log. [`gc_round`]: how a node that goes on
+//! writing acknowledges a round. Their earlier rules and planted bugs are kept
+//! with the counterexamples (`tests/lone.rs`, `tests/admit.rs`,
+//! `tests/gc_round.rs`). [`exhaustive`] tells a search that saw every state
+//! from one that was cut off.
 //!
 //! # What is modeled
 //!
@@ -513,6 +514,8 @@ pub mod cto;
 pub mod delegation;
 pub mod exhaustive;
 pub mod flex;
+pub mod gc_barrier;
+pub mod gc_round;
 pub mod inbox;
 pub mod locks;
 pub mod lone;
