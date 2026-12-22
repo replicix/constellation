@@ -210,7 +210,7 @@ pub async fn rebuild_if_pruned(
                  offline; rebuilding the namespace from the head commit"
             );
             // No view is mounted yet: no orphan can be open.
-            crate::authority_driver::rebuild_replica(meta, log, state_dir, &HashSet::new)
+            crate::authority_driver::rebuild_replica(meta, log, state_dir, &|| Ok(HashSet::new()))
                 .await
                 .context("rebuilding the replica after a log retention gap")?;
             Ok(true)
@@ -573,6 +573,24 @@ mod tests {
     /// rebuild like any other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rebuild_keeps_the_orphans_a_view_has_open() {
+        assert!(!rebuild_with_an_open_orphan(None).await);
+    }
+
+    /// The same with each read of the orphan table failing in turn, the one
+    /// that asks which orphans are open included: the rebuild fails, the
+    /// replica is not swapped.
+    /// Fails before: swapped with none kept, the open file was lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rebuild_that_cannot_list_the_open_orphans_keeps_them() {
+        let mut met = 0;
+        while rebuild_with_an_open_orphan(Some(met)).await {
+            met += 1;
+        }
+        assert!(met > 1, "the listing of open orphans was not met ({met})");
+    }
+
+    /// Whether the fault armed after `skip` reads was met.
+    async fn rebuild_with_an_open_orphan(skip: Option<u32>) -> bool {
         use constellation_fs_core::manifest::{ChunkInfo, Manifest};
         use constellation_store_s3::ChunkStore;
         use object_store::ObjectStoreExt;
@@ -673,6 +691,17 @@ mod tests {
                 .await
                 .unwrap();
         }
+        if let Some(skip) = skip {
+            constellation_meta::fail_reads_on_this_thread_for_tests("orphans", skip, 1);
+            let failed = b.driver.tail_to_head().await;
+            let met = constellation_meta::armed_read_faults_for_tests("orphans") == 0;
+            constellation_meta::fail_reads_on_this_thread_for_tests("orphans", 0, 0);
+            assert!(
+                b.meta.orphans().unwrap().contains(&open.ino),
+                "the open orphan was dropped at read {skip} ({failed:?})"
+            );
+            return met;
+        }
         b.driver.tail_to_head().await.unwrap();
         assert_replicas_equal(&b.meta, &a.meta);
 
@@ -693,6 +722,7 @@ mod tests {
             .head(&constellation_store_s3::layout::hold(2))
             .await
             .is_err());
+        false
     }
 
     /// A bootstrap base older than the log's retention floor must fail

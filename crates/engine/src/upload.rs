@@ -257,19 +257,7 @@ pub fn remote_chunk_wait() -> std::time::Duration {
 /// list comes from the local cache, where this node's flush put it.
 ///
 /// A chunk left out is one the holder takes as uploaded, so a failed read of
-/// the pending rows is not "none": it is read again.
-pub(crate) fn forwarded_pending_chunks(
-    meta: &Meta,
-    cache: &DiskCache,
-    op: &constellation_meta::MutateOp,
-) -> Vec<replicix_chunkfmt::ChunkHash> {
-    meta.must_read_as(&FaultRow::PendingUploads, || {
-        try_forwarded_pending_chunks(meta, cache, op)
-    })
-}
-
-/// [`forwarded_pending_chunks`] for a caller that can refuse, or runs on an
-/// async worker.
+/// the pending rows is not "none": the caller sends nothing.
 pub(crate) fn try_forwarded_pending_chunks(
     meta: &Meta,
     cache: &DiskCache,
@@ -2623,8 +2611,8 @@ pub(crate) mod pending_upload_tests {
     }
 
     /// The pending rows of a forward whose manifest names no chunk here (its
-    /// list is not in the cache) cannot be read: they are read again, or the
-    /// caller gets the error. Fails before: the forward said "all uploaded".
+    /// list is not in the cache) cannot be read: the caller gets the error.
+    /// Fails before: the forward said "all uploaded".
     #[test]
     fn a_forward_does_not_call_chunks_uploaded_on_an_unreadable_row() {
         let f = fixture();
@@ -2642,9 +2630,8 @@ pub(crate) mod pending_upload_tests {
             || constellation_meta::fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
         arm();
         assert!(try_forwarded_pending_chunks(&f.meta, &f.cache, &op).is_err());
-        arm();
         assert_eq!(
-            forwarded_pending_chunks(&f.meta, &f.cache, &op),
+            try_forwarded_pending_chunks(&f.meta, &f.cache, &op).unwrap(),
             vec![pending]
         );
     }
@@ -3031,14 +3018,16 @@ pub(crate) mod pending_upload_tests {
             ctime_ns: None,
         };
         assert_eq!(
-            forwarded_pending_chunks(&f.meta, &f.cache, &op),
+            try_forwarded_pending_chunks(&f.meta, &f.cache, &op).unwrap(),
             vec![pending]
         );
         let other = constellation_meta::MutateOp::Unlink {
             parent: constellation_fs_core::types::ROOT_INO,
             name: "p".into(),
         };
-        assert!(forwarded_pending_chunks(&f.meta, &f.cache, &other).is_empty());
+        assert!(try_forwarded_pending_chunks(&f.meta, &f.cache, &other)
+            .unwrap()
+            .is_empty());
     }
 
     /// The OVH run's finding 3: a small chunk does not probe on the

@@ -93,6 +93,7 @@ fn insert_new_node(
 
 impl Meta {
     pub fn max_journal_seq(&self) -> Result<u64, MetaError> {
+        super::read_faults::check("max_journal_seq")?;
         let r = self.db.read_tx();
         crate::store::journal::max_seq(&r, &self.journal_ks, &self.local)
     }
@@ -2299,6 +2300,7 @@ impl MetaStore for Meta {
     }
 
     fn orphans(&self) -> Result<Vec<Ino>, MetaError> {
+        super::read_faults::check("orphans")?;
         let r = self.db.read_tx();
         let mut out = Vec::new();
         for guard in r.iter(&self.orphans) {

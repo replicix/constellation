@@ -481,6 +481,7 @@ impl Meta {
     }
 
     pub fn upload_pending_for_hash(&self, hash: &ChunkHash) -> Result<bool, MetaError> {
+        super::read_faults::check("upload_pending_for_hash")?;
         let r = self.db.read_tx();
         Ok(r.prefix(&self.pending_upload, hash.0).next().is_some())
     }

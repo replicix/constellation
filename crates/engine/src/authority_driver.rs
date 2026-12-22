@@ -5292,11 +5292,12 @@ impl Driver {
                     let state_dir = self.deps.state_dir.clone();
                     let holds = self.deps.holds.clone();
                     tokio::spawn(async move {
+                        // (Unreadable fails the rebuild: swapped without
+                        // them, open unlinked files would be lost.)
                         let keep = || {
                             holds
                                 .as_ref()
-                                .and_then(|h| h.open_orphans().ok())
-                                .unwrap_or_default()
+                                .map_or_else(|| Ok(Default::default()), |h| h.open_orphans())
                         };
                         let ok = match rebuild_replica(&meta, &log, &state_dir, &keep).await {
                             Ok(()) => true,
@@ -5445,9 +5446,17 @@ impl Driver {
                         let meta = self.deps.meta.clone();
                         let sync_tx = self.sync_tx.clone();
                         tokio::spawn(async move {
+                            // (Unreadable: no proposal on a base of 0; the
+                            // next outage step asks again.)
+                            let applied = meta.applied_seq().inspect_err(|error| {
+                                tracing::warn!(%error, "reading the applied seq failed: no epoch proposal");
+                            });
+                            let Ok(applied) = applied else {
+                                return;
+                            };
                             let base = std::collections::BTreeMap::from([(
                                 PARTITION.to_string(),
-                                meta.applied_seq().unwrap_or(0),
+                                applied,
                             )]);
                             match epochs.maybe_propose(base).await {
                                 Ok(true) => {
@@ -6274,8 +6283,35 @@ impl Driver {
                 // A manifest naming chunks still uploading here (a `back`
                 // close) says so; the recipient awaits them, and this
                 // node reports them once they are up (`Uploader::run`).
-                let pending =
-                    crate::upload::forwarded_pending_chunks(&self.deps.meta, &self.deps.cache, &op);
+                // Unreadable: not sent (a chunk left out counts as uploaded),
+                // and the core hears `Busy`. No bounded wait here: this is
+                // the driver's task.
+                let pending = match crate::upload::try_forwarded_pending_chunks(
+                    &self.deps.meta,
+                    &self.deps.cache,
+                    &op,
+                ) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        tracing::warn!(%error, ?rid, "reading a forward's pending chunks failed");
+                        let _ = self.int_tx.send(Internal::Event(Event::Peer {
+                            from: to,
+                            msg: PeerMsg::MutateReply {
+                                req,
+                                outcome: MutateOutcome::Busy,
+                                base: None,
+                                position: Position::ZERO,
+                                gen: 0,
+                                own_chunks: OwnChunks::None,
+                                own_rows: None,
+                                committed: false,
+                                non_stealable: false,
+                                stamp: None,
+                            },
+                        }));
+                        return;
+                    }
+                };
                 self.deps.upload.note_forwarded(&pending, to);
                 // A pass that acked one of them between the two lines
                 // above found no forward to report it to: owe it now.
@@ -7255,7 +7291,14 @@ impl Driver {
                     // does): a manifest goes through it only once its
                     // chunks are up, as every close's did before.
                     let mut drained = Ok(());
-                    for ino in inbox_manifests_pending(&uploader, &batch) {
+                    let pending = inbox_manifests_pending(&uploader.meta, &uploader.cache, &batch);
+                    let inos = pending.unwrap_or_else(|e| {
+                        drained = Err(CasFailure::Failed(format!(
+                            "reading a manifest's pending chunks before the inbox: {e}"
+                        )));
+                        Vec::new()
+                    });
+                    for ino in inos {
                         if let Err(e) = uploader.run(Some(ino)).await {
                             drained = Err(CasFailure::Failed(format!(
                                 "uploading a manifest's chunks before the inbox: {e:#}"
@@ -7587,27 +7630,45 @@ fn leave_failed(tx: &mpsc::UnboundedSender<Internal>) {
     });
 }
 
+/// The chunks of `hashes` not uploaded yet. One whose row cannot be read is
+/// still pending: dropped, it would count as uploaded.
+fn still_pending(
+    meta: &Meta,
+    hashes: Vec<replicix_chunkfmt::ChunkHash>,
+) -> Vec<replicix_chunkfmt::ChunkHash> {
+    hashes
+        .into_iter()
+        .filter(|h| {
+            meta.upload_pending_for_hash(h).unwrap_or_else(|error| {
+                tracing::warn!(%error, "reading a chunk's pending row failed: taken as pending");
+                true
+            })
+        })
+        .collect()
+}
+
 /// The inodes of the `SetManifest` ops in `batch` whose chunks are still
 /// pending here.
 fn inbox_manifests_pending(
-    uploader: &Uploader,
+    meta: &Meta,
+    cache: &DiskCache,
     batch: &constellation_store_s3::InboxBatch,
-) -> Vec<constellation_fs_core::Ino> {
+) -> Result<Vec<constellation_fs_core::Ino>, constellation_meta::MetaError> {
     let mut inos = Vec::new();
     for op in &batch.ops {
         let Ok(op) = MutateOp::from_postcard(&op.op) else {
             continue;
         };
         if let MutateOp::SetManifest { ino, .. } = &op {
-            if !crate::upload::forwarded_pending_chunks(&uploader.meta, &uploader.cache, &op)
-                .is_empty()
+            // (No bounded wait: this runs on an async worker.)
+            if !crate::upload::try_forwarded_pending_chunks(meta, cache, &op)?.is_empty()
                 && !inos.contains(ino)
             {
                 inos.push(*ino);
             }
         }
     }
-    inos
+    Ok(inos)
 }
 
 /// The chunk upload pass, as the driver's spawned tasks run it.
@@ -8333,10 +8394,7 @@ impl ChunkHandoff {
         let Some(coop) = self.upload.coop.clone() else {
             return false;
         };
-        let hashes: Vec<replicix_chunkfmt::ChunkHash> = hashes
-            .into_iter()
-            .filter(|h| self.meta.upload_pending_for_hash(h).unwrap_or(false))
-            .collect();
+        let hashes = still_pending(&self.meta, hashes);
         if hashes.is_empty() {
             // Uploaded meanwhile (or by another drain).
             return true;
@@ -8528,7 +8586,7 @@ pub(crate) async fn rebuild_replica(
     meta: &Meta,
     log: &LogStore,
     state_dir: &std::path::Path,
-    keep_orphans: &(dyn Fn() -> std::collections::HashSet<constellation_fs_core::Ino>
+    keep_orphans: &(dyn Fn() -> Result<std::collections::HashSet<constellation_fs_core::Ino>>
           + Send
           + Sync),
 ) -> Result<()> {
@@ -8538,7 +8596,8 @@ pub(crate) async fn rebuild_replica(
         .await
         .context("bootstrapping the shared log for a deposition rebuild")?;
     let side = Meta::open(&view_path)?;
-    meta.replace_ns_from_rebuilt(&side, &keep_orphans())?;
+    let keep = keep_orphans().context("listing the open orphans to keep")?;
+    meta.replace_ns_from_rebuilt(&side, &keep)?;
     drop(side);
     let _ = std::fs::remove_dir_all(&view_path);
     Ok(())
@@ -8857,8 +8916,7 @@ impl Standalone {
             let keep = || {
                 holds
                     .as_ref()
-                    .and_then(|h| h.open_orphans().ok())
-                    .unwrap_or_default()
+                    .map_or_else(|| Ok(Default::default()), |h| h.open_orphans())
             };
             let ok = match rebuild_replica(&self.meta, &self.log, &dir, &keep).await {
                 Ok(()) => true,
@@ -9030,6 +9088,58 @@ impl Standalone {
 
 #[cfg(test)]
 mod tests {
+    /// A chunk whose pending row cannot be read is not dropped from a handoff
+    /// as uploaded, and an inbox manifest's chunks are not taken as up.
+    #[test]
+    fn an_unreadable_pending_row_is_not_an_uploaded_chunk() {
+        use constellation_meta::{
+            armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests,
+        };
+        let meta = constellation_meta::Meta::open_in_memory().unwrap();
+        let hash = replicix_chunkfmt::ChunkHash::of(b"pending");
+        assert!(super::still_pending(&meta, vec![hash]).is_empty());
+        fail_reads_on_this_thread_for_tests("upload_pending_for_hash", 0, 1);
+        assert_eq!(super::still_pending(&meta, vec![hash]), vec![hash]);
+        assert_eq!(armed_read_faults_for_tests("upload_pending_for_hash"), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = constellation_fs_core::cache::DiskCache::open(dir.path(), 1 << 20).unwrap();
+        let op = constellation_meta::MutateOp::SetManifest {
+            ino: 42,
+            base_manifest: None,
+            manifest: b"M".to_vec(),
+            size: 1,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let batch = constellation_store_s3::InboxBatch {
+            epoch: 1,
+            node: 1,
+            incarnation: 1,
+            n: 1,
+            submitted_unix_ms: 0,
+            ops: vec![constellation_store_s3::inbox::InboxOp {
+                rid: constellation_store_s3::inbox::InboxRid {
+                    node: 1,
+                    incarnation: 1,
+                    seq: 1,
+                },
+                op: op.to_postcard().unwrap(),
+                deps: Vec::new(),
+                lock_tag: Vec::new(),
+                settle: false,
+                touched_gen: 0,
+                from_journal: false,
+            }],
+            wants_lease: false,
+        };
+        assert!(super::inbox_manifests_pending(&meta, &cache, &batch)
+            .unwrap()
+            .is_empty());
+        fail_reads_on_this_thread_for_tests("pending_uploads", 0, 1);
+        assert!(super::inbox_manifests_pending(&meta, &cache, &batch).is_err());
+    }
+
     use super::{
         barrier_failure, forward_rpc, late_window, read_index_answer, rpc_bound,
         rpc_with_late_window, RpcEnd,

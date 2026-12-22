@@ -1704,7 +1704,7 @@ impl View {
     /// [`Self::defers_upload`]): forward at once instead of uploading
     /// first. The chunks stay enrolled here (durable on local disk, as a
     /// sequencer's own `back` close leaves them); the forward names the
-    /// ones still pending (`crate::forwarded_pending_chunks`, attached by
+    /// ones still pending (`crate::try_forwarded_pending_chunks`, attached by
     /// the sync task as it sends), and the sequencer awaits them before
     /// anything naming them leaves it — its ship, its pre-S3 stream —
     /// until this node reports them up (`meta::store::remote`). So the
