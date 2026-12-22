@@ -4488,6 +4488,10 @@ impl Core {
                 self.stats.lock_late_refused += 1;
                 return LockRenewResult::NotOwner { owner: 0, gen: 0 };
             }
+            if gen != 0 && !self.deleg_locks_proven(now, gen) {
+                self.stats.lock_late_refused += 1;
+                return LockRenewResult::Lost;
+            }
             let waiter = self
                 .lk
                 .waiters
@@ -8430,6 +8434,7 @@ impl Core {
         whole: bool,
         replica: &dyn Replica,
     ) -> constellation_meta::locks::LockHandback {
+        self.deleg_judge_locks(now, gen, replica);
         let grants = if whole {
             self.lock_take_generation(gen, replica)
         } else {
@@ -8892,7 +8897,7 @@ impl Core {
                 // This install runs before the answer lets the locks in.)
                 g.settled &= first
                     || self.deleg_parked_for(&keys, gen, replica)
-                    || self.deleg_lock_waits(g.ino, gen, replica);
+                    || self.deleg_locks_unserved(g.ino, gen, replica);
                 self.lk.moved_seen.entry(gen).or_default().insert(g.id);
                 if let Some(d) = self.lk.deferred.get_mut(&gen) {
                     d.remove(&g.id);
@@ -8981,7 +8986,7 @@ impl Core {
                 continue;
             }
             g.settled &= self.deleg_parked_for(&keys, gen, replica)
-                || self.deleg_lock_waits(g.ino, gen, replica)
+                || self.deleg_locks_unserved(g.ino, gen, replica)
                 || promoted.iter().any(|dir| replica.is_under(g.ino, *dir));
             if replica.locks().install_if_consistent(g, now.wait) {
                 self.lock_cover(Some(g.node), g.until);
@@ -8996,6 +9001,30 @@ impl Core {
                 gen = %constellation_meta::delegation::GenLabel::of(gen),
                 n,
                 "installed moved lock grants that came before their subtree's row"
+            );
+        }
+    }
+
+    /// Delegate: `gen`'s window ran out, so its root may have ended it and
+    /// granted its locks to others meanwhile ([`Core::deleg_judge_locks`]).
+    /// Grants handed over by then and not installed yet are no better.
+    pub(crate) fn lock_unsettle_generation(&mut self, gen: u64, replica: &dyn Replica) {
+        for g in self
+            .lk
+            .deferred
+            .get_mut(&gen)
+            .into_iter()
+            .flat_map(|w| w.values_mut())
+        {
+            g.settled = false;
+        }
+        let n = replica.locks().unsettle_gen(gen);
+        if n > 0 {
+            tracing::info!(
+                node = self.cfg.node_id,
+                gen = %constellation_meta::delegation::GenLabel::of(gen),
+                n,
+                "the delegation ran out unrenewed: its earlier lock grants are not given back late"
             );
         }
     }

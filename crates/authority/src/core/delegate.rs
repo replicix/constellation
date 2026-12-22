@@ -998,7 +998,15 @@ pub(crate) struct DelegateState {
     /// `locks-root-own-unlinked-partition-nocrash` seed 260: a handover of the
     /// root's own sticky `d1` grew node 2's sticky stream, and node 2 granted
     /// itself an inode node 3 held).
+    ///
+    /// Likewise every subtree of any stream whose window ran out before the
+    /// answer that opened the next one ([`Core::deleg_reopen_locks`]): the root
+    /// may have granted locks there meanwhile.
     pub lock_wait: BTreeMap<Ino, HonourMs>,
+    /// `lock_wait` is for a window that ran out: this node has served the
+    /// subtrees before, so a grant handed over now is not the first word on
+    /// its inode ([`Core::deleg_locks_unserved`]).
+    pub locks_reopening: bool,
     /// Plan 46 M1.2 step 10: this node released subtrees on the root's
     /// request and the root has not acknowledged the release row yet.
     pub release: Option<PendingRelease>,
@@ -3913,6 +3921,7 @@ impl Core {
                     dirs: d.dir_list().into_iter().collect(),
                     grown: BTreeMap::new(),
                     lock_wait: BTreeMap::new(),
+                    locks_reopening: false,
                     release: remnant.then(|| PendingRelease {
                         // (The process that made the note is gone, and what
                         // it knew of the lock grants under the stream.)
@@ -4787,6 +4796,7 @@ impl Core {
         for dir in &locks_in {
             d.lock_wait.remove(dir);
         }
+        d.locks_reopening &= !d.lock_wait.is_empty();
         ready.extend(locks_in);
         let waiting = d.grown.values().any(|v| v.is_some()) || !d.lock_wait.is_empty();
         if waiting {
@@ -4795,14 +4805,21 @@ impl Core {
         ready
     }
 
-    /// The inode is under a subtree of `gen` that a non-stealable stream
-    /// honours but grants no lock in yet ([`DelegateState::lock_wait`]).
+    /// The inode is under a subtree of `gen` that is honoured but grants no
+    /// lock yet ([`DelegateState::lock_wait`]).
     pub(crate) fn deleg_lock_waits(&self, ino: Ino, gen: u64, replica: &dyn Replica) -> bool {
         self.dl.mine.get(&gen).is_some_and(|d| {
             d.lock_wait
                 .keys()
                 .any(|dir| ino == *dir || replica.is_under(ino, *dir))
         })
+    }
+
+    /// [`Self::deleg_lock_waits`], and this node has granted nothing there
+    /// under `gen` so far: a grant handed over now is as good as the root's.
+    pub(crate) fn deleg_locks_unserved(&self, ino: Ino, gen: u64, replica: &dyn Replica) -> bool {
+        self.dl.mine.get(&gen).is_some_and(|d| !d.locks_reopening)
+            && self.deleg_lock_waits(ino, gen, replica)
     }
 
     pub(crate) fn drop_delegate_state(
@@ -4822,6 +4839,7 @@ impl Core {
         }) {
             self.deleg_note_loss(gen, true);
         }
+        self.deleg_judge_locks(now, gen, replica);
         let Some(d) = self.dl.mine.remove(&gen) else {
             return;
         };
@@ -5403,6 +5421,86 @@ impl Core {
     fn ns_fresh(&self, d: &DelegateState, now: Now) -> bool {
         d.answered_sent >= d.installed
             && now.honour < d.answered_sent.plus(self.dl_t().ns_forward_fresh)
+    }
+
+    /// Whether nobody can have been granted a lock over this node's grants
+    /// under `d` up to `now`: the root (or one it lost the end of the
+    /// generation with) may end the stream and grant its locks to others
+    /// without a word to this node, but not within this span of the last
+    /// renewal it answered. Counted from that renewal's send, on this node's
+    /// honour clock.
+    ///
+    /// A stealable stream is ended at the earliest `ttl + margin` after the
+    /// root's answer; `until` is two margins before that. A non-stealable one
+    /// can be abandoned at any time, but its locks are granted again only
+    /// `lock_ttl + margin` after the end ([`Self::lock_on_generation_outwaited`]).
+    fn deleg_locks_vouched(&self, d: &DelegateState, now: Now) -> bool {
+        if d.non_stealable {
+            let span = (self.lock_ttl_ms() - self.lock_margin_ms()).max(0) as u64;
+            d.answered_sent >= d.installed && now.honour < d.answered_sent.plus(span)
+        } else {
+            now.honour < d.until
+        }
+    }
+
+    /// [`Self::deleg_locks_vouched`] of `gen`, for a use of what this node's
+    /// table says of its grants' past. The root's own non-stealable stream
+    /// (ADR-55) needs no answers while its lease lasts: nobody else can end it.
+    pub(crate) fn deleg_locks_proven(&self, now: Now, gen: u64) -> bool {
+        self.dl.mine.get(&gen).is_some_and(|d| {
+            self.deleg_locks_vouched(d, now)
+                || (d.non_stealable && self.lease.usable(now, &self.cfg))
+        })
+    }
+
+    /// Before `gen`'s grants are handed back as they are: past the end of its
+    /// window, the table proves nothing about the grants made before.
+    pub(crate) fn deleg_judge_locks(&mut self, now: Now, gen: u64, replica: &dyn Replica) {
+        if self.dl.mine.contains_key(&gen) && !self.deleg_locks_proven(now, gen) {
+            self.lock_unsettle_generation(gen, replica);
+        }
+    }
+
+    /// The answer to the renewal sent at `sent` is about to open `gen`'s window
+    /// again. If it ran out before, the locks start over as a new stream's do:
+    /// nothing is vouched for, and no lock is granted before the root's core
+    /// has said (in this answer, if it is the core's) what may still be out.
+    fn deleg_reopen_locks(&mut self, now: Now, gen: u64, sent: HonourMs, replica: &dyn Replica) {
+        if self.deleg_locks_proven(now, gen) {
+            return;
+        }
+        self.lock_unsettle_generation(gen, replica);
+        let Some(d) = self.dl.mine.get_mut(&gen) else {
+            return;
+        };
+        // (Never opened: the first answer's grace binds a new stream.)
+        if d.until.0 <= 0 || d.answered_sent < d.installed {
+            return;
+        }
+        let before = HonourMs(sent.0.saturating_sub(1));
+        for dir in &d.dirs {
+            d.lock_wait
+                .entry(*dir)
+                .and_modify(|t| *t = (*t).max(before))
+                .or_insert(before);
+        }
+        d.locks_reopening = true;
+    }
+
+    /// This node won the lease: from here on it vouches for its own streams
+    /// itself ([`Self::deleg_locks_proven`]), and what the roots before it may
+    /// have granted is judged by their last answers.
+    pub(crate) fn deleg_judge_locks_at_acquisition(&mut self, now: Now, replica: &dyn Replica) {
+        let over: Vec<u64> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(_, d)| !self.deleg_locks_vouched(d, now))
+            .map(|(gen, _)| *gen)
+            .collect();
+        for gen in over {
+            self.lock_unsettle_generation(gen, replica);
+        }
     }
 
     /// ADR-76, ADR-88 (DF4): whether a peer's (non-settle) forward under
@@ -9292,6 +9390,7 @@ impl Core {
                 };
                 last = l;
             }
+            self.deleg_judge_locks(now, gen, replica);
             let leaving = self.deleg_leaving_grants(now, gen, replica);
             let leaving_barriers = self.deleg_leaving_barriers(now, gen, &leaving, replica);
             let req = self.op_id();
@@ -11169,6 +11268,7 @@ impl Core {
         if !self.deleg_note_held_here(now, gen, replica) {
             return;
         }
+        self.deleg_reopen_locks(now, gen, sent, replica);
         let d = self.dl.mine.get_mut(&gen).expect("present");
         // Measured from the send (M8's discipline): honoured until
         // `sent + ttl − margin` on this clock.
@@ -11397,6 +11497,10 @@ impl Core {
         if d.stopped {
             return;
         }
+        self.deleg_reopen_locks(now, gen, sent, replica);
+        let Some(d) = self.dl.mine.get_mut(&gen) else {
+            return;
+        };
         let until = sent.plus(ttl_ms.saturating_sub(margin));
         // A non-stealable stream's `until` is unbounded, but its reads are
         // bounded by this: raised, once the grant is recorded (as

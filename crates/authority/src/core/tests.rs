@@ -43063,6 +43063,8 @@ mod locks {
         let root = r.core.node_id();
         d.core.lease.cached_holder = Some(root);
         d.now = r.now;
+        // (One it sent before is lost.)
+        d.core.dl.mine.get_mut(&7).expect("installed").renew = None;
         let mut out = Vec::new();
         d.core.deleg_renew_now(d.clk(), 7, &mut out);
         for id in timers(&out, TimerKind::DelegRenew) {
@@ -43088,16 +43090,13 @@ mod locks {
         );
     }
 
-    /// A generation is waited out and then abandoned, and once the grace of its
-    /// end is over its file's lock is granted to another node, for the short
-    /// rest of the root's lease: another lock moved the restart horizon past
-    /// that before the end, so nothing syncs the journal between the end and
-    /// the grant. The root loses power,
-    /// and the end with it. It takes its epoch up again and with it the
-    /// generation, renews it, and the old delegate admits the late renewal of
-    /// its own client: two nodes hold the lock.
-    #[test]
-    fn a_generation_ended_before_a_power_loss_does_not_grant_its_locks_again() {
+    /// Root and delegate after a power loss of the root took the end of the
+    /// generation with it ([`ended_then_granted_to_node_4`]): the generation is
+    /// taken up again and renewed, while node 4 holds the lock on the file
+    /// returned. `released`: node 2 released its own (the grant returned)
+    /// before the delegate went silent. `(delegate, file, grant, end of node
+    /// 4's)`.
+    fn end_lost_in_a_power_loss(released: bool) -> (Harness, Ino, GrantId, Ms) {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("m.db");
         // A process of node 1 over the store at `path`, holding epoch 1.
@@ -43142,6 +43141,9 @@ mod locks {
         r.core.delegation_sync(r.clk(), &r.meta, &mut out);
         r.meta.arm_power_loss_for_tests().unwrap();
         let (mut d, g2, node_4_until) = ended_then_granted_to_node_4(&mut r, f, g);
+        if released {
+            assert!(d.meta.locks().forget(g2).is_some());
+        }
 
         // Power loss; back at once.
         let now = r.now.plus(200);
@@ -43154,10 +43156,42 @@ mod locks {
 
         // The delegate is back too and renews.
         delegate_renews(&mut d, &mut r);
+        assert!(r.now < node_4_until, "node 4's window is over");
+        (d, f, g2, node_4_until)
+    }
+
+    /// A generation is waited out and then abandoned, and once the grace of its
+    /// end is over its file's lock is granted to another node, for the short
+    /// rest of the root's lease: another lock moved the restart horizon past
+    /// that before the end, so nothing syncs the journal between the end and
+    /// the grant. The root loses power,
+    /// and the end with it. It takes its epoch up again and with it the
+    /// generation, renews it, and the old delegate admits the late renewal of
+    /// its own client: two nodes hold the lock.
+    #[test]
+    fn a_generation_ended_before_a_power_loss_does_not_grant_its_locks_again() {
+        let (mut d, f, g2, _) = end_lost_in_a_power_loss(false);
         let late = renew_from(&mut d, 2, 20, f, g2, true);
         assert!(
             !matches!(late, LockRenewResult::Ok { .. }),
             "node 2 is given its lock back while node 4 holds it: {late:?}"
+        );
+    }
+
+    /// Nor is the lock free at that delegate for a client that asks anew: the
+    /// restarted root knows that some lock may be out until its horizon, and
+    /// the renewal says so. The delegate has served the generation before, but
+    /// its window ran out since: it starts again.
+    #[test]
+    fn a_delegate_back_after_its_window_takes_over_the_roots_grace() {
+        let (mut d, f, _, node_4_until) = end_lost_in_a_power_loss(true);
+        // (A barrier delays a grant here too, for as long as it takes to
+        // settle: the grace alone lasts until node 4's window is over.)
+        assert!(d.core.lock_grace_until().0 >= node_4_until.0);
+        let out = request(&mut d, 5, 21, f, X, false);
+        assert!(
+            !granted_any(&out),
+            "granted to node 5 while node 4 holds it: {out:?}"
         );
     }
 
@@ -43196,6 +43230,211 @@ mod locks {
             !matches!(late, LockRenewResult::Ok { .. }),
             "node 2 is given its lock back after node 4 had it: {late:?}"
         );
+    }
+
+    /// Node 2's late renewal of `grant`, whatever else `h` sends with the answer.
+    fn late_renewal(h: &mut Harness, ino: Ino, grant: GrantId) -> LockRenewResult {
+        let out = h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockRenew {
+                req: OpId(20),
+                entries: vec![LockRenewEntry {
+                    ino,
+                    grant,
+                    mode: X,
+                    late: true,
+                    rotate: false,
+                }],
+                sent: HonourMs(h.now.0),
+                clock: 1,
+            },
+        });
+        sends(&out)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                PeerMsg::LockRenewed { results, .. } => Some(results[0].2),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no answer: {out:?}"))
+    }
+
+    /// The answer to this delegate's renewal of generation 7 sent at `sent`
+    /// arrives at `answered` (both counted from now, in ms).
+    fn renewal_answered(d: &mut Harness, sent: u64, answered: u64) {
+        d.advance(sent);
+        d.core.dl.mine.get_mut(&7).expect("installed").renew = None;
+        let mut out = Vec::new();
+        d.core.deleg_renew_now(d.clk(), 7, &mut out);
+        for id in timers(&out, TimerKind::DelegRenew) {
+            out.extend(d.step(Event::Timer { id }));
+        }
+        let req = renew_req(&out, 7).unwrap_or_else(|| panic!("no renewal: {out:?}"));
+        d.advance(answered - sent);
+        handoff_to(d, req, Vec::new(), Vec::new());
+    }
+
+    /// A delegate vouches for a grant whose holder comes back late only while
+    /// its own window has held without a break: to the millisecond, on its own
+    /// clock, and by when the answer arrives, not when it was asked for (the
+    /// root that answers may have been without the stream until then). That is
+    /// two margins before the earliest the root may take the stream back.
+    #[test]
+    fn a_delegate_vouches_for_no_grant_across_a_gap_in_its_own_window() {
+        for (sent, answered, admitted) in [
+            (3_999, 3_999, true),
+            (3_999, 4_000, false),
+            (4_000, 4_000, false),
+        ] {
+            for dropped in [false, true] {
+                let (mut d, _, f, req) = carry_delegate(3_000);
+                handoff_to(&mut d, req, Vec::new(), Vec::new());
+                let out = request(&mut d, 2, 7, f, X, false);
+                let (g2, _) = granted(&lock_replies(&out)[0].2);
+                delegation_left(&mut d, 4_000);
+                renewal_answered(&mut d, sent, answered);
+                if dropped {
+                    // (Its record expired and only the memory is left.)
+                    d.advance(1_000);
+                    d.meta.locks().conflicting(f, 9, X, d.clk().wait);
+                    assert!(d.meta.locks().get(g2).is_none());
+                }
+                let late = renew_from(&mut d, 2, 20, f, g2, true);
+                assert_eq!(
+                    matches!(late, LockRenewResult::Ok { .. }),
+                    admitted,
+                    "sent {sent} answered {answered} dropped {dropped}: {late:?}"
+                );
+                // A grant made in the new window is as good as any.
+                let out = request(&mut d, 2, 30, f, X, false);
+                let (again, _) = granted(&lock_replies(&out)[0].2);
+                renewal_answered(&mut d, 100, 100);
+                assert!(
+                    matches!(
+                        renew_from(&mut d, 2, 31, f, again, true),
+                        LockRenewResult::Ok { .. }
+                    ),
+                    "a grant made since is not vouched for"
+                );
+            }
+        }
+    }
+
+    /// Between a window that ran out and the word of the root's core on what may
+    /// be out, a delegate grants nothing: an answer of its off-core lane opens
+    /// the window, and says nothing of the root's grace. A window that never
+    /// broke needs no word.
+    #[test]
+    fn a_delegate_grants_after_a_gap_only_on_the_word_of_the_roots_core() {
+        for (at, broke) in [(3_999, false), (4_000, true)] {
+            for grace in [0, 3_000] {
+                let (mut d, _, f, req) = carry_delegate(3_000);
+                handoff_to(&mut d, req, Vec::new(), Vec::new());
+                delegation_left(&mut d, 4_000);
+                d.advance(at);
+                let ask = |d: &mut Harness| {
+                    let mut out = Vec::new();
+                    d.core.dl.mine.get_mut(&7).expect("installed").renew = None;
+                    d.core.deleg_renew_now(d.clk(), 7, &mut out);
+                    for id in timers(&out, TimerKind::DelegRenew) {
+                        out.extend(d.step(Event::Timer { id }));
+                    }
+                    renew_req(&out, 7).unwrap_or_else(|| panic!("no renewal: {out:?}"))
+                };
+                let req = ask(&mut d);
+                let round = round_of(&d, 7);
+                d.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::DelegRenewedOffCore {
+                        req,
+                        gen: 7,
+                        round,
+                        ttl_ms: 60_000,
+                    },
+                });
+                assert!(d.core.dl.mine[&7].until > d.honour(), "no window");
+                let out = request(&mut d, 2, 7, f, X, false);
+                assert_eq!(granted_any(&out), !broke, "off-core at {at}: {out:?}");
+                if !broke {
+                    continue;
+                }
+                d.advance(1);
+                let req = ask(&mut d);
+                d.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::DelegRenewed {
+                        req,
+                        gen: 7,
+                        round,
+                        ttl_ms: 60_000,
+                        locks: Vec::new(),
+                        lock_grace_ms: grace,
+                        lock_floor: Position::ZERO,
+                        lock_cut_at: 0,
+                        lock_cut: Box::default(),
+                        lock_barrier: 0,
+                        lock_carry: Vec::new(),
+                        sent_at: 0,
+                        ends: true,
+                    },
+                });
+                let out = request(&mut d, 2, 8, f, X, false);
+                assert_eq!(granted_any(&out), grace == 0, "grace {grace}: {out:?}");
+            }
+        }
+    }
+
+    /// The holder of a sticky stream is never waited out, but the stream can be
+    /// abandoned at any time, and its locks are granted anew a lock TTL and a
+    /// margin later: its holder vouches for a grant that long after the send of
+    /// the last renewal that was answered, less two margins.
+    #[test]
+    fn a_sticky_holder_vouches_for_no_grant_past_a_lock_ttl_without_an_answer() {
+        for (gap, admitted) in [(1_999, true), (2_000, false)] {
+            let (mut h, f) = sticky_delegate();
+            h.core.cfg.lock_ttl_ms = 3_000;
+            assert_eq!(h.core.lock_margin_ms(), 1_000);
+            h.advance(2);
+            let mut out = Vec::new();
+            let now = h.clk();
+            h.core.deleg_unpark_grown(now, 7, h.honour(), &mut out);
+            h.renewed_for_test(7);
+            let out = request(&mut h, 2, 7, f, X, false);
+            let (g2, _) = granted(&lock_replies(&out)[0].2);
+            h.advance(gap);
+            // Before any answer, and after one.
+            for answered in [false, true] {
+                if answered {
+                    renewal_answered(&mut h, 0, 0);
+                }
+                let late = late_renewal(&mut h, f, g2);
+                assert_eq!(
+                    matches!(late, LockRenewResult::Ok { .. }),
+                    admitted,
+                    "gap {gap} answered {answered}: {late:?}"
+                );
+            }
+        }
+    }
+
+    /// What a delegate hands back is what it can still vouch for: past its
+    /// window the root may have granted the lock to another node already, and
+    /// a root that lost the end of the stream must not take the grant for
+    /// proven.
+    #[test]
+    fn a_grant_handed_back_past_the_window_is_not_settled() {
+        for (at, settled) in [(3_999, true), (4_000, false)] {
+            let (mut d, dir, f, req) = carry_delegate(3_000);
+            handoff_to(&mut d, req, Vec::new(), Vec::new());
+            let out = request(&mut d, 2, 7, f, X, false);
+            let (g2, _) = granted(&lock_replies(&out)[0].2);
+            delegation_left(&mut d, 4_000);
+            d.advance(at);
+            let back = recall_answer(&mut d, dir, OpId(5));
+            let [g] = back.grants.as_slice() else {
+                panic!("{back:?}")
+            };
+            assert_eq!((g.id, g.settled), (g2, settled), "at {at}");
+        }
     }
 
     /// Core test 7: an expired record the sender had not dropped yet moves

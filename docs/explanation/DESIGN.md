@@ -2052,7 +2052,8 @@ of another node's `close()` out of band, with no lock between them
   the holder sends late renewals, and the owner admits one only where it
   can prove that nothing conflicting was granted since (a settled record in
   its table or in a bounded memory of outwaited ones, or, at a fast
-  successor, the old root's final mirror of its table). Admitted, the
+  successor, the old root's final mirror of its table; a delegate, only for
+  what it granted since its own window last opened). Admitted, the
   parked I/O runs. Refused, or unanswered within the bound of every wait
   on an owner (`lock_owner_wait_max_ms`, 112.5 s at the defaults), the
   node fails I/O with `EIO` on the files it holds locks on, until they are

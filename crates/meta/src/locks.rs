@@ -4736,6 +4736,26 @@ impl LockTables {
         taken
     }
 
+    /// This table no longer proves anything about the past of generation
+    /// `gen`'s grants: its records are unsettled ([`Grant::settled`]) and its
+    /// lapsed memories forgotten. The records stay, and block as before. How
+    /// many there were.
+    pub fn unsettle_gen(&self, gen: u64) -> usize {
+        let mut g = self.lock();
+        let ids: Vec<GrantId> = g
+            .grants
+            .values()
+            .filter(|e| e.gen == gen && e.settled)
+            .map(|e| e.id)
+            .collect();
+        for id in &ids {
+            g.grants.update(id, |e| e.settled = false);
+        }
+        let before = g.lapsed.len();
+        g.supersede_where(|e| e.gen == gen);
+        ids.len() + (before - g.lapsed.len())
+    }
+
     /// Every grant record and every lapsed memory, as `(id, inode)`: the
     /// snapshot [`Self::take_ids`] works from (tests).
     #[cfg(test)]
@@ -11819,6 +11839,37 @@ mod token_tests {
             "late admissions scale with the table: 1,000 {small:?} s, 10,000 {big:?} s"
         );
         assert!(big.0 + big.1 < 2.0, "10,000 late admissions took {big:?} s");
+    }
+
+    /// A generation whose grants nothing is proven of any more: its records
+    /// stay and block, but neither one nor its memory lets a late holder back
+    /// in. Another generation's are untouched.
+    #[test]
+    fn an_unsettled_generation_blocks_and_admits_no_late_renewal() {
+        let t = LockTables::default();
+        let of = |ino, gen, until| {
+            let id = mint(&t, 2, ino, LockMode::Exclusive, until);
+            let g = t.forget(id).unwrap();
+            t.install(Grant { gen, ..g });
+            id
+        };
+        let (here, gone) = (of(7, 5, 1_000), of(8, 5, 100));
+        let (other, other_gone) = (of(9, 6, 1_000), of(10, 6, 100));
+        outwait(&t, 8, 150);
+        assert_eq!(t.lapsed_len(), 2);
+        assert_eq!(t.unsettle_gen(5), 2);
+        assert_eq!(t.unsettle_gen(5), 0, "done already");
+        assert_eq!(t.lapsed_len(), 1);
+        assert_eq!(t.conflicting(7, 3, LockMode::Shared, WaitMs(150)).len(), 1);
+        for (id, admitted) in [
+            (here, false),
+            (gone, false),
+            (other, true),
+            (other_gone, true),
+        ] {
+            let a = admit(&t, id, 2, LockMode::Exclusive, 160);
+            assert_eq!(a.is_some(), admitted, "{id:?}");
+        }
     }
 
     /// The record is still in the table, expired and not dropped: a late

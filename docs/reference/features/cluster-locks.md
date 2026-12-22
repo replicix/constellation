@@ -817,6 +817,21 @@ under it, or a write made under it that may not be published yet — is
   a successor that trusts a mirror that is not the old root's last, and a
   memory not forgotten by a conflicting grant. Anything else is refused
   (`Lost`), grace or no grace.
+- A **delegate** proves nothing across a gap in its own window. Past its end
+  the root may have ended the delegation and granted its locks to others, and
+  if the root then died before the end was on disk or in the log, the next
+  one renews the delegate as if nothing had happened. So a granting answer
+  that arrives at or after the end of the window (by the delegate's clock,
+  counted from the send of the renewal before, two margins before the root's
+  earliest end) unsettles every grant the delegate has made or was handed and
+  drops its lapsed memory, and no lock is granted under the delegation until
+  the root's core has answered with what is left of its grace. A sticky stream
+  is never waited out but can be abandoned: its window for this is a lock TTL
+  less a margin from the send of the last renewal answered, and none is needed
+  while its holder is the root itself. A grant handed back past the window is
+  not settled either. The cost: a client whose lock lapsed because its
+  delegate was cut off from the root gets `EIO` after the heal, as it cannot be
+  told from one whose lock another node has had.
 - A successor knows the old root's table only through the asynchronous
   mirror, which cannot tell it whether it missed a later one. So the old
   root's last mirror is made exact: when its lease is no longer usable
@@ -859,7 +874,7 @@ settled), and when nobody answers in time. The same applies to a lapse
 without a failover (a holder or its link stalled past its window): the owner
 still has the record unless it granted the inode to another node since.
 Residuals: a grant reclaimed in a grace that lapses later still fences; a
-lock in a subtree whose delegate's authority lapsed with the root's; and a
+lock in a subtree whose delegate's window ran out; and a
 lock whose owner is a successor that did not take over the old root's
 lease (a TTL or released takeover): there is nobody that can prove it.
 

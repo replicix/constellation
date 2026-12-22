@@ -5611,6 +5611,7 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         self.claims_lost_streak = 0;
+        self.deleg_judge_locks_at_acquisition(now, replica);
         // D7: a node never holds an epoch it sealed. A restart's re-adoption
         // CAS (the same epoch over this node's own lease) can be in flight
         // when a peer claimant's seal lands on that epoch (`acquire_cas`
