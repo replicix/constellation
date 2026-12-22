@@ -343,4 +343,54 @@ mod tests {
         meta.kv_set("left", "1").unwrap();
         assert_eq!(meta.unshipped().unwrap().awaiting_log, 0);
     }
+
+    /// An answered operation whose record cannot be read is an error, not
+    /// "nothing is waiting": the state directory goes on that word.
+    #[test]
+    fn an_unreadable_answered_operation_is_an_error_not_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        let rid = crate::rid::Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = crate::mutate::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "f".into(),
+            ino: (7 << 40) | 1,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let records = [
+            crate::LogRecord::Create {
+                parent: ROOT_INO,
+                name: "f".into(),
+                ino: (7 << 40) | 1,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            crate::LogRecord::Completed { rid },
+        ];
+        assert!(meta
+            .install_shadow(rid, 1, &op, &records)
+            .unwrap()
+            .installed());
+        assert_eq!(meta.unshipped().unwrap().awaiting_log, 1, "setup");
+        let mut tx = meta.db.write_tx();
+        let keys: Vec<_> = tx
+            .iter(&meta.spec_live)
+            .map(|guard| guard.key().unwrap())
+            .collect();
+        assert_eq!(keys.len(), 1, "setup: one live entry");
+        tx.insert(&meta.spec_live, keys[0].clone(), [0xff; 3]);
+        tx.commit().unwrap();
+        assert!(meta.unshipped().is_err());
+        drop(meta);
+        assert!(inspect_store(&db).is_err());
+    }
 }
