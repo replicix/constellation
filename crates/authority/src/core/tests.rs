@@ -56436,6 +56436,143 @@ mod honour_clock {
         assert_eq!(renewed.expires_unix_ms, h.now.plus(cfg.ttl_ms).0);
     }
 
+    /// The driver's report of a continuation epoch that carries `carrier`.
+    fn report_epoch(h: &mut Harness, open: bool, carrier: Option<crate::event::Carrier>) {
+        let now = h.clk();
+        h.core.handle(
+            now,
+            Event::Control {
+                op: OpId(1),
+                req: Control::Epoch {
+                    open,
+                    active: open,
+                    frozen: false,
+                    flushing: false,
+                    base: 0,
+                    members: vec![1, 2],
+                    carrier,
+                    stale_below: 1,
+                },
+            },
+            &h.meta,
+        );
+    }
+
+    /// The holder's wall clock steps back in an outage (`flex-crash` seeds 552
+    /// and 4282): its next leases still end past the one its continuation epoch
+    /// carries, each past the last, or the members never see the lease move.
+    /// So does a restarted process's, from the epoch it finds persisted and
+    /// not from its clock. The floor outlives this node's close (the members
+    /// close after it) and an epoch that carries nothing, and is that lease
+    /// epoch's alone.
+    #[test]
+    fn a_lease_ends_past_the_one_the_nodes_epoch_carries() {
+        let mut h = Harness::new(1);
+        let cfg = h.core.cfg.clone();
+        let own = h
+            .core
+            .lease
+            .granted_lease(h.clk(), &cfg, None, false, false);
+        let clock_end = |h: &Harness| h.now.0 + cfg.ttl_ms as i64;
+        h.now = Ms(h.now.0 - 10_000);
+        let carried = |node, end| crate::event::Carrier {
+            node,
+            epoch: own.epoch,
+            expires_unix_ms: end,
+        };
+
+        // Another node's lease raises nothing.
+        report_epoch(&mut h, true, Some(carried(2, own.expires_unix_ms + 700)));
+        let next = h.core.lease.renewed_lease(h.clk(), &cfg, &own);
+        assert_eq!(next.expires_unix_ms, clock_end(&h));
+
+        // The record may name a later end than the object read: a re-claim CAS
+        // in doubt.
+        let floor = own.expires_unix_ms + 700;
+        report_epoch(&mut h, true, Some(carried(1, floor)));
+        report_epoch(&mut h, true, Some(carried(1, own.expires_unix_ms)));
+        report_epoch(&mut h, false, Some(carried(1, own.expires_unix_ms)));
+        report_epoch(&mut h, false, None);
+        let claimed = h
+            .core
+            .lease
+            .granted_lease(h.clk(), &cfg, Some(&own), false, false);
+        assert_eq!(claimed.epoch, own.epoch);
+        assert_eq!(claimed.expires_unix_ms, floor + 1);
+        let renewed = h.core.lease.renewed_lease(h.clk(), &cfg, &claimed);
+        assert_eq!(renewed.expires_unix_ms, floor + 2);
+
+        // The clock's end is the carried one exactly, then past it.
+        h.now = Ms(floor - cfg.ttl_ms as i64);
+        let equal = h.core.lease.renewed_lease(h.clk(), &cfg, &own);
+        assert_eq!(equal.expires_unix_ms, floor + 1);
+        h.now = Ms(h.now.0 + 1);
+        let past = h.core.lease.renewed_lease(h.clk(), &cfg, &renewed);
+        assert_eq!(past.expires_unix_ms, clock_end(&h));
+
+        // Another lease epoch has no floor.
+        h.now = Ms(h.now.0 - 20_000);
+        let mut other = own.clone();
+        other.holder = 2;
+        let taken = h
+            .core
+            .lease
+            .granted_lease(h.clk(), &cfg, Some(&other), false, false);
+        assert_eq!(taken.epoch, own.epoch + 1);
+        assert_eq!(taken.expires_unix_ms, clock_end(&h));
+    }
+
+    /// With no such epoch, a day's forward step is gone from the lease with the
+    /// first renewal after the clock is corrected.
+    #[test]
+    fn a_renewal_corrects_the_wall_end_a_forward_step_left() {
+        let mut h = Harness::new(1);
+        let cfg = h.core.cfg.clone();
+        h.step_wall(86_400_000);
+        let ahead = h
+            .core
+            .lease
+            .granted_lease(h.clk(), &cfg, None, false, false);
+        h.step_wall(-86_400_000);
+        let renewed = h.core.lease.renewed_lease(h.clk(), &cfg, &ahead);
+        assert_eq!(renewed.expires_unix_ms, h.now.0 + cfg.ttl_ms as i64);
+    }
+
+    /// The holder's wall clock is a day ahead when a continuation epoch forms,
+    /// and is corrected: its lease's wall end stays a day ahead, and it dies.
+    /// Another node takes the lease over in the normal time all the same: it
+    /// counts from its own first sight of the last renewal.
+    #[test]
+    fn a_wall_end_far_ahead_delays_no_takeover() {
+        const DAY: i64 = 86_400_000;
+        let mut h = Harness::new(1);
+        let cfg = h.core.cfg.clone();
+        let st = &mut h.core.lease;
+        let t0 = Now::same(1_000_000);
+        let mut ahead = t0;
+        ahead.wall = Ms(ahead.wall.0 + DAY);
+        let stepped = st.granted_lease(ahead, &cfg, None, false, false);
+        st.note_carried_end(stepped.epoch, stepped.expires_unix_ms);
+        let died_at = t0.plus(2_000);
+        let mut last = st.renewed_lease(died_at, &cfg, &stepped);
+        assert!(last.expires_unix_ms > died_at.wall.0 + DAY);
+
+        // The claimant: another node's object, read as it is written.
+        last.holder = 3;
+        last.holder_clock = 33;
+        let mut other = crate::core::lease::LeaseState::default();
+        let obj = Some((last, tag()));
+        other.observe(died_at, obj.as_ref());
+        let claims = |other: &crate::core::lease::LeaseState, at: Now| {
+            matches!(
+                other.classify(at, &cfg, obj.clone(), 0),
+                crate::core::lease::Plan::Claim { takeover: true, .. }
+            )
+        };
+        assert!(!claims(&other, died_at.plus(cfg.ttl_ms - 1)));
+        assert!(claims(&other, died_at.plus(cfg.ttl_ms)));
+    }
+
     /// A lease written after a backward step has its wall end on the
     /// (stepped-back) wall clock and its honour end on the honour clock:
     /// the two differ by the step, the wall one stays what claimants read.

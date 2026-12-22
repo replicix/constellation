@@ -176,6 +176,9 @@ pub struct LeaseState {
     /// journaled under the tenure it takes over): set by the claim before it
     /// grants itself a lease, 0 otherwise.
     pub claim_floor: Epoch,
+    /// The lease of this node a continuation epoch carried: its epoch and the
+    /// latest wall end carried ([`Self::wall_end`]). `(0, _)`: none.
+    pub carried_end: (Epoch, i64),
     /// The renewal keys the claimants that sealed this node's own epoch
     /// read (`BackupState::sealer_keys`, set with `sealed_own`); empty after
     /// a restart.
@@ -809,7 +812,7 @@ impl LeaseState {
             epoch,
             // Plan 43 C7-H1 (R5): the wall end for everyone else, the
             // honour end for this node alone, both from the send's reading.
-            expires_unix_ms: now.wall.plus(cfg.ttl_ms).0,
+            expires_unix_ms: self.wall_end(now, cfg, epoch, own),
             holder_expires_ms: now.honour.plus(cfg.ttl_ms).0,
             holder_clock: cfg.clock_id,
             holder_wait_ms: now.wait.plus(cfg.ttl_ms).0,
@@ -862,9 +865,38 @@ impl LeaseState {
         }
     }
 
+    /// The wall end this node's next lease of `epoch` names, `mine` being the
+    /// lease of that epoch it replaces: the clock's, but past the lease a
+    /// continuation epoch of this node carried. The epoch's members tell the
+    /// holder's later leases from the carried one by the end alone
+    /// (`Core::epoch_carrier_checked`), so after a backward step of the wall
+    /// they took each later lease for an earlier one and never closed. They
+    /// close after the holder does, once the lease has moved, so the floor
+    /// stays for the lease epoch. Under it each end is also past the last
+    /// lease's: two leases of one end read as one (`renew_early_of`).
+    ///
+    /// Nothing else raises it: whoever compares it with its own wall clock
+    /// (the snapshot batch, `leave`, GC, `fsck`) would take a dead holder for a
+    /// live one until an end left behind by a forward step.
+    fn wall_end(&self, now: Now, cfg: &Config, epoch: Epoch, mine: Option<&Lease>) -> i64 {
+        let end = now.wall.plus(cfg.ttl_ms).0;
+        let (carried_epoch, floor) = self.carried_end;
+        if carried_epoch != epoch || end > floor {
+            return end;
+        }
+        mine.map_or(floor, |l| l.expires_unix_ms.max(floor))
+            .saturating_add(1)
+    }
+
+    /// A continuation epoch carries this node's lease of `epoch` with this wall
+    /// end ([`Self::wall_end`]).
+    pub(crate) fn note_carried_end(&mut self, epoch: Epoch, end: i64) {
+        self.carried_end = self.carried_end.max((epoch, end));
+    }
+
     pub fn renewed_lease(&self, now: Now, cfg: &Config, mine: &Lease) -> Lease {
         Lease {
-            expires_unix_ms: now.wall.plus(cfg.ttl_ms).0,
+            expires_unix_ms: self.wall_end(now, cfg, mine.epoch, Some(mine)),
             holder_expires_ms: now.honour.plus(cfg.ttl_ms).0,
             holder_clock: cfg.clock_id,
             holder_wait_ms: now.wait.plus(cfg.ttl_ms).0,

@@ -73598,3 +73598,12 @@ W7(3): reachable. A delegate's rowless release read the stream's index while a t
 W8: two outcomes were logged: the root's drain refused `EROFS`, then its append of the ex-holder's stream journaled `Refused { ABANDONED }`, whose apply overwrote the first code on every replica. Every refusal now journals under the code the rid has already (the row stays: it carries the stream index). A stream row that runs a refused rid is not appended (`append_over_refusal`); ADR-47's amendment records why none exists. Pins `a_successor_and_the_ex_holders_stream_log_one_outcome_for_an_inbox_rid`, `a_refusal_appended_twice_keeps_the_first_code`, `an_executed_stream_row_after_the_drains_refusal_does_not_apply`, `a_batch_after_a_forward_says_what_the_op_touched`.
 
 Coordinator follow-up: the holder's answer to a settle that lost to the drain was held (a debug assertion) because the log kept the drain's code; the answer funnel now answers the logged code (core pin `a_holders_refusal_answers_what_the_log_says`). Further pins: `a_release_whose_mark_fails_reports_no_end`, `a_stream_holders_apply_journals_nothing_into_a_fenced_stream`, `the_first_code_outlives_a_restart_and_reaches_followers`, and the window-open cases of the cut and not-taken-up releases.
+
+## Open item: four readers judge a root lease by their own wall clock (2026-12-22)
+
+A dead holder's lease looks live to them until its `expires_unix_ms`, and a holder whose clock was ahead leaves that end far in the future (until its next renewal; for the lease epoch if a continuation epoch carried the lease meanwhile, `LeaseState::wall_end`). A takeover goes by observation and is not delayed (`a_wall_end_far_ahead_delays_no_takeover`); it also ends the state below. All four only refuse.
+
+1. `EngineBatchHost::live_holder` (snapshot batch), first because nobody asks for it: the batch is forwarded to the dead holder and fails with `HolderUnreachable` instead of taking the lease.
+2. `leave --node-id` without `--force` is refused (`LiveLease`).
+3. Re-creating `gc/condemned.json` on a stopped file system is refused ("stop every node first").
+4. `fsck` does not report the stale lease, and `--repair --force-release` leaves it.

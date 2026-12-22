@@ -5834,6 +5834,11 @@ impl Core {
                 let refused_before = self.epoch_refuses_writes();
                 let was_frozen = self.epoch.frozen;
                 self.pr.carried = carrier;
+                // (Also what a restarted process starts from: the driver
+                // reports the epoch it finds persisted.)
+                if let Some(c) = carrier.filter(|c| c.node == self.cfg.node_id) {
+                    self.lease.note_carried_end(c.epoch, c.expires_unix_ms);
+                }
                 self.pr.epoch_members.clone_from(&members);
                 self.on_epoch_state(
                     now,
