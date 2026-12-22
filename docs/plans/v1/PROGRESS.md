@@ -73607,3 +73607,5 @@ A dead holder's lease looks live to them until its `expires_unix_ms`, and a hold
 2. `leave --node-id` without `--force` is refused (`LiveLease`).
 3. Re-creating `gc/condemned.json` on a stopped file system is refused ("stop every node first").
 4. `fsck` does not report the stale lease, and `--repair --force-release` leaves it.
+
+Related, open only until the node lease's seal at mount lands (a restart then takes a new lease epoch, which every member sees as moved): a member still in an older continuation epoch, whose holder restarts from a newer epoch that carries no lease, compares with an end the restarted holder's record no longer names, so after a backward clock step it may keep its epoch open until the clock passes that end.
