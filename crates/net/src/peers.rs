@@ -2579,8 +2579,9 @@ async fn handle_stream<S: PeerService>(
                 ino,
                 sent,
                 outcome,
+                clock,
             } => {
-                service.lock_granted(from, ino, sent, outcome);
+                service.lock_granted(from, ino, sent, outcome, clock);
                 Some(Payload::Ok { req_id: 0 })
             }
             Payload::LockCancel {

@@ -895,6 +895,7 @@ pub enum SyncRequest {
         ino: Ino,
         sent: i64,
         outcome: constellation_authority::LockOutcome,
+        clock: u64,
     },
     /// ReleaseCut round 8, one way: the root took `gen` on and now takes
     /// this delegate's stream.

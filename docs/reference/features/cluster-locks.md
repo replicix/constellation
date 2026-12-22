@@ -1287,7 +1287,14 @@ When a node asks for a grant that conflicts with grants held elsewhere:
    lapsed on arrival, the requester's owner changed) is outwaited, and
    the node it was for keeps its old position when it asks again
    (`requeued_in_place`) rather than parking behind everyone who asked
-   since. A push is accepted whichever node it comes from; the reply to
+   since. A push is accepted whichever node it comes from, but only by
+   the process whose request it answers (it carries that request's clock
+   id): an earlier process may have released the grant, and its successor
+   cannot know. It is not released for it either: what the earlier
+   process did under the grant is not known. Its owner waits it out, up
+   to a lock TTL and the margin (21 s at the defaults), and then serves
+   the others. No node installs an id again that it once released or
+   lost. The reply to
    a request a push already answered installs the id the owner
    re-affirmed the grant under; a recall naming a newer id of the same
    owner than the one held applies to the held grant (which adopts the

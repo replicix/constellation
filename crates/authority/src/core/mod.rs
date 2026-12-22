@@ -2289,6 +2289,9 @@ pub struct Stats {
     pub lock_released_superseded: u64,
     pub lock_pushes_from_other_owner: u64,
     pub lock_late_replies_installed: u64,
+    /// Pushed lock answers dropped: they answer a request of an earlier
+    /// process of this node (`Core::on_lock_granted_push`).
+    pub lock_pushes_other_process: u64,
     /// Late answers refused because nothing was held, whose id the owner
     /// recalled (before or after they came): answered with a release (no
     /// install), not left to the owner's outwait.
@@ -5361,9 +5364,12 @@ impl Core {
             PeerMsg::LockReply { req, outcome } => {
                 self.on_lock_reply(now, from, req, outcome, replica, out)
             }
-            PeerMsg::LockGranted { ino, sent, outcome } => {
-                self.on_lock_granted_push(now, from, ino, sent, outcome, replica, out)
-            }
+            PeerMsg::LockGranted {
+                ino,
+                sent,
+                outcome,
+                clock,
+            } => self.on_lock_granted_push(now, from, ino, (clock, sent), outcome, replica, out),
             PeerMsg::LockCancel {
                 ino,
                 exclusive,

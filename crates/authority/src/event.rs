@@ -1320,6 +1320,9 @@ pub enum PeerMsg {
         ino: Ino,
         sent: HonourMs,
         outcome: LockOutcome,
+        /// The clock id the request gave with `sent` (one per process of the
+        /// requester).
+        clock: u64,
     },
     /// The requester no longer waits for `ino` in the modes named: an ask
     /// to ask again found no op of it to re-send, or the op left without

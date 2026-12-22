@@ -26208,6 +26208,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(3),
@@ -26230,6 +26231,91 @@ mod locks {
                 .any(|(to, m)| *to == 1 && matches!(m, PeerMsg::LockRequest { .. })),
             "{out:?}"
         );
+    }
+
+    /// A push that answers a request of an earlier process of this node is
+    /// dropped: that process may have released the id, and the owner granted
+    /// the inode to another node since. The op waiting here is not answered by
+    /// it and does not hang: its own request brings a new id. The dropped id is
+    /// not released either (what the earlier process did under it is in doubt).
+    /// Fails before: the id was installed.
+    #[test]
+    fn a_push_to_an_earlier_process_of_this_node_is_not_installed() {
+        for clock in [2, 1] {
+            // (The new process: another clock id. Its clock may read less
+            // than the old one's did, after a reboot.)
+            let mut r = requester();
+            r.core.cfg.clock_id = 2;
+            let sent = HonourMs(r.honour().0 + 1_000);
+            let req = lock_control(&mut r, 52, 42, true);
+            r.advance(10);
+            let out = r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockGranted {
+                    clock,
+                    ino: 42,
+                    sent,
+                    outcome: grant_msg(3),
+                },
+            });
+            let held = r.meta.locks().held(42).map(|h| h.id.seq);
+            if clock == 2 {
+                assert_eq!(held, Some(3), "a push to this process");
+                continue;
+            }
+            assert_eq!(held, None, "a push to an earlier process");
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(r.core.stats.lock_pushes_other_process, 1);
+            let out = r.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockReply {
+                    req,
+                    outcome: grant_msg(4),
+                },
+            });
+            assert!(
+                out.iter()
+                    .any(|a| matches!(a, Action::ControlDone { op: OpId(52), .. })),
+                "{out:?}"
+            );
+            assert_eq!(r.meta.locks().held(42).map(|h| h.id.seq), Some(4));
+        }
+    }
+
+    /// A push names the clock the request was sent under, whichever process
+    /// of the requester sent it: the grant, and the ask to ask again.
+    #[test]
+    fn a_pushed_answer_names_the_clock_of_its_request() {
+        let (mut h, ino) = holder_with_file();
+        let out = request(&mut h, 2, 7, ino, X, true);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        h.advance(10);
+        let sent = h.honour();
+        let out = h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::LockRequest {
+                req: OpId(8),
+                ino,
+                mode: X,
+                blocking: true,
+                sent,
+                clock: 77,
+                incarnation: 1,
+                waited_ms: 0,
+            },
+        });
+        let held = timer_of(&out, TimerKind::LockHeldReply);
+        h.advance(250);
+        h.step(Event::Timer { id: held });
+        let out = release_of(&mut h, 2, ino, g2);
+        let clocks: Vec<u64> = sends(&out)
+            .into_iter()
+            .filter_map(|(to, m)| match m {
+                PeerMsg::LockGranted { clock, .. } if to == 3 => Some(*clock),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clocks, vec![77], "{out:?}");
     }
 
     /// The released id again, past the 512 the table keeps in a list: the
@@ -26383,6 +26469,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 3,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: LockOutcome::Granted {
@@ -26411,6 +26498,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(2),
@@ -26522,6 +26610,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: short(2),
@@ -26741,6 +26830,7 @@ mod locks {
             r.step(Event::Peer {
                 from: 1,
                 msg: PeerMsg::LockGranted {
+                    clock: 1,
                     ino: 42,
                     sent,
                     outcome: grant_msg(2),
@@ -26804,6 +26894,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(2),
@@ -30666,6 +30757,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent: r.honour(),
                 outcome: LockOutcome::Waiting {
@@ -31733,6 +31825,7 @@ mod locks {
             r.step(Event::Peer {
                 from: 1,
                 msg: PeerMsg::LockGranted {
+                    clock: 1,
                     ino: 42,
                     sent: r.honour(),
                     outcome: LockOutcome::Waiting {
@@ -34942,6 +35035,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(3),
@@ -34982,6 +35076,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(3),
@@ -35004,6 +35099,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(3),
@@ -35070,6 +35166,7 @@ mod locks {
             r.step(Event::Peer {
                 from: 1,
                 msg: PeerMsg::LockGranted {
+                    clock: 1,
                     ino: 42,
                     sent: r.honour(),
                     outcome: grant_msg(3),
@@ -35167,6 +35264,7 @@ mod locks {
         r.step(Event::Peer {
             from: 2,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent: HonourMs(sent.0 - 100),
                 outcome: other,
@@ -35212,6 +35310,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(4),
@@ -35351,6 +35450,7 @@ mod locks {
             r.step(Event::Peer {
                 from: 1,
                 msg: PeerMsg::LockGranted {
+                    clock: 1,
                     ino: 42,
                     sent,
                     outcome: grant_msg(3),
@@ -35427,6 +35527,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 2,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent: early,
                 outcome: other.clone(),
@@ -35452,6 +35553,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 2,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent: r.honour(),
                 outcome: other,
@@ -35559,6 +35661,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 10,
                 sent,
                 outcome: grant_msg(3),
@@ -35617,6 +35720,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: LockOutcome::Granted {
@@ -35642,6 +35746,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(3),
@@ -35862,6 +35967,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(3),
@@ -35887,6 +35993,7 @@ mod locks {
         r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(4),
@@ -35928,6 +36035,7 @@ mod locks {
         let out = r.step(Event::Peer {
             from: 1,
             msg: PeerMsg::LockGranted {
+                clock: 1,
                 ino: 42,
                 sent,
                 outcome: grant_msg(2),

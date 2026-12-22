@@ -2030,6 +2030,7 @@ pub trait PeerService: Send + Sync + 'static {
         _ino: u64,
         _sent: i64,
         _outcome: crate::message::LockOutcomeWire,
+        _clock: u64,
     ) {
     }
     /// One way: `from` no longer waits for `ino` in the modes named.

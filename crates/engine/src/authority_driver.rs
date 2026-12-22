@@ -4975,12 +4975,14 @@ impl Driver {
                 ino,
                 sent,
                 outcome,
+                clock,
             } => Some(Internal::Event(Event::Peer {
                 from,
                 msg: PeerMsg::LockGranted {
                     ino,
                     sent: HonourMs(sent),
                     outcome,
+                    clock,
                 },
             })),
             SyncRequest::PeerLockReleased {
@@ -5706,12 +5708,18 @@ impl Driver {
                     _ => None,
                 });
             }
-            PeerMsg::LockGranted { ino, sent, outcome } => {
+            PeerMsg::LockGranted {
+                ino,
+                sent,
+                outcome,
+                clock,
+            } => {
                 let payload = Payload::LockGranted {
                     from: self.node_id,
                     ino,
                     sent: sent.0,
                     outcome: crate::locks::outcome_wire(&outcome),
+                    clock,
                 };
                 self.one_way(to, payload);
             }

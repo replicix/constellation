@@ -3475,9 +3475,9 @@ impl Core {
         let mut gone = Vec::new();
         let order = idx.clone();
         for i in idx {
-            let (node, mode, req, op, sent, recv) = {
+            let (node, mode, req, op, clock, sent, recv) = {
                 let w = &self.lk.waiters[i];
-                (w.node, w.mode, w.req, w.op, w.sent, w.recv)
+                (w.node, w.mode, w.req, w.op, w.clock, w.sent, w.recv)
             };
             // This node's own op, parked here, whose mode the grant this
             // node holds covers now, recalled (an upgrade made in place for
@@ -3551,7 +3551,17 @@ impl Core {
                         self.lk.unproven.retain(|g| locks.get(*g).is_some());
                         self.lk.unproven.insert(*id);
                     }
-                    self.lock_deliver(now, node, ino, req, op, sent, outcome, replica, out);
+                    self.lock_deliver(
+                        now,
+                        node,
+                        ino,
+                        req,
+                        op,
+                        (clock, sent),
+                        outcome,
+                        replica,
+                        out,
+                    );
                 }
                 Again::Hold => {
                     // Still conflicting (or in grace): stays parked.
@@ -3595,6 +3605,7 @@ impl Core {
                                         retry_ms: 0,
                                         grace: false,
                                     },
+                                    clock,
                                 },
                             });
                             self.lock_arm_waiter_tick(now, out);
@@ -3635,9 +3646,19 @@ impl Core {
             if done.contains(&i) || gone.contains(&i) {
                 continue;
             }
-            let (node, mode, req, op, sent, recv, queued) = {
+            let (node, mode, req, op, clock, sent, recv, queued) = {
                 let w = &self.lk.waiters[i];
-                (w.node, w.mode, w.req, w.op, w.sent, w.recv, w.queued_behind)
+                let sent = (w.clock, w.sent);
+                (
+                    w.node,
+                    w.mode,
+                    w.req,
+                    w.op,
+                    sent.0,
+                    sent.1,
+                    w.recv,
+                    w.queued_behind,
+                )
             };
             if !queued.is_some_and(|q| now.wait.since(q) >= bound) {
                 continue;
@@ -3666,7 +3687,17 @@ impl Core {
                     self.lk.unproven.retain(|g| locks.get(*g).is_some());
                     self.lk.unproven.insert(*id);
                 }
-                self.lock_deliver(now, node, ino, req, op, sent, outcome, replica, out);
+                self.lock_deliver(
+                    now,
+                    node,
+                    ino,
+                    req,
+                    op,
+                    (clock, sent),
+                    outcome,
+                    replica,
+                    out,
+                );
             }
         }
         if !gone.is_empty() {
@@ -3741,7 +3772,7 @@ impl Core {
         ino: Ino,
         req: Option<OpId>,
         op: Option<OpId>,
-        sent: HonourMs,
+        (clock, sent): (u64, HonourMs),
         outcome: LockOutcome,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
@@ -3760,7 +3791,15 @@ impl Core {
         }
         match req {
             Some(req) => self.lock_answer(now, node, PeerMsg::LockReply { req, outcome }, out),
-            None => self.lock_answer(now, node, PeerMsg::LockGranted { ino, sent, outcome }, out),
+            None => {
+                let push = PeerMsg::LockGranted {
+                    ino,
+                    sent,
+                    outcome,
+                    clock,
+                };
+                self.lock_answer(now, node, push, out)
+            }
         }
     }
 
@@ -5240,17 +5279,37 @@ impl Core {
     }
 
     /// A grant pushed to a waiter whose request was answered `Waiting`.
+    ///
+    /// `clock` is the clock id that request was sent under. Under another
+    /// one the push answers a process of this node that is gone, and is
+    /// dropped: `sent` compares with nothing here, and that process may have
+    /// had the id and released it (the owner has granted the inode to another
+    /// node since), which this one cannot know. Nor is the id released for
+    /// it: if that process had not released it, what it did under it is in
+    /// doubt, and the owner's outwait and its barrier are for exactly that.
+    /// The ops waiting here have requests of their own out, which the owner
+    /// answers with a new id of the same record.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_lock_granted_push(
         &mut self,
         now: Now,
         from: NodeId,
         ino: Ino,
-        sent: HonourMs,
+        (clock, sent): (u64, HonourMs),
         outcome: LockOutcome,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        if clock != self.cfg.clock_id {
+            self.stats.lock_pushes_other_process += 1;
+            tracing::debug!(
+                node = self.cfg.node_id,
+                from,
+                ino,
+                "dropped a pushed lock answer to an earlier process of this node"
+            );
+            return;
+        }
         if let LockOutcome::Waiting { .. } = outcome {
             // The owner's ask to ask again (`lock_try_grant`): it is this
             // node's turn, but its last request is too old for a grant to
@@ -9122,7 +9181,7 @@ impl Core {
                 w.ino,
                 w.req,
                 w.op,
-                w.sent,
+                (w.clock, w.sent),
                 outcome.clone(),
                 replica,
                 out,

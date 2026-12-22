@@ -1621,6 +1621,7 @@ impl World {
                 ino,
                 sent,
                 outcome: crate::event::LockOutcome::Granted { id, ttl_ms, .. },
+                ..
             } => (in_time(*sent, *ttl_ms, now_h) && holds_from(*ino, *id)).then_some(*id),
             _ => None,
         };

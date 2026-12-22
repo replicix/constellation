@@ -759,6 +759,9 @@ pub enum Payload {
         ino: u64,
         sent: i64,
         outcome: LockOutcomeWire,
+        /// The clock id of the request (`PeerMsg::LockGranted::clock`). Last:
+        /// a push without it does not decode.
+        clock: u64,
     },
     /// The owner recalls `grant`; answered by [`Payload::LockRecalled`]
     /// on receipt (the release follows as [`Payload::LockReleased`]).
@@ -1471,6 +1474,30 @@ mod tests {
         rt.block_on(async {
             assert!(read_payload(&mut &frame[..]).await.is_err());
         });
+    }
+
+    /// A pushed lock answer without the clock id of its request does not
+    /// decode, and one with it does not at a node that does not know the
+    /// field: neither installs a grant whose process nobody named. (All nodes
+    /// are stopped for the upgrade; this holds the encodings apart.)
+    #[test]
+    fn a_pushed_lock_answer_without_its_clock_is_refused_both_ways() {
+        let push = Payload::LockGranted {
+            from: 1,
+            ino: 42,
+            sent: 5,
+            outcome: LockOutcomeWire::WouldBlock,
+            clock: 7,
+        };
+        let new = postcard::to_allocvec(&push).unwrap();
+        assert_eq!(decode_payload(&new).unwrap(), push);
+        // What a node without the field sends: the same, one byte shorter.
+        let old = &new[..new.len() - 1];
+        assert!(decode_payload(old).is_err());
+        // What such a node reads of ours: its fields, and a byte too many,
+        // which `decode_payload` refuses in any version
+        // (`a_payload_with_trailing_bytes_is_refused`).
+        assert_eq!(new[old.len()], 7);
     }
 
     /// The announced length is checked against `MAX_FRAME` before the

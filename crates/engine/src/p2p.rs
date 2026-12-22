@@ -1364,6 +1364,7 @@ impl constellation_net::PeerService for P2pBridge {
         ino: u64,
         sent: i64,
         outcome: constellation_net::LockOutcomeWire,
+        clock: u64,
     ) {
         if crate::fault::p2p_denied(from) {
             return;
@@ -1373,6 +1374,7 @@ impl constellation_net::PeerService for P2pBridge {
             ino,
             sent,
             outcome: crate::locks::outcome_of(outcome),
+            clock,
         });
     }
 
