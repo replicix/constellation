@@ -357,6 +357,52 @@ fn a_publish_that_did_not_land_is_made_up_for() {
     assert!(b.completed_outcome(rid(2)).expect("read").is_some());
 }
 
+/// Nor does one of which only an earlier try, or a later one, did not land:
+/// each reads what changed in a block of its own.
+#[test]
+fn every_try_of_a_publish_reads_what_no_commit_has() {
+    let read = |a: &Meta| {
+        a.read_for_publish(|snap, changed| -> Result<_, MetaError> {
+            let facts = a.log_facts_at(snap, changed, false)?.expect("facts");
+            Ok((facts, changed.clone()))
+        })
+        .expect("facts")
+    };
+    for landed in [None, Some(0)] {
+        let a = Meta::open_in_memory().expect("open");
+        let tree = publish(&a, None).expect("facts");
+        let tries: Vec<_> = (0..2)
+            .map(|n| {
+                run(&a, n * BLOCK_LEN);
+                ship(&a, n + 1);
+                read(&a)
+            })
+            .collect();
+        if let Some((facts, changed)) = landed.map(|n: usize| &tries[n]) {
+            a.log_facts_landed(changed, facts);
+        }
+        let tree = publish(&a, Some(&tree)).expect("facts");
+        for n in 0..2 {
+            let key = outcome_key(block_of(rid(n * BLOCK_LEN)));
+            assert!(tree.contains_key(&key), "block {n}, landed: {landed:?}");
+        }
+    }
+}
+
+/// More changes than are remembered: the next publish reads every row.
+#[test]
+fn more_changes_than_are_remembered_lose_none() {
+    let a = Meta::open_in_memory().expect("open");
+    let tree = publish(&a, None).expect("facts");
+    run(&a, 1);
+    ship(&a, 1);
+    for n in 0..=CHANGED_MAX as u64 {
+        a.completed.lock().new.note((9, 1, n));
+    }
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    assert!(tree.contains_key(&outcome_key(block_of(rid(1)))));
+}
+
 /// Entries that are missing, of another position or format, or damaged are an
 /// error, never taken for facts that are empty or that no commit has.
 #[test]

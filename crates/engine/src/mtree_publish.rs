@@ -2163,9 +2163,9 @@ mod tests {
         let named = commit.pack_hashes().unwrap();
         cache.load_pack_indices(&named).await.unwrap();
         let root = commit.root(LOG_FACTS).unwrap();
-        let own = NodeStore::get(&*cache, &root);
+        // (A read would look for the pack in the whole bucket.)
         assert!(
-            own.is_ok(),
+            cache.location_of(&root).is_some(),
             "the commit does not name the pack of its facts"
         );
         cache.refresh_catalog().await.unwrap();

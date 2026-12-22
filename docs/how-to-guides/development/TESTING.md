@@ -4215,9 +4215,9 @@ and `cargo test -p constellation-authority --test sim fresh_taker` hold the test
 | `replay_namespace_only` | the replay after a commit applies the namespace only | `a_fresh_node_knows_what_a_tailing_one_knows`, `replay_fences_a_superseded_epoch_and_records_the_position` |
 | `facts_base_of_another_commit` | the facts are edited from another commit's tree | `the_facts_are_not_edited_from_a_tree_a_round_has_swept` |
 | `position_apart_from_ack` | the applied position is not written with the ack | `a_fresh_node_fences_the_epoch_before_its_commits`, `a_fresh_node_knows_what_a_tailing_one_knows` |
-| `failed_publish_forgotten` | the changes a publish read that did not land are dropped | `a_publish_that_did_not_land_is_made_up_for` |
-| `later_reading_dropped` | a commit that lands drops what a later publish read | `a_publish_that_did_not_land_is_made_up_for` |
-| `overflow_forgotten` | past the cap the changed blocks are dropped | `an_edited_tree_is_the_tree_of_every_row` |
+| `failed_publish_forgotten` | the changes a publish read that did not land are dropped | `every_try_of_a_publish_reads_what_no_commit_has` |
+| `later_reading_dropped` | a commit that lands drops what a later publish read | `every_try_of_a_publish_reads_what_no_commit_has` |
+| `overflow_forgotten` | past the cap the changed blocks are dropped | `more_changes_than_are_remembered_lose_none` |
 | `bad_row_whole` | a commit that leaves out a row it cannot decode says it is whole | `a_row_that_does_not_decode_makes_the_facts_not_whole` |
 | `bad_row_read_once` | such a row is not looked at again | `a_row_that_does_not_decode_makes_the_facts_not_whole` |
 | `cut_past_end_dropped` | a cut the log has is left out while another end waits | `what_the_log_has_is_kept_over_a_later_row` |
