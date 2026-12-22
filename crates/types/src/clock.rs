@@ -153,8 +153,13 @@
 //! the wall and boot clocks together on Linux). A read that sees it
 //! differ from the last seen value by [`STEP_DETECT_MS`] or more takes a
 //! second sample (a preemption between the two reads of the first would
-//! look like a backward step) and, if it still differs, counts the step.
-//! The counters decide nothing in the protocol: P1-P5 are the safety.
+//! look like a backward step): the wall between two boot reads, under a
+//! lock, so that one thread at a time confirms, compares and records; a
+//! reader that finds it taken leaves the step to that thread or to a later
+//! read, so no clock read waits for another. The step is counted only if
+//! the whole interval the two boot reads allow differs, and a sample whose boot reads are [`STEP_DETECT_MS`] or more
+//! apart is dropped (a later read looks again): no preemption counts a
+//! step. The counters decide nothing in the protocol: P1-P5 are the safety.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -489,7 +494,8 @@ pub struct ProtocolClock {
     /// [`SUSPEND_PAD_MS`]: one word, so that a reader never sees `S` raised
     /// without the pad for it ([`pack_suspend`]).
     suspend: AtomicU64,
-    /// `wall - (boot - boot0)` as last seen to change by a step.
+    /// `wall - (boot - boot0)` as last seen to change by a step. Written
+    /// only under `last_step`'s lock.
     last_skew: AtomicI64,
     steps_forward: AtomicU64,
     steps_backward: AtomicU64,
@@ -727,28 +733,41 @@ impl ProtocolClock {
     }
 
     fn detect_step(&self, wall: i64, boot: u64) {
-        let seen = self.last_skew.load(Ordering::Relaxed);
         let skew = self.skew_of(wall, boot);
-        if skew.saturating_sub(seen).abs() < STEP_DETECT_MS {
+        // Only a filter: the value compared below is read under the lock.
+        let last_skew = self.last_skew.load(Ordering::Relaxed);
+        if skew.saturating_sub(last_skew).abs() < STEP_DETECT_MS {
             return;
         }
         // A thread descheduled between the wall and boot reads looks like
-        // a backward step; a real step persists into a fresh sample.
+        // a backward step; a real step persists into a fresh sample. The
+        // lock makes that sample and the comparison one step: a sample
+        // taken earlier must not be compared with a `last_skew` that has
+        // since left that value and come back to it. Never waited for: this
+        // is inside every clock read, and the holder may be descheduled.
+        let Ok(mut last) = self.last_step.try_lock() else {
+            return;
+        };
+        // Relaxed: the lock orders the writers.
+        let seen = self.last_skew.load(Ordering::Relaxed);
+        let before = self.sources.boot_ns();
         let wall2 = self.sources.wall_ms();
-        let boot2 = self.sources.boot_ns();
-        let skew2 = self.skew_of(wall2, boot2);
-        if skew2.saturating_sub(seen).abs() < STEP_DETECT_MS {
+        let after = self.sources.boot_ns();
+        if ns_to_ms(after.saturating_sub(before)) >= STEP_DETECT_MS {
             return;
         }
-        if self
-            .last_skew
-            .compare_exchange(seen, skew2, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            // Another thread counted this step.
+        // The skew when the wall was read lies between these two.
+        let low = self.skew_of(wall2, after);
+        let high = self.skew_of(wall2, before);
+        let skew2 = if low.saturating_sub(seen) >= STEP_DETECT_MS {
+            low
+        } else if seen.saturating_sub(high) >= STEP_DETECT_MS {
+            high
+        } else {
             return;
-        }
-        let delta = skew2 - seen;
+        };
+        self.last_skew.store(skew2, Ordering::Relaxed);
+        let delta = skew2.saturating_sub(seen);
         if delta > 0 {
             self.steps_forward.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -756,9 +775,7 @@ impl ProtocolClock {
         }
         self.stepped_ms_total
             .fetch_add(delta.unsigned_abs(), Ordering::Relaxed);
-        if let Ok(mut last) = self.last_step.lock() {
-            *last = Some((wall2, delta));
-        }
+        *last = Some((wall2, delta));
     }
 
     /// How many steps (either direction) have been seen: two atomic loads,
@@ -824,12 +841,15 @@ mod tests {
     }
 
     /// Real time passes: every source advances `ms`, the wall with them.
-    /// The wall is written last: a reader reads it first, so it can see
-    /// an old wall with a new boot (a smaller `gap`), never the reverse.
+    /// The writes are not one step, so their order matters to a concurrent
+    /// reader (wall, boot, mono, raw). The wall is written last: a reader
+    /// can see an old wall with a new boot (a smaller `gap`), never the
+    /// reverse. Mono is written before boot: a reader never sees boot
+    /// ahead of mono, which would look like a suspend.
     fn tick(s: &Stub, ms: u64) {
+        s.mono.fetch_add(ms * MS, Ordering::SeqCst);
         s.boot.fetch_add(ms * MS, Ordering::SeqCst);
         s.raw.fetch_add(ms * MS, Ordering::SeqCst);
-        s.mono.fetch_add(ms * MS, Ordering::SeqCst);
         s.wall.fetch_add(ms as i64, Ordering::SeqCst);
     }
 
@@ -1188,11 +1208,17 @@ mod tests {
                 }
             }));
         }
-        // Let the readers see each state before the next change, so that
-        // each step is observed (and counted) as a step.
-        let observed = |ticks: &AtomicUsize| {
+        // Let the readers see each state before the next change, and wait
+        // until the step is counted: a reader that finds another one
+        // confirming it moves on, so reads alone do not show that.
+        let observed = |ticks: &AtomicUsize, steps: u64| {
             let from = ticks.load(Ordering::Relaxed);
-            while ticks.load(Ordering::Relaxed) < from + 64 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while ticks.load(Ordering::Relaxed) < from + 64 || c.step_count() < steps {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "step {steps} not seen"
+                );
                 std::thread::yield_now();
             }
         };
@@ -1200,11 +1226,11 @@ mod tests {
             tick(&s, 10);
             if i == 50 {
                 step(&s, 3_000);
-                observed(&ticks);
+                observed(&ticks, 1);
             }
             if i == 120 {
                 step(&s, -3_000);
-                observed(&ticks);
+                observed(&ticks, 2);
             }
             std::thread::yield_now();
         }
@@ -1215,6 +1241,135 @@ mod tests {
         assert!(ticks.load(Ordering::Relaxed) > 0);
         let st = c.step_stats();
         assert_eq!((st.steps_forward, st.steps_backward), (1, 1));
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    /// A [`Stub`] that runs a queued hook after a wall read has taken its
+    /// value: what a thread descheduled there would see happen. One entry
+    /// per wall read; `None` lets the read pass.
+    struct Preempted {
+        stub: Arc<Stub>,
+        after_wall: Mutex<std::collections::VecDeque<Option<Hook>>>,
+    }
+
+    impl ClockSources for Preempted {
+        fn wall_ms(&self) -> i64 {
+            let v = self.stub.wall_ms();
+            // Not held while the hook runs: the hook may read the clock.
+            let hook = self.after_wall.lock().expect("hooks").pop_front();
+            if let Some(Some(hook)) = hook {
+                hook();
+            }
+            v
+        }
+        fn boot_ns(&self) -> u64 {
+            self.stub.boot_ns()
+        }
+        fn raw_ns(&self) -> u64 {
+            self.stub.raw_ns()
+        }
+        fn mono_ns(&self) -> u64 {
+            self.stub.mono_ns()
+        }
+    }
+
+    fn preempted() -> (Arc<Stub>, Arc<Preempted>, Arc<ProtocolClock>) {
+        let (s, _) = stub();
+        let p = Arc::new(Preempted {
+            stub: s.clone(),
+            after_wall: Mutex::default(),
+        });
+        let c = Arc::new(ProtocolClock::with_id(p.clone(), 7, 0));
+        (s, p, c)
+    }
+
+    /// A reader descheduled between the wall and boot reads of both of the
+    /// step detector's samples counts nothing: no wall step happened.
+    #[test]
+    fn a_reader_preempted_twice_counts_no_step() {
+        let (s, p, c) = preempted();
+        for _ in 0..2 {
+            let s = s.clone();
+            let hook: Hook = Box::new(move || tick(&s, 200));
+            p.after_wall.lock().expect("hooks").push_back(Some(hook));
+        }
+        c.now();
+        assert!(p.after_wall.lock().expect("hooks").is_empty());
+        c.now();
+        assert_eq!(c.step_stats(), StepStats::default());
+    }
+
+    /// A real step is still counted, once and at its size, when the sample
+    /// that would have confirmed it was preempted.
+    #[test]
+    fn a_step_under_a_preempted_sample_is_counted_by_a_later_read() {
+        let (s, p, c) = preempted();
+        step(&s, 3_000);
+        let ticker = s.clone();
+        let hook: Hook = Box::new(move || tick(&ticker, 200));
+        p.after_wall
+            .lock()
+            .expect("hooks")
+            .extend([None, Some(hook)]);
+        c.now();
+        c.now();
+        c.now();
+        let st = c.step_stats();
+        assert_eq!((st.steps_forward, st.steps_backward), (1, 0));
+        assert_eq!(st.stepped_ms_total, 3_000);
+    }
+
+    /// A backward step confirmed by a sample preempted for less than a
+    /// step is recorded at its size, not with the preemption added.
+    #[test]
+    fn a_backward_step_is_not_inflated_by_a_short_preemption() {
+        let (s, p, c) = preempted();
+        step(&s, -500);
+        let ticker = s.clone();
+        let hook: Hook = Box::new(move || tick(&ticker, 50));
+        p.after_wall
+            .lock()
+            .expect("hooks")
+            .extend([None, Some(hook)]);
+        c.now();
+        c.now();
+        let st = c.step_stats();
+        assert_eq!((st.steps_forward, st.steps_backward), (0, 1));
+        assert_eq!(st.stepped_ms_total, 500);
+    }
+
+    /// A reader does not wait for a detector that is descheduled inside its
+    /// confirming sample, and cannot record anything meanwhile: the step it
+    /// saw is counted once by the detector, and its undoing by a later read.
+    #[test]
+    fn a_reader_does_not_wait_for_a_detector_that_is_confirming() {
+        let (s, p, c) = preempted();
+        step(&s, 3_000);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (other_s, other_c) = (s.clone(), c.clone());
+        let hook: Hook = Box::new(move || {
+            std::thread::spawn(move || {
+                other_c.honour();
+                step(&other_s, -3_000);
+                other_c.honour();
+                let _ = done_tx.send(());
+            });
+            // A bound, not a delay: the other reader has nothing to wait
+            // for.
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("a reader waited for the detector");
+        });
+        p.after_wall
+            .lock()
+            .expect("hooks")
+            .extend([None, Some(hook)]);
+        c.honour();
+        c.honour();
+        let st = c.step_stats();
+        assert_eq!((st.steps_forward, st.steps_backward), (1, 1));
+        assert_eq!(st.stepped_ms_total, 6_000);
     }
 
     /// Expectation: each conversion maps the remaining duration onto the
