@@ -27514,6 +27514,61 @@ mod locks {
         );
     }
 
+    /// A successor without its predecessor's backup tail (`ack=s3`) knows none
+    /// of its grants, and their grace starts with the marker: a renewal that
+    /// comes between the claim and the marker is not answered `Lost`, which
+    /// fenced an owner whose window was open. After the marker it reclaims; if
+    /// the lease is lost before that, it is sent to the new holder.
+    #[test]
+    fn a_renewal_before_the_markers_grace_is_asked_again() {
+        for (owes_floor, lost) in [(false, false), (true, false), (true, true)] {
+            let (mut h, ino) = holder_with_file();
+            h.core.lease.gate = Some(PendingGate {
+                epoch: 1,
+                takeover: true,
+                marker_shipped: false,
+                drained: true,
+                fast_prev: true,
+                backup_tail_epoch: None,
+                shippable: false,
+                fence_only: false,
+            });
+            h.core.ack.pending_floor = owes_floor;
+            let id = GrantId { node: 9, seq: 5 };
+            let out = renew(&mut h, 3, 41, ino, id);
+            let want = if owes_floor {
+                LockRenewResult::NotOwner { owner: 1, gen: 0 }
+            } else {
+                LockRenewResult::Lost
+            };
+            assert_eq!(renewed(&out, 3), Some(vec![want]), "floor {owes_floor}");
+            if owes_floor {
+                let mut out = Vec::new();
+                if lost {
+                    // The marker never lands: another node has the lease.
+                    h.core.deposed(h.clk(), 2, 2, 1, &h.meta, &mut out);
+                    let out = renew(&mut h, 3, 42, ino, id);
+                    let elsewhere = LockRenewResult::NotOwner { owner: 2, gen: 0 };
+                    assert_eq!(renewed(&out, 3), Some(vec![elsewhere]));
+                    continue;
+                }
+                h.core.note_marker_landed(h.clk(), &h.meta, &mut out);
+                // (Answered once the lease is marked.)
+                let out = renew(&mut h, 3, 42, ino, id);
+                assert!(
+                    h.meta.locks().get(id).is_some_and(|g| g.node == 3),
+                    "not reclaimed in the grace: {out:?}"
+                );
+                // (The grace over, an unknown grant is lost again.)
+                h.advance(1_000_000);
+                h.set_lease_end(Ms(h.now.0 + 60_000));
+                let unknown = GrantId { node: 9, seq: 6 };
+                let out = renew(&mut h, 4, 43, ino, unknown);
+                assert_eq!(renewed(&out, 4), Some(vec![LockRenewResult::Lost]));
+            }
+        }
+    }
+
     /// Lock-fence-token fix round 4 (`git-under-flock-b2b` seed 7: one
     /// renewal blocked the core 12 s on a 7.6 s sync, and another node's
     /// grant lapsed meanwhile): the restart horizon is written off the
@@ -40472,6 +40527,79 @@ mod locks {
             tick = timer_of(&out, TimerKind::LockRenewTick);
         }
         panic!("never asked the owner again");
+    }
+
+    /// "Ask again" extends nothing: however often an owner says it, the grant's
+    /// window ends where it did, by the holder's own clock, and its I/O stops
+    /// there. The holder asks once a retry, not in a loop.
+    #[test]
+    fn an_owner_that_always_asks_again_does_not_keep_a_grant_alive() {
+        let mut r = requester();
+        let req = lock_control(&mut r, 50, 42, true);
+        r.advance(10);
+        let out = r.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::LockReply {
+                req,
+                outcome: grant_msg(1),
+            },
+        });
+        assert!(matches!(lock_answer(&out, 50), LockAnswer::Granted { .. }));
+        let lock = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        r.meta.locks().local_set(42, lock, r.clk());
+        let end = r.meta.locks().held(42).expect("held").until;
+        let retry = r.core.lock_resume_retry_ms();
+        let first = r.honour();
+        let mut asked = 0;
+        let mut tick = timer_of(&out, TimerKind::LockRenewTick);
+        while r.honour() < end {
+            assert_eq!(
+                r.meta.locks().fenced(42, r.clk()),
+                constellation_meta::locks::Fence::Ok
+            );
+            assert_eq!(r.meta.locks().held(42).expect("held").until, end);
+            r.now = r.now.max(r.core.timer_ms(tick).expect("armed"));
+            if r.honour() >= end {
+                break;
+            }
+            let mut out = r.step(Event::Timer { id: tick });
+            let renew = sends(&out).into_iter().find_map(|(to, m)| match m {
+                PeerMsg::LockRenew { req, .. } if to == 1 => Some(*req),
+                _ => None,
+            });
+            if let Some(req) = renew {
+                asked += 1;
+                out = r.step(Event::Peer {
+                    from: 1,
+                    msg: PeerMsg::LockRenewed {
+                        req,
+                        results: vec![(
+                            42,
+                            GrantId { node: 1, seq: 1 },
+                            LockRenewResult::NotOwner { owner: 1, gen: 0 },
+                        )],
+                    },
+                });
+            }
+            tick = timer_of(&out, TimerKind::LockRenewTick);
+        }
+        assert_ne!(
+            r.meta.locks().fenced(42, r.clk()),
+            constellation_meta::locks::Fence::Ok
+        );
+        assert!(asked > 1, "asked {asked} times");
+        assert!(
+            asked <= end.since(first) as u64 / retry + 1,
+            "asked {asked} times in {} ms, a retry is {retry} ms",
+            end.since(first)
+        );
     }
 
     /// Plan 41 L0 (review M1): after a fast takeover the successor

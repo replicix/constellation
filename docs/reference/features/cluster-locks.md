@@ -849,6 +849,10 @@ under it, or a write made under it that may not be published yet — is
   body, a renewed lease) is installed unsettled as before and a late
   renewal of its records is refused. A final mirror that arrives after the
   takeover is ignored.
+- The grace in which owners reclaim starts when the successor's epoch marker
+  lands. A renewal it gets between its claim and that marker is answered "ask
+  again", as before its mirror is installed: that extends nothing, the grant's
+  window ends by its holder's own clock.
 - Admitted, the grant is honoured again from the late renewal's send
   (`sent + ttl − margin`, the usual rule); the parked I/O runs. Refused, the
   owner is fenced as a lapse always did it, from the end of the grant's

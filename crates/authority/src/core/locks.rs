@@ -6556,11 +6556,17 @@ impl Core {
     /// lock table (its last mirror) with the backup tail, in its gate's step
     /// after the epoch marker lands (`lock_install_mirror`): until then the
     /// grants the mirror lists are not in this table.
+    ///
+    /// Likewise one that took over from a silent holder and owes that tenure's
+    /// floor: the grace in which their owners reclaim starts when the marker
+    /// lands (`note_marker_landed`).
     fn lock_mirror_pending(&self) -> bool {
-        self.lease
-            .gate
-            .as_ref()
-            .is_some_and(|g| g.backup_tail_epoch.is_some())
+        self.ack.pending_floor
+            || self
+                .lease
+                .gate
+                .as_ref()
+                .is_some_and(|g| g.backup_tail_epoch.is_some())
     }
 
     /// The owner to ask when the lease could not be read (S3 cut): the
