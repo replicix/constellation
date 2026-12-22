@@ -72,6 +72,13 @@ pub enum LeaveError {
         node_id: u64,
         partitions: Vec<String>,
     },
+    /// The lease names the target as a member of the group whose rows a
+    /// claimant has to collect.
+    InGroup {
+        node_id: u64,
+        holder: u64,
+        epoch: u64,
+    },
     /// The target's leases were fenced, but this node's epoch was no longer
     /// frozen with the target as carrier when the fence landed, so it did
     /// not leave the epoch. Run the leave again.
@@ -135,6 +142,14 @@ impl fmt::Display for LeaveError {
                 } else {
                     partitions.join(", ")
                 }
+            ),
+            Self::InGroup {
+                node_id,
+                holder,
+                epoch,
+            } => write!(
+                f,
+                "the lease of node {holder} names node {node_id} as a backup: it may have the only copy of rows that were acknowledged and are not in the log; nothing was changed. If node {node_id} can come back, start it and run `leave` there. While node {holder} runs, it drops node {node_id} once the log has them: run this again then. If node {holder} is gone, a write on this node has it take over; if `status` then shows it waiting for the group and nobody of it comes back, `repair abandon --epoch {epoch}` here (rows only they had are lost), then the leave again"
             ),
             Self::FencedEpochKept {
                 node_id,
@@ -236,6 +251,28 @@ pub async fn fence_awaited(
             partitions,
         }
     })
+}
+
+/// A lease that names `target` as a member refuses the leave, forced or not:
+/// whoever takes over from the holder waits for `target`'s copy, and would no
+/// longer ask a retired node. (The lease in S3, not one this node has read:
+/// only the root knows its own.)
+async fn refuse_member(store: Arc<dyn ObjectStore>, target: u64) -> Result<(), LeaveError> {
+    use constellation_store_s3::log::PARTITION;
+    let leases =
+        replicix_objcas::LeaseStore::new(store, PARTITION, replicix_objcas::LeaseMode::Cas);
+    let lease = leases
+        .get()
+        .await
+        .map_err(|e| LeaveError::Other(format!("cannot read the lease: {e}")))?;
+    match lease {
+        Some((lease, _)) if lease_has_member(&lease, target) => Err(LeaveError::InGroup {
+            node_id: target,
+            holder: lease.holder,
+            epoch: lease.epoch,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Admin form on a member of a frozen epoch that `target` carries
@@ -346,6 +383,7 @@ pub async fn admin_leave(
     if target == self_id {
         return Err(LeaveError::SelfViaAdminForm);
     }
+    refuse_member(store.clone(), target).await?;
     if !force {
         if let Some(path) = designations_held_by(designations, target)
             .into_iter()
@@ -527,9 +565,12 @@ pub struct LeaveGate {
 /// Whether a claimant of `lease` would wait for `node`: it holds the lease, or
 /// is a member of the group whose tail the claimant asks for.
 pub fn lease_names(lease: &replicix_objcas::Lease, node: u64) -> bool {
+    !lease.released && (lease.holder == node || lease_has_member(lease, node))
+}
+
+fn lease_has_member(lease: &replicix_objcas::Lease, node: u64) -> bool {
     let tail = lease.inherited_tail.iter().flat_map(|t| &t.members);
-    !lease.released
-        && (lease.holder == node || lease.backups.iter().chain(tail).any(|n| *n == node))
+    !lease.released && lease.backups.iter().chain(tail).any(|n| *n == node)
 }
 
 /// The one leave of this node that runs. Only its owner shuts the gate
@@ -2029,6 +2070,62 @@ mod tests {
         assert!(epochs.is_open());
         let why = run(epochs).await.unwrap_err();
         assert!(why.contains("a continuation epoch is open"), "{why}");
+    }
+
+    /// The operator's leave of a node the lease in S3 names as a member: its
+    /// copy may be the only one, and no claimant asks a retired node. Any node
+    /// refuses, forced or not, and changes nothing. Fails before: only a root
+    /// looked, at its own lease.
+    #[tokio::test]
+    async fn an_operators_leave_of_a_member_of_the_lease_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(claim_node_id(store.clone()).await.unwrap());
+        }
+        let [a, holder, backup, older] = ids[..] else {
+            unreachable!()
+        };
+        let ls = LeaseStore::new(store.clone(), "p0", LeaseMode::Cas);
+        // (Over by its time: the holder is gone.)
+        let mut lease = Lease::granted("p0", holder, 3, 0);
+        lease.backups = vec![backup];
+        lease.inherited_tail = Some(Box::new(replicix_objcas::lease::InheritedTail {
+            epoch: 2,
+            config_version: 1,
+            members: vec![older],
+            through: 1,
+            kept: false,
+            holder: older,
+        }));
+        ls.try_create(&lease).await.unwrap();
+        let designations = DesignationManager::new(
+            DesignationStore::new(store.clone(), DesignationMode::Cas),
+            open_meta(),
+            Peers::disabled(),
+            a,
+        );
+        for (node, force) in [(backup, false), (backup, true), (older, false)] {
+            let e = admin_leave(store.clone(), &designations, a, node, force)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, LeaveError::InGroup { epoch: 3, .. }), "{e}");
+            assert!(e.to_string().contains("repair abandon --epoch 3"), "{e}");
+            assert!(
+                !get_node(store.clone(), node)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .retired
+            );
+        }
+        let (now, tag) = ls.get().await.unwrap().unwrap();
+        assert!(now.retired.is_empty());
+        lease.backups.clear();
+        ls.try_swap(&lease, &tag).await.unwrap();
+        admin_leave(store.clone(), &designations, a, backup, false)
+            .await
+            .unwrap();
     }
 
     /// Whoever would be waited for by a claimant of the lease.

@@ -1131,7 +1131,9 @@ every grant it holds
   (those rows are lost), then, once that node is the root,
   `leave --node-id N` for each of them;
 - `leave --node-id N` also waits until neither the root's lease nor a
-  delegate's group names the node. The rows it acknowledged for a node that is
+  delegate's group names the node. Whichever node runs it reads the lease in S3
+  just before the retirement and refuses, with `--force` too, while that names
+  N as a backup or as a member whose copy a takeover may need. The rows it acknowledged for a node that is
   gone too are lost with it, and nobody can count them;
 - the leave is a log row (`NodeLeaving`, WP6.3). A root marks a leaving node
   by journaling `NodeLeaving { node, req, leaving: true }` and acknowledges
