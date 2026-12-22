@@ -705,8 +705,8 @@ async fn export(
             Found::Taken => {}
             Found::Unwritten(manifest, size) => {
                 // The empty base is no file's manifest: the holder takes
-                // this over a file that has none (or has this one) and
-                // over no other, here and when the step's own record is
+                // this over a file that has none and no size (or has
+                // exactly this content) and over no other, here and when the step's own record is
                 // replayed.
                 let set = MutateOp::SetManifest {
                     ino,
@@ -1145,6 +1145,8 @@ mod tests {
         UserFirstAgain,
         /// A `Conflict` naming the export as current.
         ConflictHoldingExport,
+        /// A user sets a size on the empty copy at the holder, unseen here.
+        SizedFirst,
     }
 
     impl Export {
@@ -1199,6 +1201,9 @@ mod tests {
                             write(&holder, *ino, USER);
                         }
                     }
+                    if let (At::SizedFirst, MutateOp::SetManifest { ino, .. }) = (now, &op) {
+                        size_to(&holder, *ino, 100);
+                    }
                     let outcome = match now {
                         At::Crash => continue,
                         At::UserFirstExists => MutateOutcome::Errno(Code::Exists),
@@ -1208,7 +1213,7 @@ mod tests {
                         At::ConflictHoldingExport => MutateOutcome::Conflict {
                             manifest: some(EXPORT),
                         },
-                        At::Content | At::ReplyLost | At::UserFirst => {
+                        At::Content | At::ReplyLost | At::UserFirst | At::SizedFirst => {
                             match execute_mutate(&holder, &op, Some(rid)) {
                                 Ok(records) => {
                                     if now != At::ReplyLost && !Arc::ptr_eq(&holder, &meta) {
@@ -1547,6 +1552,12 @@ mod tests {
     /// refused, and exported.
     #[tokio::test]
     async fn a_content_step_lost_with_its_tenure_is_refused_and_exported() {
+        for sized in [false, true] {
+            lost_content_step(sized).await;
+        }
+    }
+
+    async fn lost_content_step(sized: bool) {
         let x = Export::new();
         x.meta.set_holder_epoch(2);
         assert!(!x.run(At::Crash, 7).await);
@@ -1576,7 +1587,11 @@ mod tests {
         assert_eq!(x.meta.manifest(ino).unwrap(), None, "rolled back");
 
         successor.set_holder_epoch(3);
-        write(&successor, ino, USER);
+        if sized {
+            size_to(&successor, ino, 100);
+        } else {
+            write(&successor, ino, USER);
+        }
         x.meta.apply_records(&records(&successor)).unwrap();
         let refused = execute_mutate(&successor, &lost.op, Some(lost.rid)).unwrap_err();
         assert!(matches!(
@@ -1600,7 +1615,12 @@ mod tests {
             rid: lost.rid,
         };
         assert!(again.run(At::Content, 9).await);
-        assert_eq!(successor.manifest(ino).unwrap(), some(USER));
+        if sized {
+            assert_eq!(successor.manifest(ino).unwrap(), None);
+            assert_eq!(successor.getattr(ino).unwrap().unwrap().size, 100);
+        } else {
+            assert_eq!(successor.manifest(ino).unwrap(), some(USER));
+        }
         // Beside the copy the user took: under its own conflict directory.
         let nested = successor
             .lookup(x.dir(), CONFLICT_DIR)
@@ -2187,5 +2207,68 @@ mod tests {
                 vec![conflict_dentry_name("f", 2, 7, x.rid.seq)]
             );
         }
+    }
+
+    fn size_to(meta: &Meta, ino: Ino, size: u64) {
+        meta.setattr(ino, None, None, None, Some(size), None, None)
+            .unwrap();
+    }
+
+    /// A user's size on the empty copy and the export's content, in both
+    /// orders, this replica lagging: the size stays.
+    #[tokio::test]
+    async fn a_size_set_on_the_copy_is_kept_whichever_comes_first() {
+        let lagging = || {
+            let mut x = Export::new();
+            x.holder = x.successor();
+            x
+        };
+        let copy = |x: &Export, suffix: &str| {
+            let name = conflict_dentry_name("f", 2, 7, x.rid.seq) + suffix;
+            let found = x.holder.lookup(x.dir(), &name).unwrap();
+            found.expect("copy")
+        };
+        // Ahead of the content.
+        let x = lagging();
+        assert!(x.run(At::SizedFirst, 7).await);
+        assert_eq!(copy(&x, "").size, 100);
+        assert_eq!(x.holder.manifest(copy(&x, "").ino).unwrap(), None);
+        assert_eq!(x.holder.manifest(copy(&x, "~1").ino).unwrap(), some(EXPORT));
+        // After it, its reply lost: the step is sent again.
+        for size in [100, 5] {
+            let x = lagging();
+            assert!(!x.run(At::ReplyLost, 7).await);
+            size_to(&x.holder, copy(&x, "").ino, size);
+            let held = x.holder.manifest(copy(&x, "").ino).unwrap();
+            x.run(At::Content, 8).await;
+            assert_eq!(copy(&x, "").size, size);
+            assert_eq!(x.holder.manifest(copy(&x, "").ino).unwrap(), held);
+        }
+    }
+
+    /// Only the empty base asks for an unsized file.
+    #[test]
+    fn an_absent_base_commits_over_a_sized_file() {
+        let meta = Meta::open_in_memory().unwrap();
+        let ino = meta.create(ROOT_INO, "f", 0o600, 0, 0).unwrap().ino;
+        size_to(&meta, ino, 100);
+        let commit = |base: Option<Vec<u8>>| {
+            let op = MutateOp::SetManifest {
+                ino,
+                base_manifest: base,
+                manifest: EXPORT.to_vec(),
+                size: 17,
+                mtime_ns: None,
+                ctime_ns: None,
+            };
+            execute_mutate(&meta, &op, None).map(|_| ())
+        };
+        assert!(matches!(
+            commit(Some(Vec::new())),
+            Err(constellation_meta::MetaError::Conflict)
+        ));
+        assert_eq!(meta.manifest(ino).unwrap(), None);
+        commit(None).unwrap();
+        assert_eq!(meta.getattr(ino).unwrap().unwrap().size, 17);
     }
 }

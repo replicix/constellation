@@ -558,6 +558,16 @@ impl Meta {
                 return Err(MetaError::Conflict);
             }
         }
+        // The EMPTY base (not an absent one) is the conflict copy export's
+        // (`engine::recovery`): a file nothing was done to yet. A size set
+        // on it leaves no manifest to compare, so the size is checked, here
+        // at the commit. A repeat over exactly this content still applies.
+        if expected_base.is_some_and(<[u8]>::is_empty)
+            && rec.attrs.size != 0
+            && !(current.as_deref() == Some(manifest) && rec.attrs.size == size)
+        {
+            return Err(MetaError::Conflict);
+        }
         let journal_base = expected_base
             .map(<[u8]>::to_vec)
             .or_else(|| current.clone());
