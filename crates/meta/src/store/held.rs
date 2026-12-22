@@ -1004,8 +1004,14 @@ struct Walk {
     // later transactions are held (deferred) with it, whatever keys they
     // touch, so that no index ships ahead of a lower one that does not (a
     // hole in the log's stream is skipped for good by the successor's cursor).
-    held_gens: BTreeSet<u64>,
-    deferred_gens: BTreeSet<u64>,
+    // By stream, the lowest index held (deferred): a transaction of another
+    // stream whose `deps` name that index or a later one goes with it (ADR-55),
+    // or the log would carry it without what it rests on.
+    held_gens: BTreeMap<u64, u64>,
+    deferred_gens: BTreeMap<u64, u64>,
+    /// The blame of the held and deferred rows of each stream, for the
+    /// transactions whose `deps` name them.
+    stream_blame: BTreeMap<u64, BTreeSet<Ino>>,
     // The same for the inbox positions of a requester: `(epoch, node)`. The
     // log's highest one says that all below it are answered (`Meta::inbox_ack`):
     // shipped ahead of a lower one that is held, it would have the next holder
@@ -1027,6 +1033,44 @@ struct Walk {
     all_blame: BTreeSet<Ino>,
 }
 
+/// Where a transaction stands among the delegation streams.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    /// Its own stream (`0`: none) and its index there.
+    gen: u64,
+    idx: u64,
+    /// The rows of other streams it rests on.
+    deps: crate::session::Streams,
+    /// The inode of the decided drop that names it, or `0` if the log retired
+    /// its identity (see [`Named`]).
+    named: Option<Ino>,
+}
+
+impl Place {
+    fn new(row: Option<&local::JournalTx>, named: Option<Ino>) -> Self {
+        Self {
+            gen: row.map_or(0, |row| row.gen),
+            idx: row.map_or(0, |row| row.idx),
+            deps: row.map_or(crate::session::Streams::NONE, |row| row.deps.streams),
+            named,
+        }
+    }
+
+    /// The streams of `back` (the lowest index of each that stays) of which
+    /// its `deps` name a row that stays.
+    fn rests_on<'a>(&'a self, back: &'a BTreeMap<u64, u64>) -> impl Iterator<Item = u64> + 'a {
+        self.deps
+            .iter()
+            .filter(|(gen, idx)| back.get(gen).is_some_and(|first| idx >= first))
+            .map(|(gen, _)| gen)
+    }
+
+    /// Whether it stays because of the streams' rows in `back`.
+    fn stays(&self, back: &BTreeMap<u64, u64>) -> bool {
+        (self.gen != 0 && back.contains_key(&self.gen)) || self.rests_on(back).next().is_some()
+    }
+}
+
 /// What [`Walk::step`] made of a transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -1041,13 +1085,12 @@ impl Walk {
     /// otherwise *deferred* if it is a pending seed or depends on anything
     /// held or deferred; otherwise it ships. Taint accumulates per kind,
     /// so a transaction behind both is reported as held. With `theirs`,
-    /// also a held or deferred transaction's blame ([`Blame`]). `(gen,
-    /// named)`: the transaction's delegation stream (`0`: none), and the
-    /// inode of the decided drop that names it, or `0` if the log retired
-    /// its identity (see [`Named`]). Returns its class, the poisoned inodes it is a seed for, and its blame.
+    /// also a held or deferred transaction's blame ([`Blame`]). Returns its
+    /// class, the poisoned inodes it is a seed for, and its blame.
     ///
     /// "Depends" is [`conflicts`] on the keys the two access, not the
-    /// bare overlap of their key sets (ADR-59).
+    /// bare overlap of their key sets (ADR-59), or the order of the streams
+    /// ([`Place::stays`]).
     fn step(
         &mut self,
         tx: &Tx,
@@ -1055,7 +1098,7 @@ impl Walk {
         observed: &[Vec<u8>],
         (poisoned, pending): (&PoisonMap, &PoisonMap),
         theirs: Option<&PoisonMap>,
-        (gen, named): (u64, Option<Ino>),
+        place: Place,
     ) -> (Class, Vec<Ino>, Option<BTreeSet<Ino>>) {
         let mut seeds = seed_inos(tx, poisoned);
         // ADR-59 part B (D1, D2): a transaction a decided drop names, or
@@ -1063,7 +1106,7 @@ impl Walk {
         // clean upload pass clears the marks that held it; the apply strands
         // it). Its dependents follow by the taint rule. The inode is the
         // drop's (`0`: the identity is retired, no drop of this node's).
-        if let Some(ino) = named {
+        if let Some(ino) = place.named {
             if !seeds.contains(&ino) {
                 seeds.push(ino);
             }
@@ -1076,7 +1119,7 @@ impl Walk {
         // (flex-crash seed 481).
         let own_held = self.opaque
             || !seeds.is_empty()
-            || (gen != 0 && self.held_gens.contains(&gen))
+            || place.stays(&self.held_gens)
             || match keys {
                 Some(keys) => self.tainted.hit(keys, observed),
                 // Unknown keys: held once anything is.
@@ -1086,7 +1129,7 @@ impl Walk {
         let held = own_held || inbox.iter().any(|k| self.held_inbox.contains(k));
         let own_deferred = !held
             && (self.opaque_deferred
-                || (gen != 0 && self.deferred_gens.contains(&gen))
+                || place.stays(&self.deferred_gens)
                 || !seed_inos(tx, pending).is_empty()
                 || match keys {
                     Some(keys) => self.deferred_keys.hit(keys, observed),
@@ -1104,6 +1147,11 @@ impl Walk {
             let mut mine: BTreeSet<Ino> = seed_inos(tx, theirs).into_iter().collect();
             for k in &inbox {
                 mine.extend(self.blame_inbox.get(k).into_iter().flatten());
+            }
+            for back in [&self.held_gens, &self.deferred_gens] {
+                for gen in place.rests_on(back) {
+                    mine.extend(self.stream_blame.get(&gen).into_iter().flatten());
+                }
             }
             match keys {
                 Some(keys) => {
@@ -1141,6 +1189,12 @@ impl Walk {
             for k in &inbox {
                 self.blame_inbox.entry(*k).or_default().extend(&mine);
             }
+            if place.gen != 0 {
+                self.stream_blame
+                    .entry(place.gen)
+                    .or_default()
+                    .extend(&mine);
+            }
             self.all_blame.extend(&mine);
             blame = Some(mine);
         }
@@ -1150,8 +1204,8 @@ impl Walk {
                 None => self.opaque = true,
             }
             self.any_held = true;
-            if gen != 0 {
-                self.held_gens.insert(gen);
+            if place.gen != 0 {
+                self.held_gens.entry(place.gen).or_insert(place.idx);
             }
             self.held_inbox.extend(inbox);
             Class::Held
@@ -1161,8 +1215,8 @@ impl Walk {
                 None => self.opaque_deferred = true,
             }
             self.any_deferred = true;
-            if gen != 0 {
-                self.deferred_gens.insert(gen);
+            if place.gen != 0 {
+                self.deferred_gens.entry(place.gen).or_insert(place.idx);
             }
             self.deferred_inbox.extend(inbox);
             Class::Deferred
@@ -1362,7 +1416,7 @@ fn decided_drop_idents(
 /// without those transactions (the apply strands them) tells which held
 /// rows the apply releases: a named one, or one that ships in the second
 /// walk (`Plan::drop_released`). Blame is not needed there, and the
-/// second walk keeps `(gen, hold)`, so a retired identity stays held.
+/// second walk keeps the [`Place`], so a retired identity stays held.
 fn plan(
     r: &impl Readable,
     meta: &Meta,
@@ -1395,12 +1449,12 @@ fn plan(
             .and_then(|b| b.rid)
             .is_some_and(|rid| tx_rid(&tx, row.as_ref()) == Some(rid));
         let rid = tx_rid(&tx, row.as_ref());
-        let gen = row.as_ref().map_or(0, |row| row.gen);
         let ident = tx_ident(&tx, row.as_ref().map(|t| t.epoch));
         let hold = match (&named, ident) {
             (Some(n), Some(ident)) => n.holds(r, meta, ident)?,
             _ => None,
         };
+        let place = Place::new(row.as_ref(), hold);
         let observed: Vec<Vec<u8>> = row.map(|row| row.observed).unwrap_or_default();
         let (class, seeds, mine) = walk.step(
             &tx,
@@ -1408,7 +1462,7 @@ fn plan(
             &observed,
             (poisoned, pending),
             blame.map(|b| b.theirs),
-            (gen, hold),
+            place,
         );
         if let Some(mine) = mine {
             out.blame.insert(tx.first, mine);
@@ -1425,7 +1479,7 @@ fn plan(
                             &observed,
                             (poisoned, pending),
                             None,
-                            (gen, hold),
+                            place,
                         )
                         .0
                         == Class::Ship
@@ -1656,7 +1710,10 @@ pub(crate) fn blame_walk(
     for tx in transactions_between(r, meta, c.through, upto)? {
         let (keys, row) = tx_keys_and_row(r, meta, &tx)?;
         let rid = tx_rid(&tx, row.as_ref());
-        let gen = row.as_ref().map_or(0, |row| row.gen);
+        // (The metered blame is of chunks another node's upload waits for; a
+        // named or retired transaction is held by the plan, which this walk
+        // does not model.)
+        let place = Place::new(row.as_ref(), None);
         let observed = row.map(|row| row.observed).unwrap_or_default();
         let (class, _, waits) = c.walk.step(
             &tx,
@@ -1664,10 +1721,7 @@ pub(crate) fn blame_walk(
             &observed,
             (&c.poisoned, &c.pending),
             Some(&c.theirs),
-            // (The metered blame is of chunks another node's upload waits
-            // for; a named or retired transaction is held by the plan, which
-            // this walk does not model.)
-            (gen, None),
+            place,
         );
         c.through = c.through.max(tx.last);
         if class != Class::Ship || rid.is_some_and(|rid| rid.node == node) {
@@ -4172,6 +4226,87 @@ mod tests {
         meta.cancel_pending_upload(&hash, files[1]).unwrap();
         shipped(3);
         assert!(meta.delegate_rows_for_audit(gen).unwrap().is_empty());
+    }
+
+    /// A row of another stream whose `deps` name a row that stays, stays with
+    /// it, though the two share no key, and so does what rests on that one; a
+    /// row that names an earlier index, or none, ships. Without it the log had
+    /// the effect and not the cause.
+    #[test]
+    fn a_row_that_names_a_held_row_of_another_stream_is_held_with_it() {
+        use crate::session::Position;
+        use crate::MetaStore;
+        use constellation_fs_core::types::ROOT_INO;
+        const FAR: u64 = (1 << 32) | 1;
+        for lost in [true, false] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_holder_epoch(1);
+            let file = meta.create(ROOT_INO, "data", 0o644, 0, 0).unwrap().ino;
+            let ship = |segment: u64| {
+                let rows = meta.take_shippable(usize::MAX).unwrap();
+                let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
+                meta.ack_journal_rows_at(&seqs, segment).unwrap();
+            };
+            ship(1);
+            // Index 1 of the stream ships, index 2 names the chunk.
+            let mkdir = |n: u64| LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: format!("d{n}"),
+                ino: (n << 40) | 1,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 5,
+            };
+            let append = |gen: u64, idx: u64, deps: &[(u64, u64)]| {
+                let mut at = Position::ZERO;
+                for (gen, idx) in deps {
+                    assert!(at.streams.raise(*gen, *idx));
+                }
+                assert!(meta
+                    .apply_delegate_tx(&[mkdir(gen & 0xff)], None, gen, idx, at)
+                    .unwrap());
+            };
+            {
+                let _g = journal::PendingDelegate::set_without_op(FAR, Position::ZERO);
+                meta.mkdir(ROOT_INO, "first", 0o755, 0, 0).unwrap();
+            }
+            let hash = ChunkHash::of(b"content");
+            let manifest = Manifest {
+                layout: replicix_chunkfmt::ChunkLayout::new(4096),
+                file_len: 7,
+                chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
+            }
+            .encode();
+            {
+                let _g = journal::PendingDelegate::set_without_op(FAR, Position::ZERO);
+                meta.set_manifest_dirty(file, None, &manifest, 7, None, None, &[hash])
+                    .unwrap();
+            }
+            append(FAR + 1, 1, &[(FAR, 2)]);
+            append(FAR + 2, 1, &[(FAR + 1, 1)]);
+            append(FAR + 3, 1, &[(FAR, 1)]);
+            append(FAR + 4, 1, &[]);
+            if lost {
+                meta.note_unrecoverable_chunks(&[(hash, file)], false)
+                    .unwrap();
+            }
+            ship(2);
+            let left = |gen: u64| -> Vec<u64> {
+                let rows = meta.delegate_rows_for_audit(gen).unwrap();
+                rows.into_iter().map(|(idx, ..)| idx).collect()
+            };
+            assert_eq!(left(FAR), [2], "premise: the row that names it stays");
+            assert_eq!(left(FAR + 1), [1], "lost {lost}: shipped without its cause");
+            assert_eq!(left(FAR + 2), [1], "lost {lost}: shipped without its cause");
+            assert!(left(FAR + 3).is_empty(), "lost {lost}: names a shipped row");
+            assert!(left(FAR + 4).is_empty(), "lost {lost}: names nothing");
+            // The chunk is there: all of it ships.
+            meta.note_unrecoverable_chunks(&[], true).unwrap();
+            meta.cancel_pending_upload(&hash, file).unwrap();
+            ship(3);
+            assert!((0..3).all(|n| left(FAR + n).is_empty()), "lost {lost}");
+        }
     }
 
     /// ADR-59 part B (drop contiguity, option (a)): a drop that rolls back

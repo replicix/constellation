@@ -5257,6 +5257,10 @@ without that row, the answered op was lost.
   (`EIO`, journaled), and does not run on `deps` taken afresh. (A peer's op is
   sent back, as any executor does: its requester replays its own rows first.)
 - *An op that already has an outcome* is answered with it and waits for nothing.
+- *At the ship*: a row that waits for its chunks (ADR-94) keeps back every
+  journaled row of another stream whose `deps` name it, as it already keeps back
+  its own stream's later rows and whatever shares a key with it (`store::held`).
+  Before, such a row shipped ahead of its cause when the two shared no key.
 - *Where*: one rule, `Meta::stream_premise`, judged where the row is journaled
   (`Meta::begin_local`, under the store's writer lock), whoever executes. The
   core asks it first and parks the op. The fast path is stricter: any unshipped
@@ -5294,6 +5298,9 @@ without that row, the answered op was lost.
 - Such a read is meant to wait for the row's commit (`Meta::durability_pending`).
   It does not when its wait runs out of budget (a default read is then served, a
   strict one fails), or between the loss of the lease and the strand.
+- A row of the root's own journal (an op outside every stream) records no `deps`.
+  It ships ahead of a row that waits for its chunks, also when its client had
+  read that row at the root.
 - **Open defect**, in every stream and not only the own one: an op that was
   waiting elsewhere (sent to a root that is gone, or held for the
   cap of its `deps`) when a row it names was lost, and comes to the own stream

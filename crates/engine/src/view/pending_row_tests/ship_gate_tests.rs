@@ -186,6 +186,56 @@ fn the_sequencer_holds_a_row_whose_chunk_is_nowhere() {
     }
 }
 
+/// What rests on a row the gate holds waits with it: another delegate's row
+/// whose `deps` name it, though it touches other names. A row that does not
+/// name it ships.
+#[test]
+fn a_row_that_names_a_row_the_gate_holds_waits_with_it() {
+    let e = writer();
+    let gc_node = Peer::new(2);
+    let root = Root::new(3, &e);
+    uploaded_file(&e, "answered", 1);
+    let txs = stream(&e);
+    gc_node.gc(&e, 8 * DAY);
+    time_passes(&e, 8 * DAY);
+    // (It has the lease before the streams come: a takeover strands rows.)
+    assert!(root.rounds(&e));
+
+    let meta = &root.peer.meta;
+    for (idx, tx) in (1..).zip(&txs) {
+        meta.apply_delegate_tx(&tx.records, None, 7, idx, Position::ZERO)
+            .unwrap();
+    }
+    let last = txs.len() as u64;
+    let mut names_it = Position::ZERO;
+    assert!(names_it.streams.raise(7, last));
+    for (gen, deps) in [(8, names_it), (9, Position::ZERO)] {
+        let mkdir = constellation_meta::LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: format!("of-{gen}"),
+            ino: (gen << 40) | 1,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 5,
+        };
+        meta.apply_delegate_tx(&[mkdir], None, gen, 1, deps)
+            .unwrap();
+    }
+    assert!(!root.rounds(&e), "a barrier says the rows did not ship");
+    let left = |gen: u64| -> Vec<u64> {
+        let rows = meta.delegate_rows_for_audit(gen).unwrap();
+        rows.into_iter().map(|(idx, ..)| idx).collect()
+    };
+    assert_eq!(
+        left(7),
+        [last],
+        "premise: the gate holds the manifest's row"
+    );
+    assert_eq!(left(8), [1], "in the log without the row it names");
+    assert!(left(9).is_empty(), "a row that rests on nothing waits");
+}
+
 /// Control: with a round inside the horizon every way into the log leaves
 /// the chunk in S3.
 #[test]
