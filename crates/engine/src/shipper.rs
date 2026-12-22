@@ -295,11 +295,30 @@ mod tests {
     }
 
     fn node_on(backend: StdArc<dyn ObjectStore>, id: u64) -> Node {
+        node_with(Arc::new(Meta::open_in_memory().unwrap()), backend, id)
+    }
+
+    /// The node `id` over the replica `meta`.
+    fn node_with(meta: Arc<Meta>, backend: StdArc<dyn ObjectStore>, id: u64) -> Node {
+        meta.set_node_prefix(id).unwrap();
+        let (publisher, dir) = publisher(&meta, &backend, id);
+        let driver =
+            Standalone::with_publisher(meta.clone(), backend, id, LeaseMode::Cas, Some(publisher));
+        Node {
+            meta,
+            driver,
+            _nodes: dir,
+        }
+    }
+
+    fn publisher(
+        meta: &Arc<Meta>,
+        backend: &StdArc<dyn ObjectStore>,
+        id: u64,
+    ) -> (crate::mtree_publish::TreePublisher, tempfile::TempDir) {
         use constellation_fs_core::cache::DiskCache;
         use constellation_mtree::{record, Hasher};
         use constellation_store_s3::{BlobStore, CommitChain, NodeCache, PackStore};
-        let meta = Arc::new(Meta::open_in_memory().unwrap());
-        meta.set_node_prefix(id).unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         let cache = Arc::new(NodeCache::new(
             PackStore::new(backend.clone()),
@@ -316,13 +335,7 @@ mod tests {
             id,
         );
         publisher.restore().unwrap();
-        let driver =
-            Standalone::with_publisher(meta.clone(), backend, id, LeaseMode::Cas, Some(publisher));
-        Node {
-            meta,
-            driver,
-            _nodes: dir,
-        }
+        (publisher, dir)
     }
 
     impl Node {
@@ -1336,6 +1349,104 @@ mod tests {
         assert_eq!(fresh.applied_seq().unwrap(), head + 1);
     }
 
+    /// Replace the head commit's facts root by none, as a commit from before
+    /// there were facts has it.
+    async fn forget_the_facts(backend: &StdArc<dyn ObjectStore>) {
+        use object_store::ObjectStoreExt;
+        let chain = constellation_store_s3::CommitChain::new(backend.clone());
+        let head = chain.discover_head(0).await.unwrap().unwrap();
+        let mut commit = chain.get(head).await.unwrap().unwrap();
+        assert!(commit
+            .roots
+            .remove(crate::mtree_publish::LOG_FACTS)
+            .is_some());
+        let key = constellation_store_s3::layout::commit(head);
+        backend.delete(&key).await.unwrap();
+        chain.create(&commit).await.unwrap();
+    }
+
+    /// Who does not know the facts says so in its commits, and so does every
+    /// node after it that starts from one, whether it claimed and published
+    /// itself or rebuilt its replica: nothing it does proves them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_node_that_does_not_know_the_facts_never_publishes_them_as_known() {
+        let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
+        let log = LogStore::new(backend.clone());
+        let mut a = node_on(backend.clone(), 1);
+        run_batch(&a.meta, &batch(0, "one"));
+        a.sync().await;
+        a.driver.publish().await.unwrap();
+        a.driver.shutdown().await.unwrap();
+        forget_the_facts(&backend).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        for id in 2..5u64 {
+            let db = dir.path().join(format!("{id}.db"));
+            bootstrap(&db, &log).await.unwrap();
+            let mut n = node_with(Arc::new(Meta::open(&db).unwrap()), backend.clone(), id);
+            assert!(!n.meta.log_facts_whole().unwrap(), "node {id}");
+            // It answers a request, claims, ships and publishes.
+            n.meta.mkdir(1, &format!("d{id}"), 0o755, 0, 0).unwrap();
+            run_batch(&n.meta, &batch(id, "more"));
+            n.sync().await;
+            n.driver.publish().await.unwrap();
+            assert!(!n.meta.log_facts_whole().unwrap(), "node {id} published");
+            n.driver.shutdown().await.unwrap();
+        }
+
+        // A state directory from before commits had facts.
+        let mut old = node_on(backend.clone(), 9);
+        old.driver.tail_to_head().await.unwrap();
+        old.meta.kv_del("log_facts").unwrap();
+        old.meta.mkdir(1, "old", 0o755, 0, 0).unwrap();
+        old.sync().await;
+        old.driver.publish().await.unwrap();
+        let db = dir.path().join("after-old.db");
+        bootstrap(&db, &log).await.unwrap();
+        assert!(!Meta::open(&db).unwrap().log_facts_whole().unwrap());
+    }
+
+    /// While a `DropHeld` has not shipped there is no commit. The log keeps
+    /// every segment since the last one, a new node starts from that and them,
+    /// and the next ship round ends the wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_publish_that_waits_for_a_drop_keeps_mounts_working_and_ends_with_the_ship() {
+        let store = StdArc::new(InMemory::new());
+        let log = LogStore::new(store.clone());
+        let mut a = node(&store, 1);
+        a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
+        a.sync().await;
+        a.driver.publish().await.unwrap();
+        for i in 0..3 {
+            a.meta.mkdir(1, &format!("d{i}"), 0o755, 0, 0).unwrap();
+            a.sync().await;
+        }
+        let drop = constellation_meta::LogRecord::DropHeld {
+            ino: 5,
+            chunks: Vec::new(),
+            rolled_back: Vec::new(),
+            fills: Vec::new(),
+            queued: Vec::new(),
+        };
+        a.meta.apply_records_journaled(&[drop]).unwrap();
+        // (The driver's own publish ships first.)
+        let (mut publisher, _nodes) = publisher(&a.meta, &(store.clone() as _), 1);
+        assert!(publisher.publish(1).await.unwrap().is_none());
+        assert!(a.meta.publish_waits_for_drop());
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meanwhile.db");
+        bootstrap(&db, &log).await.unwrap();
+        assert_eq!(
+            Meta::open(&db).unwrap().applied_seq().unwrap(),
+            a.meta.applied_seq().unwrap()
+        );
+
+        a.sync().await;
+        assert!(publisher.publish(1).await.unwrap().is_some());
+        assert!(!a.meta.publish_waits_for_drop());
+    }
+
     /// Everything the log says beside the namespace, but the times at which
     /// the outcomes were recorded.
     fn log_facts(meta: &Meta) -> Vec<(String, Vec<u8>)> {
@@ -1434,11 +1545,19 @@ mod tests {
         // The namespace's root in the place of the facts' is a tree, but not
         // of facts; a hash no pack holds is a node that is gone.
         let gone = constellation_mtree::NodeHash([9; 32]);
+        // And the facts of a later position are not this commit's.
+        run_batch(&a.meta, &batch(1, "two"));
+        a.sync().await;
+        a.driver.publish().await.unwrap();
+        let head = chain.discover_head(head).await.unwrap().unwrap();
+        let later = chain.get(head).await.unwrap().unwrap();
+        assert!(later.applied > commit.applied, "setup");
         for (i, (root, whole)) in [
             (Some(facts), true),
             (None, false),
             (Some(gone), false),
             (Some(ns), false),
+            (later.root(LOG_FACTS), false),
         ]
         .into_iter()
         .enumerate()
@@ -1457,7 +1576,13 @@ mod tests {
             let fresh = Meta::open(&db).unwrap();
             assert!(fresh.get_xattr(1, "user.v").unwrap().is_some(), "{i}");
             assert_eq!(fresh.log_facts_whole().unwrap(), whole, "{i}");
-            assert_eq!(fresh.inbox_ack(1, REQUESTER).unwrap().is_some(), whole);
+            let first = constellation_meta::Rid {
+                node: REQUESTER,
+                incarnation: 1,
+                seq: 1,
+            };
+            let outcome = fresh.completed_outcome(first).unwrap();
+            assert_eq!(outcome.is_some(), whole, "{i}");
         }
     }
 
