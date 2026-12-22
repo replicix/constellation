@@ -856,6 +856,14 @@ under it, or a write made under it that may not be published yet — is
   not settled either. The cost: a client whose lock lapsed because its
   delegate was cut off from the root gets `EIO` after the heal, as it cannot be
   told from one whose lock another node has had.
+- A delegate that never heard that its release arrived sends the same note to
+  the next root. The grants in it may be long over, and the lock another node's.
+  Until its holder renews such a copy, the copy proves nothing: a renewal in time
+  that only such copies stand against is answered "ask again", neither admitted
+  nor refused. It ends when the holder of the copy renews (the other grant is
+  lost), when the copy runs out (the other grant is reclaimed in the grace that
+  the note brings), or when the asking node's own window does, which the answer
+  does not extend.
 - A successor knows the old root's table only through the asynchronous
   mirror, which cannot tell it whether it missed a later one. So the old
   root's last mirror is made exact: when its lease is no longer usable

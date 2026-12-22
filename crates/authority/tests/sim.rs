@@ -23545,18 +23545,11 @@ fn locks_stale_note_new_root_config() -> SimConfig {
     long_lockers(base, &[(3, 500), (4, 2_000)], (100, 100), (100, 100))
 }
 
-/// Pins a defect, not what we want: the next root puts node 3's released grant
-/// back in its table and refuses node 4's, which is the live one. When that is
-/// repaired, `lost` is 0 here. What must hold either way: never two nodes
-/// inside (the run checks it), and a lost lock's I/O is refused, not let
-/// through.
-///
-/// What node 4's program sees: until it unlocks, `EIO` from whatever it does on
-/// the mount that reads or changes data or names. Nothing else tells it. Lock
-/// calls are not refused, and one that only holds the lock (it guards something
-/// elsewhere) goes on without it, unaware, while another node may be granted it.
+/// The next root has node 3's released grant back in its table from the stale
+/// note, and node 4 renews the live one. It lost its lock over the copy; now it
+/// is told to ask again until the copy has run out.
 #[test]
-fn known_defect_a_stale_release_note_costs_the_next_holder_its_lock() {
+fn regression_a_stale_release_note_costs_the_next_holder_no_lock() {
     for seed in [0, 1, 2, 3, 5, 6] {
         let report = run_seed(seed, locks_stale_note_new_root_config()).unwrap_or_else(|e| {
             panic!(
@@ -23566,11 +23559,10 @@ fn known_defect_a_stale_release_note_costs_the_next_holder_its_lock() {
         });
         let mut t = M14Totals::default();
         t.add(&report);
-        // (Reached: the note came to a root that fenced for it.)
-        let fences: u64 = report.stats.values().map(|s| s.lock_unknown_fences).sum();
-        assert!(fences > 0 && t.moved > 1, "seed {seed}: {fences} {t:?}");
-        assert_eq!(t.lost, 1, "seed {seed}: {t:?}");
-        assert!(t.clients.fenced_ios > 0, "seed {seed}: silent: {t:?}");
+        // (Reached: a renewal met the copy.)
+        let asked: u64 = report.stats.values().map(|s| s.lock_note_copy_waits).sum();
+        assert!(asked > 0, "seed {seed}: {t:?}");
+        assert_eq!((t.lost, t.clients.fenced_ios), (0, 0), "seed {seed}: {t:?}");
     }
 }
 

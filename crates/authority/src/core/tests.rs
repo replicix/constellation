@@ -43053,12 +43053,11 @@ mod locks {
     }
 
     /// A release note made for a root that has died since. That root took node
-    /// 2's grant back, outwaited it, granted the lock to node 4 and saw it
-    /// released. The delegate heard nothing of it and sends the same note to
-    /// the next root, which knows of none of this: node 2, stalled all along,
-    /// does not go on in its critical section over node 4's.
-    #[test]
-    fn a_note_made_for_a_dead_root_admits_no_late_renewal_over_another_holder() {
+    /// 2's grant back, outwaited it and granted the lock to node 4. The
+    /// delegate heard nothing of it and sends the same note to the next root
+    /// (node 5), which knows of none of this. With node 5: the file, node 2's
+    /// grant, which is over, and node 4's.
+    fn stale_note_at_the_next_root() -> (Harness, Ino, GrantId, GrantId) {
         let batch = |out: &[Action], to: NodeId| {
             sends(out)
                 .into_iter()
@@ -43093,7 +43092,7 @@ mod locks {
         });
         assert!(r.meta.locks().get(g2).is_some_and(|g| g.settled));
         // (Its acknowledgement is lost.) Node 4 waits for node 2's grant to run
-        // out, has the lock, and is done with it.
+        // out.
         let out = request(&mut r, 4, 8, f, X, true);
         let expiry = timer_of(&out, TimerKind::LockGrantExpiry);
         r.now = r.core.timer_ms(expiry).expect("armed");
@@ -43102,7 +43101,6 @@ mod locks {
         let [(4, g4)] = gs.as_slice() else {
             panic!("node 4 is not served: {out:?}")
         };
-        release_of(&mut r, 4, f, *g4);
 
         // The root dies before any of that is uploaded; node 5 takes over.
         let mut n = Harness::new(5);
@@ -43126,13 +43124,61 @@ mod locks {
             from: 3,
             msg: batch(&out, 5),
         });
+        assert!(
+            n.meta.locks().get(g2).is_some(),
+            "the note brought no grant back"
+        );
+        (n, f, g2, *g4)
+    }
+
+    /// Node 4 is done with the lock: node 2, stalled all along, does not go on
+    /// in its critical section over node 4's.
+    #[test]
+    fn a_note_made_for_a_dead_root_admits_no_late_renewal_over_another_holder() {
+        let (mut n, f, g2, _) = stale_note_at_the_next_root();
         let back = n.meta.locks().get(g2);
-        assert!(back.is_some(), "the note brought no grant back");
         let late = renew_from(&mut n, 2, 20, f, g2, true);
         assert!(
             !matches!(late, LockRenewResult::Ok { .. }),
             "node 2 goes on after node 4 had the lock: {late:?}, from {back:?}"
         );
+    }
+
+    /// Node 4 still has the lock and renews in time. The copy of node 2's
+    /// grant is no proof against it: node 4 asks again until the copy has run
+    /// out, and keeps its lock.
+    #[test]
+    fn a_copy_from_a_stale_note_does_not_cost_the_live_holder_its_lock() {
+        let (mut n, f, g2, g4) = stale_note_at_the_next_root();
+        let early = renew_from(&mut n, 4, 20, f, g4, false);
+        assert_eq!(early, LockRenewResult::NotOwner { owner: 5, gen: 0 });
+        assert!(n.meta.locks().get(g4).is_none(), "admitted beside the copy");
+        n.now = Ms(n.meta.locks().get(g2).expect("the copy").until.0 - n.wait_off);
+        let after = renew_from(&mut n, 4, 21, f, g4, false);
+        assert!(matches!(after, LockRenewResult::Ok { .. }), "{after:?}");
+        let copy = renew_from(&mut n, 2, 22, f, g2, false);
+        assert_eq!(copy, LockRenewResult::Lost, "beside node 4's grant");
+    }
+
+    /// If node 2 renews the copy, it was the live grant after all.
+    #[test]
+    fn a_copy_from_a_note_that_its_holder_renews_keeps_the_others_out() {
+        let (mut n, f, g2, g4) = stale_note_at_the_next_root();
+        let copy = renew_from(&mut n, 2, 20, f, g2, false);
+        assert!(matches!(copy, LockRenewResult::Ok { .. }), "{copy:?}");
+        let other = renew_from(&mut n, 4, 21, f, g4, false);
+        assert_eq!(other, LockRenewResult::Lost);
+    }
+
+    /// Being told to ask again gives node 4 no time: once its window is over,
+    /// its renewal is a late one, which this table cannot vouch for.
+    #[test]
+    fn a_holder_told_to_ask_again_is_late_once_its_window_is_over() {
+        let (mut n, f, _, g4) = stale_note_at_the_next_root();
+        let early = renew_from(&mut n, 4, 20, f, g4, false);
+        assert_eq!(early, LockRenewResult::NotOwner { owner: 5, gen: 0 });
+        let late = renew_from(&mut n, 4, 21, f, g4, true);
+        assert_eq!(late, LockRenewResult::Lost);
     }
 
     /// Plan 46 M1.2 step 10, review M1: the first release's note is re-sent
@@ -43498,8 +43544,13 @@ mod locks {
             g.ended = ended;
             let mut grants = handed(9, f, 4_000).grants;
             assert!(grants[0].settled);
-            r.core
-                .lock_unsettle_inherited_note(7, Some((1, recall.0)), &mut grants, &r.meta);
+            r.core.lock_unsettle_inherited_note(
+                r.clk(),
+                7,
+                Some((1, recall.0)),
+                &mut grants,
+                &r.meta,
+            );
             assert_eq!(grants[0].settled, !ended, "ended {ended}");
         }
     }

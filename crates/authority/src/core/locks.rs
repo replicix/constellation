@@ -524,6 +524,11 @@ pub(crate) struct LockState {
     /// while still here went unused. (`served` cannot tell: a re-send of
     /// the node parks it again and takes that entry.)
     unproven: std::collections::BTreeSet<GrantId>,
+    /// Root: grants in its table only because a release note not made for it
+    /// lists them (`Core::lock_unsettle_inherited_note`), not renewed here
+    /// since. They may be long over, so they prove nothing against another
+    /// node's renewal (`Core::lock_renew_one`).
+    note_copies: BTreeSet<GrantId>,
     /// Owner side: peers this owner cannot reach — a recall to one failed
     /// at the transport with no connection left, or grants pushed to it
     /// kept going unused. The link can be one-way: such a peer's own
@@ -939,6 +944,7 @@ impl LockState {
             ("lk_served", self.served.len()),
             ("lk_unused_grants", self.unused_grants.len()),
             ("lk_unproven", self.unproven.len()),
+            ("lk_note_copies", self.note_copies.len()),
             ("lk_unreachable", self.unreachable.len()),
             ("lk_incarnations", self.incarnations.len()),
             ("lk_ops", self.ops.len()),
@@ -4536,6 +4542,7 @@ impl Core {
                         self.lk.fresh_need = hold;
                     }
                     self.lk.unproven.remove(&a.id);
+                    self.lk.note_copies.remove(&a.id);
                     self.lk.mirror_dirty = true;
                     self.stats.lock_late_admitted += 1;
                     tracing::info!(
@@ -4605,6 +4612,7 @@ impl Core {
             // durable; a failed write only makes the owner wait longer
             // (it refuses the answer, the table keeps the later expiry).
             self.lk.unproven.remove(&target);
+            self.lk.note_copies.remove(&target);
             // ADR-86: a rotation naming an id the record no longer has (a
             // duplicate or re-sent request whose first copy rotated it, or
             // an id replaced meanwhile) is done: the named id is dead, and
@@ -4686,6 +4694,21 @@ impl Core {
                 id,
                 mode,
             };
+        }
+        // Refused only by copies nobody has renewed here: the renewed grant may
+        // well be the live one, made after them. Not admitted beside them
+        // either: asked again until their holder renews them (then it is lost)
+        // or they run out (then it is reclaimed above). The answer extends
+        // nothing: a holder whose window ends meanwhile comes late.
+        if gen == 0
+            && grace
+            && !replica.locks().was_ended(id)
+            && conflicting
+                .iter()
+                .all(|c| self.lk.note_copies.contains(&c.id))
+        {
+            self.stats.lock_note_copy_waits += 1;
+            return self.lock_ask_again();
         }
         LockRenewResult::Lost
     }
@@ -8307,7 +8330,7 @@ impl Core {
         (mut leaving, asked): (Vec<GrantWire>, Option<(u64, u64)>),
         replica: &dyn Replica,
     ) {
-        self.lock_unsettle_inherited_note(gen, asked, &mut leaving, replica);
+        self.lock_unsettle_inherited_note(now, gen, asked, &mut leaving, replica);
         let until = self.restamp_from(received);
         let final_blocks = self.lock_final_blocks();
         let mut n = 0;
@@ -8859,6 +8882,7 @@ impl Core {
     /// ([`constellation_meta::locks::LockTables::vouches`]).
     pub(crate) fn lock_unsettle_inherited_note(
         &mut self,
+        now: Now,
         gen: u64,
         asked: Option<(u64, u64)>,
         grants: &mut [GrantWire],
@@ -8875,10 +8899,18 @@ impl Core {
         if trusted {
             return;
         }
-        for g in grants.iter_mut().filter(|g| g.settled) {
-            if !replica.locks().vouches(g.id, g.node, g.ino, g.mode, gen) {
-                g.settled = false;
+        let locks = replica.locks();
+        for g in grants.iter_mut() {
+            if locks.vouches(g.id, g.node, g.ino, g.mode, gen) {
+                continue;
+            }
+            if std::mem::take(&mut g.settled) {
                 self.stats.lock_returned_unsettled += 1;
+            }
+            // (Not if the node has a record here already: its own reclaim, or
+            // a mirror's.)
+            if locks.own_grant(g.ino, g.node, now.wait).is_none() {
+                self.lk.note_copies.insert(g.id);
             }
         }
     }
@@ -8945,7 +8977,9 @@ impl Core {
             }
             return;
         }
-        self.lock_unsettle_inherited_note(gen, asked, &mut grants, replica);
+        let locks = replica.locks();
+        self.lk.note_copies.retain(|id| locks.get(*id).is_some());
+        self.lock_unsettle_inherited_note(now, gen, asked, &mut grants, replica);
         // Each grant of the generation once, whichever try of the recall
         // brought it: a duplicate of the answer brings back nothing the
         // first did not (a record released or superseded since stays
@@ -9873,6 +9907,7 @@ impl Core {
         self.lk.grace.clear();
         self.lk.unused_grants.clear();
         self.lk.unproven.clear();
+        self.lk.note_copies.clear();
         self.lk.unreachable.clear();
         // Not acknowledged: their holders send them to the next root.
         self.lk.horizon_batches.clear();

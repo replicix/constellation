@@ -2287,6 +2287,9 @@ pub struct Stats {
     /// them (`Core::lock_unsettle_inherited_note`; a re-sent note counts
     /// again).
     pub lock_returned_unsettled: u64,
+    /// In-time renewals answered "ask again" because only copies from such a
+    /// note stood against them (`Core::lock_renew_one`).
+    pub lock_note_copy_waits: u64,
     /// Settled entries of a trusted final mirror installed unsettled, or
     /// (lapsed) dropped: of a generation, or on an inode not the root's here
     /// (`Core::lock_install_mirror`).
