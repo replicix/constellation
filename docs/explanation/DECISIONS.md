@@ -5270,11 +5270,22 @@ without that row, the answered op was lost.
   to its requester, which asks again until its own deadline.
 - *What gets slower, and when*: the root's own ops in its own sticky subtree,
   while a peer writes in **another** subtree: they wait for the peer's latest
-  append to reach S3, even when the two are unrelated. In the simulation (S3 at
-  5 to 40 ms, 60 seeds) 30 % of the own ops waited; p90 went from 0 to 24 ms and
-  p99 from 0 to 49 ms. Nothing changed when no peer wrote, or when the peer only
-  wrote in the root's own subtree. (By the rule, a peer that forwards ops there
-  and also has a stream of its own waits in the same way; not measured.)
+  append to reach S3, even when the two are unrelated. Measured with two real
+  daemons (S3 emulated at 30 ms ± 20, WAN link, a create on the peer every 5 ms;
+  4 runs of 300 ops of each kind, medians of the runs):
+
+  | The root's own op | before: p50 / p90 / p99 | now: p50 / p90 / p99 |
+  |---|---|---|
+  | 4 KiB write + fsync | 3.2 / 3.4 / 4.8 ms | 3.3 / 103 / 142 ms |
+  | create | 0.15 / 0.18 / 0.20 ms | 0.19 / 92 / 136 ms |
+
+  17 % of the ops waited (before: none), each for about one ship, and the same
+  sequence of ops took about three times as long. With no active peer no op waits
+  and nothing changed. A root with a backup has no own stream (its ops wait for
+  the backup), so the rule never applies there; nothing changed either. The
+  simulation has a peer that writes in the root's own subtree: no change. (By the
+  rule, a peer that forwards ops there and also has a stream of its own waits in
+  the same way; not measured.)
 - *When S3 is unreachable* and a peer has written since the last ship, own ops
   wait until S3 is back, their premise is settled by a new root, or their deadline passes;
   before, they were answered at once. An op whose deadline passes is refused for
