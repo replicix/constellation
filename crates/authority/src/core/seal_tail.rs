@@ -1181,7 +1181,8 @@ impl Core {
             Err(format!("not waiting for epoch {epoch}'s group"))
         } else {
             Ok(crate::action::ControlOk::Text(format!(
-                "abandoning the group of epoch {epoch}: the waiting claim goes on without its tail"
+                "abandoning the group of epoch {epoch}: the waiting claim goes on without its tail; \
+                 changes only its members had, answered ones too, are lost"
             )))
         };
         let ok = result.is_ok();

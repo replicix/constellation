@@ -2883,6 +2883,12 @@ fn leave_holds_both_gone_config() -> SimConfig {
         client_plan: vec![(3, 6_000, 12)],
         abandon_after_ms: Some(5_000),
         leave_asks_any: true,
+        // (No random faults: S3 away before both die, and node 3, which follows
+        // the root's stream, down, makes the two the only copies of what they
+        // answered. The abandon gives that up, a loss no oracle excuses. What
+        // is looked at here is the two leaves; that the operator is told of the
+        // loss first, in `an_abandon_that_loses_answered_changes_is_announced`.)
+        random_faults: 0,
         ..backup_config()
     }
 }
@@ -28271,6 +28277,43 @@ fn a_dead_root_and_its_dead_backup_can_both_be_retired() {
     }
     assert!(both > 0, "in no seed did both leave");
     assert!(refused > 0, "no refusal named the abandon");
+}
+
+/// S3 is away from a root that dies with its one backup, and node 3, which
+/// follows the root's stream, is down until then: the two had the only copies of
+/// what they answered last. The loss is real, and shows as one; the operator has
+/// read that it comes with the abandon before running it.
+#[test]
+fn an_abandon_that_loses_answered_changes_is_announced() {
+    let mut lost = 0;
+    for seed in 0..12 {
+        let mut c = leave_holds_both_gone_config();
+        let faults = [
+            FaultKind::CutS3Holder { for_ms: 5_000 },
+            FaultKind::CrashNode {
+                node: 3,
+                restart_ms: Some(2_000),
+                keep_journal: true,
+            },
+        ];
+        c.faults
+            .splice(0..0, faults.map(|kind| ScheduledFault { at_ms: 700, kind }));
+        // (No reads: one that saw a change lost later fails first, as a session
+        // that goes back.)
+        c.read_ratio = 0.0;
+        let Err(e) = run_seed(seed, c) else {
+            continue;
+        };
+        assert!(
+            e.contains("returned success but completed 0 times in the log"),
+            "seed {seed}: {e}"
+        );
+        let told = e.find("(rows only they had are lost)");
+        let done = e.find(": repair abandon --epoch 1");
+        assert!(told.is_some() && told < done, "seed {seed}: {e}");
+        lost += 1;
+    }
+    assert!(lost > 0, "in no seed was anything lost");
 }
 
 /// The leave's flush, asked for while the journal has rows (S3 was away for

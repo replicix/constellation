@@ -5626,6 +5626,24 @@ backup-strict | backup-crash | backup-crash-slow | acks3-crash |
 backup-departs | backup-partition | long-backup | long-acks3` replays
 them.
 
+What a node that leaves holds for others: `leave-holds` (the root's backup),
+`leave-holds-deleg` (a delegate's), `leave-holds-epoch` and
+`leave-holds-epoch-blip` (a continuation epoch's member), `leave-holds-writes`
+(its own rows, S3 away) and `leave-holds-both-gone` (a root and its backup, both
+dead, are retired after `repair abandon --epoch`). The last has no random
+faults: with S3 cut before both die, and node 3, which follows the root's stream,
+down, they have the only copies of answered changes, and their loss, which the
+operator accepts, fails the oracles;
+`an_abandon_that_loses_answered_changes_is_announced` checks that the operator
+is told first.
+
+Known, not a loss: `leave-holds-both-gone` seed 637 fails with
+`tail_claim_short`. The root's backup takes over and dies too before its log has
+the rows it took over, so the lease of epoch 2 names the tail of epoch 1 as
+inherited, from the same two dead nodes. `repair abandon --epoch 2` gives up
+both, but the check (`Core::note_claim_short`) bounds the claim by the abandon's
+cut only for epoch 2, and reports the rows of epoch 1 only those nodes had.
+
 Plan 30 §M10's continuation epochs: `flex` (two of three nodes lose S3
 and the third, form an epoch of 2/3 and keep writing) and `flex-crash`
 (plus a crash with restart and random faults); `long_flex`

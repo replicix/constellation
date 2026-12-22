@@ -413,7 +413,8 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
     });
     let why = refusal(&mut h);
     assert!(
-        why.contains("repair abandon --epoch 4") && why.contains("[1, 2]"),
+        why.contains("repair abandon --epoch 4 on this node (rows only they had are lost)")
+            && why.contains("[1, 2]"),
         "{why}"
     );
 
@@ -1258,4 +1259,41 @@ fn a_root_that_refuses_a_leave_note_is_checked_against_the_lease() {
     answer_job_read(&mut h, &out, lease);
     leave_tick(&mut h, 2_000);
     assert_eq!(h.core.stats.leave_acquires, 1, "nobody becomes the root");
+}
+
+/// The operator who abandons a group hears what that gives up, before (the
+/// leave's refusal, above) and with the answer.
+#[test]
+fn an_abandoned_groups_answer_says_what_is_lost() {
+    let mut h = Harness::new(3);
+    let key = replicix_objcas::Lease::granted("p0", 1, 4, 1_000).renewal_key();
+    let now = h.clk();
+    h.core.bk.group_wait = Some(crate::core::seal_tail::GroupWait {
+        epoch: 4,
+        since: now.wait,
+        sources: vec![1, 2],
+        warned: now.wait,
+        last_attempt: now.wait,
+        key,
+        kept: None,
+    });
+    let out = h.step(Event::Control {
+        op: OpId(9),
+        req: Control::Abandon {
+            target: crate::AbandonTarget::Epoch(4),
+            force: false,
+        },
+    });
+    let said = out.iter().find_map(|a| match a {
+        Action::ControlDone {
+            result: Ok(ControlOk::Text(t)),
+            ..
+        } => Some(t.clone()),
+        _ => None,
+    });
+    assert!(
+        said.as_ref()
+            .is_some_and(|t| t.contains("answered ones too, are lost")),
+        "{said:?}"
+    );
 }
