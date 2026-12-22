@@ -477,7 +477,7 @@ impl View {
                     ws.staged_base[&idx].len
                 } else {
                     let fetched = self.fetch_chunk(hash)?;
-                    ws.staging.forget_damage(start, end);
+                    ws.forget_copy_damage(start, end);
                     data.clear();
                     data.extend_from_slice(&fetched);
                     data.resize(len, 0);

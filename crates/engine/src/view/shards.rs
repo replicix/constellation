@@ -240,6 +240,15 @@ pub(super) struct StagedBase {
 }
 
 impl WriteState {
+    /// `[from, to)` of a staged base was damaged and taken from the store
+    /// instead ([`crate::staging::Staging::forget_damage`]): only blocks the
+    /// session wrote nothing into are good for that.
+    pub(super) fn forget_copy_damage(&self, from: u64, to: u64) {
+        self.staging.forget_damage(from, to, |start, end| {
+            self.written.overlapping(start, end).next().is_some()
+        });
+    }
+
     /// How many bytes from `chunk_start` of base chunk `hash` (for chunk
     /// `idx`) are valid below `floor` and staged, if staging holds every
     /// valid one below `need_end` (the end of what the caller reads).

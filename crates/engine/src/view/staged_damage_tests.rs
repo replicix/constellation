@@ -122,7 +122,15 @@ fn a_damaged_copy_of_the_committed_chunk_is_fetched_again() {
         ("write into part of a block", |fs, ino| {
             fs.do_write(ino, 100 * BLOCK as u64 + 5, b"x").map(drop)
         }),
-        ("flush", |fs, ino| fs.flush_inode(ino, false)),
+        // (Composed, not committed: a commit that failed afterwards must
+        // not find a session that looks damaged.)
+        ("flush", |fs, ino| {
+            let ws = fs.writes.detach(ino).unwrap();
+            let base = fs.load_manifest(ino)?;
+            let composed = fs.compose_manifest(&ws, &base, ws.file_len).map(drop);
+            fs.writes.reattach(ino, ws);
+            composed
+        }),
     ];
     for (what, path) in paths {
         let s = shared();
@@ -139,14 +147,32 @@ fn a_damaged_copy_of_the_committed_chunk_is_fetched_again() {
         fs.do_write(ino, 0, &[2; BLOCK]).unwrap();
         want[..BLOCK].fill(2);
         path(&fs, ino).unwrap_or_else(|code| panic!("{what}: {code:?}"));
+        assert!(!fs.writes.is_damaged(ino), "{what}: nothing was lost");
+        let copy_kept = fs.writes.lock(ino)[&ino].staged_base.contains_key(&0);
+        assert_eq!(copy_kept, what != "read", "{what}: the damaged copy");
         if what.starts_with("write") {
             want[gap as usize + 5] = b'x';
         }
         assert!(read_all(&fs, ino) == want, "{what}: read");
-        assert!(!fs.writes.is_damaged(ino), "{what}: nothing was lost");
         assert_eq!(fs.flush_inode(ino, false), Ok(()), "{what}");
         assert!(read_all(&view(&s, "elsewhere", CHUNK, 1 << 30), ino) == want);
     }
+}
+
+/// A flush that is the first to meet the damaged copy commits the store's
+/// bytes, not what the disk gave back.
+#[test]
+fn a_flush_over_a_damaged_copy_commits_the_stores_bytes() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let (ino, mut want) = committed(&s, &fs, "f");
+    fs.do_write(ino, 0, &[1; BLOCK]).unwrap();
+    fs.do_read(ino, 100 * BLOCK as u64, 10).unwrap();
+    lose_staged_bytes(&s);
+    fs.do_write(ino, 0, &[2; BLOCK]).unwrap();
+    want[..BLOCK].fill(2);
+    assert_eq!(fs.flush_inode(ino, false), Ok(()));
+    assert!(read_all(&view(&s, "elsewhere", CHUNK, 1 << 30), ino) == want);
 }
 
 /// The copy and the session's bytes lost in one block: the store has only
@@ -161,8 +187,18 @@ fn a_lost_copy_does_not_excuse_the_written_bytes_beside_it() {
     files.write(ino, fh, 10, &[1; 10]);
     fs.do_read(ino, 0, 5).unwrap();
     lose_staged_bytes(&s);
+    assert_eq!(fs.do_read(ino, 10, 5).map(drop), Err(Code::Io));
     fs.do_read(ino, 0, 5).unwrap();
+    assert!(
+        fs.writes.is_damaged(ino),
+        "the copy taken again hides the loss"
+    );
     assert_eq!(fs.do_read(ino, 0, 15).map(drop), Err(Code::Io));
+    fs.do_read(ino, 0, 5).unwrap();
+    assert!(
+        fs.writes.is_damaged(ino),
+        "a read beside them hides the loss"
+    );
     assert_eq!(files.fsync(ino, fh), Err(Code::Io));
     assert_eq!(files.fsync(ino, fh), Err(Code::Io));
 }
@@ -459,8 +495,9 @@ fn damage_found_with_no_descriptor_open_ends_the_session() {
     assert!(read_all(&fs, ino) == old);
 }
 
-/// An unlinked file has nothing to publish, but its reads answer `EIO`, so
-/// `fsync` and close do too.
+/// An unlinked file has nothing to publish, so its `fsync` reads nothing
+/// back and answers 0 while nobody has met the damage. The read that meets
+/// it answers `EIO`, and `fsync` and close do from then on.
 #[test]
 fn an_unlinked_open_file_reports_its_lost_bytes() {
     let s = shared();
@@ -472,6 +509,7 @@ fn an_unlinked_open_file_reports_its_lost_bytes() {
     s.meta.unlink(ROOT_INO, "f").unwrap();
     assert_eq!(files.fsync(ino, fh), Ok(()), "setup: unlinked, not damaged");
     lose_staged_bytes(&s);
+    assert_eq!(files.fsync(ino, fh), Ok(()), "nobody met the damage");
     assert_eq!(fs.do_read(ino, 0, 10).map(drop), Err(Code::Io));
     for _ in 0..2 {
         assert_eq!(files.fsync(ino, fh), Err(Code::Io));

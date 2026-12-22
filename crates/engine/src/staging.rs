@@ -1085,12 +1085,13 @@ impl Staging {
     }
 
     /// The bytes `[from, to)` were a copy of something still there, and the
-    /// caller took that instead: their damage lost nothing. (A block that
-    /// holds written bytes too is found damaged again by their read.)
-    pub fn forget_damage(&self, from: u64, to: u64) {
+    /// caller took that instead: their damage lost nothing. A block in which
+    /// `holds_more(start, end)` finds other bytes stays damaged.
+    pub fn forget_damage(&self, from: u64, to: u64, holds_more: impl Fn(u64, u64) -> bool) {
         self.damaged.lock().unwrap().retain(|(idx, block)| {
             let start = idx * self.chunk_size + (block * BLOCK) as u64;
-            start >= to || start + self.block_len(*block) as u64 <= from
+            let end = start + self.block_len(*block) as u64;
+            start >= to || end <= from || holds_more(start, end)
         });
     }
 
@@ -1447,6 +1448,9 @@ mod tests {
         assert!(is_damage(s.read_at(block, &mut got), block));
         s.read_at(2 * block, &mut got).unwrap();
         assert!(got == [1; BLOCK], "the block not reached");
+        CUT_WRITE.with(|c| c.set(Some(10)));
+        s.write_at(block, &vec![2; BLOCK]).unwrap_err();
+        assert!(s.is_damaged(), "cut again: it is not good for that");
         s.write_at(block, &vec![2; BLOCK]).unwrap();
         s.read_at(block, &mut got).unwrap();
         assert!(got == [2; BLOCK], "written again");

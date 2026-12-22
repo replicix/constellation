@@ -445,7 +445,7 @@ impl View {
                         } else {
                             let hash = &base.chunks[&idx];
                             let chunk = self.fetch_chunk_for_inode(Some(ino), hash)?;
-                            ws.staging.forget_damage(from, from + have as u64);
+                            ws.forget_copy_damage(from, from + have as u64);
                             refetched = true;
                             out.push(chunk.slice(rel_from..rel_from + have));
                         }
