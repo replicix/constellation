@@ -769,11 +769,12 @@ pub trait Replica {
     fn oldest_cause(&self) -> Option<constellation_meta::CauseRow>;
     /// ADR-101: whether the root's own changes a strand took back, of those
     /// an op submitted at `rests_on` reaches, are there again
-    /// (`Meta::stranded_causes`).
+    /// (`Meta::stranded_causes`). `replay`: the op is that queued one.
     fn stranded_causes(
         &self,
         gen: u64,
         rests_on: Option<constellation_meta::JournalPos>,
+        replay: Option<Rid>,
     ) -> Result<constellation_meta::StreamPremise, MetaError>;
     /// ADR-101: whether a change of this node's own that a strand took back,
     /// ahead of the op `rid`, has not returned (`Meta::taken_back_ahead`).
@@ -2182,8 +2183,9 @@ impl Replica for Meta {
         &self,
         gen: u64,
         rests_on: Option<constellation_meta::JournalPos>,
+        replay: Option<Rid>,
     ) -> Result<constellation_meta::StreamPremise, MetaError> {
-        Meta::stranded_causes(self, gen, rests_on)
+        Meta::stranded_causes(self, gen, rests_on, replay)
     }
 
     fn taken_back_ahead(&self, rid: Rid) -> Result<bool, MetaError> {

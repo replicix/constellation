@@ -506,11 +506,12 @@ impl Core {
                 return;
             }
             // The position of now, not of the op's first submission (the queue
-            // has none, and `head.deps` names streams only). It decides nothing
-            // here: only an op that was answered comes this far (the others are
-            // settled above, never run), and an answered op is not refused for a
-            // cause that was dropped (`stream_turn`), it would be lost. It waits
-            // for the changes queued ahead of it.
+            // has none, and `head.deps` names streams only). The op may have been
+            // answered (those known not to be are settled above, never run), so it
+            // is not refused for a cause that was dropped (`stream_turn`): it would
+            // be lost. In the own stream it waits for the changes named here that
+            // are queued ahead of it, not for itself or those behind it
+            // (`Replica::stranded_causes`).
             let rests_on = match self.named_position(now, replica) {
                 Ok(rests_on) => rests_on,
                 Err(error) => {

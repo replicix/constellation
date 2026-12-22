@@ -532,6 +532,9 @@ impl Meta {
     /// once the log refused one, for an op from before the refusal. Every later
     /// op of the tenure names the change too (the position is a watermark), and
     /// rests on the state without it.
+    ///
+    /// `replay`: the op is that entry of the replay queue. It does not wait for
+    /// itself, nor for a change queued behind it: those run after it.
     /// (One load while no strand took any.)
     ///
     /// # Errors
@@ -540,10 +543,19 @@ impl Meta {
         &self,
         gen: u64,
         rests_on: Option<JournalPos>,
+        replay: Option<Rid>,
     ) -> Result<StreamPremise, MetaError> {
         use super::inbox::CompletedOutcome;
         let Some(at) = rests_on.filter(|_| self.any_taken_back()) else {
             return Ok(StreamPremise::Holds);
+        };
+        // (Read before the lock below, which a strand takes in its transaction.)
+        let queue = replay.map(|_| self.queue_snapshot()).transpose()?;
+        let not_ahead = |rid: Rid| {
+            queue.iter().any(|queue| {
+                let mut from_replay = (queue.entries.iter()).skip_while(|e| Some(e.rid) != replay);
+                from_replay.any(|e| e.rid == rid)
+            })
         };
         let mut stranded = self.root_changes_stranded.lock().unwrap();
         let Some(rows) = stranded.get_mut(&at.epoch) else {
@@ -562,6 +574,7 @@ impl Meta {
                     }
                     (Some(CompletedOutcome::Executed { .. }), None) => back.push(*first),
                     (Some(CompletedOutcome::Executed { .. }), Some(row)) if row.gen == gen => {}
+                    _ if not_ahead(row.rid) => {}
                     _ => premise = StreamPremise::Absent,
                 }
             }
@@ -1186,7 +1199,7 @@ mod tests {
 
         fn judge_at(&self, jseq: u64) -> StreamPremise {
             let at = Some(JournalPos { epoch: 1, jseq });
-            self.stranded_causes(OWN, at).unwrap()
+            self.stranded_causes(OWN, at, None).unwrap()
         }
 
         /// The rows up to the tip ship, as a ship's ack has it.

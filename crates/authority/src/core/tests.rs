@@ -114775,8 +114775,12 @@ mod root_own_sticky {
 
     /// The root wrote content to a file, and it is lost: `drop-held` gives it up.
     fn a_write_to_drop(h: &mut Harness) -> Ino {
+        a_write_to_drop_in(h, ROOT_INO)
+    }
+
+    fn a_write_to_drop_in(h: &mut Harness, dir: Ino) -> Ino {
         use constellation_fs_core::{ChunkInfo, Manifest};
-        let file = h.meta.create(ROOT_INO, "cause", 0o644, 0, 0).unwrap().ino;
+        let file = h.meta.create(dir, "cause", 0o644, 0, 0).unwrap().ino;
         ship_all(h);
         let lost = replicix_chunkfmt::ChunkHash::of(b"lost");
         let write = MutateOp::SetManifest {
@@ -114900,6 +114904,83 @@ mod root_own_sticky {
             assert!(replies(&all).iter().any(|(r, _)| *r == rid), "it hangs");
             assert_eq!(accepted(&all, rid), !dropped, "{all:?}");
             assert_eq!(value_at(&h, dirs[0]).is_some(), !dropped);
+        }
+    }
+
+    /// Root rows that need lost bytes are journaled in a directory before the root
+    /// takes its own stream there. `drop-held` queues them, the grant is honoured,
+    /// and the drain sends them to the stream: each runs there once, in order. It
+    /// waits neither for itself nor for one queued behind it.
+    #[test]
+    fn root_rows_queued_by_a_drop_run_once_in_the_stream_granted_meanwhile() {
+        for dependents in [1u64, 2] {
+            let (mut h, dirs) = root_with_peer(Some(500));
+            let file = a_write_to_drop_in(&mut h, dirs[0]);
+            let rids: Vec<Rid> = (0..dependents).map(|i| h.rid(51 + i)).collect();
+            for (i, rid) in rids.iter().enumerate() {
+                let cut = MutateOp::Setattr {
+                    ino: file,
+                    mode: None,
+                    uid: None,
+                    gid: None,
+                    size: Some(3 - i as u64),
+                    atime_ns: None,
+                    mtime_ns: None,
+                };
+                let _class =
+                    constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+                constellation_meta::execute_mutate(&h.meta, &cut, Some(*rid)).unwrap();
+            }
+            let held = h.meta.journal_tip().unwrap();
+            root_dominates(&mut h, dirs[0]);
+            let own = own_grant_of(&h, dirs[0]).expect("granted").gen;
+            // The grant ships ahead of the held rows.
+            let tip = h.meta.journal_tip().unwrap();
+            let seqs = h.meta.journal_seqs_between(held + 1, tip).unwrap();
+            h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+            h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: seqs,
+            });
+            assert!(!h.core.dl.own_grants[&own].honoured, "premise");
+            h.meta.drop_held(file, 1234).unwrap();
+            let queued: Vec<Rid> = (h.meta.pending_replays().unwrap().iter())
+                .filter(|q| q.refused.is_none())
+                .map(|q| q.rid)
+                .collect();
+            assert_eq!(queued, rids, "premise");
+            ship_all(&mut h);
+            assert!(h.core.dl.own_grants[&own].honoured, "premise");
+            // (Each waits for those ahead of it only.)
+            let at = Some(constellation_meta::JournalPos {
+                epoch: h.meta.holder_epoch(),
+                jseq: h.meta.journal_tip().unwrap(),
+            });
+            for (i, rid) in rids.iter().enumerate() {
+                let premise = Replica::stranded_causes(&h.meta, own, at, Some(*rid)).unwrap();
+                let first = premise == constellation_meta::StreamPremise::Holds;
+                assert_eq!(first, i == 0, "{i}: {premise:?}");
+            }
+            let mut order: Vec<Rid> = Vec::new();
+            for round in 0..20 {
+                // (The root is busy: the drain names a position past the rows.)
+                (h.meta
+                    .create(ROOT_INO, &format!("other{round}"), 0o644, 0, 0))
+                .unwrap();
+                drain_for(&mut h, 1);
+                some_ticks(&mut h);
+                order.extend(rids.iter().filter(|rid| runs_of(&h, **rid) > 0));
+                ship_all(&mut h);
+            }
+            assert_eq!(order, rids, "{dependents}: not once each, in order");
+            assert!(
+                h.core.stats.root_own_says_mine >= dependents,
+                "another path"
+            );
+            assert_eq!(size_of(&h, file), 4 - dependents);
+            let (rid, mut all) = submit_in(&mut h, 1, dirs[0], "marker");
+            all.extend(some_ticks(&mut h));
+            assert!(accepted(&all, rid), "{dependents}: the stream still waits");
         }
     }
 
@@ -115459,7 +115540,7 @@ mod root_own_sticky {
     fn reached(h: &Harness, own: u64, op: &MutateOp) -> bool {
         let none = constellation_meta::Position::ZERO;
         h.core
-            .judge_stream_op(own, 0, (&none, None), Some(op), &h.meta)
+            .judge_stream_op(own, 0, (&none, None), Some(op), None, &h.meta)
             == super::delegate::StreamTurn::Run
     }
 

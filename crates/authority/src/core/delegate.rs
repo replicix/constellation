@@ -2916,7 +2916,7 @@ impl Core {
         deps: &Position,
         replica: &dyn Replica,
     ) -> bool {
-        self.judge_stream_op(gen, 0, (deps, deps.pending), None, replica) == StreamTurn::Run
+        self.judge_stream_op(gen, 0, (deps, deps.pending), None, None, replica) == StreamTurn::Run
     }
 
     /// The turn of the op `rid` of `from` in stream `gen`; how long it waits
@@ -2940,23 +2940,21 @@ impl Core {
         } else {
             fence.rests_on
         };
-        let replay = || {
-            self.clients
+        let is_replay = from == 0
+            && self
+                .clients
                 .get(&rid)
-                .is_some_and(|c| matches!(c.origin, super::client::Origin::Replay { .. }))
-        };
-        let mut turn = self.judge_stream_op(gen, from, (deps, rests_on), Some(op), replica);
+                .is_some_and(|c| matches!(c.origin, super::client::Origin::Replay { .. }));
+        let replay = is_replay.then_some(rid);
+        let mut turn = self.judge_stream_op(gen, from, (deps, rests_on), Some(op), replay, replica);
         // ADR-101: an op's client may have read a change of this node's own that
         // a strand took back since, also before a restart: the op waits until the
         // change is back, in any stream held here. (A restarted node that is not
         // the root does not know which was its own.) A peer's does if it names a
         // root's journal. The replays themselves keep the queue's order.
         let taken_back = turn == StreamTurn::Run
-            && if from == 0 {
-                !replay()
-            } else {
-                deps.pending.is_some()
-            }
+            && !is_replay
+            && (from == 0 || deps.pending.is_some())
             && replica.taken_back_ahead(rid).unwrap_or(true);
         if taken_back {
             turn = StreamTurn::Absent;
@@ -2975,7 +2973,7 @@ impl Core {
         }
         // A replay is an op this node may have acknowledged: not refused. The
         // execution takes its `deps` afresh, after the replays ahead of it.
-        if turn == StreamTurn::Refuse && from == 0 && replay() {
+        if turn == StreamTurn::Refuse && is_replay {
             turn = StreamTurn::Run;
         }
         let strands = self.stats.local_rolled_back + self.stats.rows_member_copied;
@@ -3100,6 +3098,7 @@ impl Core {
         from: NodeId,
         (deps, rests_on): (&Position, Option<constellation_meta::JournalPos>),
         op: Option<&MutateOp>,
+        replay: Option<Rid>,
         replica: &dyn Replica,
     ) -> StreamTurn {
         use constellation_meta::StreamPremise;
@@ -3120,7 +3119,7 @@ impl Core {
         // A change of this root's own that a deposition took back comes again
         // by its rid, or is refused: until the log says which, the op waits.
         if own {
-            match replica.stranded_causes(gen, rests_on) {
+            match replica.stranded_causes(gen, rests_on, replay) {
                 Ok(StreamPremise::Holds) => {}
                 Ok(StreamPremise::Lost) if from == 0 => return lost,
                 _ => return StreamTurn::Absent,
