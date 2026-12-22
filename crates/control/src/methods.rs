@@ -191,6 +191,10 @@ define_methods! {
     /// The whole-node status report.
     NodeStatus { name: "node.status", role: Viewer, mutating: false, stream: None,
         params: Empty, result: StatusReport }
+    /// What this node holds that the shared log does not carry yet: asked
+    /// before a state dir is thrown away.
+    NodeUnshipped { name: "node.unshipped", role: Viewer, mutating: false, stream: None,
+        params: Empty, result: UnshippedReport }
     /// Replay this node's stranded journal against the shared log.
     NodeReintegrate { name: "node.reintegrate", role: Operator, mutating: true, stream: None,
         params: Empty, result: Ack }
@@ -586,12 +590,12 @@ mod tests {
         assert_eq!(unique.len(), METHODS.len(), "duplicate method names");
         assert_eq!(
             METHODS.len(),
-            75,
+            76,
             "36 old methods + 21 new ones + snapshot.hold + snapshot.policy.check/simulate \
              + snapshot.policy.list/show/set/remove/pause \
              + snapshot.resolve/delete_many + snapshot.sched.status/run \
              + snapshot.reclaim/space/space.verify + node.logs.flush + repair.abandon \
-             + sticky.release"
+             + sticky.release + node.unshipped"
         );
         for m in METHODS {
             assert!(
@@ -666,6 +670,7 @@ mod tests {
         for n in [
             "node.ping",
             "node.status",
+            "node.unshipped",
             "pin.list",
             "quota.get",
             "browse.read",

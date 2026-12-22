@@ -2328,6 +2328,7 @@ fn stub_router() -> Router {
     stub_unary!(
         NodePing,
         NodeStatus,
+        NodeUnshipped,
         NodeReintegrate,
         NodeLeave,
         NodeSetWriteMode,

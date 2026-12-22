@@ -582,6 +582,19 @@ pub(super) mod tests {
         assert!(sample.counters["constellation_vfs_ops_refused_total"] >= 2);
     }
 
+    /// `node.unshipped` reads the store, so a pod is not deleted on a guess.
+    #[test]
+    fn unshipped_reports_what_the_store_holds() {
+        let f = fixture(&[&[]]);
+        // A journal row or two of the new filesystem may still be unshipped.
+        let before = f.svc.unshipped().unwrap().uploads;
+        f.svc
+            .meta
+            .add_pending_upload(&replicix_chunkfmt::ChunkHash([1; 32]), 2)
+            .unwrap();
+        assert_eq!(f.svc.unshipped().unwrap().uploads, before + 1);
+    }
+
     /// Plan 44: `status` carries the log writer's counters, and
     /// `node.logs.flush`'s barrier waits for the lines logged before it.
     #[test]

@@ -11238,6 +11238,49 @@
       },
       "type": "object"
     },
+    "UnshippedReport": {
+      "description": "`node.unshipped`: what exists only in this node's state dir.",
+      "properties": {
+        "awaiting_log": {
+          "description": "Operations another node answered that the log does not show yet.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "held_for_others": {
+          "description": "Transactions held for other nodes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "journal": {
+          "description": "Journal rows.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replays": {
+          "description": "Operations waiting to be run again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uploads": {
+          "description": "Chunks owed to the bucket.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "journal",
+        "uploads",
+        "replays",
+        "held_for_others",
+        "awaiting_log"
+      ],
+      "type": "object"
+    },
     "VfsOpSeries": {
       "description": "One (frontend, view, transport, op) of [`VfsOpsStatus`].",
       "properties": {
@@ -12481,6 +12524,17 @@
       },
       "result": {
         "$ref": "#/$defs/StatusReport"
+      },
+      "streaming": "none"
+    },
+    "node.unshipped": {
+      "min_role": "viewer",
+      "mutating": false,
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/UnshippedReport"
       },
       "streaming": "none"
     },

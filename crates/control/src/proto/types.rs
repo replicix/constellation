@@ -726,6 +726,38 @@ pub struct HandoverStatus {
     pub last_error: Option<String>,
 }
 
+/// `node.unshipped`: what exists only in this node's state dir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnshippedReport {
+    /// Journal rows.
+    pub journal: u64,
+    /// Chunks owed to the bucket.
+    pub uploads: u64,
+    /// Operations waiting to be run again.
+    pub replays: u64,
+    /// Transactions held for other nodes.
+    pub held_for_others: u64,
+    /// Operations another node answered that the log does not show yet.
+    pub awaiting_log: u64,
+}
+
+impl UnshippedReport {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl std::fmt::Display for UnshippedReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} journal rows, {} chunks not uploaded, {} operations to run again, {} \
+             transactions held for other nodes, {} answered operations not in the log yet",
+            self.journal, self.uploads, self.replays, self.held_for_others, self.awaiting_log
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct StatusReport {
     /// Plan 31 C4b. First, as it was in the retired `crates/api` report:

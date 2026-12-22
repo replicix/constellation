@@ -180,6 +180,21 @@ impl EngineControl {
         }
     }
 
+    /// `node.unshipped`. A read that fails is an error, never "nothing".
+    pub(crate) fn unshipped(&self) -> Result<api::UnshippedReport, ControlError> {
+        let held = self
+            .meta
+            .unshipped()
+            .map_err(|e| ControlError::failed(format!("reading what is not shipped: {e}")))?;
+        Ok(api::UnshippedReport {
+            journal: held.journal,
+            uploads: held.uploads,
+            replays: held.replays,
+            held_for_others: held.held_for_others,
+            awaiting_log: held.awaiting_log,
+        })
+    }
+
     pub(crate) fn status(&self) -> api::StatusReport {
         let (mounts, fuse) = self.mounts_and_fuse();
         let core = self.core.lock().unwrap().clone();

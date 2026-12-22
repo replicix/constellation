@@ -3,6 +3,7 @@
 //! node identities). A directory is removed only when this shows that
 //! nothing is lost with it; every error means "keep it".
 
+use super::spec::FwdKind;
 use super::Meta;
 use crate::error::MetaError;
 use crate::MetaStore as _;
@@ -26,6 +27,10 @@ pub struct Unshipped {
     /// Transactions held for other nodes (backup tails, member copies).
     /// Not counted once the node has left: nobody can ask it for them.
     pub held_for_others: u64,
+    /// Operations another node answered that the log does not show yet
+    /// ([`Meta::forwarded_awaiting_log`], without the replays). Not counted
+    /// once the node has left.
+    pub awaiting_log: u64,
 }
 
 impl Unshipped {
@@ -39,8 +44,8 @@ impl std::fmt::Display for Unshipped {
         write!(
             f,
             "{} journal rows, {} chunks not uploaded, {} operations to run again, {} \
-             transactions held for other nodes",
-            self.journal, self.uploads, self.replays, self.held_for_others
+             transactions held for other nodes, {} answered operations not in the log yet",
+            self.journal, self.uploads, self.replays, self.held_for_others, self.awaiting_log
         )
     }
 }
@@ -125,7 +130,13 @@ impl Meta {
     /// What this store holds that the log does not carry yet.
     pub fn unshipped(&self) -> Result<Unshipped, MetaError> {
         let mut held_for_others = 0;
+        let mut awaiting_log = 0;
         if !self.left()? {
+            awaiting_log = self
+                .forwarded_awaiting_log()?
+                .iter()
+                .filter(|(_, kind)| matches!(kind, FwdKind::Shadow | FwdKind::StreamedOwn))
+                .count() as u64;
             let r = self.db.read_tx();
             for guard in r.iter(&self.backup_tail) {
                 let (key, value) = guard.into_inner()?;
@@ -139,6 +150,7 @@ impl Meta {
             uploads: self.pending_upload_count()?,
             replays: self.pending_replays()?.len() as u64,
             held_for_others,
+            awaiting_log,
         })
     }
 
@@ -290,5 +302,45 @@ mod tests {
         std::fs::remove_file(&db).unwrap();
         std::fs::write(&db, b"not a directory").unwrap();
         assert!(inspect_store(&db).is_err());
+    }
+
+    #[test]
+    fn an_answered_operation_not_in_the_log_is_counted_until_the_node_has_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("meta.db");
+        let meta = Meta::open(&db).unwrap();
+        let rid = crate::rid::Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        let ino = (7 << 40) | 1;
+        let records = [
+            crate::LogRecord::Create {
+                parent: ROOT_INO,
+                name: "f".into(),
+                ino,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            crate::LogRecord::Completed { rid },
+        ];
+        let op = crate::mutate::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "f".into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        assert!(meta
+            .install_shadow(rid, 1, &op, &records)
+            .unwrap()
+            .installed());
+        assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);
+        meta.kv_set("left", "1").unwrap();
+        assert_eq!(meta.unshipped().unwrap().awaiting_log, 0);
     }
 }
