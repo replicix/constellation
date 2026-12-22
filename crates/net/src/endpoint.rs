@@ -1628,6 +1628,7 @@ pub trait PeerService: Send + Sync + 'static {
         _acked_through: u64,
         _deps: Vec<u8>,
         _pending: Vec<[u8; 32]>,
+        _proven_under: Option<(u64, i64)>,
         _applied: u64,
         _lock_tag: Vec<(u64, u64, i64, i64, u64, i64)>,
         _settle: bool,
@@ -1701,6 +1702,7 @@ pub trait PeerService: Send + Sync + 'static {
         _leaving_barriers: Vec<u8>,
         _released: Vec<u8>,
         _stamp: Option<crate::message::WireStamp>,
+        _proven_under: Option<(u64, i64)>,
     ) {
     }
     /// Plan 30 §M11, one way: the root's acknowledgement of a delegate's

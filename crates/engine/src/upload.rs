@@ -11,6 +11,7 @@ use crate::congestion::is_congestion;
 use crate::{backend, fault, writeback};
 use anyhow::{bail, Result};
 use constellation_fs_core::cache::DiskCache;
+use constellation_meta::store::ship_gate::Round;
 use constellation_meta::{FaultRow, Meta};
 use constellation_store_s3::{ChunkStore, PointerSeen};
 use replicix_chunkfmt::CompressionSetting;
@@ -251,9 +252,19 @@ pub fn remote_chunk_wait() -> std::time::Duration {
     )
 }
 
-/// The chunks a forwarded `SetManifest` names that are still pending here
-/// (`meta::store::remote`): empty for any other op, and for a close that
-/// uploaded first (`--write-mode through`). A spilled manifest's chunk
+/// What this node says to the one it streams `txs` to: see [`Meta::vouch`].
+pub(crate) fn vouch_for_stream(
+    meta: &Meta,
+    txs: &[constellation_meta::DelegateTx],
+) -> Option<Round> {
+    let records = txs.iter().flat_map(|tx| &tx.records);
+    meta.vouch(records.flat_map(|record| record.manifests()), &[])
+}
+
+/// The chunks a forwarded manifest names that are pending here
+/// (`meta::store::remote`), after enrolling those with no good proof that
+/// S3 has them: empty for an op without a manifest, and for a close that
+/// uploaded first (`--write-mode through`) and is sent promptly. A spilled manifest's chunk
 /// list comes from the local cache, where this node's flush put it.
 ///
 /// A chunk left out is one the holder takes as uploaded, so a failed read of
@@ -263,9 +274,56 @@ pub(crate) fn try_forwarded_pending_chunks(
     cache: &DiskCache,
     op: &constellation_meta::MutateOp,
 ) -> Result<Vec<replicix_chunkfmt::ChunkHash>, constellation_meta::MetaError> {
-    let constellation_meta::MutateOp::SetManifest { ino, manifest, .. } = op else {
-        return Ok(Vec::new());
-    };
+    let mut pending = std::collections::BTreeSet::new();
+    for write in op.manifests() {
+        // Only this node may have the bytes of a chunk that S3 has lost since
+        // it was uploaded (`crate::ship_gate`).
+        meta.enrol_unproven(write)?;
+        pending.extend(pending_chunks(meta, cache, write.ino, write.manifest)?);
+    }
+    Ok(pending.into_iter().collect())
+}
+
+/// The chunks to await for each inode a forwarded `op` writes, of those its
+/// sender says are still pending there. A chunk list that is not in the
+/// manifest counts as naming them all.
+pub(crate) fn awaited_chunks(
+    op: &constellation_meta::MutateOp,
+    pending: &[replicix_chunkfmt::ChunkHash],
+) -> Vec<(
+    constellation_fs_core::Ino,
+    Vec<replicix_chunkfmt::ChunkHash>,
+)> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    op.manifests()
+        .map(|write| {
+            let named =
+                match constellation_fs_core::Manifest::decode(write.manifest).map(|m| m.chunks) {
+                    Ok(constellation_fs_core::ChunkInfo::Inline(chunks)) => {
+                        let named: std::collections::HashSet<_> = chunks.into_values().collect();
+                        pending
+                            .iter()
+                            .filter(|hash| named.contains(*hash))
+                            .copied()
+                            .collect()
+                    }
+                    Ok(constellation_fs_core::ChunkInfo::Spilled(_)) | Err(_) => pending.to_vec(),
+                };
+            (write.ino, named)
+        })
+        .filter(|(_, named): &(_, Vec<_>)| !named.is_empty())
+        .collect()
+}
+
+/// The chunks `manifest` names for `ino` that are pending here.
+fn pending_chunks(
+    meta: &Meta,
+    cache: &DiskCache,
+    ino: constellation_fs_core::Ino,
+    manifest: &[u8],
+) -> Result<Vec<replicix_chunkfmt::ChunkHash>, constellation_meta::MetaError> {
     let mut named = std::collections::BTreeSet::new();
     let spilled = match constellation_fs_core::Manifest::decode(manifest).map(|m| m.chunks) {
         Ok(constellation_fs_core::ChunkInfo::Inline(chunks)) => {
@@ -289,7 +347,7 @@ pub(crate) fn try_forwarded_pending_chunks(
         named.extend(
             meta.pending_uploads()?
                 .into_iter()
-                .filter(|(_, i)| i == ino)
+                .filter(|(_, i)| *i == ino)
                 .map(|(h, _)| h),
         );
     }
@@ -743,7 +801,7 @@ impl UploadRuntime {
     /// Test helper: pin a fixed concurrency (no adaptive controller),
     /// bypassing environment variables so tests are hermetic.
     #[cfg(test)]
-    fn for_test_fixed(create_if_absent: bool, concurrency: usize) -> Self {
+    pub(crate) fn for_test_fixed(create_if_absent: bool, concurrency: usize) -> Self {
         Self {
             gate: ConcurrencyGate::new(concurrency),
             controller: None,
@@ -845,7 +903,16 @@ pub(crate) async fn ack_reported(
             tracing::debug!(%error, "could not read the condemned pointer for a report");
         }
     }
-    let proven_under = &proven_under;
+    // (The cache keeps the stamp only of a chunk it has, and a sequencer has
+    // few of those it awaits; its ship needs the stamp all the same.)
+    let gate = meta.ship_gate();
+    let prove = |hash: &replicix_chunkfmt::ChunkHash, asked| {
+        cache.prove_in_s3(hash, asked);
+        if let Some(gate) = &gate {
+            gate.proven(hash, asked);
+        }
+    };
+    let (proven_under, prove) = (&proven_under, &prove);
     let checks = hashes.into_iter().map(|hash| async move {
         let inos = meta.pending_inos_for_hash(&hash)?;
         let mut awaited = false;
@@ -859,7 +926,7 @@ pub(crate) async fn ack_reported(
         }
         let vouched = crate::s3_proof::vouched_now(store, proven_under.as_ref(), &hash);
         if let Some(asked) = vouched {
-            cache.prove_in_s3(&hash, asked);
+            prove(&hash, asked);
         } else if !crate::s3_proof::is_fresh(cache, store, &hash) {
             // (Fresh: this node's own PUT, of a handoff it accepted.)
             let asked = crate::s3_proof::asked_now();
@@ -870,7 +937,7 @@ pub(crate) async fn ack_reported(
                 durable?;
                 return Ok(0);
             }
-            cache.prove_in_s3(&hash, asked);
+            prove(&hash, asked);
         }
         let acked = crate::store_io::store_call(|| meta.ack_remote_chunks(&[hash])).await?;
         crate::chunk_claims::demote_if_settled(cache, meta, &hash)?;
@@ -1013,7 +1080,37 @@ pub(crate) async fn upload_dirty_chunks_background(
 /// pending row of its own (this pass then records it unrecoverable, which
 /// holds the manifest), and its mark keeps the manifest deferred until a
 /// later pass can read it.
+///
+/// With a ship gate installed, a list it wants in order to judge a row is
+/// handed to it instead: the gate enrols only the chunks that need it.
 async fn expand_adopted_spills(cache: &DiskCache, meta: &Meta, store: &ChunkStore) -> Result<()> {
+    use constellation_meta::store::ship_gate::WantList;
+    let gate = meta.ship_gate();
+    let wanted: std::collections::HashMap<_, _> =
+        gate.iter().flat_map(|gate| gate.wanted_lists()).collect();
+    if let Some(gate) = &gate {
+        for blob in wanted
+            .iter()
+            .filter(|(_, want)| **want == WantList::Base)
+            .map(|(blob, _)| blob)
+        {
+            match store.get_chunk(blob).await {
+                Ok(bytes) => match constellation_fs_core::manifest::decode_chunk_list(&bytes) {
+                    Ok(list) => gate.list_read(blob, list.into_values().collect()),
+                    Err(error) => {
+                        tracing::warn!(%error, %blob, "a base's chunk list is undecodable; every chunk is checked");
+                        gate.list_read(blob, Vec::new());
+                    }
+                },
+                Err(constellation_store_s3::StoreError::ObjectStore(
+                    object_store::Error::NotFound { .. },
+                )) => gate.list_read(blob, Vec::new()),
+                Err(error) => {
+                    tracing::debug!(%error, %blob, "a base's chunk list is not readable yet");
+                }
+            }
+        }
+    }
     for (ino, blob) in meta.adopted_spills()? {
         // Verified: the chunk hashes read out of this list become pending
         // upload rows, and a silently rotted list blob would enroll
@@ -1041,13 +1138,160 @@ async fn expand_adopted_spills(cache: &DiskCache, meta: &Meta, store: &ChunkStor
             chunks = chunks.len(),
             "enrolled an adopted manifest's chunk list for its durability check"
         );
-        crate::store_io::store_call(|| meta.expand_adopted_spill(ino, &blob, &chunks)).await?;
+        let judged = matches!(wanted.get(&blob), Some(WantList::Judge | WantList::Base));
+        let enrol: &[_] = if judged { &[] } else { &chunks };
+        crate::store_io::store_call(|| meta.expand_adopted_spill(ino, &blob, enrol)).await?;
+        if let Some(gate) = &gate {
+            gate.list_read(&blob, chunks);
+        }
     }
     Ok(())
 }
 
 /// How long a pass waits for a chunk another drain claimed to land.
 const DEFERRED_UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Ask S3 for the chunks that were enrolled because their proof had run out,
+/// all at once within the bound on requests, and acknowledge those it has.
+/// The others stay in `grouped`, to be uploaded.
+///
+/// Apart from the uploads because a node back from an outage may have tens
+/// of thousands of them: a `HEAD` holds no buffer and needs none of the
+/// chunk's bytes, which an upload reads and verifies before it probes, and
+/// it says nothing about the bandwidth that the uploads' own target follows.
+/// That target would let the first proofs run out before the last chunk is
+/// asked for.
+///
+/// Each answer is judged as `ChunkStore::chunk_durable` does it, by a read
+/// of the condemned pointer sent after it, but one read serves all answers
+/// so far. It is due at the latest when a quarter of a proof's life is gone:
+/// the rest is for their rows to ship.
+async fn check_in_s3(
+    cache: &DiskCache,
+    meta: &Meta,
+    store: &ChunkStore,
+    upload: &UploadRuntime,
+    grouped: &mut std::collections::HashMap<
+        replicix_chunkfmt::ChunkHash,
+        Vec<constellation_fs_core::Ino>,
+    >,
+) -> Result<()> {
+    use futures::StreamExt;
+    let Some(gate) = meta.ship_gate() else {
+        return Ok(());
+    };
+    let mut due = gate.checks();
+    due.retain(|hash| grouped.contains_key(hash));
+    if due.is_empty() {
+        return Ok(());
+    }
+    let (mut round, _) = store.condemned_now().await?;
+    let Some(life) = crate::s3_proof::life_ms(store) else {
+        return Ok(());
+    };
+    let judge_after = std::time::Duration::from_millis(life / 4);
+    // Within the maximum together with what the uploads may have in flight.
+    // A number the user has pinned is for all requests: share its permits.
+    let pinned = upload.controller.is_none();
+    let width = || {
+        let target = upload.gate.target();
+        if pinned {
+            target
+        } else {
+            upload.max_concurrency().saturating_sub(target).max(1)
+        }
+    };
+    let (total, mut found) = (due.len(), 0);
+    let started = std::time::Instant::now();
+    let mut asks = futures::stream::FuturesUnordered::new();
+    loop {
+        // Answers until it is time to judge them.
+        let since = std::time::Instant::now();
+        let mut there = Vec::new();
+        while since.elapsed() < judge_after {
+            while asks.len() < width() {
+                let Some(hash) = due.pop() else {
+                    break;
+                };
+                let under = round;
+                asks.push(async move {
+                    let _permit = if pinned {
+                        Some(upload.permit().await)
+                    } else {
+                        None
+                    };
+                    let asked = crate::s3_proof::asked_now();
+                    (hash, asked, under, store.has_chunk(&hash).await)
+                });
+            }
+            let Some((hash, asked, under, answer)) = asks.next().await else {
+                break;
+            };
+            match answer {
+                Ok(true) => there.push((hash, asked, under)),
+                Ok(false) => gate.checked(&hash),
+                Err(error) => {
+                    // (The rest is left to the uploads, with their retries.)
+                    tracing::debug!(%error, %hash, "a chunk could not be checked in S3");
+                    due.clear();
+                }
+            }
+        }
+        if there.is_empty() && asks.is_empty() && due.is_empty() {
+            break;
+        }
+        let (now, listed) = store.condemned_now().await?;
+        let seen = store.pointer_seen();
+        for (hash, asked, under) in there {
+            if listed.contains(&hash.to_hex()) {
+                gate.checked(&hash);
+            } else if now != under {
+                // A round between the two may have deleted it: once more.
+                due.push(hash);
+            } else {
+                let inos = grouped.remove(&hash).unwrap_or_default();
+                settle_proven(cache, meta, upload, hash, inos, asked, seen.clone()).await?;
+                found += 1;
+            }
+        }
+        round = now;
+        // Ship what waited for these now, not when the pass ends.
+        gate.held_back(&[]);
+    }
+    tracing::info!(
+        chunks = total,
+        found,
+        ms = started.elapsed().as_millis() as u64,
+        "checked in S3 the chunks whose proof had run out"
+    );
+    Ok(())
+}
+
+/// `hash` is in S3 by a request sent at `asked`: note the proof and
+/// acknowledge its rows. `seen`: the condemned pointer read before that.
+async fn settle_proven(
+    cache: &DiskCache,
+    meta: &Meta,
+    upload: &UploadRuntime,
+    hash: replicix_chunkfmt::ChunkHash,
+    inos: Vec<constellation_fs_core::Ino>,
+    asked: constellation_types::clock::HonourMs,
+    seen: Option<PointerSeen>,
+) -> Result<()> {
+    cache.prove_in_s3(&hash, asked);
+    if let Some(gate) = meta.ship_gate() {
+        gate.proven(&hash, asked);
+    }
+    crate::store_io::store_call(|| {
+        inos.into_iter()
+            .try_for_each(|ino| meta.ack_upload(&hash, ino))
+    })
+    .await?;
+    upload.note_up(&hash, seen);
+    upload.forget_remote_poll(&hash);
+    crate::chunk_claims::demote_if_settled(cache, meta, &hash)?;
+    Ok(())
+}
 
 /// One pass of [`upload_dirty_chunks_report`]: `depth` counts the passes
 /// a row another drain had claimed sent this one back for. `background`:
@@ -1069,6 +1313,10 @@ async fn upload_dirty_chunks_pass(
         .passes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if only_ino.is_none() {
+        crate::store_io::store_call(|| meta.settle_ship_holds()).await?;
+        if let Some(gate) = meta.ship_gate() {
+            crate::ship_gate::look_at_rounds(&*gate, store).await;
+        }
         expand_adopted_spills(cache, meta, store).await?;
     }
     let mut grouped: std::collections::HashMap<
@@ -1092,6 +1340,10 @@ async fn upload_dirty_chunks_pass(
             }
         }
         grouped.entry(hash).or_default().push(ino);
+    }
+    // (On a metered network a background pass sends nothing.)
+    if !(background && upload.hold.is_held()) {
+        check_in_s3(cache, meta, store, upload, &mut grouped).await?;
     }
     // A hash is claimed only inside its upload future, once it holds a
     // permit: a hash another drain is uploading right now is its, and this
@@ -1203,6 +1455,22 @@ async fn upload_dirty_chunks_pass(
                     }
                     awaiting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(None);
+                }
+                // The pass listed its rows a while ago. A forwarded chunk
+                // that was reported since is settled, and not one to ask S3
+                // about.
+                // (Rows that cannot be read say neither: it is awaited.)
+                let waiting = meta.held_read(
+                    || FaultRow::PendingUploads,
+                    meta.pending_inos_for_hash(&hash),
+                );
+                match waiting {
+                    Ok(rows) if rows.is_empty() => return Ok(None),
+                    Ok(_) => {}
+                    Err(_) => {
+                        awaiting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(None);
+                    }
                 }
                 // Not in the cache is not the same as lost: the content
                 // may already be durable in the bucket. The common way
@@ -1316,6 +1584,9 @@ async fn upload_dirty_chunks_pass(
                 // Put, or found in S3 by a probe the condemned pointer
                 // judged: either way S3 has it.
                 cache.prove_in_s3(&hash, asked);
+                if let Some(gate) = meta.ship_gate() {
+                    gate.proven(&hash, asked);
+                }
                 proved = true;
                 if mode == constellation_store_s3::ChunkPutMode::Probe {
                     upload.probe.lock().unwrap().record(existed);
@@ -2668,6 +2939,37 @@ pub(crate) mod pending_upload_tests {
             left.iter().all(|(h, _)| *h != ours),
             "one row stops the pass"
         );
+    }
+
+    /// Whether a row still waits for a chunk missing here cannot be read: it is
+    /// neither settled nor lost, and the others go up.
+    #[test]
+    fn a_chunk_is_not_settled_because_its_rows_cannot_be_read() {
+        let f = fixture();
+        let hash = queue(&f, "missing", b"not in the cache, not in S3");
+        f.cache.remove(&hash).unwrap();
+        let ours = queue(&f, "ours", b"in this node's cache");
+        let heads = f.failing.heads.load(Ordering::SeqCst);
+        constellation_meta::fail_reads_on_this_thread_for_tests("pending_inos_for_hash", 0, 1);
+        let drained = rt().block_on(upload_dirty_chunks_report(
+            &f.cache,
+            &f.meta,
+            &f.store,
+            CompressionSetting::RAW,
+            &UploadRuntime::for_test(true),
+            None,
+            None,
+        ));
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("pending_inos_for_hash"),
+            0
+        );
+        assert_eq!(drained.unwrap().awaiting, 1);
+        assert_eq!(f.failing.heads.load(Ordering::SeqCst), heads);
+        assert!(f.meta.unrecoverable_chunks().unwrap().is_empty());
+        let left = f.meta.pending_uploads().unwrap();
+        assert_eq!(left.iter().map(|(h, _)| *h).collect::<Vec<_>>(), [hash]);
+        assert_ne!(hash, ours);
     }
 
     /// The sequencer's side of a non-owner's `back` close: a chunk the

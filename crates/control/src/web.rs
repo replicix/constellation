@@ -568,6 +568,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.held.transactions
     );
     gauge!(
+        "constellation_held_unconfirmed_files",
+        "Files whose rows wait until S3 confirms the chunks they name.",
+        status.held.unconfirmed.len()
+    );
+    gauge!(
         "constellation_held_awaiting_retry",
         "Rows of other nodes `repair drop-held` rolled back that wait for their requester's retry.",
         status.held.awaiting.len()

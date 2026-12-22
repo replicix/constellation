@@ -459,6 +459,7 @@ fn without_a_pointer_an_existing_chunk_stays_pending() {
     let e = writer();
     let data = chunk(b'L');
     let hash = orphan(&e, &data);
+    time_passes(&e, 8 * DAY);
     let pointer = constellation_store_s3::layout::gc_condemned();
     e.rt.block_on(e.store.inner().delete(&pointer)).unwrap();
     let ino = e.meta.create(ROOT_INO, "again", 0o644, 0, 0).unwrap().ino;

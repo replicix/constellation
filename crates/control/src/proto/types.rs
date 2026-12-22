@@ -2575,6 +2575,24 @@ pub struct HeldStatus {
     /// lists each (`acked_lost`) and the node warns once per request id.
     #[serde(default)]
     pub acked_lost_total: u64,
+    /// Files whose rows wait because S3 has not lately confirmed the chunks
+    /// they name (an outage or a suspend since the upload, or rows of
+    /// another node): the next upload pass asks again, and uploads what is
+    /// gone. A file that stays here is one S3 cannot be asked about, or one
+    /// of `inodes`: a chunk that neither S3 nor the cache has.
+    #[serde(default)]
+    pub unconfirmed: Vec<UnconfirmedFileStatus>,
+}
+
+/// A file whose rows wait until S3 confirms their chunks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UnconfirmedFileStatus {
+    pub ino: u64,
+    pub path: Option<String>,
+    /// Chunks asked about again since a row of the file last left.
+    pub chunks: u64,
+    /// Seconds since the first of them.
+    pub age_s: u64,
 }
 
 /// One dropped row of another node, waiting for its requester's retry.

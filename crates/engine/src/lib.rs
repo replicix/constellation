@@ -72,6 +72,7 @@ pub mod registry;
 pub mod reintegrate;
 mod s3_proof;
 pub mod scan;
+mod ship_gate;
 pub mod shipper;
 mod singleton;
 pub mod snapacct;

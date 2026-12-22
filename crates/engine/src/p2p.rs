@@ -605,6 +605,7 @@ impl constellation_net::PeerService for P2pBridge {
         acked_through: u64,
         deps: Vec<u8>,
         pending: Vec<[u8; 32]>,
+        proven_under: Option<(u64, i64)>,
         applied: u64,
         lock_tag: Vec<(u64, u64, i64, i64, u64, i64)>,
         settle: bool,
@@ -651,6 +652,7 @@ impl constellation_net::PeerService for P2pBridge {
                     acked_through,
                     deps,
                     pending,
+                    proven_under,
                     applied,
                     tag: constellation_meta::locks::LockTag::from_wire(&lock_tag, Some(recv)),
                     settle,
@@ -752,6 +754,7 @@ impl constellation_net::PeerService for P2pBridge {
         leaving_barriers: Vec<u8>,
         released: Vec<u8>,
         stamp: Option<constellation_net::WireStamp>,
+        proven_under: Option<(u64, i64)>,
     ) {
         if crate::fault::p2p_denied(from) {
             return;
@@ -789,6 +792,7 @@ impl constellation_net::PeerService for P2pBridge {
             leaving_barriers,
             released,
             stamp: stamp.map(crate::echo_wire::stamp_from_wire),
+            proven_under,
         });
     }
 

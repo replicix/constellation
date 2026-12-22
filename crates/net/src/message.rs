@@ -364,6 +364,11 @@ pub enum Payload {
         /// requester, before it executes the op, so nothing naming them
         /// leaves it before they are in S3 (`meta::store::remote`).
         pending: Vec<[u8; 32]>,
+        /// The GC round (epoch, publication time) under which the requester
+        /// found the other chunks in S3 that the op adds: good for the
+        /// recipient if it sees the same round as the last one and the
+        /// round did not condemn them.
+        proven_under: Option<(u64, i64)>,
         /// The log sequence the requester had applied when it sent this
         /// (chunk close-stall-followup): a reply whose base it covers is
         /// installed there at once, so the holder skips working out what
@@ -497,6 +502,8 @@ pub enum Payload {
         released: Vec<u8>,
         /// ADR-88: `PeerMsg::DelegateStream::stamp`.
         stamp: Option<WireStamp>,
+        /// As [`Payload::MutateRequest`]'s, for the chunks `txs` add.
+        proven_under: Option<(u64, i64)>,
     },
     /// Plan 30 §M11, one way: the root holds `gen`'s stream through
     /// `through` (cumulative), or `refused` the batch `req_id`.
@@ -2084,6 +2091,7 @@ mod tests {
                 acked_through: 8,
                 deps: Vec::new(),
                 pending: Vec::new(),
+                proven_under: Some((3, 1)),
                 applied: 4,
                 lock_tag: Vec::new(),
                 settle,

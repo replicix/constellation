@@ -11,7 +11,7 @@
 use super::*;
 use crate::authority_driver::Standalone;
 use crate::gc::GcConfig;
-use constellation_meta::{execute_mutate, LogRecord, MutateOp, Position, Rid};
+use constellation_meta::store::ship_gate::ShipGate;
 use object_store::path::Path as ObjPath;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -23,7 +23,7 @@ pub(super) const DAY: Duration = Duration::from_secs(86_400);
 
 /// The bucket as a node reads it whose clock is `ahead` of the writers'.
 #[derive(Debug)]
-struct Later {
+pub(super) struct Later {
     inner: Arc<dyn ObjectStore>,
     ahead: Duration,
 }
@@ -119,8 +119,8 @@ pub(super) fn gc_config() -> GcConfig {
 /// Another node of the file system: its replica, and what it knows of the
 /// bucket from the log alone.
 pub(super) struct Peer {
-    id: u64,
-    meta: Arc<Meta>,
+    pub(super) id: u64,
+    pub(super) meta: Arc<Meta>,
 }
 
 impl Peer {
@@ -130,7 +130,7 @@ impl Peer {
         Peer { id, meta }
     }
 
-    fn driver(&self, e: &Env) -> Standalone {
+    pub(super) fn driver(&self, e: &Env) -> Standalone {
         Standalone::new(
             self.meta.clone(),
             e.store.inner().clone(),
@@ -183,18 +183,52 @@ impl Peer {
 pub(super) fn writer() -> Env {
     let e = env();
     e.meta.set_node_prefix(1).unwrap();
+    look(&e);
     e
 }
 
-/// The writer as its daemon runs a round: the upload pass, then the ship.
-pub(super) fn ship(e: &Env) {
-    e.upload_round();
+/// A GC round that condemns `listed` and has not deleted anything yet.
+pub(super) fn publish(e: &Env, listed: &[ChunkHash]) {
+    let listed = listed.iter().map(|hash| hash.to_hex()).collect();
+    e.rt.block_on(constellation_store_s3::publish_condemned(
+        e.store.inner(),
+        listed,
+        9,
+        60_000,
+    ))
+    .unwrap();
+}
+
+/// The look at the condemned pointer that the first upload pass after a
+/// mount takes, and any later one that is wanted.
+pub(super) fn look(e: &Env) {
+    e.gate.want_round();
     e.rt.block_on(async {
+        e.store.learn_gc_grace().await.unwrap();
+        crate::ship_gate::look_at_rounds(&*e.gate, &e.store).await;
+    });
+}
+
+/// The writer as its daemon runs rounds: the upload pass, then the ship,
+/// again for as long as the ship gate asks for another.
+pub(super) fn ship(e: &Env) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut driver = e.rt.block_on(async {
         let mut driver =
             Standalone::new(e.meta.clone(), e.store.inner().clone(), 1, LeaseMode::Cas);
         assert!(driver.acquire().await.unwrap());
-        driver.sync().await.unwrap();
+        driver
     });
+    for _ in 0..5 {
+        e.nudges.store(0, Relaxed);
+        e.upload_round();
+        // (A barrier fails while a row of its waits.)
+        let synced = e.rt.block_on(driver.sync());
+        if e.nudges.load(Relaxed) == 0 {
+            return synced.unwrap();
+        }
+    }
+    panic!("the ship gate asks for rounds without end");
 }
 
 pub(super) fn unlink(e: &Env, name: &str, ino: Ino) {
@@ -206,7 +240,6 @@ pub(super) fn unlink(e: &Env, name: &str, ino: Ino) {
 /// in the log. Inside the horizon a round elsewhere keeps the chunks
 /// (control); past it they are deleted, and the returning node ships.
 #[test]
-#[ignore = "open: GC deletes a chunk an unshipped or later row names"]
 fn a_node_away_longer_than_the_horizon_ships_no_dangling_manifest() {
     let e = writer();
     let gc_node = Peer::new(2);
@@ -218,6 +251,7 @@ fn a_node_away_longer_than_the_horizon_ships_no_dangling_manifest() {
     assert!(e.in_s3(&hash));
 
     gc_node.gc(&e, 8 * DAY);
+    time_passes(&e, 8 * DAY);
     ship(&e);
     gc_node.assert_the_log_names_only_chunks_in_s3(&e, 1);
 }
@@ -226,7 +260,6 @@ fn a_node_away_longer_than_the_horizon_ships_no_dangling_manifest() {
 /// row that reuses an old chunk is exposed from the first round on,
 /// however short its writer was away.
 #[test]
-#[ignore = "open: GC deletes a chunk an unshipped or later row names"]
 fn a_row_that_reuses_an_old_chunk_does_not_dangle_after_a_short_absence() {
     let e = writer();
     let gc_node = Peer::new(2);
@@ -241,6 +274,7 @@ fn a_row_that_reuses_an_old_chunk_does_not_dangle_after_a_short_absence() {
     assert!(e.in_s3(&ChunkHash::of(&bytes)));
 
     gc_node.gc(&e, 8 * DAY);
+    time_passes(&e, 8 * DAY);
     ship(&e);
     gc_node.assert_the_log_names_only_chunks_in_s3(&e, 1);
 }
@@ -248,6 +282,7 @@ fn a_row_that_reuses_an_old_chunk_does_not_dangle_after_a_short_absence() {
 /// How a test makes a proof older than any it may use.
 pub(super) fn time_passes(e: &Env, by: Duration) {
     e.cache.age_s3_proofs(by.as_millis() as i64);
+    e.gate.age(by.as_millis() as i64);
     e.store.age_pointer_look(by.as_millis() as i64);
 }
 
@@ -272,7 +307,7 @@ fn a_cached_chunk_gc_has_deleted_is_uploaded_again() {
 }
 
 /// One node's turn as the sequencer: ship, then release the lease.
-fn ship_and_release(e: &Env, id: u64, meta: &Arc<Meta>) {
+pub(super) fn ship_and_release(e: &Env, id: u64, meta: &Arc<Meta>) {
     e.rt.block_on(async {
         let mut driver = Standalone::new(meta.clone(), e.store.inner().clone(), id, LeaseMode::Cas);
         assert!(driver.acquire().await.unwrap(), "node {id} got no lease");
@@ -393,6 +428,11 @@ pub(super) struct Watched {
     inner: InMemory,
     requests: std::sync::Mutex<Vec<&'static str>>,
     gate: std::sync::Mutex<Option<Gate>>,
+    /// How long each PUT and GET or HEAD takes.
+    pub(super) latency: std::sync::Mutex<Duration>,
+    /// Requests on their way now, and at most since the test last cleared it.
+    travelling: std::sync::atomic::AtomicUsize,
+    pub(super) peak: std::sync::atomic::AtomicUsize,
     /// When the last PUT of a chunk arrived; it is answered a little later.
     last_chunk_put: std::sync::Mutex<Option<constellation_types::clock::HonourMs>>,
 }
@@ -424,6 +464,24 @@ impl Watched {
         tokio::sync::oneshot::Sender<()>,
         std::thread::JoinHandle<Vec<String>>,
     ) {
+        let store: Arc<dyn ObjectStore> = Arc::new(Later {
+            inner: e.store.inner().clone(),
+            ahead: 8 * DAY,
+        });
+        let meta = gc_node.meta.clone();
+        self.stopped(at, move |rt| {
+            rt.block_on(crate::gc::round_for_test(store, meta, &gc_config()))
+                .unwrap()
+                .deleted
+        })
+    }
+
+    /// `run` on a thread of its own, up to its first request `at`.
+    pub(super) fn stopped<T: Send + 'static>(
+        &self,
+        at: &'static str,
+        run: impl FnOnce(&tokio::runtime::Runtime) -> T + Send + 'static,
+    ) -> (tokio::sync::oneshot::Sender<()>, std::thread::JoinHandle<T>) {
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (go, go_rx) = tokio::sync::oneshot::channel();
         *self.gate.lock().unwrap() = Some(Gate {
@@ -431,24 +489,28 @@ impl Watched {
             reached: reached_tx,
             go: go_rx,
         });
-        let store: Arc<dyn ObjectStore> = Arc::new(Later {
-            inner: e.store.inner().clone(),
-            ahead: 8 * DAY,
-        });
-        let meta = gc_node.meta.clone();
-        let round = std::thread::spawn(move || {
+        let running = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(crate::gc::round_for_test(store, meta, &gc_config()))
-                .unwrap()
-                .deleted
+            run(&rt)
         });
         reached
             .recv_timeout(Duration::from_secs(60))
-            .expect("the round reaches its request");
-        (go, round)
+            .expect("the request is reached");
+        (go, running)
+    }
+
+    async fn travel(&self) {
+        let latency = *self.latency.lock().unwrap();
+        if !latency.is_zero() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.travelling.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(now, SeqCst);
+            tokio::time::sleep(latency).await;
+            self.travelling.fetch_sub(1, SeqCst);
+        }
     }
 
     fn note(&self, path: &ObjPath, request: &'static str) {
@@ -473,7 +535,7 @@ impl std::fmt::Display for Watched {
 
 /// [`Watched`] behind its `Arc`, which a delete's stream outlives.
 #[derive(Debug, Clone)]
-struct Bucket(Arc<Watched>);
+pub(super) struct Bucket(Arc<Watched>);
 
 impl std::fmt::Display for Bucket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -490,6 +552,7 @@ impl ObjectStore for Bucket {
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.0.note(location, "PUT");
+        self.0.travel().await;
         if location.as_ref().ends_with("condemned.json") {
             self.0.pass_gate("PUBLISH").await;
         }
@@ -519,6 +582,10 @@ impl ObjectStore for Bucket {
             (false, false) => "GET pointer",
         };
         self.0.note(location, request);
+        self.0.travel().await;
+        if request == "HEAD" {
+            self.0.pass_gate(request).await;
+        }
         self.0.inner.get_opts(location, options).await
     }
 
@@ -571,6 +638,7 @@ pub(super) fn watched_writer() -> (Env, Arc<Watched>) {
     let bucket = Arc::new(Watched::default());
     let e = env_over(Arc::new(Bucket(bucket.clone())), CHUNK, 1 << 30);
     e.meta.set_node_prefix(1).unwrap();
+    look(&e);
     (e, bucket)
 }
 
@@ -679,97 +747,10 @@ fn a_rewrite_asks_s3_only_once_the_proof_has_expired() {
         e.cache.remove(&ChunkHash::of(part)).unwrap();
     }
     assert_eq!(read_whole(&e, first), bytes);
+    e.gate.age(8 * DAY.as_millis() as i64);
     bucket.take();
     uploaded_file(&e, "copy", 4);
     let (puts, heads, reads) = bucket.take();
     assert_eq!((puts, heads), (0, 4), "a HEAD each");
     assert!((1..=4).contains(&reads), "and at most a pointer read each");
-}
-
-/// The absent node's rows reach the log through another node: the root
-/// appends a returning delegate's stream (a sticky holder's), or the new
-/// holder executes the op a deposed node replays or copies. (The calls the
-/// root's core makes, without the core or the wire.)
-fn returns_through_another_node(streamed: bool, away: Duration) {
-    let e = writer();
-    let gc_node = Peer::new(2);
-    let root = Peer::new(3);
-    let (ino, bytes) = uploaded_file(&e, "answered", 1);
-    gc_node.gc(&e, away);
-
-    if streamed {
-        let records: Vec<LogRecord> = e
-            .meta
-            .take_journal_grouped(10_000)
-            .unwrap()
-            .into_iter()
-            .flat_map(|(_, batch)| batch)
-            .map(|(_, record)| record)
-            .collect();
-        assert!(records
-            .iter()
-            .any(|r| matches!(r, LogRecord::WriteManifest { .. })));
-        assert!(root
-            .meta
-            .apply_delegate_tx(&records, None, 7, 1, Position::ZERO)
-            .unwrap());
-    } else {
-        let rid = |seq| {
-            Some(Rid {
-                node: 1,
-                incarnation: 1,
-                seq,
-            })
-        };
-        let create = MutateOp::Create {
-            parent: ROOT_INO,
-            name: "answered".into(),
-            ino,
-            mode: 0o644,
-            uid: 0,
-            gid: 0,
-        };
-        let set = MutateOp::SetManifest {
-            ino,
-            base_manifest: None,
-            manifest: e.meta.manifest(ino).unwrap().unwrap(),
-            size: bytes.len() as u64,
-            mtime_ns: None,
-            ctime_ns: None,
-        };
-        execute_mutate(&root.meta, &create, rid(1)).unwrap();
-        execute_mutate(&root.meta, &set, rid(2)).unwrap();
-    }
-    e.rt.block_on(async {
-        let mut driver = root.driver(&e);
-        assert!(driver.acquire().await.unwrap());
-        driver.sync().await.unwrap();
-    });
-    gc_node.assert_the_log_names_only_chunks_in_s3(&e, 1);
-}
-
-#[test]
-#[ignore = "open: GC deletes a chunk an unshipped or later row names"]
-fn a_returning_delegates_stream_brings_no_dangling_manifest() {
-    returns_through_another_node(true, 8 * DAY);
-}
-
-#[test]
-#[ignore = "open: GC deletes a chunk an unshipped or later row names"]
-fn a_replayed_op_brings_no_dangling_manifest() {
-    returns_through_another_node(false, 8 * DAY);
-}
-
-/// Control: the same three ways into the log, with a round inside the
-/// horizon, leave every named chunk in S3.
-#[test]
-fn a_round_inside_the_horizon_leaves_every_way_back_whole() {
-    let e = writer();
-    let gc_node = Peer::new(2);
-    uploaded_file(&e, "answered", 1);
-    assert!(gc_node.gc(&e, 6 * DAY).is_empty());
-    ship(&e);
-    gc_node.assert_the_log_names_only_chunks_in_s3(&e, 1);
-    returns_through_another_node(true, 6 * DAY);
-    returns_through_another_node(false, 6 * DAY);
 }

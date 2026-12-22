@@ -1421,7 +1421,7 @@ async fn snapshot_roots_kept(
     snaps: &SnapFindings,
 ) -> Result<HashSet<ChunkHash>> {
     match mode {
-        SnapWalkMode::Full => snapshot_roots_full(chunks, store, snaps).await,
+        SnapWalkMode::Full => snapshot_roots_full(chunks, store, meta, snaps).await,
         SnapWalkMode::Diff => snapshot_roots_by_chain(chunks, store, meta, snaps).await,
     }
 }
@@ -1507,13 +1507,28 @@ async fn snapshot_roots_by_chain(
 async fn snapshot_roots_full(
     chunks: &constellation_store_s3::ChunkStore,
     store: Arc<dyn ObjectStore>,
+    meta: &Meta,
     snaps: &SnapFindings,
 ) -> Result<HashSet<ChunkHash>> {
     use crate::snapshot::{snapshot_chunk_refs, SnapshotRoot, TreeAccess};
     let mut records = snaps.roots_of(SnapshotStore::new(store.clone()).list_all_objects().await?);
     records.extend(snaps.kept.iter().cloned());
+    // The rows too: a delete removes the object before its `SnapDelete` is
+    // in the log, and a clone relies on the row (`meta::store::ship_gate`).
+    let mut snapshots = Vec::new();
+    for record in &records {
+        snapshots.push(SnapshotRoot::of_record(record)?);
+    }
+    for row in meta.snapshots(None)? {
+        match SnapshotRoot::parse(&row.root_hash) {
+            Ok(root) => snapshots.push(root),
+            Err(error) => {
+                tracing::warn!(id = %row.id, %error, "GC: a snapshot row with an unreadable root")
+            }
+        }
+    }
     let mut roots = HashSet::new();
-    if records.is_empty() {
+    if snapshots.is_empty() {
         return Ok(roots);
     }
     // Snapshots live in the metadata tree (plan 28): build one reader
@@ -1524,8 +1539,7 @@ async fn snapshot_roots_full(
     reader.cache.refresh_catalog().await?;
     let tree = TreeAccess::from_reader(reader);
     let mut walked = HashSet::new();
-    for record in records {
-        let root = SnapshotRoot::of_record(&record)?;
+    for root in snapshots {
         if walked.insert(root.encode()) {
             roots.extend(snapshot_chunk_refs(chunks, &tree, &root).await?);
         }

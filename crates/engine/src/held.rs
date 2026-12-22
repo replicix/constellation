@@ -49,7 +49,22 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
             })
         })
         .collect();
+    let unconfirmed = meta
+        .ship_gate()
+        .map(|gate| gate.waiting())
+        .unwrap_or_default()
+        .into_iter()
+        .map(
+            |w| constellation_control::proto::types::UnconfirmedFileStatus {
+                ino: w.ino,
+                path: meta.path_of(w.ino).ok(),
+                chunks: w.chunks,
+                age_s: w.since.elapsed().as_secs(),
+            },
+        )
+        .collect();
     constellation_control::proto::types::HeldStatus {
+        unconfirmed,
         transactions: summary.transactions,
         records: summary.records,
         oldest_seq: summary.oldest_seq,

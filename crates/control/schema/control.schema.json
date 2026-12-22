@@ -4516,6 +4516,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unconfirmed": {
+          "default": [],
+          "description": "Files whose rows wait because S3 has not lately confirmed the chunks\nthey name (an outage or a suspend since the upload, or rows of\nanother node): the next upload pass asks again, and uploads what is\ngone. A file that stays here is one S3 cannot be asked about, or one\nof `inodes`: a chunk that neither S3 nor the cache has.",
+          "items": {
+            "$ref": "#/$defs/UnconfirmedFileStatus"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -11143,6 +11151,40 @@
         "from",
         "cursor",
         "end"
+      ],
+      "type": "object"
+    },
+    "UnconfirmedFileStatus": {
+      "description": "A file whose rows wait until S3 confirms their chunks.",
+      "properties": {
+        "age_s": {
+          "description": "Seconds since the first of them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "description": "Chunks asked about again since a row of the file last left.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ino": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ino",
+        "chunks",
+        "age_s"
       ],
       "type": "object"
     },

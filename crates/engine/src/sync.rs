@@ -350,6 +350,8 @@ pub enum SyncRequest {
         /// Chunks the op's manifest names that are still uploading on the
         /// requester (`meta::store::remote`): enrolled before it executes.
         pending: Vec<ChunkHash>,
+        /// `Payload::MutateRequest::proven_under`.
+        proven_under: Option<(u64, i64)>,
         /// The log sequence the requester had applied when it sent the
         /// op (`PeerMsg::MutateRequest::applied`).
         applied: u64,
@@ -432,6 +434,8 @@ pub enum SyncRequest {
         released: Option<constellation_meta::locks::ReleaseNote>,
         /// ADR-88: `PeerMsg::DelegateStream::stamp`.
         stamp: Option<constellation_authority::Stamp>,
+        /// `Payload::DelegateStream::proven_under`.
+        proven_under: Option<(u64, i64)>,
     },
     /// Plan 30 §M11, one way: the root's acknowledgement of this
     /// delegate's stream.

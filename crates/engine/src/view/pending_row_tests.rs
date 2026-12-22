@@ -10,6 +10,7 @@ use tempfile::TempDir;
 
 mod claim_tests;
 mod gc_tests;
+mod ship_gate_tests;
 
 const CHUNK: u32 = 1024 * 1024;
 
@@ -19,6 +20,9 @@ struct Env {
     cache: Arc<DiskCache>,
     store: Arc<ChunkStore>,
     rt: tokio::runtime::Runtime,
+    gate: Arc<crate::ship_gate::Gate>,
+    /// Rounds the gate asked for.
+    nudges: Arc<std::sync::atomic::AtomicU64>,
     _dir: TempDir,
 }
 
@@ -51,6 +55,17 @@ fn env_of(store: ChunkStore, chunk: u32, staging_budget: u64, cache_bytes: u64) 
             .with_memory_cache(64 << 20),
     );
     let store = Arc::new(store);
+    let nudges = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = nudges.clone();
+    let gate = crate::ship_gate::install(
+        &meta,
+        cache.clone(),
+        store.clone(),
+        None,
+        Box::new(move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
+    );
     let snapshots = Arc::new(crate::snapshot::SnapshotManager::new(
         meta.clone(),
         store.clone(),
@@ -104,6 +119,8 @@ fn env_of(store: ChunkStore, chunk: u32, staging_budget: u64, cache_bytes: u64) 
         cache,
         store,
         rt,
+        gate,
+        nudges,
         _dir: dir,
     }
 }

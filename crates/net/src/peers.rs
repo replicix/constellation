@@ -1629,6 +1629,7 @@ pub async fn run_gossip<S: PeerService>(
                 acked_through,
                 deps,
                 pending,
+                proven_under,
                 applied,
                 lock_tag,
                 settle,
@@ -1662,6 +1663,7 @@ pub async fn run_gossip<S: PeerService>(
                     );
                     let (routed_gen, touched_gen, inbox_ever, echo) =
                         (*routed_gen, *touched_gen, *inbox_ever, *echo);
+                    let proven_under = *proven_under;
                     let df = df.clone();
                     let (part, op, deps, pending, lock_tag) = (
                         part.clone(),
@@ -1682,6 +1684,7 @@ pub async fn run_gossip<S: PeerService>(
                                 acked_through,
                                 deps,
                                 pending,
+                                proven_under,
                                 applied,
                                 lock_tag,
                                 settle,
@@ -2155,6 +2158,7 @@ async fn handle_stream<S: PeerService>(
                 acked_through,
                 deps,
                 pending,
+                proven_under,
                 applied,
                 lock_tag,
                 settle,
@@ -2181,6 +2185,7 @@ async fn handle_stream<S: PeerService>(
                                 acked_through,
                                 deps,
                                 pending,
+                                proven_under,
                                 applied,
                                 lock_tag,
                                 settle,
@@ -2238,6 +2243,7 @@ async fn handle_stream<S: PeerService>(
                 leaving_barriers,
                 released,
                 stamp,
+                proven_under,
             } => {
                 service.delegate_stream(
                     from,
@@ -2249,6 +2255,7 @@ async fn handle_stream<S: PeerService>(
                     leaving_barriers,
                     released,
                     stamp,
+                    proven_under,
                 );
                 Some(Payload::Ok { req_id })
             }
@@ -4571,6 +4578,7 @@ mod tests {
                 acked_through: 8,
                 deps: Vec::new(),
                 pending: Vec::new(),
+                proven_under: None,
                 applied: 4,
                 lock_tag: Vec::new(),
                 settle: false,

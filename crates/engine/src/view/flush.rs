@@ -763,8 +763,7 @@ impl View {
                 .map_err(|error| error.code())?;
             if !known_durable {
                 let _enrol = Enrol::begin(&self.cache, &self.meta, &hash);
-                self.cache
-                    .insert(&hash, &data, ChunkState::Dirty)
+                crate::ship_gate::insert_dirty(&self.cache, &self.meta, &hash, &data)
                     .map_err(|_| Code::NoSpace)?;
                 self.meta
                     .add_pending_upload(&hash, ino)
@@ -925,8 +924,7 @@ impl View {
         }
         let enrol = Enrol::begin(&self.cache, &self.meta, hash);
         ws.enrolling.lock().unwrap().push(enrol);
-        self.cache
-            .insert(hash, data, ChunkState::Dirty)
+        crate::ship_gate::insert_dirty(&self.cache, &self.meta, hash, data)
             .map_err(|_| Code::NoSpace)?;
         Ok(true)
     }

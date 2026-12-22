@@ -55,6 +55,10 @@
 //! - *A suspend between the check and the use* ages the proof, because the
 //!   clock counts it.
 //!
+//! The rule above judges a proof when a row is **made**. The row can leave
+//! much later: `crate::ship_gate` judges it again then, and bounds the time
+//! from there to the log.
+//!
 //! "The pointer does not list the chunk" counts for something only if no
 //! round deletes a chunk that the current pointer does not list. With two
 //! collectors that is **not** so: a delete of an old round that was sent, or
@@ -62,8 +66,9 @@
 //! dropped the chunk. If it lands before a `HEAD`, the `HEAD` finds the chunk
 //! gone, and the pointer alone does not tell. If it lands after, both are
 //! wrong; that is "A delete already on its way" below. So the two rules that
-//! take a read of the pointer for a look at the chunk (the next section, and
-//! the watch of [`crate::chunk_claims`]) hold only under
+//! take a read of the pointer for a look at the chunk (the next section, also
+//! for the rows of a forward in `crate::ship_gate`, and the watch of
+//! [`crate::chunk_claims`]) hold only under
 //! [`crate::gc::unlisted_chunks_are_safe`]: today because no chunk is deleted
 //! at all (ADR-95). Otherwise they ask S3 for the chunk.
 //!
@@ -89,27 +94,18 @@
 //! - *A restored pointer* starts again at epoch 0, so the epoch alone does not
 //!   identify a publication; the publication time and the ETag count too.
 //!
+//! `s` must have half its life left ([`is_young`]), or the pointer is read
+//! again first: the row has yet to ship on this proof.
+//!
 //! In every other case (no pointer named, another one, the chunk listed, no
 //! grace known) this node asks S3 itself, and the row stays pending until S3
 //! has answered.
 //!
 //! # What is still open
 //!
-//! The rule above judges a proof when a row is **made**. These cases still
-//! lose the chunk, and were open before the rule too. The tests named are
-//! ignored, in `view/pending_row_tests/gc_tests.rs`.
+//! These cases still lose the chunk, and were open before the rule too. The
+//! test named is ignored, in `view/pending_row_tests/gc_tests.rs`.
 //!
-//! - **The row leaves late.** Nothing bounds the time from the use of the
-//!   proof to the moment the row is in the log. An outage, a suspend after
-//!   the use, or a slow or retried PUT of the segment can take longer than
-//!   the other half of the grace, and a round then deletes the chunk before
-//!   its second tail can find the row. The proof must be judged again when
-//!   the row is shipped, streamed, forwarded or replayed. Tests:
-//!   `a_row_that_reuses_an_old_chunk_does_not_dangle_after_a_short_absence`,
-//!   and for a node away longer than the GC horizon
-//!   `a_node_away_longer_than_the_horizon_ships_no_dangling_manifest`,
-//!   `a_returning_delegates_stream_brings_no_dangling_manifest` and
-//!   `a_replayed_op_brings_no_dangling_manifest`.
 //! - **A delete already on its way.** The sweep's `HEAD` and `DELETE` are
 //!   two requests. A chunk uploaded again between them is deleted, although
 //!   its uploader did what the pointer asked and holds a fresh proof. A
@@ -171,6 +167,15 @@ fn vouched(
     good.then_some(look.asked)
 }
 
+/// Whether a read of the pointer stamped `asked` may still stamp another
+/// chunk's proof: it has half its life left, for the row that needs the proof
+/// to ship. With less, the row would find its proof run out and S3 be asked
+/// for each chunk, which costs more than one more read of the pointer.
+pub(crate) fn is_young(asked: HonourMs, store: &ChunkStore) -> bool {
+    asked > store.proofs_since()
+        && life_ms(store).is_some_and(|life| good_at(asked, asked_now(), life / 2))
+}
+
 /// [`vouched`] by this node's last read of the pointer; no request.
 pub(crate) fn vouched_now(
     store: &ChunkStore,
@@ -195,7 +200,7 @@ pub(crate) fn vouched_now(
 pub(crate) async fn look_for(store: &ChunkStore, reported: &PointerSeen) -> Result<(), StoreError> {
     store
         .look_unless(|look| {
-            is_good(look.asked, store) && look.seen.id.to_parts().0 >= reported.id.to_parts().0
+            is_young(look.asked, store) && look.seen.id.to_parts().0 >= reported.id.to_parts().0
         })
         .await
 }
@@ -309,7 +314,10 @@ mod tests {
         let first = look(&node).await;
         look_for(&node, &first.seen).await.unwrap();
         assert_eq!(node.pointer_look().unwrap().asked, first.asked);
-        node.age_pointer_look(G as i64);
+        // (Still good, and too old for a row that has yet to ship.)
+        let life = life_ms(&node).unwrap() as i64;
+        node.age_pointer_look(life * 3 / 4);
+        assert!(is_good(node.pointer_look().unwrap().asked, &node));
         let aged = node.pointer_look().unwrap().asked;
         look_for(&node, &first.seen).await.unwrap();
         assert!(node.pointer_look().unwrap().asked > aged);

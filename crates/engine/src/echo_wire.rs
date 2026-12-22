@@ -101,6 +101,7 @@ mod tests {
             acked_through: u64::MAX,
             deps: Vec::new(),
             pending: Vec::new(),
+            proven_under: Some((u64::MAX, i64::MIN)),
             applied: u64::MAX,
             lock_tag: Vec::new(),
             settle: true,
