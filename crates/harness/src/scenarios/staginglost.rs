@@ -208,7 +208,11 @@ fn cell(fs: &str, root: &Path, endpoint: &str) -> Result<()> {
     is_eio("close", closed)?;
     let cache = c.control_status()?["cache"].clone();
     ensure!(
-        cache["staging_damaged_files"] == 1 && cache["staging_warning"].is_string(),
+        cache["staging_damaged_files"] == 1
+            && cache["staging_warning"].is_string()
+            && cache["staging_damaged_latest"][0]
+                .as_str()
+                .is_some_and(|name| name.starts_with("/f (inode ")),
         "status does not say so: {cache}"
     );
     eventually(

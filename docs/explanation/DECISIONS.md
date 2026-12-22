@@ -11547,13 +11547,30 @@ the writer's bytes before they go to the file.
   was not written since its chunk got its slot is zeros, without a read.
 - The file is written in whole blocks. A smaller write completes its block
   from the checked old bytes, never from unchecked ones.
-- A mismatch is `EIO`. The write session stays, so every `fsync` and close of
-  every descriptor answers `EIO`, whoever met the damage first. Writing the
-  damaged blocks again whole heals it. After the last close the session is
-  dropped, and the file is its last committed content.
+- A mismatch, or a read the disk refuses, is `EIO`. The write session stays,
+  so every `fsync` and close of every descriptor answers `EIO`, not only the
+  first: the bytes are still not published.
 - The first mismatch of a session is logged as an error and counted
-  (`cache.staging_damaged_files`), with a warning in words in `node.status`.
-- A handover waits until such a file is closed: sessions do not cross it.
+  (`cache.staging_damaged_files`); `node.status` names the latest 16 files
+  (`cache.staging_damaged_latest`) and says that the disk is suspect.
+
+**Out of `EIO`**: the state belongs to the open write session, not to the file,
+and is stored nowhere.
+
+- The program writes the lost bytes again (each damaged 4 KiB block whole, or
+  up to the end of the file): `fsync` publishes the file. Or it cuts them off
+  (`truncate`, `O_TRUNC`): the rest is published.
+- A program that does neither gets `EIO` as long as it keeps the file open.
+  At the last close the session is dropped, with a second error in the log.
+  The file is then its last committed content, readable and writable; one that
+  never had any is empty. An operator therefore stops the program that holds
+  the file, truncates it, or writes it again from a good copy. Deleting it
+  works as for any file.
+- A remount or a restart ends the session like the last close, except that
+  nothing logs the drop: the staging directory is emptied before the mount is
+  served, and the count in `node.status` starts at zero.
+- A handover to a new process is refused while such a file is open, naming the
+  inode: the new process would answer `fsync` with success.
 
 Nothing staged survives a restart (the staging directory is emptied before the
 mount is served), so no bytes without a checksum are ever trusted.

@@ -3067,6 +3067,8 @@ pub struct CacheStatus {
     /// the daemon started: their `fsync` and close answered `EIO`, and
     /// nothing damaged was uploaded.
     pub staging_damaged_files: u64,
+    /// The latest of these files, oldest first, at most 16: path and inode.
+    pub staging_damaged_latest: Vec<String>,
     /// What to do about it, when `staging_damaged_files` is not zero.
     pub staging_warning: Option<String>,
     /// The chunk memory cache: verified chunk contents kept in RAM so a

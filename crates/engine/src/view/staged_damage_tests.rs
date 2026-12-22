@@ -94,7 +94,8 @@ fn every_path_that_takes_staged_bytes_refuses_damaged_ones() {
             committed_manifest,
             "{what}: something was committed"
         );
-        assert_eq!(fs.staging_budget.damaged_files(), 1, "{what}");
+        let damaged = fs.staging_budget.damaged_files();
+        assert_eq!((damaged.count, damaged.latest), (1, vec![ino]), "{what}");
         let elsewhere = view(&s, "elsewhere", CHUNK, 1 << 30);
         assert!(
             read_all(&elsewhere, ino) == old,
@@ -253,4 +254,81 @@ fn writing_the_lost_blocks_again_publishes_the_file() {
     want[8 * BLOCK..9 * BLOCK].fill(6);
     let elsewhere = view(&s, "elsewhere", CHUNK, 1 << 30);
     assert!(read_all(&elsewhere, ino) == want);
+}
+
+/// A disk that cannot read the staged bytes back is the same loss: the
+/// session stays through a flush that fails for it, so a `syncfs` cannot
+/// take the writer's `EIO`. A disk that reads them again publishes them.
+#[test]
+fn staged_bytes_the_disk_cannot_read_are_not_dropped_by_the_first_flush() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let files = Files {
+        fs: &fs,
+        caller: Caller::new(0, 0, None),
+    };
+    let (ino, old) = committed(&s, &fs, "f");
+    let fh = files.open(ino);
+    files.write(ino, fh, 0, &[1; BLOCK]);
+    crate::staging::FAIL_READS.with(|f| f.set(true));
+    assert_eq!(files.sync_view(), Err(Code::Io));
+    assert_eq!(files.fsync(ino, fh), Err(Code::Io));
+    assert_eq!(fs.staging_budget.damaged_files().count, 1);
+    crate::staging::FAIL_READS.with(|f| f.set(false));
+    assert_eq!(files.fsync(ino, fh), Ok(()));
+    assert!(!fs.writes.is_damaged(ino));
+    assert_eq!(files.close(ino, fh), Ok(()));
+    let got = read_all(&fs, ino);
+    assert!(got[..BLOCK] == [1; BLOCK] && got[BLOCK..] == old[BLOCK..]);
+}
+
+/// A program that does not write the lost bytes again gets rid of them by
+/// cutting them off: the rest is published.
+#[test]
+fn cutting_the_lost_bytes_off_publishes_the_rest() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let (ino, old) = committed(&s, &fs, "f");
+    fs.do_write(ino, 8 * BLOCK as u64, &[1; BLOCK]).unwrap();
+    lose_staged_bytes(&s);
+    assert_eq!(fs.flush_inode(ino, false), Err(Code::Io));
+    fs.truncate(ino, 8 * BLOCK as u64).unwrap();
+    assert_eq!(fs.flush_inode(ino, false), Ok(()));
+    assert!(read_all(&fs, ino) == old[..8 * BLOCK]);
+}
+
+/// A file shorter than a block has no whole block to write: writing all it
+/// holds is enough.
+#[test]
+fn writing_all_of_a_short_file_again_publishes_it() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let (ino, _) = committed(&s, &fs, "f");
+    fs.truncate(ino, 100).unwrap();
+    assert_eq!(fs.flush_inode(ino, false), Ok(()));
+    fs.do_write(ino, 0, &[1; 100]).unwrap();
+    lose_staged_bytes(&s);
+    assert_eq!(fs.flush_inode(ino, false), Err(Code::Io));
+    assert_eq!(fs.do_write(ino, 0, &[2; 99]).map(|_| ()), Err(Code::Io));
+    fs.do_write(ino, 0, &[2; 100]).unwrap();
+    assert_eq!(fs.flush_inode(ino, false), Ok(()));
+    assert!(read_all(&fs, ino) == [2; 100]);
+}
+
+/// A file that never had committed content is empty after the last close.
+#[test]
+fn a_new_file_that_lost_its_bytes_is_empty_after_the_last_close() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let files = Files {
+        fs: &fs,
+        caller: Caller::new(0, 0, None),
+    };
+    let ino = s.meta.create(ROOT_INO, "new", 0o644, 0, 0).unwrap().ino;
+    let fh = files.open(ino);
+    files.write(ino, fh, 0, &[1; BLOCK]);
+    lose_staged_bytes(&s);
+    assert_eq!(files.close(ino, fh), Err(Code::Io));
+    assert!(!fs.writes.is_damaged(ino));
+    assert!(read_all(&fs, ino).is_empty());
 }

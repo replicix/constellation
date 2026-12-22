@@ -972,6 +972,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "staging_damaged_latest": {
+          "description": "The latest of these files, oldest first, at most 16: path and inode.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "staging_warning": {
           "description": "What to do about it, when `staging_damaged_files` is not zero.",
           "type": [
@@ -993,6 +1000,7 @@
         "staging_bytes",
         "staging_budget_bytes",
         "staging_damaged_files",
+        "staging_damaged_latest",
         "memory_budget_bytes",
         "memory_used_bytes",
         "memory_chunks",

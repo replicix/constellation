@@ -87,6 +87,15 @@ pub(crate) fn snapshot_status(row: constellation_meta::SnapshotRow) -> api::Snap
 }
 
 impl EngineControl {
+    /// `ino` for a person: its path, if it has one, and its number.
+    fn name_of(&self, ino: constellation_fs_core::Ino) -> String {
+        match self.meta.path_of(ino) {
+            // `/` is what an unlinked file's path is, too.
+            Ok(path) if path != "/" => format!("{path} (inode {ino})"),
+            _ => format!("inode {ino}"),
+        }
+    }
+
     /// `clone.create` is a namespace mutation: take the root write lease
     /// (the clone's inodes are written here, under it) and force the
     /// subtree's pending data + journal through before reading the source.
@@ -352,7 +361,8 @@ impl EngineControl {
                 self.meta.kv_get("left").ok().flatten().as_deref(),
                 Some("1")
             );
-        let staging_damaged_files = self.staging_budget.damaged_files();
+        let damaged = self.staging_budget.damaged_files();
+        let staging_damaged_latest = damaged.latest.iter().map(|ino| self.name_of(*ino));
         api::StatusReport {
             gc: self.gc_status(),
             handover: self.host.handover_status(),
@@ -381,8 +391,9 @@ impl EngineControl {
                 pinned_bytes: usage.pinned,
                 staging_bytes: self.staging_budget.used(),
                 staging_budget_bytes: self.staging_budget.budget(),
-                staging_damaged_files,
-                staging_warning: (staging_damaged_files > 0).then(|| {
+                staging_damaged_files: damaged.count,
+                staging_damaged_latest: staging_damaged_latest.collect(),
+                staging_warning: (damaged.count > 0).then(|| {
                     "The local disk lost bytes that applications had written: the disk of the \
                      state directory is probably failing. Check it (kernel log, SMART) and \
                      replace it. The files concerned answered EIO at fsync or close and keep \
