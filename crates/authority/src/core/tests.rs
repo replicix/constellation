@@ -44003,6 +44003,60 @@ mod locks {
     /// delegate served the subtree without it.
     #[test]
     fn a_handoff_ahead_of_its_subtree_row_waits_for_the_row() {
+        let (mut d, e, wire) = handoff_ahead_of_its_row();
+        let id = wire.id;
+        assert!(d.core.deleg_mine_until(7).is_some(), "serving");
+        assert!(
+            d.meta.locks().get(id).is_none(),
+            "installed on an inode that is not the generation's here"
+        );
+        assert!(
+            d.core.deleg_leaving_grants(d.clk(), 7, &d.meta).is_empty(),
+            "handed back as having left the subtree"
+        );
+        // Installed with the row (review S3: a non-stealable stream honours
+        // a grown subtree at its commit, with no renewal to carry it again).
+        subtree_row_arrives(&mut d, e);
+        assert!(d.meta.locks().get(id).is_some(), "installed with the row");
+        // A re-send is a re-send.
+        d.advance(100);
+        let now = d.clk();
+        d.core
+            .lock_install_moved(now, 7, vec![wire], &[(id, 2_900)], None, &d.meta);
+        assert_eq!(d.core.stats.lock_moved, 1);
+        assert!(d.core.deleg_leaving_grants(d.clk(), 7, &d.meta).is_empty());
+    }
+
+    /// The window runs out between the handoff and the row: the root may have
+    /// ended the stream and granted the lock to another node meanwhile, so the
+    /// waiting grant is no better than an installed one.
+    #[test]
+    fn a_handoff_that_waits_for_its_row_across_a_gap_is_not_settled() {
+        for (at, settled) in [(999, true), (1_000, false)] {
+            let (mut d, e, wire) = handoff_ahead_of_its_row();
+            delegation_left(&mut d, 1_000);
+            d.advance(at);
+            let PeerMsg::DelegRenew { req, .. } = asks_to_renew(&mut d) else {
+                unreachable!()
+            };
+            let answer = super::renewed(&d, req, 7, 20_000);
+            d.step(answer);
+            subtree_row_arrives(&mut d, e);
+            let grant = d.meta.locks().get(wire.id).expect("installed");
+            assert_eq!(grant.settled, settled, "at {at}");
+        }
+    }
+
+    /// The root grants stream 7 the subtree `e` too: its row is here.
+    fn subtree_row_arrives(d: &mut Harness, e: Ino) {
+        let row = LogRecord::delegate_one(3, 7, e, constellation_meta::SubtreeKind::Placed);
+        crate::replica::Replica::apply_segment(&d.meta, 3, 1, 0, &[], &[], &[row]).unwrap();
+        d.core.delegation_sync(d.clk(), &d.meta, &mut Vec::new());
+    }
+
+    /// Delegate 3 of stream 7, handed node 2's grant on a file in `e`, a
+    /// subtree that is still the root's here: `(delegate, e, the grant)`.
+    fn handoff_ahead_of_its_row() -> (Harness, Ino, GrantWire) {
         let (mut d, _dir, _f, req) = carry_delegate(5_000);
         // `e/e.lock`: the root's, not yet granted to the stream here.
         let e = d.meta.allocate_ino(ROOT_INO).unwrap();
@@ -44050,45 +44104,8 @@ mod locks {
             lapsed: false,
         };
         handoff_to(&mut d, req, vec![wire], vec![(id, 3_000)]);
-        assert!(d.core.deleg_mine_until(7).is_some(), "serving");
-        assert!(
-            d.meta.locks().get(id).is_none(),
-            "installed on an inode that is not the generation's here"
-        );
-        assert!(
-            d.core.deleg_leaving_grants(d.clk(), 7, &d.meta).is_empty(),
-            "handed back as having left the subtree"
-        );
         assert_eq!(d.core.stats.lock_handoff_deferred, 1);
-        // The row arrives; the next re-send installs it.
-        crate::replica::Replica::apply_segment(
-            &d.meta,
-            3,
-            1,
-            0,
-            &[],
-            &[],
-            &[LogRecord::delegate_one(
-                3,
-                7,
-                e,
-                constellation_meta::SubtreeKind::Placed,
-            )],
-        )
-        .unwrap();
-        // Installed with the row (review S3: a non-stealable stream honours
-        // a grown subtree at its commit, with no renewal to carry it again).
-        let mut out = Vec::new();
-        let now = d.clk();
-        d.core.delegation_sync(now, &d.meta, &mut out);
-        assert!(d.meta.locks().get(id).is_some(), "installed with the row");
-        // A re-send is a re-send.
-        d.advance(100);
-        let now = d.clk();
-        d.core
-            .lock_install_moved(now, 7, vec![wire], &[(id, 2_900)], None, &d.meta);
-        assert_eq!(d.core.stats.lock_moved, 1);
-        assert!(d.core.deleg_leaving_grants(d.clk(), 7, &d.meta).is_empty());
+        (d, e, wire)
     }
 
     /// Plan 46 M1.2 step 10 (sim `locks-unlinked-delegated-dcrash-pause`
