@@ -499,6 +499,7 @@ pub mod backup;
 pub mod clk;
 pub mod cto;
 pub mod delegation;
+pub mod exhaustive;
 pub mod flex;
 pub mod inbox;
 pub mod locks;

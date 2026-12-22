@@ -16,6 +16,7 @@
 //! states in 0.7s; `exactly_once_is_linearizable`: 46M states in 21.6s at
 //! 1.78GB), not measurements; the tests print the real numbers.
 
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::protocol::{Action, AuthorityModel, Protocol, State};
 use constellation_model::{NsOp, N_NAMES};
 use stateright::{Checker, Model};
@@ -28,7 +29,7 @@ fn name(n: u8) -> u8 {
 
 /// A safety-net cap for configs expected to finish exhaustively (the
 /// same numbers as `today_bugs.rs`'s `safety_net_cap`).
-const EXHAUSTIVE_CAP: (usize, usize, Duration) = (60_000_000, 100, Duration::from_secs(180));
+const EXHAUSTIVE_CAP: (usize, usize, Duration) = (60_000_000, 100, Duration::from_secs(900));
 
 /// Run `model` under `cap` and assert that no safety property is violated
 /// and that `progress` is witnessed. With `full`, also assert the
@@ -53,10 +54,12 @@ fn assert_clean(label: &str, model: AuthorityModel, cap: (usize, usize, Duration
         started.elapsed()
     );
     if full {
-        assert!(
-            checker.is_done(),
-            "expected exhaustive exploration within budget ({label})"
-        );
+        let caps = Caps {
+            states: cap.0,
+            depth: Some(cap.1),
+            timeout: cap.2,
+        };
+        assert_exhausted(label, &checker, started, caps);
     } else {
         println!("{label}: bounded, non-exhaustive exploration (capped at the numbers above)");
     }

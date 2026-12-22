@@ -2523,7 +2523,8 @@ Fail-before: `backup-two` under `strict_commit` on the parent (C0's
 baseline row) shows I1 violations in the add window; after, clean. A
 core test `a_candidate_counts_from_its_add_cas`. Model: `backup_three_nodes_with_reconfiguration_is_clean`
 (today `#[ignore]`) with `commit_rule: true` and two backups, run in the
-nightly; sim config `backup-two` (4 nodes, two backups in budget, two
+nightly (correction 2026-12-22: the nightly does not run it, and it stops at
+its 30 M-state cap: capped, not exhaustive); sim config `backup-two` (4 nodes, two backups in budget, two
 `CrashBackup` and one `CrashHolder` spread over the run) ×2000: no
 rollback, no loss with one failure at a time, and with two
 simultaneous; harness `backup-failover` with `CONSTELLATION_BACKUPS=2`

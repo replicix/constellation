@@ -10,6 +10,7 @@
 //!
 //! `cargo test -p constellation-model --release --test locks -- --nocapture`
 
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::locks::{Action, LockModel, Mode, MoveStamp, Msg, Op, State, NONE};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 // `drift-margin-3` is the largest clean run: 43.7M states (13.9M unique)
 // since parked requests carry their arrival time (PROGRESS.md "Fix: M14
 // follow-ups"); 16.9M before.
-const CAP: (usize, Duration) = (60_000_000, Duration::from_secs(150));
+const CAP: (usize, Duration) = (60_000_000, Duration::from_secs(900));
 
 /// Clean runs go breadth-first (exhaustive, shortest paths); violation
 /// runs go depth-first, which reaches the deep counterexamples (a
@@ -153,8 +154,9 @@ fn assert_clean_within(
     sometimes: &[&'static str],
     cap: (usize, Duration),
 ) {
+    let started = Instant::now();
     let checker = run_within(label, model, cap);
-    check_clean(label, model, sometimes, cap, checker);
+    check_clean(label, model, sometimes, cap, started, checker);
 }
 
 fn assert_clean_dfs(label: &str, model: &LockModel, sometimes: &[&'static str]) {
@@ -167,8 +169,9 @@ fn assert_clean_dfs_within(
     sometimes: &[&'static str],
     cap: (usize, Duration),
 ) {
+    let started = Instant::now();
     let checker = run_within_dfs(label, model, cap);
-    check_clean(label, model, sometimes, cap, checker);
+    check_clean(label, model, sometimes, cap, started, checker);
 }
 
 fn check_clean(
@@ -176,12 +179,15 @@ fn check_clean(
     _model: &LockModel,
     sometimes: &[&'static str],
     cap: (usize, Duration),
+    started: Instant,
     checker: impl Checker<LockModel>,
 ) {
-    assert!(
-        checker.is_done() && checker.state_count() < cap.0,
-        "{label}: expected exhaustive exploration within budget"
-    );
+    let caps = Caps {
+        states: cap.0,
+        depth: None,
+        timeout: cap.1,
+    };
+    assert_exhausted(label, &checker, started, caps);
     if let Some(d) = checker.discovery("table_consistent") {
         for a in d.clone().into_actions() {
             println!("  {a:?}");
@@ -646,7 +652,7 @@ fn fast_takeover_renewals_with_the_probe_are_clean() {
         "fast-renew-probe",
         &fast_takeover_renewals(true, 7, 5),
         &["fast_takeover"],
-        (CAP.0, Duration::from_secs(600)),
+        (CAP.0, Duration::from_secs(900)),
     );
 }
 
@@ -665,7 +671,7 @@ fn fast_takeover_renewals_with_the_probe_are_clean_at_the_violations_size() {
 }
 
 /// The budget of the renewal-freshness runs over the shared one.
-const RENEW_CAP: (usize, Duration) = (150_000_000, Duration::from_secs(900));
+const RENEW_CAP: (usize, Duration) = (150_000_000, Duration::from_secs(3600));
 
 /// The remote holder's variant: node 1 holds a grant from root 0 and
 /// renews where it was last answered (`cached_owner`, the code's
@@ -699,17 +705,17 @@ fn fast_takeover_remote_renewals_without_the_probe_violate() {
     );
 }
 
-/// Clean at the size the old rule is violated at: 115.2M states (34.1M
-/// unique), over the shared budget (release: about 3 minutes; run
-/// nightly).
+/// Clean at the size the old rule is violated at: 152.4M states (46.2M
+/// unique), over the shared budget (release: about 4.5 minutes on a loaded
+/// host; run nightly). Depth first: it holds 0.6 GB, not 8.
 #[test]
 #[ignore]
 fn fast_takeover_remote_renewals_with_the_probe_are_clean() {
-    assert_clean_within(
+    assert_clean_dfs_within(
         "fast-remote-renew-probe",
         &fast_takeover_remote_renewals(true, 7, 5),
         &["fast_takeover"],
-        RENEW_CAP,
+        (200_000_000, RENEW_CAP.1),
     );
 }
 
@@ -1618,7 +1624,7 @@ fn late_reclaim_with_a_lost_mirror_is_clean() {
         "late-failover-drop",
         &late_failover(5, 1),
         &["late_refused"],
-        (200_000_000, Duration::from_secs(400)),
+        (200_000_000, Duration::from_secs(3600)),
     );
 }
 

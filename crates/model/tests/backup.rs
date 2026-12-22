@@ -12,10 +12,11 @@
 //! acknowledgement order.
 
 use constellation_model::backup::{Action, BackupModel};
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use stateright::{Checker, Model};
 use std::time::{Duration, Instant};
 
-const CAP: (usize, Duration) = (30_000_000, Duration::from_secs(55));
+const CAP: (usize, Duration) = (30_000_000, Duration::from_secs(600));
 
 fn run(label: &str, model: &BackupModel) -> impl Checker<BackupModel> {
     run_capped(label, model, CAP)
@@ -67,11 +68,32 @@ fn assert_clean_capped(
     sometimes: &[&'static str],
     cap: (usize, Duration),
 ) {
+    let started = Instant::now();
     let checker = run_capped(label, model, cap);
-    assert!(
-        checker.is_done() && checker.state_count() < cap.0,
-        "{label}: expected exhaustive exploration within budget"
-    );
+    let caps = Caps {
+        states: cap.0,
+        depth: None,
+        timeout: cap.1,
+    };
+    assert_exhausted(label, &checker, started, caps);
+    assert_no_violation(label, model, &checker, sometimes);
+}
+
+/// For a configuration whose state space is past the cap: the search stops
+/// there, so this says only "no violation among the states visited" (breadth
+/// first: the shallowest ones), **not** that the configuration is clean.
+fn assert_clean_capped_search(label: &str, model: &BackupModel, sometimes: &[&'static str]) {
+    let checker = run(label, model);
+    println!("{label}: capped, not exhaustive");
+    assert_no_violation(label, model, &checker, sometimes);
+}
+
+fn assert_no_violation(
+    label: &str,
+    model: &BackupModel,
+    checker: &impl Checker<BackupModel>,
+    sometimes: &[&'static str],
+) {
     let mut props = vec!["acked_never_lost", "ack_order_is_log_order"];
     // Without `commit_rule` a deposed holder replays what it journaled
     // (`today_a_deposed_holder_replays_committed_rows`).
@@ -183,8 +205,8 @@ fn backup_three_nodes_is_clean() {
 }
 
 /// Three nodes with a reconfiguration (the third node added as a backup,
-/// or the first removed) and a crash. Over the budget: run by hand with
-/// `--ignored`.
+/// or the first removed) and a crash. Over the budget: a capped search, not
+/// exhaustive (it stops at `CAP`'s states). Run by hand with `--ignored`.
 #[test]
 #[ignore]
 fn backup_three_nodes_with_reconfiguration_is_clean() {
@@ -195,7 +217,7 @@ fn backup_three_nodes_with_reconfiguration_is_clean() {
         max_crashes: 1,
         ..BackupModel::backup(3, 1)
     };
-    assert_clean(
+    assert_clean_capped_search(
         "backup-3-reconfig",
         &m,
         &["seal_takeover", "all_acked_and_in_log"],
@@ -453,7 +475,8 @@ fn dropping_the_member_copy_at_the_marker_loses_an_acked_write() {
 }
 
 /// Plan 43 C1-4: the same chain with the three nodes all writing is over the
-/// budget for the default run (about 25M states, 20 s).
+/// budget: a capped search, not exhaustive (it stops at `CAP`'s 30M
+/// states; a depth-first run did not finish in 300 s either).
 #[test]
 #[ignore]
 fn commit_rule_three_nodes_all_writing_is_clean() {
@@ -466,7 +489,7 @@ fn commit_rule_three_nodes_all_writing_is_clean() {
         max_epoch: 3,
         ..BackupModel::backup(3, 1)
     };
-    assert_clean(
+    assert_clean_capped_search(
         "commit-rule-3-all-writers",
         &m,
         &["seal_takeover", "tail_fetched", "member_copy_kept"],

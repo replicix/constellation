@@ -3550,7 +3550,18 @@ is in the default suite (`fast_takeover_with_beat_cap_is_clean`, 4 M states,
 and 20-40 s each; the whole `cto` binary already peaks near 23 GB) are
 `#[ignore]`d: `cargo test -p constellation-model --test cto -- --ignored
 beat_cap --test-threads=1`. The naive cap's violating traces are cheap and
-always run.
+always run. All four are **capped** searches, not exhaustive.
+
+**Exhaustive or capped.** A model test that claims a clean configuration
+calls `constellation_model::exhaustive::assert_exhausted`: `is_done` alone is
+also true at the state cap. The builder's `timeout` stops nothing in a
+one-thread search (the default), so only the state and depth caps bound a run.
+These `cto` configurations do not fit the 40 M-state cap and are searched
+capped (no violation among the states visited, nothing more): the marked
+double seal, `fast_takeover_floor_rate_within_the_budget`, the fast takeover
+with horizon and probe, under drift and with a successor far ahead, both
+`the_observed_claim_is_clean_*` and the beat cap's four. So are `backup`'s
+three-node reconfiguration and three-writer commit-rule runs (30 M).
 
 Plan 43 C7b's models carry the claim rule as a knob (`claim_rule: ClaimRule
 { Wall, Observed }`, `crates/model/src/clk.rs`; `lease_claim` in `flex`, whose

@@ -11,10 +11,11 @@
 
 use constellation_model::clk::ClaimRule;
 use constellation_model::cto::{Action, CtoModel, Msg, Op, State};
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use stateright::{Checker, Model};
 use std::time::{Duration, Instant};
 
-const CAP: (usize, Duration) = (40_000_000, Duration::from_secs(55));
+const CAP: (usize, Duration) = (40_000_000, Duration::from_secs(600));
 
 fn run(label: &str, model: &CtoModel) -> impl Checker<CtoModel> {
     run_within(label, model, CAP)
@@ -62,11 +63,32 @@ fn assert_clean_within(
     sometimes: &[&'static str],
     cap: (usize, Duration),
 ) {
+    let started = Instant::now();
     let checker = run_within(label, model, cap);
-    assert!(
-        checker.is_done(),
-        "{label}: the search did not finish within the budget"
-    );
+    let caps = Caps {
+        states: cap.0,
+        depth: None,
+        timeout: cap.1,
+    };
+    assert_exhausted(label, &checker, started, caps);
+    assert_no_violation(label, &checker, sometimes);
+}
+
+/// For a configuration whose state space is past the cap: the search stops
+/// there, so this says only "no violation among the states visited" (breadth
+/// first: the shallowest ones), **not** that the configuration is clean.
+fn assert_clean_capped_search(
+    label: &str,
+    model: &CtoModel,
+    sometimes: &[&'static str],
+    cap: (usize, Duration),
+) {
+    let checker = run_within(label, model, cap);
+    println!("{label}: capped, not exhaustive");
+    assert_no_violation(label, &checker, sometimes);
+}
+
+fn assert_no_violation(label: &str, checker: &impl Checker<CtoModel>, sometimes: &[&'static str]) {
     if let Some(d) = checker.discovery("close_to_open") {
         panic!(
             "{label}: close-to-open violated: {:?}\n{:#?}",
@@ -348,10 +370,11 @@ fn fast_takeover_with_horizon_and_probe_is_clean() {
         max_drops: 0,
         ..CtoModel::strict_fast(vec![vec![R, R], vec![W], vec![W]])
     };
-    assert_clean(
+    assert_clean_capped_search(
         "fast-both",
         &m,
         &["fast_takeover", "floor_waited", "read_under_delegation"],
+        CAP,
     );
 }
 
@@ -373,7 +396,7 @@ fn fast_takeover_is_clean_under_drift_within_the_margin() {
         max_drops: 0,
         ..CtoModel::strict_fast(vec![vec![R, R], vec![W], vec![W]])
     };
-    assert_clean("fast-drift", &m, &["fast_takeover", "floor_waited"]);
+    assert_clean_capped_search("fast-drift", &m, &["fast_takeover", "floor_waited"], CAP);
 }
 
 /// Plan 43 C7-H2: the successor's clock is ahead of the old holder's by
@@ -391,10 +414,11 @@ fn fast_takeover_is_clean_with_a_successor_far_ahead() {
         max_drops: 0,
         ..CtoModel::strict_fast(vec![vec![R, R], vec![W], vec![W]])
     };
-    assert_clean(
+    assert_clean_capped_search(
         "fast-far-ahead",
         &m,
         &["fast_takeover", "floor_waited", "read_under_delegation"],
+        CAP,
     );
 }
 
@@ -402,9 +426,10 @@ fn fast_takeover_is_clean_with_a_successor_far_ahead() {
 
 /// The beat configurations' budget: a quarter of the others' (a breadth-
 /// first search stores every state it generates: about 1.1 GB at this
-/// budget, 4.5 GB at the others'). Bounded, like theirs: `is_done` is true
-/// on reaching it, so a clean result is "no violation within the budget",
-/// not exhaustive. Three of the four clean runs are `#[ignore]`d (the
+/// budget, 4.5 GB at the others'). None of these state spaces fits it, so
+/// they are capped searches ([`assert_clean_capped_search`]): "no violation
+/// within the budget", not exhaustive. The timeout stops nothing in a
+/// one-thread search. Three of the four clean runs are `#[ignore]`d (the
 /// binary already peaks at ~23 GB with all its tests at once): run them with
 /// `cargo test -p constellation-model --test cto -- --ignored beat_cap
 /// --test-threads=1` (TESTING.md); one cheaper representative stays on.
@@ -424,7 +449,7 @@ fn fast_takeover_with_beat_cap_is_clean() {
         max_drops: 0,
         ..CtoModel::strict_fast(vec![vec![R, R], vec![W], vec![W]])
     };
-    assert_clean_within(
+    assert_clean_capped_search(
         "fast-beat-cap",
         &m,
         &["fast_takeover", "floor_waited", "floor_capped"],
@@ -451,7 +476,7 @@ fn fast_takeover_with_beat_cap_is_clean_far_ahead_and_far_behind() {
             max_drops: 0,
             ..CtoModel::strict_fast(vec![vec![R, R], vec![W], vec![W]])
         };
-        assert_clean_within(
+        assert_clean_capped_search(
             &format!("fast-beat-cap-{label}"),
             &m,
             // The cap is computed in both (the beats were heard): far
@@ -482,7 +507,7 @@ fn fast_takeover_with_beat_cap_is_clean_under_drift_and_renewals() {
         max_drops: 0,
         ..CtoModel::strict_fast(vec![vec![R, R], vec![W], vec![W]])
     };
-    assert_clean_within(
+    assert_clean_capped_search(
         "fast-beat-cap-drift",
         &m,
         &["fast_takeover", "floor_waited"],
@@ -508,7 +533,7 @@ fn delegating_holder() -> CtoModel {
 #[test]
 #[ignore = "heavy (1 GB, ~20 s): cargo test -p constellation-model --test cto -- --ignored beat_cap --test-threads=1"]
 fn fast_takeover_with_beat_cap_is_clean_with_a_delegating_holder_that_renews() {
-    assert_clean_within(
+    assert_clean_capped_search(
         "fast-beat-cap-delegating",
         &delegating_holder(),
         &[
@@ -615,8 +640,14 @@ fn an_unmarked_tenure_sets_no_floor() {
         fast_takeover: true,
         ..CtoModel::bounded(vec![vec![W], vec![W]])
     };
+    let started = Instant::now();
     let checker = run("fast-unmarked", &m);
-    assert!(checker.is_done());
+    let caps = Caps {
+        states: CAP.0,
+        depth: None,
+        timeout: CAP.1,
+    };
+    assert_exhausted("fast-unmarked", &checker, started, caps);
     assert!(checker.discovery("close_to_open").is_none());
     assert!(checker.discovery("fast_takeover").is_some());
     assert!(
@@ -654,10 +685,11 @@ fn a_tenure_sealed_inside_its_floor_leaves_no_floor_without_the_inherited_mark()
 #[test]
 #[ignore = "heavy (~24 s release): cargo test -p constellation-model --release -- --include-ignored"]
 fn a_tenure_that_inherits_a_floor_marks_its_register_and_the_double_seal_is_clean() {
-    assert_clean(
+    assert_clean_capped_search(
         "double-seal-marked",
         &double_seal(true),
         &["fast_takeover", "floor_waited"],
+        CAP,
     );
 }
 
@@ -747,10 +779,11 @@ fn fast_takeover_floor_rate_beyond_the_budget_violates() {
 #[test]
 #[ignore = "heavy (~25 s release): cargo test -p constellation-model --release -- --include-ignored"]
 fn fast_takeover_floor_rate_within_the_budget_is_clean() {
-    assert_clean(
+    assert_clean_capped_search(
         "floor-rate-within-budget",
         &rated_floor(1),
         &["fast_takeover", "floor_waited", "read_under_delegation"],
+        CAP,
     );
 }
 
@@ -952,10 +985,11 @@ fn the_observed_claim_is_clean_with_offsets_up_to_a_ttl() {
         ("behind", vec![-6, 0, 0]),
         ("far-ahead", vec![0, 9, -9]),
     ] {
-        assert_clean(
+        assert_clean_capped_search(
             &format!("claimant-observed-{label}"),
             &claimant_offsets(ClaimRule::Observed, offsets),
             &["all_ops_done", "takeover"],
+            CAP,
         );
     }
 }
@@ -974,7 +1008,12 @@ fn the_observed_claim_is_clean_with_offsets_and_rates_within_the_budget() {
         max_tick: 12,
         ..claimant_offsets(ClaimRule::Observed, vec![0, 8, -8])
     };
-    assert_clean("claimant-observed-rates", &m, &["all_ops_done", "takeover"]);
+    assert_clean_capped_search(
+        "claimant-observed-rates",
+        &m,
+        &["all_ops_done", "takeover"],
+        CAP,
+    );
 }
 
 // (Appendix B row 28, a strict reader that tails S3 past a live holder's

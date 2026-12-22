@@ -16,17 +16,14 @@
 use constellation_model::delegation::{
     key, Action, DelegModel, Key, Msg, Op, State, WriteOp, NONE,
 };
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::time::{Duration, Instant};
 
-/// `assert_clean` asserts the search finished *and* took less than
-/// `CAP.1`; that wall-clock assertion, not the checker's timeout, is
-/// what a loaded host trips (at the previous 55 s, the largest
-/// configuration here, `drift-with-margin` at 4.70M states, already
-/// took 31-35 s unloaded, so a host at load ~50 crossed it on a search
-/// that had in fact completed). The bound is set far above any real
-/// host's time for `CAP.0` states; exhaustiveness itself is enforced by
-/// `is_done()` + `state_count() < CAP.0`.
+/// `assert_clean` asserts the search saw every state ([`assert_exhausted`]):
+/// below `CAP.0` generated states. The timeout stops nothing in these
+/// one-thread searches; it is only the helper's time margin, set far above
+/// any real host's time for `CAP.0` states.
 const CAP: (usize, Duration) = (5_000_000, Duration::from_secs(600));
 /// The `#[ignore]`d run's budget: bounded, reported as "clean in the
 /// explored region" (M8's deep test does the same).
@@ -273,11 +270,12 @@ fn assert_search_finds(label: &str, model: &DelegModel, prop: &'static str) {
 fn assert_clean(label: &str, model: &DelegModel, witnesses: &[&'static str]) {
     let started = Instant::now();
     let checker = run(label, model, false);
-    // `is_done` is also true at the state cap or the timeout.
-    assert!(
-        checker.is_done() && checker.state_count() < CAP.0 && started.elapsed() < CAP.1,
-        "{label}: expected exhaustive exploration within budget"
-    );
+    let caps = Caps {
+        states: CAP.0,
+        depth: None,
+        timeout: CAP.1,
+    };
+    assert_exhausted(label, &checker, started, caps);
     for p in ALWAYS {
         if let Some(d) = checker.discovery(p) {
             panic!(

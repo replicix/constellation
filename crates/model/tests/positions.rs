@@ -14,6 +14,7 @@
 //! deterministic trace) is one, so a regression shows up as a precise
 //! assertion. Each test prints its state counts and time.
 
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::protocol::{Action, AuthorityModel, HistEvt, Phase, Protocol, State};
 use constellation_model::{NsOp, NsRet, N_NAMES};
 use stateright::{Checker, Model};
@@ -24,7 +25,7 @@ fn name(n: u8) -> u8 {
     n
 }
 
-const EXHAUSTIVE_CAP: (usize, usize, Duration) = (60_000_000, 100, Duration::from_secs(180));
+const EXHAUSTIVE_CAP: (usize, usize, Duration) = (60_000_000, 100, Duration::from_secs(900));
 
 /// The three-node stranded-shadow configuration does not finish
 /// exhaustively (40M states, depth 19, 1.6 GB before the cap in the
@@ -70,12 +71,15 @@ fn run(
 /// explored region, and `progress` witnessed. With `full`, the search
 /// must also have finished.
 fn assert_clean(label: &str, model: &AuthorityModel, cap: (usize, usize, Duration), full: bool) {
+    let started = Instant::now();
     let checker = run(label, model, cap);
     if full {
-        assert!(
-            checker.is_done(),
-            "expected exhaustive exploration within budget ({label})"
-        );
+        let caps = Caps {
+            states: cap.0,
+            depth: Some(cap.1),
+            timeout: cap.2,
+        };
+        assert_exhausted(label, &checker, started, caps);
     } else {
         println!("{label}: bounded, non-exhaustive exploration (capped at the numbers above)");
     }

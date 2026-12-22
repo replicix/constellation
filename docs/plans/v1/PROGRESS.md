@@ -50387,7 +50387,9 @@ backup meanwhile.)
   by the second seal's successor) and
   `a_tenure_that_inherits_a_floor_marks_its_register_and_the_double_seal_is_clean`
   (exhaustive within the 40 M-state cap); the M9 fast-takeover models
-  unchanged and green.
+  unchanged and green. (Correction 2026-12-22: not exhaustive; that search
+  stops at the cap, and so do several M9 fast-takeover ones; see TESTING.md,
+  "Exhaustive or capped".)
 - Sim `double-seal-inside-the-grace` (`locks-failover-backup-renew` twice
   in a row, the second cut 1.5 s after the first, 5 s lock grants, inbox
   off, no strict mounts) and
@@ -51419,7 +51421,8 @@ node, `floor_capped`/`grace_capped` non-vacuity properties. Clean:
 `..._under_drift_and_renewals`, `..._with_a_delegating_holder_that_renews`
 (the far-ahead/far-behind pair now also needs the non-vacuity property
 `cap_computed`: the cap was computed from heard beats, whether or not it
-shortened the floor; `floor_capped` stays in the others);
+shortened the floor; `floor_capped` stays in the others; correction
+2026-12-22: the four `cto` searches are capped, not exhaustive);
 locks: `fast_takeover_with_beat_cap_is_clean` (level, far ahead, far
 behind; exhaustive, 24.9 M states each) and `..._under_drift`. The naive
 variant (`X` = what the beats named) is shown violating by a directed

@@ -14,7 +14,8 @@
 //! (plan 30 M3a's PROGRESS.md entry has the story). For `Today`/
 //! `ExactlyOnce` and the smaller `Recovery` configs the cap is a
 //! generous safety net only (exhaustive completion is reached far below
-//! it, so `checker.is_done()` still reflects true exhaustion).
+//! it, which `assert_exhausted` checks; `checker.is_done()` alone is also
+//! true at any of the caps).
 //! `Recovery`'s 3-node third-node-takeover config is different: even at
 //! the smallest bounds that still reach the bug B shape, its state space
 //! (two independently-timed client ops plus the shadow/replay dimension)
@@ -26,27 +27,33 @@
 //! search) and by a separate `#[ignore]`d test with a much larger cap
 //! for deeper (still non-exhaustive) manual exploration.
 
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::protocol::{Action, AuthorityModel, Protocol};
 use constellation_model::{NsOp, N_NAMES};
 use stateright::{Checker, Model};
 use std::time::{Duration, Instant};
 
 /// A generous safety-net cap for configs expected to finish exhaustively
-/// (`checker.is_done()` should reflect true completion, not this cap).
+/// (`assert_exhausted` fails a search that any of them cut off; the timeout
+/// stops nothing in a one-thread search).
 /// Sized with margin above `exactly_once_is_linearizable`'s bug-B config,
 /// the largest legitimately-exhaustive search here: measured at 39.5M
 /// states / 7.2M unique / depth 28, 1.9GB peak RSS, ~19s in release and
 /// ~80s single-threaded in debug (this file's tests are `cargo
-/// test --workspace`'s slowest, but no test here asserts a wall-clock
-/// bound — only `is_done()` and the discoveries, so a slow-but-complete
-/// debug run still passes; see the module doc comment).
+/// test --workspace`'s slowest).
+const SAFETY_NET: Caps = Caps {
+    states: 60_000_000,
+    depth: Some(100),
+    timeout: Duration::from_secs(900),
+};
+
 fn safety_net_cap<M: Model>(
     builder: stateright::CheckerBuilder<M>,
 ) -> stateright::CheckerBuilder<M> {
     builder
-        .target_state_count(60_000_000)
+        .target_state_count(SAFETY_NET.states)
         .target_max_depth(100)
-        .timeout(Duration::from_secs(180))
+        .timeout(SAFETY_NET.timeout)
 }
 
 fn name(n: u8) -> u8 {
@@ -241,10 +248,7 @@ fn exactly_once_is_linearizable() {
         checker.max_depth(),
         started.elapsed()
     );
-    assert!(
-        checker.is_done(),
-        "expected exhaustive exploration within budget"
-    );
+    assert_exhausted("exactly-once (bug A)", &checker, started, SAFETY_NET);
     assert!(
         checker.discovery("linearizable").is_none(),
         "ExactlyOnce must not violate linearizability on bug A's own path: {:?}",
@@ -273,10 +277,7 @@ fn exactly_once_is_linearizable() {
         checker_b.max_depth(),
         started.elapsed()
     );
-    assert!(
-        checker_b.is_done(),
-        "expected exhaustive exploration within budget"
-    );
+    assert_exhausted("exactly-once (bug B)", &checker_b, started, SAFETY_NET);
     assert!(
         checker_b.discovery("linearizable").is_none(),
         "ExactlyOnce must not violate linearizability even with a holder crash present: {:?}",
@@ -337,10 +338,7 @@ fn assert_recovery_bounded(
         started.elapsed()
     );
     if cap.is_none() {
-        assert!(
-            checker.is_done(),
-            "expected exhaustive exploration within budget ({label})"
-        );
+        assert_exhausted(label, &checker, started, SAFETY_NET);
     } else {
         println!("{label}: bounded, non-exhaustive exploration (capped at the numbers above)");
     }
@@ -579,10 +577,7 @@ fn single_writer_is_clean() {
         started.elapsed()
     );
 
-    assert!(
-        checker.is_done(),
-        "expected exhaustive exploration within budget"
-    );
+    assert_exhausted("single_writer_is_clean", &checker, started, SAFETY_NET);
     checker.assert_properties();
 }
 
@@ -660,8 +655,9 @@ fn today_an_in_doubt_op_lands_after_its_eio() {
 /// holder's replay by rid, a delayed forward) dedups to that refusal. Clean
 /// on `eio_never_lands_late` (a settled rid is never in the log),
 /// `linearizable` and `no_rid_executes_twice` within the bounds the
-/// counterexample search above uses (5M states, depth 40, 40 s: there it
-/// finds the violation; the full space is beyond the 60M safety net).
+/// counterexample search above uses (5M states, depth 40: there it finds the
+/// violation; the full space is beyond the 60M safety net). Capped, not
+/// exhaustive.
 #[test]
 fn abandon_settles_before_eio_is_clean() {
     let model = AuthorityModel::new(2)
@@ -739,10 +735,7 @@ fn assert_abandon_clean(label: &str, model: AuthorityModel, cap: Option<(usize, 
         started.elapsed()
     );
     if cap.is_none() {
-        assert!(
-            checker.is_done(),
-            "expected exhaustive exploration ({label})"
-        );
+        assert_exhausted(label, &checker, started, SAFETY_NET);
     }
     for prop in [
         "linearizable",

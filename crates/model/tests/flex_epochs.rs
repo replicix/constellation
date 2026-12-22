@@ -15,12 +15,13 @@
 //! `cargo test -p constellation-model --release --test flex_epochs -- --nocapture`
 
 use constellation_model::clk::ClaimRule;
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::flex::{FlexEpochs, Policy, PromiseRule};
 use constellation_model::namespace::NsOp;
 use stateright::{Checker, HasDiscoveries, Model};
 use std::time::{Duration, Instant};
 
-const CAP: (usize, Duration) = (30_000_000, Duration::from_secs(55));
+const CAP: (usize, Duration) = (30_000_000, Duration::from_secs(600));
 /// The `#[ignore]`d runs' budget.
 const BIG_CAP: (usize, Duration) = (400_000_000, Duration::from_secs(3600));
 const ALWAYS: [&str; 3] = [
@@ -110,11 +111,14 @@ fn assert_clean_checking(
     cap: (usize, Duration),
     extra: &[&'static str],
 ) {
+    let started = Instant::now();
     let checker = run_capped(label, model, false, cap);
-    assert!(
-        checker.is_done() && checker.state_count() < cap.0,
-        "{label}: expected exhaustive exploration within budget"
-    );
+    let caps = Caps {
+        states: cap.0,
+        depth: None,
+        timeout: cap.1,
+    };
+    assert_exhausted(label, &checker, started, caps);
     for p in ALWAYS.iter().chain(extra.iter()) {
         if let Some(d) = checker.discovery(p) {
             let last = d.last_state();

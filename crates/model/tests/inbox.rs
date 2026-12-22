@@ -14,6 +14,7 @@
 //! it was first run); each test prints its own. Bounded searches say so
 //! in their doc comment and never assert exhaustiveness.
 
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::protocol::{Action, AuthorityModel, HistEvt, Protocol, State};
 use constellation_model::{Errno, NsOp, NsRet, N_NAMES};
 use stateright::{Checker, Model};
@@ -25,7 +26,7 @@ fn name(n: u8) -> u8 {
     n
 }
 
-const EXHAUSTIVE_CAP: (usize, usize, Duration) = (60_000_000, 100, Duration::from_secs(180));
+const EXHAUSTIVE_CAP: (usize, usize, Duration) = (60_000_000, 100, Duration::from_secs(900));
 const BOUNDED_CAP: (usize, usize, Duration) = (2_000_000, 30, Duration::from_secs(90));
 
 const SAFETY: [&str; 4] = [
@@ -71,12 +72,15 @@ fn run(
 /// No safety property violated in the explored region, and `progress`
 /// witnessed. With `full`, the search must also have finished.
 fn assert_clean(label: &str, model: &AuthorityModel, cap: (usize, usize, Duration), full: bool) {
+    let started = Instant::now();
     let checker = run(label, model, cap);
     if full {
-        assert!(
-            checker.is_done(),
-            "expected exhaustive exploration within budget ({label})"
-        );
+        let caps = Caps {
+            states: cap.0,
+            depth: Some(cap.1),
+            timeout: cap.2,
+        };
+        assert_exhausted(label, &checker, started, caps);
     } else {
         println!("{label}: bounded, non-exhaustive exploration (capped at the numbers above)");
     }
@@ -192,8 +196,14 @@ fn inbox_is_untouched_when_there_is_nobody_to_forward_to() {
             assert!(s.network.is_empty(), "a P2P message with P2P off: {s:?}");
         });
         println!("inbox_is_untouched ({n_nodes} node(s)): {states} states, no inbox object ever");
+        let started = Instant::now();
         let checker = run("inbox untouched", &model, EXHAUSTIVE_CAP);
-        assert!(checker.is_done());
+        let caps = Caps {
+            states: EXHAUSTIVE_CAP.0,
+            depth: Some(EXHAUSTIVE_CAP.1),
+            timeout: EXHAUSTIVE_CAP.2,
+        };
+        assert_exhausted("inbox untouched", &checker, started, caps);
         checker.assert_properties();
     }
 }

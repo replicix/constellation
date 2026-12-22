@@ -13,7 +13,7 @@
 //! (ADR-50: old and incomplete reads, a joiner's first message by the inbox
 //! or to a node that is not the root, a live foreign generation); chunk 14:
 //! a deposed root keeps its own sticky grant and returns (ADR-55). The design's
-//! topologies are explored exhaustively under a state cap and a timeout,
+//! topologies are explored exhaustively under a state cap,
 //! with every `always` property the model registers checked and every
 //! `sometimes` witness required (non-vacuity); each planted bug (a knob)
 //! must be found by the checker, with the path printed.
@@ -30,6 +30,7 @@
 //! `crates/authority/tests/sim.rs`).
 
 use constellation_model::delegation::{key, Key, WriteOp};
+use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::node_stream::{GrantKind, NodeGrant, NodeStreamModel};
 use constellation_model::node_stream::{CACHE_INBOX, ROOT};
 use stateright::{Checker, Expectation, HasDiscoveries, Model};
@@ -38,16 +39,16 @@ use std::time::{Duration, Instant};
 
 /// The caps are on unique states. The checker's stop (`target_state_count`
 /// counts every generated state) is [`GENERATED`] times the cap, and
-/// exhaustiveness is `is_done()` with the generated count below that stop,
-/// the unique count below the cap and the time below the timeout (which
-/// bounds a loaded host). Chunk 1's topologies.
-const CAP: (usize, Duration) = (2_000_000, Duration::from_secs(300));
+/// exhaustiveness is [`assert_exhausted`] with that stop, plus the unique
+/// count below the cap. These searches run on one thread, where the timeout
+/// stops nothing. Chunk 1's topologies.
+const CAP: (usize, Duration) = (2_000_000, Duration::from_secs(900));
 /// Chunks 2 to 4 and 6 (faults, reconfiguration, release, end).
-const CAP_FAULTS: (usize, Duration) = (5_000_000, Duration::from_secs(600));
+const CAP_FAULTS: (usize, Duration) = (5_000_000, Duration::from_secs(1800));
 /// Chunks 5 and 6 with histories and replicas.
-const CAP_LARGE: (usize, Duration) = (10_000_000, Duration::from_secs(900));
+const CAP_LARGE: (usize, Duration) = (10_000_000, Duration::from_secs(3600));
 /// Chunk 5's deep variant.
-const CAP_DEEP: (usize, Duration) = (20_000_000, Duration::from_secs(1800));
+const CAP_DEEP: (usize, Duration) = (20_000_000, Duration::from_secs(3600));
 /// The generated-state stop as a multiple of the unique cap.
 const GENERATED: usize = 4;
 
@@ -180,12 +181,15 @@ fn assert_clean(label: &str, model: &NodeStreamModel) {
 fn assert_clean_within(label: &str, model: &NodeStreamModel, cap: (usize, Duration)) {
     let started = Instant::now();
     let checker = run(label, model, cap, HasDiscoveries::All);
+    let caps = Caps {
+        states: cap.0 * GENERATED,
+        depth: None,
+        timeout: cap.1,
+    };
+    assert_exhausted(label, &checker, started, caps);
     assert!(
-        checker.is_done()
-            && checker.state_count() < cap.0 * GENERATED
-            && checker.unique_state_count() < cap.0
-            && started.elapsed() < cap.1,
-        "{label}: expected exhaustive exploration within budget"
+        checker.unique_state_count() < cap.0,
+        "{label}: more unique states than the cap"
     );
     for p in model.properties() {
         if p.expectation != Expectation::Always {
@@ -2282,12 +2286,15 @@ fn c12_a_live_foreign_grant_keeps_the_root_a_non_singleton() {
         CAP_FAULTS,
         HasDiscoveries::AnyOf(BTreeSet::from(["no_singleton_with_live_foreign_grant"])),
     );
+    let caps = Caps {
+        states: CAP_FAULTS.0 * GENERATED,
+        depth: None,
+        timeout: CAP_FAULTS.1,
+    };
+    assert_exhausted("c12-t3+leave_keeps_grants", &checker, started, caps);
     assert!(
-        checker.is_done()
-            && checker.state_count() < CAP_FAULTS.0 * GENERATED
-            && checker.unique_state_count() < CAP_FAULTS.0
-            && started.elapsed() < CAP_FAULTS.1,
-        "expected exhaustive exploration within budget"
+        checker.unique_state_count() < CAP_FAULTS.0,
+        "more unique states than the cap"
     );
     assert!(checker
         .discovery("no_singleton_with_live_foreign_grant")
