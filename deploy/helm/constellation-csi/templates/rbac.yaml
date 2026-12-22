@@ -98,6 +98,13 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get]
+  # A kept engine pod: its condition and the event that says why.
+  - apiGroups: [""]
+    resources: [pods/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
   - apiGroups: [""]
     resources: [pods/exec]
     # `get`: the exec stream is a WebSocket upgrade of a GET request.
@@ -138,7 +145,8 @@ rules:
   # engine pods whose node no longer exists.
   - apiGroups: [""]
     resources: [nodes]
-    verbs: [list]
+    # `get`: whether a kept engine pod's node still exists.
+    verbs: [list, get]
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [list]

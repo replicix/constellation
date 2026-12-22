@@ -1442,7 +1442,8 @@ async fn ensure_pod_ready(
                 tracing::warn!(
                     pod = name,
                     phase = pod_phase(&pod),
-                    "engine pod terminated; replacing it"
+                    "engine pod terminated; replacing it (an emptyDir state dir went with it, \
+                     with whatever it had not shipped)"
                 );
                 let _ = pods.delete(name, &DeleteParams::default()).await;
                 last = Some(pod);
@@ -1531,6 +1532,8 @@ pub struct EnginePodManager {
     /// pod name → since when, and in how many purge passes in a row, its
     /// recorded pool failed to come up (`controller_pods`).
     bringup_failures: Mutex<HashMap<String, (Instant, u32)>>,
+    /// pod name → a retire that kept it (`controller_pods`).
+    blocked: Mutex<HashMap<String, controller_pods::Blocked>>,
     this: std::sync::Weak<EnginePodManager>,
 }
 
@@ -1585,6 +1588,7 @@ impl EnginePodManager {
             hold_key: hold_key(&identity),
             holds: Mutex::default(),
             bringup_failures: Mutex::default(),
+            blocked: Mutex::default(),
             this: this.clone(),
         });
         Self::spawn_hold_renewal(Arc::downgrade(&manager));
@@ -2347,29 +2351,23 @@ async fn remove_spent(dir: &std::path::Path) -> Result<(), String> {
     })
 }
 
-/// A controller-owned pod about to be deleted on purpose leaves the
-/// pool's registry first (its state is an `emptyDir`: whatever runs next
-/// under its name is a new node). Best effort: a refusal (an open epoch, a
-/// stranded journal) is logged and the pod goes anyway; the purge worker's
-/// registry sweep retires the record later. Whether the engine left.
-async fn leave_before_delete(name: &str, client: &SocketControlClient) -> bool {
-    match client
+/// Ask a controller-owned pod about to be deleted on purpose to leave the
+/// pool's registry (its state is an `emptyDir`: whatever runs next under its
+/// name is a new node). A refusal or no answer is the error; whether the pod
+/// goes anyway is `controller_pods::judge`'s.
+async fn leave_before_delete(name: &str, client: &dyn ControlClient) -> Result<(), ControlError> {
+    let left = client
         .node_leave(LeaveParams {
             node_id: None,
             force: false,
         })
-        .await
-    {
-        Ok(_) => {
-            tracing::info!(pod = name, "engine pod left the pool's registry");
-            true
-        }
-        Err(e) => {
-            tracing::warn!(pod = name, error = %e.message,
-                "engine pod could not leave the registry; its record is swept later");
-            false
-        }
+        .await;
+    match &left {
+        Ok(_) => tracing::info!(pod = name, "engine pod left the pool's registry"),
+        Err(e) => tracing::warn!(pod = name, error = %e.message,
+            "engine pod could not leave the registry"),
     }
+    left.map(|_| ())
 }
 
 /// Pod `name` once `Ready`, if it exists and is neither terminating nor

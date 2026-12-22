@@ -22,17 +22,17 @@ use async_trait::async_trait;
 use constellation_control::fd::OwnedFd;
 use constellation_control::methods::{
     BrowseDelete, BrowseMkdir, BrowseReaddir, BrowseRename, BrowseStat, BrowseXattr, CloneCreate,
-    FsCreate, FsList, FsUnlock, Method, NodeHandoff, NodeLeave, NodePing, NodeStatus, PeersList,
-    QuotaGet, QuotaSet, SnapshotCreate, SnapshotDelete, SnapshotHold, SnapshotList, ViewList,
-    ViewMount, ViewStats, ViewUnmount,
+    FsCreate, FsList, FsUnlock, Method, NodeHandoff, NodeLeave, NodePing, NodeStatus,
+    NodeUnshipped, PeersList, QuotaGet, QuotaSet, SnapshotCreate, SnapshotDelete, SnapshotHold,
+    SnapshotList, ViewList, ViewMount, ViewStats, ViewUnmount,
 };
 use constellation_control::proto::types::{
     Ack, CloneParams, DeleteParams, DirectoryListing, FileStat, FsCreateParams, FsCreated,
     FsListing, FsUnlockParams, HandoffParams, HandoffReport, LeaveParams, MkdirParams, PathParams,
     PeerListing, Pong, QuotaGetParams, QuotaStatus, RenameParams, SetQuotaParams,
     SnapshotCreateParams, SnapshotCreated, SnapshotDeleteParams, SnapshotHeld, SnapshotHoldParams,
-    SnapshotListParams, SnapshotListing, ViewInfo, ViewListParams, ViewListing, ViewMountParams,
-    ViewStatsParams, ViewStatsReport, ViewUnmountParams, XattrParams, XattrResult,
+    SnapshotListParams, SnapshotListing, UnshippedReport, ViewInfo, ViewListParams, ViewListing,
+    ViewMountParams, ViewStatsParams, ViewStatsReport, ViewUnmountParams, XattrParams, XattrResult,
 };
 use constellation_control::proto::ControlError;
 use constellation_control::Client;
@@ -256,6 +256,10 @@ impl ControlClient for SocketControlClient {
 
     async fn peers_list(&self) -> Result<PeerListing, ControlError> {
         self.call::<PeersList>(Default::default()).await
+    }
+
+    async fn node_unshipped(&self) -> Result<UnshippedReport, ControlError> {
+        self.call::<NodeUnshipped>(Default::default()).await
     }
 
     async fn node_enrolled(&self) -> Result<bool, ControlError> {

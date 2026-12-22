@@ -46,12 +46,23 @@
 //! volumes, so the next hold or bring-up of any replica deletes it and
 //! starts a fresh one.
 //!
+//! **A pod whose engine may hold what the log does not.** Its state dir is
+//! an `emptyDir`, gone with the pod. A retire deletes it only when the engine
+//! left (its leave ships everything), or reports nothing unshipped
+//! (`node.unshipped`), or never ran; or when there is nothing left to keep:
+//! the pod has terminated (the kubelet removed the `emptyDir`) or its node no
+//! longer exists, which a warning event says. Otherwise the pod stays, with
+//! an event and the condition [`CONDITION_BLOCKED`], and is tried again with
+//! back-off; [`ANNOTATION_FORCE_DELETE`] deletes it anyway. Evictions, node
+//! drains and `kubectl delete` do not pass through here.
+//!
 //! **Pool records** (the `constellation-csi-pools` ConfigMap): which pools
 //! may have trash, so the purge worker can bring a pool's pod back after
 //! it went with nobody asking for it (module docs of [`crate::purge`]).
 
 use super::*;
 use crate::purge::{PurgeBackend, PurgePool};
+use constellation_control::proto::types::UnshippedReport;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -72,6 +83,15 @@ pub const HOLD_SKEW: Duration = Duration::from_secs(30);
 pub const ANNOTATION_LEFT: &str = "constellation.replicix.com/left";
 /// A retiring mark older than this is stale: its replica died mid-retire.
 pub const RETIRING_TTL: Duration = Duration::from_secs(120);
+/// Set to [`FORCE_DELETE`] by an operator: delete the pod although what only
+/// it holds is lost.
+pub const ANNOTATION_FORCE_DELETE: &str = "constellation.replicix.com/force-delete";
+pub const FORCE_DELETE: &str = "discard-unshipped";
+/// The pod condition (and event reason) of a delete that did not happen.
+pub const CONDITION_BLOCKED: &str = "constellation.replicix.com/DeletionBlocked";
+/// The wait before a kept pod is asked again: this, doubled each time.
+const RETRY_MIN: Duration = Duration::from_secs(10);
+const RETRY_MAX: Duration = Duration::from_secs(300);
 /// A recorded pool no PV names is given up on after failing to come up in
 /// this many purge passes in a row ...
 pub const GIVE_UP_PASSES: u32 = 3;
@@ -223,6 +243,7 @@ pub fn without_holds(
             !k.starts_with(ANNOTATION_HELD_PREFIX)
                 && k != ANNOTATION_RETIRING
                 && k != ANNOTATION_LEFT
+                && k != ANNOTATION_FORCE_DELETE
         });
         a
     })
@@ -251,6 +272,125 @@ pub(super) async fn delete_left(
         Err(e) if is_status(&e, 404) || is_status(&e, 409) => Ok(()),
         Err(e) => Err(kube_err("deleting a left engine pod", e)),
     }
+}
+
+/// What an engine asked to go said about its state dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Answer {
+    /// It left the registry: everything was shipped first.
+    Left,
+    /// It did not leave, and holds nothing the log does not.
+    Clean,
+    Holds(UnshippedReport),
+    /// It waits for its credentials: the store is not open.
+    AwaitingUnlock,
+    /// It did not say.
+    Silent(String),
+}
+
+/// Ask the engine behind `client` to leave the registry, and, when it does
+/// not, what it holds.
+pub(super) async fn ask_to_go(name: &str, client: &dyn ControlClient) -> Answer {
+    let Err(refused) = leave_before_delete(name, client).await else {
+        return Answer::Left;
+    };
+    match client.node_unshipped().await {
+        Ok(held) if held.is_empty() => Answer::Clean,
+        Ok(held) => Answer::Holds(held),
+        Err(e) if is_awaiting_unlock(&e) || is_awaiting_unlock(&refused) => Answer::AwaitingUnlock,
+        Err(e) => Answer::Silent(format!(
+            "node.leave: {}; node.unshipped: {}",
+            refused.message, e.message
+        )),
+    }
+}
+
+fn restarts(pod: &Pod) -> i32 {
+    pod.status
+        .iter()
+        .flat_map(|s| s.container_statuses.iter().flatten())
+        .map(|c| c.restart_count)
+        .sum()
+}
+
+/// No container of `pod` has ever started, so its `emptyDir` is empty.
+fn never_ran(pod: &Pod) -> bool {
+    pod.status.as_ref().is_some_and(|status| {
+        status.phase.as_deref() == Some("Pending")
+            && status.container_statuses.iter().flatten().all(|c| {
+                let started = c
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.running.is_some() || s.terminated.is_some())
+                    || c.last_state
+                        .as_ref()
+                        .is_some_and(|s| s.running.is_some() || s.terminated.is_some());
+                c.restart_count == 0 && !started
+            })
+    })
+}
+
+fn forced(pod: &Pod) -> bool {
+    pod.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANNOTATION_FORCE_DELETE))
+        .is_some_and(|v| v == FORCE_DELETE)
+}
+
+/// Whether a pod may be deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Delete {
+        left: bool,
+        /// What goes with it that the log does not have, to be said.
+        lost: Option<String>,
+    },
+    Keep(String),
+}
+
+pub(super) fn judge(answer: &Answer, pod: &Pod, node_gone: bool) -> Verdict {
+    let nothing = |left| Verdict::Delete { left, lost: None };
+    let what = match answer {
+        Answer::Left => return nothing(true),
+        Answer::Clean => return nothing(false),
+        Answer::AwaitingUnlock if restarts(pod) == 0 => return nothing(false),
+        _ if never_ran(pod) => return nothing(false),
+        Answer::AwaitingUnlock => "it waits for its credentials after a restart, so what it \
+                                   holds is not known"
+            .to_string(),
+        Answer::Holds(held) => format!("its engine holds what the log does not ({held})"),
+        Answer::Silent(why) => format!("what its engine holds is not known ({why})"),
+    };
+    let lost = |why: &str| Verdict::Delete {
+        left: false,
+        lost: Some(format!("{why}; {what}")),
+    };
+    if matches!(pod_phase(pod), "Failed" | "Succeeded") {
+        lost("the pod has terminated: its emptyDir and whatever it had not shipped are gone")
+    } else if node_gone {
+        lost("its node no longer exists: its emptyDir and whatever it had not shipped are lost")
+    } else if forced(pod) {
+        lost("deleted by force")
+    } else {
+        Verdict::Keep(what)
+    }
+}
+
+/// A pod a retire kept.
+#[derive(Debug, Clone)]
+pub(super) struct Blocked {
+    uid: Option<String>,
+    attempts: u32,
+    next: tokio::time::Instant,
+    /// A task of this process retries the retire.
+    retrying: bool,
+}
+
+fn retry_after(attempts: u32) -> Duration {
+    RETRY_MIN
+        .saturating_mul(1 << attempts.saturating_sub(1).min(8))
+        .min(RETRY_MAX)
 }
 
 fn now_ms() -> u64 {
@@ -792,16 +932,22 @@ impl EnginePodManager {
         )))
     }
 
-    /// Leave the registry through this process's relay into `name` (if
-    /// any, else `pod`'s, attached for it), then delete the pod: whether it
-    /// did (`false`: a client of this process uses the relay after all —
-    /// the mark is lifted and nothing happens —, or the mark was lost to
-    /// another replica's hold). The mark is renewed just before the leave
-    /// and the delete is fenced by it ([`Self::delete_fenced`]), so a
-    /// replica that took the pod over once the mark went stale (a slow
-    /// API server, a slow look before) never loses it under its RPC. The
-    /// caller holds the bring-up lock and has marked the pod.
+    /// Ask the engine of `name` to leave the registry, through this
+    /// process's relay into it (if any, else `pod`'s, attached for it),
+    /// then delete the pod if [`judge`] allows it: whether it did (`false`:
+    /// kept, or a client of this process uses the relay after all, or the
+    /// mark was lost to another replica's hold; the mark is lifted). The mark
+    /// is renewed just before the leave and the delete is fenced by it
+    /// ([`Self::delete_fenced`]), so a replica that took the pod over once
+    /// the mark went stale (a slow API server, a slow look before) never
+    /// loses it under its RPC. The caller holds the bring-up lock and has
+    /// marked the pod.
     async fn leave_and_delete(&self, name: &str, pod: &Pod) -> Result<bool, ControlError> {
+        if !forced(pod) && self.backing_off(name, pod) {
+            self.unmark(name).await;
+            return Ok(false);
+        }
+        let mut unreachable = None;
         let relay = match self.take_idle_relay(name) {
             Ok(Some(relay)) => Some(relay),
             Ok(None) => match self.attach(name, pod, &Secrets::default()).await {
@@ -810,8 +956,7 @@ impl EnginePodManager {
                     self.take_idle_relay(name).ok().flatten()
                 }
                 Err(e) => {
-                    tracing::info!(pod = name, error = %e.message,
-                        "cannot reach the engine pod to leave the registry; its record is swept later");
+                    unreachable = Some(e);
                     None
                 }
             },
@@ -827,11 +972,201 @@ impl EnginePodManager {
             );
             return Ok(false);
         };
-        let left = match relay {
-            Some(relay) => leave_before_delete(name, relay.client.as_ref()).await,
-            None => false,
+        let answer = match (relay, unreachable) {
+            (Some(relay), _) => ask_to_go(name, relay.client.as_ref()).await,
+            (None, Some(e)) if is_awaiting_unlock(&e) => Answer::AwaitingUnlock,
+            (None, e) => Answer::Silent(format!(
+                "cannot reach it: {}",
+                e.map_or_else(|| "no relay".to_string(), |e| e.message)
+            )),
         };
-        self.delete_after_leave(name, fenced, left).await
+        self.delete_if_allowed(name, fenced, answer).await
+    }
+
+    /// The second half of [`Self::leave_and_delete`].
+    pub(super) async fn delete_if_allowed(
+        &self,
+        name: &str,
+        fenced: Pod,
+        answer: Answer,
+    ) -> Result<bool, ControlError> {
+        let node_gone = match judge(&answer, &fenced, false) {
+            Verdict::Keep(_) => self.node_gone(&fenced).await,
+            Verdict::Delete { .. } => false,
+        };
+        match judge(&answer, &fenced, node_gone) {
+            Verdict::Delete { left, lost } => {
+                if let Some(lost) = lost {
+                    tracing::warn!(pod = name, "deleting the engine pod: {lost}");
+                    self.event(&fenced, "UnshippedLost", &format!("{name}: {lost}"))
+                        .await;
+                }
+                self.blocked.lock().unwrap().remove(name);
+                self.delete_after_leave(name, fenced, left).await
+            }
+            Verdict::Keep(what) => {
+                self.keep(name, &fenced, &what).await;
+                self.unmark(name).await;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether `pod`'s node is known not to exist any more.
+    async fn node_gone(&self, pod: &Pod) -> bool {
+        use k8s_openapi::api::core::v1::Node;
+        let Some(node) = pod.spec.as_ref().and_then(|s| s.node_name.as_deref()) else {
+            return false;
+        };
+        let nodes: Api<Node> = Api::all(self.client.clone());
+        match nodes.get_opt(node).await {
+            Ok(node) => node.is_none(),
+            Err(e) => {
+                tracing::warn!(node, error = %e, "reading a node; taking it to exist");
+                false
+            }
+        }
+    }
+
+    fn backing_off(&self, name: &str, pod: &Pod) -> bool {
+        self.blocked
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|b| b.uid == pod.metadata.uid && tokio::time::Instant::now() < b.next)
+    }
+
+    /// Say that `pod` stays and why, and when it is asked again.
+    async fn keep(&self, name: &str, pod: &Pod, what: &str) {
+        let wait = {
+            let mut blocked = self.blocked.lock().unwrap();
+            let entry = blocked.entry(name.to_string()).or_insert(Blocked {
+                uid: pod.metadata.uid.clone(),
+                attempts: 0,
+                next: tokio::time::Instant::now(),
+                retrying: false,
+            });
+            if entry.uid != pod.metadata.uid {
+                entry.uid = pod.metadata.uid.clone();
+                entry.attempts = 0;
+            }
+            entry.attempts = entry.attempts.saturating_add(1);
+            let wait = retry_after(entry.attempts);
+            entry.next = tokio::time::Instant::now() + wait;
+            wait
+        };
+        let namespace = &self.cfg.namespace;
+        let message = format!(
+            "engine pod {name} is not deleted: {what}. Its state is an emptyDir, lost with the \
+             pod. It is tried again with back-off; to delete it and lose that: kubectl -n \
+             {namespace} annotate pod {name} {ANNOTATION_FORCE_DELETE}={FORCE_DELETE}"
+        );
+        tracing::warn!(pod = name, retry_in = ?wait, "{message}");
+        self.event(pod, "DeletionBlocked", &message).await;
+        let patch = serde_json::json!({"status": {"conditions": [{
+            "type": CONDITION_BLOCKED,
+            "status": "True",
+            "reason": "Unshipped",
+            "message": message,
+            "lastTransitionTime": k8s_openapi::jiff::Timestamp::now().to_string(),
+        }]}});
+        if let Err(e) = self
+            .pods
+            .patch_status(name, &PatchParams::default(), &Patch::Strategic(&patch))
+            .await
+        {
+            tracing::warn!(pod = name, error = %e, "setting the condition on a kept engine pod");
+        }
+    }
+
+    /// A warning event on engine pod `pod` (best effort).
+    async fn event(&self, pod: &Pod, reason: &str, message: &str) {
+        use k8s_openapi::api::core::v1::{Event, ObjectReference};
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        let now = k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+            k8s_openapi::jiff::Timestamp::now(),
+        );
+        let event = Event {
+            metadata: ObjectMeta {
+                generate_name: Some(format!("{name}.")),
+                namespace: Some(self.cfg.namespace.clone()),
+                ..Default::default()
+            },
+            involved_object: ObjectReference {
+                api_version: Some("v1".into()),
+                kind: Some("Pod".into()),
+                name: Some(name.clone()),
+                namespace: Some(self.cfg.namespace.clone()),
+                uid: pod.metadata.uid.clone(),
+                ..Default::default()
+            },
+            reason: Some(reason.into()),
+            message: Some(message.into()),
+            type_: Some("Warning".into()),
+            first_timestamp: Some(now.clone()),
+            last_timestamp: Some(now),
+            count: Some(1),
+            source: Some(k8s_openapi::api::core::v1::EventSource {
+                component: Some("constellation-csi-controller".into()),
+                host: None,
+            }),
+            ..Default::default()
+        };
+        let events: Api<Event> = Api::namespaced(self.client.clone(), &self.cfg.namespace);
+        if let Err(e) = events.create(&PostParams::default(), &event).await {
+            tracing::warn!(pod = name, error = %e, "recording an event");
+        }
+    }
+
+    /// A kept pod whose retry did nothing is looked at again later.
+    fn postpone(&self, name: &str) {
+        if let Some(b) = self.blocked.lock().unwrap().get_mut(name) {
+            let now = tokio::time::Instant::now();
+            if b.next <= now {
+                b.next = now + retry_after(b.attempts);
+            }
+        }
+    }
+
+    /// Retry a retire that kept its pod, until the pod is gone: nothing else
+    /// comes back to a pod a delete started.
+    fn retry_retire(&self, name: &str) {
+        match self.blocked.lock().unwrap().get_mut(name) {
+            Some(b) if !b.retrying => b.retrying = true,
+            _ => return,
+        }
+        let name = name.to_string();
+        let this = self.this.clone();
+        tokio::spawn(async move {
+            loop {
+                let next = match this.upgrade() {
+                    Some(t) => t.blocked.lock().unwrap().get(&name).map(|b| b.next),
+                    None => None,
+                };
+                let Some(next) = next else {
+                    return;
+                };
+                tokio::time::sleep_until(next).await;
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                match this.pods.get_opt(&name).await {
+                    Ok(Some(_)) => {
+                        if let Err(e) = this.retire_once(&name).await {
+                            tracing::info!(pod = %name, error = %e.message,
+                                "retrying to retire a kept engine pod");
+                        }
+                    }
+                    Ok(None) => {
+                        this.blocked.lock().unwrap().remove(&name);
+                        return;
+                    }
+                    Err(e) => tracing::info!(pod = %name, error = %e, "reading a kept engine pod"),
+                }
+                // In use, or not read: ask again later.
+                this.postpone(&name);
+            }
+        });
     }
 
     /// [`Self::delete_fenced`] once the engine left the registry (`left`)
@@ -883,8 +1218,15 @@ impl EnginePodManager {
     }
 
     /// [`Engines::retire`]: stop pod `name`, which a delete started only
-    /// for itself, unless an RPC of any replica uses it.
+    /// for itself, unless an RPC of any replica uses it. A pod that has to
+    /// stay is tried again with back-off.
     pub(super) async fn retire_started(&self, name: &str) -> Result<(), ControlError> {
+        let done = self.retire_once(name).await;
+        self.retry_retire(name);
+        done
+    }
+
+    async fn retire_once(&self, name: &str) -> Result<(), ControlError> {
         let lock = self.bringup_lock(name);
         let _guard = lock.lock().await;
         let Some(pod) = self.mark_retiring(name).await? else {
@@ -1915,6 +2257,10 @@ mod tests {
             hooks: VecDeque<(Method, Hook)>,
             /// Every request's method, in order.
             pub requests: Vec<Method>,
+            /// The messages of the events posted.
+            pub events: Vec<String>,
+            /// The node names that exist.
+            pub nodes: Vec<String>,
         }
 
         impl PodStore {
@@ -1993,6 +2339,32 @@ mod tests {
             } else {
                 serde_json::from_slice(body).unwrap()
             };
+            if path.contains("/events") {
+                store
+                    .events
+                    .push(body["message"].as_str().unwrap_or_default().to_string());
+                return json(201, &body);
+            }
+            if let Some((_, node)) = path.split_once("/nodes/") {
+                return match store.nodes.iter().any(|n| n == node) {
+                    true => json(
+                        200,
+                        &serde_json::json!({"apiVersion": "v1", "kind": "Node",
+                            "metadata": {"name": node}}),
+                    ),
+                    false => status(404, "NotFound"),
+                };
+            }
+            if path.ends_with("/status") {
+                let Some(mut pod) = store.pod.clone() else {
+                    return status(404, "NotFound");
+                };
+                let conditions =
+                    serde_json::from_value(body["status"]["conditions"].clone()).unwrap();
+                pod.status.get_or_insert_with(Default::default).conditions = Some(conditions);
+                store.put(pod);
+                return json(200, store.pod.as_ref().unwrap());
+            }
             let differs = |want: &serde_json::Value, have: &Option<String>| {
                 want.as_str().is_some_and(|w| Some(w) != have.as_deref())
             };
@@ -2078,6 +2450,7 @@ mod tests {
         }
     }
 
+    use crate::control_client::InMemoryControl;
     use fake_api::PodStore;
     use http::Method;
 
@@ -2117,6 +2490,7 @@ mod tests {
             hold_key: hold_key(identity),
             holds: Mutex::default(),
             bringup_failures: Mutex::default(),
+            blocked: Mutex::default(),
             this: this.clone(),
         })
     }
@@ -2367,5 +2741,228 @@ mod tests {
             panic!("held");
         };
         assert!(store.lock().unwrap().annotation(&a).is_some());
+    }
+
+    // ---- a pod that may hold what the log does not ----
+
+    fn held() -> UnshippedReport {
+        UnshippedReport {
+            journal: 3,
+            ..Default::default()
+        }
+    }
+
+    /// A running engine pod on node `n1`, which exists. The fake API has no
+    /// exec, so its engine cannot be asked anything.
+    fn running_pod(annotations: &[(&str, String)]) -> Arc<Mutex<PodStore>> {
+        let store = store_with(annotations);
+        {
+            let mut s = store.lock().unwrap();
+            let mut pod = s.pod.clone().unwrap();
+            pod.status = Some(
+                serde_json::from_value(serde_json::json!({"phase": "Running",
+                    "containerStatuses": [{"name": "engine", "image": "i", "imageID": "",
+                        "ready": true, "restartCount": 0,
+                        "state": {"running": {}}}]}))
+                .unwrap(),
+            );
+            pod.spec.get_or_insert_with(Default::default).node_name = Some("n1".into());
+            s.put(pod);
+            s.nodes = vec!["n1".into()];
+        }
+        store
+    }
+
+    fn set_phase(store: &Arc<Mutex<PodStore>>, phase: &str) {
+        let mut s = store.lock().unwrap();
+        let mut pod = s.pod.clone().unwrap();
+        pod.status.get_or_insert_with(Default::default).phase = Some(phase.into());
+        s.put(pod);
+    }
+
+    /// A pod whose engine cannot be asked stays, and says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_keeps_a_pod_whose_engine_does_not_answer() {
+        let store = running_pod(&[]);
+        let r = replica(&store, "replica-a");
+        r.retire_started(POD).await.unwrap();
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s.count(&Method::DELETE), 0);
+            assert!(s.pod.is_some());
+            assert_eq!(
+                s.annotation(ANNOTATION_RETIRING),
+                None,
+                "the mark is lifted"
+            );
+            let conditions = s.pod.as_ref().unwrap().status.as_ref().unwrap();
+            let condition = &conditions.conditions.as_ref().unwrap()[0];
+            assert_eq!(condition.type_, CONDITION_BLOCKED);
+            let message = condition.message.as_deref().unwrap();
+            assert!(message.contains(POD), "{message}");
+            assert!(
+                message.contains("force-delete=discard-unshipped"),
+                "{message}"
+            );
+            assert_eq!(s.events.len(), 1);
+        }
+        // Again at once: backing off, nothing is asked.
+        r.retire_started(POD).await.unwrap();
+        assert_eq!(store.lock().unwrap().events.len(), 1);
+        // Later, on its own.
+        tokio::time::sleep(RETRY_MIN + Duration::from_secs(1)).await;
+        assert_eq!(store.lock().unwrap().events.len(), 2);
+        assert_eq!(store.lock().unwrap().count(&Method::DELETE), 0);
+        // The annotation deletes it, backing off or not, and says what is lost.
+        store
+            .lock()
+            .unwrap()
+            .annotate(ANNOTATION_FORCE_DELETE, Some(FORCE_DELETE.into()));
+        r.retire_started(POD).await.unwrap();
+        let s = store.lock().unwrap();
+        assert!(s.pod.is_none());
+        assert!(
+            s.events.last().unwrap().contains("deleted by force"),
+            "{:?}",
+            s.events
+        );
+    }
+
+    /// A pod made from a forced one's spec is not forced.
+    #[test]
+    fn a_respawned_pod_is_not_forced() {
+        let annotations = [(ANNOTATION_FORCE_DELETE.to_string(), FORCE_DELETE.into())];
+        let stripped = without_holds(Some(annotations.into())).unwrap();
+        assert!(stripped.is_empty(), "{stripped:?}");
+    }
+
+    #[tokio::test]
+    async fn only_the_force_value_forces() {
+        let store = running_pod(&[(ANNOTATION_FORCE_DELETE, "true".into())]);
+        replica(&store, "replica-a")
+            .retire_started(POD)
+            .await
+            .unwrap();
+        assert!(store.lock().unwrap().pod.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_delete_takes_a_pod_that_never_ran() {
+        let store = store_with(&[]);
+        set_phase(&store, "Pending");
+        replica(&store, "replica-a")
+            .retire_started(POD)
+            .await
+            .unwrap();
+        let s = store.lock().unwrap();
+        assert!(s.pod.is_none());
+        assert!(s.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_terminated_pod_or_one_on_a_lost_node_goes_and_says_what_is_lost() {
+        for lost_node in [false, true] {
+            let store = running_pod(&[]);
+            if lost_node {
+                store.lock().unwrap().nodes.clear();
+            } else {
+                set_phase(&store, "Failed");
+            }
+            replica(&store, "replica-a")
+                .retire_started(POD)
+                .await
+                .unwrap();
+            let s = store.lock().unwrap();
+            assert!(s.pod.is_none());
+            let said = s.events.last().unwrap();
+            let want = if lost_node {
+                "no longer exists"
+            } else {
+                "has terminated"
+            };
+            assert!(said.contains(want), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_cannot_leave_is_asked_what_it_holds() {
+        let fs = InMemoryControl::default();
+        assert_eq!(ask_to_go(POD, &fs).await, Answer::Left);
+        for (report, want) in [
+            (Some(UnshippedReport::default()), Answer::Clean),
+            (Some(held()), Answer::Holds(held())),
+        ] {
+            fs.refuse_next_leaves(1);
+            fs.set_unshipped(report);
+            assert_eq!(ask_to_go(POD, &fs).await, want);
+        }
+        fs.refuse_next_leaves(1);
+        fs.set_unshipped(None);
+        assert!(matches!(ask_to_go(POD, &fs).await, Answer::Silent(_)));
+    }
+
+    #[tokio::test]
+    async fn the_engines_answer_decides() {
+        for (answer, deleted) in [
+            (Answer::Left, true),
+            (Answer::Clean, true),
+            (Answer::AwaitingUnlock, true),
+            (Answer::Holds(held()), false),
+            (Answer::Silent("timed out".into()), false),
+        ] {
+            let store = running_pod(&[(
+                ANNOTATION_RETIRING,
+                format!("{} {}", hold_key("replica-a"), now_ms()),
+            )]);
+            let r = replica(&store, "replica-a");
+            let fenced = r.renew_mark(POD).await.unwrap().unwrap();
+            assert_eq!(
+                r.delete_if_allowed(POD, fenced, answer.clone())
+                    .await
+                    .unwrap(),
+                deleted,
+                "{answer:?}"
+            );
+            assert_eq!(store.lock().unwrap().pod.is_none(), deleted, "{answer:?}");
+            if let Answer::Holds(_) = answer {
+                let s = store.lock().unwrap();
+                assert!(s.events[0].contains("3 journal rows"), "{:?}", s.events);
+            }
+        }
+        // Waiting for credentials after a restart: its store may hold anything.
+        let mut pod = running_pod(&[]).lock().unwrap().pod.clone().unwrap();
+        pod.status
+            .as_mut()
+            .unwrap()
+            .container_statuses
+            .as_mut()
+            .unwrap()[0]
+            .restart_count = 1;
+        assert!(matches!(
+            judge(&Answer::AwaitingUnlock, &pod, false),
+            Verdict::Keep(_)
+        ));
+    }
+
+    /// Pending after a restart is not "never ran".
+    #[test]
+    fn a_pod_that_restarted_has_run() {
+        let mut pod = running_pod(&[]).lock().unwrap().pod.clone().unwrap();
+        let status = pod.status.as_mut().unwrap();
+        status.phase = Some("Pending".into());
+        assert!(!never_ran(&pod), "a running container");
+        let c = &mut pod
+            .status
+            .as_mut()
+            .unwrap()
+            .container_statuses
+            .as_mut()
+            .unwrap()[0];
+        c.state = None;
+        c.restart_count = 1;
+        assert!(!never_ran(&pod));
+        assert_eq!(retry_after(1), RETRY_MIN);
+        assert_eq!(retry_after(2), 2 * RETRY_MIN);
+        assert_eq!(retry_after(40), RETRY_MAX);
     }
 }

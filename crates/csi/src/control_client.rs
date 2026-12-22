@@ -18,8 +18,8 @@ use constellation_control::proto::types::{
     Ack, CloneParams, DeleteParams, DirectoryListing, FileStat, FsCreateParams, FsCreated,
     FsListing, FsUnlockParams, HandoffParams, HandoffReport, LeaveParams, MkdirParams, PeerListing,
     Pong, QuotaStatus, RenameParams, SnapshotCreateParams, SnapshotCreated, SnapshotDeleteParams,
-    SnapshotHeld, SnapshotHoldParams, SnapshotListParams, SnapshotListing, ViewInfo,
-    ViewListParams, ViewListing, ViewMountParams, ViewStatsParams, ViewStatsReport,
+    SnapshotHeld, SnapshotHoldParams, SnapshotListParams, SnapshotListing, UnshippedReport,
+    ViewInfo, ViewListParams, ViewListing, ViewMountParams, ViewStatsParams, ViewStatsReport,
     ViewUnmountParams, XattrParams, XattrResult,
 };
 use constellation_control::proto::ControlError;
@@ -151,6 +151,12 @@ pub trait ControlClient: Send + Sync {
         ))
     }
     async fn node_leave(&self, params: LeaveParams) -> Result<Ack, ControlError>;
+    /// `node.unshipped`: what only the engine's state dir holds.
+    async fn node_unshipped(&self) -> Result<UnshippedReport, ControlError> {
+        Err(ControlError::unsupported(
+            "node.unshipped is not wired here",
+        ))
+    }
     /// `node.status`'s `node_id`: the engine's own registry id (the
     /// registry sweep of [`crate::purge`] keeps it).
     async fn node_id(&self) -> Result<u64, ControlError> {

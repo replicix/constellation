@@ -13,8 +13,8 @@ use constellation_control::proto::types::{
     HandoffReport, HandoffState, HandoffTarget, LeaveParams, MkdirParams, MountSource, PeerListing,
     Pong, QuotaStatus, RenameParams, SizeState, SnapshotCreateParams, SnapshotCreated,
     SnapshotDeleteParams, SnapshotHeld, SnapshotHoldParams, SnapshotListParams, SnapshotListing,
-    SnapshotStatus, ViewInfo, ViewListParams, ViewListing, ViewMountParams, ViewStatsParams,
-    ViewStatsReport, ViewUnmountParams, XattrOp, XattrParams, XattrResult,
+    SnapshotStatus, UnshippedReport, ViewInfo, ViewListParams, ViewListing, ViewMountParams,
+    ViewStatsParams, ViewStatsReport, ViewUnmountParams, XattrOp, XattrParams, XattrResult,
 };
 use constellation_control::proto::ControlError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,6 +163,7 @@ pub struct InMemoryControl {
     readdir_failures: Mutex<BTreeMap<String, ControlError>>,
     /// How many of the next `node.leave` calls are refused.
     leave_refusals: AtomicU32,
+    unshipped: std::sync::Mutex<Option<UnshippedReport>>,
 }
 
 /// [`InMemoryControl`]'s side of a socket handoff (plan 37 §8): the
@@ -244,6 +245,7 @@ impl InMemoryControl {
             leaves: Mutex::default(),
             readdir_failures: Mutex::default(),
             leave_refusals: AtomicU32::new(0),
+            unshipped: Default::default(),
         }
     }
 
@@ -685,6 +687,11 @@ impl InMemoryControl {
     /// one (`Unavailable`: a relay that broke mid-purge); `u64::MAX` heals.
     pub fn allow_deletes(&self, n: u64) {
         self.delete_allowance.store(n, Ordering::SeqCst);
+    }
+
+    /// What `node.unshipped` answers (`None`: it cannot).
+    pub fn set_unshipped(&self, report: Option<UnshippedReport>) {
+        *self.unshipped.lock().unwrap() = report;
     }
 
     /// Refuse the next `n` `node.leave` calls (as an open continuation
@@ -1681,6 +1688,14 @@ impl ControlClient for InMemoryControl {
             self.peers.lock().unwrap().retain(|p| p.node_id != id);
         }
         Ok(Ack::new("left"))
+    }
+
+    async fn node_unshipped(&self) -> Result<UnshippedReport, ControlError> {
+        self.note("node.unshipped");
+        self.unshipped
+            .lock()
+            .unwrap()
+            .ok_or_else(|| ControlError::unsupported("no report set"))
     }
 
     async fn node_enrolled(&self) -> Result<bool, ControlError> {
