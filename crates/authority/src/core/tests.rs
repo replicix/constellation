@@ -45098,6 +45098,232 @@ mod locks {
         }
     }
 
+    /// ADR-55: the old root lives on as the holder of its own sticky stream
+    /// and grants in it after its final mirror (that route never asks
+    /// `lock_final_blocks`): the mirror's records of that stream are not the
+    /// last word, live or lapsed. Here the stream is released, drained, to the
+    /// successor, whose note lists nothing of the old record (the deposed root
+    /// dropped its table), and the old holder's late renewal follows.
+    #[test]
+    fn a_successor_does_not_trust_the_final_mirror_for_the_old_roots_own_stream() {
+        let key = (1, 1, 9_999, 1);
+        for lapsed in [false, true] {
+            let mut h = Harness::new(2);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+            let ino = h.meta.allocate_ino(dir).unwrap();
+            crate::replica::Replica::apply_segment(
+                &h.meta,
+                1,
+                1,
+                0,
+                &[],
+                &[],
+                &[
+                    LogRecord::Mkdir {
+                        parent: ROOT_INO,
+                        name: "d".into(),
+                        ino: dir,
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        time_ns: 1,
+                    },
+                    LogRecord::Create {
+                        parent: dir,
+                        name: "f".into(),
+                        ino,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        time_ns: 2,
+                    },
+                    LogRecord::delegate_one(1, 7, dir, constellation_meta::SubtreeKind::Sticky),
+                ],
+            )
+            .unwrap();
+            h.core.lease.cached_holder = Some(1);
+            let id = GrantId { node: 1, seq: 4 };
+            let wire = constellation_meta::locks::GrantWire {
+                id,
+                node: 3,
+                ino,
+                mode: X,
+                until_ms: 0,
+                recalled: false,
+                gen: 7,
+                confirmed: constellation_meta::locks::Grant::MINTED,
+                settled: true,
+                lapsed,
+            };
+            h.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockMirror {
+                    ver: 1,
+                    grants: vec![wire],
+                    floor: Position::ZERO,
+                    final_for: Some(key),
+                },
+            });
+            h.hold(2, None);
+            h.set_lease_end(Ms(h.now.0 + 1_000_000));
+            h.core.lease.prev_holder = Some(1);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            h.core.lk.takeover_prev = Some(key);
+            let now = h.clk();
+            h.core.lock_install_mirror(now, &h.meta);
+            assert_eq!(h.core.stats.lock_mirror_final_installed, 1);
+            let held = h.meta.locks().get(id).is_some();
+            assert_eq!(held, !lapsed, "the mirrored record");
+            release_answer(&mut h, 1, 7, Default::default());
+            assert!(h.core.dl.gens[&7].ended, "the stream is not released");
+            let r = renew_from(&mut h, 3, 30, ino, id, true);
+            assert_eq!(r, LockRenewResult::Lost, "lapsed: {lapsed}");
+        }
+    }
+
+    /// ADR-55, the premise of the successor's distrust: a deposed root keeps
+    /// the stream it holds, renews it with the successor and grants in it
+    /// again, the inode it had granted before its deposition included (its
+    /// table was dropped with the lease).
+    #[test]
+    fn a_deposed_root_grants_in_its_own_stream_again() {
+        use super::root_own_sticky::{
+            archive_and_step, own_grant_of, root_dominates, root_with_peer,
+        };
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        let gen = own_grant_of(&h, dirs[0]).expect("the root's own grant").gen;
+        archive_and_step(&mut h);
+        let f = h.meta.allocate_ino(dirs[0]).unwrap();
+        let op = MutateOp::Create {
+            parent: dirs[0],
+            name: "lk".into(),
+            ino: f,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        // The root renews its own stream (inline) until the grant goes.
+        let fire = |h: &mut Harness| {
+            h.advance(100);
+            let due: Vec<TimerId> = h
+                .core
+                .timers
+                .keys()
+                .copied()
+                .filter(|id| h.core.timer_ms(*id).is_some_and(|at| at.0 <= h.now.0))
+                .collect();
+            let mut out = Vec::new();
+            for id in due {
+                if h.core.timer_ms(id).is_some() {
+                    out.extend(h.step(Event::Timer { id }));
+                }
+            }
+            out.extend(h.step(Event::Control {
+                op: OpId(1 << 40),
+                req: Control::Nudge,
+            }));
+            out
+        };
+        for _ in 0..5 {
+            fire(&mut h);
+        }
+        let out = request(&mut h, 2, 7, f, X, false);
+        let (x, _) = granted(&lock_replies(&out)[0].2);
+        assert_eq!(h.meta.locks().get(x).expect("granted").gen, gen);
+
+        let now = h.clk();
+        let mut out = Vec::new();
+        h.core.deposed(now, 2, 2, 1, &h.meta, &mut out);
+        // (Any event runs what follows a lost lease.)
+        fire(&mut h);
+        assert!(h.meta.locks().get(x).is_none(), "the table is kept");
+        assert!(!h.core.dl.mine[&gen].stopped, "the stream is stopped");
+
+        // Past the lease and the old grant; node 2 answers every renewal.
+        let mut renewals = 0;
+        for _ in 0..200 {
+            let out = fire(&mut h);
+            let req = sends(&out).into_iter().find_map(|(to, m)| match m {
+                PeerMsg::DelegRenew { req, gen: g, .. } if to == 2 && *g == gen => Some(*req),
+                _ => None,
+            });
+            if let Some(req) = req {
+                renewals += 1;
+                let mut answer = super::renewed(&h, req, gen, 5_000);
+                if let Event::Peer {
+                    from,
+                    msg: PeerMsg::DelegRenewed { lock_cut_at, .. },
+                } = &mut answer
+                {
+                    *from = 2;
+                    *lock_cut_at = h.now.0;
+                }
+                h.step(answer);
+            }
+        }
+        assert!(
+            renewals > 0,
+            "the deposed root renews its stream with nobody"
+        );
+        assert!(!h.core.lease.usable(h.clk(), &h.core.cfg));
+        let out = request(&mut h, 3, 8, f, X, false);
+        let (y, _) = granted(&lock_replies(&out)[0].2);
+        assert_eq!(h.meta.locks().get(y).expect("granted").gen, gen);
+    }
+
+    /// The other way to a mint the final mirror never saw: a continuation
+    /// epoch's hold. Over the body the root has already spoken for it grants
+    /// nothing (the final mirror blocks its own table), and after the epoch's
+    /// close let that body go (`lease.held == None`, so no key and no block)
+    /// a re-hold has no lease to cap a grant by (`lock_cap_ms` is 0). The
+    /// close and the re-hold are the lease keeper's calls, without an epoch.
+    #[test]
+    fn a_hold_after_a_final_mirror_grants_nothing() {
+        let (mut h, ino) = holder_with_file();
+        {
+            let lease = &mut h.core.lease.held.as_mut().unwrap().0;
+            lease.backups = vec![2];
+            lease.ack_policy = replicix_objcas::AckPolicy::Backup;
+        }
+        let tick = timers(&request(&mut h, 4, 7, ino, S, false), TimerKind::LockFinal);
+        let g = h.meta.locks().held_count();
+        h.now = h.core.timer_ms(tick[0]).unwrap();
+        h.step(Event::Timer { id: tick[0] });
+        assert_eq!(h.core.stats.lock_mirror_final_sent, 1);
+        // Nothing to conflict with: a refusal is not the table's.
+        let other = {
+            let op = h.create("g");
+            let MutateOp::Create { ino, .. } = op else {
+                unreachable!()
+            };
+            constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            ino
+        };
+        let granted_now = |h: &mut Harness, req: u64| {
+            let out = request(h, 5, req, other, X, false);
+            lock_replies(&out)
+                .iter()
+                .any(|(_, _, o)| matches!(o, LockOutcome::Granted { .. }))
+        };
+        let now = h.clk();
+        h.core.lease.adopt_epoch_hold(now, 2);
+        assert!(h.core.lease.usable(h.clk(), &h.core.cfg));
+        assert!(h.core.lock_final_blocks(), "the body spoken for is held");
+        assert!(!granted_now(&mut h, 8), "a hold over the spoken body");
+        h.core.lease.release_local();
+        let now = h.clk();
+        h.core.lease.adopt_epoch_hold(now, 3);
+        assert!(h.core.lease.usable(h.clk(), &h.core.cfg));
+        assert!(!h.core.lock_final_blocks(), "no body, no block");
+        assert!(!granted_now(&mut h, 9), "a re-hold with no lease held");
+        assert!(h.meta.locks().held_count() <= g);
+    }
+
     /// The old root's last word: when its lease is no longer usable it sends
     /// its backups its whole table as the final mirror of that lease (a timer
     /// at the usable end brings it about), names the lease, and adds nothing
