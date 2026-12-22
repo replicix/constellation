@@ -122,11 +122,10 @@ pub fn inspect_store(db: &Path) -> Result<Option<StoreSummary>, InspectError> {
 }
 
 impl Meta {
-    /// [`inspect_store`]'s reading of an open store.
-    fn summary(&self) -> Result<StoreSummary, MetaError> {
-        let left = self.kv_get("left")?.as_deref() == Some("1");
+    /// What this store holds that the log does not carry yet.
+    pub fn unshipped(&self) -> Result<Unshipped, MetaError> {
         let mut held_for_others = 0;
-        if !left {
+        if !self.left()? {
             let r = self.db.read_tx();
             for guard in r.iter(&self.backup_tail) {
                 let (key, value) = guard.into_inner()?;
@@ -135,15 +134,24 @@ impl Meta {
                 }
             }
         }
+        Ok(Unshipped {
+            journal: self.journal_len()?,
+            uploads: self.pending_upload_count()?,
+            replays: self.pending_replays()?.len() as u64,
+            held_for_others,
+        })
+    }
+
+    fn left(&self) -> Result<bool, MetaError> {
+        Ok(self.kv_get("left")?.as_deref() == Some("1"))
+    }
+
+    /// [`inspect_store`]'s reading of an open store.
+    fn summary(&self) -> Result<StoreSummary, MetaError> {
         Ok(StoreSummary {
             node_id: self.kv_get("node_id")?,
-            left,
-            unshipped: Unshipped {
-                journal: self.journal_len()?,
-                uploads: self.pending_upload_count()?,
-                replays: self.pending_replays()?.len() as u64,
-                held_for_others,
-            },
+            left: self.left()?,
+            unshipped: self.unshipped()?,
         })
     }
 }
