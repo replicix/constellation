@@ -143,8 +143,14 @@ clean if changes made there are only on its disk. `umount` and the daemon
 then exit non-zero and say how many changes are left. Keep the state
 directory and start the node again: it ships them then. An engine pod of
 the CSI driver restarts on the same state dir by itself after such an
-exit. What the node holds for other nodes does not make the unmount fail;
-one line says how much it is.
+exit.
+
+The same holds for changes this disk only has a copy of: those made here that
+another node answered, and those it holds as another node's backup. Should
+that node die for good, this copy is the last one. An unmounting node takes no
+more such copies (the other node then stops counting on it) and waits up to 10
+seconds for what it has to reach S3; without any it does not wait. If some are
+still not there, the unmount is not clean, with the same advice.
 
 - **Ctrl-C** stops the waiting, not the drain: the daemon drains on in
   the background and exits when it is done (`umount` says so and exits

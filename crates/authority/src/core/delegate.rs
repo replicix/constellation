@@ -2079,6 +2079,9 @@ pub(crate) struct DelegationState {
     /// This node is leaving: its release notes say so to the root, and it
     /// installs no grant from here on.
     pub leave_self: bool,
+    /// This node unmounts: it takes no copy of another node's rows any more,
+    /// as one that leaves ([`Core::takes_copies`]). Until the process ends.
+    pub unmounting: bool,
     /// What of other nodes' rows this node's own leave waits for, as of the
     /// last look (`status`).
     pub leave_waits_on: Option<String>,
@@ -8141,7 +8144,7 @@ impl Core {
     ) {
         self.note_foreign(now, replica, out);
         // (Not taken either: what this node has it waits for.)
-        if self.dl.leave_silent {
+        if self.dl.leave_silent || self.dl.unmounting {
             self.stats.backup_acks_withheld += 1;
             return;
         }
@@ -19429,6 +19432,12 @@ impl Core {
         self.leave_wait_arm(now, out);
     }
 
+    /// Whether this node still acknowledges the holder's rows: not once it
+    /// leaves or unmounts, for it would have to keep them.
+    pub(crate) fn takes_copies(&self) -> bool {
+        !self.dl.leave_self && !self.dl.unmounting
+    }
+
     // ------------------------------------------- the holder's own release
 
     /// The sticky subtrees of stream `gen` this node holds and honours.
@@ -19499,6 +19508,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        self.dl.unmounting |= why == StickyReleaseWhy::Unmount;
         let asked: BTreeSet<Ino> = dirs.into_iter().collect();
         let mut parts: BTreeMap<u64, BTreeSet<Ino>> = BTreeMap::new();
         let mut found: BTreeSet<Ino> = BTreeSet::new();

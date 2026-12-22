@@ -339,8 +339,8 @@ pub enum SpecKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct SpecRow {
-    kind: SpecKind,
+pub(super) struct SpecRow {
+    pub(super) kind: SpecKind,
     /// What a redo re-applies: the records actually handed to the apply
     /// path (a foreign record suppressed by this node's own pending
     /// journal is left out, so the redo cannot resurrect it). Empty for a

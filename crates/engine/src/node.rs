@@ -415,8 +415,6 @@ pub struct Engine {
     drop_sessions_deferred: AtomicU64,
     /// Why the shutdown could not ship everything, when it could not.
     shutdown_error: Mutex<Option<String>>,
-    /// [`Self::shutdown_note`].
-    shutdown_note: Mutex<Option<String>>,
     /// Plan 31 C8: the host's lifecycle events, applied.
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
 }
@@ -2039,7 +2037,6 @@ impl Engine {
             shutdown_started: AtomicBool::new(false),
             drop_sessions_deferred: AtomicU64::new(0),
             shutdown_error: Mutex::new(None),
-            shutdown_note: Mutex::new(None),
         })
     }
 
@@ -2643,7 +2640,7 @@ impl Engine {
         }
         // The store says what is left, whatever the drain answered.
         let drained = self.drain_for_shutdown(withdraw_holds);
-        let result = match (drained, self.left_unshipped()) {
+        let result = match (drained, self.left_unshipped(withdraw_holds)) {
             (Ok(()), None) => Ok(()),
             (Err(error), None) => {
                 tracing::warn!(
@@ -2684,19 +2681,29 @@ impl Engine {
         result
     }
 
-    /// What a clean node-wide shutdown left here for other nodes, if anything.
-    pub fn shutdown_note(&self) -> Option<String> {
-        self.shutdown_note.lock().unwrap().clone()
-    }
-
     /// Why the node-wide shutdown left something unshipped, if it did.
     pub fn shutdown_error(&self) -> Option<String> {
         self.shutdown_error.lock().unwrap().clone()
     }
 
-    /// What an exiting node leaves of its own for its next mount, or `None`
-    /// when nothing is left. What cannot be read counts as left.
-    fn left_unshipped(&self) -> Option<String> {
+    /// Bring the replica to the log's end.
+    async fn tail_to_head(&self) {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        if self
+            .sync_tx
+            .send(crate::sync::SyncRequest::TailToHead { reply })
+            .is_ok()
+        {
+            // (Failed or not, the store says what the log has.)
+            let _ = receive.await;
+        }
+    }
+
+    /// What an exiting node leaves for its next mount that is not in S3, or
+    /// `None` when nothing is left. What cannot be read counts as left.
+    /// `copies`: also what other nodes answered or have here, which may be the
+    /// last copy (a successor image goes on holding it).
+    fn left_unshipped(&self, copies: bool) -> Option<String> {
         let held = match self.meta.unshipped() {
             Ok(held) => held,
             Err(e) => {
@@ -2705,42 +2712,50 @@ impl Engine {
                 ))
             }
         };
-        let mut others = String::new();
-        if held.held_for_others > 0 {
-            others = format!(
-                "{} transaction(s) held here for other nodes are not in the log yet",
+        let mut left = Vec::new();
+        if !held.own_is_empty() {
+            left.push(format!(
+                "{} change(s) are only on this node's disk: journal backlog {} record(s), {} \
+                 operation(s) to run again, {} pending chunk upload(s)",
+                held.own_changes(),
+                held.journal,
+                held.replays,
+                held.uploads
+            ));
+        }
+        if copies && held.awaiting_log > 0 {
+            let root = self.lease.status();
+            let nodes = self
+                .meta
+                .answered_by((root.epoch, root.holder))
+                .unwrap_or_default();
+            let who = match nodes.iter().map(u64::to_string).collect::<Vec<_>>() {
+                nodes if nodes.is_empty() => "another node".to_string(),
+                nodes => format!("node {}", nodes.join(", ")),
+            };
+            left.push(format!(
+                "{} change(s) that {who} answered are not in S3 yet; this disk has a copy",
+                held.awaiting_log
+            ));
+        }
+        if copies && held.held_for_others > 0 {
+            left.push(format!(
+                "{} transaction(s) held here for other nodes are not in S3 yet; this disk has \
+                 a copy",
                 held.held_for_others
-            );
+            ));
         }
-        if held.own_is_empty() {
-            if !others.is_empty() {
-                tracing::warn!("{others}");
-                *self.shutdown_note.lock().unwrap() = Some(others);
-            }
-            return None;
-        }
-        let mut left = format!(
-            "{} change(s) are only on this node's disk: journal backlog {} record(s), {} \
-             operation(s) to run again, {} pending chunk upload(s)",
-            held.own_changes(),
-            held.journal,
-            held.replays,
-            held.uploads
-        );
         let lost = self.meta.held_summary();
         if lost.transactions > 0 {
-            left.push_str(&format!(
-                ", {} transaction(s) held back behind unrecoverable chunks of inode(s) {:?} \
+            left.push(format!(
+                "{} transaction(s) held back behind unrecoverable chunks of inode(s) {:?} \
                  (`constellation status` lists them; `constellation repair drop-held <ino>` \
                  discards them into a conflict copy)",
                 lost.transactions,
                 lost.inodes.keys().collect::<Vec<_>>()
             ));
         }
-        if !others.is_empty() {
-            left.push_str(&format!("; {others}"));
-        }
-        Some(left)
+        (!left.is_empty()).then(|| left.join("; "))
     }
 
     fn drain_for_shutdown(&self, withdraw_holds: bool) -> Result<()> {
@@ -2804,6 +2819,19 @@ impl Engine {
                     Ok(done) => tracing::info!(%done, "unmount: sticky grants released"),
                     Err(error) => tracing::warn!(%error, "unmount: sticky grants not released"),
                 }
+            }
+            // What another node answered, or has a copy of here (no more are
+            // taken since the release above), and has not shipped: if it dies
+            // for good, this disk has the last copy. (A successor image has
+            // the same disk.)
+            if withdraw_holds {
+                let bound = LOG_WAIT.min(shutdown_stall_limit() / 2);
+                let awaited = || {
+                    self.meta
+                        .unshipped()
+                        .map_or(true, |held| held.awaiting_log + held.held_for_others > 0)
+                };
+                wait_for_log(bound, awaited, || self.tail_to_head()).await;
             }
             // Plan 30 M5: the final flush + publish + release is the core's
             // `Control::Shutdown` — a release like any other (nothing new
@@ -3067,6 +3095,31 @@ impl Engine {
     /// Plan 31 C8: the host's lifecycle, as this engine applies it.
     pub fn lifecycle(&self) -> &Arc<crate::lifecycle::Lifecycle> {
         &self.lifecycle
+    }
+}
+
+/// How long an unmount waits for the log to have what other nodes answered
+/// this one for or have a copy of here: they normally ship within a second or
+/// so.
+const LOG_WAIT: Duration = Duration::from_secs(10);
+
+/// While something is `awaited`, `tail` the log and look again, for `bound` at
+/// most. Without anything awaited no time passes and nothing is asked.
+async fn wait_for_log<F: std::future::Future<Output = ()>>(
+    bound: Duration,
+    awaited: impl Fn() -> bool,
+    tail: impl Fn() -> F,
+) {
+    let look = async {
+        while awaited() {
+            tail().await;
+            if awaited() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    if tokio::time::timeout(bound, look).await.is_err() {
+        tracing::warn!("what this disk has a copy of is not in the log after {bound:?}");
     }
 }
 
@@ -3613,10 +3666,106 @@ mod tests {
         holder.shutdown().expect("a clean shutdown");
     }
 
-    /// What is held for other nodes is said and is no failure; what cannot be
-    /// read counts as left.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_log_ends_with_it_or_at_its_bound() {
+        use std::cell::Cell;
+        let waited = |ships_after: usize| async move {
+            let tails = Cell::new(0);
+            let began = tokio::time::Instant::now();
+            wait_for_log(
+                LOG_WAIT,
+                || tails.get() < ships_after,
+                || async { tails.set(tails.get() + 1) },
+            )
+            .await;
+            (tails.get(), began.elapsed())
+        };
+        assert_eq!(waited(0).await, (0, Duration::ZERO), "nothing awaited");
+        assert_eq!(waited(1).await, (1, Duration::ZERO), "in the log already");
+        let (tails, took) = waited(4).await;
+        assert_eq!(tails, 4);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let (_, took) = waited(usize::MAX).await;
+        assert_eq!(took, LOG_WAIT);
+        // A log that cannot be read does not hold the unmount up either.
+        let began = tokio::time::Instant::now();
+        wait_for_log(LOG_WAIT, || true, std::future::pending).await;
+        assert_eq!(began.elapsed(), LOG_WAIT);
+    }
+
+    /// An operation another node answered that the log never gets: the unmount
+    /// waits its bound, then names it. Without one it does not wait.
     #[test]
-    fn a_shutdown_tells_its_own_changes_from_other_nodes() {
+    fn a_shutdown_waits_for_what_another_node_answered() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let start = |state: &str| {
+            Engine::start(
+                config(&rt, &backend, root.path().join(state)),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start")
+        };
+        let began = Instant::now();
+        start("idle").shutdown().expect("clean");
+        assert!(began.elapsed() < LOG_WAIT, "{:?}", began.elapsed());
+
+        let node = start("node");
+        let rid = constellation_meta::Rid {
+            node: node.node_id(),
+            incarnation: 1,
+            seq: 1,
+        };
+        let ino = (7 << 40) | 1;
+        let op = constellation_meta::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "f".into(),
+            ino,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        let records = [
+            constellation_meta::LogRecord::Create {
+                parent: ROOT_INO,
+                name: "f".into(),
+                ino,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            constellation_meta::LogRecord::Completed { rid },
+        ];
+        assert!(node
+            .meta()
+            .install_shadow(rid, 1 << 20, &op, &records)
+            .unwrap()
+            .installed());
+        let began = Instant::now();
+        let said = node.shutdown().expect_err("not in the log").to_string();
+        assert!(began.elapsed() >= LOG_WAIT, "{:?}", began.elapsed());
+        assert!(
+            said.contains("1 change(s) that another node answered are not in S3 yet")
+                && said.contains("Keep the state directory")
+                && !said.contains("only on this node's disk"),
+            "{said}"
+        );
+        assert_eq!(node.shutdown_error(), Some(said));
+        assert_eq!(node.meta().unshipped().unwrap().awaiting_log, 1);
+    }
+
+    /// What is held for other nodes counts, except for a successor image; so
+    /// does what cannot be read.
+    #[test]
+    fn a_shutdown_counts_what_it_holds_for_other_nodes() {
         let root = tempfile::tempdir().unwrap();
         let backend = format!("file://{}/backend", root.path().display());
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3633,7 +3782,7 @@ mod tests {
         .expect("Engine::start");
         constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 1);
         let unread = engine
-            .left_unshipped()
+            .left_unshipped(true)
             .expect("an unreadable store counts as left");
         assert!(unread.contains("cannot be read"), "{unread}");
 
@@ -3650,12 +3799,16 @@ mod tests {
             origin: (0, 0),
         };
         engine.meta().member_copy_put(1 << 40, 9, &[row]).unwrap();
-        engine.shutdown().expect("nothing of its own is left");
-        assert_eq!(engine.shutdown_error(), None);
-        let note = engine.shutdown_note().expect("the rows held are said");
+        let successor = engine.left_unshipped(false).unwrap_or_default();
         assert!(
-            note.contains("1 transaction(s) held here for other nodes"),
-            "{note}"
+            !successor.contains("held here"),
+            "it keeps them: {successor}"
+        );
+        let said = engine.shutdown().expect_err("the last copy").to_string();
+        assert!(
+            said.contains("1 transaction(s) held here for other nodes are not in S3 yet")
+                && said.contains("Keep the state directory"),
+            "{said}"
         );
     }
 

@@ -451,9 +451,10 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
 #[test]
 fn the_first_stream_acknowledgement_waits_for_its_note() {
     type Change = fn(&mut Core);
-    let meanwhile: [(&str, Change); 7] = [
+    let meanwhile: [(&str, Change); 8] = [
         ("nothing", |_| {}),
         ("leaves", |c| c.dl.leave_self = true),
+        ("unmounts", |c| c.dl.unmounting = true),
         ("closed", |c| c.epoch.open = false),
         ("replaced by a promise", |c| c.epoch.active = false),
         ("replaced, not active on disk", |c| {
@@ -1296,4 +1297,66 @@ fn an_abandoned_groups_answer_says_what_is_lost() {
             .is_some_and(|t| t.contains("answered ones too, are lost")),
         "{said:?}"
     );
+}
+
+/// `h` unmounts: what the engine asks for first (control 6).
+fn start_unmount(h: &mut Harness) -> Vec<Action> {
+    h.step(Event::Control {
+        op: OpId(6),
+        req: Control::StickyRelease {
+            dirs: Vec::new(),
+            wait: true,
+            why: crate::event::StickyReleaseWhy::Unmount,
+        },
+    })
+}
+
+/// A backup that unmounts takes no further row: the root answers no client on
+/// it, drops it once the log has what rests on it, and answers through the
+/// log. A suspension's release changes nothing.
+#[test]
+fn an_unmounting_backup_takes_no_more_rows_and_is_dropped() {
+    let mut p = Pair::new();
+    let one = p.write(1, "a");
+    assert_eq!(p.answered, vec![one]);
+    p.backup.step(Event::Control {
+        op: OpId(5),
+        req: Control::StickyRelease {
+            dirs: Vec::new(),
+            wait: true,
+            why: crate::event::StickyReleaseWhy::Suspend,
+        },
+    });
+    let two = p.write(2, "b");
+    assert_eq!(p.answered, vec![one, two], "a suspending node is a backup");
+
+    assert_eq!(
+        control_answer(&start_unmount(&mut p.backup), 6),
+        Some(Ok(()))
+    );
+    p.acks.clear();
+    let three = p.write(3, "c");
+    assert!(
+        !p.acks.is_empty() && p.acks.iter().all(|refused| *refused),
+        "{:?}",
+        p.acks
+    );
+    assert_eq!(p.answered, vec![one, two], "answered on a refused copy");
+    assert_eq!(tail_rids(&p.backup), vec![one, two], "took a row");
+    p.ship();
+    p.run(1_000);
+    p.ship();
+    p.run(1_000);
+    assert_eq!(p.root.core.lease.backups(), [0u64; 0], "still listed");
+    assert_eq!(p.answered, vec![one, two, three], "answered by the log");
+}
+
+/// Nor does it take a delegate's row, which it leaves unanswered.
+#[test]
+fn an_unmounting_backup_of_a_stream_takes_no_more_rows() {
+    let mut h = over_a_backed_stream(4);
+    assert_eq!(stream_append(&mut h, 1), Some(1));
+    start_unmount(&mut h);
+    assert_eq!(stream_append(&mut h, 2), None);
+    assert_eq!(h.meta.unshipped().unwrap().held_for_others, 1);
 }

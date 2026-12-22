@@ -133,21 +133,17 @@ pub const SHUTDOWN_RESULT: &str = "shutdown.result";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShutdownResult {
     /// The drain finished: every pending upload is in the backend and the
-    /// journal is shipped. What it held for other nodes, or empty.
-    Clean(String),
+    /// journal is shipped.
+    Clean,
     /// The drain could not ship everything; what is left stays in the
     /// state dir for the next mount. The daemon's own account of it.
     Unshipped(String),
 }
 
-pub(crate) fn record_shutdown_result(
-    state_dir: &std::path::Path,
-    result: &Result<()>,
-    note: Option<String>,
-) {
+pub(crate) fn record_shutdown_result(state_dir: &std::path::Path, result: &Result<()>) {
     let pid = std::process::id();
     let text = match result {
-        Ok(()) => format!("clean\n{pid}\n{}\n", note.unwrap_or_default()),
+        Ok(()) => format!("clean\n{pid}\n"),
         Err(e) => format!("unshipped\n{pid}\n{e:#}\n"),
     };
     // Whole or not at all: a reader never sees half a record.
@@ -181,7 +177,7 @@ pub fn read_shutdown_result(
     }
     let rest = lines.next().unwrap_or("").trim().to_string();
     match verdict {
-        "clean" => Some(ShutdownResult::Clean(rest)),
+        "clean" => Some(ShutdownResult::Clean),
         "unshipped" => Some(ShutdownResult::Unshipped(rest)),
         _ => None,
     }
@@ -1340,7 +1336,7 @@ impl NodeRuntime {
         // behind that make it look like a live daemon is still here.
         let state_dir = self.engine.state_dir();
         // Before the socket goes: a `umount` waiting for it reads this.
-        record_shutdown_result(state_dir, &result, self.engine.shutdown_note());
+        record_shutdown_result(state_dir, &result);
         constellation_control::transport::forget_socket(state_dir);
         let _ = std::fs::remove_file(state_dir.join("daemon.pid"));
         let (stopped, cv) = &self.stopped;
@@ -1856,7 +1852,7 @@ pub(crate) mod tests {
                 Some(std::process::id()),
                 since
             ),
-            Some(ShutdownResult::Clean(String::new()))
+            Some(ShutdownResult::Clean)
         );
 
         let node = start_node(rt.handle(), &backend, root.path().join("state-lost"));
@@ -1879,14 +1875,6 @@ pub(crate) mod tests {
         assert_eq!(
             read_shutdown_result(&root.path().join("state-lost"), None, since),
             Some(ShutdownResult::Unshipped(message))
-        );
-        // A clean one carries what was held for other nodes.
-        let held = root.path().join("state-held");
-        std::fs::create_dir(&held).unwrap();
-        record_shutdown_result(&held, &Ok(()), Some("2 held".into()));
-        assert_eq!(
-            read_shutdown_result(&held, None, since),
-            Some(ShutdownResult::Clean("2 held".into()))
         );
         // Another daemon's record, or an older one, is not this one's.
         assert_eq!(

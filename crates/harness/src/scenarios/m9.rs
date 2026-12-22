@@ -428,7 +428,42 @@ pub fn backup_departs(_seed: u64) -> Result<()> {
         print_ack(NAME, "A", &before);
         counter.reset();
         eprintln!("    {NAME}: backup {} departs", clients[departing].name);
-        clients[departing].unmount()?;
+        // A goes on writing meanwhile: the backup takes no more of its rows, so
+        // its exit does not wait for the last of them, and is clean.
+        let mount = clients[0].mnt.clone();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (status, unmount_took, meanwhile) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut took = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let name = format!("meanwhile-{}", took.len());
+                    took.push(write_timed(&mount.join(&name), name.as_bytes())?);
+                }
+                anyhow::Ok(took)
+            });
+            let started = Instant::now();
+            let status = clients[departing].unmount_exit(Duration::from_secs(60));
+            let took = started.elapsed();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            (status, took, writer.join().expect("the writer"))
+        });
+        let (status, meanwhile) = (status?, meanwhile.context("a write during the unmount")?);
+        let written_meanwhile = meanwhile.len();
+        eprintln!(
+            "    {NAME}: the backup's unmount took {unmount_took:?} (exit {status}); {} write(s) \
+             on A meanwhile, latency {}",
+            meanwhile.len(),
+            dist(meanwhile)
+        );
+        anyhow::ensure!(
+            status.success(),
+            "the backup did not exit cleanly: {status}"
+        );
+        anyhow::ensure!(written_meanwhile > 0, "A wrote nothing meanwhile (vacuous)");
+        anyhow::ensure!(
+            unmount_took < Duration::from_secs(10),
+            "the unmount waited for copies it should no longer get: {unmount_took:?}"
+        );
         let departed = Instant::now();
         // Writes on A keep completing while it reconfigures.
         let mut during = Vec::new();

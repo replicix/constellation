@@ -439,11 +439,12 @@ fn a_store_with_no_lease_object_is_not_claimed_by_the_holder() {
 /// The answer of an unmount, S3 answering nothing: none of these nodes has a
 /// lease to ship under, so nothing is asked of it.
 fn unmount(h: &mut Harness) -> Result<(), String> {
+    flush(h, Control::Shutdown)
+}
+
+fn flush(h: &mut Harness, req: Control) -> Result<(), String> {
     let stop = OpId(905);
-    let mut out = h.step(Event::Control {
-        op: stop,
-        req: Control::Shutdown,
-    });
+    let mut out = h.step(Event::Control { op: stop, req });
     let uploads = out.iter().find_map(|a| match a {
         Action::UploadDirtyChunks { op, .. } => Some(*op),
         _ => None,
@@ -486,6 +487,15 @@ fn an_unmount_that_leaves_rows_the_log_lacks_does_not_answer_clean() {
         }
     }
     assert!(clean.is_empty(), "answered clean: {clean:#?}");
+}
+
+/// A leave's flush in the same state goes on: `leave` looks at the store after
+/// every one and asks again.
+#[test]
+fn a_leaves_flush_without_the_lease_is_no_failure() {
+    let mut h = sticky_holder(true);
+    assert_eq!(flush(&mut h, Control::Flush), Ok(()));
+    assert!(!h.meta.unshipped().unwrap().own_is_empty());
 }
 
 /// With nothing of its own left the answer is clean, lease or not; with a

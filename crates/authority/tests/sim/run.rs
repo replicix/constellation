@@ -2145,6 +2145,10 @@ pub struct Report {
     pub handover_core: [u64; 12],
     /// Unmounts that left rows of the node's own on its disk.
     pub unmounts_with_rows: u64,
+    /// Unmounts that found something not in the log that this disk has a copy
+    /// of, and those that still did after the wait: `[an operation another node
+    /// answered, a row held for another node]` each.
+    pub unmount_copies: [[u64; 2]; 2],
     /// `handover_tenure`: the shortest time between a grant of a directory and
     /// the handover grant that followed it (ms; `0`: no handover).
     pub handover_min_gap_ms: u64,
@@ -2400,6 +2404,8 @@ pub struct Cluster {
     pub leave_violations: Mutex<Vec<String>>,
     /// Unmounts that left rows of the node's own on its disk.
     unmounts_with_rows: std::sync::atomic::AtomicU64,
+    /// [`Report::unmount_copies`].
+    unmount_copies: Mutex<[[u64; 2]; 2]>,
     /// Q-INCARNATION-REUSE: the copies of a node's state directory
     /// [`FaultKind::SnapshotState`] took, for [`FaultKind::RestoreState`].
     pub state_copies: Mutex<BTreeMap<NodeId, Arc<Meta>>>,
@@ -4707,6 +4713,36 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             if !h.alive() {
                 note(format!("t={} unmount: node {node} not alive", fault.at_ms));
                 return;
+            }
+            // As the engine: it takes no more copies, and what it has a copy
+            // of may still reach the log.
+            let release = h.control(constellation_authority::Control::StickyRelease {
+                dirs: Vec::new(),
+                wait: true,
+                why: constellation_authority::StickyReleaseWhy::Unmount,
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(5), release).await;
+            // (Answered by another node; held for another node.)
+            let copies = || {
+                let left = h.meta.unshipped();
+                left.map_or([1, 1], |l| {
+                    [l.awaiting_log.min(1), l.held_for_others.min(1)]
+                })
+            };
+            let found = copies();
+            for _ in 0..50 {
+                if copies() == [0, 0] {
+                    break;
+                }
+                let tail = h.control(constellation_authority::Control::TailToHead);
+                let _ = tokio::time::timeout(Duration::from_secs(1), tail).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            {
+                let mut unmounts = cluster.unmount_copies.lock().unwrap();
+                for (sum, now) in unmounts.iter_mut().zip([found, copies()]) {
+                    *sum = [sum[0] + now[0], sum[1] + now[1]];
+                }
             }
             let done = h.control(constellation_authority::Control::Shutdown);
             let clean = matches!(
@@ -7595,6 +7631,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         retired: Mutex::new(BTreeMap::new()),
         leave_violations: Mutex::new(Vec::new()),
         unmounts_with_rows: std::sync::atomic::AtomicU64::new(0),
+        unmount_copies: Mutex::default(),
         state_copies: Mutex::new(BTreeMap::new()),
         leave_driver: Mutex::new(LeaveDriver::default()),
         leave_keeps_grants: cfg.leave_keeps_grants,
@@ -10464,6 +10501,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         cfg.fast_inflight_ms,
     );
     report.handover_core[11] = handover.handovers;
+    report.unmount_copies = *cluster.unmount_copies.lock().unwrap();
     report.unmounts_with_rows = cluster
         .unmounts_with_rows
         .load(std::sync::atomic::Ordering::Relaxed);

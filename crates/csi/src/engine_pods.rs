@@ -1441,6 +1441,11 @@ async fn ensure_pod_ready(
             Some(pod) if pod.metadata.deletion_timestamp.is_some() => {
                 last = Some(pod);
             }
+            // `Succeeded`: the engine exited 0, which it does only when nothing
+            // is left on its disk that is not in S3 (`Engine::shutdown`); any
+            // other exit restarts the container on the same state dir. A
+            // terminated pod's rows cannot be asked for or kept: the kubelet
+            // removes an emptyDir when the pod ends, before it is deleted.
             Some(pod) if matches!(pod_phase(&pod), "Failed" | "Succeeded") => {
                 tracing::warn!(
                     pod = name,

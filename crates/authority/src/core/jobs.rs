@@ -6585,7 +6585,8 @@ impl Core {
                     self.release_after_atime(now, replica, out);
                 } else {
                     // Without the lease nothing shipped: an unmount that
-                    // leaves rows here is not a clean one.
+                    // leaves rows here is not a clean one. (A leave's flush
+                    // is asked again, and looks at the store itself.)
                     let clean = !self.job_is_stop_flush() || own_rows_shipped(replica);
                     self.finish_flush_job(now, clean, replica, out);
                 }

@@ -3,7 +3,7 @@
 //! node identities). A directory is removed only when this shows that
 //! nothing is lost with it; every error means "keep it".
 
-use super::spec::FwdKind;
+use super::spec::{FwdKind, SpecKind};
 use super::Meta;
 use crate::error::MetaError;
 use crate::MetaStore as _;
@@ -53,9 +53,7 @@ impl Unshipped {
         self.journal + self.replays
     }
 
-    /// Nothing of this node's own is left that only it has. Other nodes have
-    /// the rest: the owners what is held for them, the one that answered an
-    /// operation its row.
+    /// Nothing of this node's own is left that only it has.
     pub fn own_is_empty(&self) -> bool {
         self.own_changes() == 0 && self.uploads == 0
     }
@@ -214,6 +212,30 @@ impl Meta {
             held_for_others,
             awaiting_log,
         })
+    }
+
+    /// The nodes that answered the [`Unshipped::awaiting_log`] operations, as
+    /// far as this node can tell: `root` is the lease it knows, `(epoch,
+    /// holder)`.
+    pub fn answered_by(&self, root: (u64, u64)) -> Result<BTreeSet<u64>, MetaError> {
+        let table = self.delegation_table();
+        let r = self.db.read_tx();
+        let mut nodes = BTreeSet::new();
+        for guard in r.iter(&self.spec) {
+            let (_, v) = guard.into_inner()?;
+            let row: super::spec::SpecRow = crate::record::from_bytes_exact(&v)?;
+            nodes.extend(match row.kind {
+                SpecKind::Shadow { gen: 0, epoch, .. } => (epoch == root.0).then_some(root.1),
+                SpecKind::Shadow { gen, .. } => table.node_of_gen(gen),
+                SpecKind::Streamed {
+                    own: Some(_),
+                    source,
+                    ..
+                } => Some(source),
+                _ => None,
+            });
+        }
+        Ok(nodes)
     }
 
     /// The rows this node holds for other nodes that the log does not carry
@@ -691,6 +713,9 @@ mod tests {
             .unwrap()
             .installed());
         assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);
+        assert_eq!(meta.answered_by((1, 9)).unwrap(), BTreeSet::from([9]));
+        // (Another tenure's holder did not answer it.)
+        assert!(meta.answered_by((2, 9)).unwrap().is_empty());
         // Having left changes nothing about what the store holds.
         meta.kv_set("left", "1").unwrap();
         assert_eq!(meta.unshipped().unwrap().awaiting_log, 1);

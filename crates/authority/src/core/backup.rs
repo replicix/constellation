@@ -6668,12 +6668,12 @@ impl Core {
             reply(0, true, false, out);
             return;
         }
-        // This node leaves the cluster: it takes no row it would have to keep
-        // for the holder. Refused, so the holder takes it out of its backups;
+        // This node leaves the cluster or unmounts: it takes no row it would
+        // have to keep for the holder. Refused, so the holder takes it out of its backups;
         // until that is in the lease it stays a member with everything it
         // acknowledged before (`seal_tail_hold`), and the holder, which has
         // just been heard, is not sealed.
-        if self.dl.leave_self {
+        if !self.takes_copies() {
             if self
                 .bk
                 .role
@@ -8779,7 +8779,7 @@ impl Core {
     ) {
         // (No claimant can ask a node that leaves for the rows later. Taken
         // back, it is sent them again.)
-        if self.dl.leave_self || replica.may_be_retired() {
+        if !self.takes_copies() || replica.may_be_retired() {
             self.stats.backup_acks_withheld += 1;
             return;
         }

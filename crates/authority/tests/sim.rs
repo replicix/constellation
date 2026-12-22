@@ -32710,3 +32710,76 @@ fn an_unmount_with_rows_the_log_lacks_is_not_clean() {
         );
     }
 }
+
+/// A node is unmounted while its disk has a copy of what is not in the log: an
+/// operation the holder answered it, or a row it backs the holder up with. In
+/// an ordinary shutdown, and when the holder's S3 comes back, the log gets it
+/// within the wait. When the holder dies for good before it ships, it does not:
+/// the node, started again on the same disk, sees to it (the oracles for lost
+/// and doubled writes).
+#[test]
+fn an_unmount_waits_for_what_its_disk_has_a_copy_of() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Holder {
+        Ships,
+        CutFromS3,
+        Dies,
+    }
+    for holder in [Holder::Ships, Holder::CutFromS3, Holder::Dies] {
+        let mut copies = [[0u64; 2]; 2];
+        for (seed, node) in (0..8u64).flat_map(|seed| [(seed, 2), (seed, 3)]) {
+            let mut config = SimConfig {
+                nodes: 3,
+                random_faults: 0,
+                ops_per_client: 80,
+                ..backup_config()
+            };
+            let mut fault = |at_ms, kind| config.faults.push(ScheduledFault { at_ms, kind });
+            if holder != Holder::Ships {
+                fault(1_100, FaultKind::CutS3Holder { for_ms: 3_000 });
+            }
+            if holder == Holder::Dies {
+                fault(
+                    1_450,
+                    FaultKind::CrashHolder {
+                        restart_ms: None,
+                        keep_journal: true,
+                    },
+                );
+                for node in 1..=3 {
+                    fault(
+                        1_450,
+                        FaultKind::CutS3 {
+                            node,
+                            for_ms: 16_000,
+                        },
+                    );
+                }
+            }
+            fault(
+                1_500,
+                FaultKind::ShutdownNode {
+                    node,
+                    restart_ms: 4_000,
+                },
+            );
+            let report = run_seed(seed, config)
+                .unwrap_or_else(|e| panic!("{holder:?} node {node} seed {seed}: {e}"));
+            for (sum, now) in copies.iter_mut().zip(report.unmount_copies) {
+                *sum = [sum[0] + now[0], sum[1] + now[1]];
+            }
+        }
+        let [found, left] = copies;
+        if holder != Holder::Ships {
+            assert!(
+                found[0] > 0 && found[1] > 0,
+                "{holder:?}: vacuous: {found:?}"
+            );
+        }
+        if holder == Holder::Dies {
+            assert!(left[0] > 0 && left[1] > 0, "vacuous: {left:?}");
+        } else {
+            assert_eq!(left, [0, 0], "{holder:?}: not in the log after the wait");
+        }
+    }
+}

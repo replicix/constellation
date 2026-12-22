@@ -454,6 +454,14 @@ no `preStop` hook or disruption budget for it. If it cannot ship in that time
 (object store unreachable, a hard eviction with no grace period, a lost node),
 what only it held is lost, and no event says so.
 
+An engine that ends by itself with changes left exits non-zero, and a killed
+one counts as failed too: the pod's `restartPolicy: OnFailure` starts the
+container again on the same `emptyDir`, and it ships them. That does not hold
+for a pod that is being deleted: its container is not started again, and its
+`emptyDir` goes with it. Before you delete a controller's engine pod by hand,
+check with the command below that nothing is pending in it, neither its own
+changes nor copies of another node's.
+
 **Before `helm uninstall` or deleting the namespace:** the controller's engine
 pods are removed by Kubernetes without leaving their pools, and their
 `emptyDir`s go with them. First stop the workloads that use the volumes, then look
