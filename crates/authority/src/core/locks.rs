@@ -8091,6 +8091,20 @@ impl Core {
         leaving: Vec<GrantWire>,
         replica: &dyn Replica,
     ) {
+        // Another node's batch or note, of a generation this root did not
+        // grant: its settled flags prove nothing here unless this table's
+        // copy says so too. (This node's own stream ending, the other
+        // caller, passes records of this table.)
+        let mut leaving = leaving;
+        let me = self.cfg.node_id;
+        if self
+            .dl
+            .gens
+            .get(&gen)
+            .is_some_and(|g| g.inherited && g.node != me)
+        {
+            self.lock_unsettle_inherited_note(gen, &mut leaving, replica);
+        }
         let until = self.restamp_from(received);
         let final_blocks = self.lock_final_blocks();
         let mut n = 0;
@@ -8612,6 +8626,30 @@ impl Core {
         }
     }
 
+    /// Root: the grants a delegate's release note or batch `leaving` list of
+    /// generation `gen` carries, as this tenure may keep them. A generation
+    /// it did not grant itself (`GenState::inherited`) may have been released
+    /// to a predecessor root, which then outwaited a grant, granted its
+    /// inode, saw that one released, and died: the delegate re-sends the
+    /// same copy, `settled` as it was. Such a copy stays settled only where
+    /// this table proves it ([`constellation_meta::locks::LockTables::vouches`]).
+    pub(crate) fn lock_unsettle_inherited_note(
+        &mut self,
+        gen: u64,
+        grants: &mut [GrantWire],
+        replica: &dyn Replica,
+    ) {
+        if self.dl.gens.get(&gen).is_some_and(|g| !g.inherited) {
+            return;
+        }
+        for g in grants.iter_mut().filter(|g| g.settled) {
+            if !replica.locks().vouches(g.id, g.node, g.ino) {
+                g.settled = false;
+                self.stats.lock_returned_unsettled += 1;
+            }
+        }
+    }
+
     /// Root: a delegate's drained answer handed `grants` back — installed
     /// restamped; the root's copies of them are done. An answer that
     /// comes once the generation's window is outwaited (past `until`,
@@ -8626,7 +8664,7 @@ impl Core {
         replica: &dyn Replica,
     ) {
         let constellation_meta::locks::LockHandback {
-            grants,
+            mut grants,
             carry,
             rows,
             floor,
@@ -8673,6 +8711,7 @@ impl Core {
             }
             return;
         }
+        self.lock_unsettle_inherited_note(gen, &mut grants, replica);
         // Each grant of the generation once, whichever try of the recall
         // brought it: a duplicate of the answer brings back nothing the
         // first did not (a record released or superseded since stays

@@ -2270,6 +2270,11 @@ pub struct Stats {
     /// Plan 43 C7-F follow-up (H1): grants of a delegate's recall answer
     /// that an earlier copy of the answer had handed back already (dropped).
     pub lock_returned_duplicates: u64,
+    /// Settled grants of a release note or `leaving` list kept unsettled:
+    /// this tenure inherited their generation and its table does not prove
+    /// them (`Core::lock_unsettle_inherited_note`; a re-sent note counts
+    /// again).
+    pub lock_returned_unsettled: u64,
     /// Plan 46 M1.2 step 10: grants of a root's handoff a delegate kept for
     /// their subtree's row, their inode not yet the generation's in its
     /// replica (each id once), and re-handed grants it left out because the

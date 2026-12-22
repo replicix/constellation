@@ -3586,6 +3586,15 @@ impl LockTables {
         None
     }
 
+    /// Whether this table itself proves that nothing conflicting with grant
+    /// `id` of `node` on `ino` was issued since it was made: a settled record
+    /// of it, or its lapsed memory ([`Self::admit_late`]).
+    pub fn vouches(&self, id: GrantId, node: u64, ino: u64) -> bool {
+        let g = self.lock();
+        let proves = |e: &Grant| e.node == node && e.ino == ino && e.settled;
+        g.grants.get(&id).is_some_and(proves) || g.lapsed.get(&id).is_some_and(proves)
+    }
+
     /// Plan 43 C7-F F-c, the old root's **final** mirror: every record
     /// present as of `now` (`lapsed` for those expired on this wait clock)
     /// and every lapsed memory (`lapsed`), each with its `settled` flag.
