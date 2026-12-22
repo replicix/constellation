@@ -73707,6 +73707,11 @@ over messages that are late, repeated, reordered and dropped, with restarts,
 a proposer retired while its messages are still under way, a node that loses
 its store, and syncs that fail.
 
+Sweeps, 500 seeds each: the nine labels of late, own and lost proposals 0
+failing; 28 labels with epochs, flexible quorums, seals and blips 0 failing,
+and 0 on main. (`flex-zero` misses its floor of peer answers on main too.) All
+71 mutants of the two parts are killed.
+
 Open:
 
 - Availability: a node that holds the S3 lease and is promised to an epoch

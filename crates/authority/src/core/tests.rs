@@ -46004,8 +46004,12 @@ fn a_promised_member_closes_for_an_outside_holder_only() {
             stale_below: 1,
         },
     };
-    let closes = |object: Option<Lease>, meanwhile: Option<Event>| {
+    // `holds`: with the S3 lease of an epoch before.
+    let closes_with = |holds: bool, object: Option<Lease>, meanwhile: Option<Event>| {
         let mut h = Harness::new(1);
+        if holds {
+            h.hold(7, None);
+        }
         h.step(state("2-1", false));
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -46044,8 +46048,11 @@ fn a_promised_member_closes_for_an_outside_holder_only() {
             _ => None,
         })
     };
+    let closes = |object, meanwhile| closes_with(false, object, meanwhile);
     let lease = |node| Lease::granted("root", node, 7, 60_000);
     let left = Some((Some("2-1".to_string()), true));
+    // Its own lease in S3 lets it go no more than another member's.
+    assert_eq!(closes_with(true, Some(lease(1)), None), None);
     assert_eq!(closes(Some(lease(3)), None), left);
     assert_eq!(closes(Some(lease(3)), Some(state("2-1", true))), None);
     assert_eq!(closes(Some(lease(3)), Some(state("2-2", false))), None);
@@ -46083,7 +46090,9 @@ fn a_promised_replacement_reported_again_stays_one() {
                 stale_below: 0,
             },
         });
-        h.core.epoch_replacing
+        let replacing = h.core.epoch_replacing;
+        assert!(!replacing || h.core.dl.epoch_active, "the delegates go on");
+        replacing
     };
     assert!(!report("1-0", false, true), "nothing was active");
     assert!(!report("1-1", true, true));
@@ -80636,6 +80645,11 @@ mod hold_ack {
             batch(&mut sub, active, "1-1", Some("1-2")),
             0,
             "nor once it is active"
+        );
+        assert_eq!(
+            batch(&mut sub, promised, "1-2", None),
+            0,
+            "nor while the core still goes by the promise"
         );
         assert_eq!(batch(&mut sub, active, "1-2", None), 1);
     }

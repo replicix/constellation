@@ -2643,6 +2643,16 @@ mod tests {
         assert!(meta.unresolved_epochs().unwrap().is_empty() && !two.is_open());
         let carries = |e| !meta.epochs_possibly_carrying(1, e).unwrap().is_empty();
         assert!(carries(7) && !carries(8));
+
+        // Its proposer needs no answer: an older build closed it without a
+        // carrier, so it had none.
+        let (_, meta) = manager(1, 0);
+        meta.join_epoch("1-1", &[1, 2], &Default::default(), 0, None)
+            .unwrap();
+        meta.end_epoch("1-1", EpochEnd::Unresolved).unwrap();
+        EpochManager::new(1, meta.clone(), constellation_net::Peers::disabled());
+        assert!(meta.unresolved_epochs().unwrap().is_empty());
+        assert!(meta.epochs_possibly_carrying(1, 7).unwrap().is_empty());
     }
 
     /// Node 1 lost its store and says so. Node 2, promised to an epoch of
@@ -2722,6 +2732,7 @@ mod tests {
             two.is_active() && two.fault().is_some(),
             "its end is not on disk"
         );
+        assert_eq!(two.handle_query(&p.epoch_id, false), EpochVerdict::Unknown);
         let two = EpochManager::new(2, two_meta, constellation_net::Peers::disabled());
         assert!(!two.is_open() && two.fault().is_none());
     }
@@ -2759,8 +2770,15 @@ mod tests {
             let why = r.expect_err(what);
             assert!(why.contains("store fault"), "{what}: {why}");
         }
+        // In no epoch the key alone is read, and still has to decode.
+        let (_, meta) = manager(2, 0);
+        meta.kv_set(CARRIER_KEY, "garbage").unwrap();
+        meta.panic_on_store_fault_for_tests();
+        let start = || EpochManager::new(2, meta, constellation_net::Peers::disabled());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(start)).is_err());
         // A promised epoch has no carrier yet: the key is the last one's.
         let (two, meta) = manager(2, 0);
+        meta.panic_on_store_fault_for_tests();
         meta.kv_set(CARRIER_KEY, "3:9:5:1").unwrap();
         assert!(accepted(&propose(&two, "1-1", 1, None)));
         let two = EpochManager::new(2, meta, constellation_net::Peers::disabled());
