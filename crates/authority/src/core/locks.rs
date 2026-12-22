@@ -571,7 +571,7 @@ pub(crate) struct LockState {
     /// only this root's own grants: the next delegate of the subtree
     /// granted over them (sim `locks-delegated` seed 196102, two
     /// exclusive holders).
-    handed: BTreeMap<u64, Vec<Grant>>,
+    pub(crate) handed: BTreeMap<u64, Vec<Grant>>,
     /// Root, plan 43 C7-F follow-up (the review's H1): the grants a
     /// delegate's recall answer handed back, per generation, by grant id.
     /// A duplicate of the answer (the peer layer re-sent it, a retried
@@ -4618,7 +4618,7 @@ impl Core {
         // Unknown: a reclaim during a grace period, if nothing conflicts.
         let grace = self.lock_grace_active(now, ino, replica);
         let conflicting = replica.locks().conflicting(ino, from, mode, now.wait);
-        if grace && conflicting.is_empty() {
+        if grace && conflicting.is_empty() && !replica.locks().was_ended(id) {
             if from != self.cfg.node_id {
                 self.lock_need_horizon(until, until);
             }
@@ -7794,8 +7794,7 @@ impl Core {
             };
             if g.lapsed {
                 // An expired record is no grant: nobody is blocked by it.
-                // (`install_lapsed` drops an unsettled one.)
-                if trusted {
+                if final_word {
                     lapsed.push(grant);
                 }
                 continue;
@@ -8108,20 +8107,8 @@ impl Core {
         leaving: Vec<GrantWire>,
         replica: &dyn Replica,
     ) {
-        // Another node's batch or note, of a generation this root did not
-        // grant: its settled flags prove nothing here unless this table's
-        // copy says so too. (This node's own stream ending, the other
-        // caller, passes records of this table.)
         let mut leaving = leaving;
-        let me = self.cfg.node_id;
-        if self
-            .dl
-            .gens
-            .get(&gen)
-            .is_some_and(|g| g.inherited && g.node != me)
-        {
-            self.lock_unsettle_inherited_note(gen, &mut leaving, replica);
-        }
+        self.lock_unsettle_inherited_note(gen, &mut leaving, replica);
         let until = self.restamp_from(received);
         let final_blocks = self.lock_final_blocks();
         let mut n = 0;
@@ -8605,6 +8592,11 @@ impl Core {
         replica: &dyn Replica,
     ) {
         self.lk.returned.remove(&gen);
+        // The generation is over: a mirror's copy its holder did not hand
+        // back is no grant any more.
+        if self.lock_holds_copies_of(gen) {
+            replica.locks().end_stream_copies(gen, |_| true, &[]);
+        }
         if abandoned || self.lock_final_blocks() {
             // Plan 43 C7-F F-c: nothing is added under a lease whose final
             // mirror went (the copies are not a grant of this table); nor,
@@ -8643,24 +8635,38 @@ impl Core {
         }
     }
 
-    /// Root: the grants a delegate's release note or batch `leaving` list of
-    /// generation `gen` carries, as this tenure may keep them. A generation
-    /// it did not grant itself (`GenState::inherited`) may have been released
-    /// to a predecessor root, which then outwaited a grant, granted its
-    /// inode, saw that one released, and died: the delegate re-sends the
-    /// same copy, `settled` as it was. Such a copy stays settled only where
-    /// this table proves it ([`constellation_meta::locks::LockTables::vouches`]).
+    /// Whether this table's records tagged `gen` can only be copies: `gen`
+    /// is another node's stream. Unknown is not: in this node's own stream
+    /// (ADR-55) they are the grants themselves.
+    fn lock_holds_copies_of(&self, gen: u64) -> bool {
+        let me = self.cfg.node_id;
+        self.dl.gens.get(&gen).is_some_and(|g| g.node != me)
+    }
+
+    /// Root: the grants a release note or batch `leaving` list of generation
+    /// `gen` carries, as this tenure may keep them. Only the tenure that
+    /// granted the generation has seen everything since: the number carries
+    /// that lease epoch, and the state must not be one re-read from the table
+    /// (`GenState::inherited`). Any other (a predecessor's, one re-taken, one
+    /// this root does not know or has forgotten) may have been released to a
+    /// root that then outwaited a grant, granted its inode, saw that one
+    /// released, and died; the delegate re-sends the same copy, `settled` as
+    /// it was. Such a copy stays settled only where this table proves it
+    /// ([`constellation_meta::locks::LockTables::vouches`]).
     pub(crate) fn lock_unsettle_inherited_note(
         &mut self,
         gen: u64,
         grants: &mut [GrantWire],
         replica: &dyn Replica,
     ) {
-        if self.dl.gens.get(&gen).is_some_and(|g| !g.inherited) {
+        let granted_here = self.lease.held_epoch()
+            == Some(constellation_meta::delegation::gen_epoch(gen))
+            && self.dl.gens.get(&gen).is_some_and(|g| !g.inherited);
+        if granted_here {
             return;
         }
         for g in grants.iter_mut().filter(|g| g.settled) {
-            if !replica.locks().vouches(g.id, g.node, g.ino) {
+            if !replica.locks().vouches(g.id, g.node, g.ino, g.mode, gen) {
                 g.settled = false;
                 self.stats.lock_returned_unsettled += 1;
             }
@@ -8778,6 +8784,18 @@ impl Core {
         }
         if let Some(handed) = self.lk.handed.get_mut(&gen) {
             handed.retain(|h| !grants.iter().any(|g| g.node == h.node && g.ino == h.ino));
+        }
+        // A takeover mirror may have left copies of another node's stream
+        // here (`lock_install_mirror`). Its holder's answer is the word on
+        // the inodes it names: a copy there is over, and would keep what
+        // the answer brings back out of the table.
+        if self.lock_holds_copies_of(gen) {
+            let returned: Vec<GrantId> = grants.iter().map(|g| g.id).collect();
+            replica.locks().end_stream_copies(
+                gen,
+                |e| grants.iter().any(|g| g.ino == e.ino),
+                &returned,
+            );
         }
         // A grant on an inode that left the subtree is this table's since
         // the row that took it out (it came with that row, or was this
@@ -9771,7 +9789,17 @@ impl Core {
         if !first && !from_timer {
             return;
         }
-        let grants = replica.locks().final_snapshot(now);
+        let mut grants = replica.locks().final_snapshot(now);
+        // `settled` in a final mirror is this root's word that it alone
+        // could grant against the record. Judged here: this replica has
+        // every delegation this tenure made, the successor's may not yet.
+        for g in grants.iter_mut().filter(|g| g.settled) {
+            g.settled = g.gen == 0
+                && matches!(
+                    replica.resolve_ownership(&Self::read_keys(g.ino, None)),
+                    constellation_meta::delegation::Ownership::Root
+                );
+        }
         let floor = self.lk.floor_all;
         for b in self.lease.backups().to_vec() {
             out.push(Action::Send {

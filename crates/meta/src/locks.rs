@@ -3587,12 +3587,38 @@ impl LockTables {
     }
 
     /// Whether this table itself proves that nothing conflicting with grant
-    /// `id` of `node` on `ino` was issued since it was made: a settled record
-    /// of it, or its lapsed memory ([`Self::admit_late`]).
-    pub fn vouches(&self, id: GrantId, node: u64, ino: u64) -> bool {
+    /// `id` of `node` on `ino`, held in `mode` in stream `gen`, was issued
+    /// since it was made: a settled record of it (the root's, or that
+    /// stream's) that covers the mode, or its lapsed memory
+    /// ([`Self::admit_late`]).
+    pub fn vouches(&self, id: GrantId, node: u64, ino: u64, mode: LockMode, gen: u64) -> bool {
         let g = self.lock();
-        let proves = |e: &Grant| e.node == node && e.ino == ino && e.settled;
+        let proves = |e: &Grant| {
+            e.node == node
+                && e.ino == ino
+                && e.mode.covers(mode)
+                && (e.gen == 0 || e.gen == gen)
+                && e.settled
+        };
         g.grants.get(&id).is_some_and(proves) || g.lapsed.get(&id).is_some_and(proves)
+    }
+
+    /// End the records and lapsed memories of stream `gen` that `pick`
+    /// names. Those not listed in `returned` (which the caller installs
+    /// again) are remembered as ended: not reclaimed, not installed again.
+    pub fn end_stream_copies(
+        &self,
+        gen: u64,
+        pick: impl Fn(&Grant) -> bool,
+        returned: &[GrantId],
+    ) -> usize {
+        let mut g = self.lock();
+        let taken = g.grants.remove_where(|e| e.gen == gen && pick(e));
+        g.supersede_where(|e| e.gen == gen && pick(e));
+        for e in taken.iter().filter(|e| !returned.contains(&e.id)) {
+            g.note_ended(e.id, e.until);
+        }
+        taken.len()
     }
 
     /// Plan 43 C7-F F-c, the old root's **final** mirror: every record
