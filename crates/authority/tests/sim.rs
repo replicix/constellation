@@ -27454,6 +27454,88 @@ fn a_holder_that_returns_during_the_abandon_wait_grants_no_read_past_the_end() {
     assert!(abandoned >= 2, "the operator ended {abandoned} streams");
 }
 
+/// `sticky-abandon-root-failover-slow` seed 215 with the idle release on: the
+/// holder (node 2) cut its whole sticky stream (ADR-64, a read delegation was
+/// out), then claims the lease with the release row still to come. Here its S3
+/// is cut as the claim opens, so another node deposes it before the stream's
+/// end ships. The claim journals the stream's release row and the run's oracles
+/// hold. (The stream of this seed holds the cut row alone; the core test
+/// `a_claimant_of_a_cut_stream_deposed_before_the_end_ships_keeps_its_rows` has
+/// an answered row below the cut.)
+#[test]
+fn a_claimant_of_a_cut_sticky_stream_deposed_before_the_end_ships_loses_nothing() {
+    let mut config = sticky_abandon_root_failover_config(8_000);
+    config.sticky_idle_ms = Some(1_200);
+    let plain = run_seed(215, config.clone()).unwrap_or_else(|e| {
+        panic!(
+            "seed 215: {e}\n  replay with AUTHORITY_SIM_CONFIG=sticky-abandon-root-failover-slow \
+             AUTHORITY_SIM_STICKY_IDLE_MS=1200"
+        )
+    });
+    let released: u64 = plain.stats.values().map(|s| s.claim_released).sum();
+    assert!(released >= 1, "the claim journaled no release row");
+    config.faults.push(ScheduledFault {
+        at_ms: 13_600,
+        kind: FaultKind::CutS3 {
+            node: 2,
+            for_ms: 12_000,
+        },
+    });
+    let cut = run_seed(215, config).unwrap_or_else(|e| panic!("seed 215, S3 cut: {e}"));
+    assert!(
+        cut.stats
+            .values()
+            .any(|s| s.claim_released >= 1 && s.depositions >= 1),
+        "the claimant that released the cut stream was not deposed"
+    );
+}
+
+/// ADR-90, amendment of 2026-12-22, with the idle release on. The operator
+/// abandoned a holder that is lost (`sticky-peer-lost`) or cut from the root
+/// (the other labels), and granted the subtree to it again at once: a peer's op
+/// waited on the new generation until the cut healed, or for good (589). The
+/// root now refuses the grant until it has heard from the node.
+#[test]
+fn an_abandoned_node_is_not_granted_the_subtree_before_it_is_heard_from() {
+    let idle = |config: SimConfig| SimConfig {
+        sticky_idle_ms: Some(1_200),
+        ..config
+    };
+    let runs = [
+        ("sticky-peer-lost", 589, sticky_peer_lost_config()),
+        (
+            "sticky-holder-abandoned",
+            1808,
+            sticky_holder_abandoned_config(),
+        ),
+        (
+            "sticky-holder-abandoned-s3less",
+            1457,
+            sticky_holder_abandoned_s3less_config(),
+        ),
+        (
+            "sticky-holder-abandoned-s3less",
+            1722,
+            sticky_holder_abandoned_s3less_config(),
+        ),
+    ];
+    for (label, seed, config) in runs {
+        let r = run_seed(seed, idle(config)).unwrap_or_else(|e| {
+            panic!(
+                "{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+                 AUTHORITY_SIM_STICKY_IDLE_MS=1200"
+            )
+        });
+        assert!(r.sticky_core[2] >= 1, "{label} seed {seed}: no abandon");
+    }
+    // A holder abandoned while it was alive, with answered rows past the cut:
+    // back in contact, it rolls them back and replays them by rid. The run's
+    // oracles judge that each ran once.
+    let r = run_seed(32, idle(sticky_holder_abandoned_config()))
+        .unwrap_or_else(|e| panic!("sticky-holder-abandoned seed 32, idle release: {e}"));
+    assert!(r.i5_operator >= 1, "no row past the cut was rolled back");
+}
+
 /// The oracle's negative control: with the abandon ending the stream without
 /// recalling or waiting out the read delegations
 /// (`Config::abandon_skips_read_recall`,
@@ -30982,86 +31064,4 @@ fn a_restored_state_dir_is_refused_or_mounted_as_its_label_says() {
         assert!(restores >= 10, "{label}: {restores} of 12 seeds restored");
     }
     assert!(mounted_plain >= 6, "{mounted_plain} mounted");
-}
-
-/// `sticky-abandon-root-failover-slow` seed 215 with the idle release on: the
-/// holder (node 2) cut its whole sticky stream (ADR-64, a read delegation was
-/// out), then claims the lease with the release row still to come. Here its S3
-/// is cut as the claim opens, so another node deposes it before the stream's
-/// end ships. The claim journals the stream's release row and the run's oracles
-/// hold. (The stream of this seed holds the cut row alone; the core test
-/// `a_claimant_of_a_cut_stream_deposed_before_the_end_ships_keeps_its_rows` has
-/// an answered row below the cut.)
-#[test]
-fn a_claimant_of_a_cut_sticky_stream_deposed_before_the_end_ships_loses_nothing() {
-    let mut config = sticky_abandon_root_failover_config(8_000);
-    config.sticky_idle_ms = Some(1_200);
-    let plain = run_seed(215, config.clone()).unwrap_or_else(|e| {
-        panic!(
-            "seed 215: {e}\n  replay with AUTHORITY_SIM_CONFIG=sticky-abandon-root-failover-slow \
-             AUTHORITY_SIM_STICKY_IDLE_MS=1200"
-        )
-    });
-    let released: u64 = plain.stats.values().map(|s| s.claim_released).sum();
-    assert!(released >= 1, "the claim journaled no release row");
-    config.faults.push(ScheduledFault {
-        at_ms: 13_600,
-        kind: FaultKind::CutS3 {
-            node: 2,
-            for_ms: 12_000,
-        },
-    });
-    let cut = run_seed(215, config).unwrap_or_else(|e| panic!("seed 215, S3 cut: {e}"));
-    assert!(
-        cut.stats
-            .values()
-            .any(|s| s.claim_released >= 1 && s.depositions >= 1),
-        "the claimant that released the cut stream was not deposed"
-    );
-}
-
-/// ADR-90, amendment of 2026-12-22, with the idle release on. The operator
-/// abandoned a holder that is lost (`sticky-peer-lost`) or cut from the root
-/// (the other labels), and granted the subtree to it again at once: a peer's op
-/// waited on the new generation until the cut healed, or for good (589). The
-/// root now refuses the grant until it has heard from the node.
-#[test]
-fn an_abandoned_node_is_not_granted_the_subtree_before_it_is_heard_from() {
-    let idle = |config: SimConfig| SimConfig {
-        sticky_idle_ms: Some(1_200),
-        ..config
-    };
-    let runs = [
-        ("sticky-peer-lost", 589, sticky_peer_lost_config()),
-        (
-            "sticky-holder-abandoned",
-            1808,
-            sticky_holder_abandoned_config(),
-        ),
-        (
-            "sticky-holder-abandoned-s3less",
-            1457,
-            sticky_holder_abandoned_s3less_config(),
-        ),
-        (
-            "sticky-holder-abandoned-s3less",
-            1722,
-            sticky_holder_abandoned_s3less_config(),
-        ),
-    ];
-    for (label, seed, config) in runs {
-        let r = run_seed(seed, idle(config)).unwrap_or_else(|e| {
-            panic!(
-                "{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
-                 AUTHORITY_SIM_STICKY_IDLE_MS=1200"
-            )
-        });
-        assert!(r.sticky_core[2] >= 1, "{label} seed {seed}: no abandon");
-    }
-    // A holder abandoned while it was alive, with answered rows past the cut:
-    // back in contact, it rolls them back and replays them by rid. The run's
-    // oracles judge that each ran once.
-    let r = run_seed(32, idle(sticky_holder_abandoned_config()))
-        .unwrap_or_else(|e| panic!("sticky-holder-abandoned seed 32, idle release: {e}"));
-    assert!(r.i5_operator >= 1, "no row past the cut was rolled back");
 }
