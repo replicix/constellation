@@ -3166,9 +3166,9 @@ impl Meta {
                             rec,
                         )?;
                         let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-                        tx.insert(
-                            &self.completed,
-                            rid.to_key(),
+                        self.completed.put(
+                            tx,
+                            *rid,
                             Meta::encode_refused_row(seq, now_ms, *code, &self.local),
                         );
                     }
@@ -3251,9 +3251,9 @@ impl Meta {
                             rec,
                         )?;
                         let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-                        tx.insert(
-                            &self.completed,
-                            rid.to_key(),
+                        self.completed.put(
+                            tx,
+                            *rid,
                             Meta::encode_refused_row(seq, now_ms, *code, &self.local),
                         );
                     }
@@ -5865,6 +5865,17 @@ fn deleg_fill_key(gen: u64, idx: u64) -> Vec<u8> {
     k
 }
 
+pub(crate) fn decode_deleg_fill_key(k: &[u8]) -> Result<(u64, u64), MetaError> {
+    let pair = || -> Option<(u64, u64)> {
+        let (gen, idx) = k.strip_prefix(DELEG_FILL_PREFIX)?.split_at_checked(8)?;
+        Some((
+            u64::from_be_bytes(gen.try_into().ok()?),
+            u64::from_be_bytes(idx.try_into().ok()?),
+        ))
+    };
+    pair().ok_or_else(|| MetaError::Invalid("deleg_fill key".into()))
+}
+
 /// ADR-59 part B (drop contiguity): the log carries a `DropHeld` whose no-op
 /// row stands at `(gen, idx)`. Recorded; and the log index of `gen` counts it
 /// as soon as it reaches `idx - 1` (here, or at the raise that brings it
@@ -5927,14 +5938,9 @@ impl Meta {
         let mut any = false;
         for guard in r.prefix(&self.local, DELEG_FILL_PREFIX) {
             let (k, _) = guard.into_inner()?;
-            let rest = &k[DELEG_FILL_PREFIX.len()..];
-            let (Ok(gen), Ok(idx)) = (
-                <[u8; 8]>::try_from(rest.get(..8).unwrap_or_default()),
-                <[u8; 8]>::try_from(rest.get(8..).unwrap_or_default()),
-            ) else {
+            let Ok((gen, idx)) = decode_deleg_fill_key(&k) else {
                 continue;
             };
-            let (gen, idx) = (u64::from_be_bytes(gen), u64::from_be_bytes(idx));
             any = true;
             self.session.note_stream_fill(gen, idx);
         }

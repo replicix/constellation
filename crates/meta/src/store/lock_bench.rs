@@ -88,9 +88,9 @@ fn fill_completed(meta: &Meta, node: u64, n: u64, stale: u64, fresh_at: i64) {
                 incarnation: 1,
                 seq,
             };
-            tx.insert(
-                &meta.completed,
-                rid.to_key(),
+            meta.completed.put(
+                &mut tx,
+                rid,
                 Meta::encode_completed_row(seq + 1, at, &meta.local),
             );
             seq += 1;

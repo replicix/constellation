@@ -2579,6 +2579,10 @@ pub struct HeldStatus {
     /// as a seed): run the drop again.
     #[serde(default)]
     pub drop_sessions_deferred: u64,
+    /// The metadata publish waits for a `repair drop-held` whose record has
+    /// not shipped yet: until it does, no new commit is made.
+    #[serde(default)]
+    pub publish_waits_drop: bool,
     /// Journaled transactions held back (the seeds and everything that
     /// depends on them).
     pub transactions: u64,

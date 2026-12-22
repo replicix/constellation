@@ -1811,12 +1811,8 @@ impl Replica for Meta {
         at: Seq,
         pos: Option<JournalPos>,
     ) -> Result<(), MetaError> {
-        Meta::ack_journal_rows_at(self, seqs, at)?;
-        if let Some(pos) = pos {
-            // Kept across a restart (see `Meta::open`); best effort, the
-            // next segment records it again.
-            let _ = Meta::note_applied_pos(self, pos);
-        }
+        // The position is kept across a restart (see `Meta::open`).
+        Meta::ack_shipped(self, seqs, at, pos)?;
         // The rows this holder shipped are in the log as a subscriber's
         // segment names them: those above `pos` (shipped ahead of a held
         // one) read as carried after the epoch moves on, when this node

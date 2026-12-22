@@ -127,17 +127,17 @@ fn remove_db(db_path: &std::path::Path) {
 /// Plan 43 §11 Q20 (h): "applied, unfenced" means here what it means to
 /// the running core's tail (`Core::apply_incoming`) and to its start: a
 /// segment of a superseded epoch (`0 < epoch <` the highest applied so
-/// far, seeded from the replica's recorded applied position) is skipped,
-/// and the applied segments' journal position is recorded
-/// (`KV_APPLIED_POS`, as `Meta::apply_segment_rows` records it): its
-/// epoch is the floor a core started on this replica fences from
-/// (`Replica::applied_epoch`).
+/// far, seeded from the replica's recorded applied position, which a commit
+/// carries) is skipped, and the others are applied as a tail applies them
+/// (`Meta::apply_segment_rows`), with everything it records beside the
+/// namespace: the journal position, whose epoch is the floor a core started
+/// on this replica fences from (`Replica::applied_epoch`), the outcomes, the
+/// inbox positions, and what the log holds of every stream and tail.
 async fn replay_from(meta: &Meta, log: &LogStore, part: &str, start: u64) -> Result<usize> {
     let part_log = log.with_partition(part);
     let mut applied = start;
     let mut replayed = 0usize;
-    let mut pos = meta.applied_pos()?;
-    let mut max_epoch = pos.map_or(0, |pos| pos.epoch);
+    let mut max_epoch = meta.applied_pos()?.map_or(0, |pos| pos.epoch);
     let seqs = part_log.list_segments_from(start + 1).await?;
     // A first segment past `start + 1` means retention already pruned the
     // records this base needs. Stopping at the gap would hand back a
@@ -150,6 +150,7 @@ async fn replay_from(meta: &Meta, log: &LogStore, part: &str, start: u64) -> Res
             );
         }
     }
+    meta.set_applied_seq(start)?;
     for seq in seqs {
         if seq != applied + 1 {
             break;
@@ -163,19 +164,23 @@ async fn replay_from(meta: &Meta, log: &LogStore, part: &str, start: u64) -> Res
                 "FENCING VIOLATION: segment from a superseded lease epoch; skipping"
             );
             applied = seq;
+            meta.set_applied_seq(applied)?;
             continue;
         }
         replayed += seg.records.len();
-        meta.apply_records(&seg.records)
-            .with_context(|| format!("replaying {part} log segment {seq}"))?;
-        pos = pos.max(Some(seg.journal_pos()));
+        meta.apply_segment_rows(
+            seq,
+            seg.epoch,
+            seg.through,
+            &seg.rows,
+            &seg.origins,
+            &seg.records,
+            &constellation_meta::TouchSet::default(),
+        )
+        .with_context(|| format!("replaying {part} log segment {seq}"))?;
         max_epoch = max_epoch.max(seg.epoch);
         applied = seq;
     }
-    if let Some(pos) = pos {
-        meta.note_applied_pos(pos)?;
-    }
-    meta.set_applied_seq(applied)?;
     Ok(replayed)
 }
 
@@ -286,12 +291,15 @@ mod tests {
     }
 
     fn node(store: &StdArc<InMemory>, id: u64) -> Node {
+        node_on(store.clone(), id)
+    }
+
+    fn node_on(backend: StdArc<dyn ObjectStore>, id: u64) -> Node {
         use constellation_fs_core::cache::DiskCache;
         use constellation_mtree::{record, Hasher};
         use constellation_store_s3::{BlobStore, CommitChain, NodeCache, PackStore};
         let meta = Arc::new(Meta::open_in_memory().unwrap());
         meta.set_node_prefix(id).unwrap();
-        let backend = store.clone() as StdArc<dyn ObjectStore>;
         let dir = tempfile::TempDir::new().unwrap();
         let cache = Arc::new(NodeCache::new(
             PackStore::new(backend.clone()),
@@ -324,6 +332,460 @@ mod tests {
             assert!(self.driver.acquire().await.unwrap());
             self.driver.sync().await.unwrap();
         }
+    }
+
+    /// Its holder has been away for longer than the lease's TTL. A claimant
+    /// watches the lease for one TTL of its holder first: make that short.
+    async fn expire_lease(backend: &StdArc<dyn ObjectStore>) {
+        let leases = replicix_objcas::LeaseStore::new(backend.clone(), PARTITION, LeaseMode::Cas);
+        let (mut lease, tag) = leases.get().await.unwrap().unwrap();
+        lease.expires_unix_ms = 1;
+        lease.ttl_ms = 1;
+        leases.try_swap(&lease, &tag).await.unwrap();
+    }
+
+    const REQUESTER: u64 = 7;
+
+    fn set_attr(value: &str) -> constellation_meta::MutateOp {
+        constellation_meta::MutateOp::SetXattr {
+            ino: 1,
+            name: "user.v".into(),
+            value: value.into(),
+            mode: 0,
+        }
+    }
+
+    fn batch(n: u64, value: &str) -> constellation_store_s3::inbox::InboxBatch {
+        use constellation_store_s3::inbox::{InboxBatch, InboxOp, InboxRid};
+        InboxBatch {
+            epoch: 1,
+            node: REQUESTER,
+            incarnation: 1,
+            n,
+            submitted_unix_ms: 0,
+            ops: vec![InboxOp {
+                rid: InboxRid {
+                    node: REQUESTER,
+                    incarnation: 1,
+                    seq: n + 1,
+                },
+                op: set_attr(value).to_postcard().unwrap(),
+                deps: Vec::new(),
+                lock_tag: Vec::new(),
+                settle: false,
+                touched_gen: 0,
+                from_journal: false,
+            }],
+            wants_lease: false,
+        }
+    }
+
+    /// The holder's side of one batch: run its op under its rid, with its
+    /// position.
+    fn run_batch(meta: &Meta, batch: &constellation_store_s3::inbox::InboxBatch) {
+        use constellation_authority::Replica;
+        let op = &batch.ops[0];
+        let rid = constellation_meta::Rid {
+            node: op.rid.node,
+            incarnation: op.rid.incarnation,
+            seq: op.rid.seq,
+        };
+        let ack = constellation_meta::InboxAck {
+            epoch: batch.epoch,
+            node: batch.node,
+            n: batch.n,
+            i: 0,
+        };
+        let decoded = constellation_meta::MutateOp::from_postcard(&op.op).unwrap();
+        meta.execute_inbox(
+            ack,
+            &decoded,
+            rid,
+            &constellation_meta::locks::LockTag::NONE,
+            crate::locks::now(),
+        )
+        .unwrap();
+    }
+
+    /// Take the lease, all S3 requests served by `backend` (`Standalone`
+    /// answers every inbox request with "nothing"): with `inbox`, until the
+    /// takeover's drain has run, else until the takeover is done.
+    async fn take_over(
+        meta: &Arc<Meta>,
+        backend: &StdArc<dyn ObjectStore>,
+        id: u64,
+        inbox_on: bool,
+    ) -> constellation_authority::core::Core {
+        use constellation_authority::action::{Action, ControlOk, S3Op};
+        use constellation_authority::event::{
+            CasFailure, Control, Event, S3Failure, S3Result, SegmentRunFailure, UploadResult,
+        };
+        let log = LogStore::new(backend.clone()).with_partition(PARTITION);
+        let leases = replicix_objcas::LeaseStore::new(backend.clone(), PARTITION, LeaseMode::Cas);
+        let inbox = constellation_store_s3::inbox::InboxStore::new(backend.clone());
+        let mut cfg = constellation_authority::core::Config::defaults(id, 0);
+        cfg.clock_id = constellation_platform::clock::protocol().id();
+        cfg.clock_rate_budget_ppm = constellation_platform::clock::protocol().rate_budget_ppm();
+        cfg.p2p = false;
+        cfg.inbox = inbox_on;
+        cfg.publisher = false;
+        cfg.forwarding = false;
+        cfg.locks = false;
+        cfg.ttl_ms = crate::lease::lease_ttl_ms();
+        let mut core = constellation_authority::core::Core::new(cfg);
+        core.set_clock(Arc::new(crate::locks::now));
+        let mut out = Vec::new();
+        core.start(crate::locks::now(), &**meta, &mut out);
+        let mut events = std::collections::VecDeque::from([
+            Event::Roster {
+                seq: 0,
+                write_eligible: vec![id],
+                read_only: Vec::new(),
+                complete: true,
+                lapses: 0,
+                issued: crate::locks::now().wait,
+            },
+            Event::Control {
+                op: constellation_authority::OpId(1 << 48),
+                req: Control::Acquire,
+            },
+        ]);
+        for _ in 0..1_000 {
+            for action in std::mem::take(&mut out) {
+                match action {
+                    Action::S3 { op, req } => {
+                        let failed = |e: String| CasFailure::Failed(e);
+                        let result = match req {
+                            S3Op::LeaseGet => S3Result::LeaseGet(
+                                leases.get().await.map_err(|e| S3Failure(e.to_string())),
+                            ),
+                            S3Op::LeaseSwap { lease, tag } => S3Result::LeasePut(
+                                leases
+                                    .try_swap(&lease, &tag)
+                                    .await
+                                    .map_err(|e| failed(e.to_string())),
+                            ),
+                            S3Op::SegmentPut { seq, payload } => S3Result::SegmentPut(
+                                log.put_segment(seq, &payload)
+                                    .await
+                                    .map_err(|e| failed(e.to_string())),
+                            ),
+                            S3Op::SegmentRun { from, width } => {
+                                S3Result::SegmentRun(log.get_run_prefix(from, width).await.map_err(
+                                    |partial| SegmentRunFailure {
+                                        prefix: partial.prefix,
+                                        error: S3Failure(partial.error.to_string()),
+                                    },
+                                ))
+                            }
+                            S3Op::SegmentGap { from } => S3Result::SegmentGap(
+                                log.first_segment_from(from)
+                                    .await
+                                    .map_err(|e| S3Failure(e.to_string())),
+                            ),
+                            S3Op::InboxDrain { below_epoch } => S3Result::InboxDrain(
+                                inbox
+                                    .drain_below(below_epoch)
+                                    .await
+                                    .map_err(|e| S3Failure(e.to_string())),
+                            ),
+                            S3Op::InboxDelete { .. } => {
+                                // After the drain.
+                                return core;
+                            }
+                            S3Op::HeartbeatRead => S3Result::Heartbeats(Ok(Vec::new())),
+                            S3Op::HeartbeatPut { .. } => S3Result::HeartbeatPut(Ok(())),
+                            other => panic!("not served here: {other:?}"),
+                        };
+                        events.push_back(Event::S3 { op, result });
+                    }
+                    Action::UploadDirtyChunks { op, .. } => events.push_back(Event::UploadsDone {
+                        op,
+                        result: UploadResult::Done { held: 0 },
+                    }),
+                    Action::ControlDone { op, result } => match result {
+                        // (What it drained is deleted later, once it shipped.)
+                        Ok(ControlOk::Lease { acquired: true, .. })
+                            if !inbox_on
+                                || core.stats.inbox_executed_ops + core.stats.inbox_deduped_ops
+                                    > 0 =>
+                        {
+                            return core
+                        }
+                        Ok(ControlOk::Lease {
+                            acquired: false, ..
+                        }) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            events.push_back(Event::Control {
+                                op,
+                                req: Control::Acquire,
+                            });
+                        }
+                        other => panic!("no batch was drained: {other:?}"),
+                    },
+                    _ => {}
+                }
+            }
+            let event = events.pop_front().expect("the takeover waits for nothing");
+            out = core.handle(crate::locks::now(), event, &**meta);
+        }
+        panic!("the takeover did not end");
+    }
+
+    /// The node that takes over from node 1.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Taker {
+        /// Applied every segment.
+        Tailed,
+        /// Starts from the head commit.
+        Fresh,
+        /// Applied the first segment, was away while the log was pruned past
+        /// it, and rebuilt itself from the head commit.
+        Rebuilt,
+    }
+
+    impl Taker {
+        /// The replica of the taker, `b` (node 2, which applied the first
+        /// segment) or a new one (node 3) in `dir`, and its node id. `a`
+        /// published before.
+        async fn ready(
+            self,
+            backend: &StdArc<dyn ObjectStore>,
+            a: &mut Node,
+            b: &mut Node,
+            dir: &std::path::Path,
+        ) -> (Arc<Meta>, u64) {
+            use object_store::ObjectStoreExt;
+            let log = LogStore::new(backend.clone());
+            if self == Taker::Rebuilt {
+                a.meta.mkdir(1, "later", 0o755, 0, 0).unwrap();
+                a.sync().await;
+                let segments = log.list_segments().await.unwrap();
+                for seq in &segments[..segments.len() - 1] {
+                    let key = constellation_store_s3::layout::log_segment(PARTITION, *seq);
+                    backend.delete(&key).await.unwrap();
+                }
+            }
+            if self == Taker::Fresh {
+                let db = dir.join("fresh.db");
+                bootstrap(&db, &log).await.unwrap();
+                let meta = Meta::open(&db).unwrap();
+                meta.set_node_prefix(3).unwrap();
+                return (Arc::new(meta), 3);
+            }
+            b.driver.tail_to_head().await.unwrap();
+            let at = a.meta.applied_seq().unwrap();
+            assert_eq!(b.meta.applied_seq().unwrap(), at, "setup");
+            (b.meta.clone(), 2)
+        }
+    }
+
+    /// Node 7's batches 0 ("one") and 1 ("two") were run and shipped by the
+    /// holder, then the holder set "three" itself and published. What GC
+    /// leaves in the inbox is batch 1, the requester's newest. The holder
+    /// is gone and `taker` takes over. `late`: a duplicate of batch 0's
+    /// `PUT` lands first, and batch 1 is gone.
+    async fn a_takeover_after_the_inbox_was_used(taker: Taker, late: bool) {
+        use object_store::ObjectStoreExt;
+        let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
+        let inbox = constellation_store_s3::inbox::InboxStore::new(backend.clone());
+        let mut a = node_on(backend.clone(), 1);
+        let mut b = node_on(backend.clone(), 2);
+        a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
+        a.sync().await;
+        b.driver.tail_to_head().await.unwrap();
+        let (one, two) = (batch(0, "one"), batch(1, "two"));
+        for batch in [&one, &two] {
+            inbox.put_batch(batch).await.unwrap();
+            run_batch(&a.meta, batch);
+        }
+        a.sync().await;
+        let kept = if late { &one } else { &two };
+        for batch in [&one, &two] {
+            backend.delete(&batch.key().path()).await.unwrap();
+        }
+        a.meta
+            .set_xattr(1, "user.v", b"three", constellation_meta::SetXattrMode::Set)
+            .unwrap();
+        a.sync().await;
+        a.driver.publish().await.unwrap();
+        inbox.put_batch(kept).await.unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (meta, id) = taker.ready(&backend, &mut a, &mut b, dir.path()).await;
+        let value = || meta.get_xattr(1, "user.v").unwrap().unwrap();
+        assert_eq!(value(), b"three", "setup");
+        expire_lease(&backend).await;
+        let core = take_over(&meta, &backend, id, true).await;
+        let executed = core.stats.inbox_executed_ops;
+        assert_eq!(
+            String::from_utf8(value()).unwrap(),
+            "three",
+            "{taker:?}: the drain ran {executed} op(s) that had run before"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_that_tailed_runs_no_inbox_batch_twice() {
+        a_takeover_after_the_inbox_was_used(Taker::Tailed, false).await;
+        a_takeover_after_the_inbox_was_used(Taker::Tailed, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_runs_no_inbox_batch_twice() {
+        a_takeover_after_the_inbox_was_used(Taker::Fresh, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rebuilt_node_runs_no_inbox_batch_twice() {
+        a_takeover_after_the_inbox_was_used(Taker::Rebuilt, false).await;
+        a_takeover_after_the_inbox_was_used(Taker::Rebuilt, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_runs_no_late_duplicate_of_an_inbox_batch() {
+        a_takeover_after_the_inbox_was_used(Taker::Fresh, true).await;
+    }
+
+    /// Requester 7 asks `core` over P2P to run `op` under `rid`, as a client's
+    /// forward (`from_journal`: as a replay of its own journal row): once
+    /// without a stamp of this holder, then again with the one it is given.
+    fn forward(
+        core: &mut constellation_authority::core::Core,
+        meta: &Meta,
+        rid: constellation_meta::Rid,
+        op: constellation_meta::MutateOp,
+        from_journal: bool,
+    ) -> constellation_meta::MutateOutcome {
+        use constellation_authority::action::Action;
+        use constellation_authority::event::{DoubtFence, Echo, Event, PeerMsg};
+        use constellation_authority::OpId;
+        let mut echo = None;
+        for req in 1..=3 {
+            let msg = PeerMsg::MutateRequest {
+                req: OpId(req),
+                rid,
+                op: op.clone(),
+                acked_through: 0,
+                deps: constellation_meta::Position::ZERO,
+                applied: 0,
+                tag: Default::default(),
+                settle: false,
+                routed_gen: 0,
+                touched_gen: 0,
+                inbox_ever: false,
+                echo: echo.take(),
+                df: DoubtFence {
+                    from_journal,
+                    ..Default::default()
+                },
+            };
+            let from = REQUESTER;
+            let out = core.handle(crate::locks::now(), Event::Peer { from, msg }, meta);
+            let reply = out.into_iter().find_map(|action| match action {
+                Action::Send {
+                    to: REQUESTER,
+                    msg:
+                        PeerMsg::MutateReply {
+                            req: r,
+                            outcome,
+                            stamp,
+                            ..
+                        },
+                } if r == OpId(req) => Some((outcome, stamp)),
+                _ => None,
+            });
+            match reply {
+                Some((constellation_meta::MutateOutcome::Stale { .. }, Some(stamp))) => {
+                    echo = Some(Echo {
+                        stamp,
+                        elapsed_ms: 0,
+                        // The settle window, the most a requester promises.
+                        budget_ms: crate::lease::lease_ttl_ms() / 2,
+                    });
+                }
+                Some((outcome, _)) => return outcome,
+                // Its answer waits for the log: it ran.
+                None => {
+                    return constellation_meta::MutateOutcome::Accepted {
+                        epoch: 0,
+                        records: Vec::new(),
+                    }
+                }
+            }
+        }
+        panic!("no answer to a forward with a fresh echo");
+    }
+
+    /// Requester 7's op ("one") ran at the holder over P2P and was shipped;
+    /// the answer was lost. The holder then set "two" itself, published, and
+    /// died. `taker` takes over, and the requester asks again. No inbox is
+    /// involved.
+    async fn a_forward_is_retried_after_a_takeover(taker: Taker, from_journal: bool) {
+        use constellation_authority::Replica;
+        let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
+        let mut a = node_on(backend.clone(), 1);
+        let mut b = node_on(backend.clone(), 2);
+        a.meta.mkdir(1, "first", 0o755, 0, 0).unwrap();
+        a.sync().await;
+        b.driver.tail_to_head().await.unwrap();
+        let rid = constellation_meta::Rid {
+            node: REQUESTER,
+            incarnation: 1,
+            seq: 1,
+        };
+        let none = constellation_meta::locks::LockTag::NONE;
+        a.meta
+            .execute(&set_attr("one"), Some(rid), &none, crate::locks::now())
+            .unwrap();
+        a.sync().await;
+        a.meta
+            .set_xattr(1, "user.v", b"two", constellation_meta::SetXattrMode::Set)
+            .unwrap();
+        a.sync().await;
+        a.driver.publish().await.unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let (meta, id) = taker.ready(&backend, &mut a, &mut b, dir.path()).await;
+        let value = || {
+            let value = meta.get_xattr(1, "user.v").unwrap().unwrap();
+            String::from_utf8(value).unwrap()
+        };
+        assert_eq!(value(), "two", "setup");
+        expire_lease(&backend).await;
+        let mut core = take_over(&meta, &backend, id, false).await;
+        let outcome = forward(&mut core, &meta, rid, set_attr("one"), from_journal);
+        assert_eq!(
+            value(),
+            "two",
+            "{taker:?}: an answered op ran again: {outcome:?}"
+        );
+        assert!(
+            matches!(outcome, constellation_meta::MutateOutcome::Accepted { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_that_tailed_runs_no_retried_forward_twice() {
+        a_forward_is_retried_after_a_takeover(Taker::Tailed, false).await;
+        a_forward_is_retried_after_a_takeover(Taker::Tailed, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_runs_no_retried_forward_twice() {
+        a_forward_is_retried_after_a_takeover(Taker::Fresh, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rebuilt_node_runs_no_retried_forward_twice() {
+        a_forward_is_retried_after_a_takeover(Taker::Rebuilt, false).await;
+        a_forward_is_retried_after_a_takeover(Taker::Rebuilt, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_fresh_node_runs_no_replayed_journal_row_twice() {
+        a_forward_is_retried_after_a_takeover(Taker::Fresh, true).await;
     }
 
     #[tokio::test]
@@ -823,6 +1285,180 @@ mod tests {
             fresh.applied_pos().unwrap(),
             Some(constellation_meta::JournalPos { epoch: 3, jseq: 8 })
         );
+    }
+
+    /// The same right after a bootstrap from a commit: the commit says which
+    /// epoch the log had reached at its position, so a late segment of the
+    /// one before is fenced though the replica applied none of the newer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fresh_node_fences_the_epoch_before_its_commits() {
+        use constellation_authority::segment::encode;
+        use constellation_meta::LogRecord;
+        let store = StdArc::new(InMemory::new());
+        let log = LogStore::new(store.clone());
+        let part = log.with_partition(PARTITION);
+        let mkdir = |name: &str, ino| LogRecord::Mkdir {
+            parent: constellation_fs_core::types::ROOT_INO,
+            name: name.into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 0,
+        };
+        let mut a = node(&store, 1);
+        a.meta.mkdir(1, "old", 0o755, 0, 0).unwrap();
+        a.sync().await;
+        let old = a.meta.applied_pos().unwrap();
+        a.driver.shutdown().await.unwrap();
+        let mut b = node(&store, 2);
+        b.driver.tail_to_head().await.unwrap();
+        b.meta.mkdir(1, "new", 0o755, 0, 0).unwrap();
+        b.sync().await;
+        b.driver.publish().await.unwrap();
+        let new = b.meta.applied_pos().unwrap();
+        assert!(new.epoch > old.epoch, "setup: {old:?} {new:?}");
+        let head = b.meta.applied_seq().unwrap();
+        let late = encode(1, old.epoch, 99, &[], &[], &[mkdir("late", 1_001)]).unwrap();
+        part.put_segment(head + 1, &late).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fresh.db");
+        bootstrap(&db, &log).await.unwrap();
+        let fresh = Meta::open(&db).unwrap();
+        assert!(fresh.child_ino(1, "new").unwrap().is_some());
+        assert_eq!(
+            fresh.child_ino(1, "late").unwrap(),
+            None,
+            "a superseded epoch's segment was applied"
+        );
+        assert_eq!(fresh.applied_pos().unwrap(), Some(new));
+        assert_eq!(fresh.applied_seq().unwrap(), head + 1);
+    }
+
+    /// Everything the log says beside the namespace, but the times at which
+    /// the outcomes were recorded.
+    fn log_facts(meta: &Meta) -> Vec<(String, Vec<u8>)> {
+        let facts = meta
+            .read_for_publish(|snap, changed| meta.log_facts_at(snap, changed, true))
+            .unwrap()
+            .expect("nothing to wait for");
+        let outcomes = facts.outcomes.into_iter().map(|(k, v)| {
+            let mut v = v.unwrap();
+            // The time leads: a varint, its last byte without the high bit.
+            let time = v.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+            (k, v.split_off(time))
+        });
+        facts
+            .small
+            .into_iter()
+            .chain(outcomes)
+            .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
+            .collect()
+    }
+
+    /// A node that starts from the head commit knows what one that applied
+    /// every segment knows, over a change of holder and a tail of the log.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_fresh_node_knows_what_a_tailing_one_knows() {
+        use constellation_authority::Replica;
+        let store = StdArc::new(InMemory::new());
+        let mut a = node(&store, 1);
+        let mut c = node(&store, 3);
+        for n in 0..3 {
+            run_batch(&a.meta, &batch(n, "a"));
+            a.sync().await;
+        }
+        a.driver.shutdown().await.unwrap();
+        let mut b = node(&store, 2);
+        b.driver.tail_to_head().await.unwrap();
+        let rid = |seq| constellation_meta::Rid {
+            node: 9,
+            incarnation: 4,
+            seq,
+        };
+        let floor = constellation_meta::FloorPins {
+            floor: 2,
+            pins: vec![(1, 1)],
+        };
+        b.meta.journal_requester_floor(9, 4, &floor).unwrap();
+        let none = constellation_meta::locks::LockTag::NONE;
+        for seq in 3..6 {
+            b.meta
+                .execute(&set_attr("b"), Some(rid(seq)), &none, crate::locks::now())
+                .unwrap();
+            b.sync().await;
+        }
+        b.driver.publish().await.unwrap();
+        c.driver.tail_to_head().await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogStore::new(store.clone());
+        for (name, tail) in [("at-the-head.db", false), ("with-a-tail.db", true)] {
+            if tail {
+                b.meta
+                    .execute(&set_attr("c"), Some(rid(6)), &none, crate::locks::now())
+                    .unwrap();
+                b.sync().await;
+                c.driver.tail_to_head().await.unwrap();
+            }
+            let db = dir.path().join(name);
+            bootstrap(&db, &log).await.unwrap();
+            let fresh = Meta::open(&db).unwrap();
+            assert!(fresh.log_facts_whole().unwrap());
+            assert_eq!(log_facts(&fresh), log_facts(&c.meta), "{name}");
+            assert_eq!(log_facts(&b.meta), log_facts(&c.meta), "{name}: the holder");
+        }
+    }
+
+    /// A commit from before there were facts, and one whose facts are gone
+    /// from the bucket or damaged there, load alike: the namespace is whole
+    /// and the replica knows that it does not know the rest. A bucket that
+    /// does not answer is neither: the bootstrap fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_without_readable_facts_leaves_them_unknown() {
+        use crate::mtree_publish::LOG_FACTS;
+        use constellation_store_s3::{CommitChain, SHARD0};
+        let store = StdArc::new(InMemory::new());
+        let backend = store.clone() as StdArc<dyn ObjectStore>;
+        let mut a = node(&store, 1);
+        run_batch(&a.meta, &batch(0, "one"));
+        a.sync().await;
+        a.driver.publish().await.unwrap();
+        let chain = CommitChain::new(backend.clone());
+        let head = chain.discover_head(0).await.unwrap().unwrap();
+        let commit = chain.get(head).await.unwrap().unwrap();
+        let ns = commit.root(SHARD0).unwrap();
+        let facts = commit.root(LOG_FACTS).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // The namespace's root in the place of the facts' is a tree, but not
+        // of facts; a hash no pack holds is a node that is gone.
+        let gone = constellation_mtree::NodeHash([9; 32]);
+        for (i, (root, whole)) in [
+            (Some(facts), true),
+            (None, false),
+            (Some(gone), false),
+            (Some(ns), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut next = commit.clone();
+            next.seq = head + 1 + i as u64;
+            next.roots = [(SHARD0, Some(ns)), (LOG_FACTS, root)]
+                .into_iter()
+                .filter_map(|(shard, root)| Some((shard.to_string(), root?.to_hex())))
+                .collect();
+            chain.create(&next).await.unwrap();
+            let db = dir.path().join(format!("{i}.db"));
+            bootstrap(&db, &LogStore::new(backend.clone()))
+                .await
+                .unwrap();
+            let fresh = Meta::open(&db).unwrap();
+            assert!(fresh.get_xattr(1, "user.v").unwrap().is_some(), "{i}");
+            assert_eq!(fresh.log_facts_whole().unwrap(), whole, "{i}");
+            assert_eq!(fresh.inbox_ack(1, REQUESTER).unwrap().is_some(), whole);
+        }
     }
 
     /// Table-by-table equality of two replicas' shared state, reporting

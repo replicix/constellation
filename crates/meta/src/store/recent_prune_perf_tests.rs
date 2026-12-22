@@ -31,11 +31,8 @@ fn create(seq: u64) -> MutateOp {
 /// The row the log writes for an applied segment's `Completed`.
 fn log_row(meta: &Meta, rid: Rid) {
     let mut tx = meta.db.write_tx();
-    tx.insert(
-        &meta.completed,
-        rid.to_key(),
-        Meta::encode_completed_row(0, 0, &meta.local),
-    );
+    meta.completed
+        .put(&mut tx, rid, Meta::encode_completed_row(0, 0, &meta.local));
     tx.commit().expect("commit the log's row");
 }
 

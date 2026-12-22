@@ -3136,11 +3136,8 @@ impl Meta {
                         code: DROPPED_CODE,
                     },
                 )?;
-                tx.insert(
-                    &self.completed,
-                    rid.to_key(),
-                    Meta::encode_refused_row(position, now_ms, DROPPED_CODE, &self.local),
-                );
+                let row = Meta::encode_refused_row(position, now_ms, DROPPED_CODE, &self.local);
+                self.completed.put(&mut tx, *rid, row);
             }
             self.finish_local(&mut tx, local)?;
         }

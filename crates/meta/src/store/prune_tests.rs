@@ -29,9 +29,9 @@ fn rid(seq: u64) -> Rid {
 fn put(meta: &Meta, rows: impl IntoIterator<Item = (u64, i64)>) {
     let mut tx = meta.db.write_tx();
     for (seq, at) in rows {
-        tx.insert(
-            &meta.completed,
-            rid(seq).to_key(),
+        meta.completed.put(
+            &mut tx,
+            rid(seq),
             Meta::encode_completed_row(0, at, &meta.local),
         );
     }
@@ -172,8 +172,8 @@ fn the_window_ends_where_it_did_and_a_vanished_row_is_not_counted() {
     prune_hook::set(Some(Box::new(|meta, at| {
         if at == At::Candidates {
             let mut tx = meta.db.write_tx();
-            tx.remove(&meta.completed, rid(1).to_key());
-            tx.remove(&meta.completed, rid(998).to_key());
+            meta.completed.drop_row(&mut tx, rid(1));
+            meta.completed.drop_row(&mut tx, rid(998));
             tx.commit().unwrap();
         }
     })));
@@ -193,7 +193,7 @@ fn a_row_without_a_time_stays() {
     put(&meta, (0..300).map(|s| (s, OLD)));
     {
         let mut tx = meta.db.write_tx();
-        tx.insert(&meta.completed, rid(1000).to_key(), vec![1, 2, 3]);
+        meta.completed.put(&mut tx, rid(1000), vec![1, 2, 3]);
         tx.commit().unwrap();
     }
     assert_eq!(meta.prune_completed(NOW, RETENTION).unwrap(), 300);

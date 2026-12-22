@@ -868,7 +868,7 @@ pub(crate) fn append_tx(
     tx: &mut SingleWriterWriteTx,
     journal: &SingleWriterTxKeyspace,
     local: &SingleWriterTxKeyspace,
-    completed: &SingleWriterTxKeyspace,
+    completed: &crate::store::facts::Completed,
     record: &LogRecord,
 ) -> Result<u64, MetaError> {
     let seq = next_seq_tx(tx, local)?;
@@ -889,11 +889,7 @@ pub(crate) fn append_tx(
         tx.insert(journal, seq_key(cseq), completed_row.to_postcard()?);
         OwnRows::note(cseq, &completed_row);
         let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-        tx.insert(
-            completed,
-            rid.to_key(),
-            Meta::encode_completed_row(cseq, now_ms, local),
-        );
+        completed.put(tx, rid, Meta::encode_completed_row(cseq, now_ms, local));
         PendingCompletion::note_position(rid, cseq);
     }
     // Plan 30 §M13: the inbox position this transaction answers, right
@@ -917,7 +913,7 @@ pub(crate) fn append_completion_tx(
     tx: &mut SingleWriterWriteTx,
     journal: &SingleWriterTxKeyspace,
     local: &SingleWriterTxKeyspace,
-    completed: &SingleWriterTxKeyspace,
+    completed: &crate::store::facts::Completed,
     positions: &crate::store::RecentPositions,
     rid: Rid,
 ) -> Result<u64, MetaError> {
@@ -926,11 +922,7 @@ pub(crate) fn append_completion_tx(
     tx.insert(journal, seq_key(cseq), completed_row.to_postcard()?);
     OwnRows::note(cseq, &completed_row);
     let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-    tx.insert(
-        completed,
-        rid.to_key(),
-        Meta::encode_completed_row(cseq, now_ms, local),
-    );
+    completed.put(tx, rid, Meta::encode_completed_row(cseq, now_ms, local));
     positions.note(rid, cseq);
     if let Some(ack) = PendingInboxAck::take() {
         let aseq = next_seq_tx(tx, local)?;

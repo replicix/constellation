@@ -322,6 +322,9 @@ impl Meta {
         let mut tx = self.db.write_tx();
         kv_set_tx(&mut tx, &self.local, KV_BOOTSTRAPPING, "1");
         self.forget_trims_tx(&mut tx);
+        // What the log said is not known until the commit's facts are in
+        // (`Meta::load_log_facts`).
+        tx.remove(&self.local, crate::store::facts::KV_LOG_FACTS);
         tx.commit()?;
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -727,11 +730,9 @@ impl Meta {
         // carries it"), as applying the segment would have.
         for guard in side_snap.iter(&side.completed) {
             let (k, v) = guard.into_inner()?;
-            tx.insert(
-                &self.completed,
-                k.to_vec(),
-                Meta::strip_tx_first(&v).to_vec(),
-            );
+            let rid = crate::rid::Rid::from_key(&k)
+                .ok_or_else(|| MetaError::Invalid("completed key".into()))?;
+            self.completed.put(&mut tx, rid, Meta::strip_tx_first(&v).to_vec());
         }
         // Plan 43 C1-4: what the rebuilt log says of each epoch's tail, and
         // how far it reaches, so that a committed entry the reset keeps is
@@ -808,6 +809,7 @@ impl Meta {
         // (the rows below the adopted position are not applied here again).
         crate::store::floor::carry_floors_tx(&mut tx, self, &side_snap, side)?;
         self.carry_trims_tx(&mut tx, &side_snap, side)?;
+        crate::store::facts::adopt_rebuilt_facts_tx(&mut tx, self, &side_snap, side)?;
         if let Some(v) = side_snap.get(&side.local, KV_APPLIED_SEQ.as_bytes())? {
             tx.insert(&self.local, KV_APPLIED_SEQ.as_bytes().to_vec(), v.to_vec());
         }

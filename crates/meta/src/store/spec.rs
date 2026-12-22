@@ -2385,7 +2385,7 @@ fn strand_local_tx(
     // (A rid-less transaction's replay rid carries a `completed` row too
     // when it journaled its own marker — the holder's manifest commit.)
     if !log_carries(&*tx, meta, &rid)? {
-        tx.remove(&meta.completed, rid.to_key());
+        meta.completed.drop_row(tx, rid);
     }
     meta.forget_recent(rid);
     let records: Vec<LogRecord> = rows.into_iter().map(|(_, rec)| rec).collect();
@@ -2396,7 +2396,7 @@ fn strand_local_tx(
     for rec in &records {
         if let LogRecord::Refused { rid, .. } = rec {
             if !log_carries(&*tx, meta, rid)? {
-                tx.remove(&meta.completed, rid.to_key());
+                meta.completed.drop_row(tx, *rid);
             }
         }
         // Plan 43 C2: the same goes for a generation's end that this root
@@ -7204,7 +7204,7 @@ impl Meta {
                     Some(code) => Meta::encode_refused_row(0, now_ms, code, &self.local),
                     None => Meta::encode_completed_row(0, now_ms, &self.local),
                 };
-                tx.insert(&self.completed, rid.to_key(), row);
+                self.completed.put(&mut tx, rid, row);
             }
         }
         // L1 (plan 46 M1.2 step 11): a holder's release is the last row of

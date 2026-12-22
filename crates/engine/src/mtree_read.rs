@@ -882,12 +882,19 @@ pub(crate) async fn bootstrap_from_commit(
     let blobs = reader.blobs.clone();
     let handle = tokio::runtime::Handle::current();
     let started = std::time::Instant::now();
+    let facts = commit.root(crate::mtree_publish::LOG_FACTS);
+    let applied = commit.applied;
     let (inodes, dentries) = tokio::task::spawn_blocking(move || {
         let resolver = Resolver {
             blobs: &blobs,
             handle: &handle,
         };
-        load_tree(&tree, &root, &meta, &resolver)
+        let loaded = load_tree(&tree, &root, &meta, &resolver)?;
+        let facts = facts
+            .map(|root| read_facts(&tree, &root, &handle))
+            .transpose()?;
+        meta.load_log_facts(applied, facts.flatten())?;
+        anyhow::Ok(loaded)
     })
     .await
     .context("tree bootstrap task")??;
@@ -904,6 +911,49 @@ pub(crate) async fn bootstrap_from_commit(
         inodes,
         dentries,
     }))
+}
+
+/// Every entry of a commit's facts tree. `None` when the bucket does not hold
+/// a node of it, or holds one that is no node: the replica then does not know
+/// the facts, as with a commit that has none.
+///
+/// # Errors
+/// The store could not be read (nothing is said of what it holds): the
+/// bootstrap fails, and is tried again.
+fn read_facts(
+    tree: &Tree<Arc<NodeCache>>,
+    root: &NodeHash,
+    handle: &tokio::runtime::Handle,
+) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
+    let read = || -> std::result::Result<Vec<_>, constellation_mtree::MtreeError> {
+        let mut out = Vec::new();
+        let mut cursor = tree.cursor(root)?;
+        while let Some((key, value)) = cursor.entry()? {
+            out.push((key.to_vec(), value.to_vec()));
+            cursor.next()?;
+        }
+        Ok(out)
+    };
+    use constellation_mtree::MtreeError::{Malformed, MissingNode, UnsupportedVersion};
+    match read() {
+        Ok(entries) => Ok(Some(entries)),
+        // The cache says "missing" of a read that failed too: a node is
+        // missing only if the bucket's pack indices, just listed, name none.
+        Err(MissingNode(node))
+            if {
+                let cache = tree.store();
+                handle.block_on(cache.refresh_catalog())?;
+                cache.location_of(&node).is_some()
+            } =>
+        {
+            bail!("node {node} of what the log answered could not be read")
+        }
+        Err(error @ (Malformed(_) | MissingNode(_) | UnsupportedVersion { .. })) => {
+            tracing::error!(%error, "the commit's record of what the log answered is unreadable");
+            Ok(None)
+        }
+        Err(e) => Err(e).context("reading what the log answered from the commit"),
+    }
 }
 
 #[cfg(test)]

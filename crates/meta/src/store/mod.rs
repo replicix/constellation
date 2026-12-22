@@ -104,6 +104,7 @@
 pub(crate) mod atime;
 pub mod backup;
 mod bootstrap;
+pub(crate) mod facts;
 pub(crate) mod floor;
 pub(crate) mod gate;
 pub mod horizon;
@@ -158,6 +159,7 @@ mod trims_tests;
 pub(crate) mod writes;
 
 pub use bootstrap::{BootstrapIndexBuilder, PrimaryRun};
+pub use facts::{ChangedOutcomes, LogFacts};
 pub use local::{DelegateTx, LogPrefixView, PublishBasis};
 pub use snapshot::{parse_quota_record, parse_snapshot_record, quota_record, snapshot_record};
 
@@ -828,7 +830,7 @@ pub struct Meta {
     /// but (unlike those ephemeral ones) is populated by replaying the
     /// durable log (`LogRecord::Completed`), so it survives a
     /// re-bootstrap the same way `ns` itself does.
-    pub(crate) completed: SingleWriterTxKeyspace,
+    pub(crate) completed: facts::Completed,
     /// Plan 30 §M9: the journal transactions this node holds as a
     /// synchronous backup for the holder it backs (`store::backup`).
     pub(crate) backup_tail: SingleWriterTxKeyspace,
@@ -1055,6 +1057,8 @@ pub struct Meta {
     pub(crate) held_copies: std::sync::Mutex<Vec<member::HeldCopy>>,
     /// `held_copies` is not empty (one atomic load per read when it is).
     pub(crate) any_held_copy: std::sync::atomic::AtomicBool,
+    /// [`Meta::publish_waits_for_drop`].
+    pub(crate) publish_waits_drop: std::sync::atomic::AtomicBool,
     /// How long a read of a held key waits before it is refused, ms
     /// ([`Meta::set_read_hold_span`]).
     pub(crate) read_hold_span_ms: AtomicU64,
@@ -1849,7 +1853,8 @@ impl Meta {
         let journal_origin = db.keyspace("journal_origin", KeyspaceCreateOptions::default)?;
         let blobs = db.keyspace("blobs", KeyspaceCreateOptions::default)?;
         let ino_alloc = db.keyspace("ino_alloc", KeyspaceCreateOptions::default)?;
-        let completed = db.keyspace("completed", KeyspaceCreateOptions::default)?;
+        let completed =
+            facts::Completed::new(db.keyspace("completed", KeyspaceCreateOptions::default)?);
         let backup_tail = db.keyspace("backup_tail", KeyspaceCreateOptions::default)?;
 
         let origin_floors = local::load_origin_floors(&db.read_tx(), &journal_origin)?;
@@ -1936,6 +1941,7 @@ impl Meta {
             any_stream_fill: std::sync::atomic::AtomicBool::new(false),
             held_copies: std::sync::Mutex::new(Vec::new()),
             any_held_copy: std::sync::atomic::AtomicBool::new(false),
+            publish_waits_drop: std::sync::atomic::AtomicBool::new(false),
             read_hold_span_ms: AtomicU64::new(member::DEFAULT_READ_HOLD_SPAN_MS),
             strict_wait_span_ms: AtomicU64::new(0),
             read_holds_refused: AtomicU64::new(0),
@@ -2167,6 +2173,7 @@ impl Meta {
             None if tx.get(&self.ns, keys::inode(ROOT_INO))?.is_none() => {
                 kv_set_tx(&mut tx, &self.local, KV_FORMAT, &META_FORMAT.to_string());
                 kv_set_tx(&mut tx, &self.local, KV_PRIMARIES_INDEX, "1");
+                kv_set_tx(&mut tx, &self.local, facts::KV_LOG_FACTS, facts::WHOLE);
                 tx.commit()?;
                 return Ok(());
             }
@@ -2935,7 +2942,9 @@ impl Meta {
                     k,
                     &v,
                 )? {
-                    tx.remove(&self.completed, k.clone());
+                    let rid = crate::rid::Rid::from_key(k)
+                        .ok_or_else(|| MetaError::Invalid("completed key".into()))?;
+                    self.completed.drop_row(&mut tx, rid);
                     trimmed.note(k);
                     removed += 1;
                 }
@@ -2988,19 +2997,15 @@ impl Meta {
         applied_pos_at(&r, &self.local)
     }
 
-    /// Record `pos` as the applied journal position, if it is past the
-    /// recorded one (the holder's own shipped segment: `ack_journal`).
-    pub fn note_applied_pos(&self, pos: crate::session::JournalPos) -> Result<(), MetaError> {
+    /// [`note_applied_pos_tx`] on its own, for tests of the position itself.
+    #[cfg(test)]
+    pub(crate) fn note_applied_pos(
+        &self,
+        pos: crate::session::JournalPos,
+    ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if applied_pos_at(&tx, &self.local)?.is_none_or(|cur| cur < pos) {
-            kv_set_tx(
-                &mut tx,
-                &self.local,
-                KV_APPLIED_POS,
-                &format!("{}:{}", pos.epoch, pos.jseq),
-            );
-            tx.commit()?;
-        }
+        note_applied_pos_tx(&mut tx, &self.local, pos)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3148,7 +3153,7 @@ impl Meta {
             ("spec", &self.spec),
             ("spec_live", &self.spec_live),
             ("pending_replay", &self.pending_replay),
-            ("completed", &self.completed),
+            ("completed", self.completed.keyspace()),
             ("atime_journal", &self.atime_journal),
             ("backup_tail", &self.backup_tail),
             ("orphans", &self.orphans),
@@ -3725,14 +3730,14 @@ mod tests {
         let retention_ms = 60_000i64;
         {
             let mut tx = meta.db.write_tx();
-            tx.insert(
-                &meta.completed,
-                old_rid.to_key(),
+            meta.completed.put(
+                &mut tx,
+                old_rid,
                 Meta::encode_completed_row(0, now - retention_ms - 1, &meta.local),
             );
-            tx.insert(
-                &meta.completed,
-                fresh_rid.to_key(),
+            meta.completed.put(
+                &mut tx,
+                fresh_rid,
                 Meta::encode_completed_row(0, now - retention_ms + 1, &meta.local),
             );
             tx.commit().unwrap();

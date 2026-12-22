@@ -125,8 +125,9 @@ pub use store::{
     fault_caller_scope, gate_totals, priority_writes, FaultCallerScope, GateTotals, PriorityStats,
 };
 pub use store::{
-    BootstrapIndexBuilder, DelegateTx, ForeignApplyHook, JournalBatch, LogPrefixView, Meta,
-    PrimaryRun, PublishBasis, RollbackHook, RolledBack, SnapshotChangeHook, SCRATCH_XATTR,
+    BootstrapIndexBuilder, ChangedOutcomes, DelegateTx, ForeignApplyHook, JournalBatch, LogFacts,
+    LogPrefixView, Meta, PrimaryRun, PublishBasis, RollbackHook, RolledBack, SnapshotChangeHook,
+    SCRATCH_XATTR,
 };
 pub use store::{INO_BLOCK_SIZE, INO_PREFIX_SHIFT, INO_RESERVE};
 

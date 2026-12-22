@@ -343,6 +343,21 @@ fn no_tail_floor(records: &[LogRecord]) -> Option<u64> {
     lo
 }
 
+/// The first segment of `epoch` that this node shipped itself: where the log
+/// ended for the epoch before, as [`note_log_tail_tx`] keeps it for a segment
+/// the log delivered.
+pub(crate) fn note_epoch_end_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    epoch: u64,
+) -> Result<(), MetaError> {
+    let prev = crate::store::applied_pos_at(&*tx, &meta.local)?;
+    if let Some(prev) = prev.filter(|p| p.epoch < epoch) {
+        kv_raise(tx, meta, &shipped_key(prev.epoch), prev.jseq)?;
+    }
+    Ok(())
+}
+
 /// Remember what a segment the log delivered says of an epoch's tail
 /// (module doc, above): `prev_applied` is the journal position this replica
 /// had applied before this segment, kept as the end of its epoch when this
@@ -1422,10 +1437,10 @@ impl Meta {
         during: impl FnOnce(),
     ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        tx.insert(&self.completed, rid.to_key(), vec![0u8]);
+        self.completed.put(&mut tx, rid, vec![0u8]);
         tx.commit()?;
         let mut tx = self.db.write_tx();
-        tx.remove(&self.completed, rid.to_key());
+        self.completed.drop_row(&mut tx, rid);
         self.hold_row_tx(
             &mut tx,
             slot,
@@ -2404,6 +2419,24 @@ fn retired_key(epoch: u64, jseq: u64) -> Vec<u8> {
     k.extend_from_slice(&epoch.to_be_bytes());
     k.extend_from_slice(&jseq.to_be_bytes());
     k
+}
+
+/// Every retired identity `meta` holds.
+pub(crate) fn retired_idents(
+    r: &impl Readable,
+    meta: &Meta,
+) -> Result<BTreeSet<(u64, u64)>, MetaError> {
+    let mut out = BTreeSet::new();
+    for guard in r.prefix(&meta.local, b"retired:") {
+        let k = guard.key()?;
+        let ident = k
+            .strip_prefix(b"retired:")
+            .and_then(|k| k.split_at_checked(8))
+            .and_then(|(e, j)| Some((e.try_into().ok()?, j.try_into().ok()?)));
+        let (epoch, jseq) = ident.ok_or_else(|| MetaError::Invalid("retired key".into()))?;
+        out.insert((u64::from_be_bytes(epoch), u64::from_be_bytes(jseq)));
+    }
+    Ok(out)
 }
 
 impl Meta {

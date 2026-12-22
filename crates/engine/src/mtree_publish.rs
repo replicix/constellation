@@ -98,7 +98,7 @@
 //! blocking thread rather than a runtime worker.
 
 use anyhow::{Context, Result};
-use constellation_meta::{LogPrefixView, Meta, PublishBasis};
+use constellation_meta::{ChangedOutcomes, LogFacts, LogPrefixView, Meta, PublishBasis};
 use constellation_mtree::{keys, record, ChangeKind, NodeHash, NodeStore, Tree, VALUE_SPILL};
 use constellation_store_s3::log::PARTITION;
 use constellation_store_s3::{
@@ -131,6 +131,12 @@ const PUBLISH_NOW_ATTEMPTS: usize = 3;
 /// transient as [`SPECULATION_OUTSTANDING`]: a snapshot's publish hook
 /// retries both.
 pub const PUBLISH_DEFERRED: &str = "the metadata publish was deferred";
+
+/// The commit root that holds what the log says beside the namespace
+/// (`Meta::log_facts_at`), as of the same position ([`Commit::applied`]): the
+/// answered requests, the inbox positions, the floors, the delegation and
+/// tail facts. A replica loaded from the commit starts with them.
+pub const LOG_FACTS: &str = "log";
 
 /// Where the published tree's identity is remembered across restarts.
 const KV_ROOT: &str = "mtree/root";
@@ -225,11 +231,31 @@ pub struct TreePublisher {
     /// Plan 30 §M4 item 3: the newest commit [`Self::follow_head`] has
     /// seen, so a follower's head probe starts from there.
     followed: u64,
+    /// The facts tree of the last commit this publisher landed.
+    facts: Option<PublishedFacts>,
+}
+
+/// A facts tree ([`LOG_FACTS`]) this publisher landed: the base the next one
+/// is an edit of, as long as it is the parent's.
+#[derive(Clone, Debug)]
+struct PublishedFacts {
+    root: NodeHash,
+    small: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// The facts tree of a batch, built, and what it was read from.
+struct PlannedFacts {
+    root: NodeHash,
+    facts: LogFacts,
+    changed: ChangedOutcomes,
 }
 
 #[derive(Clone, Debug)]
 struct Published {
     root: NodeHash,
+    /// The commit's [`LOG_FACTS`] root; `None` when it has none, or it is
+    /// not known (after a restart).
+    facts: Option<NodeHash>,
     seq: u64,
     /// The commit's [`Commit::applied`] position: what this tree reflects.
     applied: Vector,
@@ -256,12 +282,20 @@ enum Planned {
     /// A plan, the root it produces, the vector it was read at, and the
     /// `dirty_snapshot` this plan's read set came from — handed back to
     /// `clear_dirty_upto` on success.
-    Ready(Plan, NodeHash, Vector, Vec<(Vec<u8>, u64)>),
+    Ready(
+        Plan,
+        NodeHash,
+        Vector,
+        Vec<(Vec<u8>, u64)>,
+        Box<PlannedFacts>,
+    ),
     /// Nothing was dirty.
     Empty,
     /// Plan 30 §M3: no commit can reflect this replica right now
     /// (`Meta::publish_basis_at` said `Defer`).
     Speculating,
+    /// This node's claim marker has not shipped (`Meta::log_facts_at`).
+    Claiming,
     /// This replica has applied less of the log than the head it would
     /// build on, so every value it holds for a key it touched might be
     /// older than the head's. Publishing would regress the tree; the
@@ -293,6 +327,7 @@ impl TreePublisher {
             hydrated: false,
             empty_chain_seen: None,
             followed: 0,
+            facts: None,
         }
     }
 
@@ -323,7 +358,12 @@ impl TreePublisher {
             .kv_get(KV_VECTOR)?
             .and_then(|s| parse_vector(&s))
             .unwrap_or(0);
-        self.state = Some(Published { root, seq, applied });
+        self.state = Some(Published {
+            root,
+            facts: None,
+            seq,
+            applied,
+        });
         self.hydrated = false;
         Ok(())
     }
@@ -659,6 +699,14 @@ impl TreePublisher {
         self.cache.start_dedup_log();
         let base = self.state.as_ref().map(|s| s.root);
         let head_applied = self.state.as_ref().map(|s| s.applied);
+        // The parent's facts tree, if this publisher landed it: then the new
+        // one is an edit of it. Any other parent's (another author's, or
+        // this one's from before a restart) is not compared with: the tree
+        // is built from every row.
+        let base_facts = self
+            .facts
+            .clone()
+            .filter(|f| self.state.as_ref().and_then(|s| s.facts) == Some(f.root));
 
         let meta = Arc::clone(&self.meta);
         let cache = Arc::clone(&self.cache);
@@ -674,7 +722,7 @@ impl TreePublisher {
         // provably the same point-in-time view.
         let planned = tokio::task::spawn_blocking(move || -> Result<Planned> {
             let tree = Tree::with_config(cache, config).map_err(StoreError::from)?;
-            meta.read_consistent(|snap| -> Result<Planned> {
+            meta.read_for_publish(|snap, changed| -> Result<Planned> {
                 let vector = meta.applied_seq_at(snap)?;
                 if let Some(head) = head_applied.filter(|head| !vector_covers(vector, *head)) {
                     return Ok(Planned::Behind { mine: vector, head });
@@ -720,16 +768,23 @@ impl TreePublisher {
                 let root = tree
                     .apply(&base_for_apply, &edits)
                     .map_err(StoreError::from)?;
-                Ok(Planned::Ready(plan, root, vector, dirty))
+                let Some(facts) = plan_facts(&meta, snap, changed, &tree, base_facts)? else {
+                    return Ok(Planned::Claiming);
+                };
+                Ok(Planned::Ready(plan, root, vector, dirty, Box::new(facts)))
             })
         })
         .await
         .context("metadata tree build task")??;
-        let (plan, root, vector, observed_dirty) = match planned {
-            Planned::Ready(plan, root, vector, dirty) => (plan, root, vector, dirty),
+        let (plan, root, vector, observed_dirty, facts) = match planned {
+            Planned::Ready(plan, root, vector, dirty, facts) => (plan, root, vector, dirty, facts),
             Planned::Empty => return Ok(Outcome::Unchanged),
             Planned::Speculating => {
                 tracing::debug!("metadata publish deferred: speculation outstanding");
+                return Ok(Outcome::Deferred);
+            }
+            Planned::Claiming => {
+                tracing::debug!("metadata publish deferred: the claim marker has not shipped");
                 return Ok(Outcome::Deferred);
             }
             Planned::Behind { mine, head } => {
@@ -820,11 +875,12 @@ impl TreePublisher {
 
         let tree = self.tree()?;
         let agg = tree.aggregate(&root).map_err(StoreError::from)?;
-        let payload = CommitPayload::single_root(root, packs)
+        let mut payload = CommitPayload::single_root(root, packs)
             .with_author(self.node_id, epoch)
             .with_intent(Intent::batch(plan.len() as u64))
             .with_agg(agg.into())
             .with_applied(vector);
+        payload.roots.insert(LOG_FACTS.to_string(), facts.root);
 
         // §P3's rebase. `spliced` carries the root the *current*
         // payload was computed against, because a second lost race must
@@ -867,6 +923,7 @@ impl TreePublisher {
                     // computed; the commit is the authority on which
                     // root actually landed.
                     root: commit.root(SHARD0).unwrap_or(root),
+                    facts: Some(facts.root),
                     seq: commit.seq,
                     applied: vector,
                 });
@@ -876,6 +933,16 @@ impl TreePublisher {
                     Ok(())
                 })
                 .await?;
+                let PlannedFacts {
+                    root,
+                    facts,
+                    changed,
+                } = *facts;
+                self.meta.log_facts_landed(&changed, &facts);
+                self.facts = Some(PublishedFacts {
+                    root,
+                    small: facts.small,
+                });
                 Ok(Outcome::Committed(Box::new(commit)))
             }
             // A refused splice is not a failure of this publish so much
@@ -961,9 +1028,13 @@ impl TreePublisher {
         prefetch(tree, winner_root, &edits);
         let root = tree.apply(&winner_root, &edits)?;
         let packs = blocking(cache, || cache.seal_packs())?;
+        // The facts stay this batch's: they are what the log says at `mine`,
+        // which covers all the winner's reflect.
+        let mut roots = payload.roots;
+        roots.insert(SHARD0.to_string(), root);
         Ok((
             CommitPayload {
-                roots: std::collections::BTreeMap::from([(SHARD0.to_string(), root)]),
+                roots,
                 packs,
                 ..payload
             },
@@ -1016,6 +1087,7 @@ impl TreePublisher {
         );
         self.state = Some(Published {
             root,
+            facts: commit.root(LOG_FACTS),
             seq: head,
             applied: commit.applied,
         });
@@ -1036,6 +1108,55 @@ impl TreePublisher {
         self.meta.kv_set(KV_VECTOR, &encode_vector(state.applied))?;
         Ok(())
     }
+}
+
+/// Build the facts tree of a commit from `snap`: an edit of `base` if the
+/// store can name what changed since it, else a tree of every row. `None`:
+/// not yet (`Meta::log_facts_at`).
+fn plan_facts(
+    meta: &Meta,
+    snap: &fjall::Snapshot,
+    changed: &ChangedOutcomes,
+    tree: &Tree<Arc<NodeCache>>,
+    base: Option<PublishedFacts>,
+) -> Result<Option<PlannedFacts>> {
+    let Some(facts) = meta.log_facts_at(snap, changed, base.is_none())? else {
+        return Ok(None);
+    };
+    let small = facts.small.iter().map(|(k, v)| (k.clone(), v.clone()));
+    let root = match base.filter(|_| !facts.whole) {
+        Some(base) => {
+            let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> =
+                facts.outcomes.iter().cloned().collect();
+            for key in base.small.keys() {
+                if !facts.small.contains_key(key) {
+                    edits.insert(key.clone(), None);
+                }
+            }
+            for (key, value) in small {
+                if base.small.get(&key) != Some(&value) {
+                    edits.insert(key, Some(value));
+                }
+            }
+            let edits: Vec<constellation_mtree::Edit> = edits.into_iter().collect();
+            prefetch(tree, base.root, &edits);
+            tree.apply(&base.root, &edits)
+        }
+        None => {
+            let outcomes = facts
+                .outcomes
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.clone()?)));
+            let all: BTreeMap<Vec<u8>, Vec<u8>> = small.chain(outcomes).collect();
+            tree.build(all)
+        }
+    }
+    .map_err(StoreError::from)?;
+    Ok(Some(PlannedFacts {
+        root,
+        facts,
+        changed: changed.clone(),
+    }))
 }
 
 /// Warm the cache with every node `apply(root, edits)` reads, fetched

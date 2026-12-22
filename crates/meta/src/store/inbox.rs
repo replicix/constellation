@@ -73,6 +73,29 @@ impl InboxAck {
         format!("inbox_ack:{epoch:016x}:{node:016x}")
     }
 
+    /// The value of the watermark's `local` row.
+    pub(crate) fn value(self) -> String {
+        format!("{}:{}", self.n, self.i)
+    }
+
+    /// The watermark a `local` row holds.
+    pub(crate) fn from_row(k: &[u8], v: &[u8]) -> Result<InboxAck, MetaError> {
+        let row = || -> Option<InboxAck> {
+            let (epoch, node) = std::str::from_utf8(k)
+                .ok()?
+                .strip_prefix("inbox_ack:")?
+                .split_once(':')?;
+            let (n, i) = std::str::from_utf8(v).ok()?.split_once(':')?;
+            Some(InboxAck {
+                epoch: u64::from_str_radix(epoch, 16).ok()?,
+                node: u64::from_str_radix(node, 16).ok()?,
+                n: n.parse().ok()?,
+                i: i.parse().ok()?,
+            })
+        };
+        row().ok_or_else(|| MetaError::Invalid("inbox_ack row".into()))
+    }
+
     /// Whether `(n, i)` is at or below this watermark.
     pub fn covers(self, n: u64, i: u32) -> bool {
         (n, i) <= (self.n, self.i)
@@ -139,7 +162,7 @@ pub(crate) fn set_inbox_ack_tx(
             return Ok(());
         }
     }
-    kv_set_tx(tx, local, &key, &format!("{}:{}", ack.n, ack.i));
+    kv_set_tx(tx, local, &key, &ack.value());
     Ok(())
 }
 
@@ -386,9 +409,9 @@ impl Meta {
             &LogRecord::Refused { rid, code },
         )?;
         let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-        tx.insert(
-            &self.completed,
-            rid.to_key(),
+        self.completed.put(
+            tx,
+            rid,
             Meta::encode_refused_row(position, now_ms, code, &self.local),
         );
         self.finish_local(tx, local)

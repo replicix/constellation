@@ -221,11 +221,28 @@ impl Meta {
         journal_seqs: &[u64],
         applied_seq: u64,
     ) -> Result<(), MetaError> {
+        self.ack_shipped(journal_seqs, applied_seq, None)
+    }
+
+    /// [`Self::ack_journal_rows_at`] for a shipped segment that brings the
+    /// log to `pos`. The two positions move together, as at a replica that
+    /// applies the segment: a commit read between them would name an epoch
+    /// older than its segment's.
+    pub fn ack_shipped(
+        &self,
+        journal_seqs: &[u64],
+        applied_seq: u64,
+        pos: Option<crate::session::JournalPos>,
+    ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         // Under the write lock: a row this transaction does not see is
         // committed after it, and noted after that (`clear_unshipped_since`).
         let gen = self.unshipped_gen();
         self.ack_rows_tx(&mut tx, journal_seqs, applied_seq)?;
+        if let Some(pos) = pos {
+            crate::store::member::note_epoch_end_tx(&mut tx, self, pos.epoch)?;
+            crate::store::note_applied_pos_tx(&mut tx, &self.local, pos)?;
+        }
         // Plan 30 §M5: with nothing left unshipped, no key is behind an
         // unshipped record any more (`Meta::unshipped_overlaps`).
         // One seek, not a count of the backlog: this runs under the writer
@@ -538,7 +555,7 @@ impl Meta {
         chunk_ref_by_ino: &SingleWriterTxKeyspace,
         journal_ks: &SingleWriterTxKeyspace,
         local: &SingleWriterTxKeyspace,
-        completed: &SingleWriterTxKeyspace,
+        completed: &crate::store::facts::Completed,
         ino: Ino,
         expected_base: Option<&[u8]>,
         manifest: &[u8],

@@ -1,0 +1,347 @@
+//! What a commit says of the log beside the namespace (`store::facts`).
+
+use super::*;
+use crate::floor::FloorPins;
+use crate::mutate::MutateOp;
+use crate::replay::TouchSet;
+use crate::store::inbox::CompletedOutcome;
+use crate::{execute_mutate as execute, MetaStore};
+use constellation_fs_core::types::ROOT_INO;
+use constellation_types::Code;
+
+type Tree = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn rid(seq: u64) -> Rid {
+    Rid {
+        node: 7,
+        incarnation: 2,
+        seq,
+    }
+}
+
+fn ack(n: u64, i: u32) -> InboxAck {
+    InboxAck {
+        epoch: 3,
+        node: 7,
+        n,
+        i,
+    }
+}
+
+fn run(meta: &Meta, seq: u64) {
+    let op = MutateOp::Create {
+        parent: ROOT_INO,
+        name: format!("f{seq}").into(),
+        ino: (1 << 40) | (seq + 1),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    execute(meta, &op, Some(rid(seq))).expect("create");
+}
+
+fn ship(meta: &Meta, at: u64) {
+    let rows = meta.take_journal(usize::MAX).expect("journal");
+    let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+    meta.ack_journal_rows_at(&seqs, at).expect("ack");
+}
+
+/// One publish that lands: the tree it leaves, from the tree `base` it edits
+/// (`None`: built whole).
+fn publish(meta: &Meta, base: Option<&Tree>) -> Option<Tree> {
+    let (facts, changed) = meta
+        .read_for_publish(|snap, changed| -> Result<_, MetaError> {
+            Ok((
+                meta.log_facts_at(snap, changed, base.is_none())?,
+                changed.clone(),
+            ))
+        })
+        .expect("facts");
+    let facts = facts?;
+    let mut tree: Tree = match base.filter(|_| !facts.whole) {
+        Some(base) => base
+            .iter()
+            .filter(|(k, _)| k[0] == OUTCOME)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        None => Tree::new(),
+    };
+    for (k, v) in &facts.outcomes {
+        match v {
+            Some(v) => tree.insert(k.clone(), v.clone()),
+            None => tree.remove(k),
+        };
+    }
+    tree.extend(facts.small.clone());
+    meta.log_facts_landed(&changed, &facts);
+    Some(tree)
+}
+
+fn load(at: u64, tree: Option<&Tree>) -> Meta {
+    let meta = Meta::open_in_memory().expect("open");
+    meta.begin_bootstrap().expect("begin");
+    let entries = tree.map(|t| t.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    meta.load_log_facts(at, entries).expect("load");
+    meta.set_applied_seq(at).expect("position");
+    meta.finish_bootstrap().expect("finish");
+    meta
+}
+
+#[test]
+fn a_loaded_store_answers_as_the_publisher_does() {
+    let a = Meta::open_in_memory().expect("open");
+    for seq in [0, 63, 64, 255, 256, 1000] {
+        run(&a, seq);
+    }
+    a.journal_inbox_refusal(rid(65), Code::Exists, ack(4, 2), None)
+        .expect("refusal");
+    let floor = FloorPins {
+        floor: 60,
+        pins: vec![(3, 3)],
+    };
+    a.journal_requester_floor(7, 2, &floor).expect("floor");
+    ship(&a, 9);
+
+    let tree = publish(&a, None).expect("nothing to wait for");
+    let b = load(9, Some(&tree));
+    for seq in [0, 63, 64, 255, 256, 1000] {
+        assert_eq!(
+            b.completed_outcome(rid(seq)).expect("read"),
+            Some(CompletedOutcome::Executed { position: 0 }),
+            "{seq}"
+        );
+    }
+    for seq in [1, 62, 66, 254, 257, 999] {
+        assert_eq!(b.completed_outcome(rid(seq)).expect("read"), None, "{seq}");
+    }
+    assert_eq!(b.refused_code(rid(65)).expect("read"), Some(Code::Exists));
+    assert_eq!(b.inbox_ack(3, 7).expect("read"), Some(ack(4, 2)));
+    assert_eq!(b.requester_floor(7, 2).expect("read"), Some(floor));
+    assert!(b.log_facts_whole().expect("read"));
+    assert_eq!(publish(&b, None), Some(tree), "it says the same again");
+}
+
+#[test]
+fn what_has_not_shipped_is_left_out_and_follows_when_it_has() {
+    let a = Meta::open_in_memory().expect("open");
+    {
+        let _armed = a.pending_inbox_ack(ack(4, 1));
+        run(&a, 1);
+    }
+    ship(&a, 1);
+    let tree = publish(&a, None).expect("facts");
+    for (seq, at) in [(2, ack(4, 2)), (3, ack(5, 0))] {
+        let _armed = a.pending_inbox_ack(at);
+        run(&a, seq);
+    }
+    // The publish finds nothing new, and says so again after the ship.
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    let b = load(1, Some(&tree));
+    assert!(b.completed_outcome(rid(1)).expect("read").is_some());
+    assert_eq!(b.completed_outcome(rid(2)).expect("read"), None);
+    assert_eq!(b.inbox_ack(3, 7).expect("read"), Some(ack(4, 1)));
+
+    ship(&a, 2);
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    let b = load(2, Some(&tree));
+    assert!(b.completed_outcome(rid(2)).expect("read").is_some());
+    assert!(b.completed_outcome(rid(3)).expect("read").is_some());
+    assert_eq!(b.inbox_ack(3, 7).expect("read"), Some(ack(5, 0)));
+}
+
+#[test]
+fn an_unshipped_first_position_of_a_batch_leaves_the_batch_before() {
+    let a = Meta::open_in_memory().expect("open");
+    a.journal_inbox_ack(ack(4, 3), None).expect("ack");
+    ship(&a, 1);
+    a.journal_inbox_ack(ack(5, 0), None).expect("ack");
+    let b = load(1, publish(&a, None).as_ref());
+    let known = b.inbox_ack(3, 7).expect("read").expect("a position");
+    assert!(known.covers(4, 3) && !known.covers(5, 0), "{known:?}");
+
+    let first = Meta::open_in_memory().expect("open");
+    first.journal_inbox_ack(ack(0, 0), None).expect("ack");
+    let b = load(0, publish(&first, None).as_ref());
+    assert_eq!(b.inbox_ack(3, 7).expect("read"), None);
+}
+
+/// Edits of the last tree and a tree of every row are the same tree, whatever
+/// ran, shipped and was pruned in between, also past the cap on the changed
+/// blocks.
+#[test]
+fn an_edited_tree_is_the_tree_of_every_row() {
+    let a = Meta::open_in_memory().expect("open");
+    let mut tree = publish(&a, None).expect("facts");
+    let now = constellation_fs_core::types::now_ns() / 1_000_000;
+    let mut next = 0;
+    for round in 1..12u64 {
+        for _ in 0..100 {
+            run(&a, next);
+            next += 1;
+        }
+        if round % 3 != 0 {
+            ship(&a, round);
+        }
+        if round % 4 == 0 {
+            let floor = FloorPins {
+                floor: next - 150,
+                pins: vec![(5, 5)],
+            };
+            a.journal_requester_floor(7, 2, &floor).expect("floor");
+            ship(&a, round);
+            assert!(a.prune_completed(now + 10_000_000, 1).expect("prune") > 0);
+        }
+        if round == 7 {
+            for n in 0..=CHANGED_MAX as u64 {
+                a.completed.note((9, 1, n));
+            }
+        }
+        tree = publish(&a, Some(&tree)).expect("facts");
+        let facts = a
+            .read_for_publish(|snap, changed| a.log_facts_at(snap, changed, true))
+            .expect("facts")
+            .expect("facts");
+        let mut all = facts.small;
+        all.extend(
+            facts
+                .outcomes
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, v?))),
+        );
+        assert_eq!(tree, all, "round {round}");
+    }
+}
+
+/// A publish that did not land loses no change.
+#[test]
+fn a_publish_that_did_not_land_is_made_up_for() {
+    let a = Meta::open_in_memory().expect("open");
+    let tree = publish(&a, None).expect("facts");
+    run(&a, 1);
+    ship(&a, 1);
+    let lost = a
+        .read_for_publish(|snap, changed| a.log_facts_at(snap, changed, false))
+        .expect("facts")
+        .expect("facts");
+    assert_eq!(lost.outcomes.len(), 1);
+    // Another row of the same block, while the commit is on its way.
+    let (facts, changed) = a
+        .read_for_publish(|snap, changed| -> Result<_, MetaError> {
+            Ok((a.log_facts_at(snap, changed, false)?, changed.clone()))
+        })
+        .expect("facts");
+    run(&a, 2);
+    ship(&a, 2);
+    a.log_facts_landed(&changed, &facts.expect("facts"));
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    let b = load(2, Some(&tree));
+    assert!(b.completed_outcome(rid(1)).expect("read").is_some());
+    assert!(b.completed_outcome(rid(2)).expect("read").is_some());
+}
+
+/// Entries that are missing, of another position or format, or damaged say
+/// nothing: the store holds none of them and knows that it does not know.
+#[test]
+fn facts_that_cannot_be_read_are_not_known_never_empty() {
+    let a = Meta::open_in_memory().expect("open");
+    run(&a, 1);
+    ship(&a, 1);
+    let good = publish(&a, None).expect("facts");
+    assert!(load(1, Some(&good)).log_facts_whole().expect("read"));
+
+    let mut headless = good.clone();
+    headless.remove(HEADER);
+    let mut damaged = good.clone();
+    damaged.insert(outcome_key((7, 2, 0)), vec![1, 2]);
+    let mut strange = good.clone();
+    strange.insert(local_key(b"holder_epoch"), b"1".to_vec());
+    let mut unknown = good.clone();
+    unknown.insert(b"z".to_vec(), Vec::new());
+    let mut newer = good.clone();
+    let format = postcard::to_allocvec(&(FACTS_FORMAT + 1, 1u64)).expect("encode");
+    newer.insert(HEADER.to_vec(), format);
+    for (what, at, tree) in [
+        ("none", 1, None),
+        ("empty", 1, Some(&Tree::new())),
+        ("another position", 2, Some(&good)),
+        ("no header", 1, Some(&headless)),
+        ("a damaged entry", 1, Some(&damaged)),
+        ("a row no commit carries", 1, Some(&strange)),
+        ("an unknown entry", 1, Some(&unknown)),
+        ("another format", 1, Some(&newer)),
+    ] {
+        let b = load(at, tree);
+        assert!(!b.log_facts_whole().expect("read"), "{what}");
+        assert_eq!(b.completed_outcome(rid(1)).expect("read"), None, "{what}");
+        // And a commit it publishes says no more than it knows.
+        let next = load(at, publish(&b, None).as_ref());
+        assert!(!next.log_facts_whole().expect("read"), "{what}");
+    }
+}
+
+/// The claim marker and a `DropHeld` say what the log does not say yet.
+#[test]
+fn a_publish_waits_for_the_marker_and_for_a_drop() {
+    let marker = LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 0,
+    };
+    let drop = LogRecord::DropHeld {
+        ino: 5,
+        chunks: Vec::new(),
+        rolled_back: Vec::new(),
+        fills: Vec::new(),
+        queued: Vec::new(),
+    };
+    for (record, shown) in [(marker, false), (drop, true)] {
+        let a = Meta::open_in_memory().expect("open");
+        a.apply_records_journaled(std::slice::from_ref(&record))
+            .expect("journal");
+        assert_eq!(publish(&a, None), None, "{record:?}");
+        assert_eq!(a.publish_waits_for_drop(), shown);
+        ship(&a, 1);
+        assert!(publish(&a, None).is_some(), "{record:?}");
+        assert!(!a.publish_waits_for_drop());
+    }
+}
+
+/// A store whose namespace is rebuilt from a commit after a gap in the log
+/// takes over what the commit says, and knows all of it only if the two
+/// together do.
+#[test]
+fn a_rebuilt_store_takes_over_the_facts() {
+    let a = Meta::open_in_memory().expect("open");
+    a.apply_segment(1, 1, &[ack(4, 2).record()], &TouchSet::default())
+        .expect("apply");
+    let dropped = LogRecord::DropHeld {
+        ino: 5,
+        chunks: Vec::new(),
+        rolled_back: vec![((1, 40), None)],
+        fills: vec![(6, 1)],
+        queued: Vec::new(),
+    };
+    a.apply_segment(2, 1, &[dropped], &TouchSet::default())
+        .expect("apply");
+    let tree = publish(&a, None).expect("facts");
+
+    let side = load(2, Some(&tree));
+    let b = Meta::open_in_memory().expect("open");
+    b.replace_ns_from_rebuilt(&side, &Default::default())
+        .expect("rebuild");
+    assert_eq!(b.inbox_ack(3, 7).expect("read"), Some(ack(4, 2)));
+    assert_eq!(b.stream_fills_past(6, 0).expect("read"), 1);
+    assert!(b.any_retired.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(b.log_facts_whole().expect("read"));
+    assert_eq!(publish(&b, None), Some(tree));
+
+    // From a commit without facts: known only where the log it applied
+    // itself reaches that commit.
+    let blind = load(2, None);
+    for (applied, whole) in [(1, false), (2, true)] {
+        let c = Meta::open_in_memory().expect("open");
+        c.set_applied_seq(applied).expect("position");
+        c.replace_ns_from_rebuilt(&blind, &Default::default())
+            .expect("rebuild");
+        assert_eq!(c.log_facts_whole().expect("read"), whole, "{applied}");
+    }
+}

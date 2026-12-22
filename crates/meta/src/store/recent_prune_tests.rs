@@ -59,8 +59,8 @@ fn old_drops(meta: &Meta, upto: u64) -> BTreeSet<Rid> {
 fn set_row(meta: &Meta, rid: Rid, row: Option<Vec<u8>>) {
     let mut tx = meta.db.write_tx();
     match row {
-        Some(v) => tx.insert(&meta.completed, rid.to_key(), v),
-        None => tx.remove(&meta.completed, rid.to_key()),
+        Some(v) => meta.completed.put(&mut tx, rid, v),
+        None => meta.completed.drop_row(&mut tx, rid),
     }
     tx.commit().expect("commit the row");
 }

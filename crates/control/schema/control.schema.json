@@ -4535,6 +4535,11 @@
           "description": "An uncaptured transaction (one without before-images) was held, so every\ntransaction after it is held too.",
           "type": "boolean"
         },
+        "publish_waits_drop": {
+          "default": false,
+          "description": "The metadata publish waits for a `repair drop-held` whose record has\nnot shipped yet: until it does, no new commit is made.",
+          "type": "boolean"
+        },
         "records": {
           "format": "uint64",
           "minimum": 0,

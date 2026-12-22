@@ -220,9 +220,9 @@ mod tests {
 
     fn put(meta: &Meta, rid: Rid, position: u64, recorded_at: i64) {
         let mut tx = meta.db.write_tx();
-        tx.insert(
-            &meta.completed,
-            rid.to_key(),
+        meta.completed.put(
+            &mut tx,
+            rid,
             Meta::encode_completed_row(position, recorded_at, &meta.local),
         );
         tx.commit().unwrap();

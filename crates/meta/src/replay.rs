@@ -1253,9 +1253,9 @@ fn apply_one(
             // row (a nonzero position is this node's own unshipped
             // journal, which the strand takes back out).
             let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-            tx.insert(
-                &meta.completed,
-                rid.to_key(),
+            meta.completed.put(
+                tx,
+                *rid,
                 crate::store::Meta::encode_completed_row(0, now_ms, &meta.local),
             );
             Ok(Applied::Done)
@@ -1266,9 +1266,9 @@ fn apply_one(
         LogRecord::Refused { .. } if !durable => Ok(Applied::Done),
         LogRecord::Refused { rid, code } => {
             let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-            tx.insert(
-                &meta.completed,
-                rid.to_key(),
+            meta.completed.put(
+                tx,
+                *rid,
                 crate::store::Meta::encode_refused_row(0, now_ms, *code, &meta.local),
             );
             Ok(Applied::Done)
