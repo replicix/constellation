@@ -2392,6 +2392,11 @@ pub struct Stats {
     /// Peer side: lease probes answered with a fresh read.
     pub lease_probes_answered: u64,
     pub lock_horizon_failed: u64,
+    /// Root: stream batches with a release's lock grants held until the
+    /// restart horizon covered them, and those dropped instead of taken in
+    /// (the write failed, or an older batch is held; the holder sends again).
+    pub lock_horizon_batches_held: u64,
+    pub lock_horizon_batches_dropped: u64,
     /// The read-grant horizons' write-ahead lane (`Action::PersistGrantHorizon`):
     /// the writes issued, the ones that failed, and the reads answered
     /// with no grant because no durable horizon covered it yet.
@@ -5197,6 +5202,7 @@ impl Core {
                 leaving,
                 leaving_barriers,
                 released,
+                None,
                 replica,
                 out,
             ),

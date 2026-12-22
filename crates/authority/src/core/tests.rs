@@ -27394,7 +27394,7 @@ mod locks {
         );
     }
 
-    fn horizon_writes(out: &[Action]) -> Vec<WaitMs> {
+    pub(super) fn horizon_writes(out: &[Action]) -> Vec<WaitMs> {
         out.iter()
             .filter_map(|a| match a {
                 Action::PersistLockHorizon { until } => Some(*until),
@@ -33474,6 +33474,21 @@ mod locks {
         );
     }
 
+    /// What a restart reads of the previous process's windows.
+    fn copy_horizons(from: &Meta, to: &Meta) {
+        for key in [
+            "lock_grant_horizon_ms",
+            "read_grant_horizon_ms",
+            "deleg_read_grant_horizon_ms",
+            "takeover_floor_horizon_ms",
+            "takeover_floor_pending",
+        ] {
+            if let Some(v) = from.kv_get(key).unwrap() {
+                to.kv_set_durable(key, &v).unwrap();
+            }
+        }
+    }
+
     /// A new process of `h`'s node on the same disk, `after_ms` later: the
     /// journal's files and the persisted restart horizon are the old
     /// process's, the lock tables (and the quarantine in them) are empty, as
@@ -33482,15 +33497,7 @@ mod locks {
         let mut r = Harness::new(h.core.node_id());
         r.core = Core::new(h.core.cfg.clone());
         r.now = h.now.plus(after_ms);
-        for key in [
-            "lock_grant_horizon_ms",
-            "read_grant_horizon_ms",
-            "deleg_read_grant_horizon_ms",
-        ] {
-            if let Some(v) = h.meta.kv_get(key).unwrap() {
-                r.meta.kv_set_durable(key, &v).unwrap();
-            }
-        }
+        copy_horizons(&h.meta, &r.meta);
         let mut out = Vec::new();
         r.core.start(r.clk(), &r.meta, &mut out);
         r.core.handle(
@@ -41498,6 +41505,512 @@ mod locks {
         );
         assert_eq!(r.core.stats.lock_moved, 2);
         assert_eq!(r.core.stats.lock_returned_duplicates, 0);
+    }
+
+    /// A delegate's release hands node 2's exclusive grant to this root, and
+    /// the root's journal ends the generation; the root then restarts inside
+    /// its own lease. The grant was in its memory only and nobody carries it
+    /// again, so the new process must wait it out as it does the grants it
+    /// made itself (sim `locks-release-note-successor` seed 1339: a shared
+    /// holder still in its I/O, and an exclusive grant beside it).
+    #[test]
+    fn a_root_restarted_after_a_release_waits_out_the_locks_it_was_handed() {
+        let (mut r, _dir, f, recall) = recalling_root(5_000);
+        let id = GrantId { node: 3, seq: 1 };
+        let back = constellation_meta::locks::LockHandback {
+            grants: vec![constellation_meta::locks::GrantWire {
+                id,
+                node: 2,
+                ino: f,
+                mode: X,
+                until_ms: r.now.0 + 4_000,
+                recalled: false,
+                gen: 7,
+                confirmed: constellation_meta::locks::Grant::MINTED,
+                settled: true,
+                lapsed: false,
+            }],
+            carry: vec![(id, 4_000)],
+            ..Default::default()
+        };
+        recalled(&mut r, recall, back);
+        assert!(
+            r.core.dl.gens.get(&7).is_none_or(|g| g.ended),
+            "the release did not end the generation"
+        );
+        let until = r.meta.locks().get(id).expect("handed back").until;
+        r.advance(300);
+        let mut n = restart_on_its_disk(&r, 300);
+        assert!(n.clk().wait < until, "the grant lapsed meanwhile");
+        n.hold(1, None);
+        let out = request(&mut n, 4, 9, f, X, false);
+        assert!(
+            grants_to(&out).is_empty()
+                && !lock_replies(&out)
+                    .iter()
+                    .any(|(_, _, o)| matches!(o, LockOutcome::Granted { .. })),
+            "granted beside node 2's live grant: {out:?}"
+        );
+        assert!(
+            n.meta.locks().quarantine_until() >= until,
+            "the restart waits until {:?}, the grant lasts until {until:?}",
+            n.meta.locks().quarantine_until()
+        );
+    }
+
+    /// Node 2's exclusive grant on `ino`, `left` ms of it left, as a delegate
+    /// hands it over.
+    fn handed(seq: u64, ino: Ino, left: u64) -> constellation_meta::locks::LockHandback {
+        let id = GrantId { node: 3, seq };
+        constellation_meta::locks::LockHandback {
+            grants: vec![constellation_meta::locks::GrantWire {
+                id,
+                node: 2,
+                ino,
+                mode: X,
+                until_ms: 0,
+                recalled: false,
+                gen: 7,
+                confirmed: constellation_meta::locks::Grant::MINTED,
+                settled: true,
+                lapsed: false,
+            }],
+            carry: vec![(id, left)],
+            ..Default::default()
+        }
+    }
+
+    /// The horizon write asked for in `out` lands on `h`'s disk (`ok`) or
+    /// fails.
+    pub(super) fn horizon_lands(h: &mut Harness, out: &[Action], ok: bool) -> Vec<Action> {
+        let [until] = horizon_writes(out)[..] else {
+            panic!("expected one horizon write: {out:?}")
+        };
+        let durable = ok.then(|| h.meta.note_lock_grant_horizon(until, h.clk()).unwrap());
+        h.step(Event::LockHorizonPersisted { until, durable })
+    }
+
+    fn stream_acks(out: &[Action]) -> Vec<(OpId, bool)> {
+        sends(out)
+            .into_iter()
+            .filter_map(|(_, m)| match m {
+                PeerMsg::DelegateStreamAck { req, refused, .. } => Some((*req, *refused)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The batch that ends generation 7 (its `StreamReleased` row), with
+    /// `locks` in its note.
+    fn release_batch(
+        r: &mut Harness,
+        req: u64,
+        locks: constellation_meta::locks::LockHandback,
+        locks_unknown: bool,
+    ) -> Vec<Action> {
+        let g = &r.core.dl.gens[&7];
+        let (cursor, dirs) = (g.cursor, g.dirs.keys().copied().collect::<Vec<_>>());
+        r.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegateStream {
+                req: OpId(req),
+                gen: 7,
+                round: 0,
+                txs: vec![constellation_meta::DelegateTx {
+                    idx: cursor + 1,
+                    rid: None,
+                    records: vec![LogRecord::StreamReleased {
+                        node: 3,
+                        gen: 7,
+                        through: cursor,
+                    }],
+                    deps: Position::ZERO,
+                }],
+                leaving: Vec::new(),
+                leaving_barriers: Vec::new(),
+                released: Some(constellation_meta::locks::ReleaseNote {
+                    dirs,
+                    end_at: None,
+                    locks,
+                    leaving: false,
+                    seal: false,
+                    no_stream: false,
+                    locks_unknown,
+                }),
+                stamp: None,
+            },
+        })
+    }
+
+    fn generation_ended(r: &Harness) -> bool {
+        r.core.dl.gens.get(&7).is_none_or(|g| g.ended)
+    }
+
+    /// A process of `h`'s node that starts `after_ms` later over what `h` has
+    /// on disk grants nobody `ino` before `until`, and grants it after.
+    fn restarted_root_waits(h: &Harness, after_ms: u64, ino: Ino, until: WaitMs, why: &str) {
+        let mut n = restart_on_its_disk(h, after_ms);
+        n.core.cfg.lock_ttl_ms = h.core.cfg.lock_ttl_ms;
+        assert!(n.clk().wait < until, "{why}: the window is over already");
+        n.hold(1, None);
+        let out = request(&mut n, 4, 9, ino, X, false);
+        assert!(grants_to(&out).is_empty(), "{why}: granted: {out:?}");
+        n.now = Ms(until.0 - 1);
+        n.hold(1, None);
+        let out = request(&mut n, 4, 10, ino, X, false);
+        assert!(grants_to(&out).is_empty(), "{why}: granted: {out:?}");
+        n.now = Ms(n.meta.locks().quarantine_until().0 + 1);
+        n.hold(1, None);
+        let out = request(&mut n, 4, 11, ino, X, false);
+        assert_eq!(grants_to(&out).len(), 1, "{why}: never granted: {out:?}");
+    }
+
+    /// The ways a root puts a lock window into its table (or a fence over
+    /// one) without holding anything back for the restart horizon: a crash
+    /// before the write that covers it lands must be harmless. Each time the
+    /// window came in through this root before, and was covered then.
+    #[test]
+    fn a_root_restarted_before_the_horizon_write_of_what_came_back_to_it_waits_it_out() {
+        for way in ["left the subtree", "generation ended", "outwaited"] {
+            let (mut r, dir, f, _) = recalling_root(5_000);
+            let back = handed(1, f, 4_000);
+            let id = back.grants[0].id;
+            release_note_only(&mut r, 3, 7, back);
+            let until = r.meta.locks().get(id).expect("handed back").until;
+            // Given to the generation again, and handed to its holder.
+            r.advance(10);
+            r.core.lock_on_delegated(7, &r.meta);
+            let now = r.clk();
+            let (grants, _) = r.core.lock_take_handoff(now, 7);
+            assert_eq!(grants.len(), 1, "{way}");
+            assert!(r.meta.locks().get(id).is_none(), "{way}");
+            // From here on no horizon write lands.
+            r.manual_horizon = true;
+            r.advance(300);
+            let now = r.clk();
+            match way {
+                "left the subtree" => {
+                    crate::replica::Replica::apply_segment(
+                        &r.meta,
+                        2,
+                        1,
+                        0,
+                        &[],
+                        &[],
+                        &[LogRecord::Unlink {
+                            parent: dir,
+                            name: "turn.lock".into(),
+                            time_ns: 3,
+                        }],
+                    )
+                    .unwrap();
+                    r.core.lock_take_back_left(now, 7, &r.meta);
+                    assert!(r.meta.locks().get(id).is_some(), "{way}: not back");
+                }
+                "generation ended" => {
+                    r.core.lock_on_generation_ended(now, 7, false, &r.meta);
+                    assert!(r.meta.locks().get(id).is_some(), "{way}: not back");
+                }
+                _ => r.core.lock_on_generation_outwaited(now, dir),
+            }
+            let mut out = Vec::new();
+            r.core.locks_after_event(now, &r.meta, &mut out);
+            restarted_root_waits(&r, 200, f, until, way);
+        }
+    }
+
+    /// The same for the mirror a fast successor installs: the predecessor's
+    /// holders are honoured until its lease would have ended, and the
+    /// successor's claim is marked on disk from before its CAS until the
+    /// floor that waits them out is durable. A successor that stops anywhere
+    /// before the horizon write lands arms that floor again.
+    #[test]
+    fn a_successor_restarted_before_the_horizon_write_of_its_mirror_waits_it_out() {
+        for after_marker in [false, true] {
+            let mut h = Harness::new(2);
+            h.core.cfg.lock_ttl_ms = 5_000;
+            let op = h.create("f");
+            constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            let MutateOp::Create { ino, .. } = op else {
+                unreachable!()
+            };
+            h.core.lease.cached_holder = Some(1);
+            let mut wire = handed(4, ino, 0).grants.remove(0);
+            wire.gen = 0;
+            wire.node = 3;
+            h.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockMirror {
+                    ver: 1,
+                    grants: vec![wire],
+                    floor: Position::ZERO,
+                    final_for: None,
+                },
+            });
+            // The predecessor's holder may be honoured this long.
+            let honoured = h.clk().wait.plus(5_000);
+            let mut prev = backup_lease_of(1, 1, h.now.0 + 5_000, vec![2]);
+            prev.granted_delegations = true;
+            let own = claim_over(&mut h, &prev, true);
+            assert_eq!((own.holder, own.epoch), (2, 2));
+            h.manual_horizon = true;
+            let now = h.clk();
+            h.core.lock_install_mirror(now, &h.meta);
+            assert!(h.meta.locks().get(wire.id).is_some(), "not installed");
+            let mut out = Vec::new();
+            if after_marker {
+                h.core.note_marker_landed(now, &h.meta, &mut out);
+            }
+            h.core.locks_after_event(now, &h.meta, &mut out);
+            assert_eq!(horizon_writes(&out).len(), 1, "{out:?}");
+            // It stops there; the new process re-adopts its lease.
+            h.advance(200);
+            let mut n = restart_on_its_disk(&h, 200);
+            n.core.cfg.lock_ttl_ms = 5_000;
+            claim_over(&mut n, &own, false);
+            assert!(
+                n.core.ack.pending_floor,
+                "after the marker {after_marker}: no floor is owed"
+            );
+            let out = request(&mut n, 4, 8, ino, X, false);
+            assert!(grants_to(&out).is_empty(), "granted: {out:?}");
+            let mut out = Vec::new();
+            n.core.note_marker_landed(n.clk(), &n.meta, &mut out);
+            let quarantined = n.meta.locks().quarantine_until();
+            assert!(
+                quarantined >= honoured,
+                "after the marker {after_marker}: waits until {quarantined:?}, the \
+                 predecessor's holder is honoured until {honoured:?}"
+            );
+        }
+    }
+
+    /// And for what a delegate takes in with its root's granting answer, the
+    /// grants moved to it and the grace: a delegate that stops before its
+    /// horizon write lands grants nothing before the next granting answer,
+    /// and that carries them again. A stealable stream and one that is
+    /// honoured from its install.
+    #[test]
+    fn a_delegate_restarted_before_the_horizon_write_of_a_handoff_waits_for_the_next() {
+        let answer = |h: &mut Harness, req: OpId, moved: bool, f: Ino| {
+            let back = handed(1, f, 4_000);
+            let round = round_of(h, 7);
+            h.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::DelegRenewed {
+                    req,
+                    gen: 7,
+                    round,
+                    ttl_ms: 60_000,
+                    locks: if moved { back.grants } else { Vec::new() },
+                    lock_grace_ms: if moved { 0 } else { 4_000 },
+                    lock_floor: Position::ZERO,
+                    lock_cut_at: 0,
+                    lock_cut: Box::default(),
+                    lock_barrier: 0,
+                    lock_carry: if moved { back.carry } else { Vec::new() },
+                    sent_at: 0,
+                    ends: true,
+                },
+            })
+        };
+        for sticky in [false, true] {
+            for moved in [false, true] {
+                let why = format!("sticky {sticky}, moved grants {moved}");
+                let start = || {
+                    if sticky {
+                        let (mut h, _, f, req, _) = sticky_delegate_in_flight();
+                        h.core.cfg.lock_ttl_ms = 5_000;
+                        (h, f, req)
+                    } else {
+                        let (h, _, f, req) = carry_delegate(5_000);
+                        (h, f, req)
+                    }
+                };
+                let (mut d, f, req) = start();
+                d.manual_horizon = true;
+                d.advance(2);
+                let out = answer(&mut d, req, moved, f);
+                assert_eq!(horizon_writes(&out).len(), 1, "{why}: {out:?}");
+                let out = request(&mut d, 4, 1, f, X, false);
+                assert!(grants_to(&out).is_empty(), "{why}: {out:?}");
+                // It stops; nothing of it is on disk.
+                assert_eq!(d.meta.kv_get("lock_grant_horizon_ms").unwrap(), None);
+                let (mut n, f, req) = start();
+                n.now = d.now;
+                n.advance(300);
+                let out = request(&mut n, 4, 1, f, X, false);
+                assert!(grants_to(&out).is_empty(), "{why}: before: {out:?}");
+                answer(&mut n, req, moved, f);
+                let out = request(&mut n, 4, 2, f, X, false);
+                assert!(grants_to(&out).is_empty(), "{why}: after: {out:?}");
+                n.advance(5_001);
+                n.renewed_for_test(7);
+                let out = request(&mut n, 4, 3, f, X, false);
+                // (A grant that lapsed unreleased leaves a barrier: the next
+                // one waits for the root's cut, asked for with a renewal,
+                // `a_delegates_outwait_barrier_waits_for_the_roots_cut`.)
+                assert_eq!(
+                    grants_to(&out).len(),
+                    usize::from(!moved),
+                    "{why}: at the end: {out:?}"
+                );
+            }
+        }
+    }
+
+    /// A release whose lock grants the restart horizon does not cover waits
+    /// for the write, not its holder: nothing of it is in this root's journal
+    /// or table before, its holder's re-sends are taken for what they are (no
+    /// second write, however long the first takes), a restart meanwhile has
+    /// lost nothing, and the write lands on one that covers it, counted from
+    /// the first receipt.
+    #[test]
+    fn a_release_waits_for_a_slow_horizon_write_and_nothing_else_does() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let first = r.clk().wait;
+        let out = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+        let id = GrantId { node: 3, seq: 1 };
+        assert!(stream_acks(&out).is_empty(), "acknowledged: {out:?}");
+        assert!(!generation_ended(&r), "ended before the horizon is durable");
+        assert!(r.meta.locks().get(id).is_none(), "taken in");
+        assert_eq!(r.meta.journal_position(1), None, "a row was journaled");
+        // Ten re-sends, each a while later, what is left shrinking.
+        for i in 1..=10 {
+            r.advance(300);
+            let again = handed(1, f, 4_000 - i * 300);
+            let out2 = release_batch(&mut r, 100 + i, again, false);
+            assert!(stream_acks(&out2).is_empty(), "{out2:?}");
+            assert!(horizon_writes(&out2).is_empty(), "a second write: {out2:?}");
+        }
+        assert_eq!(r.core.stats.lock_horizon_batches_held, 1);
+        assert!(r.core.lock_held_batches_of(3).unwrap().contains("own disk"));
+        assert_eq!(r.core.lock_held_batches_of(2), None);
+        let out = horizon_lands(&mut r, &out, true);
+        assert_eq!(stream_acks(&out), vec![(OpId(110), false)]);
+        assert!(generation_ended(&r));
+        let until = r.meta.locks().get(id).expect("taken in").until;
+        assert_eq!(until, first.plus(4_000 + r.core.lock_margin_ms() as u64));
+        assert!(horizon_writes(&out).is_empty(), "covered already: {out:?}");
+        assert_eq!(r.core.lock_held_batches_of(3), None);
+        restarted_root_waits(&r, 100, f, until, "after the write");
+    }
+
+    /// A write that fails drops the release it was for, unacknowledged: the
+    /// holder's next send asks for another write and is taken in.
+    #[test]
+    fn a_release_whose_horizon_write_failed_is_taken_in_when_it_comes_again() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let out = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+        let out = horizon_lands(&mut r, &out, false);
+        assert!(stream_acks(&out).is_empty(), "{out:?}");
+        assert!(horizon_writes(&out).is_empty(), "a write loop: {out:?}");
+        assert!(!generation_ended(&r));
+        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 1);
+        assert_eq!(r.core.lock_held_batches_of(3), None);
+        r.advance(400);
+        let out = release_batch(&mut r, 101, handed(1, f, 3_600), false);
+        let out = horizon_lands(&mut r, &out, true);
+        assert_eq!(stream_acks(&out), vec![(OpId(101), false)]);
+        assert!(generation_ended(&r));
+    }
+
+    /// One batch is held for a generation. A later one takes its place only if
+    /// it has all of it: one that lacks a grant the held one names is dropped
+    /// (its holder sends it again), whichever came last.
+    #[test]
+    fn a_held_release_gives_way_only_to_one_that_contains_it() {
+        let two = |f: Ino| {
+            let mut both = handed(1, f, 4_000);
+            let other = handed(2, f + 1_000, 4_900);
+            both.grants.extend(other.grants);
+            both.carry.extend(other.carry);
+            both
+        };
+        let id = |seq| GrantId { node: 3, seq };
+        // The later one lacks the first one's grant.
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let out = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+        let none = release_batch(&mut r, 101, handed(2, f + 1_000, 4_900), false);
+        assert!(stream_acks(&none).is_empty(), "{none:?}");
+        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 1);
+        let none = release_batch(&mut r, 102, Default::default(), true);
+        assert!(stream_acks(&none).is_empty(), "{none:?}");
+        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 2);
+        let out = horizon_lands(&mut r, &out, true);
+        assert_eq!(stream_acks(&out), vec![(OpId(100), false)]);
+        assert!(r.meta.locks().get(id(1)).is_some());
+        // The later one has both, and lasts longer: the first write does not
+        // cover it, the second does.
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let out = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+        r.advance(2_000);
+        let more = release_batch(&mut r, 101, two(f), false);
+        assert!(horizon_writes(&more).is_empty(), "one at a time: {more:?}");
+        assert_eq!(r.core.stats.lock_horizon_batches_dropped, 0);
+        let out = horizon_lands(&mut r, &out, true);
+        assert!(stream_acks(&out).is_empty(), "not covered: {out:?}");
+        assert!(!generation_ended(&r));
+        let out = horizon_lands(&mut r, &out, true);
+        assert_eq!(stream_acks(&out), vec![(OpId(101), false)]);
+        for seq in [1, 2] {
+            assert!(r.meta.locks().get(id(seq)).is_some(), "grant {seq}");
+        }
+    }
+
+    /// A release that says its locks are unknown fences the subtree for as
+    /// long as one may be honoured. The fence is this root's memory too: it
+    /// is durable before the release is taken in, and a root that restarts
+    /// inside it keeps it. A row that no note names is the same.
+    #[test]
+    fn a_root_restarted_inside_the_fence_of_unknown_locks_keeps_it() {
+        for named in [true, false] {
+            let why = format!("named by a note: {named}");
+            let (mut r, _, f, _) = recalling_root(5_000);
+            r.manual_horizon = true;
+            let until = r.clk().wait.plus(5_000);
+            let out = if named {
+                release_batch(&mut r, 100, Default::default(), true)
+            } else {
+                let cursor = r.core.dl.gens[&7].cursor;
+                let row = constellation_meta::DelegateTx {
+                    idx: cursor + 1,
+                    rid: None,
+                    records: vec![LogRecord::StreamReleased {
+                        node: 3,
+                        gen: 7,
+                        through: cursor,
+                    }],
+                    deps: Position::ZERO,
+                };
+                deliver_stream(&mut r, 3, 7, vec![row], None)
+            };
+            assert!(!generation_ended(&r), "{why}: not held");
+            let out = horizon_lands(&mut r, &out, true);
+            assert_eq!(stream_acks(&out).len(), 1, "{why}: {out:?}");
+            assert!(generation_ended(&r), "{why}");
+            r.advance(300);
+            restarted_root_waits(&r, 200, f, until, &why);
+        }
+    }
+
+    /// A tenure that ends takes the releases it holds with it: they were
+    /// acknowledged to nobody, and their holders send them to the next root.
+    #[test]
+    fn a_held_release_ends_with_the_tenure() {
+        let (mut r, _, f, _) = recalling_root(5_000);
+        r.manual_horizon = true;
+        let asked = release_batch(&mut r, 100, handed(1, f, 4_000), false);
+        let mut out = Vec::new();
+        r.core.lock_on_lease_gone(r.clk(), &r.meta, &mut out);
+        assert_eq!(r.core.lock_held_batches_of(3), None);
+        let out = horizon_lands(&mut r, &asked, true);
+        assert!(stream_acks(&out).is_empty(), "{out:?}");
+        assert!(!generation_ended(&r));
     }
 
     /// Plan 46 M1.2 step 10, review M1: the first release's note is re-sent
@@ -94565,6 +95078,31 @@ mod step5_sticky_release {
         deliver_stream(&mut r, 3, 7, row(), Some(note));
         assert_eq!(r.core.lock_grace_until(), until, "a copy fenced again");
         assert_eq!(r.core.stats.lock_unknown_fences, 1);
+    }
+
+    /// That fence is this root's memory alone, as every other: the note waits
+    /// until a restart would keep it, and is acknowledged after. A copy asks
+    /// for nothing more.
+    #[test]
+    fn a_note_on_a_row_the_log_brought_waits_for_the_restart_horizon() {
+        let (mut r, dirs) = root_of_two_subtrees();
+        r.manual_horizon = true;
+        let note = constellation_meta::locks::ReleaseNote {
+            dirs: dirs[..1].to_vec(),
+            locks_unknown: true,
+            ..Default::default()
+        };
+        let g = r.core.dl.gens.get_mut(&7).unwrap();
+        g.dirs.remove(&dirs[0]);
+        let until = r.clk().wait.plus(r.core.cfg.lock_ttl_ms);
+        let asked = deliver_stream(&mut r, 3, 7, Vec::new(), Some(note.clone()));
+        assert!(!fenced(&r, dirs[0]), "taken in before the write");
+        assert_eq!(r.core.stats.lock_horizon_batches_held, 1);
+        assert!(locks::horizon_writes(&asked)[0] >= until, "{asked:?}");
+        locks::horizon_lands(&mut r, &asked, true);
+        assert!(fenced(&r, dirs[0]));
+        deliver_stream(&mut r, 3, 7, Vec::new(), Some(note));
+        assert_eq!(r.core.stats.lock_horizon_batches_held, 1, "held again");
     }
 
     /// An acknowledged release joined by one that waits for a recall of its

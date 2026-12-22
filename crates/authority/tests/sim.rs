@@ -599,6 +599,8 @@ fn replay_seed() {
             locks_root_own_unlinked_partition_config(false)
         }
         Ok("locks-delegated-partition") => locks_delegated_partition_config(),
+        Ok("locks-release-note-successor") => locks_release_note_successor_config(),
+        Ok("locks-root-own-successor-mirror") => locks_root_own_successor_mirror_config(),
         Ok("locks-released-writes") => with_lock_writes(locks_released_delegated_config(), "d2"),
         Ok("locks-failover-backup-writes") => with_lock_writes(locks_failover_backup_config(), ""),
         Ok("locks-writes") => with_lock_writes(locks_config(), ""),
@@ -9872,6 +9874,8 @@ fn base_config(label: &str) -> SimConfig {
             locks_root_own_unlinked_partition_config(false)
         }
         "locks-delegated-partition" => locks_delegated_partition_config(),
+        "locks-release-note-successor" => locks_release_note_successor_config(),
+        "locks-root-own-successor-mirror" => locks_root_own_successor_mirror_config(),
         "locks-released-delegated" => locks_released_delegated_config(),
         "locks-writes" => with_lock_writes(locks_config(), ""),
         "locks-delegated-writes" => with_lock_writes(locks_delegated_config(), "d2"),
@@ -22852,6 +22856,93 @@ fn locks_delegated_partition_config() -> SimConfig {
     SimConfig {
         lock_unlink_ratio: 0.0,
         ..locks_unlinked_partition_config()
+    }
+}
+
+/// A release note that reaches a successor root again. Node 2 holds one
+/// sticky stream over `d1` (the lock file's) and `d2`. The operator takes
+/// `d1` back at 2 s while node 2's client is inside a long critical section,
+/// and node 2 is cut from both peers around the root's acknowledgement, so it
+/// keeps the note: its client parks, the root outwaits it and grants the lock
+/// to node 3. The root then crashes, a peer takes over, and node 2 returns:
+/// it re-sends the note, then renews late. Admitted, its critical section
+/// resumes over node 3's completed one.
+fn locks_release_note_successor_config() -> SimConfig {
+    let cut = |a, b, at_ms| ScheduledFault {
+        at_ms,
+        kind: FaultKind::Partition {
+            a,
+            b,
+            for_ms: 16_000,
+        },
+    };
+    SimConfig {
+        dirs: vec!["d1".into(), "d2".into()],
+        delegations: Vec::new(),
+        sticky_delegations: vec![("d1".into(), 2), ("d2".into(), 2)],
+        cross_ratio: 0.0,
+        lock_files: 1,
+        lock_ratio: 0.9,
+        lock_dir: Some("d1".into()),
+        lock_ios: (15, 30),
+        lock_io_ms: (80, 200),
+        p2p_delay: (20, 80),
+        ops_per_client: 3,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 2_000,
+                kind: FaultKind::UndelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 1_000,
+                },
+            },
+            cut(1, 2, 2_150),
+            cut(2, 3, 2_150),
+            ScheduledFault {
+                at_ms: 11_000,
+                kind: FaultKind::CrashHolder {
+                    restart_ms: Some(20_000),
+                    keep_journal: true,
+                },
+            },
+        ],
+        ..delegated_config()
+    }
+}
+
+/// ADR-55: the root holds its own sticky stream on `d1`, where the lock file
+/// lives. A locker is cut from the others, the root loses S3 and its backup
+/// takes the lease over; the old root, now only the holder of its stream,
+/// outwaits the locker and grants the lock again. The operator then takes
+/// `d1` back through the new root, and the locker returns and renews late:
+/// the new root has the old root's final mirror, which lists the outwaited
+/// grant and not its successor.
+fn locks_root_own_successor_mirror_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 4,
+        lock_files: 1,
+        lock_ratio: 0.9,
+        lock_dir: Some("d1".into()),
+        lock_ios: (15, 30),
+        lock_io_ms: (80, 200),
+        faults: vec![
+            ScheduledFault {
+                at_ms: 2_500,
+                kind: FaultKind::PartitionLocker { for_ms: 17_000 },
+            },
+            ScheduledFault {
+                at_ms: 3_000,
+                kind: FaultKind::CutS3Holder { for_ms: 12_000 },
+            },
+            ScheduledFault {
+                at_ms: 16_000,
+                kind: FaultKind::UndelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 4_000,
+                },
+            },
+        ],
+        ..with_lock_writes(far_root_writes_config(), "d1")
     }
 }
 

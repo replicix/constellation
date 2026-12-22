@@ -605,6 +605,14 @@ impl GenState {
         !self.dirs.is_empty() && self.dirs.values().all(|k| k.non_stealable())
     }
 
+    /// Those of `dirs` that have left this table and were not fenced for it
+    /// ([`Core::lock_fence_gone`]).
+    pub(crate) fn gone_unfenced<'a>(&'a self, dirs: &'a [Ino]) -> impl Iterator<Item = Ino> + 'a {
+        let open =
+            |d: &Ino| !self.ended && !self.dirs.contains_key(d) && !self.gone_fenced.contains(d);
+        dirs.iter().copied().filter(open)
+    }
+
     /// Every grant of the stream is an offline designation (what only
     /// `online` releases).
     pub(crate) fn designated(&self) -> bool {
@@ -12535,6 +12543,30 @@ impl Core {
         }
     }
 
+    /// Why this node's own leave did not end, if a root has not acknowledged
+    /// a release.
+    fn leave_unacked(&self) -> Option<String> {
+        let waiting: Vec<String> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(_, d)| !d.release_acked)
+            .filter_map(|(gen, d)| {
+                let to = d.release.as_ref()?.to;
+                let gen = constellation_meta::delegation::GenLabel::of(*gen);
+                Some(format!("{gen} (node {to})"))
+            })
+            .collect();
+        (!waiting.is_empty()).then(|| {
+            format!(
+                "the root has not acknowledged the release of delegated streams {} yet (one \
+                 whose disk is slow first writes down how long the lock grants handed back \
+                 last); run the leave again",
+                waiting.join(", ")
+            )
+        })
+    }
+
     /// Why this node's own leave did not end, if it is for rows only its
     /// journal has.
     fn leave_waits_for_log(replica: &dyn Replica) -> Option<String> {
@@ -16393,6 +16425,33 @@ impl Core {
         self.dw.extend_core(gen, now.wait.plus(ttl + extra), false);
     }
 
+    /// Root: a batch held for the restart horizon, which covers it now
+    /// (`Core::lock_hold_batch`): taken in as if it came now, if this node
+    /// may still take it, its lock grants counted from its receipt.
+    pub(crate) fn on_held_stream_batch(
+        &mut self,
+        now: Now,
+        gen: u64,
+        b: super::locks::HeldBatch,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        self.on_delegate_stream(
+            now,
+            b.from,
+            b.req,
+            gen,
+            b.round,
+            b.txs,
+            b.leaving,
+            b.leaving_barriers,
+            b.released,
+            Some(b.received),
+            replica,
+            out,
+        );
+    }
+
     /// The root appends a delegate's batch, and acknowledges the stream
     /// through its cursor (cumulative: a batch it already holds, re-sent
     /// because the delegate gave up on an answer that was only late, is
@@ -16409,6 +16468,9 @@ impl Core {
         leaving: Vec<constellation_meta::locks::GrantWire>,
         leaving_barriers: Vec<(Ino, i64)>,
         released: Option<constellation_meta::locks::ReleaseNote>,
+        // Held since then for the restart horizon, which covers it now
+        // (`on_held_stream_batch`).
+        held_since: Option<WaitMs>,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
@@ -16474,26 +16536,51 @@ impl Core {
             refuse(out, g.cursor);
             return;
         }
-        if let Some(g) = self.dl.gens.get_mut(&gen) {
-            g.delegate_heard = Some(now.wait);
+        if held_since.is_none() {
+            if let Some(g) = self.dl.gens.get_mut(&gen) {
+                g.delegate_heard = Some(now.wait);
+            }
+            if released.as_ref().is_some_and(|n| n.leaving)
+                && !self.leave_note_stale(from, req, replica)
+            {
+                self.leave_mark(now, from, Some(req), replica);
+            }
+            self.deleg_live_by_stream(now, gen);
+            let g = self.dl.gens.get(&gen).expect("present");
+            tracing::debug!(
+                node = self.me(),
+                from,
+                gen = %constellation_meta::delegation::GenLabel::of(gen),
+                ?req,
+                first = txs.first().map(|t| t.idx).unwrap_or(0),
+                last = txs.last().map(|t| t.idx).unwrap_or(0),
+                cursor = g.cursor,
+                "delegate stream batch received"
+            );
         }
-        if released.as_ref().is_some_and(|n| n.leaving)
-            && !self.leave_note_stale(from, req, replica)
-        {
-            self.leave_mark(now, from, Some(req), replica);
-        }
-        self.deleg_live_by_stream(now, gen);
+        let (req, round, txs, leaving, leaving_barriers, released) = if held_since.is_some() {
+            (req, round, txs, leaving, leaving_barriers, released)
+        } else {
+            let batch = super::locks::HeldBatch::new(
+                now.wait,
+                (from, req, round),
+                txs,
+                (leaving, leaving_barriers),
+                released,
+            );
+            let Some(b) = self.lock_hold_batch(now, gen, batch, out) else {
+                return;
+            };
+            (
+                b.req,
+                b.round,
+                b.txs,
+                b.leaving,
+                b.leaving_barriers,
+                b.released,
+            )
+        };
         let g = self.dl.gens.get(&gen).expect("present");
-        tracing::debug!(
-            node = self.me(),
-            from,
-            gen = %constellation_meta::delegation::GenLabel::of(gen),
-            ?req,
-            first = txs.first().map(|t| t.idx).unwrap_or(0),
-            last = txs.last().map(|t| t.idx).unwrap_or(0),
-            cursor = g.cursor,
-            "delegate stream batch received"
-        );
         // ADR-59 part B (drop contiguity): the cursor passes the positions a
         // `DropHeld` of the log fills.
         let mut cursor = replica.stream_fills_past(gen, g.cursor);
@@ -16509,14 +16596,16 @@ impl Core {
         let mut cut_seen = false;
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
-            self.lock_install_returned(now, gen, note.locks.clone(), &dirs, replica);
-            // (A note that comes with release rows is judged at them, below.
-            // But a row the log brought here first is appended by no batch.)
-            if note.locks_unknown && note.end_at.is_some() {
-                self.lock_fence_unknown(now, gen, &dirs);
-            } else if note.locks_unknown {
-                self.lock_fence_gone(now, gen, &dirs);
-            }
+            self.lock_as_received(held_since, |c| {
+                c.lock_install_returned(now, gen, note.locks.clone(), &dirs, replica);
+                // (A note that comes with release rows is judged at them, below.
+                // But a row the log brought here first is appended by no batch.)
+                if note.locks_unknown && note.end_at.is_some() {
+                    c.lock_fence_unknown(now, gen, &dirs);
+                } else if note.locks_unknown {
+                    c.lock_fence_gone(now, gen, &dirs);
+                }
+            });
         }
         for tx in txs {
             if tx.idx <= cursor {
@@ -16636,7 +16725,7 @@ impl Core {
             unknown.extend(released.iter().flat_map(|n| n.dirs.iter().copied()));
         }
         if !unknown.is_empty() {
-            self.lock_fence_rows(now, &unknown);
+            self.lock_as_received(held_since, |c| c.lock_fence_rows(now, &unknown));
         }
         // The delegate's release rows are in this log: the subtrees are
         // sequenced here from now on (the table of this replica forgot them
@@ -16663,7 +16752,9 @@ impl Core {
         // Grants on inodes the batch takes out of the subtree: this
         // table's from the step its rows are applied in.
         if !leaving.is_empty() && cursor >= batch_last {
-            self.lock_install_leaving(now, gen, leaving, replica);
+            self.lock_as_received(held_since, |c| {
+                c.lock_install_leaving(now, gen, leaving, replica);
+            });
         }
         if !leaving_barriers.is_empty() && cursor >= batch_last {
             self.lock_install_leaving_barriers(leaving_barriers, replica);
@@ -20231,10 +20322,13 @@ impl Core {
                     let held = self.non_stealable_live_dirs_of(w.who);
                     if !held.is_empty() {
                         stuck = Some(Self::leave_abandon_first(w.who, &held));
+                    } else {
+                        stuck = self.lock_held_batches_of(w.who);
                     }
                 } else {
                     stuck = Self::leave_waits_for_log(replica)
-                        .or_else(|| Self::leave_waits_for_replays(replica));
+                        .or_else(|| Self::leave_waits_for_replays(replica))
+                        .or_else(|| self.leave_unacked());
                     self.leave_self_abort(now, replica, out);
                 }
                 out.push(Action::ControlDone {

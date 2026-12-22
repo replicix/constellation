@@ -1759,7 +1759,18 @@ owner has replaced it.
   waiting for it (`status` `locks.horizon_held`, `horizon_writes`). A
   write that fails refuses what it held (a grant `Busy`, a renewal
   `NotOwner`). Nothing is answered before its window is on disk, so a
-  restart never waits out less than a peer was told. A restart after a
+  restart never waits out less than a peer was told. The horizon also
+  covers the locks the holder did not grant itself but was handed: when a
+  delegate releases a subtree with lock grants in it (or cannot say which
+  there are), the holder journals the release only once the horizon covers
+  them, because from then on nobody hands them over again. Until that
+  write lands the release is not acknowledged; the delegate keeps sending
+  it, a leave that runs out of time meanwhile says so, and a write that
+  fails only drops this copy. Windows that reach the holder another way (a
+  predecessor's mirror, a grant that returns from a delegation that ended)
+  raise the horizon too, but hold nothing back: a restart before that write
+  finds them covered by what was durable before. The wait applies to the
+  whole namespace. A restart after a
   reboot (another boot id) cannot read the time left on the raw clock and
   waits the span the horizon was written with (up to a lock's TTL, its margin,
   a quarter TTL and a second: 27 s at the defaults) before the first lock
