@@ -490,6 +490,11 @@ pub struct DelegationReport {
     pub install_waits: u64,
     pub install_wait_ms: u64,
     pub install_wait_max_ms: u64,
+    /// Streams this node released, acknowledged by a root, whose rows the log
+    /// does not have yet: `(gen, through, waited_ms)`. The node keeps them,
+    /// and its leave waits for them.
+    #[serde(default)]
+    pub release_waiting: Vec<(u64, u64, u64)>,
     /// Plan 46 M1.3 step 9 (ADR-55): the root's own sticky grants. Streams
     /// this node granted itself as the root (placement), the ops it answered
     /// in them (`final`, local speed), the ops its root path held instead of

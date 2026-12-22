@@ -636,6 +636,7 @@ impl EngineControl {
                     install_waits: stats.deleg_install_waits_end,
                     install_wait_ms: stats.deleg_install_wait_ms,
                     install_wait_max_ms: stats.deleg_install_wait_max_ms,
+                    release_waiting: v.release_waiting.clone(),
                     root_own: api::RootOwnStatus {
                         granted: stats.place_root_own_granted,
                         released_by_dwell: stats.place_root_own_released,

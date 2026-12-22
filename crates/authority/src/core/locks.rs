@@ -8775,6 +8775,27 @@ impl Core {
         self.stats.lock_graces_inherited += 1;
     }
 
+    /// Root: the holder of `gen` released it without knowing what it had
+    /// granted under it (it lost the stream's state: a restart, a stream it
+    /// has no state for). No new grant in the released subtrees, and in the
+    /// others the root still lists for the stream, for as long as such a
+    /// grant may be honoured from the receipt; reclaims are admitted
+    /// meanwhile. An empty hand-back alone would read as "no locks". Once a
+    /// generation: the note rides every batch until it is acknowledged.
+    pub(crate) fn lock_fence_unknown(&mut self, now: Now, gen: u64, dirs: &[Ino]) {
+        let Some(g) = self.dl.gens.get_mut(&gen) else {
+            return;
+        };
+        if g.ended || std::mem::replace(&mut g.locks_fenced, true) {
+            return;
+        }
+        let mut under = g.dir_list();
+        under.extend(dirs.iter().filter(|d| !g.dirs.contains_key(*d)));
+        self.stats.lock_unknown_fences += 1;
+        let ttl = self.lock_ttl_ms().max(0) as u64;
+        self.lock_take_grace_dirs(now, &under, ttl);
+    }
+
     /// Delegate: generation `gen`'s first granting renewal carried the
     /// root's remaining grace on the subtree: no new grant there until
     /// it passes (measured from the receipt, which is after the root's

@@ -649,6 +649,10 @@ pub struct ReleaseNote {
     /// does not wait for the stream to reach the cut once a strict member
     /// has answered.
     pub no_stream: bool,
+    /// The releasing node lost the stream's state, and with it what it had
+    /// granted under it: `locks` is no word on the grants, and the root
+    /// makes none there for as long as one may be honoured.
+    pub locks_unknown: bool,
 }
 
 /// Stream entries a floor join still left out after the applied log's were

@@ -1685,13 +1685,22 @@ pub struct Stats {
     /// holds rows of the generation, or held it on another boot), and the
     /// releases of a stream this node restarted after a reboot.
     pub deleg_release_rowless_unseen_sealed: u64,
-    /// A root asked for the release of a stream whose release (or end) this
-    /// node had already given, and whose rows the log still lacks: they were
-    /// streamed again.
-    pub deleg_release_rows_restreamed: u64,
     pub deleg_release_rowless_rebooted: u64,
     pub deleg_release_rowless_lost_dep: u64,
     pub deleg_release_rowless_plain: u64,
+    /// A root asked for the release of a stream this node has no state for,
+    /// whose rows only its journal holds: the stream is taken up for them.
+    pub deleg_release_rows_restreamed: u64,
+    /// A root asked again for a release it had acknowledged and the log
+    /// lacks: it was asked for its cursor.
+    pub deleg_release_rows_probed: u64,
+    /// An acknowledged release was pending again for a new round (another
+    /// root, or one that lost the rows).
+    pub deleg_release_repended: u64,
+    /// A root's cursor was below what it had acknowledged.
+    pub deleg_root_lost_rows: u64,
+    /// Root: a holder released a stream without knowing its lock grants.
+    pub lock_unknown_fences: u64,
     /// Root (plan 46 M1.2 step 14): rowless releases that began a seal of the
     /// group (`ReleaseNote::seal`).
     pub deleg_release_seals: u64,

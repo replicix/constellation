@@ -484,6 +484,9 @@ pub(crate) struct GenState {
     /// a row of it that the group does not hold was never acknowledged: the
     /// generation ends at the cursor.
     pub release_cut_waived: bool,
+    /// The holder released the stream without knowing which locks it had
+    /// granted under it ([`Core::lock_fence_unknown`], once a generation).
+    pub locks_fenced: bool,
     /// When that answer first came (the waiver is a whole window later).
     pub release_answered_at: Option<WaitMs>,
     pub ended: bool,
@@ -882,6 +885,7 @@ impl PendingRelease {
             constellation_meta::locks::floor_join(&note.locks.floor, &new.locks.floor);
         note.locks.barrier = note.locks.barrier.max(new.locks.barrier);
         note.leaving |= new.leaving;
+        note.locks_unknown |= new.locks_unknown;
         note.seal |= new.seal;
         note.no_stream &= new.no_stream;
         self.note = note;
@@ -902,6 +906,12 @@ impl PendingRelease {
         self.left_at = now;
         self.to = later.to;
         self
+    }
+
+    /// The stream index this release ends the stream at: its row, or the cut
+    /// of one that journaled none. `None`: it releases a part only.
+    fn end(&self) -> Option<u64> {
+        self.ends.then(|| self.row.or(self.note.end_at)).flatten()
     }
 
     /// The note as it goes out at `now`: what is left of each handed-back
@@ -976,12 +986,21 @@ pub(crate) struct DelegateState {
     /// stream (a leave counts only these as released; the others wait for
     /// the log to end them).
     pub release_acked: bool,
-    /// The release row that ends the stream, once a root acknowledged it: that
-    /// root appended it to its journal, and the log may still never carry it (a
-    /// root deposed before it shipped the row). While the log has not, the
-    /// state stays for the row ([`Core::release_row_unshipped`]), and a new
-    /// root gets the release again.
-    pub acked_release_row: Option<u64>,
+    /// The release that ends the stream, once a root acknowledged it, note
+    /// and all: that root appended it to its journal, and the log may still
+    /// never carry it (a root deposed, or restarted without its journal's
+    /// end, before it shipped the row). While the log has not, the state stays
+    /// ([`Core::release_row_unshipped`]) and a root that lacks the rows gets
+    /// this again, the lock grants it hands back among them (what is left of
+    /// each runs on from `left_at`). Never cleared, its row never lowered.
+    pub acked_release: Option<PendingRelease>,
+    /// When a root first acknowledged it (wait clock; `status`).
+    pub acked_at: WaitMs,
+    /// `streamed_through` when the batch in flight, and when the ask in
+    /// flight, was sent: a root's cursor only rises, so an answer below it
+    /// says that the root lost rows it had acknowledged.
+    pub inflight_from: u64,
+    pub ask_from: u64,
     /// Installed again after a restart for the release row of a stream that
     /// released every subtree, and nothing else (no subtree is left to tell
     /// its kind by, so `non_stealable` is false): the state a sync must keep
@@ -1241,6 +1260,12 @@ pub(crate) struct DelegateState {
 }
 
 impl DelegateState {
+    /// Released whole with a row that a root acknowledged: a subtree the table
+    /// still lists for the stream is a grow the release did not see.
+    fn released_by_row(&self) -> bool {
+        self.acked_release.as_ref().is_some_and(|r| r.row.is_some())
+    }
+
     /// A stream that never lapses with rows only a root can acknowledge: it
     /// runs, and it executed rows the root has not acknowledged
     /// (`Core::deleg_rootless_acquire`, the failed renewal's lease read).
@@ -1759,6 +1784,10 @@ pub(crate) struct DelegationState {
     /// starts a new stream round for every generation of this node, as a
     /// new root would ([`Core::deleg_on_peers`]).
     root_back: bool,
+    /// The streams whose root's cursor fell below what it had acknowledged
+    /// ([`Core::on_delegate_stream_ack`]): each starts a new round, as for a
+    /// returned root.
+    restream: BTreeSet<u64>,
     /// Plan 43 C3: per generation, the highest index below this node's
     /// first holder append its tenure has not committed, with what it was
     /// computed from (`Core::holder_append_cap`): recomputed only when one
@@ -2045,6 +2074,10 @@ pub struct DelegView {
     /// generation's rows still wait for its end in the log (`ended`
     /// empty: the journal could not be read).
     pub install_waiting: Vec<(Vec<Ino>, u64, u64, Vec<u64>)>,
+    /// `(gen, end, waited_ms)` for each stream this node released whole, a
+    /// root having acknowledged it, that is kept because the log does not have
+    /// its rows through `end` yet.
+    pub release_waiting: Vec<(u64, u64, u64)>,
     pub pending_exec: usize,
     /// Phase 2b: per generation held here, `(gen, backup, backup_acked)`.
     pub backups: Vec<(u64, NodeId, u64)>,
@@ -2143,6 +2176,16 @@ impl Core {
 
     pub fn deleg_view(&self) -> DelegView {
         let mut view = DelegView {
+            release_waiting: self
+                .dl
+                .mine
+                .values()
+                .filter_map(|d| {
+                    let end = d.acked_release.as_ref()?.end()?;
+                    let waited = self.clk.wait.since(d.acked_at).max(0) as u64;
+                    Some((d.gen, end, waited))
+                })
+                .collect(),
             gens: self
                 .dl
                 .gens
@@ -2868,17 +2911,53 @@ impl Core {
         {
             return None;
         }
-        let r = match &d.release {
-            Some(r) if r.ends => r.row?,
-            _ => d.acked_release_row?,
-        };
-        // A read error is not "shipped": the state stays until a read says
-        // so, and the keep still ends when the row ships.
-        (replica.log_stream_idx(gen) < r
+        let end = |r: &Option<PendingRelease>| r.as_ref().and_then(PendingRelease::end);
+        let r = end(&d.release).max(end(&d.acked_release))?;
+        (replica.log_stream_idx(gen) < r && Self::own_rows_unlogged(gen, replica)).then_some(r)
+    }
+
+    /// The one question that decides whether this node may let go of a stream
+    /// it held (its state, a leave, what it tells a root): does its journal
+    /// hold a row of the stream that this node assigned and the log has not
+    /// shown? The journal is asked, not the holder state nor a release: a
+    /// root's acknowledgement or its end streamed ahead is not the log's.
+    /// The log's end of the stream bounds it: the segment that carries the
+    /// end takes the rows past it out of the journal (queued by rid). A read
+    /// error is not "none".
+    fn own_rows_unlogged(gen: u64, replica: &dyn Replica) -> bool {
+        replica.delegate_idx(gen) > replica.log_stream_idx(gen)
             && replica
                 .journal_own_gens()
-                .map_or(true, |gens| gens.contains(&gen)))
-        .then_some(r)
+                .map_or(true, |gens| gens.contains(&gen))
+    }
+
+    /// Every stream of [`Self::own_rows_unlogged`], whatever its kind and
+    /// whether this node has state for it or not. `None`: the journal could
+    /// not be read.
+    fn own_gens_unlogged(replica: &dyn Replica) -> Option<Vec<u64>> {
+        let mut gens = replica.journal_own_gens().ok()?;
+        gens.retain(|gen| replica.delegate_idx(*gen) > replica.log_stream_idx(*gen));
+        Some(gens)
+    }
+
+    /// Whether the next sync installs the remnant of stream `gen`, released
+    /// here and without state, so that its rows go out: the gates of the
+    /// install loop of [`Self::delegation_sync`], asked before the note that
+    /// tells the root to wait for the rows. A wrong "yes" costs the root its
+    /// bounded wait after the group's answer.
+    fn remnant_can_run(&self, gen: u64, replica: &dyn Replica) -> bool {
+        let table = replica.delegation_table();
+        let live: BTreeSet<u64> = table.gens().collect();
+        !self.dl.epoch_active
+            && table.stream(self.me(), gen).is_some()
+            && replica.own_cut_dirs(gen).is_empty()
+            && replica
+                .deleg_gens_awaiting_end(&live)
+                .is_some_and(|gens| gens.is_empty())
+            && replica
+                .deleg_grants_uncommitted()
+                .is_ok_and(|gens| !gens.contains(&gen))
+            && replica.deleg_group(gen).is_ok()
     }
 
     /// ADR-55 (restart and claim): the streams this node held as the root
@@ -3399,12 +3478,7 @@ impl Core {
             // (A subtree listed for a stream released whole, the release row
             // acknowledged, is a grow the release did not see: it holds the
             // state no longer than the row does.)
-            .filter(|gen| {
-                self.dl
-                    .mine
-                    .get(gen)
-                    .is_none_or(|d| d.acked_release_row.is_none())
-            })
+            .filter(|gen| self.dl.mine.get(gen).is_none_or(|d| !d.released_by_row()))
             .collect();
         // A stream whose every subtree this node released is no entry of
         // `table.iter()` (its own journal applied the release row), but it
@@ -3655,7 +3729,12 @@ impl Core {
             let ns = d.non_stealable() || cut_kind_ns;
             // (A leaving node installs nothing: a grant that reached it
             // before the root heard it leaves is released unheld.)
-            if self.dl.mine.contains_key(&d.gen) || self.dl.epoch_active || self.dl.leave_self {
+            // (Not a remnant: nothing executes under it, and its rows must
+            // reach the log before the node may leave.)
+            if self.dl.mine.contains_key(&d.gen)
+                || self.dl.epoch_active
+                || (self.dl.leave_self && !remnant)
+            {
                 continue;
             }
             // A generation this node already answered a recall for (the
@@ -3795,8 +3874,11 @@ impl Core {
                     grown: BTreeMap::new(),
                     lock_wait: BTreeMap::new(),
                     release: remnant.then(|| PendingRelease {
+                        // (The process that made the note is gone, and what
+                        // it knew of the lock grants under the stream.)
                         note: constellation_meta::locks::ReleaseNote {
                             leaving: self.dl.leave_self,
+                            locks_unknown: true,
                             ..Default::default()
                         },
                         row: Some(replica.delegate_idx(d.gen)),
@@ -3810,7 +3892,10 @@ impl Core {
                     cuts: Vec::new(),
                     cut_remnant: !own_cut.is_empty() && st.subtrees.is_empty(),
                     release_acked: false,
-                    acked_release_row: None,
+                    acked_release: None,
+                    acked_at: WaitMs(0),
+                    inflight_from: 0,
+                    ask_from: 0,
                     release_pending: (BTreeSet::new(), 0),
                     released_dirs: own_cut.clone(),
                     root_answer: None,
@@ -3920,14 +4005,13 @@ impl Core {
             // (Not one this node released whole and keeps for its release row:
             // a grow the release did not see ends with the stream, as at the
             // install gate above, WP6.2.)
-            for st in table
-                .streams()
-                .filter(|s| s.node == me && !self.dl.handed_back.contains_key(&s.gen))
-            {
+            for st in table.streams().filter(|s| s.node == me) {
                 let differs = self.dl.mine.get(&st.gen).is_some_and(|d| {
-                    st.subtrees
-                        .iter()
-                        .any(|(dir, _)| !d.dirs.contains(dir) && !d.grown.contains_key(dir))
+                    !d.released_by_row()
+                        && st
+                            .subtrees
+                            .iter()
+                            .any(|(dir, _)| !d.dirs.contains(dir) && !d.grown.contains_key(dir))
                         || d.dirs
                             .iter()
                             .chain(d.grown.keys())
@@ -4297,6 +4381,7 @@ impl Core {
                         release_answered: None,
                         release_group_answered: false,
                         release_cut_waived: false,
+                        locks_fenced: false,
                         release_answered_at: None,
                         ended: false,
                         expiry: None,
@@ -4472,6 +4557,15 @@ impl Core {
             );
             self.dl.install_retry = Some(t);
         }
+    }
+
+    /// Syncs again in the next step, whatever retry was armed.
+    fn arm_install_now(&mut self, now: Now, out: &mut Vec<Action>) {
+        if let Some(t) = self.dl.install_retry.take() {
+            self.cancel_timer(t, out);
+        }
+        let t = self.set_timer_wait(now.wait, Timer::DelegInstallRetry, out);
+        self.dl.install_retry = Some(t);
     }
 
     /// The retry timer of a waiting install (or of a group that could not
@@ -8059,11 +8153,15 @@ impl Core {
         let mut stale_reqs = Vec::new();
         let mut renew_again = Vec::new();
         let root_back = std::mem::take(&mut self.dl.root_back);
+        let restream = std::mem::take(&mut self.dl.restream);
         let rounds: BTreeMap<u64, u64> = self
             .dl
             .mine
             .values()
-            .filter(|d| d.last_root != root || (root_back && d.last_root.is_some()))
+            .filter(|d| {
+                d.last_root != root
+                    || ((root_back || restream.contains(&d.gen)) && d.last_root.is_some())
+            })
             .map(|d| d.gen)
             .collect::<Vec<_>>()
             .into_iter()
@@ -8127,28 +8225,25 @@ impl Core {
                     d.stream_after = None;
                     d.stream_backoff_ms = 0;
                     d.refusal_backoff_ms = 0;
-                    // The release the old root acknowledged is still to reach
-                    // the log: it is pending again, for this root. Its note is
-                    // a restarted remnant's: the old root had the locks the
-                    // first one handed back, and may have granted them since.
-                    if let Some(row) = d.acked_release_row {
-                        if d.release.is_none() && d.streamed_through < row {
-                            d.acked_release_row = None;
+                    // The release a root acknowledged is still to reach the
+                    // log: it is pending again, for this root, with its note.
+                    // The lock grants it hands back run on (`left_at`), and the
+                    // root leaves out one it ended or one beside a conflicting
+                    // grant (`lock_install_moved`, L3). What the old root
+                    // granted since is bounded by its lease, which the new
+                    // one has outwaited.
+                    if let Some(acked) = &d.acked_release {
+                        if d.release.is_none()
+                            && acked.end().is_none_or(|end| d.streamed_through < end)
+                        {
                             d.release_acked = false;
-                            d.release = Some(PendingRelease {
-                                note: constellation_meta::locks::ReleaseNote {
-                                    leaving: self.dl.leave_self,
-                                    ..Default::default()
-                                },
-                                row: Some(row),
-                                first_row: Some(row),
-                                held: false,
-                                holds: 0,
-                                left_at: now.wait,
-                                to: root.unwrap_or(0),
-                                ends: true,
-                            });
+                            d.release = Some(acked.clone());
+                            self.stats.deleg_release_repended += 1;
                         }
+                    }
+                    if let Some(r) = d.release.as_mut() {
+                        r.to = root.unwrap_or(r.to);
+                        r.note.leaving |= self.dl.leave_self;
                     }
                     self.stats.deleg_restreams += 1;
                     tracing::info!(
@@ -8161,6 +8256,14 @@ impl Core {
                 d.last_root = root;
                 if root.is_some() {
                     d.known_root = root;
+                }
+            }
+        }
+        // The locks of a stream handed back are asked of the root there is.
+        if let Some(root) = root.filter(|r| *r != self.cfg.node_id) {
+            for gen in rounds.keys() {
+                if let Some(entry) = self.dl.handed_back.get_mut(gen) {
+                    entry.0 = root;
                 }
             }
         }
@@ -8707,13 +8810,19 @@ impl Core {
             return Some(l);
         }
         let from = d.streamed_through.max(replica.log_stream_idx(gen)) + 1;
-        let idx = replica
+        let idx = Self::first_lost_row(gen, from, replica)?;
+        self.deleg_note_lost(gen, idx);
+        Some(idx)
+    }
+
+    /// The first row of `gen` from `from` on whose dependency was lost with
+    /// another generation, read from the journal.
+    fn first_lost_row(gen: u64, from: u64, replica: &dyn Replica) -> Option<u64> {
+        replica
             .delegate_deps_from(gen, from)?
             .into_iter()
             .find(|(_, deps)| replica.deps_lost(deps))
-            .map(|(idx, _)| idx)?;
-        self.deleg_note_lost(gen, idx);
-        Some(idx)
+            .map(|(idx, _)| idx)
     }
 
     /// Whether `d`'s group counts the root's copy: no backup recorded, or none
@@ -8809,7 +8918,11 @@ impl Core {
     /// off as the stream's back-off does (`poke_backoff_ms`), and nothing
     /// else.
     ///
-    /// A stopped generation is never poked, even for a root restarted since
+    /// Also the probe of a released stream the log lacks: the root's answer
+    /// names its cursor, and one below what it had acknowledged has the rows
+    /// sent again ([`Self::on_delegate_stream_ack`]).
+    ///
+    /// Any other stopped generation is never poked, even for a root restarted since
     /// its batch: its parked own answers are settled at their first client
     /// deadline (`client_deadline`, 42bcf265), which supplies the demand that
     /// re-adopts the root's lease (see [`Self::deleg_awaited_commits`]).
@@ -8841,7 +8954,9 @@ impl Core {
         self.dl.by_req.insert(req, (gen, ReqKind::Poke));
         self.stats.deleg_root_pokes += 1;
         self.stats.deleg_root_pokes_archive_bound += u64::from(archive_bound);
-        self.dl.mine.get_mut(&gen).expect("present").ask = Some((req, now.wait));
+        let d = self.dl.mine.get_mut(&gen).expect("present");
+        d.ask = Some((req, now.wait));
+        d.ask_from = d.streamed_through;
         out.push(Action::Send {
             to: root,
             msg: PeerMsg::DelegateStream {
@@ -8958,6 +9073,18 @@ impl Core {
             self.arm_stream_tick(now, out);
         }
         let awaited = self.deleg_awaited_commits(replica);
+        let probes: BTreeSet<u64> = self
+            .dl
+            .mine
+            .iter()
+            .filter(|(gen, d)| {
+                root != self.cfg.node_id
+                    && d.acked_release.is_some()
+                    && d.release.is_none()
+                    && self.release_row_unshipped(**gen, replica).is_some()
+            })
+            .map(|(gen, _)| *gen)
+            .collect();
         let gens: Vec<u64> = self.dl.mine.keys().copied().collect();
         for gen in gens {
             let d = self.dl.mine.get(&gen).expect("present");
@@ -9033,8 +9160,11 @@ impl Core {
             }
             let d = self.dl.mine.get(&gen).expect("present");
             if txs.is_empty() {
-                if let Some(since) = awaited.get(&gen) {
-                    self.deleg_poke_root(now, gen, root, *since, out);
+                // (No event says that a root lost the release it had
+                // acknowledged: it is asked, at the ask's back-off.)
+                let probe = probes.contains(&gen).then(|| self.dl.mine[&gen].acked_at);
+                if let Some(since) = awaited.get(&gen).copied().or(probe) {
+                    self.deleg_poke_root(now, gen, root, since, out);
                 }
                 continue;
             }
@@ -9083,6 +9213,7 @@ impl Core {
             let d = self.dl.mine.get_mut(&gen).expect("present");
             let round = d.stream_round;
             d.inflight = Some((req, last));
+            d.inflight_from = d.streamed_through;
             d.inflight_at = now.wait;
             let released = d
                 .release
@@ -9136,6 +9267,8 @@ impl Core {
                 || d.cuts.iter().any(|c| c.due)
                 || d.ask.is_some()
                 || awaited.contains_key(&d.gen)
+                || probes.contains(&d.gen)
+                || self.dl.restream.contains(&d.gen)
         }) {
             self.arm_stream_tick(now, out);
         }
@@ -9209,6 +9342,30 @@ impl Core {
         if is_ask {
             d.ask = None;
             self.dl.by_req.remove(&req);
+        }
+        // A root's cursor only rises. An answer below what it had acknowledged
+        // when the request went out is a root that lost those rows (the same
+        // node in another tenure this node did not see, its journal stranded):
+        // the rows, and a release it had acknowledged, go out again in a new
+        // round. Without it the stream backed off for ever behind the gap.
+        let asked_from = if answers_inflight {
+            Some(d.inflight_from)
+        } else {
+            is_ask.then_some(d.ask_from)
+        };
+        if !refused && from != self.cfg.node_id && asked_from.is_some_and(|s| through < s) {
+            self.stats.deleg_root_lost_rows += 1;
+            tracing::warn!(
+                node = self.cfg.node_id,
+                from,
+                gen = %constellation_meta::delegation::GenLabel::of(gen),
+                through,
+                was = d.streamed_through,
+                "the root no longer holds rows it had acknowledged: streamed again"
+            );
+            self.dl.restream.insert(gen);
+            self.arm_stream_tick(now, out);
+            return;
         }
         // An acknowledgement through the in-flight batch's last row (one
         // for a given-up batch overtaken by its re-send) answers that
@@ -9321,7 +9478,24 @@ impl Core {
             // not released, nor ended in the log.)
             if let Some(r) = d.release.take().filter(|r| r.ends) {
                 d.release_acked = true;
-                d.acked_release_row = r.row;
+                d.acked_release = Some(match d.acked_release.take() {
+                    // (A rowless one after it takes nothing back: the row
+                    // stays the one to reach the log.)
+                    Some(old) if r.row < old.row => {
+                        let row = old.row;
+                        PendingRelease {
+                            row,
+                            held: false,
+                            holds: 0,
+                            ..old.merge(r, now.wait)
+                        }
+                    }
+                    Some(_) => r,
+                    None => {
+                        d.acked_at = now.wait;
+                        r
+                    }
+                });
             }
         }
         if !progressed && !answers_inflight {
@@ -11313,27 +11487,18 @@ impl Core {
                 self.stats.deleg_release_rowless_unseen += 1;
             }
             let mut cut = idx.min(self.holder_append_cap(gen, replica));
-            // Rows of the stream in this journal that the log lacks: the root
-            // waits for them up to the cut, and only a stream sends them. The
-            // mark makes the stream a remnant, installed now for its rows; one
-            // whose install must wait (an epoch is active) comes at a later
-            // sync.
-            // (What the install sends goes out after the note: the root then
-            // knows the end the rows reach.)
-            let mut after_note = Vec::new();
-            let rows_to_send = idx > replica.log_stream_idx(gen);
-            if rows_to_send {
-                self.dl.installed_gens.remove(&gen);
-                self.delegation_sync(now, replica, &mut after_note);
-                if self.dl.mine.contains_key(&gen) {
-                    self.stats.deleg_release_rows_restreamed += 1;
-                    if let Some(lost) = self.deleg_find_lost(gen, replica) {
-                        cut = cut.min(lost - 1);
-                    }
-                } else {
-                    self.arm_install_retry(now, out);
+            // Rows of the stream in this journal that the log lacks: only a
+            // stream sends them. The mark makes the stream a remnant, taken up
+            // for its rows alone, not past one whose dependency is lost.
+            let rows = Self::own_rows_unlogged(gen, replica);
+            if rows {
+                if let Some(lost) =
+                    Self::first_lost_row(gen, replica.log_stream_idx(gen) + 1, replica)
+                {
+                    cut = cut.min(lost - 1);
                 }
             }
+            let runs = rows && self.remnant_can_run(gen, replica);
             // The rows this node holds of a stream it never took up (on this
             // boot) may not reach the root's cursor before the end, and the
             // group may hold more than the journal does. So the cut is exact
@@ -11352,12 +11517,20 @@ impl Core {
                 leaving: self.dl.leave_self,
                 seal,
                 // (With rows on their way the root waits for its cursor to
-                // reach the cut: waived, it ends the stream below them.)
-                no_stream: seal && !rows_to_send,
+                // reach the cut: waived, it ends the stream below them. Rows
+                // that cannot go now are replayed by rid after that end.)
+                no_stream: seal && !runs,
+                // (No state: what was granted under the stream went with it.)
+                locks_unknown: seal,
             };
             self.send_release_cut(gen, from, note, out);
-            out.append(&mut after_note);
-            self.deleg_stream(now, replica, out);
+            if rows {
+                // The remnant is installed by the next sync, after the note:
+                // the root then knows the end the rows reach.
+                self.dl.installed_gens.remove(&gen);
+                self.stats.deleg_release_rows_restreamed += 1;
+                self.arm_install_now(now, out);
+            }
             self.lock_reserve_all(now, replica, out);
             return;
         };
@@ -11430,15 +11603,19 @@ impl Core {
             }
         }
         if asked.is_empty() {
-            // The root that acknowledged the release row asks again: it does
-            // not have the row any more, and the log does not either (the
-            // state is kept for it). The rows go out in a new round.
+            // The root that acknowledged the release asks again: a late copy
+            // of its request, or it lost the rows. It is asked for its cursor
+            // now, which tells the two apart.
             if self.release_row_unshipped(gen, replica).is_some()
                 && self.dl.mine.get(&gen).is_some_and(|d| d.release.is_none())
                 && self.holder_root() == Some(from)
+                && from != me
             {
-                self.stats.deleg_release_rows_restreamed += 1;
-                self.dl.root_back = true;
+                self.stats.deleg_release_rows_probed += 1;
+                let d = self.dl.mine.get_mut(&gen).expect("present");
+                d.poke_after = None;
+                self.deleg_poke_root(now, gen, from, WaitMs(0), out);
+                self.arm_stream_tick(now, out);
                 return;
             }
             // ADR-64: the subtrees were cut already (the view forgot them):
@@ -11652,6 +11829,7 @@ impl Core {
             leaving: self.dl.leave_self,
             seal,
             no_stream: false,
+            locks_unknown: false,
         };
         let parked = {
             let d = self.dl.mine.get_mut(&gen).expect("present");
@@ -12161,6 +12339,7 @@ impl Core {
                 leaving: note.leaving,
                 seal,
                 no_stream: false,
+                locks_unknown: false,
             };
             let base = PendingRelease {
                 note,
@@ -12264,6 +12443,34 @@ impl Core {
                 None
             }
         }
+    }
+
+    /// Why this node's own leave did not end, if it is for rows only its
+    /// journal has.
+    fn leave_waits_for_log(replica: &dyn Replica) -> Option<String> {
+        let gens = match Self::own_gens_unlogged(replica) {
+            Some(gens) if gens.is_empty() => return None,
+            Some(gens) => gens,
+            None => {
+                return Some("this node's journal could not be read; run the leave again".into())
+            }
+        };
+        let rows: Vec<String> = gens
+            .iter()
+            .map(|gen| {
+                format!(
+                    "{} (rows {}..={})",
+                    constellation_meta::delegation::GenLabel::of(*gen),
+                    replica.log_stream_idx(*gen) + 1,
+                    replica.delegate_idx(*gen)
+                )
+            })
+            .collect();
+        Some(format!(
+            "the log does not have this node's rows of its delegated streams yet: {}; \
+             run the leave again once the root ships",
+            rows.join(", ")
+        ))
     }
 
     /// A release that journaled no row (`ReleaseNote::end_at`) says so to the
@@ -16211,6 +16418,9 @@ impl Core {
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
             self.lock_install_returned(now, gen, note.locks.clone(), &dirs, replica);
+            if note.locks_unknown {
+                self.lock_fence_unknown(now, gen, &dirs);
+            }
         }
         for tx in txs {
             if tx.idx <= cursor {
@@ -16849,6 +17059,7 @@ impl Core {
                 release_answered: None,
                 release_group_answered: false,
                 release_cut_waived: false,
+                locks_fenced: false,
                 release_answered_at: None,
                 ended: false,
                 expiry: None,
@@ -19810,13 +20021,12 @@ impl Core {
                     && ended
                     && self.dl.mine.values().all(|d| d.release_acked)
                     // (The end in the table and the acknowledgement may both
-                    // be a root's that never ships them: this node's journal
-                    // may hold the only copy of its rows until the log does.)
-                    && !self
-                        .dl
-                        .mine
-                        .keys()
-                        .any(|g| self.release_row_unshipped(*g, replica).is_some())
+                    // be a root's that never ships them: the journal is
+                    // asked, for every kind of stream, one without state
+                    // too. A group's copy is no reason to skip a stealable
+                    // one: this node retires after the answer, and the group
+                    // may be gone before the log has the rows.)
+                    && Self::own_gens_unlogged(replica).is_some_and(|gens| gens.is_empty())
             } else {
                 // (S-4: the operator's `Ok` is the node's retirement; the
                 // row that refuses its grants is durable first, as a note's
@@ -19866,6 +20076,7 @@ impl Core {
                         stuck = Some(Self::leave_abandon_first(w.who, &held));
                     }
                 } else {
+                    stuck = Self::leave_waits_for_log(replica);
                     self.leave_self_abort(now, replica, out);
                 }
                 out.push(Action::ControlDone {
