@@ -21495,6 +21495,7 @@ mod locks {
     use crate::action::{ControlOk, LockAnswer};
     use crate::event::{Control, LockOutcome, LockRenewEntry, LockRenewResult};
     use constellation_fs_core::Ino;
+    use constellation_meta::locks::GrantWire;
     use constellation_meta::locks::{GrantId, LocalLock, LockMode};
     use constellation_meta::Position;
 
@@ -42849,6 +42850,17 @@ mod locks {
         way: NoteWay,
         had: Had,
     ) -> (LockRenewResult, bool) {
+        release_note_then_renew(inherited, way, had, |_, _, _| {})
+    }
+
+    /// [`late_renewal_after_a_release_note`] with a step of the root's
+    /// before the note.
+    fn release_note_then_renew(
+        inherited: bool,
+        way: NoteWay,
+        had: Had,
+        before: impl FnOnce(&mut Harness, u64, GrantId),
+    ) -> (LockRenewResult, bool) {
         let mut h = Harness::new(1);
         h.core.cfg.delegation = true;
         h.core.cfg.p2p = true;
@@ -42897,11 +42909,39 @@ mod locks {
             if way != NoteWay::Ahead {
                 apply(&h, 3, &[released_row(7, dir)]);
             }
+            let mirrored = (had != Had::Nothing).then(|| GrantWire {
+                id: GrantId { node: 2, seq: 4 },
+                node: 3,
+                ino: f,
+                mode: X,
+                until_ms: 0,
+                recalled: false,
+                gen: 0,
+                confirmed: constellation_meta::locks::Grant::MINTED,
+                settled: true,
+                lapsed: had == Had::Memory,
+            });
+            let key = (2, 1, 9_999, 1);
+            if let Some(wire) = mirrored {
+                h.core.lease.cached_holder = Some(2);
+                h.step(Event::Peer {
+                    from: 2,
+                    msg: PeerMsg::LockMirror {
+                        ver: 1,
+                        grants: vec![wire],
+                        floor: Position::ZERO,
+                        final_for: (had != Had::Unsettled).then_some(key),
+                    },
+                });
+            }
             h.hold(2, None);
             h.core.lease.prev_holder = Some(2);
             h.set_lease_end(Ms(h.now.0 + 1_000_000));
             let mut out = Vec::new();
             h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            h.core.lk.takeover_prev = Some(key);
+            let now = h.clk();
+            h.core.lock_install_mirror(now, &h.meta);
             7
         } else {
             h.hold(1, None);
@@ -42942,18 +42982,7 @@ mod locks {
             settled: true,
             lapsed: false,
         };
-        match had {
-            Had::Nothing => {}
-            Had::Record => h
-                .meta
-                .locks()
-                .install(wire.into_grant(h.clk().wait.plus(5_000))),
-            Had::Memory => h.meta.locks().install_lapsed(wire.into_grant(h.clk().wait)),
-            Had::Unsettled => h.meta.locks().install(constellation_meta::locks::Grant {
-                settled: false,
-                ..wire.into_grant(h.clk().wait.plus(5_000))
-            }),
-        }
+        before(&mut h, gen, id);
         let (grants, leaving) = match way {
             NoteWay::Leaving => (Vec::new(), vec![wire]),
             _ => (vec![wire], Vec::new()),
@@ -43010,6 +43039,276 @@ mod locks {
         }
     }
 
+    /// Only the tenure that granted the generation vouches for a note: not
+    /// one taken again (the number carries the epoch, whether or not the
+    /// generation's state was dropped in between), not one that does not
+    /// know the generation.
+    #[test]
+    fn a_release_note_is_vouched_only_by_the_tenure_that_granted_the_generation() {
+        for way in [NoteWay::Ahead, NoteWay::Behind, NoteWay::Leaving] {
+            // A, B, A with the state left as the granting tenure had it.
+            let (r, _) = release_note_then_renew(false, way, Had::Nothing, |h, gen, _| {
+                h.hold(3, None);
+                assert!(!h.core.dl.gens[&gen].inherited);
+            });
+            assert_eq!(r, LockRenewResult::Lost, "{way:?}");
+        }
+        // A deposed root that takes the lease again inherits the generation,
+        // at a later epoch or re-adopting the one it had.
+        for epoch in [3, 1] {
+            let (r, _) =
+                release_note_then_renew(false, NoteWay::Behind, Had::Nothing, |h, gen, _| {
+                    let now = h.clk();
+                    let mut out = Vec::new();
+                    h.core.deposed(now, 2, 2, 1, &h.meta, &mut out);
+                    h.core.lease.clear_lost();
+                    h.hold(epoch, None);
+                    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+                    assert!(h.core.dl.gens[&gen].inherited);
+                });
+            assert_eq!(r, LockRenewResult::Lost, "epoch {epoch}");
+        }
+        // A generation this root does not know.
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let op = h.create("f");
+        let MutateOp::Create { ino, .. } = op else {
+            unreachable!()
+        };
+        constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        let id = GrantId { node: 2, seq: 4 };
+        let wire = GrantWire {
+            id,
+            node: 3,
+            ino,
+            mode: X,
+            until_ms: h.now.0,
+            recalled: false,
+            gen: 0,
+            confirmed: constellation_meta::locks::Grant::MINTED,
+            settled: true,
+            lapsed: false,
+        };
+        let now = h.clk();
+        // (Of this tenure's epoch, and no state for it.)
+        let gen = (1 << constellation_meta::delegation::GEN_EPOCH_SHIFT) | 9;
+        h.core.lock_install_leaving(now, gen, vec![wire], &h.meta);
+        assert!(h.meta.locks().get(id).is_some(), "not installed");
+        assert_eq!(
+            renew_from(&mut h, 3, 30, ino, id, true),
+            LockRenewResult::Lost
+        );
+    }
+
+    /// What the table vouches: the same grant, settled, in a mode that
+    /// covers the note's, of the root or of the same stream.
+    #[test]
+    fn a_table_vouches_only_for_a_record_that_covers_the_note() {
+        let h = Harness::new(1);
+        let id = GrantId { node: 1, seq: 4 };
+        let grant = constellation_meta::locks::Grant {
+            id,
+            node: 3,
+            ino: 9,
+            mode: S,
+            until: h.clk().wait.plus(5_000),
+            recalled: false,
+            gen: 7,
+            confirmed: constellation_meta::locks::Grant::UNCONFIRMED,
+            settled: true,
+        };
+        h.meta.locks().install(grant);
+        let locks = h.meta.locks();
+        assert!(locks.vouches(id, 3, 9, S, 7));
+        assert!(!locks.vouches(id, 3, 9, X, 7), "a weaker record");
+        assert!(!locks.vouches(id, 3, 9, S, 8), "another stream's");
+        locks.install(constellation_meta::locks::Grant { gen: 0, ..grant });
+        assert!(locks.vouches(id, 3, 9, S, 8), "the root's");
+    }
+
+    /// A successor's mirror copy of a grant in another node's stream is over
+    /// once that stream's holder hands back: what it names replaces the copy,
+    /// what it does not name is gone, and the copy's holder cannot renew or
+    /// reclaim it, in a grace neither.
+    #[test]
+    fn a_streams_hand_back_supersedes_the_successors_mirrored_copy() {
+        for handed_back in [true, false] {
+            let key = (1, 1, 9_999, 1);
+            let mut h = Harness::new(2);
+            h.core.cfg.delegation = true;
+            h.core.cfg.p2p = true;
+            let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+            let ino = h.meta.allocate_ino(dir).unwrap();
+            let records = [
+                LogRecord::Mkdir {
+                    parent: ROOT_INO,
+                    name: "d".into(),
+                    ino: dir,
+                    mode: 0o755,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 1,
+                },
+                LogRecord::Create {
+                    parent: dir,
+                    name: "f".into(),
+                    ino,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 2,
+                },
+                LogRecord::delegate_one(1, 7, dir, constellation_meta::SubtreeKind::Sticky),
+            ];
+            crate::replica::Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &records).unwrap();
+            h.core.lease.cached_holder = Some(1);
+            let wire = |seq, node| GrantWire {
+                id: GrantId { node: 1, seq },
+                node,
+                ino,
+                mode: X,
+                until_ms: h.now.0,
+                recalled: false,
+                gen: 7,
+                confirmed: constellation_meta::locks::Grant::MINTED,
+                settled: true,
+                lapsed: false,
+            };
+            // x, which the mirror lists live; y, granted by the deposed
+            // root in its stream after it had outwaited x.
+            let (x, y) = (wire(4, 3), wire(5, 4));
+            h.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::LockMirror {
+                    ver: 1,
+                    grants: vec![x],
+                    floor: Position::ZERO,
+                    final_for: Some(key),
+                },
+            });
+            h.hold(2, None);
+            h.set_lease_end(Ms(h.now.0 + 1_000_000));
+            h.core.lease.prev_holder = Some(1);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            h.core.lk.takeover_prev = Some(key);
+            let now = h.clk();
+            h.core.lock_install_mirror(now, &h.meta);
+            assert!(h.meta.locks().get(x.id).is_some(), "not mirrored");
+            h.meta.locks().set_quarantine(h.clk().wait.plus(600_000));
+            let back = constellation_meta::locks::LockHandback {
+                grants: if handed_back { vec![y] } else { Vec::new() },
+                carry: if handed_back {
+                    vec![(y.id, 5_000)]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            release_answer(&mut h, 1, 7, back);
+            assert!(h.core.dl.gens[&7].ended, "the stream is not released");
+            assert!(h.meta.locks().get(x.id).is_none(), "the copy is kept");
+            assert_eq!(h.meta.locks().get(y.id).is_some(), handed_back);
+            if handed_back {
+                assert_eq!(h.meta.locks().take_where(|i| i == ino).len(), 1);
+            }
+            let r = renew_from(&mut h, 3, 30, ino, x.id, false);
+            assert_eq!(r, LockRenewResult::Lost, "handed back {handed_back}");
+            assert!(h.meta.locks().get(x.id).is_none(), "reclaimed");
+        }
+    }
+
+    /// `settled` in a final mirror is the old root's mark: a record of a
+    /// stream, or on an inode a stream holds, goes unmarked, and so does a
+    /// copy of a hand-off put back when the generation ended without the
+    /// delegate's answer (its release row appended, its note not arrived).
+    #[test]
+    fn a_final_mirror_marks_only_what_the_old_root_alone_could_grant() {
+        let (mut h, ino) = holder_with_file();
+        {
+            let lease = &mut h.core.lease.held.as_mut().unwrap().0;
+            lease.backups = vec![2];
+            lease.ack_policy = replicix_objcas::AckPolicy::Backup;
+        }
+        let file = |h: &mut Harness, name: &str| {
+            let op = h.create(name);
+            let MutateOp::Create { ino, .. } = op else {
+                unreachable!()
+            };
+            constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+            ino
+        };
+        let until = h.clk().wait.plus(60_000);
+        let grant = |ino, seq, gen| constellation_meta::locks::Grant {
+            id: GrantId { node: 1, seq },
+            node: 3,
+            ino,
+            mode: X,
+            until,
+            recalled: false,
+            gen,
+            confirmed: constellation_meta::locks::Grant::UNCONFIRMED,
+            settled: true,
+        };
+        let (g, back) = (file(&mut h, "g"), file(&mut h, "back"));
+        // A root record left on an inode a stream holds.
+        let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let held = h.meta.allocate_ino(dir).unwrap();
+        let records = [
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Create {
+                parent: dir,
+                name: "f".into(),
+                ino: held,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                time_ns: 2,
+            },
+            LogRecord::delegate_one(2, 9, dir, constellation_meta::SubtreeKind::Sticky),
+        ];
+        crate::replica::Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &records).unwrap();
+        let tick = timers(&request(&mut h, 4, 7, ino, S, false), TimerKind::LockFinal);
+        h.meta.locks().install(grant(g, 70, 0));
+        h.meta.locks().install(grant(ino, 71, 5));
+        h.meta.locks().install(grant(held, 73, 0));
+        h.core
+            .lk
+            .handed
+            .entry(7)
+            .or_default()
+            .push(grant(back, 72, 7));
+        let now = h.clk();
+        h.core.lock_on_generation_ended(now, 7, false, &h.meta);
+        assert!(h.meta.locks().get(GrantId { node: 1, seq: 72 }).is_some());
+        h.now = h.core.timer_ms(tick[0]).unwrap();
+        let out = h.step(Event::Timer { id: tick[0] });
+        let listed: Vec<(u64, bool)> = sends(&out)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                PeerMsg::LockMirror {
+                    grants, final_for, ..
+                } if final_for.is_some() => Some(grants.clone()),
+                _ => None,
+            })
+            .expect("a final mirror")
+            .iter()
+            .filter(|w| w.id.seq >= 70 && w.id.node == 1)
+            .map(|w| (w.id.seq, w.settled))
+            .collect();
+        for want in [(70, true), (71, false), (72, false), (73, false)] {
+            assert!(listed.contains(&want), "{want:?} in {listed:?}");
+        }
+    }
+
     /// The tenure that granted the generation saw everything since: its
     /// delegate's note keeps the grants settled. So does a successor whose
     /// table already proves the grant (a trusted final mirror).
@@ -43022,6 +43321,12 @@ mod locks {
                 (true, Had::Memory),
             ] {
                 let (r, installed) = late_renewal_after_a_release_note(inherited, way, had);
+                // Ahead: the mirror is installed before the release row is
+                // here, so the inode is a stream's and the copy unsettled.
+                if inherited && way == NoteWay::Ahead {
+                    assert_eq!(r, LockRenewResult::Lost, "{had:?}");
+                    continue;
+                }
                 assert!(installed, "{inherited} {way:?} {had:?}: not installed");
                 assert!(
                     matches!(r, LockRenewResult::Ok { .. }),
@@ -45337,6 +45642,8 @@ mod locks {
         h.adopt_hold_at(now, 3);
         assert!(h.core.lease.usable(h.clk(), &h.core.cfg));
         assert!(!h.core.lock_final_blocks(), "no body, no block");
+        let now = h.clk();
+        assert_eq!(h.core.lock_cap_ms(now), 0, "a cap with no lease held");
         assert!(!granted_now(&mut h, 9), "a re-hold with no lease held");
         assert!(h.meta.locks().held_count() <= g);
     }
