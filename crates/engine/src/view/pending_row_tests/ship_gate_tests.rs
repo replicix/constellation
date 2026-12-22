@@ -584,6 +584,41 @@ fn an_unreadable_pending_row_stops_a_stream() {
     assert!(names_the_file(&stream(&e)));
 }
 
+/// A conflict copy's content is written over the empty base, which is no
+/// manifest: nothing the row names is exempt, neither from the hold nor from
+/// the check.
+#[test]
+fn a_copy_over_the_empty_base_has_every_chunk_checked() {
+    let e = writer();
+    let (source, bytes) = uploaded_file(&e, "source", 2);
+    ship(&e);
+    let copy = e.meta.create(ROOT_INO, "copy", 0o600, 0, 0).unwrap().ino;
+    let op = MutateOp::SetManifest {
+        ino: copy,
+        base_manifest: Some(Vec::new()),
+        manifest: e.meta.manifest(source).unwrap().unwrap(),
+        size: bytes.len() as u64,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    execute_mutate(&e.meta, &op, None).unwrap();
+    let names_the_copy = || {
+        let txs = stream(&e);
+        let mut records = txs.iter().flat_map(|tx| &tx.records);
+        records.any(|rec| rec.manifests().any(|named| named.ino == copy))
+    };
+    assert!(names_the_copy(), "setup: fresh proofs");
+    evict(&e);
+    for chunk in bytes.chunks(CHUNK as usize) {
+        assert!(e.cache.contains(&ChunkHash::of(chunk)));
+    }
+    time_passes(&e, 8 * DAY);
+    assert!(!names_the_copy());
+    assert_eq!(claims(&e, copy), 2);
+    e.upload_round();
+    assert!(names_the_copy());
+}
+
 /// A stream ended while the gate keeps one of its rows back: the end counts
 /// the row, which is sent once its chunks are proved again, and a write the
 /// fence refuses holds nothing.
