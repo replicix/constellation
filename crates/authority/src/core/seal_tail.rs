@@ -1336,6 +1336,16 @@ impl Core {
         if !self.backup_sealed_known(replica) || !self.backup_role_known(replica) {
             return false;
         }
+        // (Nor by a claim that cannot say how far the tail reaches: its marker
+        // would drop the acknowledged rows past what it names.)
+        if !self.hold_known_for_claim(replica) {
+            tracing::warn!(
+                node = self.cfg.node_id,
+                epoch = prev.epoch,
+                "this node's backup tail could not be read: the claim ends"
+            );
+            return false;
+        }
         let me = self.cfg.node_id;
         if prev.holder == me && self.bk.sealed >= prev.epoch {
             // Self-sealed: the copy of the epoch is the tail.
@@ -1442,13 +1452,20 @@ impl Core {
     /// behind. Returns whether the tail was written; the caller ends its
     /// claim on `false`, in every build.
     #[must_use]
-    fn adopt_tail(
+    pub(crate) fn adopt_tail(
         &mut self,
         source: &'static str,
         epoch: Epoch,
         txs: &[BackupTx],
         replica: &dyn Replica,
     ) -> bool {
+        // (Rows of the epoch left from a role that ended over a gap, and in
+        // the log since, would be that gap here.)
+        if self.bk.role.is_none_or(|r| r.epoch == epoch) {
+            if let Ok(logged @ 1..) = replica.applied_jseq_of(epoch) {
+                replica.backup_trim(epoch, logged, &[]);
+            }
+        }
         match replica.backup_append_contiguous(epoch, txs) {
             Some(TailAppend::Held) => true,
             Some(TailAppend::Gap { acked }) => {

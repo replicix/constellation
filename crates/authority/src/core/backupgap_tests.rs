@@ -459,6 +459,106 @@ fn an_adopted_tail_counts_whatever_the_role_before_it_was() {
     assert_eq!(stored(&b), [] as [u64; 0]);
 }
 
+/// An append that arrives after a later one, when the rows in between have
+/// shipped: its rows are in the log and no longer stored, and stored again
+/// they would put a gap below the rows the later one brought.
+#[test]
+fn a_late_append_of_shipped_rows_leaves_no_gap_in_the_store() {
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3, 4, 5, 6, 7, 8], 0), 8);
+    assert_eq!(append(&mut b, 13, &[13, 14, 15], 12), 15);
+    assert_eq!(append(&mut b, 9, &[9, 10], 5), 15);
+    assert_eq!(seal(&mut b), Some((vec![13, 14, 15], 15)));
+    assert_eq!(stored(&b), [13, 14, 15]);
+
+    // The log's own segment says it as well as the holder.
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2], 0), 2);
+    assert_eq!(append(&mut b, 5, &[5], 0), 2);
+    b.core.backup_note_segment(1, 4, &[], &b.meta);
+    assert_eq!(append(&mut b, 3, &[3], 0), 5);
+    assert_eq!(stored(&b), [5]);
+}
+
+/// A waiting hole over several rows, the first of which have shipped since,
+/// is stored: what it brings begins below the gap's end.
+#[test]
+fn a_waiting_span_that_shipped_in_part_is_stored() {
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2], 0), 2);
+    let span = constellation_meta::BackupTx {
+        first: 4,
+        records: Vec::new(),
+        ..row(7)
+    };
+    b.core.store_append(1, vec![span], &b.meta);
+    assert_eq!(b.core.bk.acked, 2);
+    assert_eq!(append(&mut b, 8, &[8], 5), 8);
+    assert_eq!(stored(&b), [4, 8]);
+}
+
+/// The same after a restart, when this node does not know yet what shipped:
+/// nothing is stored below a tail that is not shown to follow it.
+#[test]
+fn a_late_append_after_a_restart_leaves_no_gap_in_the_store() {
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3, 4, 5, 6, 7, 8], 0), 8);
+    assert_eq!(append(&mut b, 13, &[13, 14, 15], 12), 15);
+    crate::replica::Replica::apply_segment(&b.meta, 1, 1, 8, &[], &[], &[]).unwrap();
+    restart(&mut b);
+    assert_eq!(append(&mut b, 9, &[9, 10], 5), 8);
+    assert_eq!(stored(&b), [13, 14, 15]);
+    assert_eq!(seal(&mut b), None, "not shown yet to continue the log");
+
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3, 4, 5, 6, 7, 8], 0), 8);
+    assert_eq!(append(&mut b, 13, &[13, 14, 15], 12), 15);
+    crate::replica::Replica::apply_segment(&b.meta, 1, 1, 8, &[], &[], &[]).unwrap();
+    restart(&mut b);
+    assert_eq!(append(&mut b, 9, &[9, 10], 5), 8);
+    assert_eq!(append(&mut b, 16, &[16], 12), 16);
+    assert_eq!(seal(&mut b), Some((vec![13, 14, 15, 16], 16)));
+}
+
+/// A claim that would carry the tail of this node's role ends while the store
+/// cannot say how far it reaches: its marker would drop the rows past that.
+#[test]
+fn a_claim_ends_while_the_tail_it_carries_cannot_be_read() {
+    use constellation_meta::fail_reads_on_this_thread_for_tests;
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2, 3, 4], 0), 4);
+    assert_eq!(append(&mut b, 5, &[], 2), 4);
+    restart(&mut b);
+    crate::replica::Replica::apply_segment(&b.meta, 1, 1, 2, &[], &[], &[]).unwrap();
+    let prev = lease_of(1, 1, 0);
+    fail_reads_on_this_thread_for_tests("applied position", 0, 1);
+    assert!(!b.core.prepare_tail_for_claim(&prev, &b.meta));
+    assert!(b.core.prepare_tail_for_claim(&prev, &b.meta));
+    assert_eq!(b.core.gate_hold(1, &b.meta), 4);
+}
+
+/// A role that ended over a tail with a gap does not come back with the rows
+/// kept above it, and these do not stand in the way of a later claim's tail.
+#[test]
+fn a_role_that_ended_over_a_gap_stays_ended() {
+    let mut b = Harness::new(2);
+    assert_eq!(append(&mut b, 1, &[1, 2], 0), 2);
+    assert_eq!(append(&mut b, 3, &[], 2), 2);
+    b.meta.backup_append(1, &[row(4), row(5)]).unwrap();
+    restart(&mut b);
+    tail_to_head(&mut b, &[2]);
+    assert_eq!(b.core.stats.backup_tail_gaps, 1);
+    b.core.drop_ended_tail(&b.meta);
+    assert_eq!(stored(&b), [4, 5], "kept");
+    restart(&mut b);
+    assert!(b.core.bk.role.is_none(), "the role ended");
+    crate::replica::Replica::apply_segment(&b.meta, 2, 1, 9, &[], &[], &[]).unwrap();
+    assert!(b
+        .core
+        .adopt_tail("fetched", 1, &[row(10), row(11)], &b.meta));
+    assert_eq!(stored(&b), [10, 11]);
+}
+
 /// What waits is bounded by what a holder has in flight; the highest rows go
 /// first, and are sent again.
 #[test]

@@ -1032,6 +1032,8 @@ pub trait Replica {
     /// `rows`: trim what it confirms (and every older epoch).
     fn backup_trim(&self, epoch: Epoch, through: u64, rows: &[u64]);
     fn backup_clear(&self);
+    /// The role ends and its stored rows stay.
+    fn backup_role_clear(&self);
     /// The role this node holds; `Err`: the store could not be read (not
     /// "no role": a claim built on that would re-ship no tail, ADR-43).
     fn backup_role(&self) -> Result<Option<BackupRole>, MetaError>;
@@ -2694,6 +2696,10 @@ impl Replica for Meta {
 
     fn backup_clear(&self) {
         let _ = Meta::backup_clear(self);
+    }
+
+    fn backup_role_clear(&self) {
+        let _ = Meta::backup_role_clear(self);
     }
 
     fn backup_role(&self) -> Result<Option<BackupRole>, MetaError> {

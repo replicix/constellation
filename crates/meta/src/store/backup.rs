@@ -717,6 +717,15 @@ impl Meta {
         Ok(())
     }
 
+    /// Forget the role and keep the stored rows: a tail with a gap, whose
+    /// rows above it nothing else may have.
+    pub fn backup_role_clear(&self) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        tx.remove(&self.local, KV_BACKUP_ROLE.as_bytes().to_vec());
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn backup_role(&self) -> Result<Option<BackupRole>, MetaError> {
         #[cfg(any(test, feature = "test-util"))]
         read_fault::check()?;

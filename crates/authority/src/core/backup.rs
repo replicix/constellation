@@ -946,6 +946,14 @@ pub(crate) struct BackupState {
     pub acked: u64,
     /// See [`HoldProof`].
     pub(crate) hold: HoldProof,
+    /// The journal seq the log carries the role's epoch through, as far as
+    /// this node knows (what it applied, and what the holder said it
+    /// shipped). Rows up to here are trimmed, and never stored again: a late
+    /// append of them would put a gap below the tail.
+    pub(crate) logged: u64,
+    /// The first row of a tail that is not [`HoldProof::Joined`] (`None`: not
+    /// read). No row below it is stored unless that closes the gap.
+    pub(crate) unjoined: Option<u64>,
     /// Where the stored tail ends, as far as this process wrote it (0: not
     /// known): an append that starts past it is stored only if the store
     /// finds the tail contiguous with it.
@@ -6639,25 +6647,37 @@ impl Core {
         if through > 0 {
             replica.backup_trim(epoch, through, &[]);
         }
-        self.bk.acked = self.bk.acked.max(through);
-        self.prove_hold(epoch, through, false, replica);
+        self.note_logged(through);
+        self.prove_hold(epoch, false, replica);
         self.store_append(epoch, txs, replica);
         // (What it stored may close the gap below rows an earlier process
         // stored, and those the gap below what waits.)
         if self.bk.hold != HoldProof::Joined {
-            self.prove_hold(epoch, through, false, replica);
+            self.prove_hold(epoch, false, replica);
             self.store_append(epoch, Vec::new(), replica);
         }
         reply(self.bk.acked, false, fresh, out);
         self.arm_backup_watch(now, out);
     }
 
+    /// The log carries the role's epoch through `through`: acknowledged.
+    fn note_logged(&mut self, through: u64) {
+        self.bk.logged = self.bk.logged.max(through);
+        self.bk.acked = self.bk.acked.max(through);
+    }
+
     /// Stores what of `txs`, and of the transactions waiting for a gap to
     /// close, continues `acked`, and raises `acked` over it; the rest waits.
+    /// So does what ends below a tail not shown yet to continue the log: the
+    /// rows between may have shipped, and it would leave a gap there.
     pub(crate) fn store_append(&mut self, epoch: Epoch, txs: Vec<BackupTx>, replica: &dyn Replica) {
         let mut reach = self.bk.acked;
         let mut store: Vec<BackupTx> = Vec::new();
         for t in txs {
+            if t.last <= self.bk.logged {
+                // An append overtaken by the one that said these shipped.
+                continue;
+            }
             if t.first <= reach.saturating_add(1) {
                 reach = reach.max(t.last);
                 store.push(t);
@@ -6666,9 +6686,23 @@ impl Core {
                 self.bk.held.insert(t.first, t);
             }
         }
-        while let Some(t) = self.bk.held.remove(&reach.saturating_add(1)) {
-            reach = reach.max(t.last);
-            store.push(t);
+        while let Some(next) = self.bk.held.first_entry() {
+            if *next.key() > reach.saturating_add(1) {
+                break;
+            }
+            let t = next.remove();
+            if t.last > reach {
+                reach = t.last;
+                store.push(t);
+            }
+        }
+        let joins = self.bk.hold == HoldProof::Joined
+            || self
+                .bk
+                .unjoined
+                .is_some_and(|first| first <= reach.saturating_add(1));
+        if !joins {
+            self.bk.held.extend(store.drain(..).map(|t| (t.first, t)));
         }
         if let Some(first) = store.iter().map(|t| t.first).min() {
             let stored = if first <= self.bk.stored.saturating_add(1) {
@@ -6685,11 +6719,12 @@ impl Core {
             if stored {
                 self.stats.backup_persisted += store.len() as u64;
                 self.bk.acked = reach;
-                self.bk.stored = self.bk.stored.max(reach);
+                let end = store.iter().map(|t| t.last).max().unwrap_or(0);
+                self.bk.stored = self.bk.stored.max(end);
             }
         }
         let floor = self.bk.acked;
-        self.bk.held.retain(|first, _| *first > floor);
+        self.bk.held.retain(|_, t| t.last > floor);
         // No more than the holder has in flight; the highest go first (the
         // lowest are the next to be stored).
         let most = self
@@ -6706,10 +6741,12 @@ impl Core {
     /// with the role.
     fn load_hold(&mut self, epoch: Epoch, replica: &dyn Replica) {
         self.bk.acked = 0;
+        self.bk.logged = 0;
         self.bk.stored = 0;
         self.bk.held.clear();
         self.bk.hold = HoldProof::Unproven;
-        self.prove_hold(epoch, 0, false, replica);
+        self.bk.unjoined = None;
+        self.prove_hold(epoch, false, replica);
     }
 
     /// The hold of an `epoch` whose tail a claim adopted: its source answered
@@ -6717,6 +6754,7 @@ impl Core {
     /// from 0, which only acknowledges less.)
     pub(crate) fn adopt_hold(&mut self, epoch: Epoch, replica: &dyn Replica) {
         self.bk.acked = replica.backup_acked(epoch).unwrap_or(0);
+        self.bk.logged = 0;
         self.bk.stored = self.bk.acked;
         self.bk.held.clear();
         self.bk.hold = HoldProof::Joined;
@@ -6724,17 +6762,17 @@ impl Core {
 
     /// Whether the stored tail of the role's `epoch` continues the log, while
     /// that is not known: its oldest row follows what this replica applied,
-    /// what the holder says it shipped (`through`), or what is acknowledged.
+    /// what the holder says it shipped, or what is acknowledged.
     /// Then `acked` counts the stored rows; else only what the log carries.
     /// `at_head`: the log was read to its head since this process started.
     /// Every row trimmed by an earlier process had shipped by then, so a tail
     /// that does not continue it has a gap. (No append shows that: one sent
-    /// earlier may arrive later, with a lower `through`.)
+    /// earlier may arrive later, with a lower shipped-through.)
     ///
     /// A log past the epoch no longer says where the epoch ended (a restart
     /// or a bootstrap loses it): the tail counts as this node stored it.
     /// Read as a gap, acknowledged rows would be dropped.
-    fn prove_hold(&mut self, epoch: Epoch, through: u64, at_head: bool, replica: &dyn Replica) {
+    fn prove_hold(&mut self, epoch: Epoch, at_head: bool, replica: &dyn Replica) {
         if self.bk.hold == HoldProof::Joined {
             return;
         }
@@ -6747,7 +6785,8 @@ impl Core {
         ) else {
             return;
         };
-        let reach = logged.max(through).max(self.bk.acked);
+        self.note_logged(logged);
+        let reach = self.bk.acked;
         let past = self.bk.hold == HoldProof::Unproven && replica.applied_epoch() > epoch;
         let first = tail.first().map(|t| t.first);
         if past || first.is_none_or(|first| first <= reach.saturating_add(1)) {
@@ -6756,7 +6795,7 @@ impl Core {
             self.bk.stored = hold;
             return;
         }
-        self.bk.acked = reach;
+        self.bk.unjoined = first;
         if at_head && self.bk.hold != HoldProof::Gap {
             self.bk.hold = HoldProof::Gap;
             self.stats.backup_tail_gaps += 1;
@@ -6776,7 +6815,7 @@ impl Core {
     /// The log was read to its head.
     pub(crate) fn hold_at_head(&mut self, replica: &dyn Replica) {
         if let Some(role) = self.bk.role {
-            self.prove_hold(role.epoch, 0, true, replica);
+            self.prove_hold(role.epoch, true, replica);
         }
     }
 
@@ -6790,7 +6829,7 @@ impl Core {
         epoch: Epoch,
         replica: &dyn Replica,
     ) -> Option<(Vec<BackupTx>, u64)> {
-        self.prove_hold(epoch, 0, false, replica);
+        self.prove_hold(epoch, false, replica);
         let held = match self.bk.hold {
             HoldProof::Joined => replica.backup_acked(epoch)?,
             HoldProof::Unproven => {
@@ -6821,10 +6860,18 @@ impl Core {
         Some((tail, held))
     }
 
-    /// The hold a takeover's gate re-ships through (its log is at the head).
+    /// Whether a claim may carry the tail of this node's role: it is known how
+    /// far it reaches (the claim's log is at the head).
+    pub(crate) fn hold_known_for_claim(&mut self, replica: &dyn Replica) -> bool {
+        self.hold_at_head(replica);
+        self.bk.role.is_none() || self.bk.hold != HoldProof::Unproven
+    }
+
+    /// The hold a takeover's gate re-ships through (its log is at the head;
+    /// the claim began only once the hold was known).
     pub(crate) fn gate_hold(&mut self, epoch: Epoch, replica: &dyn Replica) -> u64 {
         if self.bk.role.is_some_and(|r| r.epoch == epoch) {
-            self.prove_hold(epoch, 0, true, replica);
+            self.prove_hold(epoch, true, replica);
             if self.bk.hold != HoldProof::Joined {
                 return self.bk.acked;
             }
@@ -6841,7 +6888,9 @@ impl Core {
         self.bk.role = None;
         self.bk.acked = 0;
         self.bk.held.clear();
-        if self.bk.hold != HoldProof::Gap {
+        if self.bk.hold == HoldProof::Gap {
+            replica.backup_role_clear();
+        } else {
             replica.backup_clear();
         }
     }
@@ -8224,6 +8273,7 @@ impl Core {
                 }
             } else {
                 replica.backup_trim(epoch, through, rows);
+                self.note_logged(through);
             }
         }
         // The next streamed transaction must follow the log — or what the
