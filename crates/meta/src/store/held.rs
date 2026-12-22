@@ -158,8 +158,8 @@ use crate::record::LogRecord;
 use crate::store::store_fault::FaultRow;
 use crate::store::{
     adjust_usage_tx, counter_add_get_tx, counter_add_tx, counter_get, counter_set_tx, journal,
-    local, spec, Meta, UsageTracker, KV_ACKED_LOST_TOTAL, KV_DROP_HELD_UNSHIPPED,
-    KV_LOCAL_SPEC_COUNT, KV_POISONED_COUNT, KV_UNCAPTURED_TX_COUNT,
+    local, spec, Meta, UsageTracker, KV_ACKED_LOST_TOTAL, KV_LOCAL_SPEC_COUNT, KV_POISONED_COUNT,
+    KV_UNCAPTURED_TX_COUNT,
 };
 use constellation_fs_core::{ChunkInfo, Ino, Manifest};
 use fjall::Readable;
@@ -521,10 +521,10 @@ struct Named {
 
 impl Named {
     /// `None` when no drop is decided and nothing is retired: the common
-    /// case pays two atomic/counter reads.
+    /// case pays one atomic read and one seek.
     fn read(r: &impl Readable, meta: &Meta) -> Result<Option<Named>, MetaError> {
         let any_retired = meta.any_retired.load(Ordering::Relaxed);
-        let unshipped = counter_get(r, &meta.local, KV_DROP_HELD_UNSHIPPED)? > 0;
+        let unshipped = r.prefix(&meta.local, DROP_UNSHIPPED).next().is_some();
         if !any_retired && !unshipped {
             return Ok(None);
         }
@@ -2365,7 +2365,7 @@ impl Meta {
                 queued: plan.queued.iter().map(|(_, rid)| *rid).collect(),
             },
         )?;
-        counter_add_tx(&mut tx, &self.local, KV_DROP_HELD_UNSHIPPED, 1)?;
+        tx.insert(&self.local, drop_unshipped_key(jseq), Vec::new());
         self.finish_local(&mut tx, local)?;
         plan.jseq = jseq;
         plan.epoch = super::local::get_journal_tx_head(&tx, self, jseq)?.map_or(0, |h| h.epoch);
@@ -2556,7 +2556,7 @@ impl Meta {
                     self.member_cover_own_rows_tx(&mut tx, plan.epoch, &[plan.jseq])?;
                     plan.shipped = true;
                     self.put_drop_plan_tx(&mut tx, *ino, &plan)?;
-                    counter_add_tx(&mut tx, &self.local, KV_DROP_HELD_UNSHIPPED, -1)?;
+                    tx.remove(&self.local, drop_unshipped_key(plan.jseq));
                 }
             }
             self.retire_and_hole_tx(&mut tx, &idents)?;
@@ -2567,6 +2567,51 @@ impl Meta {
             self.note_drop_fills(&all_fills);
         }
         Ok(found)
+    }
+
+    /// ADR-59 part B (D2): the rows `seqs` are in the log (before they go): a
+    /// `DropHeld` among them retires what it names, as it does on every
+    /// replica that applies the segment, whoever decided the drop: this node
+    /// applies no segment of its own. A ship while no such row is in the
+    /// journal (nearly every one) pays one seek.
+    pub(crate) fn note_shipped_drops_tx(
+        &self,
+        tx: &mut fjall::SingleWriterWriteTx,
+        seqs: &[u64],
+    ) -> Result<(), MetaError> {
+        let mut marked = Vec::new();
+        for guard in tx.prefix(&self.local, journal::DROP_ROW) {
+            let k = guard.key()?;
+            let seq = <[u8; 8]>::try_from(&k[journal::DROP_ROW.len()..])
+                .map_err(|_| MetaError::Invalid("drop row key".into()))?;
+            marked.push(u64::from_be_bytes(seq));
+        }
+        for seq in marked.into_iter().filter(|seq| seqs.contains(seq)) {
+            tx.remove(&self.local, journal::drop_row_key(seq));
+            tx.remove(&self.local, drop_unshipped_key(seq));
+            let Some(v) = tx.get(&self.journal_ks, journal::seq_key(seq))? else {
+                continue;
+            };
+            let LogRecord::DropHeld {
+                ino,
+                rolled_back,
+                fills,
+                ..
+            } = LogRecord::from_postcard(&v)?
+            else {
+                return Err(MetaError::Invalid(format!(
+                    "journal row {seq} is marked as a drop and is none"
+                )));
+            };
+            self.note_drop_shipped_tx(tx, ino, seq)?;
+            let retired = rolled_back.iter().map(|(ident, _)| *ident).collect();
+            self.retire_and_hole_tx(tx, &retired)?;
+            // (The stream positions the record fills are in the log from here
+            // on. The session already holds them: the rows were executed or
+            // appended here.)
+            self.note_drop_fills_tx(tx, &fills)?;
+        }
+        Ok(())
     }
 
     /// ADR-59 part B (drop contiguity): a `DropHeld` whose `fills` the log
@@ -2746,10 +2791,8 @@ impl Meta {
     /// dropper lost the lease before the record shipped): the plan goes.
     pub fn drop_held_cancel(&self, ino: Ino) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if tx.get(&self.local, drop_plan_key(ino))?.is_some() {
-            tx.remove(&self.local, drop_plan_key(ino));
-            // The record never ships from here.
-            counter_add_tx(&mut tx, &self.local, KV_DROP_HELD_UNSHIPPED, -1)?;
+        // (The record never ships from here.)
+        if cancel_stream_drop_tx(&mut tx, self, ino)? {
             tx.commit()?;
             // FX-3: the cancelled drop no longer releases its rows (a deposed
             // dropper may never plan again): the word is taken back at once,
@@ -2794,14 +2837,12 @@ impl Meta {
             )));
         };
         let plan: DropPlan = postcard::from_bytes(&raw)?;
-        // A plan applied from the log had its record's ship counted (the ack of
-        // its row, or the reader meeting its segment, took it off the count of
-        // unshipped records): with no other plan waiting, the count is nil.
+        // A plan applied from the log had its record's ship noted (at the ack
+        // of its row, or by the reader that met its segment once the row was
+        // stranded).
         debug_assert!(
-            !plan.shipped
-                || tx.prefix(&self.local, DROP_PLAN_PREFIX).count() > 1
-                || counter_get(&tx, &self.local, KV_DROP_HELD_UNSHIPPED)? == 0,
-            "the drop of inode {ino} is applied from the log with its record still counted unshipped"
+            !plan.shipped || !tx.contains_key(&self.local, drop_unshipped_key(plan.jseq))?,
+            "the drop of inode {ino} is applied from the log with its record still marked unshipped"
         );
         let missing: BTreeSet<ChunkHash> = plan.missing.iter().copied().collect();
         let poisoned = read_poisoned(&tx, self)?;
@@ -3350,7 +3391,7 @@ impl Meta {
                 queued: Vec::new(),
             },
         )?;
-        counter_add_tx(&mut tx, &self.local, KV_DROP_HELD_UNSHIPPED, 1)?;
+        tx.insert(&self.local, drop_unshipped_key(jseq), Vec::new());
         self.finish_local(&mut tx, local)?;
         plan.idents.extend(idents.iter().map(|(ident, _)| *ident));
         for rid in named_rids(&idents, &walked) {
@@ -3534,6 +3575,16 @@ struct DropPlan {
 
 const DROP_PLAN_PREFIX: &[u8] = b"drop_plan:";
 
+/// `local` key prefix, then the journal seq (big endian) of the `DropHeld`
+/// record of a drop decided here: whether the log has it is not known yet.
+/// Unlike [`journal::DROP_ROW`] it outlives a strand of the row, whose segment
+/// may be in the log all the same ([`Meta::own_drop_segment`]).
+const DROP_UNSHIPPED: &[u8] = b"drop_unshipped:";
+
+fn drop_unshipped_key(jseq: u64) -> Vec<u8> {
+    [DROP_UNSHIPPED, &journal::seq_key(jseq)].concat()
+}
+
 /// Tests only (`test-util`): fail this thread's next `n` applies of a decided
 /// drop ([`Meta::drop_held_apply`]) with an I/O error.
 #[cfg(any(test, feature = "test-util"))]
@@ -3644,9 +3695,7 @@ pub(crate) fn cancel_stream_drop_tx(
     };
     let plan: DropPlan = postcard::from_bytes(&raw)?;
     tx.remove(&meta.local, drop_plan_key(ino));
-    if !plan.shipped {
-        counter_add_tx(tx, &meta.local, KV_DROP_HELD_UNSHIPPED, -1)?;
-    }
+    tx.remove(&meta.local, drop_unshipped_key(plan.jseq));
     Ok(true)
 }
 
@@ -4454,6 +4503,244 @@ mod tests {
         assert!(meta.completed_position(rid(1)).unwrap().is_some());
         let queued = meta.pending_replays().unwrap();
         assert!(queued.is_empty(), "nothing is queued here: {queued:?}");
+    }
+
+    /// A stream holder's `DropHeld`, as the root gets it to append.
+    const HOLDER_GEN: u64 = (1 << 32) | 3;
+    fn holders_drop() -> LogRecord {
+        let epoch = super::super::backup::deleg_epoch(HOLDER_GEN);
+        LogRecord::DropHeld {
+            ino: 99,
+            chunks: Vec::new(),
+            rolled_back: vec![((epoch, 1), None), ((epoch, 2), None)],
+            fills: vec![(HOLDER_GEN, 2)],
+            queued: Vec::new(),
+        }
+    }
+
+    /// The root appends the holder's record; the journal seq of the row.
+    fn append_holders_drop(meta: &Meta) -> u64 {
+        let at = meta.journal_next_seq().unwrap();
+        let deps = crate::session::Position::ZERO;
+        assert!(meta
+            .apply_delegate_tx(&[holders_drop()], None, HOLDER_GEN, 1, deps)
+            .unwrap());
+        at
+    }
+
+    fn holders_rows_retired(meta: &Meta) -> [bool; 2] {
+        let epoch = super::super::backup::deleg_epoch(HOLDER_GEN);
+        [1, 2].map(|idx| meta.row_retired(epoch, idx).unwrap())
+    }
+
+    /// A stream holder's `DropHeld` that the root appended: what it names is
+    /// retired at the root once the row ships, as at a replica that applies
+    /// the segment (the root applies no segment of its own).
+    #[test]
+    fn a_shipped_drop_of_a_stream_holder_retires_at_the_root() {
+        use crate::MetaStore;
+        for by_position in [false, true] {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_holder_epoch(1);
+            let at = append_holders_drop(&meta);
+            assert_eq!(holders_rows_retired(&meta), [false; 2], "not in the log");
+            let replica = Meta::open_in_memory().unwrap();
+            replica.set_node_prefix(2).unwrap();
+            replica
+                .apply_segment_rows(
+                    1,
+                    1,
+                    at,
+                    &[at],
+                    &[(HOLDER_GEN, 1)],
+                    &[holders_drop()],
+                    &Default::default(),
+                )
+                .unwrap();
+            assert_eq!(holders_rows_retired(&replica), [true; 2]);
+            if by_position {
+                meta.ack_journal(at).unwrap();
+            } else {
+                meta.ack_journal_rows_at(&[at], 1).unwrap();
+            }
+            assert_eq!(holders_rows_retired(&meta), [true; 2], "at the root");
+        }
+    }
+
+    /// A root that decided a drop of a file itself and appended one of a
+    /// stream's holder: the store, the file, the journal seqs of the two.
+    fn a_root_with_two_drops() -> (Meta, Ino, u64, u64) {
+        use crate::MetaStore;
+        use constellation_fs_core::types::ROOT_INO;
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        let file = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+        let hash = ChunkHash::of(b"lost");
+        let manifest = Manifest {
+            layout: replicix_chunkfmt::ChunkLayout::new(4096),
+            file_len: 7,
+            chunks: ChunkInfo::Inline(BTreeMap::from([(0u64, hash)])),
+        }
+        .encode();
+        meta.set_manifest_dirty(file, None, &manifest, 7, None, None, &[hash])
+            .unwrap();
+        meta.note_unrecoverable_chunks(&[(hash, file)], false)
+            .unwrap();
+        let none = |_: crate::rid::Rid| false;
+        let no_ops = |_: &ChunkHash| Vec::new();
+        let sessions = LiveSessions::default();
+        let own = meta
+            .drop_held_knowing(file, 0, false, &none, &no_ops, &sessions, true)
+            .unwrap()
+            .pending
+            .expect("a record");
+        let holders = append_holders_drop(&meta);
+        (meta, file, own, holders)
+    }
+
+    /// A member's copy that missed the drop of the root's own row reaches the
+    /// next root, which knows of the log what this one's store said between
+    /// the ship of the record and its apply: the row is not taken back.
+    #[test]
+    fn a_row_the_root_dropped_is_not_taken_back_from_a_stale_copy() {
+        use constellation_fs_core::types::ROOT_INO;
+        let (meta, file, own, holders) = a_root_with_two_drops();
+        meta.ack_journal_rows_at(&[1], 1).unwrap();
+        meta.ack_journal_rows_at(&[holders], 2).unwrap();
+        meta.ack_journal_rows_at(&[own], 3).unwrap();
+        let (epoch, first) = meta.drop_plan(file).unwrap().expect("a plan").idents[0];
+        let row = local::get_journal_tx(&meta.db.read_tx(), &meta, first)
+            .unwrap()
+            .expect("not applied yet");
+        let rows = local::journal_records(&meta.db.read_tx(), &meta, first, row.last).unwrap();
+        let stale = crate::BackupTx {
+            first,
+            last: row.last,
+            records: rows.into_iter().map(|(_, record)| record).collect(),
+            origin: (0, 0),
+        };
+
+        // The next root starts from a commit of this store.
+        let facts = meta
+            .read_for_publish(|snap, changed| meta.log_facts_at(snap, changed, true))
+            .and_then(|facts: Option<_>| facts.ok_or(MetaError::Invalid("it waits".into())))
+            .unwrap();
+        let outcomes = facts.outcomes.into_iter();
+        let entries = outcomes.filter_map(|(k, v)| Some((k, v?)));
+        let entries = entries.chain(facts.small).collect();
+        let next = Meta::open_in_memory().unwrap();
+        crate::MetaStore::create(&next, ROOT_INO, "f", 0o644, 0, 0).unwrap();
+        next.ack_journal_rows_at(&[1], 1).unwrap();
+        assert!(crate::MetaStore::lookup(&next, ROOT_INO, "f")
+            .unwrap()
+            .is_some_and(|f| f.ino == file));
+        next.begin_bootstrap().unwrap();
+        let facts = crate::store::facts::LoadedFacts::parse(3, entries).unwrap();
+        next.load_log_facts(3, Some(facts)).unwrap();
+        next.set_applied_seq(3).unwrap();
+        next.finish_bootstrap().unwrap();
+        next.backup_append(epoch, &[stale]).unwrap();
+        let report = next
+            .reship_at_takeover(
+                None,
+                Some(crate::TailArgs {
+                    epoch,
+                    through: row.last,
+                    config_version: 1,
+                    class: None,
+                }),
+            )
+            .unwrap();
+        assert_eq!(report.tail_applied, 0, "{report:?}");
+    }
+
+    /// The ship of a stream holder's `DropHeld` says nothing of a drop the
+    /// root decided itself, whichever of the two ships first: the root's own
+    /// is noted when its own record ships, and the rows it names are held
+    /// until then.
+    #[test]
+    fn a_holders_drop_that_ships_leaves_the_roots_own_drop_as_it_was() {
+        for own_first in [false, true] {
+            let (meta, file, own, holders) = a_root_with_two_drops();
+            // Whether the root's own drop is noted as shipped, and whether
+            // what it names is retired; its rows are held by it either way.
+            let own_state = || {
+                let plan = meta.drop_plan(file).unwrap().expect("a plan");
+                assert!(!plan.idents.is_empty());
+                let r = meta.db.read_tx();
+                let named = Named::read(&r, &meta).unwrap().expect("a drop is decided");
+                for ident in &plan.idents {
+                    assert!(named.holds(&r, &meta, *ident).unwrap().is_some());
+                }
+                let retired = |i: &(u64, u64)| meta.row_retired(i.0, i.1).unwrap();
+                let retired: Vec<bool> = plan.idents.iter().map(retired).collect();
+                assert!(retired.iter().all(|r| *r == plan.shipped), "{retired:?}");
+                plan.shipped
+            };
+            assert!(!own_state());
+            if own_first {
+                meta.ack_journal_rows_at(&[own], 1).unwrap();
+                assert!(own_state());
+                assert_eq!(holders_rows_retired(&meta), [false; 2]);
+                meta.ack_journal_rows_at(&[holders], 2).unwrap();
+            } else {
+                meta.ack_journal_rows_at(&[holders], 1).unwrap();
+                assert!(!own_state(), "the root's own record has not shipped");
+                meta.ack_journal_rows_at(&[own], 2).unwrap();
+            }
+            assert!(own_state());
+            assert_eq!(holders_rows_retired(&meta), [true; 2]);
+        }
+    }
+
+    /// The marks of the `DropHeld` rows are the journal's rows: after a
+    /// restart, a rebuild of the namespace (which strands them) and an ack alike. A mark
+    /// too many costs a look and nothing else.
+    #[test]
+    fn the_marks_of_drop_rows_are_the_journals_drop_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let marks = |meta: &Meta| -> Vec<u64> {
+            let r = meta.db.read_tx();
+            let marks: Vec<u64> = r
+                .prefix(&meta.local, journal::DROP_ROW)
+                .map(|g| {
+                    let k = g.key().unwrap();
+                    u64::from_be_bytes(k[journal::DROP_ROW.len()..].try_into().unwrap())
+                })
+                .collect();
+            let rows: Vec<u64> = r
+                .iter(&meta.journal_ks)
+                .filter_map(|g| {
+                    let (k, v) = g.into_inner().unwrap();
+                    let is_drop =
+                        matches!(LogRecord::from_postcard(&v), Ok(LogRecord::DropHeld { .. }));
+                    is_drop.then(|| u64::from_be_bytes(k[..].try_into().unwrap()))
+                })
+                .collect();
+            assert_eq!(marks, rows);
+            marks
+        };
+        let meta = Meta::open(dir.path()).unwrap();
+        meta.set_holder_epoch(1);
+        let first = append_holders_drop(&meta);
+        assert_eq!(marks(&meta), [first]);
+        drop(meta);
+        let meta = Meta::open(dir.path()).unwrap();
+        meta.set_holder_epoch(1);
+        assert_eq!(marks(&meta), [first], "after a restart");
+        let side = Meta::open_in_memory().unwrap();
+        meta.replace_ns_from_rebuilt(&side, &Default::default())
+            .unwrap();
+        assert!(marks(&meta).is_empty(), "the rebuild strands the row");
+        let first = append_holders_drop(&meta);
+
+        // A mark of a row that is not there.
+        let mut tx = meta.db.write_tx();
+        tx.insert(&meta.local, journal::drop_row_key(first + 9), Vec::new());
+        tx.commit().unwrap();
+        meta.ack_journal_rows_at(&[first, first + 9], 1).unwrap();
+        assert_eq!(holders_rows_retired(&meta), [true; 2]);
+        assert!(marks(&meta).is_empty(), "after the ack");
     }
 
     /// ADR-59 part B, D1 widened (`far-placement+lost-chunk` 326): a node

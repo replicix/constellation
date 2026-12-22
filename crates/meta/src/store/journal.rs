@@ -860,6 +860,17 @@ pub(crate) fn tail_unnoted_key(seq: u64) -> String {
     format!("{TAIL_UNNOTED}{seq:020}")
 }
 
+/// `local`: this, then a journal seq (big endian): a `DropHeld` row of this
+/// node's journal, whoever decided the drop (a root appends those of a
+/// stream's holder). Written and removed in the transactions that write and
+/// remove the row, so a restart or a rebuild finds the two in step. What the
+/// record names is retired once the row ships ([`Meta::note_shipped_drops_tx`]).
+pub(crate) const DROP_ROW: &[u8] = b"drop_row:";
+
+pub(crate) fn drop_row_key(seq: u64) -> Vec<u8> {
+    [DROP_ROW, &seq_key(seq)].concat()
+}
+
 /// Append `record` under a fresh seq, in the caller's write transaction.
 ///
 /// Plan 30 §M2: if `execute` (`mutate.rs`) has a rid pending completion
@@ -895,6 +906,9 @@ pub(crate) fn append_tx(
     }
     if matches!(record, LogRecord::InboxAck { .. }) {
         note_ack_journaled_tx(tx, local)?;
+    }
+    if matches!(record, LogRecord::DropHeld { .. }) {
+        tx.insert(local, drop_row_key(seq), Vec::new());
     }
     if let LogRecord::Unvouched { rid } = record {
         crate::store::trims::note_unvouched_journaled_tx(tx, local, *rid, seq)?;
@@ -1135,23 +1149,20 @@ pub(crate) fn ack_upto(
         .range(&meta.journal_ks, seq_key(from)..=seq_key(upto_seq))
         .map(|g| g.into_inner().map(|(k, _)| k.to_vec()))
         .collect::<Result<_, _>>()?;
-    if crate::store::counter_get(&*tx, &meta.local, crate::store::KV_DELEGATE_ENDS_UNACKED)? > 0
-        || crate::store::counter_get(&*tx, &meta.local, crate::store::KV_INBOX_ACKS_UNSHIPPED)? > 0
-        || crate::store::counter_get(&*tx, &meta.local, crate::store::KV_UNVOUCHED_UNSHIPPED)? > 0
-    {
-        let seqs = keys
-            .iter()
-            .map(|k| {
-                k.as_slice()
-                    .try_into()
-                    .map(u64::from_be_bytes)
-                    .map_err(|_| MetaError::Invalid("journal key".into()))
-            })
-            .collect::<Result<Vec<u64>, _>>()?;
-        meta.clear_marks_of_shipped_ends_tx(tx, &seqs)?;
-        meta.note_shipped_inbox_acks_tx(tx, &seqs)?;
-        meta.note_shipped_unvouched_tx(tx, &seqs)?;
-    }
+    let seqs = keys
+        .iter()
+        .map(|k| {
+            k.as_slice()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| MetaError::Invalid("journal key".into()))
+        })
+        .collect::<Result<Vec<u64>, _>>()?;
+    // (Each reads the rows only while one of its kind is in the journal.)
+    meta.clear_marks_of_shipped_ends_tx(tx, &seqs)?;
+    meta.note_shipped_inbox_acks_tx(tx, &seqs)?;
+    meta.note_shipped_unvouched_tx(tx, &seqs)?;
+    meta.note_shipped_drops_tx(tx, &seqs)?;
     for k in keys {
         tx.remove(&meta.journal_ks, k);
     }
@@ -1289,8 +1300,8 @@ pub(crate) fn conflict_count(
 
 /// WP6.2b: `records` leave the journal without an ack (a strand): the
 /// `DelegateNodeEnded` among them leave the count of ends not yet acked, the
-/// `InboxAck` that of positions not yet shipped, and an `Unvouched` or a tail
-/// they would have noted is not the log's word. (A row leaves the journal here
+/// `InboxAck` that of positions not yet shipped, and an
+/// `Unvouched`, a tail or a drop they would have noted is not the log's word. (A row leaves the journal here
 /// or by the two acks above, and nowhere else.)
 pub(crate) fn note_rows_stranded_tx<'a>(
     tx: &mut SingleWriterWriteTx,
@@ -1303,6 +1314,7 @@ pub(crate) fn note_rows_stranded_tx<'a>(
         match record {
             LogRecord::DelegateNodeEnded { .. } => ends += 1,
             LogRecord::InboxAck { .. } => acks += 1,
+            LogRecord::DropHeld { .. } => tx.remove(local, drop_row_key(seq)),
             LogRecord::Unvouched { rid } => {
                 crate::store::trims::forget_stranded_unvouched_tx(tx, meta, *rid, seq)?;
             }

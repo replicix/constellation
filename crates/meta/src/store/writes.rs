@@ -126,45 +126,7 @@ impl Meta {
         self.note_shipped_inbox_acks_tx(tx, journal_seqs)?;
         self.note_shipped_unvouched_tx(tx, journal_seqs)?;
         crate::store::member::note_shipped_tails_tx(tx, self, journal_seqs)?;
-        // ADR-59 part B (D2): a `DropHeld` this node shipped retires what it
-        // names, as it does on every replica that applies it from the log.
-        // The drop's decision counts the record as unshipped; a ship that carries no such
-        // record (every ship but one) pays this one read.
-        if crate::store::counter_get(tx, &self.local, crate::store::KV_DROP_HELD_UNSHIPPED)? > 0 {
-            let mut retired = std::collections::BTreeSet::new();
-            let mut fills: Vec<(u64, u64)> = Vec::new();
-            let mut shipped = 0i64;
-            for seq in journal_seqs {
-                if let Some(v) = tx.get(&self.journal_ks, crate::store::journal::seq_key(*seq))? {
-                    if let LogRecord::DropHeld {
-                        ino,
-                        rolled_back,
-                        fills: filled,
-                        ..
-                    } = LogRecord::from_postcard(&v)?
-                    {
-                        retired.extend(rolled_back.iter().map(|(ident, _)| *ident));
-                        fills.extend(filled);
-                        self.note_drop_shipped_tx(tx, ino, *seq)?;
-                        shipped += 1;
-                    }
-                }
-            }
-            if shipped > 0 {
-                self.retire_and_hole_tx(tx, &retired)?;
-                // (The shipper applies no segment of its own: the stream
-                // positions the record fills are in the log from here on.
-                // The session already holds them: the rows were executed
-                // here.)
-                self.note_drop_fills_tx(tx, &fills)?;
-                crate::store::counter_add_tx(
-                    tx,
-                    &self.local,
-                    crate::store::KV_DROP_HELD_UNSHIPPED,
-                    -shipped,
-                )?;
-            }
-        }
+        self.note_shipped_drops_tx(tx, journal_seqs)?;
         // Plan 43 C1-4: rows of this node's own tenure that shipped cover
         // member copies (a re-shipped transaction names the one it carries).
         // (After the holes a shipped `DropHeld` made, which this pass sweeps
