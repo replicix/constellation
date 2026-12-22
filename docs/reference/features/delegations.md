@@ -772,10 +772,14 @@ holder asked for a stream it has no state for, whose journal holds rows of it
 that the log lacks, answers with the end those rows reach and takes the stream
 up for them (`deleg_release_rows_restreamed`); it tells the root to wait for them
 only if they can go now, else the root ends the stream without them and they are
-replayed by rid. A holder that lost the stream's state (that case, and a restart)
-does not know which locks it granted under it and says so (`locks_unknown`): the
-root makes no new grant in those subtrees for one lock TTL, reclaims admitted
-(`lock_unknown_fences`). A delegate
+replayed by rid. The note says `locks_unknown` when there may be lock grants in
+the subtrees that it does not name: the holder lost the stream's state (that
+case, and a restart), or an earlier root had the release, or may have had it, and
+may have granted there itself. The root then installs the grants named and makes
+no new one in those subtrees for one lock TTL plus the margin (21 s by default),
+reclaims admitted (`lock_unknown_fences`). The nodes of a cluster are all stopped
+for the upgrade that brings this field: a holder and a root of different versions
+do not read each other's release notes, and the stream stands still. A delegate
 that applies the record ends the generation here, and the
 acknowledgements it parked for a row past the cut are aborted (`Busy`: the
 requester retries by rid at the generation's new owner); a park at or below

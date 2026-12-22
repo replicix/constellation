@@ -649,9 +649,10 @@ pub struct ReleaseNote {
     /// does not wait for the stream to reach the cut once a strict member
     /// has answered.
     pub no_stream: bool,
-    /// The releasing node lost the stream's state, and with it what it had
-    /// granted under it: `locks` is no word on the grants, and the root
-    /// makes none there for as long as one may be honoured.
+    /// There may be grants in the subtrees that `locks` does not name: the
+    /// releasing node lost the stream's state, or an earlier root had the
+    /// release and may have granted there. The root installs `locks` and
+    /// makes no new grant for as long as one may be honoured.
     pub locks_unknown: bool,
 }
 
@@ -7439,6 +7440,34 @@ impl crate::Meta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No node reads a release note of the encoding before or after the one
+    /// that has `locks_unknown`: the batch that carries it is dropped and sent
+    /// again, never taken as "no locks" (all nodes stop for the upgrade).
+    #[test]
+    fn a_release_note_of_another_encoding_is_refused_both_ways() {
+        #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+        struct Before {
+            dirs: Vec<u64>,
+            end_at: Option<u64>,
+            locks: LockHandback,
+            leaving: bool,
+            seal: bool,
+            no_stream: bool,
+        }
+        let old = postcard::to_allocvec(&Before::default()).unwrap();
+        assert!(crate::from_bytes_exact::<Before>(&old).is_ok());
+        assert!(crate::from_bytes_exact::<ReleaseNote>(&old).is_err());
+        for locks_unknown in [false, true] {
+            let new = postcard::to_allocvec(&ReleaseNote {
+                locks_unknown,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(crate::from_bytes_exact::<ReleaseNote>(&new).is_ok());
+            assert!(crate::from_bytes_exact::<Before>(&new).is_err());
+        }
+    }
 
     /// A seeded table never carries its 40-bit counter into the incarnation's
     /// bits: the grant that would is refused (the process dies; its next mount

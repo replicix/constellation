@@ -908,10 +908,23 @@ impl PendingRelease {
         self
     }
 
+    /// This release of the whole stream, which a root acknowledged and the
+    /// log lacks, with a `later` one: one note for both, as [`Self::merge`]
+    /// makes it, but nothing acknowledged is taken back. The row and the end
+    /// are the highest of the two, also when the later one journaled none.
+    pub(crate) fn merge_kept(self, later: PendingRelease, now: WaitMs) -> PendingRelease {
+        let row = self.row.max(later.row);
+        let end_at = self.note.end_at.max(later.note.end_at);
+        let mut both = self.merge(later, now);
+        both.row = row;
+        both.note.end_at = end_at;
+        both
+    }
+
     /// The stream index this release ends the stream at: its row, or the cut
     /// of one that journaled none. `None`: it releases a part only.
     fn end(&self) -> Option<u64> {
-        self.ends.then(|| self.row.or(self.note.end_at)).flatten()
+        self.ends.then(|| self.row.max(self.note.end_at)).flatten()
     }
 
     /// The note as it goes out at `now`: what is left of each handed-back
@@ -1264,6 +1277,18 @@ impl DelegateState {
     /// still lists for the stream is a grow the release did not see.
     fn released_by_row(&self) -> bool {
         self.acked_release.as_ref().is_some_and(|r| r.row.is_some())
+    }
+
+    /// Released, and the root is asked now and then whether it still holds the
+    /// release it acknowledged ([`Core::deleg_poke_root`]).
+    fn probed(&self) -> bool {
+        self.acked_release.is_some() && self.release.is_none()
+    }
+
+    /// Released whole, whether a root acknowledged it and whether it
+    /// journaled a row.
+    fn released_whole(&self) -> bool {
+        self.acked_release.is_some() || self.release.as_ref().is_some_and(|r| r.ends)
     }
 
     /// A stream that never lapses with rows only a root can acknowledge: it
@@ -1817,6 +1842,8 @@ pub(crate) struct DelegationState {
     /// `finish` is deferred to the parked continuation).
     pub pending_exec: BTreeSet<Rid>,
     pub(crate) stream_timer: Option<TimerId>,
+    /// When `stream_timer` fires: a tick replaces a later probe's.
+    pub(crate) stream_due: WaitMs,
     /// Path B: the generations of this node the table lists that are not
     /// installed yet because an ended generation's rows wait for its end
     /// (`delegation_sync`), by generation: since when, the ended
@@ -4002,16 +4029,15 @@ impl Core {
         // grown (a later `DelegateNode` of the same generation).
         if !self.dl.epoch_active {
             let mut grown_streams: Vec<(u64, Vec<(Ino, SubtreeKind)>)> = Vec::new();
-            // (Not one this node released whole and keeps for its release row:
-            // a grow the release did not see ends with the stream, as at the
-            // install gate above, WP6.2.)
+            // (Not one this node released whole, acknowledged or not: a grow
+            // the release did not see ends with the stream, as at the install
+            // gate above, WP6.2.)
             for st in table.streams().filter(|s| s.node == me) {
-                let differs = self.dl.mine.get(&st.gen).is_some_and(|d| {
-                    !d.released_by_row()
-                        && st
-                            .subtrees
-                            .iter()
-                            .any(|(dir, _)| !d.dirs.contains(dir) && !d.grown.contains_key(dir))
+                let held = self.dl.mine.get(&st.gen);
+                let differs = held.filter(|d| !d.released_whole()).is_some_and(|d| {
+                    st.subtrees
+                        .iter()
+                        .any(|(dir, _)| !d.dirs.contains(dir) && !d.grown.contains_key(dir))
                         || d.dirs
                             .iter()
                             .chain(d.grown.keys())
@@ -8226,24 +8252,32 @@ impl Core {
                     d.stream_backoff_ms = 0;
                     d.refusal_backoff_ms = 0;
                     // The release a root acknowledged is still to reach the
-                    // log: it is pending again, for this root, with its note.
-                    // The lock grants it hands back run on (`left_at`), and the
-                    // root leaves out one it ended or one beside a conflicting
-                    // grant (`lock_install_moved`, L3). What the old root
-                    // granted since is bounded by its lease, which the new
-                    // one has outwaited.
-                    if let Some(acked) = &d.acked_release {
-                        if d.release.is_none()
-                            && acked.end().is_none_or(|end| d.streamed_through < end)
-                        {
-                            d.release_acked = false;
-                            d.release = Some(acked.clone());
-                            self.stats.deleg_release_repended += 1;
-                        }
+                    // log: it is pending again, for this root, with its note
+                    // and joined by a later one still pending. The lock
+                    // grants it hands back run on (`left_at`), and the root
+                    // leaves out one it ended or one beside a conflicting
+                    // grant (`lock_install_moved`, L3).
+                    if let Some(acked) = d
+                        .acked_release
+                        .as_ref()
+                        .filter(|r| r.end().is_none_or(|end| d.streamed_through < end))
+                    {
+                        let acked = acked.clone();
+                        d.release_acked = false;
+                        d.release = Some(match d.release.take() {
+                            Some(pending) => acked.merge_kept(pending, now.wait),
+                            None => acked,
+                        });
+                        self.stats.deleg_release_repended += 1;
                     }
                     if let Some(r) = d.release.as_mut() {
                         r.to = root.unwrap_or(r.to);
                         r.note.leaving |= self.dl.leave_self;
+                        // (The old root had the subtrees, or may have, its
+                        // acknowledgement lost: what it granted in them this
+                        // node does not know, and a client honours it for the
+                        // lock TTL.)
+                        r.note.locks_unknown = true;
                     }
                     self.stats.deleg_restreams += 1;
                     tracing::info!(
@@ -8430,14 +8464,18 @@ impl Core {
     }
 
     fn arm_stream_tick(&mut self, now: Now, out: &mut Vec<Action>) {
-        if self.dl.stream_timer.is_none() {
-            let t = self.set_timer_wait(
-                now.wait.plus(self.cfg.delegation_stream_tick_ms),
-                Timer::DelegStream,
-                out,
-            );
-            self.dl.stream_timer = Some(t);
+        self.arm_stream_at(now.wait.plus(self.cfg.delegation_stream_tick_ms), out);
+    }
+
+    fn arm_stream_at(&mut self, at: WaitMs, out: &mut Vec<Action>) {
+        if let Some(t) = self.dl.stream_timer {
+            if self.dl.stream_due <= at {
+                return;
+            }
+            self.cancel_timer(t, out);
         }
+        self.dl.stream_timer = Some(self.set_timer_wait(at, Timer::DelegStream, out));
+        self.dl.stream_due = at;
     }
 
     pub(crate) fn on_deleg_stream_timer(
@@ -8542,7 +8580,7 @@ impl Core {
     /// caller). A stream batch is re-sent from the acknowledged cursor
     /// after a backoff, as after a transport failure: the root is slow,
     /// and the same batch every timeout only adds to what it is slow with.
-    fn deleg_expire_inflight(&mut self, now: Now) -> Vec<u64> {
+    fn deleg_expire_inflight(&mut self, now: Now, out: &mut Vec<Action>) -> Vec<u64> {
         let timeout = self.deleg_request_timeout_ms() as i64;
         let resend = self.deleg_resend_ms().min(timeout);
         let tick = self.cfg.delegation_stream_tick_ms.max(1);
@@ -8604,7 +8642,7 @@ impl Core {
         }
         for (gen, req) in asks_given_up {
             self.dl.by_req.remove(&req);
-            self.deleg_poke_backoff(now, gen);
+            self.deleg_poke_failed(now, gen, out);
         }
         for (req, to, sent) in late {
             if let Some((gen, kind)) = self.dl.by_req.remove(&req) {
@@ -8916,7 +8954,7 @@ impl Core {
     /// the ask's answer, failure or timeout touches nothing of a batch of
     /// rows. A refusal, a failure or a timeout of the ask backs the asking
     /// off as the stream's back-off does (`poke_backoff_ms`), and nothing
-    /// else.
+    /// else (for the probe below, the lease is read as well).
     ///
     /// Also the probe of a released stream the log lacks: the root's answer
     /// names its cursor, and one below what it had acknowledged has the rows
@@ -8985,6 +9023,17 @@ impl Core {
     /// An ask for the commit was refused, failed or timed out: the next one
     /// waits as long as a stream's back-off (a root inside its takeover gate,
     /// a partition, must not be asked every tick).
+    fn deleg_poke_failed(&mut self, now: Now, gen: u64, out: &mut Vec<Action>) {
+        self.deleg_poke_backoff(now, gen);
+        // (A released stream sends nothing else that would tell this node of
+        // another root: the lease is read, as for a refused batch.)
+        let to = self.dl.mine.get(&gen).filter(|d| d.probed());
+        let to = to.and_then(|d| d.last_root);
+        if to.is_some_and(|root| !self.deleg_root_confirmed(now, root)) {
+            self.deleg_learn_root(now, out);
+        }
+    }
+
     fn deleg_poke_backoff(&mut self, now: Now, gen: u64) {
         let tick = self.cfg.delegation_stream_tick_ms.max(1);
         let ship = self.deleg_ship_interval_ms();
@@ -9020,7 +9069,7 @@ impl Core {
         // A renewal whose answer was lost (a dropped message: no
         // transport failure, no reply) is sent again, or its timer never
         // comes back (long-delegated seed 70067: reclaimed unrenewed).
-        for gen in self.deleg_expire_inflight(now) {
+        for gen in self.deleg_expire_inflight(now, out) {
             self.deleg_renew_now(now, gen, out);
         }
         let Some(root) = self.holder_root() else {
@@ -9073,18 +9122,34 @@ impl Core {
             self.arm_stream_tick(now, out);
         }
         let awaited = self.deleg_awaited_commits(replica);
-        let probes: BTreeSet<u64> = self
-            .dl
-            .mine
-            .iter()
-            .filter(|(gen, d)| {
-                root != self.cfg.node_id
-                    && d.acked_release.is_some()
-                    && d.release.is_none()
-                    && self.release_row_unshipped(**gen, replica).is_some()
-            })
-            .map(|(gen, _)| *gen)
-            .collect();
+        // The probe of each released stream the log lacks, at its own
+        // back-off: the journal is read when one is due, not on every event.
+        // (No event says that a root lost the release it had acknowledged.)
+        let ship = self.deleg_ship_interval_ms();
+        let mut probe_at: Option<WaitMs> = None;
+        let mut probes: Vec<(u64, WaitMs)> = Vec::new();
+        if root != self.cfg.node_id {
+            for (gen, d) in &self.dl.mine {
+                if !d.probed() || d.inflight.is_some() || d.ask.is_some() {
+                    continue;
+                }
+                let due = d
+                    .acked_at
+                    .plus(if d.archive_bound { ship } else { tick })
+                    .max(d.poke_after.unwrap_or(WaitMs(0)));
+                if now.wait < due {
+                    probe_at = Some(probe_at.map_or(due, |at| at.min(due)));
+                } else if self.release_row_unshipped(*gen, replica).is_some() {
+                    probes.push((*gen, d.acked_at));
+                }
+            }
+        }
+        for (gen, since) in probes {
+            self.deleg_poke_root(now, gen, root, since, out);
+        }
+        if let Some(at) = probe_at {
+            self.arm_stream_at(at, out);
+        }
         let gens: Vec<u64> = self.dl.mine.keys().copied().collect();
         for gen in gens {
             let d = self.dl.mine.get(&gen).expect("present");
@@ -9160,10 +9225,7 @@ impl Core {
             }
             let d = self.dl.mine.get(&gen).expect("present");
             if txs.is_empty() {
-                // (No event says that a root lost the release it had
-                // acknowledged: it is asked, at the ask's back-off.)
-                let probe = probes.contains(&gen).then(|| self.dl.mine[&gen].acked_at);
-                if let Some(since) = awaited.get(&gen).copied().or(probe) {
+                if let Some(since) = awaited.get(&gen).copied() {
                     self.deleg_poke_root(now, gen, root, since, out);
                 }
                 continue;
@@ -9267,7 +9329,6 @@ impl Core {
                 || d.cuts.iter().any(|c| c.due)
                 || d.ask.is_some()
                 || awaited.contains_key(&d.gen)
-                || probes.contains(&d.gen)
                 || self.dl.restream.contains(&d.gen)
         }) {
             self.arm_stream_tick(now, out);
@@ -9479,18 +9540,7 @@ impl Core {
             if let Some(r) = d.release.take().filter(|r| r.ends) {
                 d.release_acked = true;
                 d.acked_release = Some(match d.acked_release.take() {
-                    // (A rowless one after it takes nothing back: the row
-                    // stays the one to reach the log.)
-                    Some(old) if r.row < old.row => {
-                        let row = old.row;
-                        PendingRelease {
-                            row,
-                            held: false,
-                            holds: 0,
-                            ..old.merge(r, now.wait)
-                        }
-                    }
-                    Some(_) => r,
+                    Some(old) => old.merge_kept(r, now.wait),
                     None => {
                         d.acked_at = now.wait;
                         r
@@ -9582,7 +9632,7 @@ impl Core {
                     .is_some_and(|d| d.ask.is_some_and(|(r, _)| r == req))
                 {
                     self.dl.mine.get_mut(&gen).expect("present").ask = None;
-                    self.deleg_poke_backoff(now, gen);
+                    self.deleg_poke_failed(now, gen, out);
                 }
                 self.arm_stream_tick(now, out);
             }
@@ -9801,7 +9851,7 @@ impl Core {
             }
             return;
         };
-        let _ = self.deleg_expire_inflight(now);
+        let _ = self.deleg_expire_inflight(now, out);
         let Some(d) = self.dl.mine.get_mut(&gen) else {
             return;
         };
@@ -9860,10 +9910,9 @@ impl Core {
         });
         // The stream step that sends the early resend (`deleg_expire_inflight`)
         // runs on events and on the stream tick: make sure one comes.
-        if first && self.dl.stream_timer.is_none() {
+        if first {
             let at = now.wait.plus(self.deleg_resend_ms().max(1) as u64);
-            let t = self.set_timer_wait(at, Timer::DelegStream, out);
-            self.dl.stream_timer = Some(t);
+            self.arm_stream_at(at, out);
         }
     }
 
@@ -11528,7 +11577,7 @@ impl Core {
                 // The remnant is installed by the next sync, after the note:
                 // the root then knows the end the rows reach.
                 self.dl.installed_gens.remove(&gen);
-                self.stats.deleg_release_rows_restreamed += 1;
+                self.stats.deleg_release_rows_restreamed += u64::from(runs);
                 self.arm_install_now(now, out);
             }
             self.lock_reserve_all(now, replica, out);
@@ -20099,6 +20148,10 @@ impl Core {
                 // lost release is ours).
                 let mut gens: BTreeSet<u64> = streams;
                 gens.extend(self.dl.mine.keys().copied());
+                // (And a stream of which only the journal has rows, no state
+                // and no subtree listed: it is taken up for them. A journal
+                // that cannot be read keeps the leave waiting above.)
+                gens.extend(Self::own_gens_unlogged(replica).unwrap_or_default());
                 for gen in gens {
                     if self.dl.mine.get(&gen).is_some_and(|d| d.release_acked) {
                         continue;

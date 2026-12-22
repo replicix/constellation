@@ -94285,37 +94285,287 @@ mod step5_sticky_release {
         assert_eq!(r.core.stats.lock_unknown_fences, 1);
     }
 
-    /// Kept for its acknowledged row, the stream is released once more,
-    /// rowless, for a subtree a late grow listed: the acknowledgement of that
-    /// release takes nothing back, and the next root still gets the rows.
-    /// Fails when the later release replaces the remembered one.
-    #[test]
-    fn a_rowless_release_after_the_acknowledged_one_does_not_forget_the_row() {
-        let (mut h, _a, _grant) = answered_and_released_to_root_1(|_, _| ());
-        let b = late_grow(&mut h, "b", 3);
-        let out = recall_from(&mut h, 1, b);
-        let (req, round) = sends(&out)
+    /// An exclusive lock of node 5 on `ino`, granted under stream 7 by this
+    /// node and good for another `left` ms.
+    fn grant_under_the_stream(h: &mut Harness, ino: constellation_fs_core::Ino, left: u64) {
+        use constellation_meta::locks::{Grant, GrantId, GrantWire, LockMode};
+        h.core.cfg.locks = true;
+        let g = GrantWire {
+            id: GrantId { node: 3, seq: 1 },
+            node: 5,
+            ino,
+            mode: LockMode::Exclusive,
+            until_ms: h.now.0 + left as i64,
+            recalled: false,
+            gen: 7,
+            confirmed: Grant::MINTED,
+            settled: true,
+            lapsed: false,
+        };
+        let until = h.clk().wait.plus(left);
+        h.meta.locks().install(g.into_grant(until));
+    }
+
+    /// What `r` answers node 4 that asks for an exclusive lock on `ino`.
+    fn lock_answer(r: &mut Harness, req: u64, ino: constellation_fs_core::Ino) -> String {
+        let sent = r.clk().honour;
+        let out = r.step(Event::Peer {
+            from: 4,
+            msg: PeerMsg::LockRequest {
+                req: OpId(req),
+                ino,
+                mode: constellation_meta::locks::LockMode::Exclusive,
+                blocking: false,
+                sent,
+                clock: 1,
+                incarnation: 1,
+                waited_ms: 0,
+            },
+        });
+        sends(&out)
             .into_iter()
             .find_map(|(to, m)| match m {
-                PeerMsg::DelegateStream {
-                    req,
-                    round,
-                    gen: 7,
-                    released: Some(n),
-                    ..
-                } if to == 1 && n.end_at.is_some() => Some((*req, *round)),
+                PeerMsg::LockReply { outcome, .. } if to == 4 => Some(format!("{outcome:?}")),
                 _ => None,
             })
-            .expect("no rowless release");
+            .unwrap_or_else(|| format!("no reply: {out:?}"))
+    }
+
+    /// Kept for its acknowledged row, the stream is released once more,
+    /// rowless, for a subtree a late grow listed, and the root is deposed
+    /// before it acknowledges that. The next root gets both rows with one
+    /// note: the lock the first release handed back is in it, with no more
+    /// time than it had, and so is the word that there may be others. Fails
+    /// when the pending release hides the acknowledged one (rows 1 and 2 with
+    /// the note of `b` alone).
+    #[test]
+    fn a_release_pending_at_a_deposition_goes_out_with_the_acknowledged_one() {
+        let (mut h, _a, grant) = answered_and_released_to_root_1(|h, a| {
+            let f = h.meta.lookup(a, "f1").unwrap().expect("f1").ino;
+            grant_under_the_stream(h, f, 10_000);
+        });
+        let granted_at = h.clk().wait;
+        let b = late_grow(&mut h, "b", 3);
+        h.advance(1_000);
+        let out = recall_from(&mut h, 1, b);
+        assert!(
+            note_sent(&out).is_some_and(|n| n.end_at.is_some()),
+            "{out:?}"
+        );
+        let pending = h.core.dl.mine[&7].release.as_ref().expect("not pending");
+        assert!(pending.row.is_none() && pending.note.locks.grants.is_empty());
         assert_eq!(h.core.release_row_unshipped(7, &h.meta), Some(2));
-        h.core.dl.mine.get_mut(&7).unwrap().inflight = Some((req, 2));
-        h.step(stream_ack_committed(1, req, round, 2, 0));
+        h.advance(1_000);
+        h.core.lease.cached_holder = Some(2);
+        let mut r = successor_root(&grant);
+        r.core.cfg.locks = true;
+        let first = poke(&mut h);
+        let sent_at = h.clk().wait;
+        let PeerMsg::DelegateStream {
+            txs,
+            released: Some(note),
+            ..
+        } = sends(&first)
+            .into_iter()
+            .find(|(to, m)| *to == 2 && matches!(m, PeerMsg::DelegateStream { gen: 7, .. }))
+            .expect("not streamed again")
+            .1
+            .clone()
+        else {
+            panic!("no note: {first:?}");
+        };
+        assert_eq!(txs.len(), 2);
+        assert_eq!(note.locks.grants.len(), 1, "the lock is gone: {note:?}");
+        assert!(note.locks_unknown && note.dirs.contains(&b), "{note:?}");
+        let gone = sent_at.since(granted_at) as u64;
+        assert!(
+            gone >= 2_000 && note.locks.carry[0].1 <= 10_000 - gone,
+            "{note:?}"
+        );
+        stream_to(2, &mut h, &mut r, first);
+        assert_root_has_all_once(&r);
         let d = &h.core.dl.mine[&7];
-        assert!(d.release.is_none(), "{:?}", d.release);
-        assert_eq!(d.acked_release.as_ref().and_then(|r| r.row), Some(2));
+        assert!(d.release.is_none() && d.release_acked);
+        let kept = d.acked_release.as_ref().expect("forgotten");
+        assert_eq!((kept.row, kept.note.locks.grants.len()), (Some(2), 1));
+    }
+
+    /// Two rowless releases, one acknowledged and one after it: the first
+    /// one's lock and the higher end stay, and what is left of the lock is
+    /// measured again, not started again. Fails with the later one in the
+    /// place of the first.
+    #[test]
+    fn two_rowless_releases_keep_the_first_ones_locks_and_the_higher_end() {
+        use crate::core::delegate::PendingRelease;
+        let (mut h, _a, _) = answered_and_released_to_root_1(|h, a| {
+            let f = h.meta.lookup(a, "f1").unwrap().expect("f1").ino;
+            grant_under_the_stream(h, f, 10_000);
+        });
+        let mut first: PendingRelease = h.core.dl.mine[&7].acked_release.clone().unwrap();
+        first.row = None;
+        first.note.end_at = Some(5);
+        let had = first.note_at(h.clk().wait).locks.carry[0].1;
+        h.advance(3_000);
+        let mut later = first.clone();
+        later.note.locks = Default::default();
+        later.note.end_at = Some(4);
+        later.left_at = h.clk().wait;
+        let both = first.merge_kept(later, h.clk().wait);
+        assert_eq!(both.note.end_at, Some(5));
+        assert_eq!(both.note.locks.grants.len(), 1);
+        h.advance(1_000);
+        assert_eq!(both.note_at(h.clk().wait).locks.carry[0].1, had - 4_000);
+    }
+
+    /// A release whose acknowledgement was lost: the old root may have had it
+    /// and granted locks in the subtree, so the next one is told that they
+    /// are unknown, and makes no new grant there for the lock's time; after
+    /// it, it does. Fails without the word on a pending release.
+    #[test]
+    fn a_new_root_grants_no_lock_the_deposed_one_may_have_granted() {
+        let (mut h, a, grant) = answered_and_released_to_root_1(|_, _| ());
+        // (As if the answer to the batch with the release never came.)
+        let d = h.core.dl.mine.get_mut(&7).unwrap();
+        d.release = d.acked_release.take();
+        d.release_acked = false;
+        h.core.lease.cached_holder = Some(2);
+        let mut r = successor_root(&grant);
+        r.core.cfg.locks = true;
+        let f = h.meta.lookup(a, "f1").unwrap().expect("f1").ino;
+        let first = poke(&mut h);
+        let notes = stream_to(2, &mut h, &mut r, first);
+        assert!(notes.iter().all(|n| n.locks_unknown), "{notes:?}");
+        assert_root_has_all_once(&r);
+        let answer = lock_answer(&mut r, 901, f);
+        assert!(
+            !answer.contains("Granted"),
+            "granted in the fence: {answer}"
+        );
+        let (ttl, margin) = (r.core.cfg.lock_ttl_ms, r.core.cfg.expiry_margin_ms);
+        r.advance(ttl + margin + 1);
+        let answer = lock_answer(&mut r, 902, f);
+        assert!(answer.contains("Granted"), "never granted: {answer}");
+    }
+
+    /// Root 1, then root 2, then root 1 again, none of which shipped: the
+    /// third tenure gets the rows and the release as the second did.
+    #[test]
+    fn a_release_goes_from_root_1_to_root_2_and_back() {
+        let (mut h, _a, grant, resent) = released_to_a_root_that_never_ships();
+        let mut second = successor_root(&grant);
+        stream_to_root_2(&mut h, &mut second, resent);
+        assert!(h.core.dl.mine[&7].release_acked, "not acknowledged by 2");
+        h.core.lease.cached_holder = Some(1);
+        let mut third = root_from_log(1, &grant);
+        let out = poke(&mut h);
+        let notes = stream_to(1, &mut h, &mut third, out);
+        assert!(!notes.is_empty());
+        assert_root_has_all_once(&third);
+    }
+
+    /// This node restarts after root 1 acknowledged the release and before
+    /// the log has it: the remembered release is gone, the journal is not. The
+    /// next root gets the rows, and is told that the locks are unknown.
+    #[test]
+    fn a_restart_after_the_acknowledged_release_streams_it_to_the_next_root() {
+        let (mut h, a, grant) = answered_and_released_to_root_1(|_, _| ());
+        h.advance(500);
+        h.core = Core::new(h.core.cfg.clone());
         let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.core.lease.cached_holder = Some(2);
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
-        assert!(h.core.dl.mine.contains_key(&7), "dropped with rows 1 and 2");
+        out.extend(poke(&mut h));
+        let mut r = successor_root(&grant);
+        r.core.cfg.locks = true;
+        let notes = stream_to(2, &mut h, &mut r, out);
+        assert!(!notes.is_empty() && notes.iter().all(|n| n.locks_unknown));
+        assert_root_has_all_once(&r);
+        let f = h.meta.lookup(a, "f1").unwrap().expect("f1").ino;
+        let answer = lock_answer(&mut r, 901, f);
+        assert!(!answer.contains("Granted"), "{answer}");
+    }
+
+    /// Steps `h` for `ms` on its own stream timer alone, every ask answered
+    /// by `answer`; how many asks went out, and whether the lease was read.
+    fn probes_in(
+        h: &mut Harness,
+        ms: u64,
+        mut answer: impl FnMut(OpId, u64) -> Option<Event>,
+    ) -> (usize, bool) {
+        let end = h.clk().wait.plus(ms);
+        let (mut asks, mut read) = (0, false);
+        let mut out = poke(h);
+        while h.clk().wait < end {
+            read |= out.iter().any(|x| {
+                matches!(
+                    x,
+                    Action::S3 {
+                        req: S3Op::LeaseGet,
+                        ..
+                    }
+                )
+            });
+            let mut next = Vec::new();
+            for (_, m) in sends(&out) {
+                if let PeerMsg::DelegateStream {
+                    req,
+                    round,
+                    txs,
+                    gen: 7,
+                    ..
+                } = m
+                {
+                    assert!(txs.is_empty(), "rows sent again");
+                    asks += 1;
+                    if let Some(e) = answer(*req, *round) {
+                        next.extend(h.step(e));
+                    }
+                }
+            }
+            if next.is_empty() {
+                let id = h.core.dl.stream_timer.expect("no timer of its own");
+                let due = h.core.dl.stream_due.since(h.clk().wait).max(0) as u64;
+                h.advance(due);
+                next = h.step(Event::Timer { id });
+            }
+            out = next;
+        }
+        (asks, read)
+    }
+
+    /// While the log lacks the release, a root that answers well is asked on
+    /// the probe's own timer, at most every 2 s once it backed off, and not
+    /// on every tick. Fails without the timer, and without the back-off.
+    #[test]
+    fn the_probe_of_an_acknowledged_release_backs_off_on_good_answers() {
+        let (mut h, _a, _) = answered_and_released_to_root_1(|_, _| ());
+        let (asks, read) = probes_in(&mut h, 60_000, |req, round| {
+            Some(stream_ack_committed(1, req, round, 2, 0))
+        });
+        assert!((25..=45).contains(&asks), "{asks} asks in a minute");
+        assert!(!read, "a root that answers needs no lease read");
+    }
+
+    /// A probe nobody answers, or that cannot be sent, has the lease read: a
+    /// released stream sends nothing else that would name the next root.
+    #[test]
+    fn an_unanswered_probe_reads_the_lease() {
+        let (mut h, _a, _) = answered_and_released_to_root_1(|_, _| ());
+        let (asks, read) = probes_in(&mut h, 60_000, |_, _| None);
+        assert!(
+            asks > 0 && read,
+            "timed out: {asks} asks, lease read {read}"
+        );
+        let (mut h, _a, _) = answered_and_released_to_root_1(|_, _| ());
+        let (asks, read) = probes_in(&mut h, 5_000, |req, _| {
+            Some(Event::PeerFailed {
+                req,
+                to: 1,
+                outage: false,
+            })
+        });
+        assert!(asks > 0 && read, "failed: {asks} asks, lease read {read}");
     }
 
     /// This node leaves, a stream's rows in its journal only and no state for
@@ -94323,7 +94573,7 @@ mod step5_sticky_release {
     /// stream it waits for. Fails when the leave asks the holder state.
     #[test]
     fn a_leave_without_state_waits_for_the_rows_of_the_journal() {
-        let (mut h, _a, _grant) = answered_and_released_to_root_1(|_, _| ());
+        let (mut h, _a, grant) = answered_and_released_to_root_1(|_, _| ());
         h.core.dl.mine.remove(&7);
         let ended = LogRecord::DelegateNodeEnded {
             node: 3,
@@ -94337,6 +94587,34 @@ mod step5_sticky_release {
             panic!("{result:?}");
         };
         assert!(why.contains("rows 1..=2"), "{why}");
+        // The next root's segment has neither the rows nor the end: the end
+        // was the deposed root's, the stream is listed again, and its rows go
+        // out. In the log, with its end, they let the leave end.
+        let (_, other) = mkdir(&h, "other");
+        Replica::apply_segment(&h.meta, 2, 2, 0, &[], &[], &[other]).unwrap();
+        assert!(h.meta.delegation_table().has_gen(7), "not listed again");
+        h.core.lease.cached_holder = Some(2);
+        // (No root recalls it here: the leave itself takes the stream up.)
+        let result = holder_leave_after_release(&mut h, None);
+        assert!(matches!(result, Some(Err(_))), "{result:?}");
+        // (Asked at every resend: the install's timer does not run here.)
+        assert!(h.core.stats.deleg_release_rows_restreamed > 0);
+        let mut r = successor_root(&grant);
+        let out = poke(&mut h);
+        stream_to_root_2(&mut h, &mut r, out);
+        assert_root_has_all_once(&r);
+        ship_release_row(&mut h, 2);
+        let ended = LogRecord::DelegateNodeEnded {
+            node: 3,
+            gen: 7,
+            through: 2,
+        };
+        let seq = Replica::applied_seq(&h.meta).unwrap() + 1;
+        Replica::apply_segment(&h.meta, seq, 9, 0, &[], &[], &[ended]).unwrap();
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let result = holder_leave_after_release(&mut h, None);
+        assert!(matches!(result, Some(Ok(_))), "{result:?}");
     }
 
     /// A leaving node takes a stream up for its rows alone: they must reach
