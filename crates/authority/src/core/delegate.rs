@@ -2879,6 +2879,8 @@ impl Core {
     /// ([`Replica::reaches_streams`]): the root rows an op rests on are
     /// [`Self::own_honoured`]'s premise (R-H), the stream's own rows the
     /// replica's, and a premise lost with its generation is not reached.
+    /// Another delegate's row this node appended counts, in both cases, only
+    /// once it has shipped or is committed.
     #[cfg(test)]
     pub(crate) fn stream_deps_reached(
         &self,
@@ -2976,29 +2978,35 @@ impl Core {
     }
 
     fn stream_deps_reached_inner(&self, gen: u64, deps: &Position, replica: &dyn Replica) -> bool {
-        if self.is_own_stream(gen) && self.root_tenure() {
-            replica.reaches_streams(deps) && !replica.deps_lost(deps)
-        } else {
-            // A stream this node does not hold counts only below this
-            // node's own unshipped appends of it: a restarted old root's
-            // appended rows raised its session, and the newer tenure's log
-            // may never carry them (fix 1810). Its own streams and the ones
-            // it holds are the replica's.
-            let reached = replica.reaches_capped(deps, &|g| {
-                if self.dl.mine.contains_key(&g) || self.is_own_stream(g) {
-                    u64::MAX
-                } else {
-                    self.unshipped_append_cap(g, replica)
-                }
-            });
-            if !reached && replica.reaches(deps) {
-                self.deps_capped
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.last_cap_bound
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+        // A stream this node does not hold counts only below this
+        // node's own unshipped appends of it: a restarted old root's
+        // appended rows raised its session, and the newer tenure's log
+        // may never carry them (fix 1810). Its own streams and the ones
+        // it holds are the replica's.
+        let cap = |g: u64| {
+            if self.dl.mine.contains_key(&g) || self.is_own_stream(g) {
+                u64::MAX
+            } else {
+                self.unshipped_append_cap(g, replica)
             }
-            reached
+        };
+        let (reached, here) = if self.is_own_stream(gen) && self.root_tenure() {
+            // The same cap under a tenure: a deposition strands the append,
+            // while the stream's row, answered at once, stays.
+            let here = replica.reaches_streams(deps) && !replica.deps_lost(deps);
+            let shipped = || deps.streams.iter().all(|(g, i)| i == 0 || i <= cap(g));
+            (here && shipped(), here)
+        } else {
+            let reached = replica.reaches_capped(deps, &cap);
+            (reached, reached || replica.reaches(deps))
+        };
+        if !reached && here {
+            self.deps_capped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_cap_bound
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        reached
     }
 
     /// ADR-55: the index of stream `gen`'s release row that ends the stream,

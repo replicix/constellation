@@ -607,7 +607,9 @@ impl View {
             // generation the core has not published yet through the core;
             // a version that changed before the journal is refused there.
             if let (Some(deps), Some(_)) = (
-                session.deps().filter(|d| session.reaches(d)),
+                session
+                    .deps()
+                    .filter(|d| session.reaches(d) && self.meta.appends_shipped(d)),
                 session.deleg_row_class(gen),
             ) {
                 constellation_vfs::watch::stage("delegate execute (meta)");

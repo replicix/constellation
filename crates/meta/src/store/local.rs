@@ -2443,6 +2443,28 @@ impl Meta {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Whether every stream row `deps` names that this node appended as the
+    /// root has shipped (a store error: no). A deposition strands one that
+    /// has not, so an op of a stream this node holds that rests on it is not
+    /// for the fast path: the core parks it (`Core::stream_deps_reached`).
+    /// One atomic load for a node that never appended.
+    pub fn appends_shipped(&self, deps: &crate::Position) -> bool {
+        let tip = self.holder_append_tip();
+        if tip == 0 {
+            return true;
+        }
+        let Ok(shipped) = self.journal_acked_seq() else {
+            return false;
+        };
+        tip <= shipped
+            || deps.streams.iter().all(|(gen, idx)| {
+                self.holder_appends(gen).is_ok_and(|rows| {
+                    rows.iter()
+                        .all(|(row, last)| *row > idx || *last <= shipped)
+                })
+            })
+    }
+
     /// Plan 43 C3: this node's unshipped transactions of delegation origin
     /// `gen` journaled as a root (`appended`), as `(idx, last journal seq)` in
     /// index order: one range read over `journal_origin`, a head per row.
