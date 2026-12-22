@@ -412,7 +412,8 @@ exported by the node that holds its data, not a replay.
   genuine conflict, materialized as a `.constellation-conflict/` copy. The copy
   is visible, empty, before its content step: a user who opens it that early
   and writes after the content arrived replaces the export in that file,
-  which is accepted.
+  which is accepted. It carries the source's `user.*` xattrs only: another
+  namespace can give access or privilege the source's ancestors withheld.
 - A takeover gate keeps a new holder's view closed until it has shipped
   an epoch marker (which fences the old epoch in the log) and executed
   its queued replays. A new holder never validates against phantom

@@ -558,6 +558,11 @@ impl Meta {
                 return Err(MetaError::Conflict);
             }
         }
+        // No manifest encodes to nothing, and a stored empty one would read
+        // as the empty base below once a row records it.
+        if manifest.is_empty() {
+            return Err(MetaError::Invalid(format!("empty manifest for {ino}")));
+        }
         // The EMPTY base (not an absent one) is the conflict copy export's
         // (`engine::recovery`): a file nothing was done to yet. A size set
         // on it leaves no manifest to compare, so the size is checked, here
@@ -749,6 +754,9 @@ impl Meta {
         xattrs: &[(String, Vec<u8>)],
         noreplace: bool,
     ) -> Result<(), MetaError> {
+        if manifest.is_empty() {
+            return Err(MetaError::Invalid(format!("empty manifest for {ino}")));
+        }
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let dirty = local.dirty(self);

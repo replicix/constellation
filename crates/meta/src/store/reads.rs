@@ -51,6 +51,9 @@ pub fn content_stamp(rec: &InodeRecord) -> Option<u128> {
     Some(u128::from_le_bytes(out))
 }
 
+/// [`Meta::attr_and_manifest`]'s answer.
+type AttrAndManifest = (FileAttr, Option<Vec<u8>>);
+
 impl Meta {
     /// Plan 42 §5.1.1: [`crate::MetaStore::getattr`] and the inode's
     /// [`content_stamp`] from one record read (an open needs both).
@@ -141,6 +144,21 @@ impl Meta {
         ino: Ino,
     ) -> Result<Option<Ino>, MetaError> {
         ns::parent_of(r, &self.ns, Some(&self.primaries), ino)
+    }
+
+    /// The attributes and the manifest of `ino` as one commit left them.
+    pub fn attr_and_manifest(&self, ino: Ino) -> Result<Option<AttrAndManifest>, MetaError> {
+        super::read_faults::check("manifest")?;
+        let r = self.db.read_tx();
+        let Some(rec) = ns::get_inode_any(&r, &self.ns, &self.orphans, ino)? else {
+            return Ok(None);
+        };
+        let at = atime::get_atime(&r, &self.atime, ino)?;
+        let manifest = match &rec.manifest {
+            Some(p) => Some(ns::resolve_payload(&r, &self.blobs, p)?),
+            None => None,
+        };
+        Ok(Some((ns::attrs_to_fileattr(ino, &rec.attrs, at), manifest)))
     }
 
     /// Upward walk to the root via the `0x04` reverse index. Silently

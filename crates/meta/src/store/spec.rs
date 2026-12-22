@@ -5059,6 +5059,8 @@ pub(crate) fn refuse_queued_tx(
     if tx.get(&meta.pending_replay, seq_key(key))?.is_none() {
         counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, 1)?;
     }
+    // Another op now: its copy's destination is its own.
+    tx.remove(&meta.local, replay_dest_key(key));
     let row = QueuedReplay {
         rid,
         op,
@@ -9195,34 +9197,40 @@ impl Meta {
     /// Where `queue_seq`'s conflict copy goes (the directory holding its
     /// conflict directory, and the name it is copied under), once an attempt
     /// has chosen: a later one must not look elsewhere because the source was
-    /// renamed or a view unmounted.
+    /// renamed or a view unmounted. Kept with the rid it was chosen for, and
+    /// read only for a queued row of that rid.
     pub fn replay_destination(&self, queue_seq: u64) -> Result<Option<(u64, String)>, MetaError> {
         let r = self.db.read_tx();
+        let Some(row) = r.get(&self.pending_replay, seq_key(queue_seq))? else {
+            return Ok(None);
+        };
+        let row: QueuedReplay = crate::record::from_bytes_exact(&row)?;
         let Some(v) = r.get(&self.local, replay_dest_key(queue_seq))? else {
             return Ok(None);
         };
-        std::str::from_utf8(&v)
-            .ok()
-            .and_then(|v| v.split_once('/'))
-            .and_then(|(parent, name)| Some((parent.parse().ok()?, name.to_string())))
-            .map(Some)
-            .ok_or_else(|| MetaError::Invalid(format!("replay destination of {queue_seq}")))
+        let (rid, parent, name): (Rid, u64, String) = crate::record::from_bytes_exact(&v)?;
+        Ok((rid == row.rid).then_some((parent, name)))
     }
 
+    /// `false`, and nothing kept: no row is queued at `queue_seq`.
     pub fn set_replay_destination(
         &self,
         queue_seq: u64,
         parent: u64,
         name: &str,
-    ) -> Result<(), MetaError> {
+    ) -> Result<bool, MetaError> {
         let mut tx = self.db.write_tx();
+        let Some(row) = tx.get(&self.pending_replay, seq_key(queue_seq))? else {
+            return Ok(false);
+        };
+        let row: QueuedReplay = crate::record::from_bytes_exact(&row)?;
         tx.insert(
             &self.local,
             replay_dest_key(queue_seq),
-            format!("{parent}/{name}").into_bytes(),
+            postcard::to_allocvec(&(row.rid, parent, name))?,
         );
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Drop `queue_seq` from the replay queue once it is resolved:
@@ -9239,5 +9247,58 @@ impl Meta {
         // Plan 30 §M6: a read waiting on this replay's keys may go.
         self.session.notify();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replay_destination_tests {
+    use super::*;
+
+    /// A destination belongs to the row and the rid it was chosen for.
+    #[test]
+    fn a_replay_destination_is_its_rows_own() {
+        let meta = Meta::open_in_memory().unwrap();
+        let rid = |seq| Rid {
+            node: 2,
+            incarnation: 1,
+            seq,
+        };
+        let op = MutateOp::Unlink {
+            parent: 1,
+            name: "f".into(),
+        };
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        meta.queue_refused_replay(rid(1), &op, refusal.clone())
+            .unwrap();
+        let seq = meta.pending_replays().unwrap()[0].queue_seq;
+        assert!(!meta.set_replay_destination(seq + 1, 5, "gone").unwrap());
+        let kept = || meta.replay_destination(seq).unwrap();
+        assert!(meta.set_replay_destination(seq, 5, "a/b").unwrap());
+        assert_eq!(kept(), Some((5, "a/b".into())));
+        // The row now holds another refused op.
+        let replace = |rid| {
+            let mut tx = meta.db.write_tx();
+            refuse_queued_tx(&mut tx, &meta, seq, rid, op.clone(), refusal.clone(), true).unwrap();
+            tx.commit().unwrap();
+        };
+        replace(rid(1));
+        assert_eq!(kept(), None);
+        // One left behind by a row of another rid is not read.
+        meta.set_replay_destination(seq, 5, "a").unwrap();
+        let mut tx = meta.db.write_tx();
+        tx.insert(
+            &meta.local,
+            replay_dest_key(seq),
+            postcard::to_allocvec(&(rid(9), 5u64, "a")).unwrap(),
+        );
+        tx.commit().unwrap();
+        assert_eq!(kept(), None);
+        meta.set_replay_destination(seq, 5, "a").unwrap();
+        meta.forget_replay(seq).unwrap();
+        let r = meta.db.read_tx();
+        assert!(r.get(&meta.local, replay_dest_key(seq)).unwrap().is_none());
     }
 }

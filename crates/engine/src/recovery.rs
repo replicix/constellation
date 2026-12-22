@@ -23,7 +23,7 @@ use crate::sync::SyncRequest;
 use anyhow::Context as _;
 use constellation_authority::{ClientReply, Policy};
 use constellation_fs_core::types::ROOT_INO;
-use constellation_fs_core::{Ino, InodeKind};
+use constellation_fs_core::{FileAttr, Ino, InodeKind};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 use constellation_meta::{Meta, MetaStore, MutateOp, MutateOutcome, Refusal, Rid};
 use constellation_types::Code;
@@ -36,6 +36,9 @@ const NAME_MAX: usize = 255;
 /// How many numbered names a copy, or a conflict directory, tries: what an
 /// attempt walks stays bounded.
 const SUFFIX_CAP: u32 = 64;
+
+/// How many new names one attempt takes past those.
+const FRESH_CAP: u32 = 4;
 
 /// The longest suffix a copy's name takes: `~x` and an inode in hex.
 const FALLBACK_SUFFIX_MAX: usize = 18;
@@ -71,6 +74,9 @@ async fn submit(
 // --------------------------------------------------------- conflict copies
 
 type Xattrs = Vec<(String, Vec<u8>)>;
+
+/// A directory, a name in it, and the `(uid, gid, mode)` given there.
+type Created = (Ino, String, (u32, u32, u32));
 
 /// What a copy is. A symlink's copy is a symlink with the same target,
 /// made in one step.
@@ -115,6 +121,65 @@ fn symlink_of(meta: &Meta, ino: Ino) -> anyhow::Result<CopyKind> {
     Ok(CopyKind::Symlink(target))
 }
 
+/// Directories and special files are not copied from an inode: a regular
+/// file would not be them.
+fn no_copy(ino: Ino, kind: InodeKind) -> Option<ConflictCopy> {
+    tracing::warn!(ino, ?kind, "no conflict copy: not a file or a symlink");
+    None
+}
+
+/// The name, directory and owner a queued create gave `ino`.
+fn queued_create(meta: &Meta, ino: Ino) -> anyhow::Result<Option<Created>> {
+    let of = ino;
+    Ok(meta
+        .pending_replays()?
+        .into_iter()
+        .find_map(|q| match q.op {
+            MutateOp::Create {
+                ino,
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+            }
+            | MutateOp::Mknod {
+                ino,
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                ..
+            }
+            | MutateOp::Publish {
+                ino,
+                parent,
+                name,
+                mode,
+                uid,
+                gid,
+                ..
+            } if ino == of => Some((parent, name, (uid, gid, mode))),
+            MutateOp::Symlink {
+                ino,
+                parent,
+                name,
+                uid,
+                gid,
+                ..
+            } if ino == of => Some((parent, name, (uid, gid, 0o600))),
+            _ => None,
+        }))
+}
+
+/// Only a user's own xattrs go to a copy: another namespace's can give
+/// access or privilege (an ACL, a file capability), and the filesystem's own
+/// are about the source.
+fn carried(name: &str) -> bool {
+    name.starts_with("user.") && !name.starts_with("user.constellation.")
+}
+
 /// The conflict copy for `op`, mirroring `reintegrate::materialize`'s
 /// choices. `None` for ops that leave nothing worth copying (a rename, an
 /// xattr edit, an atime batch): those are counted and logged only.
@@ -124,9 +189,38 @@ fn symlink_of(meta: &Meta, ino: Ino) -> anyhow::Result<CopyKind> {
 fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCopy>> {
     // `mtime_ns`: the op's own, over the local file's.
     let at_ino = |ino: Ino,
+                  attr: Option<FileAttr>,
                   manifest: Option<(Vec<u8>, u64)>,
                   mtime_ns: Option<i64>|
-     -> anyhow::Result<ConflictCopy> {
+     -> anyhow::Result<Option<ConflictCopy>> {
+        let kind = match &attr {
+            Some(a) if a.kind == InodeKind::Symlink => symlink_of(meta, ino)?,
+            Some(a) if a.kind != InodeKind::File => return Ok(no_copy(ino, a.kind)),
+            _ => CopyKind::File,
+        };
+        let manifest = match kind {
+            CopyKind::Symlink(_) => None,
+            _ => manifest,
+        };
+        let xattrs = match &attr {
+            Some(_) => xattrs_of(meta, ino)?,
+            None => Xattrs::new(),
+        };
+        let mtime_ns = mtime_ns.or(attr.as_ref().map(|a| a.mtime_ns));
+        // Deleted: what the queued create of the inode says of it.
+        if attr.is_none() {
+            if let Some((parent, name, owner)) = queued_create(meta, ino)? {
+                return Ok(Some(ConflictCopy {
+                    parent,
+                    name,
+                    kind,
+                    manifest,
+                    mtime_ns,
+                    owner: Some(owner),
+                    xattrs,
+                }));
+            }
+        }
         // No parent: unlinked since.
         let parent = meta.parent_of(ino)?.unwrap_or(ROOT_INO);
         let path = meta.path_of(ino)?;
@@ -135,25 +229,15 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             Some(name) if !name.is_empty() => name.to_string(),
             _ => format!("ino-{ino}"),
         };
-        let attr = meta.getattr(ino)?;
-        let (kind, manifest) = match &attr {
-            Some(a) if a.kind == InodeKind::Symlink => (symlink_of(meta, ino)?, None),
-            _ => (CopyKind::File, manifest),
-        };
-        // A directory's are about the directory, not a file's copy.
-        let xattrs = match &attr {
-            Some(a) if a.kind != InodeKind::Dir => xattrs_of(meta, ino)?,
-            _ => Xattrs::new(),
-        };
-        Ok(ConflictCopy {
+        Ok(Some(ConflictCopy {
             parent,
             name,
             kind,
             manifest,
-            mtime_ns: mtime_ns.or(attr.as_ref().map(|a| a.mtime_ns)),
+            mtime_ns,
             owner: attr.map(|a| (a.uid, a.gid, a.mode)),
             xattrs,
-        })
+        }))
     };
     let copy = match op {
         MutateOp::Mkdir {
@@ -172,6 +256,14 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             xattrs: Xattrs::new(),
             owner: Some((*uid, *gid, *mode)),
         },
+        MutateOp::Mknod { ino, kind, .. }
+            if InodeKind::from_u8(*kind)
+                .with_context(|| format!("unknown kind {kind} of inode {ino}"))?
+                != InodeKind::File =>
+        {
+            let kind = InodeKind::from_u8(*kind).context("checked above")?;
+            return Ok(no_copy(*ino, kind));
+        }
         MutateOp::Create {
             parent,
             name,
@@ -216,6 +308,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             let attr = meta.getattr(*ino)?;
             let kind = match &attr {
                 Some(a) if a.kind == InodeKind::Symlink => symlink_of(meta, *ino)?,
+                Some(a) if a.kind != InodeKind::File => return Ok(no_copy(*ino, a.kind)),
                 _ => CopyKind::File,
             };
             ConflictCopy {
@@ -254,18 +347,27 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             size,
             mtime_ns,
             ..
-        } => at_ino(*ino, Some((manifest.clone(), *size)), *mtime_ns)?,
+        } => {
+            let attr = meta.getattr(*ino)?;
+            match at_ino(*ino, attr, Some((manifest.clone(), *size)), *mtime_ns)? {
+                Some(copy) => copy,
+                None => return Ok(None),
+            }
+        }
         MutateOp::Setattr { ino, mtime_ns, .. } => {
-            let manifest = match meta.manifest(*ino)? {
-                Some(manifest) => {
-                    let attr = meta
-                        .getattr(*ino)?
-                        .with_context(|| format!("inode {ino} went away while being exported"))?;
-                    Some((manifest, attr.size))
-                }
-                None => None,
+            // One read: the size is the manifest's own.
+            let Some((attr, manifest)) = meta.attr_and_manifest(*ino)? else {
+                tracing::warn!(
+                    ino,
+                    "no conflict copy: the inode is gone, with nothing to copy"
+                );
+                return Ok(None);
             };
-            at_ino(*ino, manifest, *mtime_ns)?
+            let manifest = manifest.map(|m| (m, attr.size));
+            match at_ino(*ino, Some(attr), manifest, *mtime_ns)? {
+                Some(copy) => copy,
+                None => return Ok(None),
+            }
         }
         MutateOp::Unlink { .. }
         | MutateOp::Rmdir { .. }
@@ -346,7 +448,11 @@ fn under_view_root(meta: &Meta, copy: ConflictCopy, roots: &[Ino]) -> anyhow::Re
 
 /// The owner and mode a copy is created with ([`copy_op`]).
 fn copy_attrs(copy: &ConflictCopy) -> (u32, u32, u32) {
-    let (uid, gid, mode) = copy.owner.unwrap_or((0, 0, 0o700));
+    let unknown = match copy.kind {
+        CopyKind::Dir => 0o700,
+        _ => 0o600,
+    };
+    let (uid, gid, mode) = copy.owner.unwrap_or((0, 0, unknown));
     (uid, gid, mode & 0o700)
 }
 
@@ -356,11 +462,16 @@ fn copy_attrs(copy: &ConflictCopy) -> (u32, u32, u32) {
 /// source's content, but no longer sits under the source's ancestors,
 /// which may have been all that kept other users out. An unknown owner
 /// gives `root`, `0600` (`0700` for a directory).
-fn copy_op(meta: &Meta, copy: &ConflictCopy, dir: Ino, dest: &str) -> anyhow::Result<MutateOp> {
+fn copy_op(
+    meta: &Meta,
+    copy: &ConflictCopy,
+    dir: Ino,
+    dest: &str,
+) -> anyhow::Result<(Ino, MutateOp)> {
     let ino = meta.allocate_ino(dir)?;
     let (uid, gid, perm) = copy_attrs(copy);
     let name = dest.to_string();
-    Ok(match &copy.kind {
+    let op = match &copy.kind {
         CopyKind::Dir => MutateOp::Mkdir {
             parent: dir,
             name,
@@ -385,7 +496,8 @@ fn copy_op(meta: &Meta, copy: &ConflictCopy, dir: Ino, dest: &str) -> anyhow::Re
             uid,
             gid,
         },
-    })
+    };
+    Ok((ino, op))
 }
 
 /// The conflict directory under `parent`: `0700`, owned by `parent`'s
@@ -407,18 +519,39 @@ fn conflict_dir_op(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<Mutat
     })
 }
 
-/// The conflict directory's name under `parent`: `CONFLICT_DIR`, or, where
-/// that is something other than a directory, the first of `CONFLICT_DIR~1`,
-/// `~2`, ... that is a directory or free.
+/// Whether `a` is a conflict directory as `conflict_dir_op` makes it under a
+/// directory of `owner`'s: another user's would give them the copies.
+fn is_conflict_dir(a: &FileAttr, owner: u32) -> bool {
+    a.kind == InodeKind::Dir && a.uid == owner && a.mode & 0o777 == 0o700
+}
+
+fn owner_of(meta: &Meta, dir: Ino) -> anyhow::Result<u32> {
+    Ok(meta.getattr(dir)?.map_or(0, |a| a.uid))
+}
+
+/// The conflict directory's name under `parent`: the first of `CONFLICT_DIR`,
+/// `CONFLICT_DIR~1`, ... that is free or ours ([`is_conflict_dir`]). All
+/// taken: one of ours made with an inode in its name, or a new such name.
 fn conflict_dir_name(meta: &Meta, parent: Ino) -> anyhow::Result<String> {
+    let owner = owner_of(meta, parent)?;
     for n in 0..=SUFFIX_CAP {
         let name = suffixed(CONFLICT_DIR, n);
         match meta.lookup(parent, &name)? {
-            Some(a) if a.kind != InodeKind::Dir => {}
+            Some(a) if !is_conflict_dir(&a, owner) => {}
             _ => return Ok(name),
         }
     }
-    anyhow::bail!("every name for a conflict directory under {parent} is taken")
+    let fallback = format!("{CONFLICT_DIR}~x");
+    for entry in meta.readdir(parent)? {
+        if entry.name.starts_with(&fallback)
+            && meta
+                .lookup(parent, &entry.name)?
+                .is_some_and(|a| is_conflict_dir(&a, owner))
+        {
+            return Ok(entry.name);
+        }
+    }
+    Ok(format!("{fallback}{:x}", meta.allocate_ino(parent)?))
 }
 
 fn suffixed(base: &str, n: u32) -> String {
@@ -443,16 +576,21 @@ fn lookup_ino(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<Option<Ino
     Ok(meta.lookup(parent, name)?.map(|a| a.ino))
 }
 
-/// The queued row of `rid`'s refused replay, and the time the refusal was
-/// recorded, which names its copy: the same on every attempt, across
-/// restarts ([`Refusal`]). An error when the queue has none: the attempt's
-/// own clock would name another file each time.
-fn refused_entry(meta: &Meta, rid: Rid) -> anyhow::Result<(u64, i64)> {
-    meta.pending_replays()?
+/// The time the refusal of the queued row `queue_seq` was recorded, which
+/// names its copy: the same on every attempt, across restarts ([`Refusal`]).
+/// A row without one is given `refusal`. An error when there is no such row
+/// of `rid`.
+fn refused_at(meta: &Meta, queue_seq: u64, rid: Rid, refusal: &Refusal) -> anyhow::Result<i64> {
+    let row = meta
+        .pending_replays()?
         .into_iter()
-        .filter(|q| q.rid == rid)
-        .find_map(|q| q.refused.map(|r| (q.queue_seq, r.ts_unix)))
-        .ok_or_else(|| anyhow::anyhow!("no recorded refusal of {rid:?}"))
+        .find(|q| q.queue_seq == queue_seq && q.rid == rid)
+        .with_context(|| format!("no queued row {queue_seq} of {rid:?}"))?;
+    if let Some(recorded) = row.refused {
+        return Ok(recorded.ts_unix);
+    }
+    meta.mark_replay_refused(queue_seq, refusal.clone())?;
+    Ok(refusal.ts_unix)
 }
 
 /// What an existing entry at one of a copy's names means for the export.
@@ -466,8 +604,8 @@ enum Found<'a> {
 }
 
 /// `made`: this attempt created the entry. One found there is taken for an
-/// earlier attempt's placeholder only if it is as `copy_op` makes it, with
-/// no second name: content is never written into another user's file.
+/// earlier attempt's only if it is as `copy_op` makes it, with no second
+/// name: nothing, content or xattr, is put on another user's file.
 fn inspect<'a>(
     meta: &Meta,
     copy: &'a ConflictCopy,
@@ -485,21 +623,30 @@ fn inspect<'a>(
     if attr.kind != kind {
         return Ok(Found::Taken);
     }
+    let (uid, gid, mode) = copy_attrs(copy);
+    let owned = (attr.uid, attr.gid) == (uid, gid);
+    let ours = || made || (owned && attr.nlink == 1 && attr.mode & 0o7777 == mode);
     if let CopyKind::Symlink(target) = &copy.kind {
+        // Its mode says nothing.
         return Ok(match meta.readlink(ino)? {
-            Some(current) if current == *target => Found::Done,
+            Some(current) if current == *target && (made || owned && attr.nlink == 1) => {
+                Found::Done
+            }
             _ => Found::Taken,
         });
     }
     let Some((manifest, size)) = &copy.manifest else {
-        return Ok(Found::Done);
-    };
-    let placeholder = || {
-        made || (attr.nlink == 1 && (attr.uid, attr.gid, attr.mode & 0o7777) == copy_attrs(copy))
+        // A directory has links of its own.
+        let dir = matches!(copy.kind, CopyKind::Dir) && owned && attr.mode & 0o777 == mode;
+        return Ok(if dir || ours() {
+            Found::Done
+        } else {
+            Found::Taken
+        });
     };
     Ok(match meta.manifest(ino)? {
         Some(current) if current == *manifest => Found::Done,
-        None if attr.size == 0 && placeholder() => Found::Unwritten(manifest, *size),
+        None if attr.size == 0 && ours() => Found::Unwritten(manifest, *size),
         _ => Found::Taken,
     })
 }
@@ -539,6 +686,8 @@ fn xattr_cannot_be_set(code: Code) -> bool {
 /// exported in its turn (`conflict_copy` of a `SetManifest`), so the entry
 /// need not be kept until the row ships.
 ///
+/// The entry is the queued row `queue_seq`, of `rid`.
+///
 /// `Ok(false)` and `Err` keep the entry for a later attempt: a read that
 /// failed never stands for "there is nothing there". `Err`s are counted
 /// ([`ForwardState::copy_errors`]) and logged here.
@@ -548,21 +697,46 @@ pub(crate) async fn materialize_remote(
     sync_tx: &tokio::sync::mpsc::UnboundedSender<SyncRequest>,
     forward: &ForwardState,
     node_id: u64,
+    queue_seq: u64,
     rid: Rid,
     op: &MutateOp,
     refusal: &Refusal,
     roots: &[Ino],
 ) -> anyhow::Result<bool> {
-    export(meta, sync_tx, forward, node_id, rid, op, refusal, roots)
-        .await
-        .inspect_err(|error| {
-            forward.copy_errors.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                ?rid,
-                "conflict copy failed; its entry is kept and retried"
-            );
-        })
+    export(
+        meta, sync_tx, forward, node_id, queue_seq, rid, op, refusal, roots,
+    )
+    .await
+    .inspect_err(|error| {
+        forward.copy_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            ?rid,
+            "conflict copy failed; its entry is kept and retried"
+        );
+    })
+}
+
+/// [`materialize_remote`] as the driver reports it: only a finished export
+/// lets the entry go.
+#[allow(clippy::too_many_arguments)] // `materialize_remote`'s
+pub(crate) async fn attempt_conflict_copy(
+    meta: &Meta,
+    sync_tx: &tokio::sync::mpsc::UnboundedSender<SyncRequest>,
+    forward: &ForwardState,
+    node_id: u64,
+    queue_seq: u64,
+    rid: Rid,
+    op: &MutateOp,
+    refusal: &Refusal,
+    roots: &[Ino],
+) -> bool {
+    // An error is logged and counted there.
+    matches!(
+        materialize_remote(meta, sync_tx, forward, node_id, queue_seq, rid, op, refusal, roots)
+            .await,
+        Ok(true)
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // `materialize_remote`'s
@@ -571,15 +745,22 @@ async fn export(
     sync_tx: &tokio::sync::mpsc::UnboundedSender<SyncRequest>,
     forward: &ForwardState,
     node_id: u64,
+    queue_seq: u64,
     rid: Rid,
     op: &MutateOp,
     refusal: &Refusal,
     roots: &[Ino],
 ) -> anyhow::Result<bool> {
-    let Some(copy) = conflict_copy(meta, op)? else {
+    let Some(mut copy) = conflict_copy(meta, op)? else {
         return Ok(true);
     };
-    let (queue_seq, ts_unix) = refused_entry(meta, rid)?;
+    let ts_unix = refused_at(meta, queue_seq, rid, refusal)?;
+    let (kept, dropped): (Xattrs, Xattrs) = copy.xattrs.drain(..).partition(|(n, _)| carried(n));
+    copy.xattrs = kept;
+    if !dropped.is_empty() {
+        let names: Vec<&str> = dropped.iter().map(|(n, _)| n.as_str()).collect();
+        tracing::warn!(?rid, ?names, "xattrs left off a conflict copy");
+    }
     // Chosen by the first attempt, before its first step; none kept: chosen
     // now.
     let copy = match meta.replay_destination(queue_seq)? {
@@ -597,7 +778,9 @@ async fn export(
         }
         None => {
             let copy = under_view_root(meta, copy, roots)?;
-            meta.set_replay_destination(queue_seq, copy.parent, &copy.name)?;
+            if !meta.set_replay_destination(queue_seq, copy.parent, &copy.name)? {
+                return Ok(false);
+            }
             copy
         }
     };
@@ -621,6 +804,7 @@ async fn export(
         }
     };
     let dir_name = conflict_dir_name(meta, copy.parent)?;
+    let owner = owner_of(meta, copy.parent)?;
     if lookup_ino(meta, copy.parent, &dir_name)?.is_none() {
         if let Err(outcome) = create(conflict_dir_op(meta, copy.parent, &dir_name)?).await {
             return not_yet(outcome);
@@ -629,7 +813,7 @@ async fn export(
     // Checked again: the name may have gone to something else meanwhile.
     let Some(dir) = meta
         .lookup(copy.parent, &dir_name)?
-        .filter(|a| a.kind == InodeKind::Dir)
+        .filter(|a| is_conflict_dir(a, owner))
     else {
         return Ok(false);
     };
@@ -640,6 +824,7 @@ async fn export(
     let fallback = format!("{base}~x");
     let mut names: VecDeque<String> = (0..=SUFFIX_CAP).map(|n| suffixed(&base, n)).collect();
     let mut listed = false;
+    let mut fresh = 0;
     let dest = loop {
         let dest = match names.pop_front() {
             Some(name) => name,
@@ -649,20 +834,27 @@ async fn export(
                 names = entries.filter(|n| n.starts_with(&fallback)).collect();
                 continue;
             }
-            None => format!("{fallback}{:x}", meta.allocate_ino(dir)?),
+            None if fresh == FRESH_CAP => return Ok(false),
+            None => {
+                fresh += 1;
+                format!("{fallback}{:x}", meta.allocate_ino(dir)?)
+            }
         };
         // Not found here says nothing of a lagging replica: only the
         // holder's answer makes the entry this attempt's.
-        let mut made = false;
+        let mut made = None;
         if lookup_ino(meta, dir, &dest)?.is_none() {
-            match create(copy_op(meta, &copy, dir, &dest)?).await {
-                Ok(new) => made = new,
+            let (new, op) = copy_op(meta, &copy, dir, &dest)?;
+            match create(op).await {
+                Ok(accepted) => made = accepted.then_some(new),
                 Err(outcome) => return not_yet(outcome),
             }
         }
         let Some(ino) = lookup_ino(meta, dir, &dest)? else {
             return Ok(false);
         };
+        // The name may hold another inode by now.
+        let made = made == Some(ino);
         // The source's xattrs go on before its content: an entry that
         // holds the content has had them.
         let found = inspect(meta, &copy, ino, made)?;
@@ -673,12 +865,6 @@ async fn export(
         };
         if wants_xattrs {
             for (name, value) in &copy.xattrs {
-                // A file capability is not carried: the copy takes no
-                // privilege, as it takes no setuid bit.
-                if name == "security.capability" {
-                    tracing::warn!(copy = %dest, xattr = %name, "xattr left off a conflict copy");
-                    continue;
-                }
                 // One already there is an earlier attempt's, or the user's.
                 if meta.get_xattr(ino, name)?.is_some() {
                     continue;
@@ -751,7 +937,6 @@ async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use constellation_fs_core::FileAttr;
     use constellation_meta::execute_mutate;
     use std::sync::Arc;
 
@@ -877,6 +1062,7 @@ mod tests {
             &sync_tx,
             &forward,
             2,
+            seq_of(&meta, forward_rid()),
             forward_rid(),
             &op,
             &refusal,
@@ -900,6 +1086,7 @@ mod tests {
                 &sync_tx,
                 &forward,
                 2,
+                seq_of(&meta, forward_rid()),
                 forward_rid(),
                 &op,
                 &refusal,
@@ -923,6 +1110,7 @@ mod tests {
             &sync_tx,
             &forward,
             2,
+            seq_of(&meta, forward_rid()),
             forward_rid(),
             &rename,
             &refusal,
@@ -997,14 +1185,15 @@ mod tests {
             seq,
         };
         for seq in [1, 2] {
-            queue_refused(&meta, rid(seq), &publish(77, &[]), &refusal);
+            queue_refused(&meta, rid(seq), &publish(77, b"m"), &refusal);
             assert!(materialize_remote(
                 &meta,
                 &sync_tx,
                 &forward,
                 2,
+                seq_of(&meta, rid(seq)),
                 rid(seq),
-                &publish(77, &[]),
+                &publish(77, b"m"),
                 &refusal,
                 &[]
             )
@@ -1085,6 +1274,7 @@ mod tests {
                 &sync_tx,
                 &forward,
                 2,
+                seq_of(&meta, rid(seq)),
                 rid(seq),
                 op,
                 &refusal,
@@ -1104,13 +1294,21 @@ mod tests {
         let a = copy("repo%2F.git%2Frefs%2Fheads%2Fmaster.lock", 1);
         assert_eq!((a.uid, a.gid, a.mode & 0o7777), (1000, 1000, 0o600));
         let a = copy("repo%2F.git%2Frefs%2Fheads%2Fmaster", 2);
-        assert_eq!((a.uid, a.mode & 0o7777), (0, 0o700));
+        assert_eq!((a.uid, a.mode & 0o7777), (0, 0o600));
         // No lock: beside the file, as before.
-        assert!(
-            materialize_remote(&meta, &sync_tx, &forward, 2, rid(3), &create, &refusal, &[])
-                .await
-                .unwrap()
-        );
+        assert!(materialize_remote(
+            &meta,
+            &sync_tx,
+            &forward,
+            2,
+            seq_of(&meta, rid(3)),
+            rid(3),
+            &create,
+            &refusal,
+            &[]
+        )
+        .await
+        .unwrap());
         let beside = meta.lookup(heads, CONFLICT_DIR).unwrap().expect("beside");
         assert!(meta
             .lookup(beside.ino, &conflict_dentry_name("master.lock", 2, 7, 3))
@@ -1252,6 +1450,7 @@ mod tests {
                 &self.core(at),
                 &self.forward,
                 2,
+                seq_of(&self.meta, self.rid),
                 self.rid,
                 &self.op,
                 &refusal,
@@ -1513,15 +1712,23 @@ mod tests {
         assert_eq!(x.copies().len(), 1);
     }
 
-    /// Without a recorded refusal there is no stable name: nothing is made.
+    /// A row persisted with no refusal is given this one, whose time then
+    /// holds. Without a row, nothing is made.
     #[tokio::test]
-    async fn an_export_without_a_recorded_refusal_is_not_made() {
+    async fn a_row_without_a_recorded_refusal_gets_one() {
         let mut x = Export::new();
         x.rid.seq += 1;
-        for ts in [100, 105] {
-            assert!(x.attempt(At::Content, ts).await.is_err());
-        }
+        assert!(x.attempt(At::Content, 100).await.is_err());
         assert!(x.meta.lookup(x.parent, CONFLICT_DIR).unwrap().is_none());
+        x.meta
+            .queue_replay(x.rid, &x.op, &constellation_meta::locks::LockTag::NONE)
+            .unwrap();
+        assert!(!x.run(At::Crash, 100).await);
+        assert!(x.run(At::Content, 105).await);
+        assert_eq!(
+            x.copies(),
+            vec![(conflict_dentry_name("f", 2, 100, x.rid.seq), some(EXPORT))]
+        );
     }
 
     /// An empty file that is not as `copy_op` makes it, or has a second
@@ -1699,7 +1906,15 @@ mod tests {
         let core = x.core(At::Content);
         let roots = [ROOT_INO, x.parent];
         materialize_remote(
-            &x.meta, &core, &x.forward, 2, x.rid, &x.op, &refusal, &roots,
+            &x.meta,
+            &core,
+            &x.forward,
+            2,
+            seq_of(&x.meta, x.rid),
+            x.rid,
+            &x.op,
+            &refusal,
+            &roots,
         )
         .await
     }
@@ -1795,10 +2010,19 @@ mod tests {
                     ts_unix: 7,
                 };
                 let core = losing_core(&x.meta, lose, executed, seen.clone());
-                let _ =
-                    materialize_remote(&x.meta, &core, &x.forward, 2, x.rid, &x.op, &refusal, &[])
-                        .await
-                        .unwrap();
+                let _ = materialize_remote(
+                    &x.meta,
+                    &core,
+                    &x.forward,
+                    2,
+                    seq_of(&x.meta, x.rid),
+                    x.rid,
+                    &x.op,
+                    &refusal,
+                    &[],
+                )
+                .await
+                .unwrap();
                 let restarted = ForwardState::new(2);
                 for ts in [8, 9] {
                     let refusal = Refusal {
@@ -1812,6 +2036,7 @@ mod tests {
                             &core,
                             &restarted,
                             2,
+                            seq_of(&x.meta, x.rid),
                             x.rid,
                             &x.op,
                             &refusal,
@@ -1911,6 +2136,22 @@ mod tests {
         assert_eq!(target(&format!("{name}~1")), "../some/target");
     }
 
+    /// The same link, but another's, who may remove it.
+    #[tokio::test]
+    async fn anothers_symlink_is_not_taken_for_the_copy() {
+        let x = symlink_entry("symlink");
+        x.meta
+            .mkdir(x.parent, CONFLICT_DIR, 0o700, 1000, 1000)
+            .unwrap();
+        let name = conflict_dentry_name("l", 2, 7, x.rid.seq);
+        x.meta
+            .symlink(x.dir(), &name, "../some/target", 2000, 2000)
+            .unwrap();
+        assert!(x.run(At::Content, 7).await);
+        let beside = x.meta.lookup(x.dir(), &format!("{name}~1")).unwrap();
+        assert!(beside.is_some_and(|a| a.uid != 2000));
+    }
+
     /// The symlink's target is content: a failed read of it keeps the entry.
     #[tokio::test]
     async fn a_failed_target_read_never_completes_an_export() {
@@ -1949,7 +2190,8 @@ mod tests {
         }
     }
 
-    /// A refused publish with xattrs, a file capability and an mtime.
+    /// A refused publish with xattrs (a user's, and others: an ACL, a file
+    /// capability) and an mtime.
     fn publish_with_xattrs() -> Export {
         let mut x = Export::new();
         let MutateOp::Publish {
@@ -1961,7 +2203,14 @@ mod tests {
             unreachable!("the export is a publish");
         };
         *with = xattrs();
-        with.push(("security.capability".into(), b"cap".to_vec()));
+        for name in [
+            "security.capability",
+            "system.posix_acl_access",
+            "trusted.t",
+            "user.constellation.scratch",
+        ] {
+            with.push((name.into(), b"other".to_vec()));
+        }
         *mtime_ns = 123;
         x
     }
@@ -2013,9 +2262,19 @@ mod tests {
             reason: "refused".into(),
             ts_unix: 7,
         };
-        materialize_remote(&x.meta, &core, &x.forward, 2, x.rid, &x.op, &refusal, &[])
-            .await
-            .unwrap()
+        materialize_remote(
+            &x.meta,
+            &core,
+            &x.forward,
+            2,
+            seq_of(&x.meta, x.rid),
+            x.rid,
+            &x.op,
+            &refusal,
+            &[],
+        )
+        .await
+        .unwrap()
     }
 
     /// An xattr that cannot be set is left out and the content kept; one not
@@ -2101,6 +2360,7 @@ mod tests {
             &x.core(At::Crash),
             &x.forward,
             2,
+            seq_of(&x.meta, x.rid),
             x.rid,
             &x.op,
             &refusal,
@@ -2116,6 +2376,7 @@ mod tests {
                 &x.core(At::Content),
                 &x.forward,
                 2,
+                seq_of(&x.meta, x.rid),
                 x.rid,
                 &x.op,
                 &refusal,
@@ -2300,6 +2561,9 @@ mod tests {
                 x.rid.seq
             )]
         );
+        let name = &names_in(&x.meta, dir.ino)[0];
+        let a = x.meta.lookup(dir.ino, name).unwrap().unwrap();
+        assert_eq!((a.uid, a.gid, a.mode & 0o7777), (0, 0, 0o600));
     }
 
     #[tokio::test]
@@ -2316,6 +2580,7 @@ mod tests {
             &x.core(At::Content),
             &x.forward,
             2,
+            seq_of(&x.meta, x.rid),
             x.rid,
             &x.op,
             &refusal,
@@ -2370,5 +2635,362 @@ mod tests {
         let beside = x.holder.lookup(x.dir(), &format!("{name}~1")).unwrap();
         let beside = beside.expect("the next name").ino;
         assert_eq!(x.holder.manifest(beside).unwrap(), some(EXPORT));
+    }
+
+    fn seq_of(meta: &Meta, rid: Rid) -> u64 {
+        let queue = meta.pending_replays().unwrap();
+        queue
+            .iter()
+            .find(|q| q.rid == rid)
+            .map_or(0, |q| q.queue_seq)
+    }
+
+    /// An empty local file `vol/f` with xattrs, and a refused entry about it:
+    /// a copy with xattrs and no content.
+    fn empty_file_with_xattrs() -> Export {
+        let mut x = Export::new();
+        let ino = x.meta.create(x.parent, "f", 0o640, 1000, 1000).unwrap().ino;
+        set_xattrs(&x.meta, ino);
+        x.op = MutateOp::Setattr {
+            ino,
+            mode: Some(0o600),
+            uid: None,
+            gid: None,
+            size: None,
+            atime_ns: None,
+            mtime_ns: None,
+        };
+        x
+    }
+
+    /// A lagging replica's free name is another's file at the holder, or an
+    /// earlier marker was replaced: no xattr is put on it.
+    #[tokio::test]
+    async fn no_xattr_goes_on_a_file_this_export_did_not_make() {
+        for (uid, mode) in [(2000, 0o600), (1000, 0o640)] {
+            let mut x = empty_file_with_xattrs();
+            x.meta
+                .mkdir(x.parent, CONFLICT_DIR, 0o700, 1000, 1000)
+                .unwrap();
+            x.holder = x.successor();
+            let name = conflict_dentry_name("f", 2, 7, x.rid.seq);
+            let theirs = x.holder.create(x.dir(), &name, mode, uid, 1000);
+            let theirs = theirs.unwrap().ino;
+            let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (meta, holder) = (x.meta.clone(), x.holder.clone());
+            tokio::spawn(async move {
+                while let Some(req) = sync_rx.recv().await {
+                    let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                        continue;
+                    };
+                    let outcome = match execute_mutate(&holder, &op, Some(rid)) {
+                        Ok(records) => {
+                            meta.apply_records(&records).unwrap();
+                            MutateOutcome::Accepted { epoch: 1, records }
+                        }
+                        Err(e) => {
+                            meta.apply_records(&records(&holder)).unwrap();
+                            constellation_authority::refused_outcome(&e)
+                        }
+                    };
+                    let _ = reply.send(ClientReply::Outcome(outcome));
+                }
+            });
+            assert!(run_on(&x, sync_tx).await);
+            assert_eq!(xattrs_of(&x.holder, theirs).unwrap(), Vec::new(), "{uid}");
+            let beside = x.holder.lookup(x.dir(), &format!("{name}~1")).unwrap();
+            let beside = beside.expect("the next name").ino;
+            assert_eq!(xattrs_of(&x.holder, beside).unwrap(), xattrs(), "{uid}");
+        }
+    }
+
+    /// The name is taken over between the create's acceptance and the look:
+    /// what is there was not made here.
+    #[tokio::test]
+    async fn a_name_retaken_after_the_create_is_not_written_into() {
+        let x = Export::new();
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let meta = x.meta.clone();
+        let theirs = Arc::new(std::sync::Mutex::new(None));
+        let made = theirs.clone();
+        tokio::spawn(async move {
+            while let Some(req) = sync_rx.recv().await {
+                let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                    continue;
+                };
+                let records = execute_mutate(&meta, &op, Some(rid)).unwrap();
+                if let MutateOp::Create { parent, name, .. } = &op {
+                    let mut theirs = made.lock().unwrap();
+                    if theirs.is_none() {
+                        meta.unlink(*parent, name).unwrap();
+                        let other = meta.create(*parent, name, 0o600, 2000, 2000);
+                        *theirs = Some(other.unwrap().ino);
+                    }
+                }
+                let outcome = MutateOutcome::Accepted { epoch: 1, records };
+                let _ = reply.send(ClientReply::Outcome(outcome));
+            }
+        });
+        assert!(run_on(&x, sync_tx).await);
+        let theirs = theirs.lock().unwrap().expect("retaken");
+        assert_eq!(x.meta.manifest(theirs).unwrap(), None);
+        assert_eq!(x.copies()[1].1, some(EXPORT));
+    }
+
+    #[tokio::test]
+    async fn two_rows_of_one_rid_are_told_apart() {
+        let x = Export::new();
+        let first = seq_of(&x.meta, x.rid);
+        let later = Refusal {
+            reason: "refused".into(),
+            ts_unix: 9,
+        };
+        x.meta
+            .queue_refused_replay(x.rid, &x.op, later.clone())
+            .unwrap();
+        let second = x
+            .meta
+            .pending_replays()
+            .unwrap()
+            .into_iter()
+            .find(|q| q.queue_seq != first)
+            .expect("the second row")
+            .queue_seq;
+        let core = x.core(At::Content);
+        assert!(
+            attempt_conflict_copy(
+                &x.meta,
+                &core,
+                &x.forward,
+                2,
+                second,
+                x.rid,
+                &x.op,
+                &later,
+                &[],
+            )
+            .await
+        );
+        assert_eq!(x.copies()[0].0, conflict_dentry_name("f", 2, 9, x.rid.seq));
+    }
+
+    /// Another's directory, or one others can enter, is not used: the copy
+    /// goes under the next name, and past the numbered names under one of its
+    /// own, found again.
+    #[tokio::test]
+    async fn only_a_conflict_directory_of_ours_is_used() {
+        for (uid, mode) in [(2000, 0o700), (1000, 0o750), (1000, 0o777)] {
+            let x = Export::new();
+            let theirs = x.meta.mkdir(x.parent, CONFLICT_DIR, mode, uid, 1000);
+            let theirs = theirs.unwrap().ino;
+            assert!(x.run(At::Content, 7).await);
+            assert_eq!(
+                names_in(&x.meta, theirs),
+                Vec::<String>::new(),
+                "{uid} {mode}"
+            );
+            let other = x.meta.lookup(x.parent, &suffixed(CONFLICT_DIR, 1)).unwrap();
+            assert_eq!(names_in(&x.meta, other.expect("next").ino).len(), 1);
+        }
+        let x = Export::new();
+        for n in 0..=SUFFIX_CAP {
+            x.meta
+                .mkdir(x.parent, &suffixed(CONFLICT_DIR, n), 0o777, 2000, 2000)
+                .unwrap();
+        }
+        assert!(!x.run(At::Crash, 7).await);
+        for ts in [8, 9] {
+            assert!(x.run(At::Content, ts).await);
+        }
+        let ours: Vec<String> = names_in(&x.meta, x.parent)
+            .into_iter()
+            .filter(|n| n.starts_with(&format!("{CONFLICT_DIR}~x")))
+            .collect();
+        assert_eq!(ours.len(), 1, "{ours:?}");
+        let dir = x.meta.lookup(x.parent, &ours[0]).unwrap().unwrap();
+        assert_eq!(names_in(&x.meta, dir.ino).len(), 1);
+    }
+
+    /// Every content step refused: one attempt makes a bounded number of
+    /// files and leaves the entry queued.
+    #[tokio::test]
+    async fn an_attempt_takes_a_bounded_number_of_new_names() {
+        let x = Export::new();
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let meta = x.meta.clone();
+        tokio::spawn(async move {
+            let mut steps = 0;
+            while let Some(req) = sync_rx.recv().await {
+                let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                    continue;
+                };
+                steps += 1;
+                // Unbounded, this would not end: stop answering.
+                if steps > 4 * SUFFIX_CAP {
+                    continue;
+                }
+                if let MutateOp::SetManifest { ino, .. } = &op {
+                    write(&meta, *ino, USER);
+                }
+                let outcome = match execute_mutate(&meta, &op, Some(rid)) {
+                    Ok(records) => MutateOutcome::Accepted { epoch: 1, records },
+                    Err(e) => constellation_authority::refused_outcome(&e),
+                };
+                let _ = reply.send(ClientReply::Outcome(outcome));
+            }
+        });
+        assert!(!run_on(&x, sync_tx).await);
+        let want = (SUFFIX_CAP + 1 + FRESH_CAP) as usize;
+        assert_eq!(x.copies().len(), want);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_inodes_copy_takes_its_queued_creates_place() {
+        let mut x = Export::new();
+        let gone: Ino = (5 << 40) | 7;
+        let create = MutateOp::Create {
+            parent: x.parent,
+            name: "n".into(),
+            ino: gone,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1001,
+        };
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        let other = Rid { seq: 12, ..x.rid };
+        x.meta
+            .queue_refused_replay(other, &create, refusal)
+            .unwrap();
+        x.op = MutateOp::SetManifest {
+            ino: gone,
+            base_manifest: None,
+            manifest: EXPORT.to_vec(),
+            size: 17,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        assert!(x.run(At::Content, 7).await);
+        let name = conflict_dentry_name("n", 2, 7, x.rid.seq);
+        assert_eq!(x.copies(), vec![(name.clone(), some(EXPORT))]);
+        let a = x.meta.lookup(x.dir(), &name).unwrap().unwrap();
+        assert_eq!((a.uid, a.gid, a.mode & 0o7777), (1000, 1001, 0o600));
+    }
+
+    /// Nothing but files and symlinks is copied from an inode or a special
+    /// node's create, and never as an empty regular file.
+    #[tokio::test]
+    async fn a_directory_or_special_file_is_not_copied_as_a_file() {
+        let fifo = InodeKind::Fifo.as_u8();
+        for case in ["mknod", "setattr-dir", "setattr-fifo", "link-fifo", "gone"] {
+            let mut x = Export::new();
+            let node = |meta: &Meta, parent| {
+                let ino = meta.allocate_ino(parent).unwrap();
+                meta.mknod_at(
+                    parent,
+                    "p",
+                    ino,
+                    InodeKind::Fifo,
+                    0o600,
+                    1000,
+                    1000,
+                    Default::default(),
+                )
+                .unwrap();
+                ino
+            };
+            let setattr = |ino| MutateOp::Setattr {
+                ino,
+                mode: Some(0o600),
+                uid: None,
+                gid: None,
+                size: None,
+                atime_ns: None,
+                mtime_ns: None,
+            };
+            x.op = match case {
+                "mknod" => MutateOp::Mknod {
+                    parent: x.parent,
+                    name: "p".into(),
+                    ino: (5 << 40) | 7,
+                    kind: fifo,
+                    mode: 0o600,
+                    uid: 1000,
+                    gid: 1000,
+                    rdev: Default::default(),
+                },
+                "setattr-dir" => setattr(x.parent),
+                "setattr-fifo" => setattr(node(&x.meta, x.parent)),
+                "link-fifo" => MutateOp::Link {
+                    ino: node(&x.meta, x.parent),
+                    parent: x.parent,
+                    name: "q".into(),
+                },
+                _ => setattr((5 << 40) | 7),
+            };
+            assert!(x.run(At::Content, 7).await, "{case}");
+            for dir in [ROOT_INO, x.parent] {
+                assert!(
+                    x.meta.lookup(dir, CONFLICT_DIR).unwrap().is_none(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The driver forgets an entry only on `true`.
+    #[tokio::test]
+    async fn a_failed_attempt_is_not_reported_done() {
+        let x = local_file("setattr");
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        let attempt = || async {
+            let core = x.core(At::Content);
+            let seq = seq_of(&x.meta, x.rid);
+            attempt_conflict_copy(
+                &x.meta,
+                &core,
+                &x.forward,
+                2,
+                seq,
+                x.rid,
+                &x.op,
+                &refusal,
+                &[],
+            )
+            .await
+        };
+        constellation_meta::fail_reads_on_this_thread_for_tests("manifest", 0, 1);
+        assert!(!attempt().await);
+        assert_eq!(x.meta.pending_replays().unwrap().len(), 1);
+        assert!(attempt().await);
+    }
+
+    #[test]
+    fn an_empty_manifest_is_not_committed() {
+        let meta = Meta::open_in_memory().unwrap();
+        let ino = meta.create(ROOT_INO, "f", 0o600, 0, 0).unwrap().ino;
+        let op = MutateOp::SetManifest {
+            ino,
+            base_manifest: None,
+            manifest: Vec::new(),
+            size: 0,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        assert!(matches!(
+            execute_mutate(&meta, &op, None),
+            Err(constellation_meta::MetaError::Invalid(_))
+        ));
+        assert_eq!(meta.manifest(ino).unwrap(), None);
+        let published = meta.publish_file(ROOT_INO, "p", 77, 0o600, 0, 0, 0, b"", 0, &[], false);
+        assert!(matches!(
+            published,
+            Err(constellation_meta::MetaError::Invalid(_))
+        ));
     }
 }

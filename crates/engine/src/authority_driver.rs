@@ -5297,17 +5297,11 @@ impl Driver {
                             reason,
                             ts_unix: constellation_fs_core::types::now_ns() / 1_000_000_000,
                         };
-                        let ok = match crate::recovery::materialize_remote(
-                            &meta, &sync_tx, &forward, node_id, rid, &op, &refusal, &roots,
+                        let ok = crate::recovery::attempt_conflict_copy(
+                            &meta, &sync_tx, &forward, node_id, queue_seq, rid, &op, &refusal,
+                            &roots,
                         )
-                        .await
-                        {
-                            Ok(made) => made,
-                            Err(error) => {
-                                tracing::debug!(%error, ?rid, "conflict copy attempt failed");
-                                false
-                            }
-                        };
+                        .await;
                         let _ = tx.send(Internal::Event(Event::ConflictCopyDone { queue_seq, ok }));
                     });
                 }

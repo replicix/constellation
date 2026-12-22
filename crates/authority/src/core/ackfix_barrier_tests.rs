@@ -377,6 +377,19 @@ fn u8c_a_write_the_log_refused_fails_the_barrier() {
     assert!(error.starts_with(P1), "{error}");
 }
 
+/// An attempt that did not finish the copy leaves the entry queued.
+#[test]
+fn an_unfinished_conflict_copy_keeps_its_entry() {
+    let (mut h, ex) = requester_with_shadows(&["a"]);
+    let mut d = Drive::default();
+    strand_and_refuse(&mut h, ex[0].rid, &mut d);
+    let queue = h.meta.pending_replays().unwrap();
+    let mut out = Vec::new();
+    h.core
+        .on_conflict_copy_done(h.clk(), queue[0].queue_seq, false, &h.meta, &mut out);
+    assert_eq!(h.meta.pending_replays().unwrap().len(), 1);
+}
+
 /// U8c2: the strand came before the fsync. (a) The acknowledged replay is
 /// pending at admission, so it is in the barrier's snapshot; it is refused
 /// before a round has ended, and the barrier fails.
