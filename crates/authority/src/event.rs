@@ -718,6 +718,9 @@ pub struct DoubtFence {
     /// and may have been acknowledged, so it is neither fenced by a floor
     /// nor judged by an echo (it is not a requester's fresh attempt).
     pub from_journal: bool,
+    /// ADR-101: `deps.pending` as it was when the op was submitted
+    /// (`ClientOp::rests_on`). `None`: it named no journal then.
+    pub rests_on: Option<constellation_meta::JournalPos>,
 }
 
 /// Messages between cores. The driver maps these to and from

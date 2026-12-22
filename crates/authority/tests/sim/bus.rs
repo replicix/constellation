@@ -838,6 +838,7 @@ mod o7_tests {
             df: DoubtFence {
                 pins: Vec::new(),
                 from_journal,
+                rests_on: None,
             },
         }
     }

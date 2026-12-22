@@ -43,6 +43,9 @@ pub(crate) struct Fence {
     /// ADR-88: the forward is a replay of a journal row, which executed
     /// before and may have been acknowledged: no floor and no echo fences it.
     pub from_journal: bool,
+    /// ADR-101: what a peer's op named of a root's journal at its submission
+    /// (`ClientOp::rests_on`; this node's own op has it there).
+    pub rests_on: Option<constellation_meta::JournalPos>,
 }
 
 /// `Fence::touched_gen` of a rid whose send history is not known here (a

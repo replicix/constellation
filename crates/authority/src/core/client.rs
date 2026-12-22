@@ -452,6 +452,11 @@ pub(crate) struct ClientOp {
     /// afresh before it proceeds, so they order after the replays it
     /// waited for.
     pub deps_held: bool,
+    /// ADR-101: `deps.pending` at the submission, never raised (`deps` are,
+    /// when they are taken afresh). Whether the op rests on a change of the
+    /// root's own that was taken back since is judged on it
+    /// (`Replica::stranded_causes`).
+    pub rests_on: Option<constellation_meta::JournalPos>,
     /// ADR-69: the op's causal past names more streams than a position
     /// carries, past what the applied log holds: the whole of it, as it
     /// was when the op first overflowed (`SessionState::deps_wide`), and the
@@ -1424,6 +1429,7 @@ impl Core {
                 inbox_since: None,
                 inbox_durable_at: None,
                 inbox_keys,
+                rests_on: deps.pending,
                 deps,
                 also_client: false,
                 deps_held: false,
@@ -2840,7 +2846,7 @@ impl Core {
         if c.ns_counted_req.is_some() {
             c.ns_open_sends = c.ns_open_sends.saturating_add(1);
         }
-        let deps = c.deps;
+        let (deps, rests_on) = (c.deps, c.rests_on);
         let echo = Self::forward_echo(
             c,
             &self.echo_stamps,
@@ -2868,6 +2874,7 @@ impl Core {
                 df: crate::event::DoubtFence {
                     pins: floor.pins,
                     from_journal,
+                    rests_on,
                 },
             },
         });
@@ -5874,6 +5881,7 @@ impl Core {
                     echo: None,
                     run_by: None,
                     from_journal: matches!(c.origin, Origin::Replay { .. }),
+                    rests_on: c.rests_on,
                 },
             )
         }) else {
@@ -8905,6 +8913,7 @@ impl Core {
         c.probe_tick = tick;
         c.mark_sent();
         let (deps, op, tag) = (c.deps, c.op.clone(), c.tag.clone());
+        let rests_on = c.rests_on;
         let (settle, touched_gen, inbox_ever) = (c.settle, c.touched_gen, c.inbox_ever);
         let echo = Self::forward_echo(
             c,
@@ -8933,6 +8942,7 @@ impl Core {
                 df: crate::event::DoubtFence {
                     pins: floor.pins,
                     from_journal,
+                    rests_on,
                 },
             },
         });

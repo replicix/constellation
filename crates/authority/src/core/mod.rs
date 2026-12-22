@@ -5078,6 +5078,8 @@ impl Core {
                         echo,
                         run_by: None,
                         from_journal: df.from_journal,
+                        // (Named nothing at first: judged by what it names now.)
+                        rests_on: df.rests_on.or(deps.pending),
                     },
                     replica,
                     out,

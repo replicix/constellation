@@ -11,6 +11,7 @@ pub(crate) fn df_to_wire(d: DoubtFence) -> WireDoubtFence {
     WireDoubtFence {
         pins: d.pins,
         from_journal: d.from_journal,
+        rests_on: d.rests_on.map(|at| (at.epoch, at.jseq)),
     }
 }
 
@@ -18,6 +19,7 @@ pub(crate) fn df_from_wire(d: WireDoubtFence) -> DoubtFence {
     DoubtFence {
         pins: d.pins,
         from_journal: d.from_journal,
+        rests_on: (d.rests_on).map(|(epoch, jseq)| constellation_meta::JournalPos { epoch, jseq }),
     }
 }
 
@@ -89,6 +91,7 @@ mod tests {
         let df = df_to_wire(DoubtFence {
             pins,
             from_journal: true,
+            rests_on: None,
         });
         assert_eq!(df.pins.len(), constellation_meta::MAX_PIN_RANGES);
         let payload = Payload::MutateRequest {

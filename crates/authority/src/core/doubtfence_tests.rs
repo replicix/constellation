@@ -304,6 +304,7 @@ fn doubtfence_a_journal_replay_is_not_judged_by_an_echo() {
     let df = DoubtFence {
         pins: Vec::new(),
         from_journal: true,
+        rests_on: None,
     };
     let out = h.step_archived(fwd(2, 1, 1, op, (false, 0), Some(echo), df));
     assert!(
@@ -329,6 +330,7 @@ fn doubtfence_d11c_a_copy_below_the_floor_is_not_run() {
     let df = DoubtFence {
         pins: vec![(5, 5)],
         from_journal: false,
+        rests_on: None,
     };
     let out = h.step_archived(fwd(2, 1, 9, op, (false, 8), Some(echo), df));
     assert!(
@@ -376,6 +378,7 @@ fn doubtfence_d9k_a_journal_replay_below_the_floor_runs() {
     let df = DoubtFence {
         pins: Vec::new(),
         from_journal: true,
+        rests_on: None,
     };
     let out = h.step_archived(fwd(2, 2, 3, op, (false, 0), None, df));
     assert!(
@@ -467,6 +470,7 @@ fn doubtfence_d11l_a_retry_by_rid_does_not_revive_a_pruned_dead_rid() {
     let df = DoubtFence {
         pins: vec![(6, 6)],
         from_journal: false,
+        rests_on: None,
     };
     let out = h.step_archived(fwd(2, 4, 6, op, (false, 12), Some(echo), df));
     assert_eq!(
@@ -551,6 +555,7 @@ fn doubtfence_d11l_a_floor_that_cannot_be_read_holds_the_copy() {
     let df = DoubtFence {
         pins: vec![(6, 6)],
         from_journal: false,
+        rests_on: None,
     };
     let echo = h.echo_now(window(&h));
     h.meta.fail_floor_reads_for_tests(1);
@@ -1117,6 +1122,7 @@ fn doubtfence_d11h_the_holder_journals_a_requesters_floor() {
     let df = DoubtFence {
         pins: vec![(3, 3)],
         from_journal: false,
+        rests_on: None,
     };
     let _ = h.step_archived(fwd(2, 1, 9, op, (false, 8), Some(echo), df.clone()));
     assert_eq!(
@@ -1153,6 +1159,7 @@ fn doubtfence_d11h2_no_floor_is_journaled_while_the_tenure_is_released() {
     let df = DoubtFence {
         pins: vec![(3, 3)],
         from_journal: false,
+        rests_on: None,
     };
     let _ = h.step_archived(fwd(2, 1, 9, op, (false, 8), Some(echo), df.clone()));
     h.advance(window(&h) + 1);

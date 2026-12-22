@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 pub struct WireDoubtFence {
     pub pins: Vec<(u64, u64)>,
     pub from_journal: bool,
+    /// `(epoch, jseq)`.
+    pub rests_on: Option<(u64, u64)>,
 }
 
 /// ALPN for direct (non-gossip) requests. Versioned so a future
@@ -2206,13 +2208,14 @@ mod tests {
                 df: WireDoubtFence {
                     pins: vec![(3, 5), (7, 7)],
                     from_journal: true,
+                    rests_on: Some((4, 11)),
                 },
             };
             let frame = encode_payload(&payload).unwrap();
             let got = decode_payload(&frame[4..]).unwrap();
             assert!(matches!(
                 got,
-                Payload::MutateRequest { settle: s, routed_gen: 7, touched_gen: u64::MAX, inbox_ever: true, echo: Some(WireEcho { stamp: WireStamp { node: 3, clock: 5, honour: 9 }, elapsed_ms: 1, budget_ms: 2 }), df: WireDoubtFence { from_journal: true, .. }, .. }
+                Payload::MutateRequest { settle: s, routed_gen: 7, touched_gen: u64::MAX, inbox_ever: true, echo: Some(WireEcho { stamp: WireStamp { node: 3, clock: 5, honour: 9 }, elapsed_ms: 1, budget_ms: 2 }), df: WireDoubtFence { from_journal: true, rests_on: Some((4, 11)), .. }, .. }
                     if s == settle
             ));
         }

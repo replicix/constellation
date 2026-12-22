@@ -106497,6 +106497,7 @@ mod route_fence_executor {
             echo: None,
             run_by: None,
             from_journal: false,
+            rests_on: None,
         };
         let now = h.clk();
         assert!(
@@ -106541,6 +106542,7 @@ mod route_fence_executor {
             echo: None,
             run_by: None,
             from_journal: false,
+            rests_on: None,
         };
         let now = h.clk();
         for routed in [0, 7] {
@@ -106611,6 +106613,7 @@ mod route_fence_executor {
             echo: None,
             run_by: None,
             from_journal: false,
+            rests_on: None,
         };
         assert!(h
             .core
@@ -107613,6 +107616,7 @@ mod route_fence_executor {
             echo: h.auto_echo.then(|| h.echo_now(h.core.dl_t().settle_window)),
             run_by: None,
             from_journal: false,
+            rests_on: None,
         };
         let mut out = Vec::new();
         let now = h.clk();
@@ -107692,6 +107696,7 @@ mod route_fence_executor {
             echo: Some(h.echo_now(h.core.dl_t().settle_window)),
             run_by: None,
             from_journal: false,
+            rests_on: None,
         };
         let mut out = Vec::new();
         let now = h.clk();
@@ -114335,6 +114340,14 @@ mod root_own_sticky {
     /// The root's own stream on `dirs[0]`, and an op of `rid`, a value of an
     /// xattr there, that is queued for replay.
     fn own_stream_and_a_replay() -> (Harness, Vec<Ino>, u64, u64, Rid) {
+        let (h, dirs, own, far) = own_stream_with_all_shipped();
+        let rid = h.rid(9);
+        let op = value_of(dirs[0], "one");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        (h, dirs, own, far, rid)
+    }
+
+    fn own_stream_with_all_shipped() -> (Harness, Vec<Ino>, u64, u64) {
         let (mut h, dirs, own, far) = own_stream_beside_an_unshipped_append();
         let tip = h.meta.journal_tip().unwrap();
         constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
@@ -114342,10 +114355,7 @@ mod root_own_sticky {
             last_write: WaitMs(0),
             acked_seqs: Vec::new(),
         });
-        let rid = h.rid(9);
-        let op = value_of(dirs[0], "one");
-        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
-        (h, dirs, own, far, rid)
+        (h, dirs, own, far)
     }
 
     fn value_of(ino: Ino, value: &str) -> MutateOp {
@@ -114747,6 +114757,179 @@ mod root_own_sticky {
         }
     }
 
+    /// Everything in the journal ships, and the core is told.
+    fn ship_all(h: &mut Harness) -> Vec<Action> {
+        let through = h.meta.journal_tip().unwrap();
+        let seqs = h.meta.journal_seqs_between(1, through).unwrap();
+        h.meta.ack_journal_rows_at(&seqs, 1).unwrap();
+        h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: seqs,
+        })
+    }
+
+    /// The root wrote content to a file, and it is lost: `drop-held` gives it up.
+    fn a_write_to_drop(h: &mut Harness) -> Ino {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        let file = h.meta.create(ROOT_INO, "cause", 0o644, 0, 0).unwrap().ino;
+        ship_all(h);
+        let lost = replicix_chunkfmt::ChunkHash::of(b"lost");
+        let write = MutateOp::SetManifest {
+            ino: file,
+            base_manifest: None,
+            manifest: Manifest {
+                layout: replicix_chunkfmt::ChunkLayout::new(4096),
+                file_len: 7,
+                chunks: ChunkInfo::Inline([(0u64, lost)].into()),
+            }
+            .encode(),
+            size: 7,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+        constellation_meta::execute_mutate(&h.meta, &write, Some(h.rid(50))).unwrap();
+        h.meta.add_pending_upload(&lost, file).unwrap();
+        h.meta
+            .note_unrecoverable_chunks(&[(lost, file)], false)
+            .unwrap();
+        assert_eq!(size_of(h, file), 7, "premise: visible");
+        file
+    }
+
+    fn size_of(h: &Harness, file: Ino) -> u64 {
+        h.meta.getattr(file).unwrap().unwrap().size
+    }
+
+    /// The drop, and the ship of its refusal, in the tenure of the write.
+    fn drop_and_ship(h: &mut Harness, file: Ino) -> Vec<Action> {
+        h.meta.drop_held(file, 1234).unwrap();
+        assert_eq!(size_of(h, file), 0, "premise: taken back");
+        ship_all(h)
+    }
+
+    /// An own-stream op that was submitted while its client could read a change
+    /// is refused once the change is dropped, also when it takes its `deps`
+    /// afresh after the refusal: held for this node's replays, or for the
+    /// overflow of its `deps`.
+    #[test]
+    fn an_op_that_takes_its_deps_afresh_after_a_drop_still_rests_on_the_dropped_change() {
+        for overflow in [false, true] {
+            let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+            let file = a_write_to_drop(&mut h);
+            let mut gens = Vec::new();
+            if !overflow {
+                let replay = value_of(dirs[0], "one");
+                h.meta
+                    .queue_replay(h.rid(9), &replay, &Default::default())
+                    .unwrap();
+            } else {
+                for i in 0..9u64 {
+                    let mut p = constellation_meta::Position::ZERO;
+                    assert!(p.streams.raise((7u64 << 32) | (100 + i), 3));
+                    h.meta.session().note_frontier(&p);
+                    gens.push((7u64 << 32) | (100 + i));
+                }
+            }
+            let (rid, mut all) = submit_in(&mut h, 1, dirs[0], "marker");
+            let c = &h.core.clients[&rid];
+            assert_eq!((c.deps_held, c.wide.is_some()), (!overflow, overflow));
+            all.extend(drop_and_ship(&mut h, file));
+            // (The journal goes on: fresh `deps` name this.)
+            h.meta.create(ROOT_INO, "later", 0o644, 0, 0).unwrap();
+            for gen in gens {
+                h.meta.session().note_shipped(gen, 3);
+            }
+            for _ in 0..20 {
+                all.extend(drain_for(&mut h, 1));
+                all.extend(some_ticks(&mut h));
+                all.extend(ship_all(&mut h));
+            }
+            assert!(!accepted(&all, rid), "{overflow}: ran without its cause");
+            assert!(h.meta.lookup(dirs[0], "marker").unwrap().is_none());
+            assert!(
+                replies(&all).iter().any(|(r, _)| *r == rid),
+                "{overflow}: it hangs"
+            );
+        }
+    }
+
+    /// The same for a peer's op: its requester says what the op named when it
+    /// was submitted, beside the `deps` it goes by now.
+    #[test]
+    fn a_peers_op_is_judged_by_what_it_named_at_its_submission() {
+        for early in [false, true] {
+            let (mut h, dirs, own, _) = own_stream_with_all_shipped();
+            let file = a_write_to_drop(&mut h);
+            let at = |h: &Harness| {
+                Some(constellation_meta::JournalPos {
+                    epoch: h.meta.holder_epoch(),
+                    jseq: h.meta.journal_tip().unwrap(),
+                })
+            };
+            let before = at(&h);
+            drop_and_ship(&mut h, file);
+            let now = at(&h);
+            assert!(before < now, "premise");
+            let deps = constellation_meta::Position {
+                pending: now,
+                ..constellation_meta::Position::ZERO
+            };
+            let op = value_of(dirs[0], "peer");
+            let mut request = forward(own, op, deps);
+            if let Event::Peer {
+                msg: PeerMsg::MutateRequest { df, .. },
+                ..
+            } = &mut request
+            {
+                df.rests_on = if early { before } else { now };
+            }
+            h.step_archived(request);
+            some_ticks(&mut h);
+            let rid = Rid {
+                node: 2,
+                incarnation: 1,
+                seq: 50,
+            };
+            assert_eq!(runs_of(&h, rid), usize::from(!early), "{early}");
+        }
+    }
+
+    /// The known limit of ADR-101: which of this node's programs read a dropped
+    /// change is not known. An op submitted after the drop runs, in the tenure of
+    /// the drop or in a later one, whatever its program read before.
+    #[test]
+    fn a_program_that_read_a_dropped_change_goes_on_after_the_drop() {
+        for later_tenure in [false, true] {
+            let (mut h, dirs, _, _) = own_stream_with_all_shipped();
+            let file = a_write_to_drop(&mut h);
+            let read_at = Replica::journal_position(&h.meta, 1);
+            assert!(read_at.is_some(), "premise");
+            drop_and_ship(&mut h, file);
+            let mut all = Vec::new();
+            // (So that an op names the journal at all: a row not shipped.)
+            h.meta.create(ROOT_INO, "later", 0o644, 0, 0).unwrap();
+            let mut seen = constellation_meta::Position::ZERO;
+            seen.pending = Replica::journal_position(&h.meta, 1);
+            h.meta.session().note_frontier(&seen);
+            all.extend(ship_all(&mut h));
+            if later_tenure {
+                all.extend(tenure_ends(&mut h));
+                all.extend(strand_after_the_tenure(&mut h));
+                let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+                Replica::apply_segment(&h.meta, seq, 2, 1_000, &[], &[], &[]).unwrap();
+            }
+            let named = h.meta.session().deps().unwrap().pending;
+            assert!(named > read_at, "premise: {named:?}");
+            let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+            all.extend(out);
+            for _ in 0..5 {
+                all.extend(some_ticks(&mut h));
+            }
+            assert!(accepted(&all, rid), "{later_tenure}: {all:?}");
+        }
+    }
+
     /// Behind the gate no plan leads to the root's word, also for the keys of its
     /// own live stream: the tail and the inbox are not all here yet.
     #[test]
@@ -115070,7 +115253,9 @@ mod root_own_sticky {
 
     fn reached(h: &Harness, own: u64, op: &MutateOp) -> bool {
         let none = constellation_meta::Position::ZERO;
-        h.core.judge_stream_op(own, 0, &none, Some(op), &h.meta) == super::delegate::StreamTurn::Run
+        h.core
+            .judge_stream_op(own, 0, (&none, None), Some(op), &h.meta)
+            == super::delegate::StreamTurn::Run
     }
 
     /// A subtree that came from another stream whose last rows are appended
@@ -120575,6 +120760,34 @@ mod deps_overflow {
         assert!(h.core.clients[&rid].wide.is_none());
     }
 
+    /// ADR-101: the op is sent with fresh `deps` once released, and with what it
+    /// named of the root's journal when it was submitted.
+    #[test]
+    fn a_released_op_tells_its_holder_what_it_named_at_its_submission() {
+        let mut h = Harness::new(1);
+        h.core.cfg.delegation = true;
+        h.core.lease.cached_holder = Some(2);
+        let gens = frontier_gens(&h, 9);
+        let hears_of = |h: &Harness, jseq: u64| {
+            let mut p = constellation_meta::Position::ZERO;
+            p.pending = Some(constellation_meta::JournalPos { epoch: 1, jseq });
+            h.meta.session().note_frontier(&p);
+            p.pending
+        };
+        let early = hears_of(&h, 10);
+        let (rid, _) = submit_create(&mut h, ROOT_INO, "m");
+        assert!(held(&h, rid), "premise");
+        let late = hears_of(&h, 25);
+        h.meta.session().note_shipped(gens[0], 3);
+        h.advance(50);
+        let out = tick(&mut h, rid);
+        let named = sends(&out).into_iter().find_map(|(_, m)| match m {
+            PeerMsg::MutateRequest { deps, df, .. } => Some((deps.pending, df.rests_on)),
+            _ => None,
+        });
+        assert_eq!(named, Some((late, early)), "{out:?}");
+    }
+
     /// The root's own rows: nine generations of rows appended (or executed)
     /// here and not shipped overflow too; the ship releases the op.
     #[test]
@@ -124744,6 +124957,7 @@ mod echo_holder {
                     echo: None,
                     run_by: None,
                     from_journal: false,
+                    rests_on: None,
                 },
                 held: false,
                 arrived,
@@ -124814,6 +125028,7 @@ mod echo_holder {
                             }
                         }),
                         from_journal: false,
+                        rests_on: None,
                     },
                 ),
                 false,
@@ -124890,6 +125105,7 @@ mod echo_holder {
                         echo: None,
                         run_by: Some(run_by),
                         from_journal: false,
+                        rests_on: None,
                     },
                 ),
                 false,

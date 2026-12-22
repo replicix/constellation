@@ -2916,7 +2916,7 @@ impl Core {
         deps: &Position,
         replica: &dyn Replica,
     ) -> bool {
-        self.judge_stream_op(gen, 0, deps, None, replica) == StreamTurn::Run
+        self.judge_stream_op(gen, 0, (deps, deps.pending), None, replica) == StreamTurn::Run
     }
 
     /// The turn of the op `rid` of `from` in stream `gen`; how long it waits
@@ -2932,14 +2932,20 @@ impl Core {
         rid: Rid,
         op: &MutateOp,
         deps: &Position,
+        fence: &super::holder::Fence,
         replica: &dyn Replica,
     ) -> StreamTurn {
+        let rests_on = if from == 0 {
+            (self.clients.get(&rid)).map_or(deps.pending, |c| c.rests_on)
+        } else {
+            fence.rests_on
+        };
         let replay = || {
             self.clients
                 .get(&rid)
                 .is_some_and(|c| matches!(c.origin, super::client::Origin::Replay { .. }))
         };
-        let mut turn = self.judge_stream_op(gen, from, deps, Some(op), replica);
+        let mut turn = self.judge_stream_op(gen, from, (deps, rests_on), Some(op), replica);
         // ADR-101: an op's client may have read a change of this node's own that
         // a strand took back since, also before a restart: the op waits until the
         // change is back, in any stream held here. (A restarted node that is not
@@ -3092,7 +3098,7 @@ impl Core {
         &self,
         gen: u64,
         from: NodeId,
-        deps: &Position,
+        (deps, rests_on): (&Position, Option<constellation_meta::JournalPos>),
         op: Option<&MutateOp>,
         replica: &dyn Replica,
     ) -> StreamTurn {
@@ -3114,7 +3120,7 @@ impl Core {
         // A change of this root's own that a deposition took back comes again
         // by its rid, or is refused: until the log says which, the op waits.
         if own {
-            match replica.stranded_causes(gen, deps) {
+            match replica.stranded_causes(gen, rests_on) {
                 Ok(StreamPremise::Holds) => {}
                 Ok(StreamPremise::Lost) if from == 0 => return lost,
                 _ => return StreamTurn::Absent,
@@ -5465,7 +5471,7 @@ impl Core {
         let reaches = if settle_like || self.cfg.skip_deleg_dep_wait {
             true
         } else {
-            let turn = self.stream_turn(now, gen, from, rid, op, &deps, replica);
+            let turn = self.stream_turn(now, gen, from, rid, op, &deps, &fence, replica);
             if turn == StreamTurn::Refuse {
                 (settle, settle_like) = (true, true);
             }
@@ -8889,7 +8895,8 @@ impl Core {
                 if p.unproven_at.is_some() && p.unproven_at == stamp {
                     continue;
                 }
-                let turn = self.stream_turn(now, gen, p.from, p.rid, &p.op, &p.deps, replica);
+                let turn =
+                    self.stream_turn(now, gen, p.from, p.rid, &p.op, &p.deps, &p.fence, replica);
                 let unproven = turn == StreamTurn::Unproven;
                 if unproven != p.unproven_at.is_some() || unproven {
                     judged.push((i, unproven));

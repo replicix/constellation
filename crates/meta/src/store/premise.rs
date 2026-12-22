@@ -463,9 +463,10 @@ impl Meta {
     }
 
     /// The rows `seqs` are in the log (before they go): what they say of a
-    /// change a strand took back is decided. Here, not at the next look at it:
-    /// only a row still in the journal says which tenure its seq belongs to.
-    /// (One load while no strand took any.)
+    /// change a strand took back in this tenure is decided. Here, not at the next
+    /// look at it: only a row still in the journal says which tenure its seq
+    /// belongs to. (What was taken back in an earlier tenure is lost to every op
+    /// that names it: the next look says so.) One load while no strand took any.
     pub(crate) fn note_shipped_taken_back_tx(
         &self,
         r: &impl Readable,
@@ -475,11 +476,16 @@ impl Meta {
         if !self.any_taken_back() {
             return Ok(());
         }
+        let epoch = self.holder_epoch();
         let mut stranded = self.root_changes_stranded.lock().unwrap();
-        if !(stranded.values().flat_map(|rows| rows.values())).any(|c| c.refused_at.is_none()) {
+        let undecided = |rows: &&mut BTreeMap<u64, TakenBack>| {
+            rows.values().any(|change| change.refused_at.is_none())
+        };
+        let Some(rows) = stranded.get_mut(&epoch).filter(undecided) else {
             return Ok(());
-        }
+        };
         for seq in seqs {
+            crate::store::read_faults::check("taken back outcome")?;
             let Some(v) = r.get(&self.journal_ks, journal::seq_key(*seq))? else {
                 continue;
             };
@@ -489,11 +495,9 @@ impl Meta {
                 _ => continue,
             };
             let tenure = super::local::tx_head_at(r, self, *seq)?.map(|(_, head)| head.epoch);
-            for (epoch, rows) in stranded.iter_mut() {
-                decide_taken_back(rows, rid, refused, |change| {
-                    (tenure == Some(*epoch) && *seq >= change.gone_from).then_some(*seq)
-                });
-            }
+            decide_taken_back(rows, rid, refused, |change| {
+                (tenure == Some(epoch) && *seq >= change.gone_from).then_some(*seq)
+            });
         }
         Ok(())
     }
@@ -521,18 +525,23 @@ impl Meta {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Whether every change of this root's own that `deps` reach and that a
-    /// strand took back is there again: in the log, by its rid, or in stream
-    /// `gen` itself. `Absent` until then; `Lost` once the log refused one, for
-    /// `deps` from before the refusal. Every later op of the tenure names the
-    /// change too (`deps` are a watermark), and rests on the state without it.
+    /// Whether every change of this root's own that an op submitted at
+    /// `rests_on` reaches and that a strand took back is there again: in the
+    /// log, by its rid, or in stream `gen` itself. `Absent` until then; `Lost`
+    /// once the log refused one, for an op from before the refusal. Every later
+    /// op of the tenure names the change too (the position is a watermark), and
+    /// rests on the state without it.
     /// (One load while no strand took any.)
     ///
     /// # Errors
     /// A store read that failed.
-    pub fn stranded_causes(&self, gen: u64, deps: &Position) -> Result<StreamPremise, MetaError> {
+    pub fn stranded_causes(
+        &self,
+        gen: u64,
+        rests_on: Option<JournalPos>,
+    ) -> Result<StreamPremise, MetaError> {
         use super::inbox::CompletedOutcome;
-        let Some(at) = deps.pending.filter(|_| self.any_taken_back()) else {
+        let Some(at) = rests_on.filter(|_| self.any_taken_back()) else {
             return Ok(StreamPremise::Holds);
         };
         let mut stranded = self.root_changes_stranded.lock().unwrap();
@@ -1175,9 +1184,8 @@ mod tests {
         }
 
         fn judge_at(&self, jseq: u64) -> StreamPremise {
-            let mut p = Position::ZERO;
-            p.pending = Some(JournalPos { epoch: 1, jseq });
-            self.stranded_causes(OWN, &p).unwrap()
+            let at = Some(JournalPos { epoch: 1, jseq });
+            self.stranded_causes(OWN, at).unwrap()
         }
 
         /// The rows up to the tip ship, as a ship's ack has it.
@@ -1327,6 +1335,50 @@ mod tests {
             StreamPremise::Holds,
             "after the refusal"
         );
+    }
+
+    /// An ack reads its rows for this only while a change that was taken back in
+    /// this tenure is not decided.
+    #[test]
+    fn an_ack_reads_no_row_again_unless_a_change_is_undecided() {
+        use crate::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
+        const READ: &str = "taken back outcome";
+        let reads_of_an_ack = |meta: &Meta, name: &str| {
+            meta.create(ROOT_INO, name, 0o644, 0, 0).unwrap();
+            let tip = meta.journal_tip().unwrap();
+            let seqs = meta.journal_seqs_between(1, tip).unwrap();
+            fail_reads_on_this_thread_for_tests(READ, 0, 1);
+            let acked = meta.ack_journal_rows_at(&seqs, 1).is_ok();
+            let left = armed_read_faults_for_tests(READ);
+            fail_reads_on_this_thread_for_tests(READ, 0, 0);
+            assert_eq!(acked, left == 1);
+            1 - left
+        };
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(1);
+        assert_eq!(
+            reads_of_an_ack(&meta, "a"),
+            0,
+            "nothing was ever taken back"
+        );
+
+        let (meta, _) = taken_back();
+        assert_eq!(reads_of_an_ack(&meta, "a"), 1, "undecided");
+        meta.set_holder_epoch(3);
+        assert_eq!(reads_of_an_ack(&meta, "b"), 0, "a later tenure");
+
+        let (meta, _) = taken_back();
+        let again = MutateOp::Mkdir {
+            parent: ROOT_INO,
+            name: "cause".into(),
+            ino: (1 << 40) | 99,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        crate::mutate::execute(&meta, &again, Some(rid(1, 1))).unwrap();
+        meta.ship_all();
+        assert_eq!(reads_of_an_ack(&meta, "a"), 0, "decided");
     }
 
     /// The prune that trims the outcome of a change nobody looked at since notes
