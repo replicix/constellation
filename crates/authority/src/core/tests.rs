@@ -114720,8 +114720,8 @@ mod root_own_sticky {
                 }),
             );
             let op = value_of(dirs[0], "one");
-            let batch = super::inbox_batch(1, 0, 9, &op);
-            let rid = h.rid(9);
+            let batch = super::inbox_batch(1, 0, 99, &op);
+            let rid = h.rid(99);
             h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
             drain_for(&mut h, 20);
             assert_eq!(runs_of(&h, rid), 0, "ran behind the gate");
@@ -114745,6 +114745,32 @@ mod root_own_sticky {
             assert!(h.meta.pending_replays().unwrap().is_empty());
             assert_eq!(h.core.stats.root_own_says_mine, 0, "{from_inbox}");
         }
+    }
+
+    /// Behind the gate no plan leads to the root's word, also for the keys of its
+    /// own live stream: the tail and the inbox are not all here yet.
+    #[test]
+    fn the_root_plans_nothing_for_its_own_stream_behind_the_gate() {
+        use crate::core::delegate::RecallPlan;
+        let (mut h, dirs, _, _, _) = own_stream_and_a_replay();
+        let keys = crate::core::holder::keys_of_op_in(&value_of(dirs[0], "one"), &h.meta);
+        let plan = |h: &mut Harness| {
+            let (now, mut out) = (h.clk(), Vec::new());
+            h.core
+                .deleg_recall_plan(now, true, &keys, &h.meta, &mut out)
+        };
+        assert!(matches!(plan(&mut h), RecallPlan::Hold(..)), "premise");
+        h.core.lease.gate = Some(PendingGate {
+            epoch: 2,
+            takeover: true,
+            marker_shipped: true,
+            drained: false,
+            fast_prev: false,
+            backup_tail_epoch: None,
+            shippable: true,
+            fence_only: false,
+        });
+        assert_eq!(plan(&mut h), RecallPlan::Gated);
     }
 
     /// The op's batch is still in an inbox: the offer only starts to withdraw
