@@ -307,7 +307,7 @@ pub(crate) struct ReadState {
     recall_by_req: BTreeMap<OpId, u64>,
     parked: BTreeMap<u64, Parked>,
     next_park: u64,
-    parked_rids: BTreeMap<Rid, u64>,
+    pub(super) parked_rids: BTreeMap<Rid, u64>,
     /// Plan 41 P41-01 (review S3): the grant recalls a local acknowledgement
     /// was still waiting for when its deadline aborted its durability park
     /// (`abort_durable_park_of`), by rid. The op's retry finds it completed

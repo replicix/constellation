@@ -6029,9 +6029,15 @@ impl Core {
                                 (self.clients.get_mut(&rid)).filter(|c| !c.may_run_here())
                             {
                                 c.sequencer_says_mine();
+                                self.stats.root_own_says_mine += 1;
                             }
                         }
                         if !self.offer_to_own_delegation(now, rid, replica, out) {
+                            // (The word was for this offer: the next one
+                            // looks again.)
+                            if let Some(c) = self.clients.get_mut(&rid) {
+                                c.unsay_mine();
+                            }
                             // The stream does not take it yet (the op was sent
                             // to a sequencer that may have run it, or the stream
                             // is not honoured): asked again after a back-off,

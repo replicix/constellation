@@ -5142,7 +5142,7 @@ impl Core {
 
     /// A parked op cannot execute here any more: the requester
     /// re-resolves (a redirect to the root, which recalls if it must).
-    fn answer_not_owner(
+    pub(crate) fn answer_not_owner(
         &mut self,
         now: Now,
         p: ParkedDeleg,
@@ -5162,6 +5162,8 @@ impl Core {
                 if c.phase == super::client::Phase::Recalling {
                     c.phase = super::client::Phase::Backoff;
                 }
+                // (The sequencer's word was for this stream.)
+                c.unsay_mine();
                 self.route(now, p.rid, replica, out);
             }
             return;

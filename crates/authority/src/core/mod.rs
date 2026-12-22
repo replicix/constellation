@@ -2000,6 +2000,9 @@ pub struct Stats {
     /// root such an op ends at its deadline instead of running (it is in
     /// doubt: the root may have run it).
     pub deleg_retry_asked_root: u64,
+    /// ADR-55: ops that may have run elsewhere, offered to the root's own
+    /// stream with the root's word that they have not.
+    pub root_own_says_mine: u64,
     /// M12 round 2: forwards to a delegate answered `NotHolder` while
     /// this node's table still named it the owner (its grant not yet
     /// installed there), retried instead of executed here.

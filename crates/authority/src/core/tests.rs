@@ -114332,6 +114332,309 @@ mod root_own_sticky {
         assert!(h.meta.stream_causes_shipped(), "the stream still waits");
     }
 
+    /// The root's own stream on `dirs[0]`, and an op of `rid`, a value of an
+    /// xattr there, that is queued for replay.
+    fn own_stream_and_a_replay() -> (Harness, Vec<Ino>, u64, u64, Rid) {
+        let (mut h, dirs, own, far) = own_stream_beside_an_unshipped_append();
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        h.step(Event::Activity {
+            last_write: WaitMs(0),
+            acked_seqs: Vec::new(),
+        });
+        let rid = h.rid(9);
+        let op = value_of(dirs[0], "one");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        (h, dirs, own, far, rid)
+    }
+
+    fn value_of(ino: Ino, value: &str) -> MutateOp {
+        MutateOp::SetXattr {
+            ino,
+            name: "user.v".into(),
+            value: value.into(),
+            mode: 0,
+        }
+    }
+
+    fn drain_for(h: &mut Harness, ticks: usize) -> Vec<Action> {
+        let mut all = Vec::new();
+        for _ in 0..ticks {
+            h.advance(h.core.cfg.replay_drain_ms);
+            let mut out = Vec::new();
+            h.core.on_drain_tick(h.clk(), &h.meta, &mut out);
+            all.extend(out);
+            all.extend(fire_due_waits(h));
+        }
+        all
+    }
+
+    fn run_in(h: &Harness, gen: u64, rid: Rid, op: &MutateOp) {
+        let _off = constellation_meta::AppendGuardScope::off();
+        let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::FINAL);
+        let (tag, none) = (Default::default(), constellation_meta::Position::ZERO);
+        Replica::delegate_execute(&h.meta, op, Some(rid), gen, none, &tag, h.clk()).unwrap();
+    }
+
+    /// How often this node's journal says that `rid` ran.
+    fn runs_of(h: &Harness, rid: Rid) -> usize {
+        (Replica::journal_txs_from(&h.meta, 0, usize::MAX).iter())
+            .flat_map(|tx| &tx.records)
+            .filter(|r| matches!(r, LogRecord::Completed { rid: x } if *x == rid))
+            .count()
+    }
+
+    fn value_at(h: &Harness, ino: Ino) -> Option<Vec<u8>> {
+        h.meta.get_xattr(ino, "user.v").unwrap()
+    }
+
+    /// (Control of the tests below: with nothing against it, the replay runs
+    /// in the stream, once.)
+    #[test]
+    fn a_replay_the_root_has_not_run_runs_in_its_own_stream_once() {
+        let (mut h, dirs, _, _, rid) = own_stream_and_a_replay();
+        drain_for(&mut h, 20);
+        assert_eq!(runs_of(&h, rid), 1);
+        assert_eq!(value_at(&h, dirs[0]).as_deref(), Some(&b"one"[..]));
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        assert!(h.core.stats.root_own_says_mine > 0, "another path ran it");
+    }
+
+    /// The op ran in the stream and a later one wrote over it; the row is not
+    /// shipped. Whichever read of the outcome fails, it does not run again.
+    #[test]
+    fn a_replay_that_ran_in_the_own_stream_does_not_run_again_on_a_failed_read() {
+        for skip in 0.. {
+            let (mut h, dirs, own, _, rid) = own_stream_and_a_replay();
+            run_in(&h, own, rid, &value_of(dirs[0], "one"));
+            run_in(&h, own, h.rid(10), &value_of(dirs[0], "two"));
+            constellation_meta::fail_reads_on_this_thread_for_tests("completed_outcome", skip, 1);
+            drain_for(&mut h, 20);
+            let met = constellation_meta::armed_read_faults_for_tests("completed_outcome") == 0;
+            constellation_meta::fail_reads_on_this_thread_for_tests("completed_outcome", 0, 0);
+            assert_eq!(runs_of(&h, rid), 1, "read {skip}");
+            assert_eq!(h.core.stats.root_own_says_mine, 0, "read {skip}");
+            assert_eq!(
+                value_at(&h, dirs[0]).as_deref(),
+                Some(&b"two"[..]),
+                "read {skip}"
+            );
+            assert!(h.meta.pending_replays().unwrap().is_empty(), "read {skip}");
+            if !met {
+                assert!(skip > 0, "no read of the outcome");
+                return;
+            }
+        }
+    }
+
+    /// The op ran while its replay waited for its next turn: the root finds
+    /// the outcome before it gives its word again.
+    #[test]
+    fn a_replay_that_ran_while_it_waited_is_answered_from_its_outcome() {
+        let (mut h, dirs, own, _, rid) = own_stream_and_a_replay();
+        let stream = h.core.dl.mine.remove(&own).unwrap();
+        drain_for(&mut h, 1);
+        // (The word was for an offer the stream did not take.)
+        assert!(h.core.stats.root_own_says_mine > 0, "premise");
+        assert!(!h.core.clients[&rid].may_run_here(), "the word stays");
+        h.core.dl.mine.insert(own, stream);
+        run_in(&h, own, rid, &value_of(dirs[0], "one"));
+        run_in(&h, own, h.rid(10), &value_of(dirs[0], "two"));
+        let (said, found) = (
+            h.core.stats.root_own_says_mine,
+            h.core.stats.forward_indoubt_resolved,
+        );
+        drain_for(&mut h, 20);
+        assert_eq!(runs_of(&h, rid), 1);
+        assert_eq!(value_at(&h, dirs[0]).as_deref(), Some(&b"two"[..]));
+        assert_eq!(h.core.stats.root_own_says_mine, said);
+        assert_eq!(h.core.stats.forward_indoubt_resolved, found + 1);
+    }
+
+    /// The stream took the op, which waits in it for an append, and ends: the
+    /// word went with the stream.
+    #[test]
+    fn the_roots_word_ends_with_the_stream_it_was_given_for() {
+        let (mut h, dirs, own, _) = own_stream_beside_an_unshipped_append();
+        let rid = h.rid(9);
+        let op = value_of(dirs[0], "one");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        drain_for(&mut h, 1);
+        let waits = |h: &Harness| h.core.dl.mine[&own].parked.iter().any(|p| p.rid == rid);
+        assert!(waits(&h), "premise: it waits in the stream");
+        assert!(h.core.clients[&rid].may_run_here(), "premise: the word");
+        let parked = std::mem::take(&mut h.core.dl.mine.get_mut(&own).unwrap().parked);
+        h.core.dl.mine.remove(&own);
+        let mut out = Vec::new();
+        for p in parked {
+            h.core.answer_not_owner(h.clk(), p, 1, &h.meta, &mut out);
+        }
+        assert!(!h.core.clients[&rid].may_run_here(), "the word stays");
+        assert_eq!(runs_of(&h, rid), 0);
+    }
+
+    /// As above, and the read of the outcome fails at the op's turn: the root
+    /// holds the op and gives no word for it.
+    #[test]
+    fn the_root_gives_no_word_for_a_replay_whose_outcome_it_cannot_read() {
+        let (mut h, dirs, own, _, rid) = own_stream_and_a_replay();
+        let stream = h.core.dl.mine.remove(&own).unwrap();
+        drain_for(&mut h, 1);
+        h.core.dl.mine.insert(own, stream);
+        run_in(&h, own, rid, &value_of(dirs[0], "one"));
+        run_in(&h, own, h.rid(10), &value_of(dirs[0], "two"));
+        let (said, held) = (
+            h.core.stats.root_own_says_mine,
+            h.core.stats.unreadable_held,
+        );
+        h.advance(h.core.cfg.forward_backoff_ms.max(1));
+        constellation_meta::fail_reads_on_this_thread_for_tests("completed_outcome", 0, 1);
+        fire_due_waits(&mut h);
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("completed_outcome"),
+            0,
+            "premise: the op had its turn"
+        );
+        assert_eq!(h.core.stats.root_own_says_mine, said);
+        assert_eq!(h.core.stats.unreadable_held, held + 1);
+        drain_for(&mut h, 20);
+        assert_eq!(h.core.stats.root_own_says_mine, said);
+        assert_eq!(runs_of(&h, rid), 1);
+        assert_eq!(value_at(&h, dirs[0]).as_deref(), Some(&b"two"[..]));
+    }
+
+    /// The outcome may have been trimmed: the stream's run refuses it, too.
+    #[test]
+    fn a_replay_whose_outcome_may_be_trimmed_does_not_run_in_the_own_stream() {
+        let (mut h, dirs, own, _, rid) = own_stream_and_a_replay();
+        run_in(&h, own, rid, &value_of(dirs[0], "one"));
+        run_in(&h, own, h.rid(10), &value_of(dirs[0], "two"));
+        let floor = constellation_meta::FloorPins {
+            floor: 9,
+            pins: Vec::new(),
+        };
+        h.meta.journal_requester_floor(1, 1, &floor).unwrap();
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        h.advance(3_600_000);
+        h.hold(1, None);
+        h.meta.prune_completed(i64::MAX / 2, 0).unwrap();
+        h.meta.prune_recent_older_than(i64::MAX / 2, 0);
+        assert!(
+            h.meta.completed_outcome(rid).unwrap().is_none(),
+            "premise: trimmed"
+        );
+        drain_for(&mut h, 20);
+        assert_eq!(value_at(&h, dirs[0]).as_deref(), Some(&b"two"[..]));
+        assert_eq!(runs_of(&h, rid), 0);
+    }
+
+    /// An executed answer of `rid` that waits here for something that does not
+    /// come.
+    fn park_an_answer_of(h: &mut Harness, rid: Rid) {
+        let reply = crate::core::readindex::ParkedWhat::Reply {
+            to: 2,
+            req: None,
+            rid,
+            outcome: MutateOutcome::Accepted {
+                epoch: 1,
+                records: Vec::new(),
+            },
+            base: None,
+            position: constellation_meta::Position::ZERO,
+            gen: 0,
+            held_timer: None,
+            blockers: None,
+            class: constellation_meta::RowCommit::ARCHIVE,
+            completed: None,
+        };
+        let never = ([u64::MAX].into_iter().collect(), None);
+        let id = h.core.park(h.clk(), never, None, reply);
+        h.core.rd.parked_rids.insert(rid, id);
+        assert!(h.core.rid_answer_parked(rid));
+    }
+
+    /// A row of the op was rolled back while its answer is still parked: the
+    /// root says nothing until the answer is gone.
+    #[test]
+    fn a_replay_whose_executed_answer_is_parked_does_not_run() {
+        let (mut h, _, _, _, rid) = own_stream_and_a_replay();
+        park_an_answer_of(&mut h, rid);
+        drain_for(&mut h, 5);
+        assert!(h.core.rid_answer_parked(rid), "premise");
+        assert!(h.core.clients.contains_key(&rid), "premise: asked");
+        assert_eq!((runs_of(&h, rid), h.core.stats.root_own_says_mine), (0, 0));
+    }
+
+    /// Another delegate may have run the op and not shipped the row. While its
+    /// stream is live the keys are not the root's stream's, and no word is
+    /// given. The stream ends at a cut whose rows are here: the replay finds
+    /// the outcome.
+    #[test]
+    fn a_replay_another_delegate_may_have_run_waits_for_the_end_of_its_stream() {
+        let (mut h, dirs, _, far) = own_stream_beside_an_unshipped_append();
+        let rid = h.rid(9);
+        let op = value_of(dirs[1], "one");
+        h.meta.queue_replay(rid, &op, &Default::default()).unwrap();
+        drain_for(&mut h, 20);
+        assert_eq!((runs_of(&h, rid), h.core.stats.root_own_says_mine), (0, 0));
+        let ran = constellation_meta::DelegateTx {
+            idx: 2,
+            rid: Some(rid),
+            records: vec![
+                LogRecord::SetXattr {
+                    ino: dirs[1],
+                    name: "user.v".into(),
+                    value: "one".into(),
+                    time_ns: 6,
+                },
+                LogRecord::Completed { rid },
+            ],
+            deps: constellation_meta::Position::ZERO,
+        };
+        deliver_stream(&mut h, 2, far, vec![ran], None);
+        assert_eq!(runs_of(&h, rid), 1, "premise: the row is here");
+        release_answer(&mut h, 2, far, Default::default());
+        archive_and_step(&mut h);
+        regrow(&mut h, dirs[1]);
+        archive_and_step(&mut h);
+        assert!(own_grant_of(&h, dirs[1]).is_some(), "premise: the root's");
+        let before = runs_of(&h, rid);
+        drain_for(&mut h, 20);
+        assert_eq!(runs_of(&h, rid), before, "it ran again");
+        assert!(h.meta.pending_replays().unwrap().is_empty());
+        assert_eq!(h.core.stats.root_own_says_mine, 0);
+    }
+
+    /// Only the root in force gives the word: not once its tenure is over, nor
+    /// behind the gate of the next one, nor while it hands the lease over.
+    #[test]
+    fn a_node_that_is_not_the_open_root_gives_no_word_for_a_replay() {
+        for case in ["deposed", "handing over", "lapsed"] {
+            let (mut h, _, _, _, rid) = own_stream_and_a_replay();
+            match case {
+                "deposed" => {
+                    tenure_ends(&mut h);
+                }
+                "handing over" => h.core.lease.pause_until = h.clk().wait.plus(3_600_000),
+                _ => {
+                    let ttl = h.core.cfg.ttl_ms;
+                    h.advance(ttl * 2);
+                }
+            }
+            assert!(
+                h.core
+                    .lease
+                    .new_mutation_epoch(h.clk(), &h.core.cfg)
+                    .is_none(),
+                "premise ({case})"
+            );
+            drain_for(&mut h, 20);
+            assert_eq!(h.core.stats.root_own_says_mine, 0, "{case}");
+            assert_eq!(runs_of(&h, rid), 0, "{case}");
+        }
+    }
+
     /// A replay is an op this node may have acknowledged. One that waits in the
     /// own stream when the log ends the stream of a row it names is not refused
     /// for good: it takes its `deps` afresh and runs, as a replay anywhere does.
@@ -118199,8 +118502,9 @@ mod root_own_sticky {
     }
 
     /// Two settles of the root's own ops under its own sticky grant, in
-    /// `Backoff` (sent to a sequencer that may have run them, so the stream
-    /// does not take them: asked again after a back-off).
+    /// `Backoff` (sent to a sequencer that may have run them, and an executed
+    /// answer is parked here, so the root does not say they are the stream's:
+    /// asked again after a back-off).
     fn settles_asked_again_under_the_own_grant() -> (Harness, Vec<Rid>) {
         let (mut h, dirs) = root_with_peer(Some(500));
         root_dominates(&mut h, dirs[0]);
@@ -118210,6 +118514,7 @@ mod root_own_sticky {
         for (seq, name) in [(1, "a"), (2, "b")] {
             let rid = h.rid(seq);
             h.core.note_in_doubt(rid);
+            park_an_answer_of(&mut h, rid);
             let op = create_in(&h, dirs[0], name);
             h.step(Event::Submit {
                 policy: Policy::Client,
