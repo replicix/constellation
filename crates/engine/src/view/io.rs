@@ -902,6 +902,12 @@ impl View {
         offset: u64,
         whence: SeekWhence,
     ) -> Result<i64, Code> {
+        if View::is_synthetic(ino) {
+            let (manifest, mut chunks, size) = self.frozen_file(ino)?;
+            let cs = u64::from(manifest.layout.chunk_size);
+            chunks.retain(|index, _| *index * cs < manifest.file_len);
+            return sparse_position(&chunks, cs, size, offset, whence);
+        }
         let _op = self.inode_ops.lock(ino);
         let manifest = self.load_manifest(ino)?;
         let mut chunks = self.chunk_list(&manifest)?;
@@ -921,34 +927,51 @@ impl View {
             chunks.retain(|index, _| *index * cs < manifest.file_len);
             self.committed_size(ino, &manifest)?
         };
-        if offset >= file_len {
-            return Err(Code::NoDeviceOrAddress);
-        }
-        let chunk_size = u64::from(self.chunk_size);
-        let start_index = offset / chunk_size;
-        match whence {
-            SeekWhence::Data => {
-                if chunks.contains_key(&start_index) {
-                    return Ok(offset as i64);
-                }
-                chunks
-                    .range(start_index + 1..)
-                    .next()
-                    .map(|(&index, _)| (index * chunk_size) as i64)
-                    .filter(|position| *position < file_len as i64)
-                    .ok_or(Code::NoDeviceOrAddress)
+        sparse_position(
+            &chunks,
+            u64::from(self.chunk_size),
+            file_len,
+            offset,
+            whence,
+        )
+    }
+}
+
+/// Where the next data or hole at or after `offset` is, in a file of
+/// `file_len` bytes that has `chunks`: a chunk is data, anything else a hole.
+fn sparse_position(
+    chunks: &constellation_fs_core::manifest::SparseChunks,
+    chunk_size: u64,
+    file_len: u64,
+    offset: u64,
+    whence: SeekWhence,
+) -> Result<i64, Code> {
+    if offset >= file_len {
+        return Err(Code::NoDeviceOrAddress);
+    }
+    let start_index = offset / chunk_size;
+    match whence {
+        SeekWhence::Data => {
+            if chunks.contains_key(&start_index) {
+                return Ok(offset as i64);
             }
-            SeekWhence::Hole => {
-                if !chunks.contains_key(&start_index) {
-                    return Ok(offset as i64);
-                }
-                let mut index = start_index + 1;
-                while chunks.contains_key(&index) {
-                    index += 1;
-                }
-                Ok((index * chunk_size).min(file_len) as i64)
-            }
-            _ => Err(Code::Invalid),
+            chunks
+                .range(start_index + 1..)
+                .next()
+                .map(|(&index, _)| (index * chunk_size) as i64)
+                .filter(|position| *position < file_len as i64)
+                .ok_or(Code::NoDeviceOrAddress)
         }
+        SeekWhence::Hole => {
+            if !chunks.contains_key(&start_index) {
+                return Ok(offset as i64);
+            }
+            let mut index = start_index + 1;
+            while chunks.contains_key(&index) {
+                index += 1;
+            }
+            Ok((index * chunk_size).min(file_len) as i64)
+        }
+        _ => Err(Code::Invalid),
     }
 }

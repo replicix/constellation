@@ -488,6 +488,7 @@ struct Kept {
     frozen: Ino,
     size: u64,
     bytes: Vec<u8>,
+    seeks: Seeks,
 }
 
 /// Files of every length, truncated every way, and one with a hole between
@@ -502,6 +503,7 @@ fn snapshot_of_truncated_files() -> (Mount, Vec<Kept>, tempfile::TempDir) {
             frozen: 0,
             size: pair.local_len(),
             bytes: pair.local_bytes(),
+            seeks: pair.local_seeks(),
         };
         files.push((format!("f{}", mount.files.get()), kept));
     };
@@ -705,4 +707,40 @@ fn a_lost_chunk_of_a_snapshot_is_an_error_and_a_hole_is_zeros() {
         read(CS, CS).unwrap(),
         gap.bytes[CS as usize..2 * CS as usize]
     );
+}
+
+/// A copy that asks where the data is must find all of it.
+#[test]
+fn a_file_of_a_snapshot_seeks_like_a_local_one() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    no_file_differs(&files, |file| mount.seeks_differ(file.frozen, &file.seeks));
+}
+
+/// The same after the live file changed: longer or shorter.
+#[test]
+fn a_snapshot_seeks_by_its_own_manifest_when_the_file_changed() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    for (i, file) in files.iter().enumerate() {
+        let size = if i % 2 == 0 { file.size + 5 * CS } else { 1 };
+        mount
+            .meta
+            .setattr(mount.live(i), None, None, None, Some(size), None, None)
+            .unwrap();
+    }
+    no_file_differs(&files, |file| mount.seeks_differ(file.frozen, &file.seeks));
+}
+
+/// "Not found" is not "empty": a file of a snapshot that this view does not
+/// know has no holes, and no end either.
+#[test]
+fn an_unknown_snapshot_file_is_stale_and_not_empty() {
+    let (mount, files, _nodes) = snapshot_of_truncated_files();
+    let gone = files[0].frozen + 1_000_000;
+    for whence in [SeekWhence::Data, SeekWhence::Hole] {
+        let cx = OpCtx::new(OpKind::Seek, &mount.caller);
+        let got = Blocking::run(|r| mount.view.seek(&cx, gone, Fh(0), 0, whence, r));
+        assert_eq!(got.unwrap_err().code(), Code::Stale);
+    }
+    let got = mount.view.read_frozen(gone, None, 0, 1);
+    assert_eq!(got.map(|d| d.len()).unwrap_err(), Code::Stale);
 }
