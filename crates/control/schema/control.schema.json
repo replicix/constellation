@@ -715,6 +715,27 @@
       ],
       "type": "object"
     },
+    "BehindInboxStatus": {
+      "description": "Inbox ops of `node` (`HeldStatus::behind_inbox`).",
+      "properties": {
+        "node": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "transactions": {
+          "description": "How many of `transactions` and `deferred` nothing else keeps back.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "node",
+        "transactions"
+      ],
+      "type": "object"
+    },
     "BrowseReadParams": {
       "description": "`browse.read`: `length: None` reads to end of file. The bytes arrive as\n`Chunk` frames.",
       "properties": {
@@ -4470,6 +4491,14 @@
           "description": "Plan 46 M0.2: rows of other nodes that `repair drop-held` rolled back\nwhose answer was never given: each keeps its place in this node's\nreplay queue as a placeholder, waiting for its requester's retry\n(which executes it again in the dropped row's place) and holding\nwhat depends on it behind it. After `drop_held_await_ms` (default\nthe client deadline minus two settle windows, 60 s at the default\nTTL) the sequencer in force settles the rid as\nabandoned (`ack.await_retry_settled`).",
           "items": {
             "$ref": "#/$defs/AwaitingRetryStatus"
+          },
+          "type": "array"
+        },
+        "behind_inbox": {
+          "default": [],
+          "description": "Requesters whose S3 inbox ops wait behind an earlier one that is held\nor deferred: the log records a requester's inbox positions in order.",
+          "items": {
+            "$ref": "#/$defs/BehindInboxStatus"
           },
           "type": "array"
         },

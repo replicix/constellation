@@ -70,6 +70,16 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         oldest_seq: summary.oldest_seq,
         opaque: summary.opaque,
         deferred: summary.deferred,
+        behind_inbox: summary
+            .behind_inbox
+            .iter()
+            .map(
+                |(&node, &transactions)| constellation_control::proto::types::BehindInboxStatus {
+                    node,
+                    transactions,
+                },
+            )
+            .collect(),
         drop_sessions_deferred: 0,
         acked_lost_total: summary.acked_lost_total,
         remote,

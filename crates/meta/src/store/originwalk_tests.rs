@@ -393,7 +393,8 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
                 }
                 18 => {
                     n += 1;
-                    meta.journal_inbox_ack(inbox_ack(n)).expect("inbox ack");
+                    meta.journal_inbox_ack(inbox_ack(n), None)
+                        .expect("inbox ack");
                     let mut tx = meta.db.write_tx();
                     meta.journal_refusal_tx(&mut tx, rid(n), Code::from_wire(2))
                         .expect("refusal");
@@ -451,7 +452,7 @@ fn a_partial_ack_keeps_the_answer() {
     for case in 0..4 {
         let meta = Meta::open_in_memory().expect("open");
         root_create(&meta, 1);
-        meta.journal_inbox_ack(inbox_ack(1)).expect("ack row");
+        meta.journal_inbox_ack(inbox_ack(1), None).expect("ack row");
         let all = heads(&meta);
         let (first, head) = (all[0].0, all[0].1.last);
         let position = meta.completed_position(rid(1)).expect("row").expect("run");

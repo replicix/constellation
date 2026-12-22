@@ -398,11 +398,21 @@ impl Meta {
     /// an outcome): journal the `InboxAck` alone so the watermark still
     /// advances past it. Nothing if this process journaled it before: a batch
     /// that halts is read again at every poll.
-    pub fn journal_inbox_ack(&self, ack: InboxAck) -> Result<(), MetaError> {
+    ///
+    /// `op`: the op at the position, when its outcome can be one that has not
+    /// shipped (a forward ran it here): what it looked at is recorded, as for
+    /// a refusal ([`Self::journal_refusal`]), so that the position never ships
+    /// ahead of the row it stands for while that one is held.
+    pub fn journal_inbox_ack(
+        &self,
+        ack: InboxAck,
+        op: Option<&crate::mutate::MutateOp>,
+    ) -> Result<(), MetaError> {
         let journaled = self.journaled_acks().get(&(ack.epoch, ack.node)).copied();
         if journaled.is_some_and(|upto| (ack.n, ack.i) <= upto) {
             return Ok(());
         }
+        let _observed = op.map(|op| journal::PendingObserved::set(observed_keys(op)));
         let mut tx = self.db.write_tx();
         let local = self.begin_local(&tx)?;
         let seq = journal::next_seq_tx(&mut tx, &self.local)?;
@@ -679,7 +689,7 @@ mod tests {
         run(&m, 2, 1);
         m.journal_inbox_refusal(rid(3), EEXIST, ack(0, 2), None)
             .unwrap();
-        m.journal_inbox_ack(ack(0, 3)).unwrap();
+        m.journal_inbox_ack(ack(0, 3), None).unwrap();
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
         m.strand_below_epoch(4).unwrap();
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
@@ -687,13 +697,30 @@ mod tests {
         assert_eq!([known(1), known(2), known(3)], [true, false, false]);
         // The next tenure runs and ships them.
         m.set_holder_epoch(4);
-        m.journal_inbox_ack(ack(0, 3)).unwrap();
+        m.journal_inbox_ack(ack(0, 3), None).unwrap();
         ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 3)));
         // (No row is left to look for at a ship.)
         let r = m.db.read_tx();
         let left = crate::store::counter_get(&r, &m.local, crate::store::KV_INBOX_ACKS_UNSHIPPED);
         assert_eq!(left.unwrap(), 0);
+    }
+
+    /// The other ways a position reaches the log's word: a holder that drains
+    /// its journal (`ack_journal`), and a segment applied under this node's own
+    /// unshipped rows.
+    #[test]
+    fn a_position_counts_from_a_drained_journal_and_under_speculation() {
+        let m = Meta::open_in_memory().unwrap();
+        m.set_holder_epoch(3);
+        run(&m, 1, 0);
+        m.ack_journal(u64::MAX).unwrap();
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
+        execute(&m, &create("f2"), Some(rid(2))).unwrap();
+        let rows = [LogRecord::Completed { rid: rid(9) }, ack(0, 1).record()];
+        m.apply_segment(m.applied_seq().unwrap() + 1, 3, &rows, &Default::default())
+            .unwrap();
+        assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 1)));
     }
 
     /// A tail this node re-ships, or a stream's rows it appends, are not in
@@ -713,6 +740,98 @@ mod tests {
         ));
         ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 0)));
+    }
+
+    /// Node 7's ops at the positions 0 (a chmod of a file whose chunk is
+    /// missing) and 1 (a create): the later one does not ship ahead of the
+    /// earlier one, or the log would say that both are answered. Nobody
+    /// else's do wait, nor does what node 7 did by another path. The status
+    /// says why it waits, and the drop of the file's rows lets it go.
+    #[test]
+    fn a_later_position_waits_for_a_held_one() {
+        for (lost, by_forward) in [(true, false), (false, false), (true, true)] {
+            let m = Meta::open_in_memory().unwrap();
+            m.set_holder_epoch(3);
+            let f0 = m.create(ROOT_INO, "f0", 0o644, 0, 0).unwrap().ino;
+            ship(&m);
+            let hash = replicix_chunkfmt::ChunkHash::of(b"chunk");
+            let manifest = constellation_fs_core::Manifest {
+                layout: replicix_chunkfmt::ChunkLayout::new(4096),
+                file_len: 5,
+                chunks: constellation_fs_core::ChunkInfo::Inline([(0u64, hash)].into()),
+            }
+            .encode();
+            m.set_manifest_dirty(f0, None, &manifest, 5, None, None, &[hash])
+                .unwrap();
+            if lost {
+                m.note_unrecoverable_chunks(&[(hash, f0)], false).unwrap();
+            }
+            let chmod = MutateOp::Setattr {
+                ino: f0,
+                mode: Some(0o600),
+                uid: None,
+                gid: None,
+                size: None,
+                atime_ns: None,
+                mtime_ns: None,
+            };
+            if by_forward {
+                // It ran before its batch was read: the position alone.
+                execute(&m, &chmod, Some(rid(1))).unwrap();
+                m.journal_inbox_ack(ack(0, 0), Some(&chmod)).unwrap();
+            } else {
+                let _armed = m.pending_inbox_ack(ack(0, 0));
+                execute(&m, &chmod, Some(rid(1))).unwrap();
+            }
+            run(&m, 2, 1);
+            // Not through the inbox; through another node's; of a later epoch.
+            execute(&m, &create("f4"), Some(rid(4))).unwrap();
+            for (seq, epoch, node) in [(6, 3, 8), (8, 4, 7)] {
+                let ack = InboxAck {
+                    epoch,
+                    node,
+                    n: 0,
+                    i: 9,
+                };
+                let _armed = m.pending_inbox_ack(ack);
+                execute(&m, &create(&format!("f{seq}")), Some(rid(seq))).unwrap();
+            }
+            let round = || {
+                let rows = m.take_shippable(usize::MAX).unwrap();
+                let seqs: Vec<u64> = rows.iter().map(|r| r.0).collect();
+                if !seqs.is_empty() {
+                    m.ack_journal_rows_at(&seqs, m.applied_seq().unwrap() + 1)
+                        .unwrap();
+                }
+                rows.iter()
+                    .filter_map(|(_, r)| match r {
+                        LogRecord::Completed { rid } => Some(rid.seq),
+                        _ => None,
+                    })
+                    .collect::<Vec<u64>>()
+            };
+            assert_eq!(round(), [4, 6, 8], "lost {lost}, by a forward {by_forward}");
+            assert_eq!(m.inbox_ack(3, 7).unwrap(), None);
+            let held = m.held_summary();
+            assert_eq!(held.behind_inbox, [(7, 1)].into(), "{held:?}");
+            assert_eq!(m.rid_behind_lost_chunk(rid(2)), lost);
+            if lost {
+                m.drop_held(f0, 1).unwrap();
+            } else {
+                // Another node is to upload the chunk, and may never: what
+                // waits behind it says so too.
+                m.enroll_remote_chunks(f0, &[hash], 5).unwrap();
+                assert!(round().is_empty());
+                assert!(m.rid_behind_lost_chunk(rid(2)));
+                // (Its claim, and the one above.)
+                m.cancel_pending_upload(&hash, f0).unwrap();
+                m.cancel_pending_upload(&hash, f0).unwrap();
+            }
+            let shipped = round();
+            assert!(shipped.contains(&2), "{shipped:?}");
+            assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(0, 1)));
+            assert!(m.held_summary().behind_inbox.is_empty());
+        }
     }
 
     #[test]
@@ -802,19 +921,19 @@ mod tests {
     #[test]
     fn a_deduplicated_position_still_advances_the_watermark() {
         let m = Meta::open_in_memory().unwrap();
-        m.journal_inbox_ack(ack(2, 5)).unwrap();
+        m.journal_inbox_ack(ack(2, 5), None).unwrap();
         // (Not before it ships; read again, the batch journals no second row.)
         assert_eq!(m.inbox_ack(3, 7).unwrap(), None);
-        m.journal_inbox_ack(ack(2, 5)).unwrap();
+        m.journal_inbox_ack(ack(2, 5), None).unwrap();
         assert_eq!(m.journal_len().unwrap(), 1);
         ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(2, 5)));
         // Never backwards.
-        m.journal_inbox_ack(ack(1, 9)).unwrap();
+        m.journal_inbox_ack(ack(1, 9), None).unwrap();
         m.apply_segment(9, 3, &[ack(1, 9).record()], &Default::default())
             .unwrap();
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(2, 5)));
-        m.journal_inbox_ack(ack(2, 6)).unwrap();
+        m.journal_inbox_ack(ack(2, 6), None).unwrap();
         ship(&m);
         assert_eq!(m.inbox_ack(3, 7).unwrap(), Some(ack(2, 6)));
         // Another (epoch, node) is independent.

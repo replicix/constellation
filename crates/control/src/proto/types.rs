@@ -2561,6 +2561,14 @@ pub struct LogStreamStatus {
     pub stamps_relayed_out: u64,
 }
 
+/// Inbox ops of `node` (`HeldStatus::behind_inbox`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BehindInboxStatus {
+    pub node: u64,
+    /// How many of `transactions` and `deferred` nothing else keeps back.
+    pub transactions: u64,
+}
+
 /// Plan 30 §M4: records held back behind unrecoverable pending chunks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct HeldStatus {
@@ -2583,6 +2591,10 @@ pub struct HeldStatus {
     /// Plan 30 §M7: transactions deferred (not held) because a chunk their
     /// manifest names is still uploading; they ship once it is up.
     pub deferred: u64,
+    /// Requesters whose S3 inbox ops wait behind an earlier one that is held
+    /// or deferred: the log records a requester's inbox positions in order.
+    #[serde(default)]
+    pub behind_inbox: Vec<BehindInboxStatus>,
     /// Each inode with unrecoverable chunks: `constellation repair
     /// drop-held <ino>` discards its held records.
     pub inodes: Vec<HeldInodeStatus>,

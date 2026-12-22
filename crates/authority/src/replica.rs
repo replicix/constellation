@@ -185,7 +185,8 @@ pub trait Replica {
     fn inbox_ack_covers(&self, ack: InboxAck) -> Result<bool, MetaError>;
     /// Record the position of an op answered by dedup, without a row of
     /// its own.
-    fn journal_inbox_ack(&self, ack: InboxAck) -> Result<(), MetaError>;
+    /// (`Meta::journal_inbox_ack`: `op` is the op at the position.)
+    fn journal_inbox_ack(&self, ack: InboxAck, op: Option<&MutateOp>) -> Result<(), MetaError>;
     /// Execute an inbox op with its position acked in the same
     /// transaction (`Meta::pending_inbox_ack` + `execute_mutate`).
     fn execute_inbox(
@@ -1407,8 +1408,8 @@ impl Replica for Meta {
         Ok(drained.is_some_and(|w| w.covers(ack.n, ack.i)))
     }
 
-    fn journal_inbox_ack(&self, ack: InboxAck) -> Result<(), MetaError> {
-        Meta::journal_inbox_ack(self, ack)
+    fn journal_inbox_ack(&self, ack: InboxAck, op: Option<&MutateOp>) -> Result<(), MetaError> {
+        Meta::journal_inbox_ack(self, ack, op)
     }
 
     fn execute_inbox(

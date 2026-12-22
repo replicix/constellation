@@ -2612,7 +2612,8 @@ impl Core {
             // Then the rid: executed or refused already (this tenure's
             // `recent` or journal, or the log), by any path.
             if replica.recent_outcome(rid).is_some() || replica.completed_outcome(rid)?.is_some() {
-                replica.journal_inbox_ack(ack)?;
+                let ran = MutateOp::from_postcard(&op.op).ok();
+                replica.journal_inbox_ack(ack, ran.as_ref())?;
                 self.stats.inbox_deduped_ops += 1;
                 continue;
             }
@@ -2639,7 +2640,7 @@ impl Core {
                 )
                 && replica.rid_is_dead(rid)?
             {
-                replica.journal_inbox_ack(ack)?;
+                replica.journal_inbox_ack(ack, None)?;
                 self.stats.below_floor_batch_ops_skipped += 1;
                 continue;
             }
@@ -2794,7 +2795,7 @@ impl Core {
                             ) {
                                 return Err(Halt::Recall);
                             }
-                            replica.journal_inbox_ack(ack)?;
+                            replica.journal_inbox_ack(ack, decoded.as_ref().ok())?;
                             if settle {
                                 self.stats.settles_refused += 1;
                             } else {

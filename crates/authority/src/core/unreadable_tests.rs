@@ -170,12 +170,15 @@ fn an_inbox_op_is_not_run_over_an_unreadable_watermark() {
     let op = h.create("f");
     let batch = inbox_batch(2, 4, 9, &op);
     h.meta
-        .journal_inbox_ack(InboxAck {
-            epoch: batch.epoch,
-            node: 2,
-            n: 4,
-            i: 0,
-        })
+        .journal_inbox_ack(
+            InboxAck {
+                epoch: batch.epoch,
+                node: 2,
+                n: 4,
+                i: 0,
+            },
+            None,
+        )
         .unwrap();
     let rows = h.meta.peek_journal_after(0).unwrap();
     let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();

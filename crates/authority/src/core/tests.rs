@@ -45154,6 +45154,57 @@ fn inbox_deletes(out: &[Action]) -> Vec<(u64, u64, u64)> {
         .collect()
 }
 
+/// An op that a forward ran here, and whose row is held for a missing chunk,
+/// comes again in a batch: the position the batch gets for it does not ship
+/// ahead of that row. The log would say that the op is answered and carry no
+/// outcome of it.
+#[test]
+fn a_batch_of_an_op_held_here_has_its_position_held_too() {
+    use constellation_fs_core::{ChunkInfo, Manifest};
+    let mut h = Harness::new(1);
+    h.core.cfg.inbox = true;
+    h.hold(1, None);
+    let f0 = MetaStore::create(&h.meta, ROOT_INO, "f0", 0o644, 0, 0)
+        .unwrap()
+        .ino;
+    let hash = replicix_chunkfmt::ChunkHash::of(b"lost");
+    let manifest = Manifest {
+        layout: replicix_chunkfmt::ChunkLayout::new(4096),
+        file_len: 4,
+        chunks: ChunkInfo::Inline([(0u64, hash)].into()),
+    }
+    .encode();
+    h.meta
+        .set_manifest_dirty(f0, None, &manifest, 4, None, None, &[hash])
+        .unwrap();
+    let chmod = MutateOp::Setattr {
+        ino: f0,
+        mode: Some(0o600),
+        uid: None,
+        gid: None,
+        size: None,
+        atime_ns: None,
+        mtime_ns: None,
+    };
+    let batch = inbox_batch(2, 0, 1, &chmod);
+    let rid = Rid {
+        node: batch.ops[0].rid.node,
+        incarnation: batch.ops[0].rid.incarnation,
+        seq: batch.ops[0].rid.seq,
+    };
+    let now = h.clk();
+    crate::replica::Replica::execute(&h.meta, &chmod, Some(rid), &Default::default(), now).unwrap();
+    assert!(h
+        .core
+        .execute_inbox_batch(now, &batch, now.wait, true, &h.meta, &mut Vec::new())
+        .is_ok());
+    assert_eq!(h.core.stats.inbox_deduped_ops, 1);
+    let ack = |r: &(u64, LogRecord)| matches!(r.1, LogRecord::InboxAck { .. });
+    assert!(h.meta.peek_journal_after(0).unwrap().iter().any(ack));
+    let ships = crate::replica::Replica::take_journal(&h.meta, usize::MAX).unwrap();
+    assert!(!ships.iter().any(ack), "{ships:?}");
+}
+
 /// The drain runs an older epoch's batch and keeps it in the bucket until its
 /// rows are in the log: they are stranded if the tenure ends before, and the
 /// batch is then the only copy of its ops when their requester is gone. A

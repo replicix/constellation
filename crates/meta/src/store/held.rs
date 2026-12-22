@@ -28,6 +28,11 @@
 //!   before-image keys (`store::spec`), exactly what the M3b capture
 //!   recorded, each with the way it was written ([`Mode`]). Held keys
 //!   accumulate, so the rule is transitive;
+//! - so is one that answers an S3 inbox position behind a held one of the
+//!   same `(epoch, node)`: the log's highest position says that every one
+//!   below it is answered (`Meta::inbox_ack`), and a later one shipped first
+//!   would have the next holder skip the held op and delete its batch. Only
+//!   that requester's inbox ops wait, and only for earlier ones, as for a key;
 //! - everything else ships, in journal order, skipping the held ones.
 //!
 //! Two accesses of a key conflict unless both are commutative ([`conflicts`],
@@ -359,6 +364,9 @@ pub struct HeldSummary {
     /// Plan 30 §M7: transactions deferred (not held) because a chunk
     /// their manifest names is still uploading.
     pub deferred: u64,
+    /// Per requester, those of `transactions` and `deferred` that wait only
+    /// because an earlier inbox op of that node is held or deferred.
+    pub behind_inbox: BTreeMap<u64, u64>,
     /// ADR-58 C3: the rids of the transactions that may be behind a lost
     /// chunk (`Meta::rid_behind_lost_chunk`): the *held* ones (a poisoned
     /// chunk exists nowhere), and the deferred ones that wait for another
@@ -947,6 +955,8 @@ struct Plan {
     /// apply releases (`HeldSummary::drop_released`).
     drop_released: Vec<crate::rid::Rid>,
     deferred: Vec<Tx>,
+    /// `HeldSummary::behind_inbox`.
+    behind_inbox: BTreeMap<u64, u64>,
     opaque: bool,
     /// With [`Blame`]: the blame of every held or deferred transaction
     /// planned (by its first journal seq; see [`Blame`]).
@@ -996,6 +1006,16 @@ struct Walk {
     // hole in the log's stream is skipped for good by the successor's cursor).
     held_gens: BTreeSet<u64>,
     deferred_gens: BTreeSet<u64>,
+    // The same for the inbox positions of a requester: `(epoch, node)`. The
+    // log's highest one says that all below it are answered (`Meta::inbox_ack`):
+    // shipped ahead of a lower one that is held, it would have the next holder
+    // skip the held op and delete its batch. The blame of what waits goes on
+    // to what waits for its position.
+    held_inbox: BTreeSet<(u64, u64)>,
+    deferred_inbox: BTreeSet<(u64, u64)>,
+    blame_inbox: HashMap<(u64, u64), BTreeSet<Ino>>,
+    /// Per requester, the transactions that nothing but this rule keeps back.
+    behind_inbox: BTreeMap<u64, u64>,
     // The blame of each key a held or deferred transaction touched, split
     // like the taint (`Taint`): what an exclusive access of the key and a
     // merging or observing one inherit; that of every held or deferred
@@ -1054,7 +1074,7 @@ impl Walk {
         // ahead of the deferred transaction it was refused because of put a
         // refusal in the log that the log's own prefix could not explain
         // (flex-crash seed 481).
-        let held = self.opaque
+        let own_held = self.opaque
             || !seeds.is_empty()
             || (gen != 0 && self.held_gens.contains(&gen))
             || match keys {
@@ -1062,7 +1082,9 @@ impl Walk {
                 // Unknown keys: held once anything is.
                 None => self.any_held,
             };
-        let deferred = !held
+        let inbox = tx_inboxes(tx);
+        let held = own_held || inbox.iter().any(|k| self.held_inbox.contains(k));
+        let own_deferred = !held
             && (self.opaque_deferred
                 || (gen != 0 && self.deferred_gens.contains(&gen))
                 || !seed_inos(tx, pending).is_empty()
@@ -1070,9 +1092,19 @@ impl Walk {
                     Some(keys) => self.deferred_keys.hit(keys, observed),
                     None => self.any_deferred,
                 });
+        let deferred =
+            own_deferred || (!held && inbox.iter().any(|k| self.deferred_inbox.contains(k)));
+        if (held || deferred) && !own_held && !own_deferred {
+            for (_, node) in &inbox {
+                *self.behind_inbox.entry(*node).or_default() += 1;
+            }
+        }
         let mut blame = None;
         if let (Some(theirs), true) = (theirs, held || deferred) {
             let mut mine: BTreeSet<Ino> = seed_inos(tx, theirs).into_iter().collect();
+            for k in &inbox {
+                mine.extend(self.blame_inbox.get(k).into_iter().flatten());
+            }
             match keys {
                 Some(keys) => {
                     // The blame flows only across a conflicting pair
@@ -1106,6 +1138,9 @@ impl Walk {
                     self.opaque_blame.extend(&mine);
                 }
             }
+            for k in &inbox {
+                self.blame_inbox.entry(*k).or_default().extend(&mine);
+            }
             self.all_blame.extend(&mine);
             blame = Some(mine);
         }
@@ -1118,6 +1153,7 @@ impl Walk {
             if gen != 0 {
                 self.held_gens.insert(gen);
             }
+            self.held_inbox.extend(inbox);
             Class::Held
         } else if deferred {
             match keys {
@@ -1128,12 +1164,24 @@ impl Walk {
             if gen != 0 {
                 self.deferred_gens.insert(gen);
             }
+            self.deferred_inbox.extend(inbox);
             Class::Deferred
         } else {
             Class::Ship
         };
         (class, seeds, blame)
     }
+}
+
+/// The inbox positions `tx` answers, by what they are counted in.
+fn tx_inboxes(tx: &Tx) -> Vec<(u64, u64)> {
+    tx.rows
+        .iter()
+        .filter_map(|(_, rec)| match rec {
+            LogRecord::InboxAck { epoch, node, .. } => Some((*epoch, *node)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A transaction's key set (`None`: uncaptured) and its `journal_tx` row.
@@ -1333,6 +1381,7 @@ fn plan(
         uploaders: BTreeMap::new(),
         drop_released: Vec::new(),
         deferred: Vec::new(),
+        behind_inbox: BTreeMap::new(),
         opaque: false,
         blame: BTreeMap::new(),
         found: None,
@@ -1425,6 +1474,7 @@ fn plan(
         }
     }
     out.opaque = walk.opaque;
+    out.behind_inbox = walk.behind_inbox;
     out.blame_through = walk.all_blame;
     Ok(out)
 }
@@ -1663,6 +1713,7 @@ fn summarize(plan: &Plan, poisoned: &PoisonMap) -> HeldSummary {
         inodes,
         opaque: plan.opaque,
         deferred: plan.deferred.len() as u64,
+        behind_inbox: plan.behind_inbox.clone(),
         acked_lost_total: 0,
         rids: std::sync::Arc::new(plan.held_rids.iter().copied().collect()),
         uploaders: std::sync::Arc::new(plan.uploaders.clone()),

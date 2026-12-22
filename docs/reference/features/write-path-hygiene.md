@@ -102,7 +102,10 @@ upload pass records it, and each ship holds back only:
 - the transactions whose manifest names an unrecoverable chunk (the
   seeds), and
 - every later transaction that touches a key a held one touched
-  (transitively) — for example a `chmod`, rename or unlink of that file.
+  (transitively) — for example a `chmod`, rename or unlink of that file, and
+- the later S3 inbox operations of a node whose earlier one is held: the log
+  records that node's inbox positions in order, and a later one shipped first
+  would say that the held one is answered.
 
 Everything else ships. A held transaction stays ordinary speculation: the
 node's own replica shows it, published commits show the file as it was
@@ -123,6 +126,7 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `inodes[]` | each inode with unrecoverable chunks: `ino`, `path`, `missing_chunks` (hex), `seeds` |
 | `drop_sessions_deferred` | open write sessions (or flushes in flight) naming a lost chunk that `repair drop-held` could not discard since start (the file was busy, or a flush had the session detached); their chunks stay held, nothing is lost: run the drop again |
 | `deferred` | transactions waiting (not held) for a chunk still uploading — this node's, or one another node forwarded as pending |
+| `behind_inbox[]` | per requesting node (`node`), the `transactions` that wait only because an earlier inbox operation of it is held or deferred |
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |
 | `awaiting[]` | each row of another node that `repair drop-held` rolled back and whose answer was never given, waiting for its requester's retry (see below): `node`, `rid`, `age_s`, `keys` |
 
