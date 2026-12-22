@@ -11264,3 +11264,85 @@ and a GC round), `crates/store-s3/src/gc.rs` (pointer and grace), harness
 
 See: `crates/engine/src/s3_proof.rs`, `crates/engine/src/chunk_claims.rs`,
 `crates/store-s3/src/gc.rs`.
+
+## ADR-97: A commit carries what the log says beside the namespace
+
+**Status**: accepted, December 2026. The first of two parts: it protects a
+file system whose commits have carried the facts from the first one on. See
+"Not protected yet".
+
+**Context**: a new mount, and a node that rebuilds itself after a gap in the
+log, start from the head commit and the log after it. The commit held the
+namespace only. What the segments up to it say of the *requests* was lost: the
+outcome of each rid (`completed`), the position up to which the log has each
+requester's inbox batches (`inbox_ack`), the requesters' floors, the applied
+journal position with its epoch, and the stream and tail facts (`member_*`,
+`deleg_log_idx`, `deleg_void_cut`, `deleg_fill`, `retired`). Such a node
+answered a request the log had completed as a new one once it held the lease:
+
+- a batch still in the inbox of the epoch it ended, or created late by a retry
+  of its PUT after it was deleted, was run again;
+- so was a forward sent again over P2P by a requester that never got the
+  answer, and a journal row a requester replayed;
+- an old value then came back over a newer one whose writer had been answered;
+- a late segment of a superseded epoch, right after the commit, was applied.
+
+A node that had tailed the log was not affected.
+
+**Decision**:
+
+- A commit has a second root, `log`: a tree of those facts, read in the same
+  snapshot as the namespace and labelled with the same applied position. The
+  outcomes are kept 256 consecutive rids to an entry, and a publish reads and
+  writes the entries that changed since the last commit that landed.
+- The facts are the *log's*, not the store's. What the publisher's unshipped
+  journal says is left out. (A requester's floor may be ahead of the log: it is
+  the requester's own word that it has decided those rids, which nothing takes
+  back, and a holder acts on one it has only seen on a forward.) While its claim marker or a `DropHeld` is
+  unshipped it makes no commit: their effects are in the store already and
+  cannot be told apart. This ends with the next ship round. The marker is the
+  first row of the claim. A `DropHeld` writes no key, so no held row holds it
+  back but one without before-images, and a journal with such a row was never
+  published. The log keeps all segments after the last commit meanwhile, and
+  mounts replay them. `status` shows the wait (`held.publish_waits_drop`).
+- A load puts the facts in before it replays the log, and replays the log as a
+  tail applies it, fencing included.
+- **Not known is never taken for never happened.** A store records whether it
+  knows the facts whole (`log_facts`): a new store does, one loaded from a
+  commit without facts, with unreadable ones or with those of another position
+  does not, nor does a store from before this change. The record is itself one
+  of the facts, so every commit such a node makes, and every node that starts
+  from one, says the same.
+- A facts tree that S3 fails to deliver stops the bootstrap, which is retried.
+  One that is gone or malformed is logged as an error and leaves the facts
+  unknown.
+
+**Bounds**: a commit holds the outcomes the publisher's `completed` holds,
+which its prune limits: a row goes once the retention has passed *and* the
+requester's logged floor says that its rid is dead (ADR-88). The floor is one
+of the facts, so a trimmed outcome is known to be dead, never unseen; without
+a floor the outcome stays. The floors (one per requester and incarnation) and
+the inbox positions (one per epoch and requester that used the inbox in it)
+are never removed, in the store or in the commit. A publish reads all of them
+and writes the tree nodes of those that changed.
+
+**Not protected yet**: a file system whose commits were made before this
+change. Its facts are marked as unknown, but no request is refused for that
+yet: a node that starts from one of its commits can still run an answered
+request again. The second part (an anchor that bounds which requests may be
+from before the facts, and `Held` for them) closes that.
+
+**Rejected**: rebuilding the facts from the retained log (retention is not
+bounded by them); relying on the 900 s for which `completed` is kept (nothing
+bounds a late PUT or a stopped requester); shipping the facts as log records.
+
+**Verification**: `crates/engine/src/shipper.rs` (`a_fresh_node_*`,
+`a_rebuilt_node_*`, `a_commit_without_readable_facts_leaves_them_unknown`,
+`a_node_that_does_not_know_the_facts_never_publishes_them_as_known`),
+`crates/meta/src/store/facts_tests.rs`, and the sim labels `fresh-taker` and
+`fresh-taker-inbox`, whose fresh nodes start from a commit; after every
+simulated run each commit's facts are compared with those of the log replayed
+to its position.
+
+See: `crates/meta/src/store/facts.rs`, `crates/engine/src/mtree_publish.rs`,
+`crates/engine/src/mtree_read.rs`, `crates/engine/src/shipper.rs`.

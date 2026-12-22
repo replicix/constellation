@@ -123,6 +123,7 @@ The keys, as `crates/store-s3/src/layout.rs` and `nodes.rs` write them:
   leases/_gc.json, _prune.json    # singleton leases for bucket GC (§14) and pruning
   log/p0/<seq:016x>.zst           # the metadata log: ordered, CAS-created segments (§4)
   commits/<seq:016x>              # the commit chain: CAS-created roots of the metadata tree
+                                  # and of the log's facts (outcomes, inbox positions, ...)
   packs/<hash>, packs/<hash>.idx  # packed metadata-tree nodes and their indexes
   blobs/<hash>                    # metadata values too large to inline in a tree node
   inbox/<epoch>/<node>/<n>        # forwarded mutations from nodes with no P2P path (§4)
@@ -3172,7 +3173,10 @@ once the LIST has answered, still finds nothing.
 A gap rebuilds the replica in place: a side replica is bootstrapped from
 the head commit plus the retained log (the fresh-node path, §4) and its
 namespace swapped in; node-local state (identity, the journal, pending
-uploads, `completed`) stays. The cursor restarts from the rebuilt
+uploads) stays, and `completed` and the other facts of the log are
+joined with those of the side replica (the commit's second root, [ADR-97](DECISIONS.md#adr-97-a-commit-carries-what-the-log-says-beside-the-namespace)).
+A replica started from a commit whose facts cannot be read knows that it
+does not know them, and says so in the commits it makes. The cursor restarts from the rebuilt
 position. An op stranded in the gap cannot be resolved against
 `completed` and fails with `EIO` rather than being re-executed
 ([Configuration](../reference/configuration.md#garbage-collection)).

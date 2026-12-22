@@ -384,6 +384,8 @@ fn replay_seed() {
         Ok("sticky-leave-root-self") => sticky_leave_root_self_config(),
         Ok("sticky-stale-route") => sticky_stale_route_config(),
         Ok("sticky-root-designee-inbox") => sticky_root_designee_inbox_config(),
+        Ok("fresh-taker") => fresh_taker_config(),
+        Ok("fresh-taker-inbox") => fresh_taker_inbox_config(),
         Ok("sticky-root-designee-inbox-skew") => sticky_root_designee_inbox_skew_config(),
         Ok("backup-two") => backup_two_config(),
         Ok("backup-strict") => backup_strict_config(),
@@ -8878,6 +8880,147 @@ fn metered_shared_writes_held_across_other_nodes_ops() {
     }
 }
 
+/// ADR-97: a node joins from the newest commit and takes the lease over. The
+/// holder's last answers to node 2 were lost on the way, and node 2 has lost
+/// S3 and gets no log stream, so it cannot read in the log what became of its
+/// requests: it sends them again, to a holder that never applied their segments. Then the holder
+/// goes too, and a second fresh node may be the next.
+fn fresh_taker_config() -> SimConfig {
+    let at = |at_ms, kind| ScheduledFault { at_ms, kind };
+    SimConfig {
+        nodes: 2,
+        ops_per_client: 40,
+        random_faults: 0,
+        read_ratio: 0.1,
+        join_from_commit: Some(sim::run::JoinFrom::Commit),
+        // (What makes the fresh node want the lease.)
+        joiner_client: Some((3_500, 30)),
+        stream_faults: StreamFaults {
+            drop_p: 1.0,
+            ..StreamFaults::default()
+        },
+        core: std::sync::Arc::new(|node, incarnation| {
+            let mut c = sim::run::sim_core_config(node, incarnation);
+            c.publish_every = 1;
+            c
+        }),
+        faults: vec![
+            at(
+                1_400,
+                FaultKind::CutS3 {
+                    node: 2,
+                    for_ms: 12_000,
+                },
+            ),
+            at(
+                1_500,
+                FaultKind::SlowReplies {
+                    delay_ms: 20_000,
+                    for_ms: 1_500,
+                },
+            ),
+            at(
+                3_000,
+                FaultKind::CrashHolder {
+                    restart_ms: Some(14_000),
+                    keep_journal: true,
+                },
+            ),
+            at(3_100, FaultKind::JoinFresh),
+            at(15_000, FaultKind::JoinFresh),
+            at(16_000, FaultKind::ShutdownHolder { restart_ms: 4_000 }),
+        ],
+        ..SimConfig::default()
+    }
+}
+
+/// Every forward goes through the S3 inbox: the fresh taker drains the inbox
+/// of the epoch it ends, whose batches the log has.
+fn fresh_taker_inbox_config() -> SimConfig {
+    let at = |at_ms, kind| ScheduledFault { at_ms, kind };
+    SimConfig {
+        random_faults: 1,
+        stream_faults: StreamFaults::default(),
+        core: std::sync::Arc::new(|node, incarnation| {
+            let mut c = sim::run::inbox_core_config(node, incarnation);
+            c.publish_every = 1;
+            c
+        }),
+        faults: vec![
+            at(2_300, FaultKind::JoinFresh),
+            // The old node that is left cannot claim.
+            at(
+                3_100,
+                FaultKind::CutS3 {
+                    node: 1,
+                    for_ms: 9_000,
+                },
+            ),
+            at(
+                3_100,
+                FaultKind::CutS3 {
+                    node: 2,
+                    for_ms: 9_000,
+                },
+            ),
+            at(
+                3_000,
+                FaultKind::CrashHolder {
+                    restart_ms: Some(12_000),
+                    keep_journal: true,
+                },
+            ),
+            at(10_000, FaultKind::JoinFresh),
+            at(11_000, FaultKind::ShutdownHolder { restart_ms: 4_000 }),
+        ],
+        ..fresh_taker_config()
+    }
+}
+
+/// How many of `seeds` fail under `cfg`, and how each does.
+fn failing_seeds(cfg: &SimConfig, seeds: std::ops::Range<u64>) -> (usize, String) {
+    let failed: Vec<String> = seeds
+        .filter_map(|seed| {
+            let e = run_seed(seed, cfg.clone()).err()?;
+            Some(format!("seed {seed}: {}", e.lines().next().unwrap_or("")))
+        })
+        .collect();
+    (failed.len(), failed.join("\n"))
+}
+
+#[test]
+fn a_fresh_taker_runs_no_logged_request_again() {
+    for (label, cfg) in [
+        ("fresh-taker", fresh_taker_config()),
+        ("fresh-taker-inbox", fresh_taker_inbox_config()),
+    ] {
+        let (failed, how) = failing_seeds(&cfg, 0..40);
+        assert_eq!(failed, 0, "{label}: {how}");
+    }
+}
+
+/// Negative control of [`a_fresh_taker_runs_no_logged_request_again`]: from
+/// the namespace of a commit alone, both ways run a request twice.
+#[test]
+fn a_fresh_taker_without_the_facts_runs_a_logged_request_again() {
+    for (label, cfg) in [
+        ("fresh-taker", fresh_taker_config()),
+        ("fresh-taker-inbox", fresh_taker_inbox_config()),
+    ] {
+        let cfg = SimConfig {
+            join_from_commit: Some(sim::run::JoinFrom::NamespaceOnly),
+            ..cfg
+        };
+        let (failed, how) = failing_seeds(&cfg, 0..40);
+        eprintln!("{label}: {failed}/40 failed\n{how}");
+        // (A create run twice is seen by its inode first.)
+        assert!(
+            how.contains("completed 2 times") || how.contains("was created twice"),
+            "{label}: none ran twice"
+        );
+    }
+}
+
 /// Plan 30 §M10's documented gap: a node enrolled *during* an epoch is
 /// outside the roster the epoch formed under, so its promise counts for a
 /// taker although the epoch's members never saw it — the intersection
@@ -9341,6 +9484,8 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-leave-root-self" => sticky_leave_root_self_config(),
         "sticky-stale-route" => sticky_stale_route_config(),
         "sticky-root-designee-inbox" => sticky_root_designee_inbox_config(),
+        "fresh-taker" => fresh_taker_config(),
+        "fresh-taker-inbox" => fresh_taker_inbox_config(),
         "sticky-root-designee-inbox-skew" => sticky_root_designee_inbox_skew_config(),
         "backup-departs" => backup_departs_config(),
         "singleton-first-peer" => singleton_first_peer_config(),

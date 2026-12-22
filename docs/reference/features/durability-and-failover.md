@@ -1704,6 +1704,19 @@ promises cannot gate it. Epochs are kept away from such leases instead:
   send time of the answer the delegate had received), and the first
   renewal of a generation has received none. A lock requested across a
   barrier waits one more renewal round trip.
+- **A file system created before commits carried the log's facts is not
+  protected from repeated requests yet**
+  ([ADR-97](../../explanation/DECISIONS.md#adr-97-a-commit-carries-what-the-log-says-beside-the-namespace)).
+  A new mount, or a node that rebuilds itself after a gap in the log, does not
+  know there which requests of other nodes the log has answered. If it becomes
+  the lease holder it can run such a request again, and an old value can come
+  back over a newer, acknowledged one. Upgrading does not change this for an
+  existing file system; its log says at every such mount "the commit does not
+  say which requests the log answered". A file system created with this
+  version is protected as long as no older version mounts it. Until the fix
+  for existing file systems is released: do not let a new node, or one with a
+  fresh state directory, take the lease while other nodes have requests under
+  way.
 - A node that enrolls during an open epoch is not accounted for.
 - An epoch's hold owner that dies leaves the other members frozen until
   it returns, or a member fences it (`leave --node-id`) and the new root

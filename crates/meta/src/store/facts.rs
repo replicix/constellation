@@ -12,6 +12,10 @@
 //! **Only what the log says.** The publisher's own unshipped journal is left
 //! out ([`Meta::log_facts_at`]): an outcome whose row is still in the
 //! journal, the inbox positions, stream indexes and ends journaled there.
+//! The floors are the exception: a floor may be ahead of the log. It is not
+//! the log's word but its requester's, that it has decided every rid at or
+//! below it, which nothing takes back; a holder acts on one it has only seen
+//! on a forward ([`Meta::rid_is_dead`]).
 //!
 //! **Outcomes are kept by the block**: one entry holds the
 //! [`BLOCK_LEN`] consecutive seqs of one requester incarnation, a bit for
@@ -599,8 +603,11 @@ impl Unshipped {
             let Some(&(n, i)) = self.acks.get(&(ack.epoch, ack.node)) else {
                 return Ok(Some(v.to_vec()));
             };
-            // The position before the first unshipped one: a requester's
-            // positions are answered in order.
+            // The position before the first unshipped one. A requester's
+            // batches land one after the other and a holder reads them in
+            // that order, without a hole: once `(n, 0)` is answered, batch
+            // `n - 1` is too, or it was withdrawn (a tombstone, which runs
+            // nothing and has no ack).
             let before = match (n, i) {
                 (0, 0) => return Ok(None),
                 (n, 0) => (n - 1, u32::MAX),
