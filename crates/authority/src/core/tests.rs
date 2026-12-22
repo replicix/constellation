@@ -26286,36 +26286,44 @@ mod locks {
     /// of the requester sent it: the grant, and the ask to ask again.
     #[test]
     fn a_pushed_answer_names_the_clock_of_its_request() {
-        let (mut h, ino) = holder_with_file();
-        let out = request(&mut h, 2, 7, ino, X, true);
-        let (g2, _) = granted(&lock_replies(&out)[0].2);
-        h.advance(10);
-        let sent = h.honour();
-        let out = h.step(Event::Peer {
-            from: 3,
-            msg: PeerMsg::LockRequest {
-                req: OpId(8),
-                ino,
-                mode: X,
-                blocking: true,
-                sent,
-                clock: 77,
-                incarnation: 1,
-                waited_ms: 0,
-            },
-        });
-        let held = timer_of(&out, TimerKind::LockHeldReply);
-        h.advance(250);
-        h.step(Event::Timer { id: held });
-        let out = release_of(&mut h, 2, ino, g2);
-        let clocks: Vec<u64> = sends(&out)
-            .into_iter()
-            .filter_map(|(to, m)| match m {
-                PeerMsg::LockGranted { clock, .. } if to == 3 => Some(*clock),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(clocks, vec![77], "{out:?}");
+        // The grant itself, and (a request too old for one) the word to ask
+        // again.
+        for parked in [0, 12_000] {
+            let (mut h, ino) = holder_with_file();
+            h.core.cfg.lock_ttl_ms = 20_000;
+            uncap(&mut h);
+            let out = request(&mut h, 2, 7, ino, X, true);
+            let (g2, _) = granted(&lock_replies(&out)[0].2);
+            h.advance(10);
+            let sent = h.honour();
+            let out = h.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::LockRequest {
+                    req: OpId(8),
+                    ino,
+                    mode: X,
+                    blocking: true,
+                    sent,
+                    clock: 77,
+                    incarnation: 1,
+                    waited_ms: 0,
+                },
+            });
+            let held = timer_of(&out, TimerKind::LockHeldReply);
+            h.advance(250);
+            h.step(Event::Timer { id: held });
+            h.advance(parked);
+            let out = release_of(&mut h, 2, ino, g2);
+            assert_eq!(asked(&out).is_empty(), parked == 0, "{out:?}");
+            let clocks: Vec<u64> = sends(&out)
+                .into_iter()
+                .filter_map(|(to, m)| match m {
+                    PeerMsg::LockGranted { clock, .. } if to == 3 => Some(*clock),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(clocks, vec![77], "{out:?}");
+        }
     }
 
     /// The released id again, past the 512 the table keeps in a list: the
