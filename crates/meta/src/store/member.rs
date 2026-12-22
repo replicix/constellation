@@ -294,7 +294,21 @@ pub(crate) fn log_carries_reship_tx(
 }
 
 fn kv_u64(r: &impl Readable, meta: &Meta, key: &str) -> Result<Option<u64>, MetaError> {
-    Ok(kv_get_tx(r, &meta.local, key)?.and_then(|s| s.parse().ok()))
+    kv_get_tx(r, &meta.local, key)?
+        .map(|s| fact_number(key, s.as_bytes()))
+        .transpose()
+}
+
+/// A fact of the log that does not decode is no absent one.
+fn fact_text(key: &[u8]) -> Result<String, MetaError> {
+    String::from_utf8(key.to_vec()).map_err(|_| MetaError::Invalid("a log fact is not text".into()))
+}
+
+fn fact_number(key: &str, v: &[u8]) -> Result<u64, MetaError> {
+    std::str::from_utf8(v)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| MetaError::Invalid(format!("{key} is not a number")))
 }
 
 /// Raise `key` to `value` when that is more than it holds; whether it did.
@@ -759,14 +773,8 @@ pub(crate) fn adopt_log_tail_facts_tx(
     ] {
         for guard in side_snap.prefix(&side.local, prefix.as_bytes()) {
             let (k, v) = guard.into_inner()?;
-            let (Ok(k), Some(v)) = (
-                String::from_utf8(k.to_vec()),
-                std::str::from_utf8(&v)
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok()),
-            ) else {
-                continue;
-            };
+            let k = fact_text(&k)?;
+            let v = fact_number(&k, &v)?;
             facts.push((k, v));
         }
     }
@@ -778,32 +786,24 @@ pub(crate) fn adopt_log_tail_facts_tx(
     let mut prints: Vec<(String, String)> = Vec::new();
     for guard in side_snap.prefix(&side.local, b"member_named:") {
         let (k, _) = guard.into_inner()?;
-        if let Ok(k) = String::from_utf8(k.to_vec()) {
-            if kv_get_tx(&*tx, &meta.local, &k)?.is_none() {
-                kv_set_tx(tx, &meta.local, &k, "1");
-            }
+        let k = fact_text(&k)?;
+        if kv_get_tx(&*tx, &meta.local, &k)?.is_none() {
+            kv_set_tx(tx, &meta.local, &k, "1");
         }
     }
     let mut extents: Vec<(String, u64)> = Vec::new();
     for guard in side_snap.prefix(&side.local, b"member_extent:") {
         let (k, v) = guard.into_inner()?;
-        if let (Ok(k), Some(v)) = (
-            String::from_utf8(k.to_vec()),
-            std::str::from_utf8(&v)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok()),
-        ) {
-            extents.push((k, v));
-        }
+        let k = fact_text(&k)?;
+        let v = fact_number(&k, &v)?;
+        extents.push((k, v));
     }
     for (k, v) in extents {
         kv_raise(tx, meta, &k, v)?;
     }
     for guard in side_snap.prefix(&side.local, b"member_reshipped:") {
         let (k, v) = guard.into_inner()?;
-        if let (Ok(k), Ok(v)) = (String::from_utf8(k.to_vec()), String::from_utf8(v.to_vec())) {
-            prints.push((k, v));
-        }
+        prints.push((fact_text(&k)?, fact_text(&v)?));
     }
     for (k, v) in prints {
         match kv_get_tx(&*tx, &meta.local, &k)? {

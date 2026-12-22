@@ -761,12 +761,11 @@ impl Meta {
         for prefix in [DELEG_LOG_IDX_PREFIX, DELEG_VOID_CUT_PREFIX] {
             for guard in side_snap.prefix(&side.local, prefix.as_bytes()) {
                 let (k, v) = guard.into_inner()?;
-                let Some(new) = std::str::from_utf8(&v)
+                // (No absent one: the position adopted below covers it.)
+                let new = std::str::from_utf8(&v)
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
-                else {
-                    continue;
-                };
+                    .ok_or_else(|| MetaError::Invalid(format!("{prefix} is not a number")))?;
                 let cur = tx.get(&self.local, &k)?.and_then(|v| {
                     std::str::from_utf8(&v)
                         .ok()

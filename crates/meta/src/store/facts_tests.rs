@@ -873,3 +873,38 @@ fn an_unvouched_row_taken_over_counts_once_it_shipped() {
         }
     }
 }
+
+/// A rebuild adopts the position of the store it is loaded from, so a fact
+/// there that does not decode fails it: the rows that said so do not come
+/// again.
+#[test]
+fn a_rebuild_fails_on_a_fact_that_does_not_decode() {
+    for key in [
+        "deleg_log_idx:5",
+        "deleg_void_cut:5",
+        "member_shipped:5",
+        "member_reship:5",
+        "member_through:5",
+        "member_settled_below",
+        "member_extent:5:1",
+        "member_named:5:1",
+        "member_reshipped:5:1",
+    ] {
+        let side = load(2, None);
+        let mut tx = side.db.write_tx();
+        // (A named transaction is a key without a value to read.)
+        let mut k = key.as_bytes().to_vec();
+        if key.starts_with("member_named") {
+            k.push(0xff);
+        }
+        tx.insert(&side.local, k, [0xff]);
+        tx.commit().expect("commit");
+        let b = Meta::open_in_memory().expect("open");
+        assert!(
+            b.replace_ns_from_rebuilt(&side, &Default::default())
+                .is_err(),
+            "{key}"
+        );
+        assert_ne!(b.applied_seq().expect("read"), 2, "{key}");
+    }
+}
