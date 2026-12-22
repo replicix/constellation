@@ -27463,9 +27463,10 @@ fn a_reappended_seed_is_dropped_under_its_own_rid() {
     // (ADR-87 moved 226 off the drop; of seeds 0..299 the finder gives 35, 172,
     // 184, 206, 222, 235, 251 and 279.)
     // (The stranded sticky holder's lease read moved 414 off the drop: 35 of the
-    // same finder's list takes its place.)
+    // same finder's list took its place. Own ops that wait for unshipped appends
+    // moved 35 off it: 172, 206 and 279 of that list still drop.)
     let report = run_seed(
-        35,
+        172,
         config_variant(far_root_writes_config(), "lost-chunk-late"),
     )
     .unwrap();
