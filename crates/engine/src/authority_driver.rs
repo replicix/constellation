@@ -392,6 +392,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::ReleaseRecordPersisted { .. } => "ReleaseRecordPersisted",
         Event::GrantHorizonPersisted { .. } => "GrantHorizonPersisted",
         Event::DelegStreamSynced { .. } => "DelegStreamSynced",
+        Event::StreamAckNoted { .. } => "StreamAckNoted",
         Event::Roster { .. } => "Roster",
         Event::Slack { .. } => "Slack",
         Event::Peers { .. } => "Peers",
@@ -451,6 +452,7 @@ fn action_kind(action: &Action) -> &'static str {
         Action::PersistReleaseRecord { .. } => "PersistReleaseRecord",
         Action::PersistGrantHorizon { .. } => "PersistGrantHorizon",
         Action::SyncDelegStream { .. } => "SyncDelegStream",
+        Action::NoteStreamAcked { .. } => "NoteStreamAcked",
         Action::RoundDone { .. } => "RoundDone",
         Action::RefreshRoster => "RefreshRoster",
         Action::EpochClose { .. } => "EpochClose",
@@ -5522,6 +5524,19 @@ impl Driver {
                         }));
                     });
                 }
+                Action::NoteStreamAcked { epoch } => {
+                    // (Off the core for the same reason.)
+                    let tx = self.int_tx.clone();
+                    let meta = self.deps.meta.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let noted = meta.note_stream_acked(epoch);
+                        if let Err(error) = &noted {
+                            tracing::warn!(%error, epoch, "streamed rows not acknowledged");
+                        }
+                        let ok = noted.is_ok();
+                        let _ = tx.send(Internal::Event(Event::StreamAckNoted { epoch, ok }));
+                    });
+                }
                 Action::RefreshRoster => {
                     let store = self.deps.store_inner.clone();
                     let sync_tx = self.sync_tx.clone();
@@ -9355,6 +9370,10 @@ impl Standalone {
                     let ok = self.meta.sync().is_ok();
                     self.queue
                         .push_back(Event::DelegStreamSynced { gen, through, ok })
+                }
+                Action::NoteStreamAcked { epoch } => {
+                    let ok = self.meta.note_stream_acked(epoch).is_ok();
+                    self.queue.push_back(Event::StreamAckNoted { epoch, ok })
                 }
                 Action::CancelTimer { .. }
                 | Action::UploadAwaited { .. }

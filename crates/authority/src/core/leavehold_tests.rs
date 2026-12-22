@@ -442,6 +442,90 @@ fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
     assert!(why.contains("repair abandon --epoch 4"), "{why}");
 }
 
+/// The first acknowledgement of an epoch's stream waits until it is on disk
+/// that the node acknowledges it, which the driver writes off the core. The
+/// next need no write. Nothing is acknowledged that would not be any more when
+/// the note is written: the node leaves, or follows another holder, its epoch
+/// closed, or a claimant was given the rows.
+#[test]
+fn the_first_stream_acknowledgement_waits_for_its_note() {
+    type Change = fn(&mut Core);
+    let meanwhile: [(&str, Change); 7] = [
+        ("nothing", |_| {}),
+        ("leaves", |c| c.dl.leave_self = true),
+        ("closed", |c| c.epoch.open = false),
+        ("replaced by a promise", |c| c.epoch.active = false),
+        ("replaced, not active on disk", |c| {
+            c.pr.epoch_id = Some("1-2".into())
+        }),
+        ("follows node 2", |c| c.lease.cached_holder = Some(2)),
+        ("sealed", |c| {
+            c.pr.carried = Some(crate::event::Carrier {
+                node: 1,
+                epoch: 1,
+                expires_unix_ms: i64::MAX,
+            });
+            c.bk.sealed_tenures.insert((1, 1));
+        }),
+    ];
+    for (what, change) in meanwhile {
+        let (mut owner, mut h, req) = stream_pair();
+        submit_create(&mut owner, 1, "a");
+        let (segment, _) = holder_ship(&mut owner, 1, 100);
+        h.step(Event::Peer {
+            from: 1,
+            msg: segment_frame(req, 1, 1, segment),
+        });
+        enter_epoch(&mut h);
+        // (Not `Harness::step`, which writes the note at once.)
+        let mut stream = |h: &mut Harness, seq: u64, name: &str| {
+            submit_create(&mut owner, seq, name);
+            let msg = PeerMsg::StreamAhead {
+                epoch: 1,
+                base: 1,
+                txs: Replica::journal_txs_from(&owner.meta, 1, 100),
+                committed: true,
+            };
+            h.core
+                .handle(h.clk(), Event::Peer { from: 1, msg }, &h.meta)
+        };
+        let acks = |out: &[Action]| {
+            let sent = sends(out).into_iter();
+            sent.filter_map(|(_, m)| match m {
+                PeerMsg::StreamAheadAck { through, .. } => Some(*through),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let notes = |out: &[Action]| {
+            let note = |a: &&Action| matches!(a, Action::NoteStreamAcked { epoch: 1 });
+            out.iter().filter(note).count()
+        };
+        let noted = |h: &mut Harness, ok: bool| {
+            let event = Event::StreamAckNoted { epoch: 1, ok };
+            h.core.handle(h.clk(), event, &h.meta)
+        };
+        let out = stream(&mut h, 2, "b");
+        assert_eq!((acks(&out), notes(&out)), (vec![], 1));
+        let out = noted(&mut h, false);
+        assert_eq!((acks(&out), notes(&out)), (vec![], 0), "not on disk");
+        let out = stream(&mut h, 3, "c");
+        assert_eq!((acks(&out), notes(&out)), (vec![], 1));
+        let out = stream(&mut h, 4, "d");
+        assert_eq!((acks(&out), notes(&out)), (vec![], 0), "one at a time");
+        change(&mut h.core);
+        let out = noted(&mut h, true);
+        let told = |h: &Harness| match h.core.bk.ahead_next {
+            Some((_, next)) if what == "nothing" => vec![next - 1],
+            _ => vec![],
+        };
+        assert_eq!((acks(&out), notes(&out)), (told(&h), 0), "{what}");
+        let out = stream(&mut h, 5, "e");
+        assert_eq!((acks(&out), notes(&out)), (told(&h), 0), "{what}");
+        assert_eq!(acks(&noted(&mut h, true)), [] as [u64; 0], "asked for");
+    }
+}
+
 /// S3 stays away while the leave waits: the engine gives it up, and it is
 /// taken back as at its deadline. One that was answered already is not: the
 /// retirement may be out.

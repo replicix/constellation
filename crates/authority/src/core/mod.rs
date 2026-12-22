@@ -4711,6 +4711,9 @@ impl Core {
             Event::DelegStreamSynced { gen, through, ok } => {
                 self.on_deleg_stream_synced(now, gen, through, ok, replica, &mut out)
             }
+            Event::StreamAckNoted { epoch, ok } => {
+                self.on_stream_ack_noted(epoch, ok, replica, &mut out)
+            }
             Event::GrantHorizonPersisted {
                 kind,
                 until,

@@ -130,6 +130,8 @@ pub enum Event {
     /// `Action::SyncDelegStream { gen, through }` finished: `ok` the sync
     /// succeeded (the rows through `through` are on the disk).
     DelegStreamSynced { gen: u64, through: u64, ok: bool },
+    /// `Action::NoteStreamAcked { epoch }` finished: `ok` it is on disk.
+    StreamAckNoted { epoch: Epoch, ok: bool },
     /// One registry read for the node's roster object (ADR-50): M13's
     /// inbox polls it, M9 picks backups from it. `seq`: the driver's number
     /// for the read, taken in the order the reads were issued; a read not

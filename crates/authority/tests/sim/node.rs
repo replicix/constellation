@@ -5517,6 +5517,10 @@ impl Driver {
                     }
                     let _ = self.tx.send(Event::DelegStreamSynced { gen, through, ok });
                 }
+                Action::NoteStreamAcked { epoch } => {
+                    let ok = self.meta.note_stream_acked(epoch).is_ok();
+                    let _ = self.tx.send(Event::StreamAckNoted { epoch, ok });
+                }
                 Action::EpochClose { .. } | Action::EpochFlushed => {
                     // `EpochManager::close` / `finish_flushing`.
                     let req = {

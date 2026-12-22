@@ -237,7 +237,8 @@ impl Meta {
     pub fn note_stream_acked(&self, epoch: u64) -> Result<(), MetaError> {
         let mut acked = self.stream_acked()?;
         if acked.contains(&epoch) {
-            return Ok(());
+            // (By an earlier call whose sync failed, or before a restart.)
+            return self.sync();
         }
         // (An epoch of which nothing is left here is done with.)
         let held = self.committed_streamed()?;
@@ -365,6 +366,20 @@ mod tests {
         );
         meta.kv_set(STREAM_ACKED, "3,x").unwrap();
         assert!(meta.streamed_extent().is_err());
+        assert!(meta.unshipped().is_err());
+        meta.kv_set("left", "1").unwrap();
+        assert_eq!(meta.unshipped().unwrap().held_for_others, 0);
+    }
+
+    /// An epoch that is in the list without a sync of its own (that sync failed,
+    /// or the process ended before it) is acknowledged on after a sync only.
+    #[test]
+    fn a_note_that_was_not_synced_is_synced_when_asked_again() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.kv_set(STREAM_ACKED, "4").unwrap();
+        let synced = meta.sync_count();
+        meta.note_stream_acked(4).unwrap();
+        assert_eq!(meta.sync_count(), synced + 1);
     }
 
     #[test]

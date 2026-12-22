@@ -165,6 +165,11 @@ pub enum Action {
     /// was committed before the action was issued. At most one is in
     /// flight per generation.
     SyncDelegStream { gen: u64, through: u64 },
+    /// An epoch's member is about to acknowledge its first rows streamed under
+    /// lease `epoch`: note that on disk (`Meta::note_stream_acked`, a full sync)
+    /// off the core, then report `Event::StreamAckNoted`. The acknowledgements
+    /// wait for it. At most one is in flight.
+    NoteStreamAcked { epoch: Epoch },
     /// A sync round finished (`failed` says how), for the driver's spool
     /// counters, pin refresh and continuation-epoch bookkeeping.
     RoundDone { failed: Option<String> },

@@ -370,6 +370,11 @@ impl Harness {
                     out.extend(more);
                 }
             }
+            if let Action::NoteStreamAcked { epoch } = out[i] {
+                let ok = self.meta.note_stream_acked(epoch).is_ok();
+                let noted = Event::StreamAckNoted { epoch, ok };
+                out.extend(self.core.handle(self.clk(), noted, &self.meta));
+            }
             if self.manual_horizon {
                 i += 1;
                 continue;

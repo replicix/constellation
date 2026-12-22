@@ -8829,10 +8829,13 @@ fn regression_a_readopted_kept_union_is_rebuilt_not_cut_seed_1822() {
 /// (ADR-78's held settle asking the root moved 1347 off the path; of seeds
 /// 0..2,999 the finder `find_release_in_doubt_wait_seeds` gives 1558, 1791,
 /// 2052, 2452 and 2956, and the pin runs 2052, 1558 and 1791.)
+/// (The note of an epoch's first acknowledgement, written off the core, moved
+/// 1558 off the path; of seeds 0..2,999 the finder gives 1791, 2052, 2452 and
+/// 2956, and the pin runs 2052, 1791 and 2452.)
 #[test]
 fn regression_a_release_in_doubt_waits_and_asks_the_peers() {
     let mut renewals = 0;
-    for seed in [2052, 1558, 1791] {
+    for seed in [2052, 1791, 2452] {
         let cfg = SimConfig {
             strict_unsettled: true,
             ..locks_unlinked_blips_config()
@@ -16735,7 +16738,8 @@ fn flex_tight_lr_seed_418_a_closed_carried_rehold_keeps_its_pending_gate() {
     // pins the first seed of 0..400 that reaches it.)
     for (label, seed) in [
         ("flex-tight", 233),
-        ("flex-tight-late-applied", 227),
+        // (227 until an epoch's first acknowledgement waited for its note.)
+        ("flex-tight-late-applied", 344),
         ("flex-tight-late-applied-nocut", 63),
         ("flex-tight-late-applied-shortcut", 213),
     ] {

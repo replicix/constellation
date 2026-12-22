@@ -1011,8 +1011,11 @@ pub(crate) struct BackupState {
     /// gave us.
     pub(crate) ahead_next: Option<(Epoch, u64)>,
     /// The lease epoch last noted on disk as one whose streamed rows this
-    /// node acknowledges (`Core::stream_ack_noted`).
+    /// node acknowledges (`Core::stream_ack`), the one whose note is being
+    /// written, and what is acknowledged once it is: to whom and how far.
     stream_acked: Option<Epoch>,
+    stream_noting: Option<Epoch>,
+    stream_acks_due: BTreeMap<Epoch, (NodeId, u64)>,
     /// Subscriber: `StreamAhead` batches that arrived before the log
     /// segment they follow (`base`) — the holder streams them right after
     /// shipping it, on another QUIC stream, so they often overtake it.
@@ -8428,6 +8431,16 @@ impl Core {
         !moved
     }
 
+    /// Whether this node follows `from` as the holder of lease `epoch`, and so
+    /// takes the rows it streams.
+    fn follows_stream(&self, epoch: Epoch, from: NodeId) -> bool {
+        self.cfg.pre_s3_streaming
+            && self.lease.held.is_none()
+            && !self.lease.epoch_held()
+            && self.lease.cached_holder == Some(from)
+            && epoch == self.ship.max_epoch
+    }
+
     /// The holder's backups hold `txs`: install them ahead of the log.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_stream_ahead(
@@ -8463,24 +8476,14 @@ impl Core {
             });
             return;
         }
-        if self.cfg.pre_s3_streaming
-            && self.lease.held.is_none()
-            && !self.lease.epoch_held()
-            && self.lease.cached_holder == Some(from)
-            && epoch == self.ship.max_epoch
-            && !self.cursor_free()
-        {
+        let follows = self.follows_stream(epoch, from);
+        if follows && !self.cursor_free() {
             // A job moves the cursor: follow the log first, then these.
             self.bk.ahead_next = None;
             self.park_gapped(from, epoch, base, txs, committed);
             return;
         }
-        if !self.cfg.pre_s3_streaming
-            || self.lease.held.is_some()
-            || self.lease.epoch_held()
-            || self.lease.cached_holder != Some(from)
-            || epoch != self.ship.max_epoch
-        {
+        if !follows {
             tracing::trace!(
                 node = self.cfg.node_id,
                 from,
@@ -8704,22 +8707,7 @@ impl Core {
         }
         // The batch is in this node's store: tell the hold owner how far
         // (the group's rule waits for it; step 2).
-        //
-        // ADR-99: not while the epoch is merely promised. This node may
-        // still be told that it was never activated, and leave it; a member
-        // that acknowledged a row of it could not. The owner sends the rows
-        // again until they are acknowledged. The disk decides, for the epoch
-        // the driver reported last: that report may be of an epoch this node
-        // has left since for the promise the rows come with.
-        let member = held_through.is_some()
-            && self.epoch.open
-            && !self.epoch.promised()
-            && self
-                .pr
-                .epoch_id
-                .as_deref()
-                .is_some_and(|id| replica.in_active_epoch(id));
-        if let (true, Some(through)) = (member, held_through) {
+        if let Some(through) = held_through.filter(|_| self.acknowledges_streams(replica)) {
             // ADR-51 (review SHOULD 1): the ack covers every copy through
             // `through`, and the owner answers on it. A copy this member
             // streamed earlier as speculation (before the hold formed; the
@@ -8741,15 +8729,8 @@ impl Core {
             } else {
                 true
             };
-            // (Nor does a node that leaves: no claimant can ask it for the rows
-            // later. Taken back, it is sent them again.)
-            if promoted && (self.dl.leave_self || replica.may_be_retired()) {
-                self.stats.backup_acks_withheld += 1;
-            } else if promoted && self.stream_ack_noted(epoch, replica) {
-                out.push(Action::Send {
-                    to: from,
-                    msg: PeerMsg::StreamAheadAck { epoch, through },
-                });
+            if promoted {
+                self.stream_ack(from, epoch, through, replica, out);
             }
         }
         // This node's own ops among them that wait for the log have their
@@ -8759,22 +8740,100 @@ impl Core {
         }
     }
 
-    /// Whether it is on disk that this node acknowledges the stream of lease
-    /// `epoch`: a leave counts what it holds of it. Written once per epoch.
-    fn stream_ack_noted(&mut self, epoch: Epoch, replica: &dyn Replica) -> bool {
-        if self.bk.stream_acked == Some(epoch) {
-            return true;
+    /// Whether this node acknowledges a hold's rows, as a member of an epoch.
+    ///
+    /// ADR-99: not while the epoch is merely promised. This node may still be
+    /// told that it was never activated, and leave it; a member that
+    /// acknowledged a row of it could not. The owner sends the rows again until
+    /// they are acknowledged. The disk decides, for the epoch the driver
+    /// reported last: that report may be of an epoch this node has left since
+    /// for the promise the rows come with.
+    fn acknowledges_streams(&self, replica: &dyn Replica) -> bool {
+        self.epoch.open
+            && !self.epoch.promised()
+            && self
+                .pr
+                .epoch_id
+                .as_deref()
+                .is_some_and(|id| replica.in_active_epoch(id))
+    }
+
+    /// Tell the hold's owner how far this member holds the stream of lease
+    /// `epoch`, once it is on disk that it acknowledges that stream: a leave
+    /// counts what it holds of it. The note is one full sync per epoch, off the
+    /// core; until then the acknowledgement waits.
+    fn stream_ack(
+        &mut self,
+        to: NodeId,
+        epoch: Epoch,
+        through: u64,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        // (No claimant can ask a node that leaves for the rows later. Taken
+        // back, it is sent them again.)
+        if self.dl.leave_self || replica.may_be_retired() {
+            self.stats.backup_acks_withheld += 1;
+            return;
         }
-        match replica.note_stream_acked(epoch) {
-            Ok(()) => {
-                self.bk.stream_acked = Some(epoch);
-                true
+        if self.bk.stream_acked == Some(epoch) {
+            out.push(Action::Send {
+                to,
+                msg: PeerMsg::StreamAheadAck { epoch, through },
+            });
+            return;
+        }
+        let due = self
+            .bk
+            .stream_acks_due
+            .entry(epoch)
+            .or_insert((to, through));
+        *due = (to, through.max(due.1));
+        self.note_stream_acked(epoch, out);
+    }
+
+    /// (While a note is written none counts as written: it drops the epochs
+    /// that nothing is left of.)
+    fn note_stream_acked(&mut self, epoch: Epoch, out: &mut Vec<Action>) {
+        self.bk.stream_acked = None;
+        if self.bk.stream_noting.is_none() {
+            self.bk.stream_noting = Some(epoch);
+            out.push(Action::NoteStreamAcked { epoch });
+        }
+    }
+
+    /// `Action::NoteStreamAcked` finished. A failed one is written again with
+    /// the next rows, which the owner sends while nobody acknowledges them.
+    pub(crate) fn on_stream_ack_noted(
+        &mut self,
+        epoch: Epoch,
+        ok: bool,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if self.bk.stream_noting != Some(epoch) {
+            return;
+        }
+        self.bk.stream_noting = None;
+        let due = self.bk.stream_acks_due.remove(&epoch);
+        if !ok {
+            self.stats.backup_acks_withheld += 1;
+        } else {
+            self.bk.stream_acked = Some(epoch);
+            // (Only what would still be taken now: the epoch may have closed
+            // meanwhile, the lease moved, or a claimant been given the rows,
+            // after which nothing of the stream is acknowledged.)
+            if let Some((to, through)) = due.filter(|(to, _)| {
+                self.acknowledges_streams(replica)
+                    && self.follows_stream(epoch, *to)
+                    && !self.sealed_hold_stream(epoch, *to)
+            }) {
+                self.stream_ack(to, epoch, through, replica, out);
             }
-            Err(error) => {
-                tracing::warn!(node = self.cfg.node_id, %error, "streamed rows not acknowledged");
-                self.stats.backup_acks_withheld += 1;
-                false
-            }
+        }
+        let next = self.bk.stream_acks_due.keys().next_back().copied();
+        if let Some(next) = next {
+            self.note_stream_acked(next, out);
         }
     }
 

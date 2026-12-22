@@ -792,9 +792,6 @@ pub trait Replica {
     /// The rows held here for other nodes that the log does not carry yet
     /// (`Meta::held_for_others`).
     fn held_for_others(&self) -> Result<constellation_meta::HeldForOthers, MetaError>;
-    /// This node acknowledges rows streamed to it under lease `epoch`: on disk
-    /// before the first acknowledgement (`Meta::note_stream_acked`).
-    fn note_stream_acked(&self, epoch: Epoch) -> Result<(), MetaError>;
     /// What this node holds of the streams it acknowledged
     /// (`Meta::streamed_extent`), and the copies of it that the log does not
     /// carry yet, by lease epoch (`Meta::streamed_left`).
@@ -2219,10 +2216,6 @@ impl Replica for Meta {
 
     fn held_for_others(&self) -> Result<constellation_meta::HeldForOthers, MetaError> {
         Meta::held_for_others(self)
-    }
-
-    fn note_stream_acked(&self, epoch: Epoch) -> Result<(), MetaError> {
-        Meta::note_stream_acked(self, epoch)
     }
 
     fn streamed_extent(&self) -> Result<constellation_meta::StreamedExtent, MetaError> {
