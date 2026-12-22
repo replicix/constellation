@@ -28,8 +28,9 @@ const SHELL: &str = r#"
 name=$1 fs=$2 dir=$3 uid=$4
 loop=
 cleanup() {
-  umount "$dir/mnt" 2>/dev/null || umount -l "$dir/mnt" 2>/dev/null
-  for i in 1 2 3 4 5 6 7 8 9 10; do dmsetup remove "$name" 2>/dev/null && break; sleep 0.5; done
+  umount "$dir/mnt" 2>/dev/null || { fuser -vm "$dir/mnt" >&2; umount -l "$dir/mnt"; }
+  # In use still: the kernel removes it, and the loop device, at the last close.
+  dmsetup remove "$name" 2>/dev/null || dmsetup remove --deferred "$name"
   [ -n "$loop" ] && losetup -d "$loop"
   rm -f "$dir/image"
 }

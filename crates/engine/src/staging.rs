@@ -1336,6 +1336,35 @@ mod tests {
         }
     }
 
+    /// Damage that is no more: the disk reads the block again, or the block
+    /// was cut off with the end of the file (not one the end is inside of).
+    #[test]
+    fn a_block_read_again_or_cut_off_is_no_damage() {
+        let dir = TempDir::new().unwrap();
+        let node = budget(1 << 20);
+        let mut s = Staging::create(dir.path(), 1, 0, 4 * BLOCK as u32, node, host_fs()).unwrap();
+        let bytes = vec![1u8; 2 * BLOCK];
+        s.write_at(0, &bytes).unwrap();
+        let second = BLOCK as u64;
+        let mut got = vec![0u8; BLOCK];
+        for heal in ["read", "cut"] {
+            FAIL_READS.with(|f| f.set(true));
+            s.read_at(second, &mut got).unwrap_err();
+            FAIL_READS.with(|f| f.set(false));
+            assert!(s.is_damaged(), "{heal}");
+            s.read_at(0, &mut got).unwrap();
+            assert!(s.is_damaged(), "{heal}: another block's read");
+            if heal == "read" {
+                s.read_at(second, &mut got).unwrap();
+            } else {
+                s.set_len_sparse(second + 1).unwrap();
+                assert!(s.is_damaged(), "{heal}: a byte of it is left");
+                s.set_len_sparse(second).unwrap();
+            }
+            assert!(!s.is_damaged(), "{heal}");
+        }
+    }
+
     /// A slot's earlier tenant is never seen, on the disk as it still is:
     /// what the chunk did not write is zeros.
     #[test]
