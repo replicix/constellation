@@ -2841,10 +2841,8 @@ fn leave_holds_epoch_config(leave_ms: u64) -> SimConfig {
         ],
         // (Node 1 is the first to write, so the root; node 2 writes nothing, or
         // its leave would wait for its own rows; a late client has a survivor
-        // take the lease and ship. No clock steps: with its clock set
-        // back node 1 is dead before it has its lease again, and the epoch
-        // stays open until an operator fences it.)
-        clock_faults: false,
+        // take the lease and ship. With its clock set back node 1 is dead
+        // before it has its lease again: the operator fences it.)
         client_plan: vec![(1, 0, 24), (2, 0, 0), (3, 11_000, 12)],
         ..flex_config()
     }

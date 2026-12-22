@@ -4612,6 +4612,28 @@ fn own_rows_settled(meta: &Meta) -> bool {
     held.journal == 0 && held.replays == 0 && !awaiting.iter().any(|(_, kind)| waits(kind))
 }
 
+/// The way out the refusal of a leave names to a member of an epoch whose
+/// carrier is gone for good: `leave --node-id <carrier>` on that member (the
+/// engine's `fence_frozen_carrier`). The member leaves the epoch once it reads
+/// that the lease has moved. A node down for longer than any fault that
+/// restarts one is taken for gone. Returns the carrier fenced.
+async fn fence_dead_carrier(cluster: &Cluster, member: &NodeHandle) -> Option<NodeId> {
+    let carrier = {
+        let epoch = member.shared.epoch.lock().unwrap();
+        epoch.carrier.filter(|_| epoch.open)?.node
+    };
+    for _ in 0..100 {
+        if cluster.get(carrier).alive() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let fenced = replicix_objcas::fence_retired(cluster.env.bucket.raw(), carrier).await;
+    fenced
+        .is_ok_and(|partitions| !partitions.is_empty())
+        .then_some(carrier)
+}
+
 async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<Vec<String>>>) {
     tokio::time::sleep(Duration::from_millis(fault.at_ms)).await;
     let note = |s: String| log.lock().unwrap().push(s);
@@ -5021,6 +5043,12 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
                         }
                         other => {
                             ask_note(format!("node {node}'s leave: {other:?} (asking again)"));
+                            if let Some(carrier) = fence_dead_carrier(&cluster, &n).await {
+                                note(format!(
+                                    "t={} leave --node-id {carrier} on {node}: fenced",
+                                    cluster.env.clock.elapsed_ms()
+                                ));
+                            }
                             // The engine's `LeaveFailed`: not leaving any more.
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(5),
