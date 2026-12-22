@@ -82,7 +82,7 @@ const WITHDRAW_SETTLE_READS: u8 = 8;
 
 /// A batch this tenure executed, paired with the journal seq its last
 /// row landed at (deletable once that seq has shipped).
-type ExecutedBatch = (InboxKey, u64);
+pub(crate) type ExecutedBatch = (InboxKey, u64);
 
 #[derive(Debug)]
 struct Submitting {
@@ -236,6 +236,11 @@ pub(crate) struct InboxState {
     /// designee runs the withdrawn op; the leftovers are listed and read
     /// again from storage after the gate (`inbox_run_leftovers`).
     pub(crate) leftover: Option<Leftover>,
+    /// Older epochs' batches this tenure (the epoch first) ran in its drain,
+    /// deleted once their rows shipped: until then the batch can be the only
+    /// copy of an op beside this node's journal, whose rows are stranded if
+    /// the tenure ends before they ship.
+    pub(crate) drained: Vec<(Epoch, ExecutedBatch)>,
     /// Requesters whose inbox op halted on a write-delegation recall (a
     /// cross-subtree op), since when. While one waits, a generation that
     /// recall ended is not re-delegated (`deleg_redelegate_after_cross`):
@@ -2046,6 +2051,15 @@ impl Core {
                 holder.executed.push((key, seq));
             }
         }
+        let mut drained = std::mem::take(&mut self.inbox.drained);
+        drained.retain(|(tenure, (key, seq))| {
+            let shipped = *tenure == epoch && *seq <= acked;
+            if shipped {
+                deletes.push(*key);
+            }
+            *tenure == epoch && !shipped
+        });
+        self.inbox.drained = drained;
         for key in deletes {
             self.issue_s3(S3Op::InboxDelete { key }, S3For::InboxGc(key), out);
         }
@@ -2526,7 +2540,11 @@ impl Core {
                     "inbox: delete failed; retrying next round"
                 );
                 if let Some(holder) = self.inbox.holder.as_mut() {
-                    holder.executed.push((key, 0));
+                    if key.epoch < holder.epoch {
+                        self.inbox.drained.push((holder.epoch, (key, 0)));
+                    } else {
+                        holder.executed.push((key, 0));
+                    }
                 }
             }
         }
@@ -2906,8 +2924,8 @@ impl Core {
 
     /// Inside the takeover gate, after this node's own stranded ops were
     /// replayed and before its view opens: execute every batch of every
-    /// epoch below the new one (dedup and watermark make re-reads exact)
-    /// and delete them.
+    /// epoch below the new one (dedup and watermark make re-reads exact).
+    /// The holder tick deletes them once their rows shipped.
     ///
     /// A batch with an op under a live delegation cannot run inside the
     /// gate (the recall runs first). It and the same requester's later
@@ -2934,8 +2952,8 @@ impl Core {
                 keys.push(batch.key());
                 continue;
             }
-            match self.execute_inbox_batch(now, &batch, read_at, false, replica, out) {
-                Ok(_) => {}
+            let seq = match self.execute_inbox_batch(now, &batch, read_at, false, replica, out) {
+                Ok(seq) => seq,
                 Err(Halt::Fenced) => unreachable!("no view admission inside the gate"),
                 Err(Halt::Stale) => {
                     // The drain's read is too old to run from: this
@@ -2963,11 +2981,10 @@ impl Core {
                     continue;
                 }
                 Err(Halt::Meta(error)) => return Err(error),
-            }
+            };
             ops += batch.ops.len() as u64;
             drained += 1;
-            let key = batch.key();
-            self.issue_s3(S3Op::InboxDelete { key }, S3For::InboxGc(key), out);
+            self.inbox_ran_older(batch.key(), seq);
         }
         if drained > 0 || !keys.is_empty() {
             tracing::info!(
@@ -2999,6 +3016,13 @@ impl Core {
             since: now.wait,
         });
         Ok(())
+    }
+
+    /// This tenure ran the batch `key` of an older epoch, its last row at
+    /// `seq` ([`InboxState::drained`]).
+    fn inbox_ran_older(&mut self, key: InboxKey, seq: u64) {
+        let tenure = self.lease.epoch().unwrap_or(0);
+        self.inbox.drained.push((tenure, (key, seq)));
     }
 
     /// ADR-47: the takeover drain's leftovers, from the holder tick: per
@@ -3097,7 +3121,7 @@ impl Core {
         }
         for batch in run {
             match self.execute_inbox_batch(now, &batch, read_at, true, replica, out) {
-                Ok(_) => {
+                Ok(seq) => {
                     executed = true;
                     self.stats.inbox_drained_batches += 1;
                     self.stats.inbox_drained_ops += batch.ops.len() as u64;
@@ -3111,7 +3135,7 @@ impl Core {
                         n.keys.retain(|k| *k != key);
                         n.next_read_at = now.wait;
                     }
-                    self.issue_s3(S3Op::InboxDelete { key }, S3For::InboxGc(key), out);
+                    self.inbox_ran_older(key, seq);
                 }
                 Err(Halt::Fenced) | Err(Halt::Recall) => break,
                 Err(Halt::Stale) => {

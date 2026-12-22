@@ -45133,6 +45133,17 @@ fn answer_leftover_read(
     })
 }
 
+/// What the holder tick deletes once everything journaled has shipped.
+fn inbox_deletes_after_ship(h: &mut Harness) -> Vec<(u64, u64, u64)> {
+    let txs = crate::replica::Replica::journal_txs_from(&h.meta, 0, usize::MAX);
+    let seqs: Vec<u64> = txs.iter().flat_map(|t| t.first..=t.last).collect();
+    let at = h.meta.applied_seq().unwrap() + 1;
+    h.meta.ack_journal_rows_at(&seqs, at).unwrap();
+    let mut out = Vec::new();
+    h.core.inbox_holder_tick(h.clk(), &h.meta, &mut out);
+    inbox_deletes(&out)
+}
+
 fn inbox_deletes(out: &[Action]) -> Vec<(u64, u64, u64)> {
     s3_ops(out)
         .into_iter()
@@ -45141,6 +45152,42 @@ fn inbox_deletes(out: &[Action]) -> Vec<(u64, u64, u64)> {
             _ => None,
         })
         .collect()
+}
+
+/// The drain runs an older epoch's batch and keeps it in the bucket until its
+/// rows are in the log: they are stranded if the tenure ends before, and the
+/// batch is then the only copy of its ops when their requester is gone. A
+/// batch whose rows were stranded is not deleted for them later. Fails on the
+/// parent: it was deleted as soon as it had run.
+#[test]
+fn a_drained_batch_is_deleted_once_its_rows_shipped() {
+    for ends_first in [false, true] {
+        let mut h = Harness::new(1);
+        h.core.cfg.inbox = true;
+        h.hold(2, None);
+        let batch = inbox_batch(2, 0, 1, &h.create("x"));
+        let (now, mut out) = (h.clk(), Vec::new());
+        h.core
+            .inbox_drain(now, vec![batch], now.wait, &h.meta, &mut out)
+            .unwrap();
+        assert!(h.meta.child_ino(ROOT_INO, "x").unwrap().is_some());
+        h.core.inbox_holder_tick(now, &h.meta, &mut out);
+        assert!(inbox_deletes(&out).is_empty(), "its rows have not shipped");
+        if ends_first {
+            let mut out = Vec::new();
+            h.core.deposed(now, 3, 3, 2, &h.meta, &mut out);
+            h.meta.strand_below_epoch(3).unwrap();
+            assert!(h.meta.child_ino(ROOT_INO, "x").unwrap().is_none());
+            assert!(h.core.inbox.drained.is_empty());
+            h.core.lease.clear_lost();
+            h.hold(4, None);
+            // (Not under another tenure either, had it been left.)
+            let key = inbox_batch(2, 0, 1, &h.create("x")).key();
+            h.core.inbox.drained.push((2, (key, 0)));
+        }
+        let deleted = inbox_deletes_after_ship(&mut h);
+        assert_eq!(deleted.is_empty(), ends_first, "{deleted:?}");
+    }
 }
 
 /// M16: the takeover drain used to stop at the first op under a live
@@ -45200,11 +45247,11 @@ fn the_takeover_drain_defers_only_the_delegated_requester() {
         h.meta.child_ino(ROOT_INO, "b").unwrap().is_none(),
         "requester 2's later batch waits behind its first"
     );
-    assert_eq!(inbox_deletes(&out), vec![(1, 3, 0)]);
+    assert!(inbox_deletes(&out).is_empty(), "its rows have not shipped");
     assert_eq!(h.core.stats.inbox_drained_batches, 1);
     assert_eq!(h.core.inbox.leftover_batches(), 2);
     // The delegation ends (recalled through the log): the holder tick
-    // runs requester 2's batches, in order, and deletes them.
+    // runs requester 2's batches, in order.
     crate::replica::Replica::apply_segment(
         &h.meta,
         2,
@@ -45227,9 +45274,11 @@ fn the_takeover_drain_defers_only_the_delegated_requester() {
     let out = answer_leftover_read(&mut h, &out, batches[..2].to_vec());
     assert!(h.meta.child_ino(dir, "a").unwrap().is_some());
     assert!(h.meta.child_ino(ROOT_INO, "b").unwrap().is_some());
-    assert_eq!(inbox_deletes(&out), vec![(1, 2, 0), (1, 2, 1)]);
+    assert!(inbox_deletes(&out).is_empty(), "its rows have not shipped");
     assert_eq!(h.core.stats.inbox_drained_batches, 3);
     assert!(h.core.inbox.leftover.is_none());
+    let drained = vec![(1, 3, 0), (1, 2, 0), (1, 2, 1)];
+    assert_eq!(inbox_deletes_after_ship(&mut h), drained);
 }
 
 /// M16: an inbox op carries its `deps` like a forward: one that depends
@@ -45291,7 +45340,8 @@ fn an_inbox_op_waits_for_its_deps() {
     h.core.inbox_holder_tick(h.clk(), &h.meta, &mut out);
     let out = answer_leftover_read(&mut h, &out, vec![batch]);
     assert!(h.meta.child_ino(ROOT_INO, "marker").unwrap().is_some());
-    assert_eq!(inbox_deletes(&out), vec![(1, 2, 0)]);
+    assert!(inbox_deletes(&out).is_empty(), "its rows have not shipped");
+    assert_eq!(inbox_deletes_after_ship(&mut h), vec![(1, 2, 0)]);
 }
 
 /// `sticky-root-designee-inbox-skew` seed 1261 (inbox reads of 3 to 5 s): a
@@ -103873,8 +103923,9 @@ mod late_landing_inbox {
         h.advance(f - 1);
         let out = answer_leftover_read(&mut h, &out, vec![batch]);
         assert!(h.meta.child_ino(ROOT_INO, "x").unwrap().is_some());
-        assert_eq!(inbox_deletes(&out), vec![(1, 2, 0)]);
+        assert!(inbox_deletes(&out).is_empty(), "its rows have not shipped");
         assert!(h.core.inbox.leftover.is_none());
+        assert_eq!(super::inbox_deletes_after_ship(&mut h), vec![(1, 2, 0)]);
     }
 
     /// Node 1's op `a`, queued for the submitter with the batch PUT in

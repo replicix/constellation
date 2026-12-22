@@ -874,14 +874,15 @@ an inbox op only from a read issued less than half a settle window ago
    has shipped, keeping each requester's newest one (the high-water mark
    a restarted requester resumes from). A takeover drains every older
    epoch's batches inside its gate — after its own stranded ops, before
-   its view opens — and deletes them. A batch with an op under a live
+   its view opens — and deletes each once its outcomes have shipped (until
+   then it can be the only copy of an op whose requester is gone). A batch with an op under a live
    delegation cannot run inside the gate (the delegation is recalled
    first): that batch and the same requester's later ones are kept, in
    order, while every other requester's batches still drain. Once the
    view is open the holder runs the kept batches from its poll tick,
    through the ordinary admitted path (which starts the recall and
    waits for it), before it polls that requester under the new epoch,
-   and deletes them once they ran. A generation that such a recall
+   and deletes them once their outcomes have shipped. A generation that such a recall
    ended is not re-delegated while the op still waits to run (it would
    recall again, forever). `drained_batches` counts batches that
    executed.

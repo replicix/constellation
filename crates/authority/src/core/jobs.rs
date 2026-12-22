@@ -2561,6 +2561,7 @@ impl Core {
         self.clear_holder_epoch(replica);
         let _ = replica.persist_lost(true);
         self.inbox.holder = None;
+        self.inbox.drained.clear();
         self.fail_barriers(out);
         self.ack_abort_parked(now, replica, out);
         self.deleg_on_lease_gone(now, replica, out);
@@ -7320,6 +7321,7 @@ impl Core {
         self.clear_holder_epoch(replica);
         self.stats.releases += 1;
         self.inbox.holder = None;
+        self.inbox.drained.clear();
         tracing::info!(node = self.cfg.node_id, epoch, "released the lease");
         match kind {
             JobKind::Round => {

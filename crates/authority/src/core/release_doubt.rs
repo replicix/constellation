@@ -644,6 +644,7 @@ impl Core {
         self.deleg_on_lease_gone(now, replica, out);
         self.clear_holder_epoch(replica);
         self.inbox.holder = None;
+        self.inbox.drained.clear();
         if self.epoch_refuses_writes() {
             // Nobody holds the epoch now: what waits for the lease hears
             // `EROFS` at once, not at its deadline.
