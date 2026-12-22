@@ -268,6 +268,7 @@ impl ControlClient for SocketControlClient {
         Ok(Membership {
             enrolled: status.enrolled,
             leave: status.leave,
+            leave_waits_for_held: status.leave_waits_for_held,
         })
     }
 }

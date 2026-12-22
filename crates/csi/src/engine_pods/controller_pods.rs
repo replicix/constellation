@@ -51,7 +51,7 @@
 //! is confirmed to have left (`node.status` says so and `node.unshipped` then
 //! reports nothing, whether or not a `node.leave` just answered), or never ran
 //! (or waits for its first credentials and never served: no filesystem uuid
-//! on it); or when there is nothing left to keep: the pod
+//! and no credentials sent); or when there is nothing left to keep: the pod
 //! has terminated (the kubelet removed the `emptyDir`) or its node no longer
 //! exists, which a warning event says. A refused, timed out or unanswered
 //! leave keeps the pod, with an event and the annotation
@@ -97,6 +97,9 @@ pub const RETIRING_TTL: Duration = Duration::from_secs(120);
 /// is lost.
 pub const ANNOTATION_FORCE_DELETE: &str = "constellation.replicix.com/force-delete";
 pub const FORCE_DELETE: &str = "discard-unshipped";
+/// Written before the first `fs.unlock` of a pod: from then on its engine
+/// may serve, also if nobody gets to label it with its filesystem.
+pub const ANNOTATION_UNLOCK_SENT: &str = "constellation.replicix.com/unlock-sent";
 /// Why a delete did not happen: `<block id> <reason>`. Withdrawn by the next
 /// RPC that uses the pod.
 pub const ANNOTATION_BLOCKED: &str = "constellation.replicix.com/deletion-blocked";
@@ -256,6 +259,7 @@ pub fn without_holds(
                 && k != ANNOTATION_LEFT
                 && k != ANNOTATION_FORCE_DELETE
                 && k != ANNOTATION_BLOCKED
+                && k != ANNOTATION_UNLOCK_SENT
         });
         a
     })
@@ -300,6 +304,8 @@ pub(super) enum Answer {
     AwaitingUnlock,
     /// It left and exits at every start; its store holds this.
     Departed(String),
+    /// It is out of the registry and holds this.
+    Out { why: String, held: UnshippedReport },
     /// It did not say.
     Silent(String),
 }
@@ -318,6 +324,7 @@ async fn stays(client: &dyn ControlClient, why: String) -> Answer {
 async fn gone(client: &dyn ControlClient) -> Answer {
     match stays(client, "it is retired from the registry".into()).await {
         Answer::Stays { held, .. } if held.is_empty() => Answer::Left,
+        Answer::Stays { why, held } => Answer::Out { why, held },
         other => other,
     }
 }
@@ -331,22 +338,23 @@ pub(super) async fn ask_to_go(name: &str, client: &dyn ControlClient) -> Answer 
             if let Some(leave) = m.leave {
                 return Answer::Leaving(format!("its leave is {leave}"));
             }
+            // Its report cannot say what it holds for others, and its
+            // leave would not wait for that.
+            if !m.leave_waits_for_held {
+                let why = "its engine does not say that its leave waits for the copies it \
+                           holds for other nodes: stop the workloads of this pool, check that \
+                           its engines hold nothing, then delete it by force to upgrade";
+                return match stays(client, why.into()).await {
+                    Answer::Stays { why, held } if !m.enrolled => Answer::Out { why, held },
+                    other => other,
+                };
+            }
             if !m.enrolled {
                 return gone(client).await;
             }
         }
         Err(e) if is_awaiting_unlock(&e) => return Answer::AwaitingUnlock,
         Err(e) => return Answer::Silent(format!("node.status: {}", e.message)),
-    }
-    // Copies for other nodes: the leave does not wait for them.
-    match client.node_unshipped().await {
-        Ok(held) if held.held_for_others > 0 => {
-            let why = "it holds copies of other nodes' changes".to_string();
-            return Answer::Stays { why, held };
-        }
-        Ok(_) => {}
-        Err(e) if is_awaiting_unlock(&e) => return Answer::AwaitingUnlock,
-        Err(e) => return Answer::Silent(format!("node.unshipped: {}", e.message)),
     }
     let Err(refused) = leave_before_delete(name, client).await else {
         // Rows may have arrived while it left.
@@ -391,12 +399,14 @@ fn never_ran(pod: &Pod) -> bool {
     })
 }
 
-/// The filesystem uuid is written onto a pod once its engine has answered.
+/// Its credentials were sent, or its engine answered with its filesystem.
 fn has_served(pod: &Pod) -> bool {
-    pod.metadata
-        .labels
-        .as_ref()
-        .is_some_and(|l| l.contains_key(LABEL_FS_UUID))
+    annotation(pod, ANNOTATION_UNLOCK_SENT).is_some()
+        || pod
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|l| l.contains_key(LABEL_FS_UUID))
 }
 
 fn annotation<'a>(pod: &'a Pod, key: &str) -> Option<&'a str> {
@@ -447,14 +457,13 @@ pub(super) fn departed(pod: &Pod) -> Option<Option<String>> {
     let said = [&engine.state, &engine.last_state]
         .into_iter()
         .find_map(|s| s.as_ref()?.terminated.as_ref()?.message.as_deref())?;
-    if said.contains(LEFT_STORE_EMPTY) {
-        return Some(None);
+    // Whole lines: this is a log tail, with names users chose in it. What
+    // holds something is looked for first.
+    let lines = || said.lines().map(str::trim);
+    if let Some(holds) = lines().find_map(|l| l.strip_prefix(LEFT_STORE_HOLDS)) {
+        return Some(Some(format!("its store still holds {holds}")));
     }
-    let (_, holds) = said.split_once(LEFT_STORE_HOLDS)?;
-    Some(Some(format!(
-        "its store still holds {}",
-        holds.lines().next().unwrap_or_default()
-    )))
+    lines().any(|l| l == LEFT_STORE_EMPTY).then_some(None)
 }
 
 /// Delete `pod` exactly as read (uid and resourceVersion): a conflict or a
@@ -500,12 +509,13 @@ pub(super) fn judge(answer: &Answer, pod: &Pod, node_gone: bool) -> Verdict {
     let what = match answer {
         Answer::Left => return nothing(true),
         Answer::AwaitingUnlock if restarts(pod) == 0 && !has_served(pod) => return nothing(false),
-        _ if never_ran(pod) => return nothing(false),
+        // (An engine that answers has run, whatever its status says.)
+        Answer::Silent(_) | Answer::AwaitingUnlock if never_ran(pod) => return nothing(false),
         Answer::AwaitingUnlock => "it waits for its credentials after it has run, so what it \
                                    holds is not known"
             .to_string(),
         Answer::Departed(holds) => format!("its engine left the pool and exits: {holds}"),
-        Answer::Stays { why, held } => {
+        Answer::Stays { why, held } | Answer::Out { why, held } => {
             format!("its engine did not leave the pool ({why}) and reports {held}")
         }
         Answer::Leaving(why) => {
@@ -519,7 +529,7 @@ pub(super) fn judge(answer: &Answer, pod: &Pod, node_gone: bool) -> Verdict {
     };
     if matches!(pod_phase(pod), "Failed" | "Succeeded") {
         lost("the pod has terminated: its emptyDir and whatever it had not shipped are gone")
-    } else if node_gone {
+    } else if node_gone && matches!(answer, Answer::Silent(_)) {
         lost("its node no longer exists: its emptyDir and whatever it had not shipped are lost")
     } else if forced(pod) {
         lost("deleted by force")
@@ -538,6 +548,9 @@ pub(super) struct Blocked {
     retrying: bool,
     /// Its engine may be leaving: the retiring mark stays, renewed.
     leaving: bool,
+    /// Its engine is out of the registry and holds something: the mark
+    /// stays too, though nothing renews it.
+    out: bool,
     /// The retry only follows a leave a reap, a roll or a record drop
     /// started: taken back, it retires nothing.
     followed: bool,
@@ -1170,7 +1183,7 @@ impl EnginePodManager {
     /// marked the pod.
     async fn leave_and_delete(&self, name: &str, pod: &Pod) -> Result<bool, ControlError> {
         if !forced(pod) && self.backing_off(name, pod) {
-            if !self.leaving(name) {
+            if !self.holds_mark(name) {
                 self.unmark(name).await;
             }
             return Ok(false);
@@ -1189,7 +1202,7 @@ impl EnginePodManager {
                 }
             },
             Err(()) => {
-                if !self.leaving(name) {
+                if !self.holds_mark(name) {
                     self.unmark(name).await;
                 }
                 return Ok(false);
@@ -1220,10 +1233,7 @@ impl EnginePodManager {
         fenced: Pod,
         answer: Answer,
     ) -> Result<bool, ControlError> {
-        let node_gone = match judge(&answer, &fenced, false) {
-            Verdict::Keep(_) => self.node_gone(&fenced).await,
-            Verdict::Delete { .. } => false,
-        };
+        let node_gone = matches!(answer, Answer::Silent(_)) && self.node_gone(&fenced).await;
         match judge(&answer, &fenced, node_gone) {
             Verdict::Delete { left, lost } => {
                 if let Some(lost) = lost {
@@ -1290,8 +1300,18 @@ impl EnginePodManager {
             return false;
         };
         let nodes: Api<Node> = Api::all(self.client.clone());
+        let uid = pod.metadata.uid.clone().unwrap_or_default();
         match nodes.get_opt(node).await {
-            Ok(node) => node.is_none(),
+            // Gone only when it stays gone: one answer may be a slip.
+            Ok(None) => {
+                let now = tokio::time::Instant::now();
+                let mut missing = self.node_missing.lock().unwrap();
+                now - *missing.entry(uid).or_insert(now) >= RETRY_MIN
+            }
+            Ok(Some(_)) => {
+                self.node_missing.lock().unwrap().remove(&uid);
+                false
+            }
             Err(e) => {
                 tracing::warn!(node, error = %e, "reading a node; taking it to exist");
                 false
@@ -1305,6 +1325,15 @@ impl EnginePodManager {
             .unwrap()
             .get(name)
             .is_some_and(|b| b.uid == pod.metadata.uid && tokio::time::Instant::now() < b.next)
+    }
+
+    /// Whether kept pod `name`'s retiring mark is not to be lifted.
+    fn holds_mark(&self, name: &str) -> bool {
+        self.blocked
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|b| b.leaving || b.out)
     }
 
     /// Whether kept pod `name`'s engine may be leaving.
@@ -1341,6 +1370,7 @@ impl EnginePodManager {
             next: now,
             retrying: false,
             leaving: false,
+            out: false,
             followed: false,
         });
         entry.uid = pod.metadata.uid.clone();
@@ -1361,17 +1391,24 @@ impl EnginePodManager {
                 next: tokio::time::Instant::now(),
                 retrying: false,
                 leaving: false,
+                out: false,
                 followed: false,
             });
             if entry.uid != pod.metadata.uid {
                 entry.uid = pod.metadata.uid.clone();
                 entry.attempts = 0;
                 entry.leaving = false;
+                entry.out = false;
             }
             // An engine that stops answering may be leaving still.
             let leaving = match answer {
                 Answer::Leaving(_) => true,
                 Answer::Silent(_) => entry.leaving,
+                _ => false,
+            };
+            entry.out = match answer {
+                Answer::Out { .. } => true,
+                Answer::Silent(_) => entry.out,
                 _ => false,
             };
             // Said once while it lasts; asked often, to keep the mark.
@@ -1416,7 +1453,7 @@ impl EnginePodManager {
         {
             tracing::warn!(pod = name, error = %e, "annotating a kept engine pod");
         }
-        (leaving, message)
+        (self.holds_mark(name), message)
     }
 
     /// A warning event on engine pod `pod` (best effort).
@@ -2903,6 +2940,7 @@ mod tests {
             hold_key: hold_key(identity),
             holds: Mutex::default(),
             bringup_failures: Mutex::default(),
+            node_missing: Mutex::default(),
             blocked: Mutex::default(),
             this: this.clone(),
         })
@@ -3497,19 +3535,229 @@ mod tests {
     /// the engine holds some, and an answered leave is looked at again.
     #[tokio::test(start_paused = true)]
     async fn a_leave_is_not_the_last_word_on_what_the_engine_holds() {
+        // Copies held before: the leave waits for them.
         let fs = InMemoryControl::default();
         fs.set_unshipped(Some(UnshippedReport {
             held_for_others: 2,
             ..Default::default()
         }));
-        assert!(matches!(ask_to_go(POD, &fs).await, Answer::Stays { .. }));
-        assert_eq!(leaves_sent(&fs), 0);
+        fs.set_unshipped_after_leave(UnshippedReport::default());
+        assert_eq!(ask_to_go(POD, &fs).await, Answer::Left);
+        assert_eq!(leaves_sent(&fs), 1);
 
         let fs = InMemoryControl::default();
         fs.set_unshipped(Some(UnshippedReport::default()));
         fs.set_unshipped_after_leave(held());
-        assert!(matches!(ask_to_go(POD, &fs).await, Answer::Stays { .. }));
+        assert!(matches!(ask_to_go(POD, &fs).await, Answer::Out { .. }));
         assert_eq!(leaves_sent(&fs), 1);
+    }
+
+    /// A status that shows no start may lag: an engine that answers has run.
+    #[test]
+    fn a_pod_that_reads_as_never_started_is_kept_when_its_engine_answers() {
+        let store = store_with(&[]);
+        set_phase(&store, "Pending");
+        let pod = current(&store);
+        for answer in [
+            stays_with(held()),
+            Answer::Leaving("under way".into()),
+            Answer::Departed("3 journal rows".into()),
+        ] {
+            let verdict = judge(&answer, &pod, false);
+            assert!(
+                matches!(verdict, Verdict::Keep(_)),
+                "{answer:?}: {verdict:?}"
+            );
+        }
+        for answer in [Answer::Silent("no".into()), Answer::AwaitingUnlock] {
+            let verdict = judge(&answer, &pod, false);
+            assert!(matches!(verdict, Verdict::Delete { .. }), "{answer:?}");
+        }
+    }
+
+    /// A missing Node object does not outweigh an engine that answers.
+    #[test]
+    fn a_missing_node_takes_only_a_pod_whose_engine_is_silent() {
+        let pod = current(&running_pod(&[]));
+        for answer in [stays_with(held()), Answer::Leaving("under way".into())] {
+            let verdict = judge(&answer, &pod, true);
+            assert!(
+                matches!(verdict, Verdict::Keep(_)),
+                "{answer:?}: {verdict:?}"
+            );
+        }
+        let silent = judge(&Answer::Silent("no".into()), &pod, true);
+        assert!(matches!(silent, Verdict::Delete { .. }));
+    }
+
+    /// One 404 is not the end of a node: it is asked again, and a node that
+    /// is there again starts over.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_is_gone_only_when_it_stays_gone() {
+        let store = running_pod(&[]);
+        let r = replica(&store, "replica-a");
+        let pod = current(&store);
+        store.lock().unwrap().nodes.clear();
+        assert!(!r.node_gone(&pod).await);
+        store.lock().unwrap().nodes = vec!["n1".into()];
+        tokio::time::sleep(RETRY_MIN).await;
+        assert!(!r.node_gone(&pod).await);
+        store.lock().unwrap().nodes.clear();
+        assert!(!r.node_gone(&pod).await, "starts over");
+        tokio::time::sleep(RETRY_MIN).await;
+        assert!(r.node_gone(&pod).await);
+    }
+
+    /// An engine whose leave does not wait for copies of other nodes' rows
+    /// is not asked to leave, and not taken to have left well.
+    #[tokio::test]
+    async fn an_engine_whose_leave_does_not_wait_is_refused() {
+        for left in [false, true] {
+            let fs = InMemoryControl::default();
+            fs.set_unshipped(Some(UnshippedReport::default()));
+            if left {
+                fs.node_leave(LeaveParams {
+                    node_id: None,
+                    force: false,
+                })
+                .await
+                .unwrap();
+            }
+            fs.leave_does_not_wait();
+            let before = leaves_sent(&fs);
+            let answer = ask_to_go(POD, &fs).await;
+            assert_ne!(answer, Answer::Left);
+            assert_eq!(leaves_sent(&fs), before);
+            let pod = current(&running_pod(&[]));
+            let Verdict::Keep(why) = judge(&answer, &pod, false) else {
+                panic!("{answer:?}");
+            };
+            assert!(why.contains("upgrade"), "{why}");
+        }
+    }
+
+    /// The first unlock is noted on the pod before it is sent: the uuid
+    /// label follows only once the engine answered.
+    #[tokio::test]
+    async fn a_pod_that_was_sent_its_credentials_counts_as_having_served() {
+        let store = running_pod(&[]);
+        let r = replica(&store, "replica-a");
+        let mut secrets = Secrets::default();
+        secrets.insert("aws_access_key_id".into(), "test-key".into());
+        secrets.insert("aws_secret_access_key".into(), "test-secret".into());
+        // (The fake API has no exec: the unlock itself fails.)
+        r.unlock_once(&current(&store), &secrets).await.unwrap_err();
+        let pod = current(&store);
+        let verdict = judge(&Answer::AwaitingUnlock, &pod, false);
+        assert!(matches!(verdict, Verdict::Keep(_)), "{verdict:?}");
+        let fresh = without_holds(pod.metadata.annotations.clone()).unwrap_or_default();
+        assert!(fresh.is_empty(), "{fresh:?}");
+    }
+
+    /// A pod made from an older one says what its engine says as it exits.
+    #[tokio::test]
+    async fn a_replacement_reports_why_its_engine_exited() {
+        let pool = store_with(&[]);
+        let mut old = current(&pool);
+        old.spec = Some(
+            serde_json::from_value(serde_json::json!({
+                "containers": [{"name": ENGINE_CONTAINER, "image": "i"}]
+            }))
+            .unwrap(),
+        );
+        let cfg = replica(&pool, "replica-a").cfg.clone();
+        let next = controller_replacement(&old, &cfg);
+        assert_eq!(
+            next.spec.unwrap().containers[0]
+                .termination_message_policy
+                .as_deref(),
+            Some("FallbackToLogsOnError")
+        );
+    }
+
+    /// An engine out of the registry that still holds rows keeps the mark:
+    /// no RPC is served by it, and the block stays as the operator read it.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_that_is_out_and_holds_rows_keeps_the_mark() {
+        let store = running_pod(&[]);
+        let r = replica(&store, "replica-a");
+        let fs = Arc::new(InMemoryControl::default());
+        fs.set_unshipped(Some(held()));
+        fs.node_leave(LeaveParams {
+            node_id: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+        seed_relay(&r, &store, &fs);
+        r.retire_started(POD).await.unwrap();
+        let block = store.lock().unwrap().annotation(ANNOTATION_BLOCKED);
+        assert!(block.is_some());
+        for _ in 0..2 {
+            assert!(store
+                .lock()
+                .unwrap()
+                .annotation(ANNOTATION_RETIRING)
+                .is_some());
+            seed_relay(&r, &store, &fs);
+            assert!(matches!(
+                r.hold(POD, &current(&store)).await.unwrap(),
+                Held::Retiring
+            ));
+            tokio::time::sleep(RETRY_MIN * 2).await;
+        }
+        assert_eq!(store.lock().unwrap().annotation(ANNOTATION_BLOCKED), block);
+        assert!(store.lock().unwrap().pod.is_some());
+    }
+
+    /// A delete of a volume says what a departed engine says, rather than
+    /// waiting for it to come up.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_is_told_that_the_engine_left() {
+        let store = pool_pod();
+        exits_saying(
+            &store,
+            "constellation: left the cluster; its store still holds 3 rows",
+        );
+        let r = replica(&store, "replica-a");
+        // (The fake API does not list pods.)
+        r.by_uuid.lock().unwrap().insert("fs-1".into(), POD.into());
+        let Err(e) = r.running("fs-1", &Secrets::default()).await else {
+            panic!("served");
+        };
+        assert!(e.message.contains("3 rows"), "{}", e.message);
+    }
+
+    fn exits_saying(store: &Arc<Mutex<PodStore>>, said: &str) {
+        let mut s = store.lock().unwrap();
+        let mut pod = s.pod.clone().unwrap();
+        pod.status = Some(
+            serde_json::from_value(serde_json::json!({"phase": "Running",
+                "containerStatuses": [{"name": ENGINE_CONTAINER, "image": "i", "imageID": "",
+                    "ready": false, "restartCount": 4,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {"exitCode": 1, "message": said}}}]}))
+            .unwrap(),
+        );
+        s.put(pod);
+    }
+
+    /// Only a whole line says it, and one that holds something wins: the
+    /// message is a log tail, which names what users named.
+    #[test]
+    fn only_a_whole_line_says_that_an_engine_left() {
+        let said = |text: &str| {
+            let store = running_pod(&[]);
+            exits_saying(&store, text);
+            departed(&current(&store))
+        };
+        let empty = "constellation: left the cluster; its store holds nothing";
+        let holds = "constellation: left the cluster; its store still holds 3 rows";
+        assert_eq!(said(&format!("Error: gone\n    {empty}\n")), Some(None));
+        assert_eq!(said(&format!("open \"{empty}\" failed")), None);
+        for both in [format!("{empty}\n{holds}"), format!("{holds}\n{empty}")] {
+            assert!(matches!(said(&both), Some(Some(_))), "{both}");
+        }
     }
 
     /// Another replica replaced a terminated pod meanwhile: the new one is
@@ -3722,9 +3970,10 @@ mod tests {
         for empty in [true, false] {
             let store = running_pod(&[]);
             let said = if empty {
-                "Error: constellation: left the cluster; its store holds nothing the log lacks"
+                "Error: it left the pool\nconstellation: left the cluster; its store holds nothing"
             } else {
-                "Error: constellation: left the cluster; its store still holds 3 journal rows"
+                "Error: it left the pool\n\
+                 constellation: left the cluster; its store still holds 3 journal rows"
             };
             {
                 let mut s = store.lock().unwrap();
@@ -3856,7 +4105,7 @@ mod tests {
         assert!(s.events.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_terminated_pod_or_one_on_a_lost_node_goes_and_says_what_is_lost() {
         for lost_node in [false, true] {
             let store = running_pod(&[]);
@@ -3865,10 +4114,12 @@ mod tests {
             } else {
                 set_phase(&store, "Failed");
             }
-            replica(&store, "replica-a")
-                .retire_started(POD)
-                .await
-                .unwrap();
+            let r = replica(&store, "replica-a");
+            r.retire_started(POD).await.unwrap();
+            if lost_node {
+                assert!(store.lock().unwrap().pod.is_some(), "one look");
+                tokio::time::sleep(RETRY_MIN * 2).await;
+            }
             let s = store.lock().unwrap();
             assert!(s.pod.is_none());
             let said = s.events.last().unwrap();
@@ -3893,7 +4144,7 @@ mod tests {
             Answer::Silent("it is retired from the registry; node.unshipped: no report set".into())
         );
         fs.set_unshipped(Some(held()));
-        assert!(matches!(ask_to_go(POD, &fs).await, Answer::Stays { held: h, .. } if h == held()));
+        assert!(matches!(ask_to_go(POD, &fs).await, Answer::Out { held: h, .. } if h == held()));
         fs.set_unshipped(Some(UnshippedReport::default()));
         assert_eq!(ask_to_go(POD, &fs).await, Answer::Left);
         assert_eq!(
@@ -3912,10 +4163,12 @@ mod tests {
                 Answer::Stays { held: h, .. } if h == report
             ));
         }
-        // Nothing sent to an engine that cannot say what it holds.
+        // One that cannot say what it holds after it left is not taken for
+        // empty.
         fs.set_unshipped(None);
         assert!(matches!(ask_to_go(POD, &fs).await, Answer::Silent(_)));
 
+        let fs = InMemoryControl::default();
         // A call that timed out: asked again, not sent again, until it ends.
         let sent = |fs: &InMemoryControl| {
             fs.calls()

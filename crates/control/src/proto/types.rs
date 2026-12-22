@@ -797,6 +797,10 @@ pub struct StatusReport {
     /// A leave of this node that is under way, or whose outcome is unknown
     /// until S3 answers.
     pub leave: Option<String>,
+    /// A leave of this node waits until the copies it holds for other nodes
+    /// are in the log. Absent: it does not.
+    #[serde(default)]
+    pub leave_waits_for_held: bool,
     pub uptime_s: u64,
     pub spool: SpoolStatus,
     pub cache: CacheStatus,
@@ -4993,6 +4997,22 @@ mod tests {
             topic: "view.mounted".into(),
             data: JsonValue(serde_json::json!({"id": 1})),
         });
+    }
+
+    /// A report from an engine without the field is a no, never a yes.
+    #[test]
+    fn a_status_that_does_not_say_that_the_leave_waits_means_it_does_not() {
+        let mut said = serde_json::to_value(StatusReport {
+            leave_waits_for_held: true,
+            ..Default::default()
+        })
+        .unwrap();
+        said.as_object_mut()
+            .unwrap()
+            .remove("leave_waits_for_held")
+            .unwrap();
+        let read: StatusReport = serde_json::from_value(said).unwrap();
+        assert!(!read.leave_waits_for_held);
     }
 
     #[test]

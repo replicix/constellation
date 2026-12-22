@@ -173,6 +173,7 @@ pub struct InMemoryControl {
     leave_answer_lost: Mutex<Option<bool>>,
     /// A leave is under way ([`InMemoryControl::hang_next_leave`]).
     leave_running: std::sync::atomic::AtomicBool,
+    leave_does_not_wait: std::sync::atomic::AtomicBool,
     unshipped: std::sync::Mutex<Option<UnshippedReport>>,
     /// What a leave that succeeds finds left behind.
     unshipped_after_leave: std::sync::Mutex<Option<UnshippedReport>>,
@@ -261,6 +262,7 @@ impl InMemoryControl {
             leave_hangs: Default::default(),
             leave_answer_lost: Default::default(),
             leave_running: Default::default(),
+            leave_does_not_wait: Default::default(),
             unshipped: Default::default(),
             unshipped_after_leave: Default::default(),
         }
@@ -726,6 +728,11 @@ impl InMemoryControl {
     /// What `node.unshipped` answers (`None`: it cannot).
     pub fn set_unshipped(&self, report: Option<UnshippedReport>) {
         *self.unshipped.lock().unwrap() = report;
+    }
+
+    /// An engine whose leave does not wait for the copies it holds.
+    pub fn leave_does_not_wait(&self) {
+        self.leave_does_not_wait.store(true, Ordering::SeqCst);
     }
 
     /// What `node.unshipped` answers once a `node.leave` has succeeded.
@@ -1796,6 +1803,7 @@ impl ControlClient for InMemoryControl {
                 .leave_running
                 .load(Ordering::SeqCst)
                 .then(|| "under way".to_string()),
+            leave_waits_for_held: !self.leave_does_not_wait.load(Ordering::SeqCst),
         })
     }
 

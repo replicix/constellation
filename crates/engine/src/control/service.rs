@@ -380,6 +380,8 @@ impl EngineControl {
                 (None, Some(what)) => Some(format!("leaving, waits for {what}")),
                 (None, None) => None,
             },
+            // (Of an engine that doesn't say so, a controller pod is kept.)
+            leave_waits_for_held: true,
             uptime_s: self.started.elapsed().as_secs(),
             spool: api::SpoolStatus {
                 journal_backlog: constellation_meta::MetaStore::journal_len(&*self.meta)

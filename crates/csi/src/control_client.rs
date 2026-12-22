@@ -51,6 +51,8 @@ pub struct Membership {
     pub enrolled: bool,
     /// A leave of it that is under way, or whose outcome is not known.
     pub leave: Option<String>,
+    /// Its leave waits for the copies it holds for other nodes.
+    pub leave_waits_for_held: bool,
 }
 
 /// An async client of one engine pod's control protocol, scoped to exactly

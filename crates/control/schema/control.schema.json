@@ -10784,6 +10784,11 @@
             "null"
           ]
         },
+        "leave_waits_for_held": {
+          "default": false,
+          "description": "A leave of this node waits until the copies it holds for other nodes\nare in the log. Absent: it does not.",
+          "type": "boolean"
+        },
         "lifecycle": {
           "$ref": "#/$defs/LifecycleStatus",
           "description": "Plan 31 C8: the engine profile and the host's lifecycle."

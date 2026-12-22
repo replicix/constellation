@@ -1561,6 +1561,8 @@ pub struct EnginePodManager {
     /// pod name → since when, and in how many purge passes in a row, its
     /// recorded pool failed to come up (`controller_pods`).
     bringup_failures: Mutex<HashMap<String, (Instant, u32)>>,
+    /// pod uid → since when its node has been answered as not there.
+    node_missing: Mutex<HashMap<String, tokio::time::Instant>>,
     /// pod name → a retire that kept it (`controller_pods`).
     blocked: Mutex<HashMap<String, controller_pods::Blocked>>,
     this: std::sync::Weak<EnginePodManager>,
@@ -1617,6 +1619,7 @@ impl EnginePodManager {
             hold_key: hold_key(&identity),
             holds: Mutex::default(),
             bringup_failures: Mutex::default(),
+            node_missing: Mutex::default(),
             blocked: Mutex::default(),
             this: this.clone(),
         });
@@ -1741,6 +1744,21 @@ impl EnginePodManager {
                  e2e_passphrase"
             )));
         };
+        // Before it: an engine that was unlocked is never taken for new.
+        let mut meta = serde_json::json!({
+            "annotations": { controller_pods::ANNOTATION_UNLOCK_SENT: "true" },
+        });
+        if let Some(uid) = &pod.metadata.uid {
+            meta["uid"] = serde_json::Value::String(uid.clone());
+        }
+        self.pods
+            .patch(
+                name,
+                &PatchParams::default(),
+                &Patch::Merge(&serde_json::json!({ "metadata": meta })),
+            )
+            .await
+            .map_err(|e| kube_err("noting the unlock on the engine pod", e))?;
         let relay = self.exec_relay(pod, self.cfg.ready_timeout).await?;
         relay.client.fs_unlock(params).await.map_err(|e| {
             ControlError::new(
@@ -2172,6 +2190,10 @@ fn respawn(old: &Pod) -> Pod {
             // The scheduler chose a node for the old pod; let it choose
             // again (§7: never pinned).
             spec.node_name = None;
+            for c in &mut spec.containers {
+                // (An older pod's spec may not ask for it.)
+                c.termination_message_policy = Some("FallbackToLogsOnError".into());
+            }
             spec
         }),
         status: None,
@@ -2248,6 +2270,8 @@ impl Engines for EnginePodManager {
         loop {
             // Not held while waiting: the retire that is waited out needs it.
             let _guard = lock.lock().await;
+            // An engine that left and exits never gets ready.
+            self.judge_departed(&name).await?;
             let Some(pod) = wait_existing_ready(&self.pods, &name, self.cfg.ready_timeout).await?
             else {
                 return Ok(None);

@@ -456,15 +456,22 @@ what only it held is lost, and no event says so.
 
 **Before `helm uninstall` or deleting the namespace:** the controller's engine
 pods are removed by Kubernetes without leaving their pools, and their
-`emptyDir`s go with them. First make sure nothing is left behind in each:
+`emptyDir`s go with them. First stop the workloads that use the volumes, then look
+at every engine of each pool, the controller's and the nodes':
 
 ```bash
 kubectl -n constellation-csi exec <controller-engine-pod> -c engine -- \
     constellation status pool --state-dir /var/lib/constellation/state
 ```
 
-The object store must be reachable, and the engine's journal and upload backlogs
-(`spool`) must read 0. The chart has no hook that does this for you.
+The object store must be reachable, and every engine of the pool must read an
+empty journal and upload backlog (`spool`): an engine may hold copies of another
+node's changes until that node's backlog is 0. The chart has no hook that does
+this for you.
+
+**Upgrading over engines whose leave does not wait** for the copies they hold for
+other nodes: their pool's controller pod is kept, and its event says so. Stop the
+pool's workloads, check as above, then run the force command the event gives.
 
 **Common failures:**
 
