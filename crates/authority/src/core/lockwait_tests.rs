@@ -10,7 +10,7 @@ use crate::core::delegate::RecallPhase;
 use crate::core::jobs::JobKind;
 use crate::event::Control;
 use constellation_fs_core::Ino;
-use constellation_meta::locks::LockMode;
+use constellation_meta::locks::{GrantId, HeldGrant, LocalLock, LockMode};
 
 const GEN: u64 = 7;
 const TTL_MS: u64 = 10_000;
@@ -122,6 +122,64 @@ fn a_waiting_lock_request_leaves_a_live_root_its_lease() {
     });
     assert_eq!(acquired, None, "claimed a lease that is renewed");
     assert_eq!(reads.len(), 7, "one read per ttl: {reads:?}");
+}
+
+/// Another program of the node holds the lock under a grant that has run out,
+/// its I/O parked for a late renewal nobody is left to give: the request that
+/// waits behind it takes over as well, long before the park gives up. A live
+/// root in reach is left to answer the renewal.
+#[test]
+fn a_lock_request_behind_a_lapsing_grant_takes_over_from_a_dead_root() {
+    for dead in [true, false] {
+        let (mut h, dir) = delegate_of_a_dead_root();
+        let now = h.clk();
+        if !dead {
+            h.core.lease.cached_holder = Some(2);
+            assert!(h.core.reaches(now, 2));
+        }
+        h.meta.locks().set_lapse_park_ms(60_000);
+        let held = HeldGrant {
+            id: GrantId { node: 1, seq: 5 },
+            mode: LockMode::Exclusive,
+            until: now.honour.plus(1),
+            renew_at: now.honour,
+            owner: 1,
+            recalled: false,
+            position: Default::default(),
+            renewing: None,
+            releasing: false,
+            first_use: false,
+            idle_since: None,
+            installed: now.honour,
+            lapsing: None,
+            written: false,
+            route: None,
+            turns: 0,
+            laundered: None,
+            relaunders: 0,
+        };
+        h.meta.locks().install_held(dir, held);
+        let local = LocalLock {
+            owner: 9,
+            pid: 1,
+            pid_start: 0,
+            write: true,
+            start: 0,
+            end: u64::MAX,
+        };
+        h.meta.locks().local_set(dir, local, now);
+        h.advance(10);
+        assert!(h.meta.locks().lapse_pending(dir, h.clk()));
+        let end = h.now.0 + TTL_MS as i64;
+        let out = lock(&mut h, 904, dir);
+        let (reads, acquired) = wait_out(&mut h, out, 40_000, |_| root_lease(end));
+        let expected = if dead {
+            (vec![0, TTL_MS], Some(TTL_MS))
+        } else {
+            (vec![], None)
+        };
+        assert_eq!((reads, acquired), expected, "root dead: {dead}");
+    }
 }
 
 /// With S3 away a read tells nothing: it is not repeated in the step that
