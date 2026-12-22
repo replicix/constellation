@@ -20158,7 +20158,23 @@ impl Core {
             {
                 let held = self.non_stealable_table_dirs_of(node, replica);
                 let released = self.lease.last_seen.as_ref().is_some_and(|l| l.released);
-                let result = if held.is_empty() {
+                let result = if let Some(wait) =
+                    self.bk.group_wait.as_ref().filter(|w| w.key.holder == node)
+                {
+                    // (Nobody takes over while the group's members are gone
+                    // too: "once one has" would be never.)
+                    let named = match wait.sources.as_slice() {
+                        [] => String::new(),
+                        nodes => format!(" (nodes {nodes:?})"),
+                    };
+                    Err(format!(
+                        "node {node} is the root, and taking over from it waits for the rows of \
+                         its group{named}: start a member of it, or, if they are all gone for \
+                         good, run repair abandon --epoch {} on this node (rows only they had \
+                         are lost), then the leave of each here again",
+                        wait.epoch
+                    ))
+                } else if held.is_empty() {
                     Err(format!(
                         "node {node} is the root as this node read the lease, and no node has taken \
                          over yet{}: run the leave on the root once one has (this node's table \
@@ -20169,7 +20185,8 @@ impl Core {
                             " (the lease is released: a write on any node takes it, and that node \
                              is the root)"
                         } else {
-                            ""
+                            " (a write on this node has it try; if that waits for the root's \
+                             group, this leave says how to go on)"
                         }
                     ))
                 } else {
@@ -20496,6 +20513,37 @@ impl Core {
             }
         }
         self.leave_tell_off(now, told, pending, out);
+    }
+
+    /// This node's own leave is given up while it waits (`Control::LeaveGiveUp`).
+    pub(crate) fn leave_give_up(
+        &mut self,
+        now: Now,
+        why: &str,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let me = self.me();
+        let (own, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.dl.leave_waits)
+            .into_iter()
+            .partition(|w| w.who == me);
+        self.dl.leave_waits = rest;
+        if own.is_empty() {
+            return;
+        }
+        let on = self.dl.leave_waits_on.take();
+        self.leave_self_abort(now, replica, out);
+        let on = on.map_or(String::new(), |what| {
+            format!(" while this node waited for {what}")
+        });
+        for w in own {
+            out.push(Action::ControlDone {
+                op: w.op,
+                result: Err(format!(
+                    "{why}{on}; it stays a member; run the leave again once S3 answers"
+                )),
+            });
+        }
     }
 
     /// WP6.3 (SHOULD 5): a root's abort whose take-back row did not journal:

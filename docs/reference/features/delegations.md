@@ -1070,14 +1070,21 @@ every grant it holds
   the old retirement is refused. A restart in between settles this first, and
   does not mount without S3.
   `--force` skips none of this. A chunk that is lost for good is settled
-  with `repair drop-held` first.
-  **Open: the leave does not look at the rows the node holds for others** (as
-  a backup, a delegate's backup or an epoch member). Their owner has them too,
-  but if it loses its disk before it ships them and this node has left, they
-  are gone, though they were acknowledged. Until this is closed, leave only
-  when `status` shows a `journal_backlog` of 0 on **every** node, with the
-  writers stopped: a backlog that is 0 while others write says nothing about
-  the next moment;
+  with `repair drop-held` first;
+- its own leave waits, too, for what it holds for other nodes: as the root's
+  backup, a delegate's backup or a member of an earlier group it acknowledged
+  rows on which their owners answered clients, and it may have the only other
+  copy. From the leave's start it takes no more rows of the root, which drops
+  it from the lease once the log or another backup has what rested on it; the
+  delegates drop it once the log says that it leaves, and the root answers the
+  leave only when no lease and no group names the node. The leave then waits
+  until the log has every row it holds (`status` says `leaving, waits for N
+  rows of node X`). The owner may go on without a backup, so its answers wait
+  for the log meanwhile. A leave that runs out of time, or finds S3 silent for
+  30 s, fails with the counts: the node stays a member, and its owners take it
+  back as a backup without a restart. Copies whose owner is gone are never
+  dropped silently: the leave is refused until a node has taken over and
+  shipped them;
 - `leave --node-id N` is for a node that is gone. What only that node has is
   lost with it, and no other node can say what that is: if it can come back,
   start it and run the leave there. The root refuses without `--force` a node
@@ -1110,6 +1117,14 @@ every grant it holds
   of the epoch runs the leave first, which fences the root's leases and
   leaves the epoch without retiring it (it answers "fenced, not retired
   yet"), and the leave is then run on the root that takes over;
+- when the root and its listed backups are all gone for good, nobody can take
+  over: the claim waits for rows only they had. The leave of the root is
+  refused naming the way out, on any survivor: `repair abandon --epoch E`
+  (those rows are lost), then, once that node is the root,
+  `leave --node-id N` for each of them;
+- `leave --node-id N` also waits until neither the root's lease nor a
+  delegate's group names the node. The rows it acknowledged for a node that is
+  gone too are lost with it, and nobody can count them;
 - the leave is a log row (`NodeLeaving`, WP6.3). A root marks a leaving node
   by journaling `NodeLeaving { node, req, leaving: true }` and acknowledges
   the node's note only once that row is durable and it lists no live

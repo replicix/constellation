@@ -329,8 +329,9 @@ pub async fn refuse_unhearable(store: Arc<dyn ObjectStore>, target: u64) -> Resu
 pub fn retired_text(target: u64) -> String {
     format!(
         "retired node {target} in the registry; changes that only node {target} had can't be \
-         recovered through constellation any more (a node that can come back should be started \
-         and leave by itself instead)"
+         recovered through constellation any more, the copies it held for another node that is \
+         gone too included (a node that can come back should be started and leave by itself \
+         instead)"
     )
 }
 
@@ -414,8 +415,7 @@ pub fn pre_leave_checks(
 }
 
 /// What a leaving node still has that would be gone with it: a self-leave
-/// succeeds only when this is empty. The copies it holds for other nodes are
-/// not part of it (their owners have the rows).
+/// succeeds only when this is empty.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Owed {
     /// Mutations of this node's mounts still running.
@@ -425,6 +425,12 @@ pub struct Owed {
     pub replays: u64,
     /// Operations another node answered that the log does not show yet.
     pub awaiting_log: u64,
+    /// Rows other nodes answered clients on because this node has a copy, that
+    /// the log does not have yet.
+    pub held_for_others: u64,
+    /// The lease as last read ([`LeaveGate::set_named`]) is this node's or
+    /// names it as a member: whoever claims it waits for this node's answer.
+    pub named: u64,
 }
 
 impl Owed {
@@ -435,7 +441,10 @@ impl Owed {
         let running = view.running();
         let failed = |e| format!("cannot read what this node still holds: {e}");
         let held = meta.unshipped().map_err(failed)?;
+        let others = meta.held_for_others().map_err(failed)?;
         Ok(Self {
+            held_for_others: others.total(),
+            named: view.leave_gate.named.load(Ordering::SeqCst).into(),
             running,
             journal: held.journal,
             uploads: held.uploads,
@@ -464,6 +473,11 @@ impl fmt::Display for Owed {
                 self.awaiting_log,
                 "operations another node answered that the log does not show yet",
             ),
+            (
+                self.held_for_others,
+                "rows held for other nodes that are not in the log",
+            ),
+            (self.named, "lease that still names this node"),
         ] {
             if n > 0 {
                 write!(f, "{sep}{n} {what}")?;
@@ -494,6 +508,16 @@ pub struct LeaveGate {
     /// A leave of this node runs, from before it gives a grant back until it
     /// is over ([`Leaving`]).
     busy: AtomicBool,
+    /// The lease, as the leave last read it, names this node.
+    named: AtomicBool,
+}
+
+/// Whether a claimant of `lease` would wait for `node`: it holds the lease, or
+/// is a member of the group whose tail the claimant asks for.
+pub fn lease_names(lease: &replicix_objcas::Lease, node: u64) -> bool {
+    let tail = lease.inherited_tail.iter().flat_map(|t| &t.members);
+    !lease.released
+        && (lease.holder == node || lease.backups.iter().chain(tail).any(|n| *n == node))
 }
 
 /// The one leave of this node that runs. Only its owner shuts the gate
@@ -524,6 +548,11 @@ impl Drop for Leaving {
 const UNDER_WAY: &str = "leave: under way";
 
 impl LeaveGate {
+    /// What a leave's fresh read of the lease said.
+    pub fn set_named(&self, named: bool) {
+        self.named.store(named, Ordering::SeqCst);
+    }
+
     /// What `status` says about a leave that is under way.
     pub fn state(&self) -> Option<&'static str> {
         let busy = self.busy.load(Ordering::SeqCst);
@@ -834,6 +863,23 @@ pub async fn refuse_without_s3(
         "cannot leave while S3 does not answer ({why}); nothing was changed, run the leave again \
          once it does"
     ))
+}
+
+/// Ends once S3 has not answered for `bound`: a leave that waits for a flush
+/// is given up then, with the owners of the rows this node holds still able to
+/// use it as their backup.
+pub async fn s3_dark(store: Arc<dyn ObjectStore>, node_id: u64, bound: Duration) -> String {
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        let ask = constellation_store_s3::get_node(store.clone(), node_id);
+        if let Ok(Ok(_)) = tokio::time::timeout_at(heard + bound, ask).await {
+            heard = tokio::time::Instant::now();
+        }
+        if heard.elapsed() >= bound {
+            return format!("S3 did not answer for {} s", bound.as_secs());
+        }
+        tokio::time::sleep((bound / 30).min(heard + bound - tokio::time::Instant::now())).await;
+    }
 }
 
 /// Refuse self-leave while an epoch promise is open (not forceable).
@@ -1844,5 +1890,75 @@ mod tests {
         ));
         let e = refuse_without_s3(dark, 1, bound).await.unwrap_err();
         assert!(e.contains("S3 does not answer"), "{e}");
+    }
+
+    /// A leave under way hears that S3 is away, `bound` after its last answer
+    /// and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_stops_answering_ends_the_wait() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let bound = Duration::from_secs(30);
+        let store = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let mut dark = tokio::spawn(s3_dark(store.clone(), 1, bound));
+        let hour = Duration::from_secs(3600);
+        assert!(tokio::time::timeout(hour, &mut dark).await.is_err());
+        store.config_mut(|c| c.wait_get_per_call = hour);
+        let cut = tokio::time::Instant::now();
+        let why = dark.await.unwrap();
+        assert!(why.contains("30 s"), "{why}");
+        assert!(cut.elapsed() + Duration::from_secs(2) >= bound);
+        assert!(cut.elapsed() <= bound);
+    }
+
+    /// The only other copy of a row another node answered is on this node, or
+    /// the lease names it: the leave does not go on.
+    #[tokio::test(start_paused = true)]
+    async fn a_leave_waits_for_the_rows_it_holds_for_other_nodes() {
+        let bound = Duration::from_secs(20);
+        let settled = |view: Arc<crate::lease::LeaseView>, meta: Arc<Meta>| async move {
+            let shut = std::sync::OnceLock::new();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(Ok(())).unwrap();
+            settle_shut(rx, &shut, (view, meta), bound, || async { Ok(()) }).await
+        };
+        let view = Arc::new(crate::lease::LeaseView::default());
+        let meta = open_meta();
+        let row = constellation_meta::BackupTx {
+            first: 1,
+            last: 1,
+            records: vec![constellation_meta::LogRecord::Completed {
+                rid: constellation_meta::Rid {
+                    node: 2,
+                    incarnation: 1,
+                    seq: 1,
+                },
+            }],
+            origin: (0, 0),
+        };
+        meta.backup_append(1, &[row]).unwrap();
+        let why = settled(view.clone(), meta).await.unwrap_err();
+        assert!(why.contains("1 rows held for other nodes"), "{why}");
+
+        view.leave_gate.set_named(true);
+        let why = settled(view.clone(), open_meta()).await.unwrap_err();
+        assert!(why.contains("lease that still names this node"), "{why}");
+        view.leave_gate.set_named(false);
+        settled(view, open_meta()).await.unwrap();
+    }
+
+    /// Whoever would be waited for by a claimant of the lease.
+    #[test]
+    fn a_lease_names_its_holder_and_its_members() {
+        let mut lease = replicix_objcas::Lease::granted("p0", 1, 1, 1_000);
+        lease.backups.push(2);
+        assert_eq!(
+            [1, 2, 3].map(|n| lease_names(&lease, n)),
+            [true, true, false]
+        );
+        lease.released = true;
+        assert_eq!([1, 2, 3].map(|n| lease_names(&lease, n)), [false; 3]);
     }
 }

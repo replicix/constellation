@@ -586,6 +586,12 @@ pub enum Control {
     /// flush, or the registry's retirement): the node is not leaving any
     /// more, takes grants again, and tells its root so. Answered `Done`.
     LeaveFailed,
+    /// The engine gives this node's own leave up (`why`) while
+    /// `ReleaseGrants` is still waiting: that is answered with an error and
+    /// the leave taken back, as at its deadline. Without effect once
+    /// `ReleaseGrants` was answered: the retirement may be out. Answered
+    /// `Done`.
+    LeaveGiveUp { why: String },
     /// Whether `node` is gone, asked before an operator retires it from here
     /// without `--force`: what only it has goes with it, and it alone can
     /// say what that is (its own leave does). Answered `Text` when this node

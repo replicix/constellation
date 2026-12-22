@@ -384,6 +384,7 @@ fn replay_seed() {
         Ok("sticky-leave-root-self") => sticky_leave_root_self_config(),
         Ok("leave-holds") => leave_holds_config(),
         Ok("leave-holds-deleg") => leave_holds_deleg_config(),
+        Ok("leave-holds-both-gone") => leave_holds_both_gone_config(),
         Ok("sticky-stale-route") => sticky_stale_route_config(),
         Ok("sticky-root-designee-inbox") => sticky_root_designee_inbox_config(),
         Ok("fresh-taker") => fresh_taker_config(),
@@ -2758,7 +2759,48 @@ fn leave_holds_deleg_config() -> SimConfig {
                 },
             },
         ],
+        // (Node 2 may have taken over when it dies: what only it had is the
+        // operator's to give up, or no root ends its stream.)
+        abandon_after_ms: Some(20_000),
+        abandon_epoch_after_ms: Some(500),
         ..delegated_backup_config()
+    }
+}
+
+/// The root and its one listed backup are gone for good, one node is left.
+/// Taking over waits for a tail nobody can send, so the operator, whose leave
+/// of either node is refused naming it, abandons the epoch's group and leaves
+/// both on the survivor.
+fn leave_holds_both_gone_config() -> SimConfig {
+    let gone = |node, at_ms| ScheduledFault {
+        at_ms,
+        kind: FaultKind::CrashNode {
+            node,
+            restart_ms: None,
+            keep_journal: false,
+        },
+    };
+    let leave = |node, at_ms| ScheduledFault {
+        at_ms,
+        kind: FaultKind::LeaveNode {
+            node,
+            admin: true,
+            within_ms: 90_000,
+        },
+    };
+    SimConfig {
+        nodes: 3,
+        faults: vec![
+            gone(1, 2_000),
+            gone(2, 2_000),
+            leave(1, 4_000),
+            leave(2, 4_000),
+        ],
+        client_plan: vec![(3, 6_000, 12)],
+        abandon_after_ms: Some(5_000),
+        abandon_epoch_after_ms: Some(500),
+        leave_asks_any: true,
+        ..backup_config()
     }
 }
 
@@ -9768,6 +9810,7 @@ fn base_config(label: &str) -> SimConfig {
         "sticky-leave-root-self" => sticky_leave_root_self_config(),
         "leave-holds" => leave_holds_config(),
         "leave-holds-deleg" => leave_holds_deleg_config(),
+        "leave-holds-both-gone" => leave_holds_both_gone_config(),
         "sticky-stale-route" => sticky_stale_route_config(),
         "sticky-root-designee-inbox" => sticky_root_designee_inbox_config(),
         "fresh-taker" => fresh_taker_config(),
@@ -28117,6 +28160,23 @@ fn a_node_that_leaves_ends_its_grants_first() {
     assert!(admin > 0, "no node was retired by the admin form");
     assert!(refused > 0, "no admin leave was refused naming the abandon");
     assert!(abandons > 0, "the operator abandoned no node for a leave");
+}
+
+/// A root and its backup that are both gone for good do not keep each other on
+/// the roster: the refusal names the abandon, and after it both leave.
+#[test]
+fn a_dead_root_and_its_dead_backup_can_both_be_retired() {
+    let (mut refused, mut both) = (0, 0);
+    for seed in 0..12 {
+        // (A leave that does not complete fails the seed. A random fault may
+        // start one of the two again: that one is not retired.)
+        let r = run_seed(seed, leave_holds_both_gone_config())
+            .unwrap_or_else(|e| panic!("leave-holds-both-gone seed {seed}: {e}"));
+        both += u64::from(r.leave_driver.admin == 2);
+        refused += r.leave_driver.refused;
+    }
+    assert!(both > 0, "in no seed did both leave");
+    assert!(refused > 0, "no refusal named the abandon");
 }
 
 /// ADR-61: the root's own leave while it holds its own sticky stream. Three

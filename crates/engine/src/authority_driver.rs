@@ -760,10 +760,12 @@ enum ControlReply {
     LeaveFlush(oneshot::Sender<std::result::Result<(), String>>),
     /// A leave's first half: its grants released and ended. On success the
     /// flush follows ([`ControlReply::LeaveFlush`]).
-    /// (With the token of the leave, freed when the answer is dropped.)
+    /// (With the token of the leave, freed when the answer is dropped; the
+    /// second sender goes as soon as the core has answered.)
     LeaveGrants(
         oneshot::Sender<std::result::Result<String, String>>,
         crate::leave::Leaving,
+        oneshot::Sender<()>,
     ),
     /// `repair drop-held`: what the core's drop did, in words.
     DropHeld(oneshot::Sender<std::result::Result<constellation_meta::DroppedHeld, String>>),
@@ -4895,6 +4897,7 @@ impl Driver {
                 let tx = self.int_tx.clone();
                 let upload = self.uploader();
                 let store = self.deps.store_inner.clone();
+                let dark = store.clone();
                 let meta = self.deps.meta.clone();
                 let node_id = self.node_id;
                 tokio::spawn(async move {
@@ -4920,10 +4923,21 @@ impl Driver {
                             // 11): the grants this node holds are released
                             // and ended in the log before the journal flush
                             // and the registry's retirement.
+                            let (waiting, answered) = oneshot::channel();
                             let _ = tx.send(Internal::Control {
                                 req: Control::ReleaseGrants,
-                                reply: ControlReply::LeaveGrants(reply, leaving),
+                                reply: ControlReply::LeaveGrants(reply, leaving, waiting),
                             });
+                            // (Too late, it changes nothing: the core knows.)
+                            tokio::select! {
+                                _ = answered => {}
+                                why = crate::leave::s3_dark(dark, node_id, LEAVE_RECHECK_BOUND) => {
+                                    let _ = tx.send(Internal::Control {
+                                        req: Control::LeaveGiveUp { why },
+                                        reply: ControlReply::None,
+                                    });
+                                }
+                            }
                         }
                         Err(e) => {
                             let _ = reply.send(Err(e));
@@ -7528,8 +7542,9 @@ impl Driver {
                     let _ = tx.send(Err(e));
                 }
             },
-            ControlReply::LeaveGrants(tx, leaving) => match result {
+            ControlReply::LeaveGrants(tx, leaving, waiting) => match result {
                 Ok(_) => {
+                    drop(waiting);
                     let leaving = Arc::new(leaving);
                     let (ftx, first) = oneshot::channel();
                     let _ = self.int_tx.send(Internal::Control {
@@ -7541,8 +7556,10 @@ impl Driver {
                     let meta = self.deps.meta.clone();
                     let upload = self.deps.upload.clone();
                     let node_id = self.node_id;
+                    let lease_mode = self.deps.lease_mode;
                     let int_tx = self.int_tx.clone();
                     let gate_meta = meta.clone();
+                    let view = self.deps.view.clone();
                     tokio::spawn(async move {
                         // What moves while the flush works: this node's rows
                         // shipped (the acknowledged watermark) and its own
@@ -7576,14 +7593,27 @@ impl Driver {
                         let shut = std::sync::OnceLock::new();
                         let (stx, settled) = oneshot::channel();
                         let settle = async {
-                            let result = crate::leave::settle_shut(
+                            let settled = crate::leave::settle_shut(
                                 first,
                                 &shut,
                                 (leaving.clone(), gate_meta.clone()),
                                 Duration::from_millis(2 * crate::lease::lease_ttl_ms()),
-                                || leave_drain(uploader.clone(), int_tx.clone()),
-                            )
-                            .await;
+                                || {
+                                    let leases =
+                                        LeaseStore::new(store.clone(), PARTITION, lease_mode);
+                                    leave_drain(
+                                        uploader.clone(),
+                                        int_tx.clone(),
+                                        (leases, node_id, view.clone()),
+                                    )
+                                },
+                            );
+                            let dark =
+                                crate::leave::s3_dark(store.clone(), node_id, LEAVE_RECHECK_BOUND);
+                            let result = tokio::select! {
+                                result = settled => result,
+                                why = dark => Err(why),
+                            };
                             let _ = stx.send(result);
                             std::future::pending::<()>().await
                         };
@@ -7761,10 +7791,12 @@ where
     true
 }
 
-/// One round of a leave's last drain: the chunks, then the journal.
+/// One round of a leave's last drain: the chunks, then the journal, then who
+/// the lease names.
 async fn leave_drain(
     uploader: Uploader,
     int_tx: mpsc::UnboundedSender<Internal>,
+    (leases, node_id, view): (LeaseStore, NodeId, Arc<crate::lease::LeaseView>),
 ) -> std::result::Result<(), String> {
     uploader
         .run(None)
@@ -7775,7 +7807,15 @@ async fn leave_drain(
         req: Control::Flush,
         reply: ControlReply::LeaveFlush(tx),
     });
-    rx.await.map_err(|_| "the flush was dropped".to_string())?
+    rx.await
+        .map_err(|_| "the flush was dropped".to_string())??;
+    let lease = leases
+        .get()
+        .await
+        .map_err(|e| format!("cannot read the lease: {e}"))?;
+    let named = lease.is_some_and(|(l, _)| crate::leave::lease_names(&l, node_id));
+    view.leave_gate.set_named(named);
+    Ok(())
 }
 
 /// The leave failed after the core answered `ReleaseGrants`: the core stops

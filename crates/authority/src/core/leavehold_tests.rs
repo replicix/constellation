@@ -341,6 +341,84 @@ fn a_backup_whose_leave_failed_is_a_backup_again() {
     assert!(tail_rids(&p.backup).contains(&three));
 }
 
+/// The root is gone and so is its group: no node can take over, and the leave
+/// of the root names the command that ends the wait, not only the wait.
+#[test]
+fn the_leave_of_a_root_whose_group_is_gone_names_the_abandon() {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    let mut lease = replicix_objcas::Lease::granted("p0", 1, 4, 1_000);
+    lease.backups = vec![2];
+    h.core.lease.cached_holder = Some(1);
+    h.core.lease.last_seen = Some(lease.clone());
+    let refusal = |h: &mut Harness| {
+        let out = h.step(Event::Control {
+            op: OpId(9),
+            req: Control::EndGrantsOf { node: 1 },
+        });
+        control_answer(&out, 9).expect("answered").unwrap_err()
+    };
+    let why = refusal(&mut h);
+    assert!(why.contains("a write on this node has it try"), "{why}");
+
+    let now = h.clk();
+    h.core.bk.group_wait = Some(crate::core::seal_tail::GroupWait {
+        epoch: 4,
+        since: now.wait,
+        sources: vec![1, 2],
+        warned: now.wait,
+        last_attempt: now.wait,
+        key: lease.renewal_key(),
+        kept: None,
+    });
+    let why = refusal(&mut h);
+    assert!(
+        why.contains("repair abandon --epoch 4") && why.contains("[1, 2]"),
+        "{why}"
+    );
+}
+
+/// S3 stays away while the leave waits: the engine gives it up, and it is
+/// taken back as at its deadline. One that was answered already is not: the
+/// retirement may be out.
+#[test]
+fn a_leave_given_up_while_it_waits_is_taken_back() {
+    for answered in [false, true] {
+        let mut p = Pair::new();
+        p.write(1, "a");
+        assert_eq!(p.leave(), None);
+        if answered {
+            p.ship();
+            p.run(1_000);
+            assert_eq!(p.dismiss(), Some(Ok(())));
+        }
+        let out = p.backup.step(Event::Control {
+            op: OpId(99),
+            req: crate::event::Control::LeaveGiveUp {
+                why: "S3 did not answer".into(),
+            },
+        });
+        assert_eq!(p.backup.core.dl.leave_self, answered);
+        let told: Vec<String> = out
+            .iter()
+            .filter_map(|a| match a {
+                Action::ControlDone { result: Err(e), .. } => Some(e.clone()),
+                _ => None,
+            })
+            .collect();
+        if answered {
+            assert_eq!(told, [] as [String; 0]);
+        } else {
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(
+                told[0].contains("S3 did not answer") && told[0].contains("1 rows of node 1"),
+                "{told:?}"
+            );
+        }
+    }
+}
+
 /// A node that refuses the root's epoch, the root not told that it leaves, is
 /// asked again, but not at every tick.
 #[test]

@@ -6022,6 +6022,13 @@ impl Core {
                     result: Ok(ControlOk::Done),
                 });
             }
+            Control::LeaveGiveUp { why } => {
+                self.leave_give_up(now, &why, replica, out);
+                out.push(Action::ControlDone {
+                    op,
+                    result: Ok(ControlOk::Done),
+                });
+            }
             Control::NodeGone { node } => out.push(Action::ControlDone {
                 op,
                 result: self
