@@ -1262,7 +1262,11 @@ it by rid (its own retry; nothing is replayed by a server).
   `GroupAbandoned { gen }`. **Consequence:** rows only the holder held, past
   the cursor, are lost to the log; a holder that comes back replays them by
   rid, and the ones the log refuses (the name is someone else's now) become
-  `.constellation-conflict/` copies. With `--force`, a holder that is alive
+  `.constellation-conflict/` copies. The root then grants that node nothing
+  (`delegate` is refused, a designation is not delegated) until it has heard
+  from the node again
+  ([ADR-90](../../explanation/DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
+  amendment of 2026-12-22). With `--force`, a holder that is alive
   but cut off from the root may still answer its own strict reads (`--cto
   strict`) until the end of its last renewal's window, which the command
   waits for; after that they fail with `EIO` (`cto.unserved`) until the log's

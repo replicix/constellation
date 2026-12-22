@@ -1737,7 +1737,10 @@ without TTL expiry, never recalled by placement or by a cross-subtree op.
   the void reaches, the roster and the directory's links, and a reader the
   core has not heard of yet reads through with no grant). The rows only the designee held, past the
   cursor, are lost to the log, and replay by rid, refused ones becoming
-  conflict copies, if the designee returns.
+  conflict copies, if the designee returns. The root grants the node nothing
+  again until it has heard from it since
+  ([ADR-90](DECISIONS.md#adr-90-a-non-stealable-holder-reads-only-inside-its-last-renewals-window),
+  amendment of 2026-12-22).
 - `offline --ro` grants a read guarantee (a pin) without write authority
   and creates no delegation.
 

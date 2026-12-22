@@ -10156,6 +10156,26 @@ Costs: an offline designee cannot take a new cluster lock, nor renew one, past
 its window (its held locks lapse); a root's own stream's locks end with its
 lease like its other grants.
 
+**Amendment, 2026-12-22: an abandoned node is granted nothing until it is
+heard from.** `repair abandon` frees the subtree of a holder that is gone, but
+the root granted it back to the same node when asked: by an operator's
+`delegate --sticky`, or with no command at all by the next designation sync (the
+designation still names the node). The subtree was blocked again, and a peer's
+op waited on the new generation (the simulation's `sticky-peer-lost` seed 589,
+idle release on: for the rest of the run). The rule: after an abandon ended a
+stream of node N, the root grants N nothing, whoever asks (an operator, a
+designation, the placement, a handover), until it has heard from N since that
+end: a message from it, or a successful exchange on its link (`link_heard`). No
+timer is added. An operator's command is refused with the reason and what ends
+it, and is not queued. Contact and not a new incarnation is the proof, because a
+node abandoned by mistake may never restart: it is granted to again at its first
+contact, and its rows past the cut are rolled back and replayed by rid, as for
+any abandoned holder that returns.
+- *Limit, a late message.* A message N sent before the abandon and that is
+  delivered after it counts as contact, so a grant to a node that is gone stays
+  possible. It costs waiting only: the generation has no holder and executes
+  nothing, and a second abandon ends it.
+
 See: `crates/authority/src/core/delegate.rs` (`deleg_read_route`,
 `own_read_fresh`, `abandon_floor`), `crates/authority/src/core/readindex.rs`
 (`read_route`, `on_read_index_deadline`), `crates/model/src/cto.rs`.

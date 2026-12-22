@@ -31019,3 +31019,49 @@ fn a_claimant_of_a_cut_sticky_stream_deposed_before_the_end_ships_loses_nothing(
         "the claimant that released the cut stream was not deposed"
     );
 }
+
+/// ADR-90, amendment of 2026-12-22, with the idle release on. The operator
+/// abandoned a holder that is lost (`sticky-peer-lost`) or cut from the root
+/// (the other labels), and granted the subtree to it again at once: a peer's op
+/// waited on the new generation until the cut healed, or for good (589). The
+/// root now refuses the grant until it has heard from the node.
+#[test]
+fn an_abandoned_node_is_not_granted_the_subtree_before_it_is_heard_from() {
+    let idle = |config: SimConfig| SimConfig {
+        sticky_idle_ms: Some(1_200),
+        ..config
+    };
+    let runs = [
+        ("sticky-peer-lost", 589, sticky_peer_lost_config()),
+        (
+            "sticky-holder-abandoned",
+            1808,
+            sticky_holder_abandoned_config(),
+        ),
+        (
+            "sticky-holder-abandoned-s3less",
+            1457,
+            sticky_holder_abandoned_s3less_config(),
+        ),
+        (
+            "sticky-holder-abandoned-s3less",
+            1722,
+            sticky_holder_abandoned_s3less_config(),
+        ),
+    ];
+    for (label, seed, config) in runs {
+        let r = run_seed(seed, idle(config)).unwrap_or_else(|e| {
+            panic!(
+                "{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label} \
+                 AUTHORITY_SIM_STICKY_IDLE_MS=1200"
+            )
+        });
+        assert!(r.sticky_core[2] >= 1, "{label} seed {seed}: no abandon");
+    }
+    // A holder abandoned while it was alive, with answered rows past the cut:
+    // back in contact, it rolls them back and replays them by rid. The run's
+    // oracles judge that each ran once.
+    let r = run_seed(32, idle(sticky_holder_abandoned_config()))
+        .unwrap_or_else(|e| panic!("sticky-holder-abandoned seed 32, idle release: {e}"));
+    assert!(r.i5_operator >= 1, "no row past the cut was rolled back");
+}

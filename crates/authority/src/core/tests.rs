@@ -91132,6 +91132,127 @@ mod step4_sticky {
         assert!(h.core.dl.gens[&gen].ended);
     }
 
+    /// The root with node 3's sticky (or designated) stream on the returned
+    /// directory abandoned by force; node 3 was not heard from since.
+    fn root_with_an_abandoned_holder(designated: bool) -> (Harness, constellation_fs_core::Ino) {
+        let (mut h, d1, _d2) = root_with_two_dirs();
+        h.step(roster_ev(vec![1, 2, 3], WaitMs(i64::MAX)));
+        if designated {
+            sync_designation(&mut h, 900, d1);
+        } else {
+            let (ok, out) = control_delegate(&mut h, 900, d1, 3, true);
+            assert!(ok, "{out:?}");
+        }
+        assert_eq!(live_of(&h, 3), 1);
+        let gen = live_gen_of_3(&h);
+        h.advance(h.core.dl_t().abandon_heard_window + 1);
+        abandon_node_3(&mut h, 910, gen);
+        assert_eq!(live_of(&h, 3), 0, "the abandon ended the stream");
+        (h, d1)
+    }
+
+    fn sync_designation(h: &mut Harness, op: u64, dir: constellation_fs_core::Ino) {
+        h.step(Event::Control {
+            op: OpId(op),
+            req: Control::SyncDesignations {
+                entries: vec![(dir, 3)],
+            },
+        });
+    }
+
+    fn live_of(h: &Harness, node: NodeId) -> usize {
+        h.core
+            .dl
+            .gens
+            .values()
+            .filter(|g| g.node == node && !g.ended)
+            .count()
+    }
+
+    fn live_gen_of_3(h: &Harness) -> u64 {
+        let live = h.core.dl.gens.iter().find(|(_, g)| g.node == 3 && !g.ended);
+        *live.expect("a live stream of node 3").0
+    }
+
+    /// `repair abandon --node 3 --force`, the readers' answers included.
+    fn abandon_node_3(h: &mut Harness, op: u64, gen: u64) {
+        h.advance_to_abandon_floor(gen);
+        let out = abandon_node(h, op, 3, None, true);
+        for (from, req, _) in void_reqs(&out) {
+            h.step(Event::Peer {
+                from,
+                msg: PeerMsg::DelegationRecalled { req },
+            });
+        }
+    }
+
+    /// A message of node 3's that reaches the root after the abandon.
+    fn node_3_is_heard(h: &mut Harness) {
+        h.advance(10);
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegationRecalled { req: OpId(1) },
+        });
+    }
+
+    /// ADR-90, amendment of 2026-12-22: a forced abandon frees a gone holder's
+    /// subtree, and an operator's `delegate --sticky` for that node blocked it
+    /// again at once (`sticky-peer-lost` seed 589: 27 ms later; a peer's op
+    /// waited for the rest of the run). It is refused, saying why and what
+    /// ends it, and nothing is queued; at the node's first contact (a node
+    /// abandoned by mistake) it is granted again. Fails on the parent: granted.
+    #[test]
+    fn an_abandoned_node_is_granted_no_sticky_subtree_before_it_is_heard_from() {
+        let (mut h, d1) = root_with_an_abandoned_holder(false);
+        let (_, out) = control_delegate(&mut h, 920, d1, 3, true);
+        assert_eq!(live_of(&h, 3), 0, "granted to a node not heard from");
+        let e = match answer_of(&out, 920) {
+            Some(Err(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        assert!(e.contains("was abandoned"), "{e}");
+        assert!(e.contains("until it contacts this root"), "{e}");
+        node_3_is_heard(&mut h);
+        assert_eq!(live_of(&h, 3), 0, "the refused command was queued");
+        let (ok, out) = control_delegate(&mut h, 921, d1, 3, true);
+        assert!(ok, "{out:?}");
+        assert_eq!(live_of(&h, 3), 1);
+    }
+
+    /// The same with no command at all: the designation still names the node,
+    /// and the next designation sync granted the subtree back to it. It does
+    /// at the node's first contact. Fails on the parent.
+    #[test]
+    fn a_designation_sync_grants_nothing_to_an_abandoned_node_before_it_is_heard_from() {
+        let (mut h, d1) = root_with_an_abandoned_holder(true);
+        sync_designation(&mut h, 920, d1);
+        assert_eq!(live_of(&h, 3), 0, "the sync granted the subtree back");
+        node_3_is_heard(&mut h);
+        sync_designation(&mut h, 921, d1);
+        assert_eq!(live_of(&h, 3), 1);
+    }
+
+    /// The rule's limit: a message the node sent before the abandon and that
+    /// is delivered after it counts as contact, so a grant to a node that is
+    /// gone is possible. It costs waiting only, and a second abandon ends it
+    /// and refuses the node again.
+    #[test]
+    fn a_second_abandon_ends_a_grant_a_late_message_allowed() {
+        let (mut h, d1) = root_with_an_abandoned_holder(false);
+        node_3_is_heard(&mut h);
+        let (ok, out) = control_delegate(&mut h, 920, d1, 3, true);
+        assert!(ok, "{out:?}");
+        let gen = live_gen_of_3(&h);
+        h.advance_to_abandon_floor(gen);
+        // (The root renewed its lease meanwhile.)
+        let epoch = h.core.lease.epoch().expect("the root's lease");
+        h.hold(epoch, None);
+        abandon_node_3(&mut h, 930, gen);
+        assert_eq!(live_of(&h, 3), 0, "the second abandon ended the stream");
+        let (ok, _) = control_delegate(&mut h, 940, d1, 3, true);
+        assert!(!ok, "granted to a node not heard from since the second abandon");
+    }
+
     /// During an abandon's wait the root refuses the stream's renewals (with
     /// `ends`): the deadline assumes the holder grants nothing after the
     /// command. Fails without the refusal: the renewal is granted.

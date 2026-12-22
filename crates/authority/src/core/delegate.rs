@@ -1862,6 +1862,10 @@ pub(crate) struct DelegationState {
     /// deadline.
     pub abandons: Vec<AbandonWait>,
     pub abandon_timer: Option<TimerId>,
+    /// ADR-90 (amendment of 2026-12-22): the nodes whose stream an operator's
+    /// abandon ended, and when (wait clock). Such a node is granted nothing
+    /// until this root has heard from it since; the entry goes then.
+    pub abandoned_at: BTreeMap<NodeId, WaitMs>,
     /// ADR-46: where the read grants the previous process's delegates made
     /// may last to, loaded at start (`Core::deleg_restart_start`); `None`:
     /// nothing is left of them.
@@ -15656,6 +15660,9 @@ impl Core {
             }
             return;
         }
+        if abandoned.is_some() {
+            self.dl.abandoned_at.insert(node, now.wait);
+        }
         if let Some(why) = sticky_why {
             Self::note_sticky_end(
                 &mut self.stats,
@@ -16309,6 +16316,19 @@ impl Core {
         }
         // ADR-55: the root holds its own sticky grant (placement or
         // handover); never an operator's, and never another kind.
+        // ADR-90 (amendment of 2026-12-22): the operator took the stream back
+        // because the node is gone. A grant to it now, whoever asks (the next
+        // designation sync does by itself), would block the subtree again.
+        if let Some(at) = self.dl.abandoned_at.get(&node).copied() {
+            if self.link_heard(node).is_none_or(|heard| heard <= at) {
+                return Err(format!(
+                    "node {node}'s delegation was abandoned (`repair abandon`) and this root has not \
+                     heard from node {node} since: nothing is granted to it until it contacts this \
+                     root. Start it or restore its connection, then run the command again"
+                ));
+            }
+            self.dl.abandoned_at.remove(&node);
+        }
         let own = node == self.me();
         if own && (kind != DelegKind::Sticky || source == GrantSource::Operator) {
             return Err("cannot delegate to the root itself".into());
