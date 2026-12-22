@@ -66,6 +66,26 @@ pub enum FaultRow {
     Applied,
     /// The epoch this node promised to.
     OpenEpoch,
+    /// The outcome of an op, and its row in this node's journal.
+    Outcome { rid: crate::Rid },
+    /// This node's unshipped journal.
+    Journal,
+    /// The last index this node assigned in a delegated stream.
+    StreamIndex { gen: u64 },
+    /// The delegated generations the log ended or carries rows of.
+    Generations,
+    /// The member copies this node keeps.
+    MemberCopies,
+    /// The stranded ops queued for replay.
+    ReplayQueue,
+    /// The transactions held ahead of the log.
+    Speculation,
+    /// The drops decided and not applied yet.
+    DropPlans,
+    /// How far an inbox is drained.
+    InboxAck { epoch: u64, node: u64 },
+    /// The chunks not uploaded yet.
+    PendingUploads,
     /// A read the open cannot repeat: its record stands until an operator
     /// removes it.
     Other { what: String },
@@ -83,6 +103,18 @@ impl std::fmt::Display for FaultRow {
             Self::Value { key } => write!(f, "the value {key:?}"),
             Self::Applied => write!(f, "the applied log position"),
             Self::OpenEpoch => write!(f, "the open epoch"),
+            Self::Outcome { rid } => write!(f, "the outcome of {rid:?}"),
+            Self::Journal => write!(f, "the unshipped journal"),
+            Self::StreamIndex { gen } => write!(f, "the last index of stream {gen}"),
+            Self::Generations => write!(f, "the delegated generations"),
+            Self::MemberCopies => write!(f, "the member copies"),
+            Self::ReplayQueue => write!(f, "the replay queue"),
+            Self::Speculation => write!(f, "the transactions ahead of the log"),
+            Self::DropPlans => write!(f, "the decided drops"),
+            Self::InboxAck { epoch, node } => {
+                write!(f, "the inbox position of node {node} in epoch {epoch}")
+            }
+            Self::PendingUploads => write!(f, "the pending uploads"),
             Self::Other { what } => write!(f, "{what}"),
         }
     }
@@ -200,6 +232,11 @@ fn spend(waited: Duration) {
     }
 }
 
+/// How long a row whose readers hold may stay unreadable.
+pub(super) fn held_read_limit() -> Duration {
+    DEFAULT_WAIT
+}
+
 // ------------------------------------------------------------- the abort
 
 static BEFORE_ABORT: OnceLock<fn()> = OnceLock::new();
@@ -289,6 +326,38 @@ impl Meta {
         }
     }
 
+    /// [`Self::must_read`] of `row`.
+    pub fn must_read_as<T>(
+        &self,
+        row: &FaultRow,
+        mut read: impl FnMut() -> Result<T, MetaError>,
+    ) -> T {
+        self.must_read(|| {
+            read().map_err(|error| ReadFault {
+                row: row.clone(),
+                error,
+            })
+        })
+    }
+
+    /// The value of `key` as `decode` reads it, for a caller that cannot take
+    /// it as unset. An empty value is an unset one. One that does not decode is
+    /// a fault too, which stands until an operator clears it: the open reads
+    /// rows, not what they mean.
+    pub fn must_kv_decode<T>(
+        &self,
+        key: &'static str,
+        decode: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
+        let v = self.must_kv_get(key).filter(|v| !v.is_empty())?;
+        let undecodable = FaultRow::Other {
+            what: format!("the value {key:?}, which does not decode"),
+        };
+        Some(self.must_read_as(&undecodable, || {
+            decode(&v).ok_or_else(|| MetaError::Invalid(format!("{v:?}")))
+        }))
+    }
+
     /// The value of `key`, for a caller that cannot take it as unset
     /// ([`Self::must_read`]).
     pub fn must_kv_get(&self, key: &str) -> Option<String> {
@@ -312,6 +381,16 @@ impl Meta {
                 error,
             })
         })
+    }
+
+    /// The applied log position alone ([`Self::must_applied`]).
+    pub fn must_applied_pos(&self) -> Option<crate::session::JournalPos> {
+        self.must_read_as(&FaultRow::Applied, || self.applied_pos())
+    }
+
+    /// The applied log sequence alone ([`Self::must_applied`]).
+    pub fn must_applied_seq(&self) -> u64 {
+        self.must_read_as(&FaultRow::Applied, || self.applied_seq())
     }
 
     /// The epoch this node promised to ([`Self::must_read`]).
@@ -398,7 +477,7 @@ impl Meta {
     }
 
     /// Fence the store, record the fault, abort.
-    fn give_up(&self, fault: &ReadFault, limit: Duration) -> ! {
+    pub(super) fn give_up(&self, fault: &ReadFault, limit: Duration) -> ! {
         if self.fault.fenced.swap(true, Ordering::SeqCst) {
             // Another thread is recording its fault, and aborts.
             #[cfg(any(test, feature = "test-util"))]
@@ -490,7 +569,7 @@ impl Meta {
     }
 
     /// Read `row` once, as the code that met the fault does.
-    fn probe(&self, row: &FaultRow) -> Result<(), MetaError> {
+    pub(super) fn probe(&self, row: &FaultRow) -> Result<(), MetaError> {
         match row {
             FaultRow::DelegationTable => {
                 crate::delegation::read_table_tx(&self.db.read_tx(), self).map(drop)
@@ -508,6 +587,34 @@ impl Meta {
             FaultRow::Value { key } => self.kv_get(key).map(drop),
             FaultRow::Applied => self.applied_seq().and(self.applied_pos()).map(drop),
             FaultRow::OpenEpoch => self.load_open_epoch().map(drop),
+            FaultRow::Outcome { rid } => self
+                .completed_entry(*rid)
+                .and(self.outcome_row(*rid))
+                .map(drop),
+            FaultRow::Journal => super::local::read_journal_txs(&self.db.read_tx(), self)
+                .and(self.journal_txs_from(0, usize::MAX))
+                .map(drop),
+            FaultRow::StreamIndex { gen } => self.delegate_idx(*gen).map(drop),
+            FaultRow::Generations => {
+                for gen in self.persisted_generations()? {
+                    self.log_stream_idx(gen).and(self.void_cut(gen))?;
+                }
+                self.speculatively_ended_generations().map(drop)
+            }
+            FaultRow::MemberCopies => self.member_copy_rows_total().map(drop),
+            FaultRow::ReplayQueue => {
+                self.pending_replays()?;
+                super::counter_get(
+                    &self.db.read_tx(),
+                    &self.local,
+                    super::KV_PENDING_REPLAY_COUNT,
+                )
+                .map(drop)
+            }
+            FaultRow::Speculation => super::spec::probe_live(&self.db.read_tx(), self),
+            FaultRow::DropPlans => self.drop_plans().map(drop),
+            FaultRow::InboxAck { epoch, node } => self.inbox_ack(*epoch, *node).map(drop),
+            FaultRow::PendingUploads => self.pending_uploads().map(drop),
             FaultRow::Other { .. } => Err(MetaError::Invalid(
                 "the open cannot repeat this read".into(),
             )),

@@ -23,6 +23,7 @@
 use crate::error::MetaError;
 use crate::store::local::{DELEG_LOG_IDX_PREFIX, DELEG_VOID_CUT_PREFIX};
 use crate::store::primaries::PrimaryRow;
+use crate::store::store_fault::FaultRow;
 use crate::store::{
     kv_set_tx, misc, ns, Meta, KV_APPLIED_SEQ, KV_BOOTSTRAPPING, KV_USAGE_BYTES, KV_USAGE_FILES,
 };
@@ -820,6 +821,12 @@ impl Meta {
         // durable log's, so a generation it lists as ended is ended for
         // good, and the open-table snapshot the lazy void rests on is its
         // own.
-        self.seed_session_generations(&side_table, self.speculatively_ended_generations()?)
+        // The namespace is replaced: there is no failing from here on, only
+        // reading until it answers.
+        let seeds = self.must_read_as(&FaultRow::Generations, || {
+            self.read_generation_seeds(&side_table, self.speculatively_ended_generations()?)
+        });
+        self.seed_session_generations(seeds);
+        Ok(())
     }
 }

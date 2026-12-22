@@ -738,13 +738,13 @@ pub(crate) struct AckState {
     pub(crate) floor_persisted: bool,
     /// The journal seq the last stream-ahead covered, for every
     /// subscriber.
-    streamed_through: u64,
+    pub(super) streamed_through: u64,
     /// Subscribers streamed further than `streamed_through`: the
     /// forwarder of a manifest whose chunks are still uploading on it
     /// gets that transaction (it has the bytes) before anyone else may
     /// (`Replica::releasable_prefix`). Dropped once the common cursor
     /// catches up.
-    ahead_of: BTreeMap<NodeId, u64>,
+    pub(super) ahead_of: BTreeMap<NodeId, u64>,
     /// The stream-ahead hold-off timer, and whether rows became durable
     /// while it ran (sent when it fires).
     stream_ahead_timer: Option<TimerId>,
@@ -984,7 +984,7 @@ pub(crate) struct BackupState {
     /// Kept (oldest first, a few) and installed once the segment is
     /// applied ([`Core::retry_stream_ahead`]) instead of dropped, which
     /// sent every forward whose reply waited for them to the log.
-    ahead_waiting: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
+    pub(super) ahead_waiting: std::collections::VecDeque<(NodeId, Epoch, Seq, Vec<BackupTx>, bool)>,
     /// Subscriber: `StreamAhead` transactions that did not follow what
     /// this replica holds — a batch arrived while a job had the cursor,
     /// or after an earlier one was lost — kept until the log closes the
@@ -2584,9 +2584,9 @@ impl Core {
     /// is no longer in the journal is in the log (`Archive`) or, failing
     /// that, answered as the root's now.
     ///
-    /// `Err`: the row had to be re-tagged `Lone` and the store failed the
-    /// write; the answer may claim neither class, and the caller answers
-    /// `EIO` ([`Self::held_unless_recorded`]; the C1-2/C1-3 review).
+    /// `Err`: the row could not be read, or had to be re-tagged `Lone` and the
+    /// store failed the write; the answer may claim neither class, and the
+    /// caller answers `Held` ([`Self::held_unless_recorded`]).
     pub(crate) fn journaled_answer_class(
         &self,
         replica: &dyn Replica,
@@ -2669,7 +2669,7 @@ impl Core {
                             },
                         )
                         .inspect_err(|error| {
-                            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a hold's row answered alone: EIO");
+                            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a hold's row answered alone: held");
                         })?;
                     constellation_meta::RowCommit::Singleton {
                         config_version: self.root_config_version(),
@@ -2799,7 +2799,7 @@ impl Core {
                     replica
                         .reclass_journal_tx(first, constellation_meta::RowCommit::FINAL)
                         .inspect_err(|error| {
-                            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered in a hold: EIO");
+                            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered in a hold: held");
                         })?;
                 }
             }
@@ -2811,7 +2811,7 @@ impl Core {
                     replica
                         .reclass_journal_tx(first, constellation_meta::RowCommit::ARCHIVE)
                         .inspect_err(|error| {
-                            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered from the archive: EIO");
+                            tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered from the archive: held");
                         })?;
                 }
                 class.as_archive(0)
@@ -2862,7 +2862,8 @@ impl Core {
     /// is re-tagged to the hold's before the answer claims that class: an
     /// answer never names a class stronger than its row's tag
     /// (`row_version_matches_config` and the class-claim oracle).
-    /// `Err`: the store failed the re-tag; the caller answers `EIO`.
+    /// `Err`: the store failed the read or the re-tag; the caller answers
+    /// `Held`.
     pub(crate) fn hold_answer_class(
         &self,
         replica: &dyn Replica,
@@ -2873,7 +2874,7 @@ impl Core {
         if let Some((first, class)) = replica.try_journal_class_of_rid(rid)? {
             if class != want {
                 replica.reclass_journal_tx(first, want).inspect_err(|error| {
-                    tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered in a hold: EIO");
+                    tracing::warn!(node = self.cfg.node_id, ?rid, %error, "could not re-tag a row answered in a hold: held");
                 })?;
             }
         }
@@ -2938,15 +2939,17 @@ impl Core {
                 if code == super::client::ABANDONED_CODE
                     || code == constellation_meta::DROPPED_CODE
         );
-        Ok(AnswerSource::Sequenced(if replica.outcome_from_log(rid) {
-            constellation_meta::RowCommit::ARCHIVE
-        } else if settled {
-            // A settle's refusal is answered as another node's would be,
-            // never re-tagged `Lone` (`Core::settle_refusal`).
-            self.journaled_answer_class_for(replica, rid, Asker::Remote)?
-        } else {
-            self.journaled_answer_class(replica, rid)?
-        }))
+        Ok(AnswerSource::Sequenced(
+            if replica.try_outcome_from_log(rid)? {
+                constellation_meta::RowCommit::ARCHIVE
+            } else if settled {
+                // A settle's refusal is answered as another node's would be,
+                // never re-tagged `Lone` (`Core::settle_refusal`).
+                self.journaled_answer_class_for(replica, rid, Asker::Remote)?
+            } else {
+                self.journaled_answer_class(replica, rid)?
+            },
+        ))
     }
 
     /// The emission gate's test (I1, and ADR-52): why `rid`'s answer of
@@ -3122,16 +3125,17 @@ impl Core {
     /// as it was (`a_folded_truncate_refused_elsewhere_leaves_without_a_copy`).
     /// A refusal journaled under a group keeps that group's rule
     /// (`park_durable`), which the class alone decides.
-    /// (An unreadable outcome is judged by the stronger rule.)
+    /// (An unreadable outcome or class is judged by the stronger rule.)
     pub(crate) fn row_answers_remote(&self, rid: Rid, replica: &dyn Replica) -> bool {
         rid.node == self.cfg.node_id
             && matches!(
                 replica.completed_outcome(rid),
                 Err(_) | Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }))
             )
-            && replica
-                .journal_class_of_rid(rid)
-                .is_some_and(|(_, class)| class.is_archive())
+            && match replica.try_journal_class_of_rid(rid) {
+                Ok(row) => row.is_some_and(|(_, class)| class.is_archive()),
+                Err(_) => true,
+            }
     }
 
     /// This node holds a tenure it may answer from its own journal under: its
@@ -3381,8 +3385,8 @@ impl Core {
                         class,
                         out,
                     );
-                    self.keep_parked_completed(now, rid, replica, out);
-                    if self.lease.lost {
+                    let parked = self.keep_parked_completed(now, rid, replica, out);
+                    if parked && self.lease.lost {
                         // Deposed already: nothing else would release or
                         // abort it; the requester retries by rid.
                         self.abort_park_busy(now, id, replica, out);
@@ -5876,12 +5880,11 @@ impl Core {
             return true;
         }
         let rows = self.cfg.backup_batch_rows.max(1);
-        let txs: Vec<BackupTx> = replica
-            .try_journal_txs_from(cursor + 1, rows)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.last <= through)
-            .collect();
+        // (Unreadable: the segment brings it.)
+        let Ok(txs) = replica.try_journal_txs_from(cursor + 1, rows) else {
+            return false;
+        };
+        let txs: Vec<BackupTx> = txs.into_iter().filter(|t| t.last <= through).collect();
         txs.last().is_some_and(|t| t.last >= through)
             && replica.releasable_prefix(&txs, Some(to)) >= txs.len()
     }
@@ -5984,15 +5987,39 @@ impl Core {
         if self.epoch_streams_ahead() {
             self.prune_hold_non_members();
         }
-        let window = |from: u64| -> Vec<BackupTx> {
-            replica
-                .try_journal_txs_from(from, self.cfg.backup_batch_rows)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.last <= to)
-                .collect()
+        // Everything is read before anything is sent or a cursor moves: a
+        // subscriber left out by a failed read would lose its own cursor to
+        // the common one, and the rows between them. The next pass reads
+        // again.
+        let rows = self.cfg.backup_batch_rows;
+        let window = |from: u64| -> Result<Vec<BackupTx>, constellation_meta::MetaError> {
+            let mut txs = replica.try_journal_txs_from(from, rows)?;
+            txs.retain(|t| t.last <= to);
+            Ok(txs)
         };
-        let txs = window(start);
+        let ahead: Vec<(NodeId, u64)> = subscribers
+            .iter()
+            .filter_map(|n| Some((*n, *self.ack.ahead_of.get(n)?)))
+            .filter(|(_, cursor)| *cursor > self.ack.streamed_through)
+            .collect();
+        let read = window(start).and_then(|txs| {
+            let own = ahead
+                .iter()
+                .map(|(n, cursor)| Ok((*n, window(cursor + 1)?)));
+            let own = own.collect::<Result<BTreeMap<_, _>, constellation_meta::MetaError>>()?;
+            Ok((txs, own))
+        });
+        let (txs, own_windows) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    %error,
+                    "the journal could not be read for the stream ahead: nothing sent"
+                );
+                return;
+            }
+        };
         // In an active epoch every pending chunk is on a member (the hold
         // owner's own writes, or a member's forwarded close): the members
         // serve them to each other (`coop`), and nothing could upload
@@ -6053,11 +6080,9 @@ impl Core {
                 .copied()
                 .unwrap_or(self.ack.streamed_through);
             // A subscriber already ahead continues from its own cursor.
-            let own;
-            let (list, upto) = if cursor > self.ack.streamed_through {
-                own = window(cursor + 1);
-                let upto = releasable(&own, Some(n)).min(own.len());
-                (&own, upto)
+            let (list, upto) = if let Some(own) = own_windows.get(&n) {
+                let upto = releasable(own, Some(n)).min(own.len());
+                (own, upto)
             } else {
                 let upto = releasable(&txs, Some(n)).max(common).min(txs.len());
                 (&txs, upto)
@@ -6236,12 +6261,20 @@ impl Core {
         }
         let tip = replica.journal_tip();
         let acked = self.ack.hold_acked.get(&n).copied().unwrap_or(0).min(tip);
-        let txs: Vec<BackupTx> = replica
-            .try_journal_txs_from(acked + 1, self.cfg.backup_batch_rows)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.last <= tip)
-            .collect();
+        let mut txs = match replica.try_journal_txs_from(acked + 1, self.cfg.backup_batch_rows) {
+            Ok(txs) => txs,
+            Err(error) => {
+                // What was sent stays unacknowledged: the timer resends it.
+                tracing::warn!(
+                    node = self.cfg.node_id,
+                    member = n,
+                    %error,
+                    "the journal could not be read for a hold's resend: tried again"
+                );
+                return;
+            }
+        };
+        txs.retain(|t| t.last <= tip);
         let q = self.ack.hold_sent.entry(n).or_default();
         q.clear();
         let Some(last) = txs.last().map(|t| t.last) else {
@@ -7888,11 +7921,26 @@ impl Core {
             while seq <= claimed {
                 if let Some(&(_, last)) = spans.iter().find(|(f, l)| *f <= seq && seq <= *l) {
                     seq = last.saturating_add(1);
-                } else if replica.row_in_log(epoch, seq) || replica.log_names_seq(epoch, seq) {
+                } else if replica.row_in_log(epoch, seq) {
                     seq = seq.saturating_add(1);
                 } else {
-                    missing = Some(seq);
-                    break;
+                    match replica.log_names_seq(epoch, seq) {
+                        Ok(true) => seq = seq.saturating_add(1),
+                        Ok(false) => {
+                            missing = Some(seq);
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                node = self.cfg.node_id,
+                                epoch,
+                                seq,
+                                %error,
+                                "whether the log carries a claimed row could not be read: not checked"
+                            );
+                            break;
+                        }
+                    }
                 }
             }
             if let Some(seq) = missing {
@@ -8139,12 +8187,13 @@ impl Core {
             // those rows unshipped and re-streams them to a (re)subscriber
             // (flex-backup seed 1230: node 1 re-applied the epoch journal
             // it held on top of itself). The replica is the truth.
-            // (Unreadable: dropped like a batch past a gap; the stream or the
-            // segment brings it again.)
+            // (Unreadable: the batch ends here, and what came before is all
+            // that is acknowledged; the stream or the segment brings the rest
+            // again.)
             let Ok(held_tip) = replica.streamed_tip(epoch) else {
-                self.stats.streamed_dropped += 1;
+                self.stats.streamed_dropped += 1 + txs.len() as u64;
                 self.bk.ahead_next = None;
-                continue;
+                break;
             };
             if held_tip.is_some_and(|tip| tx.first <= tip) {
                 self.stats.streamed_held_already += 1;

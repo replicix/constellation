@@ -73586,5 +73586,8 @@ reads a decision rests on"); among them:
 - a stranded truncate was queued without the content it cut;
 - a refused op's conflict copy was made without its content;
 - an op on a scratch directory ran in the shared namespace;
-- a restarted node forgot the open epoch it had promised to.
+- a restarted node forgot the open epoch it had promised to;
+- a hold's resend whose journal read failed counted as done, and its answers
+  waited for an acknowledgement nobody was asked for;
+- a promise, lease release or gate marker that did not decode read as unset.
 

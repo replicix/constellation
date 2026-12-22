@@ -287,7 +287,8 @@ impl Core {
     }
 
     /// The answer to a peer's op whose rid's outcome cannot be read: `Busy`,
-    /// the op not run. The requester sends it again.
+    /// the op not run. The requester sends it again: with no `req` (a parked
+    /// execution whose requester was answered `Held`) it does so on its own.
     fn answer_outcome_unreadable(
         &mut self,
         from: NodeId,
@@ -352,11 +353,27 @@ impl Core {
     }
 
     /// Whether `rid`'s outcome here is a journaled refusal.
+    #[cfg(test)]
     pub(crate) fn rid_refused_here(&self, rid: Rid, replica: &dyn Replica) -> bool {
-        matches!(
-            replica.completed_outcome(rid),
-            Ok(Some(constellation_meta::CompletedOutcome::Refused { .. }))
-        )
+        matches!(self.rid_outcome_kind(rid, replica), Ok((_, true)))
+    }
+
+    /// Whether `rid` has an outcome here, and whether it is a journaled
+    /// refusal ([`Self::rid_has_outcome`], in one read).
+    fn rid_outcome_kind(
+        &self,
+        rid: Rid,
+        replica: &dyn Replica,
+    ) -> Result<(bool, bool), constellation_meta::MetaError> {
+        let completed = replica.completed_outcome(rid)?;
+        let refused = matches!(
+            completed,
+            Some(constellation_meta::CompletedOutcome::Refused { .. })
+        );
+        Ok((
+            completed.is_some() || replica.recent_outcome(rid).is_some(),
+            refused,
+        ))
     }
 
     /// ADR-47 (the root's rule, rows 8-10): whether the root holds a rid
@@ -1102,15 +1119,14 @@ impl Core {
                     // the delegate may not have applied the root's refusal
                     // row yet, and would run the op.
                     let done = if redirects {
-                        self.rid_has_outcome(rid, replica)
+                        self.rid_outcome_kind(rid, replica)
                     } else {
-                        Ok(false)
+                        Ok((false, false))
                     };
-                    let Ok(done) = done else {
+                    let Ok((done, refused)) = done else {
                         return self.answer_outcome_unreadable(from, req, rid, out);
                     };
-                    answered_from_outcome = done
-                        && (non_stealable || from == d.node || self.rid_refused_here(rid, replica));
+                    answered_from_outcome = done && (non_stealable || from == d.node || refused);
                     if answered_from_outcome {
                         self.stats.redirect_answered_from_outcome += 1;
                     }
@@ -1647,10 +1663,8 @@ impl Core {
             if let Some(b) = blockers {
                 self.keep_parked_blockers(now, rid, b);
             }
-            if durable.is_some() {
-                self.keep_parked_completed(now, rid, replica, out);
-            }
-            if durable.is_some() && upload && req != OpId(0) {
+            let parked = durable.is_none() || self.keep_parked_completed(now, rid, replica, out);
+            if parked && durable.is_some() && upload && req != OpId(0) {
                 self.held_for_upload(rid, own_chunks, out);
             }
             return;

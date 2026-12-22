@@ -2,7 +2,8 @@
 //! decided then.
 
 use super::read_faults::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
-use super::Meta;
+use super::store_fault::FaultRow;
+use super::{kv_set_tx, Meta};
 use crate::mutate::MutateOp;
 use crate::session::{JournalPos, ReadKey};
 use crate::{execute_mutate, MetaError, MetaStore, Rid};
@@ -196,4 +197,176 @@ fn an_unreadable_scratch_mark_is_an_error() {
         let got = with_fault(read, || meta.in_scratch(ROOT_INO));
         assert!(matches!(got, Err(MetaError::Io(_))), "{read}: {got:?}");
     }
+}
+
+/// What a truncate cut is there to queue it with, although a later commit
+/// replaced it: a before-image's body stays in the store, which removes none,
+/// so one row cannot keep a whole deposition from being rolled back.
+#[test]
+fn a_truncates_replaced_base_can_still_be_read() {
+    let meta = Meta::open_in_memory().unwrap();
+    let f = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    let base = vec![7u8; 1 << 16];
+    meta.set_manifest(f, &base, 5).unwrap();
+    let rows = meta.take_journal(usize::MAX).unwrap();
+    let seqs: Vec<u64> = rows.iter().map(|(s, _)| *s).collect();
+    meta.ack_journal_rows_at(&seqs, 1).unwrap();
+    meta.set_holder_epoch(1);
+    execute_mutate(&meta, &truncate(f), Some(rid(1))).unwrap();
+    meta.set_manifest(f, &vec![8u8; 1 << 16], 5).unwrap();
+    meta.unlink(ROOT_INO, "f").unwrap();
+    meta.set_holder_epoch(0);
+    meta.strand_below_epoch(2).unwrap();
+    let queued = meta.pending_replays().unwrap();
+    assert_eq!(queued[0].truncate_base.as_deref(), Some(&base[..]));
+}
+
+/// A store on the protocol clock `clock` (ms).
+fn clocked(dir: &std::path::Path, clock: &std::sync::Arc<std::sync::atomic::AtomicI64>) -> Meta {
+    let meta = Meta::open(dir).unwrap();
+    let clock = clock.clone();
+    meta.locks().set_clock(std::sync::Arc::new(move || {
+        constellation_types::clock::Now::same(clock.load(std::sync::atomic::Ordering::Relaxed))
+    }));
+    meta
+}
+
+/// A row whose readers all hold does not stay unreadable unseen: it is
+/// counted from the first failure, and past the bound it is a store fault
+/// that the next open checks again.
+#[test]
+fn a_row_that_stays_unreadable_stops_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+    let pass = |ms| clock.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    let row = FaultRow::Outcome { rid: rid(1) };
+    let write = |meta: &Meta, value: Option<&[u8]>| {
+        let mut tx = meta.db.write_tx();
+        match value {
+            Some(v) => tx.insert(&meta.completed, rid(1).to_key(), v),
+            None => tx.remove(&meta.completed, rid(1).to_key()),
+        }
+        tx.commit().unwrap();
+        meta.sync().unwrap();
+    };
+    let meta = clocked(dir.path(), &clock);
+    let read = |meta: &Meta| meta.held_read(|| row.clone(), meta.completed_outcome(rid(1)));
+    // Failures far apart, the row readable in between: no fault.
+    for _ in 0..2 {
+        assert!(with_fault("completed_outcome", || read(&meta)).is_err());
+        pass(10_000);
+    }
+    assert!(!meta.store_fenced());
+    assert_eq!(meta.read_fault_stats().errors, 2);
+    // Undecodable, and it stays so.
+    write(&meta, Some(b"?"));
+    assert!(read(&meta).is_err());
+    assert!(read(&meta).is_err(), "inside the bound");
+    pass(10_000);
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&meta)));
+    assert!(stopped.is_err(), "held for ever");
+    assert!(meta.store_fenced());
+    drop(meta);
+    let refused = Meta::open(dir.path()).err().map(|e| e.to_string());
+    assert!(refused.is_some_and(|e| e.contains("the outcome of")));
+    // Repaired: the open reads it again and goes on.
+    let record = dir.path().join(super::store_fault::FAULT_FILE);
+    let kept = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    let meta = Meta::open(dir.path()).unwrap();
+    write(&meta, None);
+    drop(meta);
+    std::fs::write(&record, kept).unwrap();
+    Meta::open(dir.path()).unwrap();
+}
+
+/// Every row a fault can name is one the open can read again.
+#[test]
+fn the_open_can_repeat_every_named_read() {
+    let meta = Meta::open_in_memory().unwrap();
+    for row in [
+        FaultRow::Outcome { rid: rid(1) },
+        FaultRow::Journal,
+        FaultRow::StreamIndex { gen: 1 },
+        FaultRow::Generations,
+        FaultRow::MemberCopies,
+        FaultRow::ReplayQueue,
+        FaultRow::Speculation,
+        FaultRow::DropPlans,
+        FaultRow::InboxAck { epoch: 1, node: 2 },
+        FaultRow::PendingUploads,
+    ] {
+        assert!(meta.probe(&row).is_ok(), "{row}");
+        let json = serde_json::to_string(&row).unwrap();
+        assert_eq!(serde_json::from_str::<FaultRow>(&json).unwrap(), row);
+    }
+}
+
+/// A value that is there but does not decode is not an unset one.
+#[test]
+fn an_undecodable_value_is_not_an_unset_one() {
+    use replicix_chunkfmt::ChunkHash;
+    let meta = Meta::open_in_memory().unwrap();
+    let set = |key: &str, value: &str| {
+        let mut tx = meta.db.write_tx();
+        kv_set_tx(&mut tx, &meta.local, key, value);
+        tx.commit().unwrap();
+    };
+    set(&super::local::deleg_idx_key(7), "seven");
+    set(&super::local::deleg_log_idx_key(7), "seven");
+    set(&super::local::deleg_void_cut_key(7), "seven");
+    assert!(meta.delegate_idx(7).is_err());
+    assert!(meta.log_stream_idx(7).is_err());
+    assert!(meta.void_cut(7).is_err());
+    set("member_extent:1:3", "?");
+    let seq3 = format!("member_extent:1:{:020}", 3);
+    set(&seq3, "?");
+    assert!(meta.log_names_seq(1, 3).is_err());
+    let f = meta.create(ROOT_INO, "f", 0o644, 0, 0).unwrap().ino;
+    let hash = ChunkHash([9; 32]);
+    meta.enroll_remote_chunks(f, &[hash], 2).unwrap();
+    assert!(meta.remote_chunk(&hash, f).unwrap().is_some());
+    meta.damage_remote_mark_for_tests(&hash, f);
+    assert!(meta.remote_chunk(&hash, f).is_err());
+    let mut tx = meta.db.write_tx();
+    tx.insert(&meta.completed, rid(4).to_key(), b"?");
+    tx.commit().unwrap();
+    assert!(meta.outcome_from_log(rid(4)).is_err());
+    // A decoder's: unset, empty, a value, and one it cannot read.
+    let number = |v: &str| v.parse::<u64>().ok();
+    assert_eq!(meta.must_kv_decode("k", number), None);
+    set("k", "");
+    assert_eq!(meta.must_kv_decode("k", number), None);
+    set("k", "5");
+    assert_eq!(meta.must_kv_decode("k", number), Some(5));
+    set("k", "five");
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        meta.must_kv_decode("k", number)
+    }));
+    assert!(stopped.is_err());
+}
+
+/// A rebuild that replaced the namespace seeds the session from it, whatever
+/// one read says: failed there, it would be tried again as if nothing had been
+/// replaced, over a session that knows the old generations.
+#[test]
+fn a_rebuild_seeds_its_session_past_a_failed_read() {
+    let meta = Meta::open_in_memory().unwrap();
+    let side = Meta::open_in_memory().unwrap();
+    let dir = side.mkdir(ROOT_INO, "a", 0o755, 0, 0).unwrap().ino;
+    let grant = [crate::LogRecord::DelegateNode {
+        node: 3,
+        gen: 7,
+        dirs: vec![crate::SubtreeGrant {
+            dir,
+            kind: crate::SubtreeKind::Placed,
+        }],
+    }];
+    side.apply_segment(1, 1, &grant, &Default::default())
+        .unwrap();
+    with_fault("generation seed", || {
+        meta.replace_ns_from_rebuilt(&side, &Default::default())
+    })
+    .unwrap();
+    assert!(meta.delegation_table().has_gen(7));
 }

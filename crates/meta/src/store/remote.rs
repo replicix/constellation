@@ -456,7 +456,18 @@ impl Meta {
         if r.get(&self.pending_upload, cr_key(hash, ino))?.is_none() {
             return Ok(None);
         }
-        Ok(decode_mark(&key, &value))
+        // (Read as no mark, the chunk would be taken for lost.)
+        decode_mark(&key, &value)
+            .map(Some)
+            .ok_or_else(|| MetaError::Invalid(format!("the remote mark of chunk {hash}")))
+    }
+
+    /// Tests only: the mark of `(hash, ino)` no longer decodes.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn damage_remote_mark_for_tests(&self, hash: &ChunkHash, ino: Ino) {
+        let mut tx = self.db.write_tx();
+        tx.insert(&self.local, remote_key(hash, ino), b"?");
+        tx.commit().unwrap();
     }
 
     /// Whether some pending row of `hash` waits for another node's upload:

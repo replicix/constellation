@@ -11,7 +11,7 @@ use crate::congestion::is_congestion;
 use crate::{backend, fault, writeback};
 use anyhow::{bail, Result};
 use constellation_fs_core::cache::DiskCache;
-use constellation_meta::Meta;
+use constellation_meta::{FaultRow, Meta};
 use constellation_store_s3::{ChunkStore, PointerSeen};
 use replicix_chunkfmt::CompressionSetting;
 
@@ -263,7 +263,7 @@ pub(crate) fn forwarded_pending_chunks(
     cache: &DiskCache,
     op: &constellation_meta::MutateOp,
 ) -> Vec<replicix_chunkfmt::ChunkHash> {
-    meta.must_read_row("a forward's pending chunks", || {
+    meta.must_read_as(&FaultRow::PendingUploads, || {
         try_forwarded_pending_chunks(meta, cache, op)
     })
 }
@@ -1184,11 +1184,15 @@ async fn upload_dirty_chunks_pass(
                 // reports it once it is up. Until then it is awaited, not
                 // lost; S3 is checked here only now and then, in case the
                 // report never comes.
-                // (Nor does a failed read say it is lost: the drain ends, the
-                // next one looks again.)
+                // (Nor does a failed read say it is lost: it is awaited, and
+                // the others go up.)
                 let mut remote = false;
                 for ino in &inos {
-                    remote |= meta.remote_chunk(&hash, *ino)?.is_some();
+                    let mark = meta.held_read(
+                        || FaultRow::PendingUploads,
+                        meta.remote_chunk(&hash, *ino),
+                    );
+                    remote |= !matches!(mark, Ok(None));
                 }
                 if remote {
                     let reported = upload.take_reported(&hash);
@@ -2646,7 +2650,7 @@ pub(crate) mod pending_upload_tests {
     }
 
     /// Whether a chunk missing here is on its way from a forwarder cannot be
-    /// read: the drain fails, and does not record the chunk as lost.
+    /// read: it is awaited, not recorded as lost, and the others go up.
     #[test]
     fn a_chunk_is_not_lost_because_its_remote_row_cannot_be_read() {
         let f = fixture();
@@ -2654,6 +2658,7 @@ pub(crate) mod pending_upload_tests {
         let file = f.meta.create(root, "fwd", 0o644, 0, 0).unwrap();
         let hash = ChunkHash::of(b"uploading on the forwarder");
         f.meta.enroll_remote_chunks(file.ino, &[hash], 2).unwrap();
+        let ours = queue(&f, "ours", b"in this node's cache");
         constellation_meta::fail_reads_on_this_thread_for_tests("remote_chunk", 0, 1);
         let drained = rt().block_on(upload_dirty_chunks_report(
             &f.cache,
@@ -2668,8 +2673,14 @@ pub(crate) mod pending_upload_tests {
             constellation_meta::armed_read_faults_for_tests("remote_chunk"),
             0
         );
-        assert!(drained.is_err());
+        assert_eq!(drained.unwrap().awaiting, 1);
         assert!(f.meta.unrecoverable_chunks().unwrap().is_empty());
+        let left = f.meta.pending_uploads().unwrap();
+        assert!(left.iter().any(|(h, _)| *h == hash));
+        assert!(
+            left.iter().all(|(h, _)| *h != ours),
+            "one row stops the pass"
+        );
     }
 
     /// The sequencer's side of a non-owner's `back` close: a chunk the

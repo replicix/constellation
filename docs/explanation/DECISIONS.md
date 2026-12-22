@@ -7245,7 +7245,11 @@ an unreadable replay queue holds the op and the lock's release, an unreadable
 drop plan is not a cancelled one. Only the core's steps that cannot refuse (the
 cursor and the fencing floor of a start, what the node promised, lost or owes,
 a stream's own rows) read again, as above, and a lasting failure is a store
-fault. A spilled payload whose body is
+fault. So that nothing holds unseen, a failed read whose caller holds or
+refuses is counted and logged with the others, and a row that stays unreadable
+past the bound of a waiting read, by the next open's own check, is a store
+fault too (`Meta::held_read`). A row that is legitimately absent is no failure;
+a value that is there and does not decode is one. A spilled payload whose body is
 missing is an error, not an empty one. Tests:
 `fail_reads_on_this_thread_for_tests` fails one named read.
 

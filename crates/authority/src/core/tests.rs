@@ -68105,7 +68105,7 @@ mod c1_member_copy {
                 &Default::default(),
             )
             .unwrap();
-        assert!(h.meta.log_names_seq(epoch, first));
+        assert!(h.meta.log_names_seq(epoch, first).unwrap());
     }
 
     /// Opus/coordinator W6: a claimed seq is backed by the log when a
@@ -79427,6 +79427,127 @@ mod hold_ack {
         });
         assert_eq!(acks(&out), vec![(1, 1, last)], "{out:?}");
         assert_eq!(sub.core.stats.streamed_installed, installed);
+    }
+
+    /// What a member holds of a batch cannot be read at one of its rows: the
+    /// batch ends there and the ack names the rows before it, no later one. The
+    /// owner dies on that ack: every row it answered on is in the member's
+    /// store.
+    #[test]
+    fn a_member_acks_nothing_past_a_row_it_could_not_check() {
+        for at in 0..2u32 {
+            let (mut owner, mut sub, req) = stream_pair();
+            submit_create(&mut owner, 1, "a");
+            let (p1, through) = holder_ship(&mut owner, 1, 100);
+            sub.step(Event::Peer {
+                from: 1,
+                msg: segment_frame(req, 1, 1, p1),
+            });
+            submit_create(&mut owner, 2, "b");
+            submit_create(&mut owner, 3, "c");
+            let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
+            assert_eq!(txs.len(), 2);
+            let batch = || PeerMsg::StreamAhead {
+                epoch: 1,
+                base: 1,
+                txs: txs.clone(),
+                committed: true,
+            };
+            sub.core.ship.max_epoch = 1;
+            sub.core.epoch.open = true;
+            sub.core.bk.ahead_next = Some((1, txs[0].first));
+            let acked = |out: &[Action]| -> Option<u64> {
+                sends(out).into_iter().find_map(|(_, m)| match m {
+                    PeerMsg::StreamAheadAck { through, .. } => Some(*through),
+                    _ => None,
+                })
+            };
+            constellation_meta::fail_reads_on_this_thread_for_tests("streamed_tip", at, 1);
+            let out = sub.step(Event::Peer {
+                from: 1,
+                msg: batch(),
+            });
+            assert_eq!(
+                constellation_meta::armed_read_faults_for_tests("streamed_tip"),
+                0
+            );
+            let before = (at == 1).then(|| txs[0].last);
+            assert_eq!(acked(&out), before, "{at}: {out:?}");
+            // The owner is gone: what it answered on is here.
+            let held = Replica::streamed_tip(&sub.meta, 1).unwrap();
+            assert_eq!(held, before, "{at}");
+            assert!(sub.core.bk.ahead_waiting.is_empty(), "{at}: parked past it");
+            for (name, tx) in ["b", "c"].iter().zip(&txs) {
+                let here = MetaStore::lookup(&sub.meta, ROOT_INO, name).unwrap();
+                assert_eq!(here.is_some(), Some(tx.last) <= before, "{at} {name}");
+            }
+            // It lives after all, and sends the batch again.
+            let out = sub.step(Event::Peer {
+                from: 1,
+                msg: batch(),
+            });
+            assert_eq!(acked(&out), Some(txs[1].last), "{at}: {out:?}");
+        }
+    }
+
+    /// The journal cannot be read for a resend: the batch the member never
+    /// acknowledged stays owed and the timer stays armed. Fails before: an
+    /// empty read counted as nothing left to resend, and the hold's answers
+    /// waited for an ack nobody was asked for.
+    #[test]
+    fn a_resend_that_cannot_be_read_is_tried_again() {
+        let mut h = owner(2);
+        let tip = tip(&h);
+        let mut out = Vec::new();
+        h.core.stream_ahead(h.clk(), 0, tip, &h.meta, &mut out);
+        assert!(h.core.ack.hold_sent.contains_key(&2));
+        h.core.pr.epoch_members = vec![1, 2];
+        h.advance(h.core.cfg.hold_resend_ms + 1);
+        let owed = h.core.ack.hold_sent.get(&2).cloned();
+        constellation_meta::fail_reads_on_this_thread_for_tests("journal_txs_from", 0, 1);
+        let mut out = Vec::new();
+        h.core.on_hold_resend_timer(h.clk(), &h.meta, &mut out);
+        assert_eq!(
+            constellation_meta::armed_read_faults_for_tests("journal_txs_from"),
+            0
+        );
+        assert!(stream_batches(&out).is_empty(), "{out:?}");
+        assert_eq!(h.core.ack.hold_sent.get(&2).cloned(), owed);
+        assert!(h.core.ack.hold_resend_timer.is_some(), "nobody asks again");
+        h.advance(h.core.cfg.hold_resend_ms + 1);
+        let mut out = Vec::new();
+        h.core.on_hold_resend_timer(h.clk(), &h.meta, &mut out);
+        assert!(!stream_batches(&out).is_empty(), "{out:?}");
+    }
+
+    /// The journal cannot be read for a pass of the stream ahead, for the
+    /// common window or a subscriber's own: nothing is sent and no cursor
+    /// moves; the next pass sends every row.
+    #[test]
+    fn a_stream_ahead_that_cannot_be_read_moves_no_cursor() {
+        for skip in 0..2 {
+            let mut h = owner(4);
+            let tip = tip(&h);
+            h.core.ack.streamed_through = 0;
+            h.core.ack.ahead_of.insert(2, 1);
+            let before = h.core.ack.ahead_of.clone();
+            constellation_meta::fail_reads_on_this_thread_for_tests("journal_txs_from", skip, 1);
+            let mut out = Vec::new();
+            h.core.stream_ahead(h.clk(), 0, tip, &h.meta, &mut out);
+            assert_eq!(
+                constellation_meta::armed_read_faults_for_tests("journal_txs_from"),
+                0,
+                "{skip}"
+            );
+            assert!(stream_batches(&out).is_empty(), "{skip}: {out:?}");
+            assert_eq!(h.core.ack.streamed_through, 0, "{skip}");
+            assert_eq!(h.core.ack.ahead_of, before, "{skip}");
+            let mut out = Vec::new();
+            h.core.stream_ahead(h.clk(), 0, tip, &h.meta, &mut out);
+            let mut reached: Vec<_> = stream_batches(&out).iter().map(|b| (b.0, b.2)).collect();
+            reached.sort_unstable();
+            assert_eq!(reached, vec![(2, tip), (3, tip)], "{skip}");
+        }
     }
 
     /// ADR-51 (ehr2 review SHOULD 1): rows a member streamed as uncommitted

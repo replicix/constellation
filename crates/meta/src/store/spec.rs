@@ -119,6 +119,7 @@ use crate::rid::Rid;
 use crate::session::{JournalPos, Position, Streams};
 use crate::store::local::{self, GroupOn, LogPrefixView, RowCommit};
 use crate::store::read_faults;
+use crate::store::store_fault::FaultRow;
 use crate::store::{
     adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, kv_set_tx, misc, ns,
     Meta, UsageTracker, KV_APPLIED_SEQ, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ,
@@ -1559,6 +1560,11 @@ fn live_local(r: &impl Readable, meta: &Meta) -> Result<Vec<(u64, LiveEntry)>, M
     }
     live_scan::note_decoded(out.len());
     Ok(out)
+}
+
+/// The next open's look at the live table and its counter.
+pub(crate) fn probe_live(r: &impl Readable, meta: &Meta) -> Result<(), MetaError> {
+    live_non_local_uncounted_call(r, meta).map(drop)
 }
 
 /// The outstanding shadows, hints and streamed transactions (`spec_live`,
@@ -8858,8 +8864,9 @@ impl Meta {
     /// unreadable counter counts as one.
     pub fn has_pending_replays(&self) -> bool {
         let r = self.db.read_tx();
-        read_faults::check("replay queue count")
-            .and_then(|()| counter_get(&r, &self.local, KV_PENDING_REPLAY_COUNT))
+        let count = read_faults::check("replay queue count")
+            .and_then(|()| counter_get(&r, &self.local, KV_PENDING_REPLAY_COUNT));
+        self.held_read(|| FaultRow::ReplayQueue, count)
             .map_or(true, |n| n > 0)
     }
 
@@ -8886,8 +8893,9 @@ impl Meta {
     /// An unreadable counter counts as outstanding: nothing is published.
     pub fn has_outstanding_speculation(&self) -> bool {
         let r = self.db.read_tx();
-        read_faults::check("speculation count")
-            .and_then(|()| counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT))
+        let count = read_faults::check("speculation count")
+            .and_then(|()| counter_get(&r, &self.local, KV_SPEC_LIVE_COUNT));
+        self.held_read(|| FaultRow::Speculation, count)
             .map_or(true, |n| n > 0)
     }
 
@@ -8988,7 +8996,7 @@ impl Meta {
     /// through the core, which parks it behind the entries ahead of it. What
     /// cannot be read overlaps: the core decides.
     pub fn queue_overlaps_op(&self, op: &MutateOp) -> bool {
-        let Ok(snap) = self.queue_snapshot() else {
+        let Ok(snap) = self.held_read(|| FaultRow::ReplayQueue, self.queue_snapshot()) else {
             return true;
         };
         if snap.is_empty() {

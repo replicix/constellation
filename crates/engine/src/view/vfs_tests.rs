@@ -2856,3 +2856,27 @@ fn plus_entries_follow_every_kind_of_change() {
     c.rename(d, "other", d, "renamed").unwrap();
     step("a rename over a name");
 }
+
+/// Whether a file is unlinked cannot be read: it is not taken as gone, and a
+/// handover waits, for the next process would serve it without the writes
+/// that this one has not published.
+#[test]
+fn a_file_is_not_gone_because_its_record_cannot_be_read() {
+    let c = client();
+    let (e, o) = c.create(ROOT_INO, "f").unwrap();
+    let ino = e.attr.ino;
+    c.write(ino, o.fh, 0, b"x").unwrap();
+    assert!(c.view.handover_blockers().is_empty());
+    assert!(!c.view.unlinked(ino));
+    for ask in [
+        &(|| !c.view.handover_blockers().is_empty()) as &dyn Fn() -> bool,
+        &|| !c.view.unlinked(ino + 1),
+    ] {
+        constellation_meta::fail_reads_on_this_thread_for_tests("scratch_getattr", 0, 1);
+        assert!(ask());
+        let left = constellation_meta::armed_read_faults_for_tests("scratch_getattr");
+        assert_eq!(left, 0);
+    }
+    assert!(c.view.unlinked(ino + 1), "never was there");
+    c.close(ino, o.fh).unwrap();
+}

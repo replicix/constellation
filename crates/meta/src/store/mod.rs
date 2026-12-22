@@ -116,6 +116,7 @@ mod clear_dirty_tests;
 #[cfg(test)]
 mod close_tests;
 pub mod held;
+mod held_reads;
 pub mod inbox;
 pub(crate) mod journal;
 #[cfg(test)]
@@ -951,6 +952,8 @@ pub struct Meta {
     /// The ownership reads that failed, and the fence of a store fault
     /// ([`store_fault`]).
     pub(crate) fault: store_fault::FaultState,
+    /// The rows whose readers hold because they cannot be read.
+    pub(crate) unreadable: held_reads::Unreadable,
     /// Plan 30 §M4: what the last ship plan held back behind an
     /// unrecoverable pending chunk (`store::held`), for `status`.
     pub(crate) held: std::sync::Mutex<held::HeldSummary>,
@@ -1844,6 +1847,7 @@ impl Meta {
             deleg_exec_in_cut: AtomicU64::new(0),
             deleg_gate: std::sync::RwLock::new(()),
             fault: Default::default(),
+            unreadable: Default::default(),
             held: std::sync::Mutex::new(held::HeldSummary::default()),
             held_any: AtomicBool::new(false),
             publish_unplaced: AtomicU64::new(0),
@@ -1961,81 +1965,112 @@ impl Meta {
         };
         meta.deleg_any
             .store(!table.is_empty(), std::sync::atomic::Ordering::Release);
+        // (Every read before the first seed: an open that fails leaves no
+        // session begun at a part of them.)
+        let applied = (meta.applied_seq()?, meta.applied_pos()?);
         // Plan 30 §M11: the session state's generations survive a
         // restart (see `SessionState::seed_generations`).
-        meta.seed_session_generations(&table, speculative)?;
+        let seeds = meta.read_generation_seeds(&table, speculative)?;
+        meta.seed_session_generations(seeds);
         // The applied journal position is volatile too; what this
         // replica holds of the log is not. Without this a watermark
         // naming the holder's journal (a lock grant's floor) stays
         // unreached until the next segment arrives — for good on an idle
         // cluster (EC2 campaign 7 B-2).
-        meta.session
-            .seed_applied(meta.applied_seq()?, meta.applied_pos()?);
+        meta.session.seed_applied(applied.0, applied.1);
         meta.closed.store(false, Ordering::Release);
         Ok(meta)
     }
 
-    /// Seed the session's generations from the store (see
-    /// [`SessionState::seed_generations`]) and remember `table`
-    /// ([`SessionState::seed_ended_before_open`]): at the open, the table
-    /// the store holds; after an in-process rebuild replaced the namespace
-    /// ([`Meta::replace_ns_from_rebuilt`]), the side replica's, read before
-    /// the commit. Not the table this store holds then: the reset re-applies
-    /// kept committed entries onto the rebuilt namespace, and a
-    /// streamed-ahead `DelegateNodeEnded` among them writes the table row without
-    /// the void (only the durable log voids), so reading it back would void
-    /// that end here and call it ended before the open.
-    pub(crate) fn seed_session_generations(
+    /// What [`Self::seed_session_generations`] seeds the session with, for
+    /// `table`: at the open, the table the store holds; after an in-process
+    /// rebuild replaced the namespace ([`Meta::replace_ns_from_rebuilt`]), the
+    /// side replica's, read before the commit. Not the table this store holds
+    /// then: the reset re-applies kept committed entries onto the rebuilt
+    /// namespace, and a streamed-ahead `DelegateNodeEnded` among them writes
+    /// the table row without the void (only the durable log voids), so reading
+    /// it back would void that end here and call it ended before the open.
+    ///
+    /// # Errors
+    /// A row that cannot be read. A cut read as none would have a dependency
+    /// lost with its generation wait, or pass, instead of being refused.
+    pub(crate) fn read_generation_seeds(
         &self,
         table: &crate::delegation::DelegationTable,
         speculative: std::collections::BTreeSet<u64>,
-    ) -> Result<(), MetaError> {
+    ) -> Result<GenerationSeeds, MetaError> {
         let mut live: std::collections::BTreeSet<u64> = table.gens().collect();
         // ADR-43 (the restart path): an end only outstanding speculation
         // carries is not an end yet (see `speculatively_ended_generations`).
         // `speculative` is read with `table` in one snapshot at the open;
         // after a rebuild, from this store once the commit landed.
         live.extend(speculative);
-        self.session.seed_ended_before_open(table.max_gen(), &live);
         let mut gens = self.persisted_generations()?;
         gens.extend(live.iter().copied());
-        // Read before the session is seeded: a cut read as none would have a
-        // dependency lost with its generation wait, or pass, instead of being
-        // refused.
-        let mut seeds = std::collections::BTreeMap::new();
-        for &gen in &gens {
-            read_faults::check("generation seed")?;
-            seeds.insert(gen, (self.log_stream_idx(gen)?, self.void_cut(gen)?));
-        }
-        self.session.seed_generations(
-            table.max_gen(),
-            &gens,
-            &live,
-            &|gen| seeds.get(&gen).map_or(0, |(idx, _)| *idx),
-            &|gen| seeds.get(&gen).and_then(|(_, cut)| *cut),
-        );
         // ADR-69: what the log carries of each generation, for what a
         // requester's `deps` may leave out. The persisted index also counts
         // the rows this node's journal holds unshipped (a root's appended
         // rows, a takeover's tail, adopted rows): the seed stays below the
         // lowest of them. (An unreadable journal seeds nothing: the
         // requester then holds an op longer, never sends it short.)
-        if let Ok(heads) = local::read_journal_tx_heads(&self.db.read_tx(), self) {
-            let mut lowest: std::collections::BTreeMap<u64, u64> =
-                std::collections::BTreeMap::new();
-            for (_, head) in heads.iter().filter(|(_, h)| h.gen != 0) {
-                let e = lowest.entry(head.gen).or_insert(u64::MAX);
-                *e = (*e).min(head.idx);
-            }
-            for &gen in &gens {
-                let mut idx = self.log_stream_idx(gen).unwrap_or(0);
-                if let Some(low) = lowest.get(&gen) {
-                    idx = idx.min(low.saturating_sub(1));
+        let lowest = local::read_journal_tx_heads(&self.db.read_tx(), self)
+            .ok()
+            .map(|heads| {
+                let mut lowest = std::collections::BTreeMap::new();
+                for (_, head) in heads.iter().filter(|(_, h)| h.gen != 0) {
+                    let e = lowest.entry(head.gen).or_insert(u64::MAX);
+                    *e = head.idx.min(*e);
                 }
-                self.session.seed_shipped(gen, idx);
+                lowest
+            });
+        let mut of = std::collections::BTreeMap::new();
+        for &gen in &gens {
+            read_faults::check("generation seed")?;
+            let idx = self.log_stream_idx(gen)?;
+            let shipped = lowest.as_ref().map(|lowest| match lowest.get(&gen) {
+                Some(low) => idx.min(low.saturating_sub(1)),
+                None => idx,
+            });
+            of.insert(
+                gen,
+                GenerationSeed {
+                    idx,
+                    cut: self.void_cut(gen)?,
+                    shipped,
+                },
+            );
+        }
+        Ok(GenerationSeeds {
+            max_gen: table.max_gen(),
+            live,
+            gens,
+            of,
+        })
+    }
+
+    /// Seed the session's generations (see
+    /// [`SessionState::seed_generations`]) and remember the table
+    /// ([`SessionState::seed_ended_before_open`]).
+    pub(crate) fn seed_session_generations(&self, seeds: GenerationSeeds) {
+        let GenerationSeeds {
+            max_gen,
+            live,
+            gens,
+            of,
+        } = seeds;
+        self.session.seed_ended_before_open(max_gen, &live);
+        self.session.seed_generations(
+            max_gen,
+            &gens,
+            &live,
+            &|gen| of.get(&gen).map_or(0, |s| s.idx),
+            &|gen| of.get(&gen).and_then(|s| s.cut),
+        );
+        for (gen, seed) in &of {
+            if let Some(idx) = seed.shipped {
+                self.session.seed_shipped(*gen, idx);
             }
         }
-        Ok(())
     }
 
     /// Refuse a store of another on-disk format ([`META_FORMAT`]) before
@@ -3092,6 +3127,37 @@ pub(crate) fn kv_set_tx(
     value: &str,
 ) {
     tx.insert(ks, key.as_bytes().to_vec(), value.as_bytes().to_vec());
+}
+
+/// The generations a session begins with ([`Meta::read_generation_seeds`]).
+pub(crate) struct GenerationSeeds {
+    max_gen: u64,
+    live: std::collections::BTreeSet<u64>,
+    gens: std::collections::BTreeSet<u64>,
+    of: std::collections::BTreeMap<u64, GenerationSeed>,
+}
+
+struct GenerationSeed {
+    idx: u64,
+    cut: Option<u64>,
+    shipped: Option<u64>,
+}
+
+/// The number under `key`, `None` when there is none.
+///
+/// # Errors
+/// A value that is not a number: it says something, and not "none".
+pub(crate) fn kv_number_tx(
+    r: &impl Readable,
+    ks: &SingleWriterTxKeyspace,
+    key: &str,
+) -> Result<Option<u64>, MetaError> {
+    kv_get_tx(r, ks, key)?
+        .map(|v| {
+            v.parse()
+                .map_err(|_| MetaError::Invalid(format!("{key} is not a number: {v:?}")))
+        })
+        .transpose()
 }
 
 pub(crate) fn applied_pos_at(

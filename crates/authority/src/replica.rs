@@ -18,9 +18,10 @@ use constellation_fs_core::Ino;
 use constellation_meta::delegation::{DelegationTable, Ownership};
 use constellation_meta::locks::LockTag;
 use constellation_meta::{
-    execute_tagged, BackupRole, BackupTx, CompletedOutcome, DelegateTx, FloorPins, FwdKind,
-    HintInstall, InboxAck, JournalBatch, JournalPos, KeySet, LogRecord, Meta, MetaError, MetaStore,
-    MutateOp, Position, ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp, TouchSet,
+    execute_tagged, BackupRole, BackupTx, CompletedOutcome, DelegateTx, FaultRow, FloorPins,
+    FwdKind, HintInstall, InboxAck, JournalBatch, JournalPos, KeySet, LogRecord, Meta, MetaError,
+    MetaStore, MutateOp, Position, ReadDelegations, Rid, ShadowInstall, Stranded, StrandedOp,
+    TouchSet,
 };
 use constellation_types::Code;
 
@@ -135,6 +136,8 @@ pub trait Replica {
     /// Whether `rid`'s outcome row came from an applied segment, not this
     /// node's journal (`Meta::outcome_from_log`).
     fn outcome_from_log(&self, rid: Rid) -> bool;
+    /// [`Self::outcome_from_log`] for a caller that can answer in doubt.
+    fn try_outcome_from_log(&self, rid: Rid) -> Result<bool, MetaError>;
     /// Plan 43 C2 (D6): the unshipped journal transaction behind `rid`'s
     /// outcome row (`Meta::outcome_row`).
     fn outcome_row(&self, rid: Rid) -> Option<constellation_meta::OutcomeRow>;
@@ -399,6 +402,8 @@ pub trait Replica {
     /// Drops decided and not applied: `(inode, journal seq of the record,
     /// epoch it was journaled under)`.
     fn drop_plans(&self) -> Result<Vec<(Ino, u64, u64, bool)>, MetaError>;
+    /// [`Self::drop_plans`] for the start, which has nobody to refuse.
+    fn drop_plans_known(&self) -> Vec<(Ino, u64, u64, bool)>;
     /// Whether the decided drop of `ino` has its record shipped from this
     /// node (persisted by the acknowledgement of its row).
     fn drop_plan_shipped(&self, ino: Ino) -> Result<bool, MetaError>;
@@ -440,7 +445,7 @@ pub trait Replica {
     fn row_retired(&self, epoch: Epoch, jseq: u64) -> Result<bool, MetaError>;
     /// W6: `seq` of `epoch`'s journal lies in the extent of a transaction an
     /// applied segment of the log re-shipped (`TailOf { jseq..=last }`).
-    fn log_names_seq(&self, epoch: Epoch, seq: u64) -> bool;
+    fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError>;
     /// The journal seq of epoch `epoch`'s tenure this replica has applied
     /// the log through (0: none, or the log's last applied segment is of
     /// another epoch).
@@ -1207,6 +1212,13 @@ pub trait Replica {
     fn persist_takeover_gate_pending(&self, fact: Option<GateFact>) -> Result<(), MetaError>;
 }
 
+/// `epoch:unix ms`, as [`Replica::persist_epoch_owes_move`] and
+/// [`Replica::persist_lease_released`] write it.
+fn epoch_and_ms(v: &str) -> Option<(Epoch, i64)> {
+    let (epoch, ms) = v.split_once(':')?;
+    Some((epoch.parse().ok()?, ms.parse().ok()?))
+}
+
 impl Replica for Meta {
     fn execute(
         &self,
@@ -1248,11 +1260,17 @@ impl Replica for Meta {
     }
 
     fn completed_outcome(&self, rid: Rid) -> Result<Option<CompletedOutcome>, MetaError> {
-        Meta::completed_outcome(self, rid)
+        self.held_read(
+            || FaultRow::Outcome { rid },
+            Meta::completed_outcome(self, rid),
+        )
     }
 
     fn completed_entry(&self, rid: Rid) -> Result<Option<(CompletedOutcome, u64)>, MetaError> {
-        Meta::completed_entry(self, rid)
+        self.held_read(
+            || FaultRow::Outcome { rid },
+            Meta::completed_entry(self, rid),
+        )
     }
 
     fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError> {
@@ -1268,18 +1286,25 @@ impl Replica for Meta {
     }
 
     fn outcome_from_log(&self, rid: Rid) -> bool {
-        Meta::outcome_from_log(self, rid).unwrap_or(false)
+        self.try_outcome_from_log(rid).unwrap_or(false)
+    }
+
+    fn try_outcome_from_log(&self, rid: Rid) -> Result<bool, MetaError> {
+        self.held_read(
+            || FaultRow::Outcome { rid },
+            Meta::outcome_from_log(self, rid),
+        )
     }
 
     fn outcome_row(&self, rid: Rid) -> Option<constellation_meta::OutcomeRow> {
-        self.must_read_row("a rid's outcome row", || Meta::outcome_row(self, rid))
+        self.must_read_as(&FaultRow::Outcome { rid }, || Meta::outcome_row(self, rid))
     }
 
     fn try_outcome_row(
         &self,
         rid: Rid,
     ) -> Result<Option<constellation_meta::OutcomeRow>, MetaError> {
-        Meta::outcome_row(self, rid)
+        self.held_read(|| FaultRow::Outcome { rid }, Meta::outcome_row(self, rid))
     }
 
     fn entry_as_record(&self, parent: Ino, name: &str) -> Option<LogRecord> {
@@ -1337,7 +1362,12 @@ impl Replica for Meta {
     }
 
     fn inbox_ack_covers(&self, ack: InboxAck) -> Result<bool, MetaError> {
-        Ok(Meta::inbox_ack(self, ack.epoch, ack.node)?.is_some_and(|w| w.covers(ack.n, ack.i)))
+        let row = || FaultRow::InboxAck {
+            epoch: ack.epoch,
+            node: ack.node,
+        };
+        let drained = self.held_read(row, Meta::inbox_ack(self, ack.epoch, ack.node))?;
+        Ok(drained.is_some_and(|w| w.covers(ack.n, ack.i)))
     }
 
     fn journal_inbox_ack(&self, ack: InboxAck) -> Result<(), MetaError> {
@@ -1501,7 +1531,7 @@ impl Replica for Meta {
     fn queue_snapshot(
         &self,
     ) -> Result<std::sync::Arc<constellation_meta::QueueSnapshot>, MetaError> {
-        Meta::queue_snapshot(self)
+        self.held_read(|| FaultRow::ReplayQueue, Meta::queue_snapshot(self))
     }
 
     fn strand_stale_shadows(&self, before_ms: i64) -> Result<Stranded, MetaError> {
@@ -1540,7 +1570,7 @@ impl Replica for Meta {
     }
 
     fn drop_plan_of(&self, ino: Ino) -> Result<Option<Option<(u64, u64)>>, MetaError> {
-        Meta::drop_plan_of(self, ino)
+        self.held_read(|| FaultRow::DropPlans, Meta::drop_plan_of(self, ino))
     }
 
     fn stream_drop_pending(&self, gen: u64) -> bool {
@@ -1573,8 +1603,12 @@ impl Replica for Meta {
         Meta::drop_plans(self)
     }
 
+    fn drop_plans_known(&self) -> Vec<(Ino, u64, u64, bool)> {
+        self.must_read_as(&FaultRow::DropPlans, || Meta::drop_plans(self))
+    }
+
     fn drop_plan_shipped(&self, ino: Ino) -> Result<bool, MetaError> {
-        Meta::drop_plan_shipped(self, ino)
+        self.held_read(|| FaultRow::DropPlans, Meta::drop_plan_shipped(self, ino))
     }
 
     fn drop_plan_names_rid(&self, rid: Rid) -> bool {
@@ -1582,7 +1616,7 @@ impl Replica for Meta {
     }
 
     fn pending_replays(&self) -> Result<Vec<StrandedOp>, MetaError> {
-        Meta::pending_replays(self)
+        self.held_read(|| FaultRow::ReplayQueue, Meta::pending_replays(self))
     }
 
     fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError> {
@@ -1609,11 +1643,11 @@ impl Replica for Meta {
     }
 
     fn applied_seq_known(&self) -> Seq {
-        self.must_applied().0
+        self.must_applied_seq()
     }
 
     fn applied_epoch(&self) -> Epoch {
-        self.must_applied().1.map_or(0, |pos| pos.epoch)
+        self.must_applied_pos().map_or(0, |pos| pos.epoch)
     }
 
     fn row_in_log(&self, epoch: Epoch, jseq: u64) -> bool {
@@ -1624,12 +1658,13 @@ impl Replica for Meta {
         Meta::row_retired(self, epoch, jseq)
     }
 
-    fn log_names_seq(&self, epoch: Epoch, seq: u64) -> bool {
+    fn log_names_seq(&self, epoch: Epoch, seq: u64) -> Result<bool, MetaError> {
         Meta::log_names_seq(self, epoch, seq)
     }
 
     fn applied_jseq_of(&self, epoch: Epoch) -> Result<u64, MetaError> {
-        Ok(Meta::applied_pos(self)?
+        Ok(self
+            .held_read(|| FaultRow::Applied, Meta::applied_pos(self))?
             .filter(|pos| pos.epoch == epoch)
             .map_or(0, |pos| pos.jseq))
     }
@@ -1703,7 +1738,12 @@ impl Replica for Meta {
     ) -> Result<Applied, MetaError> {
         let pending: TouchSet = Meta::pending_touches(self)?;
         let applied =
-            Meta::apply_segment_rows(self, seq, epoch, through, rows, origins, records, &pending)?;
+            Meta::apply_segment_rows(self, seq, epoch, through, rows, origins, records, &pending)
+                .inspect_err(|_| {
+                // The tail asks for the segment again: for ever, if it is
+                // the applied position that does not read.
+                let _ = self.held_read(|| FaultRow::Applied, Meta::applied_pos(self));
+            })?;
         self.note_foreign_applied(records);
         // Plan 30 §M11: the per-generation applied index, and the void
         // rule for a recalled generation (its cut is what this replica
@@ -1904,7 +1944,7 @@ impl Replica for Meta {
     fn delegate_txs_from(&self, gen: u64, from_idx: u64, max_rows: usize) -> Vec<DelegateTx> {
         // (No row at or past `from_idx` says they left the journal, so they
         // shipped: not what a failed read may say.)
-        self.must_read_row("a stream's journal rows", || {
+        self.must_read_as(&FaultRow::Journal, || {
             Meta::delegate_txs_from(self, gen, from_idx, max_rows)
         })
     }
@@ -2083,7 +2123,9 @@ impl Replica for Meta {
     }
 
     fn delegate_idx(&self, gen: u64) -> u64 {
-        self.must_read_row("a stream's last index", || Meta::delegate_idx(self, gen))
+        self.must_read_as(&FaultRow::StreamIndex { gen }, || {
+            Meta::delegate_idx(self, gen)
+        })
     }
 
     fn delegate_assigned(&self, gen: u64) -> Option<bool> {
@@ -2431,13 +2473,16 @@ impl Replica for Meta {
     }
 
     fn journal_txs_from(&self, from: u64, max_rows: usize) -> Vec<BackupTx> {
-        self.must_read_row("the journal's transactions", || {
+        self.must_read_as(&FaultRow::Journal, || {
             Meta::journal_txs_from(self, from, max_rows)
         })
     }
 
     fn try_journal_txs_from(&self, from: u64, max_rows: usize) -> Result<Vec<BackupTx>, MetaError> {
-        Meta::journal_txs_from(self, from, max_rows)
+        self.held_read(
+            || FaultRow::Journal,
+            Meta::journal_txs_from(self, from, max_rows),
+        )
     }
 
     fn releasable_prefix(&self, txs: &[BackupTx], subscriber: Option<NodeId>) -> usize {
@@ -2568,9 +2613,7 @@ impl Replica for Meta {
     }
 
     fn member_copy_epochs(&self) -> Vec<Epoch> {
-        self.must_read_row("the member copies' epochs", || {
-            Meta::member_copy_epochs(self)
-        })
+        self.must_read_as(&FaultRow::MemberCopies, || Meta::member_copy_epochs(self))
     }
 
     fn member_copy_drop(&self, epoch: Epoch) {
@@ -2705,8 +2748,8 @@ impl Replica for Meta {
     }
 
     fn journal_class_of_rid(&self, rid: Rid) -> Option<(u64, constellation_meta::RowCommit)> {
-        self.must_read_row("a rid's journal rows", || {
-            self.try_journal_class_of_rid(rid)
+        self.must_read_as(&FaultRow::Journal, || {
+            Ok(Meta::journal_rows_of_rid(self, rid)?.last().copied())
         })
     }
 
@@ -2714,7 +2757,8 @@ impl Replica for Meta {
         &self,
         rid: Rid,
     ) -> Result<Option<(u64, constellation_meta::RowCommit)>, MetaError> {
-        Ok(Meta::journal_rows_of_rid(self, rid)?.last().copied())
+        let rows = self.held_read(|| FaultRow::Journal, Meta::journal_rows_of_rid(self, rid))?;
+        Ok(rows.last().copied())
     }
 
     fn class_from_session(&self) -> u64 {
@@ -2792,9 +2836,7 @@ impl Replica for Meta {
     }
 
     fn epoch_owes_move(&self) -> Option<(Epoch, i64)> {
-        let v = self.must_kv_get("epoch_owes_move")?;
-        let (epoch, expires) = v.split_once(':')?;
-        Some((epoch.parse().ok()?, expires.parse().ok()?))
+        self.must_kv_decode("epoch_owes_move", epoch_and_ms)
     }
 
     fn persist_epoch_owes_move(&self, owed: Option<(Epoch, i64)>) -> Result<(), MetaError> {
@@ -2803,9 +2845,7 @@ impl Replica for Meta {
     }
 
     fn lease_released(&self) -> Option<(Epoch, i64)> {
-        let v = self.must_kv_get("lease_released")?;
-        let (epoch, expires) = v.split_once(':')?;
-        Some((epoch.parse().ok()?, expires.parse().ok()?))
+        self.must_kv_decode("lease_released", epoch_and_ms)
     }
 
     fn persist_lease_released(&self, released: Option<(Epoch, i64)>) -> Result<(), MetaError> {
@@ -2813,20 +2853,21 @@ impl Replica for Meta {
     }
 
     fn gate_orphan_proof_persisted(&self) -> Option<(Epoch, constellation_meta::OrphanProof)> {
-        let v = self.must_kv_get("gate_orphan_proof")?;
-        let mut parts = v.split(':');
-        let epoch: Epoch = parts.next()?.parse().ok()?;
-        let upto: u64 = parts.next()?.parse().ok()?;
-        let no_tail: u64 = parts.next()?.parse().ok()?;
-        let upto_through: u64 = parts.next()?.parse().ok()?;
-        Some((
-            epoch,
-            constellation_meta::OrphanProof {
-                upto: (upto != 0).then_some(upto),
-                upto_through,
-                no_tail: (no_tail != 0).then_some(no_tail),
-            },
-        ))
+        self.must_kv_decode("gate_orphan_proof", |v| {
+            let mut parts = v.split(':');
+            let epoch: Epoch = parts.next()?.parse().ok()?;
+            let upto: u64 = parts.next()?.parse().ok()?;
+            let no_tail: u64 = parts.next()?.parse().ok()?;
+            let upto_through: u64 = parts.next()?.parse().ok()?;
+            Some((
+                epoch,
+                constellation_meta::OrphanProof {
+                    upto: (upto != 0).then_some(upto),
+                    upto_through,
+                    no_tail: (no_tail != 0).then_some(no_tail),
+                },
+            ))
+        })
     }
 
     fn persist_gate_orphan_proof(
@@ -2847,13 +2888,14 @@ impl Replica for Meta {
     }
 
     fn gate_marker_persisted(&self) -> Option<(Epoch, Vec<constellation_meta::LogRecord>)> {
-        let v = self.must_kv_get("gate_marker")?;
-        let (epoch, hex) = v.split_once(':')?;
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
-        Some((epoch.parse().ok()?, postcard::from_bytes(&bytes).ok()?))
+        self.must_kv_decode("gate_marker", |v| {
+            let (epoch, hex) = v.split_once(':')?;
+            let bytes = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                .collect::<Option<Vec<u8>>>()?;
+            Some((epoch.parse().ok()?, postcard::from_bytes(&bytes).ok()?))
+        })
     }
 
     fn persist_gate_marker(

@@ -150,6 +150,7 @@
 use crate::error::MetaError;
 use crate::mutate::MutateOp;
 use crate::record::LogRecord;
+use crate::store::store_fault::FaultRow;
 use crate::store::{
     adjust_usage_tx, counter_add_get_tx, counter_add_tx, counter_get, counter_set_tx, journal,
     local, spec, Meta, UsageTracker, KV_ACKED_LOST_TOTAL, KV_DROP_HELD_UNSHIPPED,
@@ -1825,7 +1826,7 @@ impl Meta {
                     rolled_back_ident(head_epoch, *first, std::slice::from_ref(rec))
                 {
                     debug_assert!(
-                        !self.row_retired(e, j)?,
+                        !self.row_retired(e, j).unwrap_or(false),
                         "the ship plan carries the transaction ({e}, {j}), which a DropHeld retired"
                     );
                 }
@@ -2390,8 +2391,9 @@ impl Meta {
     /// stream `gen` that is not applied yet (it holds the stream's release).
     /// Plans that cannot be read count as pending: the release waits.
     pub fn stream_drop_pending(&self, gen: u64) -> bool {
-        super::read_faults::check("stream drops")
-            .and_then(|()| stream_drops_tx(&self.db.read_tx(), self))
+        let drops = super::read_faults::check("stream drops")
+            .and_then(|()| stream_drops_tx(&self.db.read_tx(), self));
+        self.held_read(|| FaultRow::DropPlans, drops)
             .map_or(true, |drops| drops.iter().any(|(g, _, _)| *g == gen))
     }
 

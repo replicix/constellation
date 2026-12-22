@@ -77,6 +77,7 @@ use crate::mutate::MutateOp;
 use crate::record::LogRecord;
 use crate::replay::TouchSet;
 use crate::store::local::RowCommit;
+use crate::store::store_fault::FaultRow;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -2726,7 +2727,8 @@ impl crate::store::Meta {
         }
         // (An unreadable queue touches everything: the read waits, never
         // serves a state one of this node's own ops was rolled back from.)
-        self.pending_replays().map_or(true, |queue| {
+        let queue = self.held_read(|| FaultRow::ReplayQueue, self.pending_replays());
+        queue.map_or(true, |queue| {
             queue.iter().any(|q| {
                 // A placeholder (plan 46 M0.2) has no op: the keys of the
                 // row it stands for, which its requester's retry will
@@ -2765,7 +2767,7 @@ impl crate::store::Meta {
         // has nothing to ship (plan 30 §M9's durability parks found it).
         //
         // `None` lets an answer leave, so a failed read is not one.
-        let (last, acked) = self.must_read_row("the journal's position", || {
+        let (last, acked) = self.must_read_as(&FaultRow::Journal, || {
             crate::store::read_faults::check("journal position")?;
             let r = self.db.read_tx();
             Ok((

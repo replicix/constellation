@@ -246,10 +246,15 @@ impl Meta {
     /// row, so this is the log's answer even while that journal still
     /// holds the rid's record.
     pub fn outcome_from_log(&self, rid: Rid) -> Result<bool, MetaError> {
+        super::read_faults::check("outcome_from_log")?;
         let r = self.db.read_tx();
-        Ok(r.get(&self.completed, rid.to_key())?
-            .and_then(|v| v.get(0..8).map(|p| p.iter().all(|b| *b == 0)))
-            .unwrap_or(false))
+        let Some(v) = r.get(&self.completed, rid.to_key())? else {
+            return Ok(false);
+        };
+        let position = v
+            .get(0..8)
+            .ok_or_else(|| MetaError::Invalid("completed row".into()))?;
+        Ok(position.iter().all(|b| *b == 0))
     }
 
     /// Plan 43 C2 (D6): the unshipped journal transaction of this node that

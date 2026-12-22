@@ -2504,33 +2504,35 @@ impl Meta {
     /// re-shipped transaction (`TailOf { epoch, jseq: first, last }` with
     /// `first <= seq <= last`, the extent that record named): the one
     /// transaction whose first seq is the highest one at or below `seq`, in
-    /// that epoch. Never a maximum over transactions or a neighbouring seq;
-    /// a read error answers no.
-    pub fn log_names_seq(&self, epoch: u64, seq: u64) -> bool {
+    /// that epoch. Never a maximum over transactions or a neighbouring seq.
+    ///
+    /// # Errors
+    /// The extent cannot be read, or does not decode.
+    pub fn log_names_seq(&self, epoch: u64, seq: u64) -> Result<bool, MetaError> {
+        super::read_faults::check("log_names_seq")?;
         let r = self.db.read_tx();
         let prefix = format!("member_extent:{epoch}:");
-        let Some(Ok(guard)) = r
+        let Some(guard) = r
             .range(
                 &self.local,
                 extent_key(epoch, 0).into_bytes()..=extent_key(epoch, seq).into_bytes(),
             )
             .next_back()
-            .map(|g| g.into_inner())
         else {
-            return false;
+            return Ok(false);
         };
-        let (k, v) = guard;
-        let Some(first) = std::str::from_utf8(&k)
+        let (k, v) = guard.into_inner()?;
+        let number = |s: Option<&str>| s.and_then(|s| s.parse::<u64>().ok());
+        let first = std::str::from_utf8(&k)
             .ok()
-            .and_then(|k| k.strip_prefix(prefix.as_str()))
-            .and_then(|f| f.parse::<u64>().ok())
+            .and_then(|k| k.strip_prefix(prefix.as_str()));
+        let (Some(first), Some(last)) = (number(first), number(std::str::from_utf8(&v).ok()))
         else {
-            return false;
+            return Err(MetaError::Invalid(format!(
+                "a re-shipped extent of epoch {epoch}"
+            )));
         };
-        let last = std::str::from_utf8(&v)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        last.is_some_and(|last| first <= seq && seq <= last)
+        Ok(first <= seq && seq <= last)
     }
 
     /// Whether the transaction `(epoch, jseq)` (by the identity a member

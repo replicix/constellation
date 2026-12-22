@@ -1505,10 +1505,7 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        let Ok(plans) = replica.drop_plans() else {
-            return;
-        };
-        for (ino, jseq, epoch, shipped) in plans {
+        for (ino, jseq, epoch, shipped) in replica.drop_plans_known() {
             // A stream holder's drop waits for its stream, whatever the lease.
             // (A plan that cannot be read is taken as one: parked, looked at
             // again there, never cancelled here.)
@@ -2311,28 +2308,30 @@ impl Core {
     /// Plan 43 C2f: keep `rid`'s `completed` row with its reply parked for
     /// durability (`ParkedWhat::Reply::completed`).
     /// Unreadable: the reply is not kept, the requester is answered `Busy`
-    /// and asks again by rid.
+    /// and asks again by rid; `false` says so (nothing is parked any more).
     pub(crate) fn keep_parked_completed(
         &mut self,
         now: Now,
         rid: Rid,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
-    ) {
+    ) -> bool {
         let Some(&id) = self.rd.parked_rids.get(&rid) else {
-            return;
+            return true;
         };
-        let Ok(now_completed) = replica.completed_outcome(rid) else {
-            self.abort_park_busy(now, id, replica, out);
-            return;
-        };
-        if let Some(Parked {
+        let Some(Parked {
             what: ParkedWhat::Reply { completed, .. },
             ..
         }) = self.rd.parked.get_mut(&id)
-        {
-            *completed = now_completed;
-        }
+        else {
+            return true;
+        };
+        let Ok(now_completed) = replica.completed_outcome(rid) else {
+            self.abort_park_busy(now, id, replica, out);
+            return false;
+        };
+        *completed = now_completed;
+        true
     }
 
     /// A retry of a forwarded op whose reply is parked: attach it.

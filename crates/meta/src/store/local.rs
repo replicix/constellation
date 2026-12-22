@@ -98,7 +98,7 @@ use crate::replay::{apply_batch_tx, ApplyCx, TouchSet};
 use crate::rid::Rid;
 use crate::store::{
     adjust_usage_tx, counter_add_get_tx, counter_add_tx, counter_get, journal, kv_get_tx,
-    kv_set_tx, ns, spec, usage_note_begin, usage_note_take, Meta, UsageTracker,
+    kv_number_tx, kv_set_tx, ns, spec, usage_note_begin, usage_note_take, Meta, UsageTracker,
     KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_SPEC_LIVE_COUNT, KV_UNCAPTURED_TX_COUNT,
 };
 use crate::TreeInode;
@@ -1202,9 +1202,7 @@ impl Meta {
     pub fn delegate_idx(&self, gen: u64) -> Result<u64, MetaError> {
         super::read_faults::check("delegate_idx")?;
         let r = self.db.read_tx();
-        Ok(kv_get_tx(&r, &self.local, &deleg_idx_key(gen))?
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0))
+        Ok(kv_number_tx(&r, &self.local, &deleg_idx_key(gen))?.unwrap_or(0))
     }
 
     /// Testing only (the simulation's oracles): every unretired journal row
@@ -1300,9 +1298,7 @@ impl Meta {
         #[cfg(any(test, feature = "test-util"))]
         super::backup::injected_log_stream_idx_fault(gen)?;
         let r = self.db.read_tx();
-        Ok(kv_get_tx(&r, &self.local, &deleg_log_idx_key(gen))?
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0))
+        Ok(kv_number_tx(&r, &self.local, &deleg_log_idx_key(gen))?.unwrap_or(0))
     }
 
     /// Plan 43 C2: the cut the log's `DelegateNodeEnded` record of generation `gen`
@@ -1311,8 +1307,7 @@ impl Meta {
     /// in the log).
     pub fn void_cut(&self, gen: u64) -> Result<Option<u64>, MetaError> {
         let r = self.db.read_tx();
-        Ok(kv_get_tx(&r, &self.local, &deleg_void_cut_key(gen))?
-            .and_then(|v| v.parse::<u64>().ok()))
+        kv_number_tx(&r, &self.local, &deleg_void_cut_key(gen))
     }
 
     /// Every generation this replica keeps a log index

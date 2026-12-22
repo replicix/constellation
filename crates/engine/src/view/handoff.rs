@@ -334,7 +334,8 @@ impl View {
     pub fn handover_blockers(&self) -> Vec<String> {
         let mut out = Vec::new();
         for ino in self.writes.pending_inos() {
-            if self.orphaned(ino) {
+            // (Unreadable: the next process might serve the file without them.)
+            if self.try_orphaned(ino).unwrap_or(true) {
                 out.push(format!(
                     "inode {ino} is unlinked with writes that cannot be published \
                      (retry once no descriptor refers to it)"

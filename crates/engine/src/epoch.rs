@@ -115,8 +115,7 @@ impl EpochManager {
             });
         let machine = loaded.map(EpochMachine::from_promise).unwrap_or_default();
         let carrier = meta
-            .must_kv_get(CARRIER_KEY)
-            .and_then(|v| decode_carrier(&v))
+            .must_kv_decode(CARRIER_KEY, decode_carrier)
             .unwrap_or((None, 0));
         let mgr = Self {
             node_id,

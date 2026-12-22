@@ -1157,13 +1157,14 @@ impl View {
     /// name left on this replica: an orphan record (`nlink == 0`, kept
     /// for its open descriptors), or gone from the replica altogether.
     pub(super) fn unlinked(&self, ino: Ino) -> bool {
-        if self.meta.scratch_getattr(ino).ok().flatten().is_some() {
-            return false;
-        }
-        match self.meta.getattr(ino) {
-            Ok(Some(attr)) => attr.nlink == 0,
-            Ok(None) => true,
-            Err(_) => false,
+        // (What cannot be read has a name: nothing is let go of on a guess.)
+        match self.meta.scratch_getattr(ino) {
+            Ok(None) => match self.meta.getattr(ino) {
+                Ok(Some(attr)) => attr.nlink == 0,
+                Ok(None) => true,
+                Err(_) => false,
+            },
+            Ok(Some(_)) | Err(_) => false,
         }
     }
 

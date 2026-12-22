@@ -1923,14 +1923,15 @@ fn a_reshipped_transactions_extent_is_exact_and_survives_a_restart() {
         )
         .unwrap();
         for (seq, want) in [(12, false), (13, true), (14, true), (15, false)] {
-            assert_eq!(meta.log_names_seq(EPOCH_PREV, seq), want, "seq {seq}");
+            let named = meta.log_names_seq(EPOCH_PREV, seq).unwrap();
+            assert_eq!(named, want, "seq {seq}");
         }
-        assert!(!meta.log_names_seq(2, 13), "another epoch");
+        assert!(!meta.log_names_seq(2, 13).unwrap(), "another epoch");
     }
     let meta = Meta::open(&path).unwrap();
     for (seq, want) in [(12, false), (13, true), (14, true), (15, false)] {
         assert_eq!(
-            meta.log_names_seq(EPOCH_PREV, seq),
+            meta.log_names_seq(EPOCH_PREV, seq).unwrap(),
             want,
             "after restart, seq {seq}"
         );

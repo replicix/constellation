@@ -276,6 +276,7 @@ fn the_emission_gate_holds_what_it_cannot_read() {
     let ask = || h.core.row_answers_remote(rid_of(1, 2), &h.meta);
     assert!(ask());
     assert!(with_fault("completed_outcome", ask));
+    assert!(with_fault("journal_rows_of_rid", ask));
 }
 
 /// The class an answer leaves under is not guessed from a row that cannot be
@@ -288,7 +289,11 @@ fn an_answers_class_is_not_guessed() {
     let rid = rid_of(1, 1);
     exec_as(&h, RowCommit::LONE, rid, &op);
     assert!(h.core.completed_source(&h.meta, rid).is_ok());
-    for read in ["completed_outcome", "journal_rows_of_rid"] {
+    for read in [
+        "completed_outcome",
+        "outcome_from_log",
+        "journal_rows_of_rid",
+    ] {
         let source = with_fault(read, || h.core.completed_source(&h.meta, rid));
         assert!(source.is_err(), "{read}");
     }
@@ -328,10 +333,11 @@ fn a_parked_answer_that_cannot_be_checked_stays_parked() {
 fn an_answer_that_cannot_be_remembered_is_not_parked() {
     let mut h = parked_answer();
     let mut out = Vec::new();
-    with_fault("completed_outcome", || {
+    let kept = with_fault("completed_outcome", || {
         h.core
             .keep_parked_completed(h.clk(), rid_of(2, 1), &h.meta, &mut out)
     });
+    assert!(!kept, "the caller goes on with a park that is gone");
     assert!(h.core.rd.parked_len() == 0);
     assert_eq!(forward_outcome(&out, 1), Some(MutateOutcome::Busy));
 }
@@ -471,4 +477,27 @@ fn a_streams_rows_do_not_vanish() {
     assert_eq!(h.meta.applied_seq().unwrap(), 1);
     apply().unwrap();
     assert_eq!(Replica::delegate_idx(&h.meta, 7), 1);
+}
+
+/// A fact this node persisted that does not decode is not an unset one: the
+/// port stops instead of answering that nothing is owed.
+#[test]
+fn an_undecodable_fact_is_not_an_unset_one() {
+    for key in [
+        "epoch_owes_move",
+        "lease_released",
+        "gate_orphan_proof",
+        "gate_marker",
+    ] {
+        let h = Harness::new(1);
+        h.meta.kv_set(key, "damaged").unwrap();
+        let read = || match key {
+            "epoch_owes_move" => Replica::epoch_owes_move(&h.meta).is_none(),
+            "lease_released" => Replica::lease_released(&h.meta).is_none(),
+            "gate_orphan_proof" => Replica::gate_orphan_proof_persisted(&h.meta).is_none(),
+            _ => Replica::gate_marker_persisted(&h.meta).is_none(),
+        };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+        assert!(stopped.is_err(), "{key}: {stopped:?}");
+    }
 }

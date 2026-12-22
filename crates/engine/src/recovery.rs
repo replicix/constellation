@@ -74,7 +74,11 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
     let at_ino = |ino: Ino, manifest: Option<(Vec<u8>, u64)>| -> anyhow::Result<ConflictCopy> {
         let parent = meta.parent_of(ino)?.unwrap_or(ROOT_INO);
         let path = meta.path_of(ino)?;
-        let name = path.rsplit('/').next().unwrap_or("file").to_string();
+        // (No name: the inode is gone, or unlinked. Its path is the root's.)
+        let name = match path.rsplit('/').next() {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => format!("ino-{ino}"),
+        };
         let owner = meta.getattr(ino)?.map(|a| (a.uid, a.gid, a.mode));
         Ok(ConflictCopy {
             parent,
@@ -222,6 +226,11 @@ fn under_view_root(meta: &Meta, copy: ConflictCopy, roots: &[Ino]) -> anyhow::Re
     let mut root: Option<(Ino, String)> = None;
     for &r in roots {
         let rp = path(r)?;
+        // A view's root that is gone has the filesystem root's path, and would
+        // take every copy that no other view covers.
+        if rp.is_empty() && r != ROOT_INO {
+            continue;
+        }
         if (dir == rp || dir.starts_with(&format!("{rp}/")))
             && root.as_ref().is_none_or(|(_, best)| rp.len() >= best.len())
         {
@@ -401,6 +410,52 @@ mod tests {
             constellation_meta::fail_reads_on_this_thread_for_tests(read, 0, 1);
             assert!(conflict_copy(&meta, &chmod).is_err(), "{read}");
             assert_eq!(constellation_meta::armed_read_faults_for_tests(read), 0);
+        }
+    }
+
+    /// The refused op's file is gone: its copy is still made, under the root
+    /// with a name of its own. A view's root that is gone takes no copy.
+    #[test]
+    fn a_copy_does_not_need_what_is_legitimately_gone() {
+        let meta = Meta::open_in_memory().unwrap();
+        let gone = meta.create(ROOT_INO, "gone", 0o644, 0, 0).unwrap().ino;
+        meta.unlink(ROOT_INO, "gone").unwrap();
+        meta.reap_orphan(gone).unwrap();
+        let commit = MutateOp::SetManifest {
+            ino: gone,
+            base_manifest: None,
+            manifest: b"M".to_vec(),
+            size: 5,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let copy = conflict_copy(&meta, &commit).unwrap().unwrap();
+        assert_eq!((copy.parent, copy.name), (ROOT_INO, format!("ino-{gone}")));
+        assert!(copy.manifest.is_some());
+
+        let view = meta.mkdir(ROOT_INO, "view", 0o755, 0, 0).unwrap().ino;
+        let old = meta.mkdir(ROOT_INO, "old", 0o755, 0, 0).unwrap().ino;
+        meta.rmdir(ROOT_INO, "old").unwrap();
+        let under = |parent, roots: &[Ino]| {
+            let copy = conflict_copy(&meta, &create_op_in(parent, "f")).unwrap();
+            let copy = under_view_root(&meta, copy.unwrap(), roots).unwrap();
+            (copy.parent, copy.name)
+        };
+        assert_eq!(under(view, &[old, view]), (view, "f".to_string()));
+        let other = meta.mkdir(ROOT_INO, "other", 0o755, 0, 0).unwrap().ino;
+        assert_eq!(under(other, &[old, view]), (other, "f".to_string()));
+        let flat = (ROOT_INO, "other%2Ff".to_string());
+        assert_eq!(under(other, &[old, ROOT_INO]), flat, "the real root's view");
+    }
+
+    fn create_op_in(parent: Ino, name: &str) -> MutateOp {
+        MutateOp::Create {
+            parent,
+            name: name.into(),
+            ino: (5 << 40) | 9,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
         }
     }
 
