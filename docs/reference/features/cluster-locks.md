@@ -1872,7 +1872,8 @@ owner has replaced it.
   hold of a continuation epoch in between (which writes no body): the grants
   are gone, and a late renewal is refused. So are those of the
   node's own stream, where it may have granted others in the meantime, those on
-  files that a stream serves by now, and those whose holder unlocked in between.
+  files that a stream serves by now, those whose holder unlocked in between, and
+  those not settled at the release (late, they would be refused anyway).
   Requests parked at the close are told to ask again. Renewals keep
   going to the holder. Fencing tokens go on too: a kept grant keeps its
   id, so an operation tagged with it before the close passes at the

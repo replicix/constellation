@@ -4547,7 +4547,6 @@ impl Core {
                         self.lk.fresh_need = hold;
                     }
                     self.lk.unproven.remove(&a.id);
-                    self.lk.note_copies.remove(&a.id);
                     self.lk.mirror_dirty = true;
                     self.stats.lock_late_admitted += 1;
                     tracing::info!(
@@ -9882,10 +9881,12 @@ impl Core {
     /// The release of `released` landed: this node's next claim may continue the
     /// tenure. The table goes as at any end of a tenure; what was in it is kept
     /// aside. Not the grants of its own stream (ADR-55): it may grant and end
-    /// others there before that claim, and the copies would not know.
+    /// others there before that claim, and the copies would not know. Nor those
+    /// that are not settled: they admit no late renewal, and a stale note's copy
+    /// would keep the live holder's reclaim out.
     pub(crate) fn lock_keep_released_table(&mut self, released: Lease, replica: &dyn Replica) {
         let mut grants = replica.locks().grants_snapshot();
-        grants.retain(|g| g.gen == 0);
+        grants.retain(|g| g.gen == 0 && g.settled);
         self.lk.released_table = (!grants.is_empty()).then_some((released, grants));
     }
 

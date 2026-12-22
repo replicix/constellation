@@ -34988,8 +34988,126 @@ mod locks {
         h.hold(1, None);
         let released = release_lands(&mut h);
         h.advance(100);
+        // (The file is the root's by then: unlinked under its lock.)
+        let dir = *h.core.dl.mine[&7].dirs.iter().next().expect("a subtree");
+        crate::replica::Replica::apply_segment(
+            &h.meta,
+            2,
+            1,
+            0,
+            &[],
+            &[],
+            &[LogRecord::Unlink {
+                parent: dir,
+                name: "turn.lock".into(),
+                time_ns: 3,
+            }],
+        )
+        .unwrap();
         claim_over(&mut h, &released, false);
         assert!(h.meta.locks().get(grant).is_none());
+    }
+
+    /// A grant that is not settled is not kept over the release. Its holder, in
+    /// time, reclaims it after the claim; late, it is refused. Either way nobody
+    /// else gets the lock before the record it had would have ended, which is
+    /// after its holder's window.
+    #[test]
+    fn a_grant_not_settled_is_waited_out_over_the_release() {
+        for late in [false, true] {
+            let (mut h, ino) = holder_with_file();
+            let grant = GrantId { node: 9, seq: 1 };
+            let ttl = h.core.lock_ttl_ms() as u64;
+            // As its last renewal in time left it.
+            let window = h.clk().wait.plus(ttl);
+            let until = window.plus(h.core.lock_margin_ms() as u64);
+            h.meta.locks().install(constellation_meta::locks::Grant {
+                id: grant,
+                node: 2,
+                ino,
+                mode: X,
+                until,
+                recalled: false,
+                gen: 0,
+                confirmed: constellation_meta::locks::Grant::UNCONFIRMED,
+                settled: false,
+            });
+            let released = release_lands(&mut h);
+            assert!(released.granted_delegations, "another taker is not told");
+            if late {
+                h.advance(window.since(h.clk().wait) as u64 + 1);
+            } else {
+                h.advance(100);
+            }
+            claim_over(&mut h, &released, false);
+            h.core.lease.gate = None;
+            h.set_lease_end(h.now.plus(3_600_000));
+            assert!(h.meta.locks().get(grant).is_none(), "kept");
+            // (Not only the read grants' quarantine, which can end earlier.)
+            assert!(h.meta.locks().quarantine_until() >= until, "late {late}");
+            let out = request(&mut h, 3, 30, ino, X, false);
+            assert!(!granted_any(&out), "late {late}: at the claim: {out:?}");
+            let renewed = renew_from(&mut h, 2, 20, ino, grant, late);
+            if !late {
+                assert!(matches!(renewed, LockRenewResult::Ok { .. }), "{renewed:?}");
+                let until = h.meta.locks().get(grant).expect("reclaimed").until;
+                h.advance(until.since(h.clk().wait) as u64 - 1);
+                let out = request(&mut h, 3, 31, ino, X, false);
+                assert!(!granted_any(&out), "beside the reclaimed grant: {out:?}");
+                continue;
+            }
+            assert_eq!(renewed, LockRenewResult::Lost);
+            h.advance(until.since(h.clk().wait) as u64 - 1);
+            let out = request(&mut h, 3, 31, ino, X, false);
+            assert!(!granted_any(&out), "before the record's end: {out:?}");
+        }
+    }
+
+    /// A delegate hands a settled grant back while this node, between its release
+    /// and its next claim, is no root: the batch is refused, not lost. It comes
+    /// again to the root that is, and nobody else has the lock meanwhile.
+    #[test]
+    fn a_grant_handed_back_between_the_release_and_the_claim_is_taken_in_after_it() {
+        let (mut n, note, f, g2, _) = stale_note_for_the_next_root();
+        let released = release_lands(&mut n);
+        let out = n.step(Event::Peer {
+            from: 3,
+            msg: note.clone(),
+        });
+        assert!(
+            stream_acks(&out).iter().all(|(_, refused)| *refused),
+            "acknowledged by a node that is no root: {out:?}"
+        );
+        assert!(n.meta.locks().get(g2).is_none());
+        // (It asks for the lease because of it: that try fails.)
+        for (op, req) in s3_ops(&out) {
+            assert!(matches!(req, S3Op::LeaseGet), "{req:?}");
+            n.step(Event::S3 {
+                op,
+                result: S3Result::LeaseGet(Err(crate::event::S3Failure("cut".into()))),
+            });
+        }
+        n.advance(100);
+        claim_over(&mut n, &released, false);
+        n.set_lease_end(n.now.plus(3_600_000));
+        let out = request(&mut n, 6, 30, f, X, false);
+        assert!(!granted_any(&out), "before the hand-back: {out:?}");
+        n.step(Event::Peer { from: 3, msg: note });
+        assert!(n.meta.locks().get(g2).is_some(), "not taken in");
+        let out = request(&mut n, 6, 31, f, X, false);
+        assert!(!granted_any(&out), "beside the grant: {out:?}");
+    }
+
+    /// The backups hear of the grants that are back.
+    #[test]
+    fn grants_kept_over_the_release_are_mirrored() {
+        let (mut h, ino) = holder_with_file();
+        let (_, released) = released_with_a_live_grant(&mut h, ino);
+        h.core.lk.mirror_dirty = false;
+        let now = h.clk();
+        h.core
+            .lock_restore_released_table(now, Some(&released), &h.meta);
+        assert!(h.core.lk.mirror_dirty);
     }
 
     /// Plan 43 C7-F F-a0 L3a: a node that re-claims its own released lease
@@ -43395,6 +43513,109 @@ mod locks {
         assert!(matches!(own, LockRenewResult::Ok { .. }), "{own:?}");
         let unknown = GrantId { node: 1, seq: 999 };
         let other = renew_from(&mut n, 6, 22, f, unknown, false);
+        assert_eq!(other, LockRenewResult::Lost);
+    }
+
+    /// The root releases its lease and takes it back while the copy is in its
+    /// table: node 4 keeps its lock, as it would without what the root kept.
+    #[test]
+    fn a_copy_from_a_stale_note_does_not_come_back_with_the_lease() {
+        let (mut n, f, _, g4) = stale_note_at_the_next_root();
+        let released = release_lands(&mut n);
+        n.advance(100);
+        claim_over(&mut n, &released, false);
+        let live = renew_from(&mut n, 4, 20, f, g4, false);
+        assert!(matches!(live, LockRenewResult::Ok { .. }), "{live:?}");
+    }
+
+    /// Node 2's grant as a record here, not from the note.
+    fn known_here(n: &Harness, id: GrantId, f: Ino) -> constellation_meta::locks::Grant {
+        constellation_meta::locks::Grant {
+            id,
+            node: 2,
+            ino: f,
+            mode: X,
+            until: n.clk().wait.plus(5_000),
+            recalled: false,
+            gen: 0,
+            confirmed: constellation_meta::locks::Grant::UNCONFIRMED,
+            settled: false,
+        }
+    }
+
+    /// Only a grant this root knows from nothing but the note is a copy. One it
+    /// knows otherwise, before the note or after it, stands against any other
+    /// node's renewal.
+    #[test]
+    fn a_grant_the_root_knows_not_only_from_the_note_is_no_copy() {
+        for way in [
+            "reclaimed before the note",
+            "run out here, nothing granted since",
+            "kept out by another grant, then mirrored",
+            "mirrored to the next tenure",
+        ] {
+            let (mut n, note, f, g2, g4) = stale_note_for_the_next_root();
+            let note = Event::Peer { from: 3, msg: note };
+            let known = known_here(&n, g2, f);
+            match way {
+                "reclaimed before the note" => {
+                    n.meta.locks().install(known);
+                    n.step(note);
+                }
+                "run out here, nothing granted since" => {
+                    n.meta.locks().install(constellation_meta::locks::Grant {
+                        until: n.clk().wait.plus(1),
+                        settled: true,
+                        ..known
+                    });
+                    n.advance(2);
+                    n.step(note);
+                }
+                "kept out by another grant, then mirrored" => {
+                    n.meta.locks().install(constellation_meta::locks::Grant {
+                        id: g4,
+                        node: 4,
+                        ..known
+                    });
+                    n.step(note);
+                    assert!(n.meta.locks().get(g2).is_none(), "beside node 4's grant");
+                    n.meta.locks().forget(g4);
+                    n.meta.locks().install(known);
+                }
+                _ => {
+                    n.step(note);
+                    let mut out = Vec::new();
+                    let now = n.clk();
+                    n.core.lock_on_lease_gone(now, &n.meta, &mut out);
+                    n.meta.locks().install(known);
+                }
+            }
+            assert!(n.meta.locks().get(g2).is_some(), "{way}: not here");
+            let unknown = GrantId { node: 1, seq: 999 };
+            let other = renew_from(&mut n, 6, 22, f, unknown, false);
+            assert_eq!(other, LockRenewResult::Lost, "{way}");
+        }
+    }
+
+    /// The note names node 2's grant as it was before node 2 made it exclusive:
+    /// its renewal replaces the copy, under the same id.
+    #[test]
+    fn a_copy_its_holder_reclaims_in_a_stronger_mode_is_one_no_longer() {
+        let (mut n, mut note, f, g2, _) = stale_note_for_the_next_root();
+        let PeerMsg::DelegateStream {
+            released: Some(released),
+            ..
+        } = &mut note
+        else {
+            unreachable!()
+        };
+        released.locks.grants[0].mode = S;
+        n.step(Event::Peer { from: 3, msg: note });
+        assert_eq!(n.meta.locks().get(g2).map(|g| g.mode), Some(S));
+        let own = renew_from(&mut n, 2, 20, f, g2, false);
+        assert!(matches!(own, LockRenewResult::Ok { .. }), "{own:?}");
+        let unknown = GrantId { node: 1, seq: 999 };
+        let other = renew_from(&mut n, 6, 21, f, unknown, false);
         assert_eq!(other, LockRenewResult::Lost);
     }
 
