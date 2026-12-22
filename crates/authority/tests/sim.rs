@@ -7913,9 +7913,23 @@ fn flex_tight_config() -> SimConfig {
     }
 }
 
-/// `f = 0` under the same outage: two of three is not a quorum, no epoch
-/// forms, the cut nodes stall and the third takes over as today.
+/// `f = 0`: a short two-member outage (not a quorum, no epoch forms, the cut
+/// nodes stall and the third takes over), then one of all three while the
+/// clients write (a full epoch forms at slack 0, so the label's answers
+/// into an epoch hold are judged).
 fn flex_zero_config() -> SimConfig {
+    let outage = |at_ms, members, for_ms| ScheduledFault {
+        at_ms,
+        kind: FaultKind::EpochOutage { members, for_ms },
+    };
+    SimConfig {
+        faults: vec![outage(700, 2, 800), outage(2_500, 3, 5_000)],
+        ..flex_zero_partial_config()
+    }
+}
+
+/// `f = 0` under `flex`'s outage alone: two of three.
+fn flex_zero_partial_config() -> SimConfig {
     SimConfig {
         epoch_slack: 0,
         core: std::sync::Arc::new(sim::run::sim_core_config),
@@ -8894,7 +8908,7 @@ fn a_suspended_hosts_honour_clock_moves_only_by_its_own_suspend() {
 /// `f = 0` is today's rule: two of three never form an epoch.
 #[test]
 fn flex_zero_forms_no_partial_epoch() {
-    let t = run_flex("flex-zero", flex_zero_config(), 1000..1020);
+    let t = run_flex("flex-zero", flex_zero_partial_config(), 1000..1020);
     assert_eq!(t.epochs, 0, "{t:?}");
 }
 
