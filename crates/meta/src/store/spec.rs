@@ -124,7 +124,7 @@ use crate::store::{
     adjust_usage_tx, counter_add_tx, counter_get, counter_set_tx, kv_get_tx, kv_set_tx, misc, ns,
     Meta, UsageTracker, KV_APPLIED_SEQ, KV_DELEG_SPEC_COUNT, KV_LOCAL_SPEC_COUNT, KV_NEXT_SPEC_SEQ,
     KV_NODE_PREFIX, KV_PENDING_REPLAY_COUNT, KV_PENDING_REPLAY_GEN, KV_SPEC_FLOOR,
-    KV_SPEC_LIVE_COUNT, KV_UNCAPTURED_TX_COUNT,
+    KV_SPEC_LIVE_COUNT, KV_UNCAPTURED_TX_COUNT, KV_UNDECIDED_REPLAY_COUNT,
 };
 use constellation_fs_core::Ino;
 use constellation_mtree::keys;
@@ -694,6 +694,30 @@ struct QueuedReplay {
     acked: bool,
 }
 
+impl QueuedReplay {
+    /// The rule of `KV_UNDECIDED_REPLAY_COUNT`.
+    fn is_undecided_own_change(&self) -> bool {
+        undecided_own_change(
+            self.gen,
+            self.refused.is_some(),
+            self.await_retry.is_some(),
+            &self.op,
+        )
+    }
+}
+
+/// Whether a queued entry is a change of the root's own journal that waits to
+/// run again: not one a live stream brings again (`gen`), nor a refused one,
+/// nor the placeholder of another node's row an operator dropped, nor an op
+/// that touches nothing.
+fn undecided_own_change(gen: u64, refused: bool, placeholder: bool, op: &MutateOp) -> bool {
+    if gen != 0 || refused || placeholder {
+        return false;
+    }
+    let keys = TouchSet::from_op(op);
+    !keys.dentries.is_empty() || !keys.inos.is_empty() || created_ino_of(op).is_some()
+}
+
 /// Plan 46 M0.2 (R1, the drop-held proposal's option B): what `repair
 /// drop-held` leaves in the replay queue for another node's row whose
 /// answer was never given. The row is rolled back and the op is *not*
@@ -819,6 +843,16 @@ impl StrandedOp {
     /// place in the queue, and has no op to execute.
     pub fn is_await_retry(&self) -> bool {
         self.await_retry.is_some()
+    }
+
+    /// [`QueuedReplay::is_undecided_own_change`].
+    pub(crate) fn is_undecided_own_change(&self) -> bool {
+        undecided_own_change(
+            self.gen,
+            self.refused.is_some(),
+            self.await_retry.is_some(),
+            &self.op,
+        )
     }
 
     /// A size-only truncate as a base-checked commit: the manifest its
@@ -2092,6 +2126,57 @@ fn enqueue_replay_gen_tx(
     )
 }
 
+/// Write the queued entry at `key`, new or changed. Every write of the queue
+/// goes through here or [`remove_queued_tx`], which keep its counters.
+fn put_queued_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    key: u64,
+    row: &QueuedReplay,
+) -> Result<(), MetaError> {
+    let old = queued_at(&*tx, meta, key)?;
+    if old.is_none() {
+        counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, 1)?;
+    }
+    let was = old.is_some_and(|old| old.is_undecided_own_change());
+    match (was, row.is_undecided_own_change()) {
+        (false, true) => {
+            meta.replays_queued
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            counter_add_tx(tx, &meta.local, KV_UNDECIDED_REPLAY_COUNT, 1)?;
+        }
+        (true, false) => counter_add_tx(tx, &meta.local, KV_UNDECIDED_REPLAY_COUNT, -1)?,
+        (true, true) | (false, false) => {}
+    }
+    tx.insert(
+        &meta.pending_replay,
+        seq_key(key),
+        postcard::to_allocvec(row)?,
+    );
+    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)
+}
+
+/// Take the entry at `key`, if any, out of the queue.
+fn remove_queued_tx(tx: &mut SingleWriterWriteTx, meta: &Meta, key: u64) -> Result<(), MetaError> {
+    let Some(old) = queued_at(&*tx, meta, key)? else {
+        return Ok(());
+    };
+    if old.is_undecided_own_change() {
+        counter_add_tx(tx, &meta.local, KV_UNDECIDED_REPLAY_COUNT, -1)?;
+    }
+    tx.remove(&meta.pending_replay, seq_key(key));
+    tx.remove(&meta.local, replay_dest_key(key));
+    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
+    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)
+}
+
+fn queued_at(r: &impl Readable, meta: &Meta, key: u64) -> Result<Option<QueuedReplay>, MetaError> {
+    match r.get(&meta.pending_replay, seq_key(key))? {
+        Some(v) => Ok(Some(crate::record::from_bytes_exact(&v)?)),
+        None => Ok(None),
+    }
+}
+
 /// Plan 43 C1-4: say what the queued entry at `key` stands for (see
 /// `QueuedReplay::class`).
 fn mark_queued_class_tx(
@@ -2106,12 +2191,7 @@ fn mark_queued_class_tx(
     if let Some(v) = tx.get(&meta.pending_replay, seq_key(key))? {
         let mut row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
         row.class = class;
-        tx.insert(
-            &meta.pending_replay,
-            seq_key(key),
-            postcard::to_allocvec(&row)?,
-        );
-        counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
+        put_queued_tx(tx, meta, key, &row)?;
     }
     Ok(())
 }
@@ -2136,8 +2216,6 @@ fn enqueue_replay_as_tx(
     acked: bool,
 ) -> Result<(), MetaError> {
     let truncate_base = truncate_pre_manifest(tx, meta, &op, before)?;
-    meta.replays_queued
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     let row = QueuedReplay {
         rid,
         op,
@@ -2153,15 +2231,7 @@ fn enqueue_replay_as_tx(
         dropped: false,
         acked,
     };
-    if tx.get(&meta.pending_replay, seq_key(key))?.is_none() {
-        counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, 1)?;
-    }
-    tx.insert(
-        &meta.pending_replay,
-        seq_key(key),
-        postcard::to_allocvec(&row)?,
-    );
-    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
+    put_queued_tx(tx, meta, key, &row)?;
     Ok(())
 }
 
@@ -5042,12 +5112,7 @@ pub(crate) fn mark_await_retry_tx(
     row.gen = 0;
     row.foreign = false;
     row.source = None;
-    tx.insert(
-        &meta.pending_replay,
-        seq_key(key),
-        postcard::to_allocvec(&row)?,
-    );
-    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
+    put_queued_tx(tx, meta, key, &row)?;
     Ok(Some(row.rid))
 }
 
@@ -5073,12 +5138,7 @@ pub(crate) fn strip_retired_tail_of_tx(
         return Ok(());
     }
     records.remove(0);
-    tx.insert(
-        &meta.pending_replay,
-        seq_key(key),
-        postcard::to_allocvec(&row)?,
-    );
-    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
+    put_queued_tx(tx, meta, key, &row)?;
     Ok(())
 }
 
@@ -5100,9 +5160,6 @@ pub(crate) fn refuse_queued_tx(
     refusal: Refusal,
     dropped: bool,
 ) -> Result<(), MetaError> {
-    if tx.get(&meta.pending_replay, seq_key(key))?.is_none() {
-        counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, 1)?;
-    }
     // Another op now: its copy's destination is its own.
     tx.remove(&meta.local, replay_dest_key(key));
     let row = QueuedReplay {
@@ -5120,12 +5177,7 @@ pub(crate) fn refuse_queued_tx(
         dropped,
         acked: false,
     };
-    tx.insert(
-        &meta.pending_replay,
-        seq_key(key),
-        postcard::to_allocvec(&row)?,
-    );
-    counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
+    put_queued_tx(tx, meta, key, &row)?;
     Ok(())
 }
 
@@ -5139,10 +5191,7 @@ pub(crate) fn drop_queued_of_rids_tx(
     let mut dropped = 0;
     for queued in read_pending_replays(&*tx, meta)? {
         if rids.contains(&queued.rid) {
-            tx.remove(&meta.pending_replay, seq_key(queued.queue_seq));
-            tx.remove(&meta.local, replay_dest_key(queued.queue_seq));
-            counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
-            counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)?;
+            remove_queued_tx(tx, meta, queued.queue_seq)?;
             dropped += 1;
         }
     }
@@ -9253,11 +9302,11 @@ impl Meta {
         Ok(stranded)
     }
 
-    /// At open: whether the replay queue has entries.
+    /// At open: whether the replay queue holds an undecided own change.
     pub(crate) fn init_replays_queued(&self) -> Result<(), MetaError> {
-        let queued = counter_get(&self.db.read_tx(), &self.local, KV_PENDING_REPLAY_COUNT)?;
+        let undecided = self.undecided_replays()?;
         self.replays_queued
-            .store(queued != 0, std::sync::atomic::Ordering::SeqCst);
+            .store(undecided != 0, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -9275,6 +9324,9 @@ impl Meta {
                 return Ok(cached.clone());
             }
         }
+        #[cfg(any(test, feature = "test-util"))]
+        self.queue_builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let snap = std::sync::Arc::new(QueueSnapshot::build(gen, read_pending_replays(&r, self)?));
         *self.queue_cache.lock().unwrap() = Some(snap.clone());
         Ok(snap)
@@ -9359,12 +9411,7 @@ impl Meta {
         };
         let mut row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
         row.refused = Some(refusal);
-        tx.insert(
-            &self.pending_replay,
-            seq_key(queue_seq),
-            postcard::to_allocvec(&row)?,
-        );
-        counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
+        put_queued_tx(&mut tx, self, queue_seq, &row)?;
         tx.commit()?;
         Ok(())
     }
@@ -9383,12 +9430,7 @@ impl Meta {
             return Ok(());
         }
         row.foreign = true;
-        tx.insert(
-            &self.pending_replay,
-            seq_key(queue_seq),
-            postcard::to_allocvec(&row)?,
-        );
-        counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
+        put_queued_tx(&mut tx, self, queue_seq, &row)?;
         tx.commit()?;
         Ok(())
     }
@@ -9444,10 +9486,7 @@ impl Meta {
         row.refused = Some(refusal);
         let key = format!("{SET_ASIDE_PREFIX}{queue_seq:016x}");
         tx.insert(&self.local, key, postcard::to_allocvec(&row)?);
-        tx.remove(&self.pending_replay, seq_key(queue_seq));
-        tx.remove(&self.local, replay_dest_key(queue_seq));
-        counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
-        counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_COUNT, -1)?;
+        remove_queued_tx(&mut tx, self, queue_seq)?;
         tx.commit()?;
         self.session.notify();
         Ok(())
@@ -9471,12 +9510,7 @@ impl Meta {
     /// accepted, found already completed, or refused and materialized.
     pub fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
-        if tx.get(&self.pending_replay, seq_key(queue_seq))?.is_some() {
-            tx.remove(&self.pending_replay, seq_key(queue_seq));
-            tx.remove(&self.local, replay_dest_key(queue_seq));
-            counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
-            counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_COUNT, -1)?;
-        }
+        remove_queued_tx(&mut tx, self, queue_seq)?;
         tx.commit()?;
         // Plan 30 §M6: a read waiting on this replay's keys may go.
         self.session.notify();
@@ -9487,6 +9521,39 @@ impl Meta {
 #[cfg(test)]
 mod replay_destination_tests {
     use super::*;
+
+    /// An entry an operator's drop turned into the placeholder of another node's
+    /// row waits for its requester, maybe for good: it is no undecided change of
+    /// this node's own any more, and what holds a stream's ops is gone with it.
+    #[test]
+    fn a_placeholder_is_no_undecided_change() {
+        let meta = Meta::open_in_memory().unwrap();
+        let rid = Rid {
+            node: 7,
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = MutateOp::Mkdir {
+            parent: 1,
+            name: "d".into(),
+            ino: 9,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        };
+        meta.queue_replay(rid, &op, &LockTag::NONE).unwrap();
+        assert!(!meta.stream_causes_shipped());
+        let key = meta.pending_replays().unwrap()[0].queue_seq;
+        let mut tx = meta.db.write_tx();
+        mark_queued_class_tx(&mut tx, &meta, key, RowCommit::ARCHIVE).unwrap();
+        let keys = TouchSet::from_op(&op);
+        let marked = mark_await_retry_tx(&mut tx, &meta, key, keys, 0, &|_| true).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(marked, Some(rid), "premise");
+        assert!(meta.pending_replays().unwrap()[0].is_await_retry());
+        assert_eq!(meta.undecided_replays().unwrap(), 0);
+        assert!(meta.stream_causes_shipped());
+    }
 
     /// A destination belongs to the row and the rid it was chosen for.
     #[test]

@@ -288,6 +288,10 @@ pub(crate) const KV_USAGE_FILES: &str = "usage_files";
 ///   `journal_tx` scans start past the shipped history's tombstones.
 pub(crate) const KV_SPEC_LIVE_COUNT: &str = "spec_live_count";
 pub(crate) const KV_PENDING_REPLAY_COUNT: &str = "pending_replay_count";
+/// The rows in `pending_replay` that are changes of this node's own as the root
+/// and wait to run again (`spec::undecided_own_change`): what an op of a stream
+/// held here waits for (`Meta::taken_back_ahead`).
+pub(crate) const KV_UNDECIDED_REPLAY_COUNT: &str = "undecided_replay_count";
 /// Bumped, in the same transaction, by every change to `pending_replay`:
 /// what the queue snapshot cache ([`spec::QueueSnapshot`]) is valid for.
 pub(crate) const KV_PENDING_REPLAY_GEN: &str = "pending_replay_gen";
@@ -1104,6 +1108,9 @@ pub struct Meta {
     /// How many looks the replay queue took for one.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) queue_looks: AtomicU64,
+    /// Tests: how often the replay queue was decoded (`Meta::queue_snapshot`).
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) queue_builds: AtomicU64,
     /// Through this journal seq no row that is not a delegate-stream row and
     /// changed a name is left unshipped (`Meta::unshipped_root_change`'s memo).
     pub(crate) root_changes_clear: AtomicU64,
@@ -1113,8 +1120,9 @@ pub struct Meta {
         std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, crate::rid::Rid>>,
     >,
     pub(crate) root_changes_were_stranded: AtomicBool,
-    /// Whether the replay queue may hold an entry (`Meta::taken_back_ahead`):
-    /// raised before the entry's commit, and at the open.
+    /// Whether the replay queue may hold an undecided change of this node's own
+    /// (`Meta::taken_back_ahead`): raised before the entry's commit, and at the
+    /// open.
     pub(crate) replays_queued: AtomicBool,
     /// How many times a ship plan, a retirement or an ack took a held-set
     /// path (plan 30 §M4 round 2). Only ever moves while something is
@@ -2005,6 +2013,8 @@ impl Meta {
             causes_tip: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             queue_looks: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            queue_builds: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             cause_looks: AtomicU64::new(0),
             root_changes_clear: AtomicU64::new(0),

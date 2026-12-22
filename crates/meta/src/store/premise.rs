@@ -330,7 +330,8 @@ impl Meta {
     /// - the member copy, if its answer was to wait for a commit: until it is back
     ///   as for a read of its keys ([`Self::member_copy_touches`]).
     ///
-    /// Two loads while there is none.
+    /// Two loads while there is none, and one counter more until the next op of a
+    /// stream held here is journaled after the last was decided.
     ///
     /// # Errors
     /// A store read that failed.
@@ -346,7 +347,7 @@ impl Meta {
         if let Some((seq, rid, inos)) = self.root_row_held(rid) {
             return Ok(Some(CauseRow { seq, rid, inos }));
         }
-        if !self.replays_queued.load(SeqCst) {
+        if !self.replays_queued.load(SeqCst) || self.undecided_replays()? == 0 {
             return Ok(None);
         }
         #[cfg(any(test, feature = "test-util"))]
@@ -363,12 +364,8 @@ impl Meta {
             .enumerate()
             .take(own.unwrap_or(usize::MAX))
         {
-            if e.gen != 0 || e.refused.is_some() || e.is_await_retry() {
-                continue;
-            }
-            let keys = snap.keys_of(i, &|_, _| None);
-            let shows_nothing = keys.dentries.is_empty() && keys.inos.is_empty();
-            if !shows_nothing && self.completed_outcome(e.rid)?.is_none() {
+            if e.is_undecided_own_change() && self.completed_outcome(e.rid)?.is_none() {
+                let keys = snap.keys_of(i, &|_, _| None);
                 let mut inos: Vec<u64> = keys.inos.iter().copied().collect();
                 inos.sort_unstable();
                 return Ok(Some(CauseRow {
@@ -381,11 +378,22 @@ impl Meta {
         Ok(None)
     }
 
-    /// The queue is empty again: the next look is one load. Called with the
-    /// writer lock held, so no entry is on its way into it.
-    fn forget_empty_queue(&self) -> Result<(), MetaError> {
+    /// How many changes of this node's own wait in the replay queue: one
+    /// counter, not a look at the queue.
+    pub(crate) fn undecided_replays(&self) -> Result<u64, MetaError> {
+        super::read_faults::check("replay queue count")?;
+        super::counter_get(
+            &self.db.read_tx(),
+            &self.local,
+            super::KV_UNDECIDED_REPLAY_COUNT,
+        )
+    }
+
+    /// No such change waits any more: the next look is one load. Called with the
+    /// writer lock held, so none is on its way into the queue.
+    fn forget_decided_replays(&self) -> Result<(), MetaError> {
         use std::sync::atomic::Ordering::SeqCst;
-        if self.replays_queued.load(SeqCst) && self.queue_snapshot()?.is_empty() {
+        if self.replays_queued.load(SeqCst) && self.undecided_replays()? == 0 {
             self.replays_queued.store(false, SeqCst);
         }
         Ok(())
@@ -455,12 +463,24 @@ impl Meta {
     /// While it has not (or that cannot be read), such an op is not for the fast
     /// path: the core orders it ([`Self::stream_premise`]). An early look; the
     /// store judges again under its writer lock. A change a strand took back
-    /// counts until it is back ([`Self::taken_back_ahead`]).
+    /// counts until it is back ([`Self::may_have_taken_back`]).
     ///
     /// With nothing pending it costs three loads.
     pub fn stream_causes_shipped(&self) -> bool {
         (!self.causes_pending() || self.look_for_causes().is_ok_and(|left| !left))
-            && self.taken_back_ahead(None).is_ok_and(|left| !left)
+            && !self.may_have_taken_back()
+    }
+
+    /// The early form of [`Self::taken_back_ahead`], which never looks at the
+    /// queue itself: a change that ran again counts until its entry is gone, and
+    /// what cannot be read counts.
+    fn may_have_taken_back(&self) -> bool {
+        !self.root_change_rule_off()
+            && (self.root_row_held(None).is_some()
+                || self
+                    .replays_queued
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && self.undecided_replays().map_or(true, |left| left != 0))
     }
 
     /// The oldest row that keeps [`Self::stream_causes_shipped`] false (`None`:
@@ -678,7 +698,7 @@ impl Meta {
         deps: &Position,
         op: Option<&MutateOp>,
     ) -> Result<(), MetaError> {
-        self.forget_empty_queue()?;
+        self.forget_decided_replays()?;
         // No scope: nobody vouched for the op's `deps`, the strict rule.
         let guard = GUARD.with(|c| c.get()).unwrap_or(AppendGuard::Any);
         let Some(op) = op else {
@@ -1015,6 +1035,68 @@ mod tests {
         }
         let after = meta.queue_looks.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(after, looks, "an empty queue costs a look");
+    }
+
+    /// A queue drained through a stream held here: the judgement of each write
+    /// does not decode the queue, whose entries change with every one of them.
+    #[test]
+    fn a_drained_queue_is_not_decoded_at_each_write() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let meta = Meta::open_in_memory().unwrap();
+        for seq in 1..=50 {
+            meta.queue_replay(rid(1, seq), &create(seq), &LockTag::NONE)
+                .unwrap();
+        }
+        let queue = meta.pending_replays().unwrap();
+        assert_eq!(queue.len(), 50, "premise");
+        for entry in queue {
+            let _core = AppendGuardScope::core(0);
+            run(&meta, &entry.op, entry.rid.seq, Position::ZERO).unwrap();
+            assert!(!meta.stream_causes_shipped(), "its entry is still there");
+            meta.forget_replay(entry.queue_seq).unwrap();
+        }
+        assert!(meta.stream_causes_shipped());
+        assert_eq!(meta.queue_builds.load(SeqCst), 0);
+        run(&meta, &create(51), 51, Position::ZERO).unwrap();
+        assert!(!meta.replays_queued.load(SeqCst), "one load from here on");
+    }
+
+    /// An entry that stays without anything to run (refused, its conflict copy
+    /// not made) holds no op and costs none a look at the queue, also after a
+    /// restart. One queued behind it holds them again.
+    #[test]
+    fn an_entry_that_is_decided_but_stays_costs_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = || crate::Refusal {
+            reason: "x".into(),
+            ts_unix: 1,
+        };
+        {
+            let meta = Meta::open(dir.path()).unwrap();
+            meta.queue_replay(rid(1, 1), &create(1), &LockTag::NONE)
+                .unwrap();
+            assert!(!meta.stream_causes_shipped(), "undecided");
+            let queued = meta.pending_replays().unwrap()[0].queue_seq;
+            meta.mark_replay_refused(queued, refusal()).unwrap();
+            assert!(meta.stream_causes_shipped());
+            run(&meta, &create(2), 2, Position::ZERO).unwrap();
+            assert!(!meta.replays_queued.load(SeqCst));
+            // Refused again: it is not counted out twice.
+            meta.mark_replay_refused(queued, refusal()).unwrap();
+        }
+        let meta = Meta::open(dir.path()).unwrap();
+        assert!(!meta.replays_queued.load(SeqCst));
+        meta.queue_replay(rid(1, 3), &create(3), &LockTag::NONE)
+            .unwrap();
+        assert_eq!(meta.undecided_replays().unwrap(), 1);
+        assert!(!meta.stream_causes_shipped());
+        assert!(meta.taken_back_ahead(None).unwrap());
+        for entry in meta.pending_replays().unwrap() {
+            meta.forget_replay(entry.queue_seq).unwrap();
+        }
+        assert_eq!(meta.undecided_replays().unwrap(), 0);
+        assert!(meta.stream_causes_shipped());
     }
 
     /// A strand empties the journal of the append without the log having it:
