@@ -4131,7 +4131,8 @@ one mutation, killed (its named test fails).
 | the store is probed, or the limits are judged, before the directory | `a_directory_behind_the_record_is_refused_before_any_write`, `a_copy_behind_a_record_at_its_limit_is_refused_not_re_enrolled` |
 | a failed extension is repeated at once | `failing_extensions_are_asked_for_once_per_wait` |
 | an extension that waited for another does not look again | `extensions_wanted_together_are_asked_for_once` |
-| a local bucket does not sync `mounts/` and `nodes/` | `a_local_bucket_syncs_the_identity_records` |
+| a local bucket syncs nothing, or not the directories above an object, or not after a create that found it, a `HEAD`, a delete, a copy or a multipart upload | `local_dir::tests::*_survives_a_power_cut` |
+| a failed `fsync` of a local bucket is forgotten | `a_failed_sync_is_never_taken_back`, `object_stores_own_sync_failure_is_remembered` |
 | on a local bucket a read confirms the record, an errored write is adopted, or an extension takes a recorded range as it is | `an_unsynced_record_of_a_local_directory_is_never_confirmed`, `a_local_bucket_that_loses_an_unsynced_record_never_refuses_the_true_directory` |
 | the repair works on an older copy, over a write in between, on a retired node, or forgets the directory's ino range | `a_record_that_went_back_is_repaired_by_its_own_command_only`, `a_repair_loses_to_a_write_in_between`, `a_refused_start_changes_nothing_in_the_bucket` |
 

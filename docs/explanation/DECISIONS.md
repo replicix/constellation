@@ -10713,14 +10713,22 @@ repeated its inos:
   (`--no-newer-directory`). It repairs the record, not the rest of a bucket that
   went back. Repairing without being asked was rejected: the same evidence is
   there when an old copy meets a bucket that went back even further.
-- **The local directory backend syncs `mounts/` and `nodes/`.** A nonce is
-  confirmed, synced, once the record holds it, and dropped nonces are not owned
-  any more, so a record that a power loss takes back would leave the node's own
-  directory refused for good. The engine's local store therefore syncs these two
-  prefixes, with their directories, before a write returns; and since a write
-  that failed or whose process died may have been renamed into place and not
-  synced, a nonce is confirmed there only by a write of this mount that
-  returned, never by a read.
+- **A local directory bucket answers only for what is on disk.**
+  `object_store` publishes a file there by a rename or a link and, by default,
+  syncs nothing, so a log segment or a chunk counted as shipped, the node let
+  go of its own copy, and a power loss took both. The engine's local store
+  (`local_dir.rs`) turns `object_store`'s `fsync` on (file before the name is
+  published, then its directory) and adds what that leaves out. Before it says
+  an object is there (a write, a create-only write that found it, a `HEAD`) it
+  syncs the file and every directory up to the bucket's root, since another
+  writer may have made a directory, or the object, and not synced it yet; a
+  delete syncs the directories too, so a deleted object does not come back;
+  and opening the bucket syncs the names leading to it, within its file
+  system. After a failed `fsync` the process refuses every further write and
+  `HEAD` until it is started again, because the kernel reports a lost write
+  once. `GET` and `LIST` claim nothing about the disk. All prefixes, no
+  option to turn it off. A mount record's nonce is still confirmed only by a
+  write of this mount that returned, never by a read.
 - **Upgrade note.** The binary that preceded the nonce (never deployed) wrote
   records without local nonces; no backward compatibility is kept for it. The
   conditional-update probe uses the bucket prefix `mount-probes/`: a deployment

@@ -9,6 +9,8 @@ after `cargo build -p constellation --release`) and a filesystem called `demo`.
 The name is yours to choose; it is a local handle (like a `zpool` name) and
 every later command must use the same one. To follow along without S3, use a
 local directory as the backend: `--s3 /var/tmp/demo-bucket` (single node only).
+Every write to such a bucket is synced to disk before it counts, so it survives
+a power loss as far as that one disk does.
 
 ## 1. Create
 

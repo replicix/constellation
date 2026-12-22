@@ -122,10 +122,8 @@ pub async fn open_backend_described_with(
         if !path.starts_with('/') {
             bail!("backend must be s3://bucket/prefix, file:///path, or an absolute path (got {url:?})");
         }
-        std::fs::create_dir_all(path)
-            .with_context(|| format!("creating local backend dir {path:?}"))?;
-        let local =
-            LocalDirStore::new(path).with_context(|| format!("opening local backend {path:?}"))?;
+        let local = crate::local_dir::LocalDirStore::open(path)
+            .with_context(|| format!("opening local backend {path:?}"))?;
         let info = BackendInfo {
             kind: BackendKind::LocalDir,
             url: url.to_string(),
@@ -626,126 +624,6 @@ struct CountingStore {
     inner: Arc<dyn ObjectStore>,
 }
 
-/// The local directory backend. `object_store` publishes an object by a
-/// rename or a link and syncs nothing; the objects a node's identity rests on
-/// are synced, with their directory, before the write returns: a state
-/// directory records, synced, that its mount record landed, and a power loss
-/// that took the record back would leave the node's own directory refused for
-/// good (ADR-93).
-#[derive(Debug)]
-struct LocalDirStore {
-    plain: object_store::local::LocalFileSystem,
-    synced: object_store::local::LocalFileSystem,
-}
-
-impl LocalDirStore {
-    fn new(path: &str) -> object_store::Result<Self> {
-        let open = |sync| {
-            Ok::<_, object_store::Error>(
-                object_store::local::LocalFileSystem::new_with_prefix(path)?
-                    .with_automatic_cleanup(true)
-                    .with_fsync(sync),
-            )
-        };
-        Ok(Self {
-            plain: open(false)?,
-            synced: open(true)?,
-        })
-    }
-
-    /// The store that writes `location`.
-    fn writer(&self, location: &object_store::path::Path) -> &object_store::local::LocalFileSystem {
-        let identity = location
-            .parts()
-            .next()
-            .is_some_and(|p| matches!(p.as_ref(), "mounts" | "nodes"));
-        if identity {
-            &self.synced
-        } else {
-            &self.plain
-        }
-    }
-}
-
-impl std::fmt::Display for LocalDirStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.plain)
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for LocalDirStore {
-    async fn put_opts(
-        &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.writer(location)
-            .put_opts(location, payload, opts)
-            .await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.writer(location)
-            .put_multipart_opts(location, opts)
-            .await
-    }
-    async fn get_opts(
-        &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        self.plain.get_opts(location, options).await
-    }
-    async fn get_ranges(
-        &self,
-        location: &object_store::path::Path,
-        ranges: &[std::ops::Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
-        self.plain.get_ranges(location, ranges).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<
-            'static,
-            object_store::Result<object_store::path::Path>,
-        >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
-        self.plain.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.plain.list(prefix)
-    }
-    fn list_with_offset(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-        offset: &object_store::path::Path,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.plain.list_with_offset(prefix, offset)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.plain.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.writer(to).copy_opts(from, to, options).await
-    }
-}
-
 impl std::fmt::Display for CountingStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.inner)
@@ -848,25 +726,6 @@ impl ObjectStore for CountingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A local bucket syncs what a node's identity rests on, and only that.
-    #[test]
-    fn a_local_bucket_syncs_the_identity_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalDirStore::new(dir.path().to_str().unwrap()).unwrap();
-        for (key, synced) in [
-            ("mounts/0000000000000001.json", true),
-            ("nodes/0000000000000001.json", true),
-            ("mount-probes/x.json", false),
-            ("chunks/nodes/x", false),
-        ] {
-            let writer = format!("{:?}", store.writer(&key.into()));
-            assert!(
-                writer.contains(&format!("fsync: {synced}")),
-                "{key}: {writer}"
-            );
-        }
-    }
 
     /// An answer — a 404 included — is progress; a transport failure is
     /// not.
