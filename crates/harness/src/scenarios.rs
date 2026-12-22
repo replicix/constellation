@@ -3197,6 +3197,7 @@ fn nothing_lost(
 
 fn never_deletes(_seed: u64) -> Result<()> {
     let (env, root) = setup("never-deletes")?;
+    let _proxy = env.s3_proxy()?;
     let counter = env.counting_proxy()?;
     let prefix = format!("never-deletes-{}", ts());
     let backend = format!("s3://{BUCKET}/{prefix}");
@@ -3432,7 +3433,7 @@ fn bounded_output(
 
 /// Object keys under `prefix` (one LIST page; the scenarios below list a
 /// few dozen keys at most).
-fn raw_keys(endpoint: &str, prefix: &str) -> Result<Vec<String>> {
+pub(crate) fn raw_keys(endpoint: &str, prefix: &str) -> Result<Vec<String>> {
     let body = crate::s3auth::get(&format!("{endpoint}/{BUCKET}?list-type=2&prefix={prefix}"))
         .call()
         .with_context(|| format!("listing {prefix}"))?

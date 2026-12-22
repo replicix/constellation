@@ -511,6 +511,8 @@ impl Audit {
 struct Stats {
     snapshots_created: u64,
     snapshots_deleted: u64,
+    /// `(root, name)` of every snapshot ever created.
+    created: Vec<(String, String)>,
     clones_created: u64,
     clones_deleted: u64,
     verifies: u64,
@@ -647,6 +649,9 @@ fn live(seed: u64) -> Result<()> {
         )?;
         snapshots.push(origin.clone());
         stats.snapshots_created += 1;
+        stats
+            .created
+            .push((origin.root.clone(), origin.name.clone()));
 
         if round == 1 && !clones.is_empty() {
             let clone_root = clones[0].clone();
@@ -660,6 +665,9 @@ fn live(seed: u64) -> Result<()> {
             )?;
             snapshots.push(clone_snap.clone());
             stats.snapshots_created += 1;
+            stats
+                .created
+                .push((clone_snap.root.clone(), clone_snap.name.clone()));
             let dest = format!("/c{next_clone}");
             next_clone += 1;
             create_clone(
@@ -757,7 +765,7 @@ fn live(seed: u64) -> Result<()> {
     remove_root(&client, &mut oracle, &audit, "/tree")?;
 
     assert_replica_clean(&client)?;
-    assert_prefix_empty(&env.direct_endpoint, &format!("{prefix}/snaps/"), "snaps/")?;
+    assert_only_deleted_snapshots_left(&client, &env.direct_endpoint, &prefix, &stats.created)?;
     audit.event(None, "gc", None, None, json!({}))?;
     assert_every_chunk_waits(&client).context("after the cleanup GC")?;
     client.unmount()?;
@@ -1125,13 +1133,23 @@ fn replay(path: &Path, no_sleep: bool) -> Result<()> {
     let mut oracle = Oracle::open(&temp.path().join("oracle.db"))?;
     let mut previous = 0;
     let mut events = 0u64;
+    let mut created = Vec::new();
     for line in lines {
         let event: Event = serde_json::from_str(&line?)?;
         if !no_sleep && event.t_ms > previous {
             std::thread::sleep(Duration::from_millis(event.t_ms - previous));
         }
         previous = event.t_ms;
-        apply_event(&event, &client, &mut oracle, &env, &prefix)?;
+        if event.op == "snapshot_create" {
+            created.push((
+                event.root.clone().unwrap_or_default(),
+                arg_str(&event, "name")?.to_string(),
+            ));
+        }
+        apply_event(&event, &client, &mut oracle)?;
+        if event.op == "gc" {
+            assert_only_deleted_snapshots_left(&client, &env.direct_endpoint, &prefix, &created)?;
+        }
         events += 1;
     }
     client.unmount()?;
@@ -1143,13 +1161,7 @@ fn replay(path: &Path, no_sleep: bool) -> Result<()> {
     Ok(())
 }
 
-fn apply_event(
-    event: &Event,
-    client: &Client,
-    oracle: &mut Oracle,
-    env: &S3Env,
-    bucket_prefix: &str,
-) -> Result<()> {
+fn apply_event(event: &Event, client: &Client, oracle: &mut Oracle) -> Result<()> {
     let root = event.root.as_deref().unwrap_or("");
     let rel = event.path.as_deref().unwrap_or("");
     let path = mount_path(&client.mnt, root).join(rel);
@@ -1232,11 +1244,6 @@ fn apply_event(
         }
         "gc" => {
             assert_replica_clean(client)?;
-            assert_prefix_empty(
-                &env.direct_endpoint,
-                &format!("{bucket_prefix}/snaps/"),
-                "replay snaps/",
-            )?;
             assert_every_chunk_waits(client).context("replay GC")?;
             return Ok(());
         }
@@ -1280,11 +1287,41 @@ fn assert_replica_clean(client: &Client) -> Result<()> {
     Ok(())
 }
 
-fn assert_prefix_empty(endpoint: &str, prefix: &str, what: &str) -> Result<()> {
-    let body = crate::s3auth::get(&format!("{endpoint}/{BUCKET}?list-type=2&prefix={prefix}"))
-        .call()?
-        .into_string()?;
-    anyhow::ensure!(!body.contains("<Key>"), "{what} is not empty: {body}");
+/// After every snapshot was deleted: a delete drops the row and keeps the
+/// object (ADR-95). So none is listed, and `snaps/` holds exactly one
+/// object for each creation, under a key of its own, naming it. `created`
+/// is every creation's `(root, name)`.
+fn assert_only_deleted_snapshots_left(
+    client: &Client,
+    endpoint: &str,
+    bucket_prefix: &str,
+    created: &[(String, String)],
+) -> Result<()> {
+    let rows = client.snapshot_rows()?;
+    anyhow::ensure!(rows.is_empty(), "snapshots remain: {rows:?}");
+    let keys = crate::scenarios::raw_keys(endpoint, &format!("{bucket_prefix}/snaps/"))?;
+    let mut left = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let record: serde_json::Value = crate::s3auth::get(&format!("{endpoint}/{BUCKET}/{key}"))
+            .call()
+            .with_context(|| format!("reading {key}"))?
+            .into_json()?;
+        let field = |name: &str| {
+            record[name]
+                .as_str()
+                .map(str::to_string)
+                .with_context(|| format!("{key} has no {name}: {record}"))
+        };
+        left.push((field("path")?, field("name")?));
+    }
+    let mut expected = created.to_vec();
+    expected.sort();
+    left.sort();
+    anyhow::ensure!(
+        left == expected,
+        "snaps/ should hold one object per deleted snapshot: expected {expected:?}, \
+         found {left:?} under {keys:?}"
+    );
     Ok(())
 }
 

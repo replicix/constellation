@@ -1727,8 +1727,10 @@ target, mtime, and mode.
 
 The final round deliberately leaves an origin file, snapshot, and clone for one
 last verification before cleanup. Cleanup requires an empty replica snapshot
-table and root namespace, empty bucket `snaps/`, then runs zero-horizon orphan
-GC and requires `chunks/` to be empty; coordination prefixes remain allowed.
+table and root namespace, and no listed snapshot. Deletion being switched off
+(ADR-95), bucket `snaps/` must hold exactly one object per snapshot ever
+created, naming it, and a zero-horizon GC round must count every chunk as
+waiting and delete none.
 Every successful mutation and lifecycle boundary is flushed as JSONL. Preserve
 the trail outside the scenario temp directory and replay either with original
 timing or immediately:

@@ -516,6 +516,10 @@ impl S3Env {
             .endpoint
             .strip_prefix("http://")
             .context("S3 endpoint is not http://")?;
+        // The endpoint is the fault proxy's port: nothing listens there
+        // until `s3_proxy` has made the proxy.
+        std::net::TcpStream::connect(upstream)
+            .with_context(|| format!("nothing serves {upstream}; call s3_proxy() first"))?;
         CountingProxy::start(upstream)
     }
 }
