@@ -29,6 +29,9 @@ use constellation_meta::{Meta, MetaStore, MutateOp, MutateOutcome, Refusal, Rid}
 use constellation_types::Code;
 use std::sync::atomic::Ordering;
 
+/// [`MutateOp::SetXattr::mode`]: refuse a name that is there.
+const XATTR_CREATE: u8 = 1;
+
 /// Send `op` down the ordinary submit path (holder-local execution, or a
 /// forward to the holder) and wait for the outcome. `None` if the sync
 /// task is gone or the op ended in doubt.
@@ -56,6 +59,8 @@ async fn submit(
 
 // --------------------------------------------------------- conflict copies
 
+type Xattrs = Vec<(String, Vec<u8>)>;
+
 /// What a copy is. A symlink's copy is a symlink with the same target,
 /// made in one step.
 #[derive(Debug)]
@@ -75,6 +80,20 @@ struct ConflictCopy {
     kind: CopyKind,
     manifest: Option<(Vec<u8>, u64)>,
     owner: Option<(u32, u32, u32)>,
+    /// Set with the content (a copy without content keeps its own time).
+    mtime_ns: Option<i64>,
+    xattrs: Xattrs,
+}
+
+fn xattrs_of(meta: &Meta, ino: Ino) -> anyhow::Result<Xattrs> {
+    let mut all = Vec::new();
+    for name in meta.list_xattrs(ino)? {
+        let value = meta
+            .get_xattr(ino, &name)?
+            .with_context(|| format!("xattr {name} of {ino} went away while being exported"))?;
+        all.push((name, value));
+    }
+    Ok(all)
 }
 
 /// The copy of the symlink `ino`.
@@ -92,7 +111,11 @@ fn symlink_of(meta: &Meta, ino: Ino) -> anyhow::Result<CopyKind> {
 /// An `Err` is a read that failed: the copy it would have described may be
 /// incomplete, so there is none yet and the entry stays queued.
 fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCopy>> {
-    let at_ino = |ino: Ino, manifest: Option<(Vec<u8>, u64)>| -> anyhow::Result<ConflictCopy> {
+    // `mtime_ns`: the op's own, over the local file's.
+    let at_ino = |ino: Ino,
+                  manifest: Option<(Vec<u8>, u64)>,
+                  mtime_ns: Option<i64>|
+     -> anyhow::Result<ConflictCopy> {
         // No parent: unlinked since.
         let parent = meta.parent_of(ino)?.unwrap_or(ROOT_INO);
         let path = meta.path_of(ino)?;
@@ -106,12 +129,19 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             Some(a) if a.kind == InodeKind::Symlink => (symlink_of(meta, ino)?, None),
             _ => (CopyKind::File, manifest),
         };
+        // A directory's are about the directory, not a file's copy.
+        let xattrs = match &attr {
+            Some(a) if a.kind != InodeKind::Dir => xattrs_of(meta, ino)?,
+            _ => Xattrs::new(),
+        };
         Ok(ConflictCopy {
             parent,
             name,
             kind,
             manifest,
+            mtime_ns: mtime_ns.or(attr.as_ref().map(|a| a.mtime_ns)),
             owner: attr.map(|a| (a.uid, a.gid, a.mode)),
+            xattrs,
         })
     };
     let copy = match op {
@@ -127,6 +157,8 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             name: name.clone(),
             kind: CopyKind::Dir,
             manifest: None,
+            mtime_ns: None,
+            xattrs: Xattrs::new(),
             owner: Some((*uid, *gid, *mode)),
         },
         MutateOp::Create {
@@ -149,6 +181,8 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             name: name.clone(),
             kind: CopyKind::File,
             manifest: None,
+            mtime_ns: None,
+            xattrs: Xattrs::new(),
             owner: Some((*uid, *gid, *mode)),
         },
         MutateOp::Symlink {
@@ -163,6 +197,8 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             name: name.clone(),
             kind: CopyKind::Symlink(target.clone()),
             manifest: None,
+            mtime_ns: None,
+            xattrs: Xattrs::new(),
             owner: Some((*uid, *gid, 0o600)),
         },
         MutateOp::Link { parent, name, ino } => {
@@ -176,6 +212,8 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
                 name: name.clone(),
                 kind,
                 manifest: None,
+                mtime_ns: None,
+                xattrs: Xattrs::new(),
                 owner: attr.map(|a| (a.uid, a.gid, a.mode)),
             }
         }
@@ -187,6 +225,8 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             mode,
             uid,
             gid,
+            mtime_ns,
+            xattrs,
             ..
         } => ConflictCopy {
             parent: *parent,
@@ -194,14 +234,17 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
             kind: CopyKind::File,
             manifest: Some((manifest.clone(), *size)),
             owner: Some((*uid, *gid, *mode)),
+            mtime_ns: Some(*mtime_ns),
+            xattrs: xattrs.clone(),
         },
         MutateOp::SetManifest {
             ino,
             manifest,
             size,
+            mtime_ns,
             ..
-        } => at_ino(*ino, Some((manifest.clone(), *size)))?,
-        MutateOp::Setattr { ino, .. } => {
+        } => at_ino(*ino, Some((manifest.clone(), *size)), *mtime_ns)?,
+        MutateOp::Setattr { ino, mtime_ns, .. } => {
             let manifest = match meta.manifest(*ino)? {
                 Some(manifest) => {
                     let attr = meta
@@ -211,7 +254,7 @@ fn conflict_copy(meta: &Meta, op: &MutateOp) -> anyhow::Result<Option<ConflictCo
                 }
                 None => None,
             };
-            at_ino(*ino, manifest)?
+            at_ino(*ino, manifest, *mtime_ns)?
         }
         MutateOp::Unlink { .. }
         | MutateOp::Rmdir { .. }
@@ -418,6 +461,23 @@ fn inspect<'a>(
     })
 }
 
+/// Whether the holder's refusal to set an xattr is final: retrying would
+/// keep the content waiting for it.
+fn xattr_cannot_be_set(code: Code) -> bool {
+    matches!(
+        code,
+        Code::NotSupported
+            | Code::Invalid
+            | Code::Range
+            | Code::TooBig
+            | Code::FileTooBig
+            | Code::NameTooLong
+            | Code::NoSpace
+            | Code::Perm
+            | Code::Access
+    )
+}
+
 /// Make `op`'s conflict copy. `Ok(true)`: the export exists (or there was
 /// nothing to export). An attempt may repeat an earlier one that got any
 /// distance (the replay entry is forgotten only after `Ok(true)`), and the
@@ -516,7 +576,49 @@ async fn export(
         let Some(ino) = lookup_ino(meta, dir, &dest)? else {
             return Ok(false);
         };
-        match inspect(meta, &copy, ino, made)? {
+        // The source's xattrs go on before its content: an entry that
+        // holds the content has had them.
+        let found = inspect(meta, &copy, ino, made)?;
+        let wants_xattrs = match found {
+            Found::Done => copy.manifest.is_none(),
+            Found::Unwritten(..) => true,
+            Found::Taken => false,
+        };
+        if wants_xattrs {
+            for (name, value) in &copy.xattrs {
+                // A file capability is not carried: the copy takes no
+                // privilege, as it takes no setuid bit.
+                if name == "security.capability" {
+                    tracing::warn!(copy = %dest, xattr = %name, "xattr left off a conflict copy");
+                    continue;
+                }
+                // One already there is an earlier attempt's, or the user's.
+                if meta.get_xattr(ino, name)?.is_some() {
+                    continue;
+                }
+                let set = MutateOp::SetXattr {
+                    ino,
+                    name: name.clone(),
+                    value: value.clone(),
+                    mode: XATTR_CREATE,
+                };
+                match send(set).await {
+                    Some(MutateOutcome::Accepted { .. })
+                    | Some(MutateOutcome::Exists { .. })
+                    | Some(MutateOutcome::Errno(Code::Exists)) => {}
+                    Some(MutateOutcome::Errno(code)) if xattr_cannot_be_set(code) => {
+                        tracing::warn!(
+                            copy = %dest,
+                            xattr = %name,
+                            code = code.name(),
+                            "xattr left off a conflict copy"
+                        );
+                    }
+                    outcome => return not_yet(outcome),
+                }
+            }
+        }
+        match found {
             Found::Done => break,
             Found::Taken => {}
             Found::Unwritten(manifest, size) => {
@@ -529,7 +631,7 @@ async fn export(
                     base_manifest: Some(Vec::new()),
                     manifest: manifest.to_vec(),
                     size,
-                    mtime_ns: None,
+                    mtime_ns: copy.mtime_ns,
                     ctime_ns: None,
                 };
                 // Done on `Accepted`, or once the export is seen there; no
@@ -1439,6 +1541,10 @@ mod tests {
         let d = x.meta.mkdir(x.parent, "d", 0o755, 1000, 1000).unwrap().ino;
         let ino = x.meta.create(d, "f", 0o640, 1000, 1001).unwrap().ino;
         write(&x.meta, ino, EXPORT);
+        set_xattrs(&x.meta, ino);
+        x.meta
+            .setattr(ino, None, None, None, None, None, Some(5))
+            .unwrap();
         x.op = match kind {
             "setattr" => MutateOp::Setattr {
                 ino,
@@ -1469,6 +1575,8 @@ mod tests {
         let ino = x.meta.lookup(x.dir(), &name).unwrap().unwrap().ino;
         let a = x.meta.getattr(ino).unwrap().unwrap();
         assert_eq!((a.uid, a.gid, a.size), (1000, 1001, 17), "{what}");
+        assert_eq!(a.mtime_ns, 5, "{what}");
+        assert_eq!(xattrs_of(&x.meta, ino).unwrap(), xattrs(), "{what}");
         let d = x.meta.lookup(x.parent, "d").unwrap().unwrap().ino;
         for elsewhere in [ROOT_INO, d] {
             assert!(
@@ -1496,7 +1604,15 @@ mod tests {
     #[tokio::test]
     async fn a_failed_read_never_completes_an_export() {
         for kind in ["setattr", "set_manifest"] {
-            for read in ["lookup", "getattr", "manifest", "parent_of", "path_of"] {
+            for read in [
+                "lookup",
+                "getattr",
+                "manifest",
+                "parent_of",
+                "path_of",
+                "list_xattrs",
+                "get_xattr",
+            ] {
                 let mut fired = 0;
                 for skip in 0..12 {
                     let x = local_file(kind);
@@ -1712,5 +1828,144 @@ mod tests {
             }
             assert!(fired > 0, "{kind}");
         }
+    }
+
+    fn xattrs() -> Xattrs {
+        vec![
+            ("user.a".into(), b"1".to_vec()),
+            ("user.b".into(), b"2".to_vec()),
+        ]
+    }
+
+    fn set_xattrs(meta: &Meta, ino: Ino) {
+        for (name, value) in xattrs() {
+            meta.set_xattr(ino, &name, &value, constellation_meta::SetXattrMode::Set)
+                .unwrap();
+        }
+    }
+
+    /// A refused publish with xattrs, a file capability and an mtime.
+    fn publish_with_xattrs() -> Export {
+        let mut x = Export::new();
+        let MutateOp::Publish {
+            xattrs: with,
+            mtime_ns,
+            ..
+        } = &mut x.op
+        else {
+            unreachable!("the export is a publish");
+        };
+        *with = xattrs();
+        with.push(("security.capability".into(), b"cap".to_vec()));
+        *mtime_ns = 123;
+        x
+    }
+
+    #[tokio::test]
+    async fn a_publishs_copy_carries_its_xattrs_owner_mode_and_mtime() {
+        crash_at_every_step(publish_with_xattrs, |x| {
+            let a = only_copy(x, "f");
+            assert_eq!(x.copies()[0].1, some(EXPORT));
+            assert_eq!(
+                (a.uid, a.gid, a.mode & 0o7777, a.mtime_ns),
+                (1000, 1000, 0o600, 123)
+            );
+            assert_eq!(xattrs_of(&x.meta, a.ino).unwrap(), xattrs());
+        })
+        .await;
+    }
+
+    /// A stand-in core that runs `at_xattr` ahead of every xattr step, and
+    /// answers with its outcome instead of executing the step.
+    fn xattr_core(
+        meta: &Arc<Meta>,
+        at_xattr: impl Fn(&Meta, Ino, &str) -> Option<MutateOutcome> + Send + 'static,
+    ) -> tokio::sync::mpsc::UnboundedSender<SyncRequest> {
+        let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel();
+        let meta = meta.clone();
+        tokio::spawn(async move {
+            while let Some(req) = sync_rx.recv().await {
+                let SyncRequest::Submit { op, rid, reply, .. } = req else {
+                    continue;
+                };
+                let answer = match &op {
+                    MutateOp::SetXattr { ino, name, .. } => at_xattr(&meta, *ino, name),
+                    _ => None,
+                };
+                let outcome =
+                    answer.unwrap_or_else(|| match execute_mutate(&meta, &op, Some(rid)) {
+                        Ok(records) => MutateOutcome::Accepted { epoch: 1, records },
+                        Err(e) => constellation_authority::refused_outcome(&e),
+                    });
+                let _ = reply.send(ClientReply::Outcome(outcome));
+            }
+        });
+        sync_tx
+    }
+
+    async fn run_on(x: &Export, core: tokio::sync::mpsc::UnboundedSender<SyncRequest>) -> bool {
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        materialize_remote(&x.meta, &core, &x.forward, 2, x.rid, &x.op, &refusal, &[])
+            .await
+            .unwrap()
+    }
+
+    /// An xattr that cannot be set is left out and the content kept; one not
+    /// set yet keeps the entry.
+    #[tokio::test]
+    async fn an_unsettable_xattr_does_not_cost_the_content() {
+        for (code, done) in [
+            (Code::NoSpace, true),
+            (Code::TooBig, true),
+            (Code::Io, false),
+            (Code::Busy, false),
+        ] {
+            let x = publish_with_xattrs();
+            let core = xattr_core(&x.meta, move |_, _, name| {
+                (name == "user.a").then_some(MutateOutcome::Errno(code))
+            });
+            assert_eq!(run_on(&x, core).await, done, "{code:?}");
+            if !done {
+                assert_eq!(x.copies()[0].1, None, "{code:?}");
+                assert!(x.run(At::Content, 8).await);
+            }
+            let a = only_copy(&x, "f");
+            assert_eq!(x.copies()[0].1, some(EXPORT), "{code:?}");
+            let want = if done { &xattrs()[1..] } else { &xattrs()[..] };
+            assert_eq!(xattrs_of(&x.meta, a.ino).unwrap(), want, "{code:?}");
+        }
+    }
+
+    /// A value the user put on the copy stays: seen by this replica, or set
+    /// at the holder ahead of the step.
+    #[tokio::test]
+    async fn a_users_xattr_on_the_copy_is_not_replaced() {
+        let user = |meta: &Meta, ino: Ino| {
+            meta.set_xattr(
+                ino,
+                "user.a",
+                b"mine",
+                constellation_meta::SetXattrMode::Set,
+            )
+            .unwrap();
+        };
+        let x = publish_with_xattrs();
+        assert!(!x.run(At::Crash, 7).await);
+        user(&x.meta, x.first().1);
+        assert!(x.run(At::Content, 8).await);
+        let mine = |x: &Export| x.meta.get_xattr(only_copy(x, "f").ino, "user.a").unwrap();
+        assert_eq!(mine(&x), some(b"mine"));
+        let x = publish_with_xattrs();
+        let core = xattr_core(&x.meta, move |meta, ino, name| {
+            if name == "user.a" {
+                user(meta, ino);
+            }
+            None
+        });
+        assert!(run_on(&x, core).await);
+        assert_eq!(mine(&x), some(b"mine"));
     }
 }
