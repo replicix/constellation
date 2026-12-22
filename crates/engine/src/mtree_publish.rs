@@ -248,6 +248,8 @@ struct PlannedFacts {
     root: NodeHash,
     facts: LogFacts,
     changed: ChangedOutcomes,
+    /// The tree it is an edit of, whose nodes it shares (`None`: built whole).
+    base: Option<NodeHash>,
 }
 
 #[derive(Clone, Debug)]
@@ -784,7 +786,9 @@ impl TreePublisher {
                 return Ok(Outcome::Deferred);
             }
             Planned::Claiming => {
-                tracing::debug!("metadata publish deferred: the claim marker has not shipped");
+                tracing::debug!(
+                    "metadata publish deferred: a claim marker or a DropHeld has not shipped"
+                );
                 return Ok(Outcome::Deferred);
             }
             Planned::Behind { mine, head } => {
@@ -893,6 +897,7 @@ impl TreePublisher {
         let noted = Arc::clone(&declined);
         let cache = Arc::clone(&self.cache);
         let mine = vector;
+        let facts_base = facts.base;
         let commit = self
             .chain
             .publish(
@@ -901,6 +906,14 @@ impl TreePublisher {
                 payload,
                 move |payload: CommitPayload, winner: &Commit| {
                     let from = spliced.get();
+                    // Only the parent's commit keeps the nodes the facts share
+                    // with its tree, and a GC round that starts from the
+                    // winner may let it go. The next round builds them whole.
+                    if facts_base.is_some() && winner.root(LOG_FACTS) != facts_base {
+                        let why = format!("commit {} replaced the facts", winner.seq);
+                        *noted.lock().expect("declined reason") = Some(why.clone());
+                        return Err(StoreError::Conflict(why));
+                    }
                     match Self::splice(&tree, &cache, &plan, mine, from, winner, payload) {
                         Ok((next, root)) => {
                             spliced.set(Some(root));
@@ -937,6 +950,7 @@ impl TreePublisher {
                     root,
                     facts,
                     changed,
+                    ..
                 } = *facts;
                 self.meta.log_facts_landed(&changed, &facts);
                 self.facts = Some(PublishedFacts {
@@ -1027,7 +1041,13 @@ impl TreePublisher {
         let edits = plan.edits();
         prefetch(tree, winner_root, &edits);
         let root = tree.apply(&winner_root, &edits)?;
-        let packs = blocking(cache, || cache.seal_packs())?;
+        // The packs sealed before the CAS hold the facts' nodes.
+        let mut packs = payload.packs;
+        for pack in blocking(cache, || cache.seal_packs())? {
+            if !packs.contains(&pack) {
+                packs.push(pack);
+            }
+        }
         // The facts stay this batch's: they are what the log says at `mine`,
         // which covers all the winner's reflect.
         let mut roots = payload.roots;
@@ -1124,7 +1144,9 @@ fn plan_facts(
         return Ok(None);
     };
     let small = facts.small.iter().map(|(k, v)| (k.clone(), v.clone()));
-    let root = match base.filter(|_| !facts.whole) {
+    let base = base.filter(|_| !facts.whole);
+    let base_root = base.as_ref().map(|base| base.root);
+    let root = match base {
         Some(base) => {
             let mut edits: BTreeMap<Vec<u8>, Option<Vec<u8>>> =
                 facts.outcomes.iter().cloned().collect();
@@ -1156,6 +1178,7 @@ fn plan_facts(
         root,
         facts,
         changed: changed.clone(),
+        base: base_root,
     }))
 }
 
@@ -1980,6 +2003,8 @@ mod tests {
     struct RaceStore {
         inner: Arc<dyn ObjectStore>,
         staged: std::sync::Mutex<Option<(object_store::path::Path, Vec<u8>)>>,
+        /// The next commit is stored, and its writer hears of an error.
+        lose_reply: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Display for RaceStore {
@@ -2002,6 +2027,16 @@ mod tests {
                     self.inner
                         .put(&path, object_store::PutPayload::from(body))
                         .await?;
+                }
+                if self
+                    .lose_reply
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.inner.put_opts(location, payload, opts).await?;
+                    return Err(object_store::Error::Generic {
+                        store: "RaceStore",
+                        source: "the reply was lost".into(),
+                    });
                 }
             }
             self.inner.put_opts(location, payload, opts).await
@@ -2084,6 +2119,7 @@ mod tests {
         let racer = Arc::new(RaceStore {
             inner: Arc::clone(&fx.store),
             staged: std::sync::Mutex::new(None),
+            lose_reply: Default::default(),
         });
         let mut loser = fx.peer(2, Arc::clone(&racer) as Arc<dyn ObjectStore>, &winner);
         assert!(
@@ -2120,6 +2156,150 @@ mod tests {
             .is_none());
     }
 
+    /// What `commit` says of the log, read by a node with nothing cached:
+    /// the requests of node 9 it knows to be answered.
+    async fn answered(fx: &mut Fixture, commit: &Commit) -> Vec<u64> {
+        let cache = fx.cache(Arc::clone(&fx.store));
+        let named = commit.pack_hashes().unwrap();
+        cache.load_pack_indices(&named).await.unwrap();
+        let root = commit.root(LOG_FACTS).unwrap();
+        let own = NodeStore::get(&*cache, &root);
+        assert!(
+            own.is_ok(),
+            "the commit does not name the pack of its facts"
+        );
+        cache.refresh_catalog().await.unwrap();
+        let tree = Tree::with_config(cache, record::config()).unwrap();
+        let mut entries = Vec::new();
+        let mut cursor = tree.cursor(&root).unwrap();
+        while let Some((k, v)) = cursor.entry().unwrap() {
+            entries.push((k.to_vec(), v.to_vec()));
+            cursor.next().unwrap();
+        }
+        let facts = constellation_meta::LoadedFacts::parse(commit.applied, entries).unwrap();
+        let meta = crate::mtree_publish::test_meta();
+        meta.begin_bootstrap().unwrap();
+        meta.load_log_facts(commit.applied, Some(facts)).unwrap();
+        let known = |seq: &u64| meta.completed_outcome(rid9(*seq)).unwrap().is_some();
+        (0..10).filter(known).collect()
+    }
+
+    fn rid9(seq: u64) -> constellation_meta::Rid {
+        constellation_meta::Rid {
+            node: 9,
+            incarnation: 1,
+            seq,
+        }
+    }
+
+    /// The log's segment `seq` answers request `seq` of node 9 with `mkdir`.
+    fn answer(meta: &Meta, seq: u64, parent: u64) {
+        let records = [
+            LogRecord::Mkdir {
+                parent,
+                name: format!("d{seq}"),
+                ino: 1_000_000 + seq,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            },
+            LogRecord::Completed { rid: rid9(seq) },
+        ];
+        let none = constellation_meta::TouchSet::default();
+        meta.apply_segment_rows(seq, 1, seq, &[], &[], &records, &none)
+            .unwrap();
+    }
+
+    /// Facts that are an edit of the parent's share nodes with it. A commit
+    /// that takes the slot and names others may let a GC round sweep them:
+    /// the batch is not spliced onto it, and the next one builds them whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn facts_edited_from_a_parent_that_was_replaced_are_built_anew() {
+        let mut fx = Fixture::new();
+        let mut first = fx.publisher(1);
+        let da = fx.meta.mkdir(ROOT_INO, "da", 0o755, 0, 0).unwrap().ino;
+        let db = fx.meta.mkdir(ROOT_INO, "db", 0o755, 0, 0).unwrap().ino;
+        publish(&mut first).await.unwrap();
+        let racer = Arc::new(RaceStore {
+            inner: Arc::clone(&fx.store),
+            staged: std::sync::Mutex::new(None),
+            lose_reply: Default::default(),
+        });
+        let mut loser = fx.peer(2, Arc::clone(&racer) as Arc<dyn ObjectStore>, &first);
+        let store = Arc::clone(&fx.store);
+        let mut winner = fx.peer(3, store, &first);
+        // The loser's own commit, whose facts it edits from here on.
+        answer(&loser.meta, 1, da);
+        loser.publisher.publish(1).await.unwrap().unwrap();
+
+        answer(&winner.meta, 1, da);
+        winner
+            .meta
+            .set_xattr(db, "user.w", b"w", constellation_meta::SetXattrMode::Set)
+            .unwrap();
+        let won = winner.publisher.publish(1).await.unwrap().unwrap();
+        stage_for_race(&fx.store, &racer, &won).await;
+
+        answer(&loser.meta, 2, da);
+        let raced = loser.publisher.publish(1).await.unwrap();
+        assert!(raced.is_none(), "facts of a replaced parent were committed");
+        let landed = loser.publisher.publish(1).await.unwrap().unwrap();
+        assert_eq!(landed.parent, won.seq);
+        assert_eq!(answered(&mut fx, &landed).await, [1, 2]);
+    }
+
+    /// Facts built whole are spliced: the commit names the pack they are in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_spliced_commit_names_the_pack_of_its_facts() {
+        let mut fx = Fixture::new();
+        let mut winner = fx.publisher(1);
+        let da = fx.meta.mkdir(ROOT_INO, "da", 0o755, 0, 0).unwrap().ino;
+        let db = fx.meta.mkdir(ROOT_INO, "db", 0o755, 0, 0).unwrap().ino;
+        publish(&mut winner).await.unwrap();
+        let racer = Arc::new(RaceStore {
+            inner: Arc::clone(&fx.store),
+            staged: std::sync::Mutex::new(None),
+            lose_reply: Default::default(),
+        });
+        let mut loser = fx.peer(2, Arc::clone(&racer) as Arc<dyn ObjectStore>, &winner);
+        fx.meta.create(da, "a", 0o644, 0, 0).unwrap();
+        let won = publish(&mut winner).await.unwrap();
+        stage_for_race(&fx.store, &racer, &won).await;
+        answer(&loser.meta, 1, db);
+        let landed = loser.publisher.publish(1).await.unwrap().expect("spliced");
+        assert_eq!(landed.parent, won.seq);
+        assert_eq!(answered(&mut fx, &landed).await, [1]);
+    }
+
+    /// A commit that is stored though its writer heard of an error: no
+    /// change of the facts is lost to the commits after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_whose_reply_was_lost_loses_no_facts() {
+        let mut fx = Fixture::new();
+        let racer = Arc::new(RaceStore {
+            inner: Arc::clone(&fx.store),
+            staged: std::sync::Mutex::new(None),
+            lose_reply: Default::default(),
+        });
+        let mut writer = fx.publisher_on(Arc::clone(&racer) as Arc<dyn ObjectStore>, 1);
+        answer(&fx.meta, 1, ROOT_INO);
+        writer.publish(1).await.unwrap().unwrap();
+        answer(&fx.meta, 2, ROOT_INO);
+        racer
+            .lose_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // (It may find its commit, or not know.)
+        let _ = writer.publish(1).await;
+        assert!(
+            !racer.lose_reply.load(std::sync::atomic::Ordering::SeqCst),
+            "setup"
+        );
+        answer(&fx.meta, 3, ROOT_INO);
+        let landed = writer.publish(1).await.unwrap().unwrap();
+        assert_eq!(answered(&mut fx, &landed).await, [1, 2, 3]);
+    }
+
     /// The other half of §P3: when the difference *does* intersect the
     /// batch, there is no splice to make. Both writers changed the same
     /// directory, so the loser's dentry copies and its parent record
@@ -2136,6 +2316,7 @@ mod tests {
         let racer = Arc::new(RaceStore {
             inner: Arc::clone(&fx.store),
             staged: std::sync::Mutex::new(None),
+            lose_reply: Default::default(),
         });
         let mut loser = fx.peer(2, Arc::clone(&racer) as Arc<dyn ObjectStore>, &winner);
 
@@ -2214,6 +2395,7 @@ mod tests {
         let racer = Arc::new(RaceStore {
             inner: Arc::clone(&fx.store),
             staged: std::sync::Mutex::new(None),
+            lose_reply: Default::default(),
         });
         let mut loser = fx.peer(2, Arc::clone(&racer) as Arc<dyn ObjectStore>, &winner);
 

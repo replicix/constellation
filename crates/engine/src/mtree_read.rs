@@ -71,7 +71,7 @@
 
 use anyhow::{bail, Context, Result};
 use constellation_fs_core::{FileAttr, Ino, InodeKind};
-use constellation_meta::{Meta, TreeInode};
+use constellation_meta::{LoadedFacts, Meta, TreeInode};
 use constellation_mtree::keys::{self, Key};
 use constellation_mtree::record::{self, DentryRecord, InodeRecord, Payload};
 use constellation_mtree::{NodeHash, NodeRef, NodeStore, Tree};
@@ -861,28 +861,37 @@ impl ChainReader {
     }
 }
 
-/// Load the chain head into a fresh replica at `meta`. `None` when the
+/// Load the newest commit into a fresh replica at `meta`. `None` when the
 /// chain is empty (a fresh filesystem) and the caller should fall back to
 /// a genesis replay of the whole log.
 ///
 /// The caller owns tailing: it resumes the log from the returned
 /// commit's `applied` position.
+///
+/// A commit that names facts ([`crate::mtree_publish::LOG_FACTS`]) which the
+/// bucket does not hold, or holds damaged, is passed over for the newest one
+/// before it whose facts can be read: the log after that one says the rest.
+///
+/// # Errors
+/// No retained commit has facts that can be read, though the newest names
+/// some; or the store could not be read, and the bootstrap is tried again.
+/// (Facts are unknown only to a commit that never named any.)
 pub(crate) async fn bootstrap_from_commit(
     reader: &ChainReader,
     meta: Arc<Meta>,
 ) -> Result<Option<Loaded>> {
-    let Some(commit) = reader.head().await? else {
+    let Some(head) = reader.head().await? else {
         return Ok(None);
     };
+    let packs = attach_catalog(&reader.cache).await?;
+    let (commit, facts) = readable_commit(reader, head).await?;
     let root = commit
         .root(SHARD0)
         .with_context(|| format!("commit {} names no shard 0 root", commit.seq))?;
-    let packs = attach_catalog(&reader.cache).await?;
     let tree = reader.tree()?;
     let blobs = reader.blobs.clone();
     let handle = tokio::runtime::Handle::current();
     let started = std::time::Instant::now();
-    let facts = commit.root(crate::mtree_publish::LOG_FACTS);
     let applied = commit.applied;
     let (inodes, dentries) = tokio::task::spawn_blocking(move || {
         let resolver = Resolver {
@@ -890,10 +899,7 @@ pub(crate) async fn bootstrap_from_commit(
             handle: &handle,
         };
         let loaded = load_tree(&tree, &root, &meta, &resolver)?;
-        let facts = facts
-            .map(|root| read_facts(&tree, &root, &handle))
-            .transpose()?;
-        meta.load_log_facts(applied, facts.flatten())?;
+        meta.load_log_facts(applied, facts)?;
         anyhow::Ok(loaded)
     })
     .await
@@ -913,18 +919,66 @@ pub(crate) async fn bootstrap_from_commit(
     }))
 }
 
-/// Every entry of a commit's facts tree. `None` when the bucket does not hold
-/// a node of it, or holds one that is no node: the replica then does not know
-/// the facts, as with a commit that has none.
+/// `head` with its facts, or the newest commit before it that has some which
+/// can be read ([`bootstrap_from_commit`]).
+async fn readable_commit(
+    reader: &ChainReader,
+    head: Commit,
+) -> Result<(Commit, Option<LoadedFacts>)> {
+    let mut commit = head;
+    let mut unreadable = None;
+    loop {
+        match commit.root(crate::mtree_publish::LOG_FACTS) {
+            None if unreadable.is_none() => return Ok((commit, None)),
+            // It says nothing of what the later ones could not say.
+            None => break,
+            Some(root) => {
+                let tree = reader.tree()?;
+                let applied = commit.applied;
+                let handle = tokio::runtime::Handle::current();
+                let read =
+                    tokio::task::spawn_blocking(move || read_facts(&tree, &root, applied, &handle));
+                match read.await.context("facts reading task")?? {
+                    Ok(facts) => return Ok((commit, Some(facts))),
+                    Err(why) => {
+                        tracing::error!(
+                            seq = commit.seq,
+                            why,
+                            "the commit's record of what the log answered is unreadable: \
+                             trying the commit before it"
+                        );
+                        unreadable.get_or_insert((commit.seq, why));
+                    }
+                }
+            }
+        }
+        // (The ones before the oldest retained are gone.)
+        let Some(before) = commit.seq.checked_sub(1) else {
+            break;
+        };
+        match reader.chain.get(before).await? {
+            Some(older) => commit = older,
+            None => break,
+        }
+    }
+    let (seq, why) = unreadable.unwrap_or_default();
+    bail!(
+        "commit {seq} names a record of what the log answered that cannot be read ({why}), \
+         and no retained commit before it has one that can"
+    )
+}
+
+/// The facts of a commit at `applied`, its whole tree at `root`. The inner
+/// error: the bucket does not hold a node of it, or holds something else.
 ///
 /// # Errors
-/// The store could not be read (nothing is said of what it holds): the
-/// bootstrap fails, and is tried again.
+/// The store could not be read (nothing is said of what it holds).
 fn read_facts(
     tree: &Tree<Arc<NodeCache>>,
     root: &NodeHash,
+    applied: u64,
     handle: &tokio::runtime::Handle,
-) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
+) -> Result<std::result::Result<LoadedFacts, String>> {
     let read = || -> std::result::Result<Vec<_>, constellation_mtree::MtreeError> {
         let mut out = Vec::new();
         let mut cursor = tree.cursor(root)?;
@@ -936,7 +990,7 @@ fn read_facts(
     };
     use constellation_mtree::MtreeError::{Malformed, MissingNode, UnsupportedVersion};
     match read() {
-        Ok(entries) => Ok(Some(entries)),
+        Ok(entries) => Ok(LoadedFacts::parse(applied, entries).map_err(|e| e.to_string())),
         // The cache says "missing" of a read that failed too: a node is
         // missing only if the bucket's pack indices, just listed, name none.
         Err(MissingNode(node))
@@ -949,8 +1003,7 @@ fn read_facts(
             bail!("node {node} of what the log answered could not be read")
         }
         Err(error @ (Malformed(_) | MissingNode(_) | UnsupportedVersion { .. })) => {
-            tracing::error!(%error, "the commit's record of what the log answered is unreadable");
-            Ok(None)
+            Ok(Err(error.to_string()))
         }
         Err(e) => Err(e).context("reading what the log answered from the commit"),
     }

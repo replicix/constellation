@@ -2583,6 +2583,15 @@ pub struct HeldStatus {
     /// not shipped yet: until it does, no new commit is made.
     #[serde(default)]
     pub publish_waits_drop: bool,
+    /// This node does not know everything the log said of requests before its
+    /// position (it started from a commit of an older version), and its
+    /// commits say so.
+    #[serde(default)]
+    pub log_facts_unknown: bool,
+    /// Rows of what the log said that this node cannot decode. The commits go
+    /// without them and say that they are not whole.
+    #[serde(default)]
+    pub log_facts_unreadable: u64,
     /// Journaled transactions held back (the seeds and everything that
     /// depends on them).
     pub transactions: u64,

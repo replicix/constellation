@@ -77,11 +77,32 @@ fn publish(meta: &Meta, base: Option<&Tree>) -> Option<Tree> {
     Some(tree)
 }
 
+fn parse(at: u64, tree: &Tree) -> Result<LoadedFacts, MetaError> {
+    LoadedFacts::parse(
+        at,
+        tree.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    )
+}
+
+thread_local! {
+    /// The transaction of a load that fails, counted down.
+    static FAIL_LOAD_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn fail_load() -> Result<(), MetaError> {
+    let left = FAIL_LOAD_AT.get();
+    FAIL_LOAD_AT.set(left.and_then(|n| n.checked_sub(1)));
+    match left {
+        Some(0) => Err(MetaError::Invalid("the test stops the load".into())),
+        _ => Ok(()),
+    }
+}
+
 fn load(at: u64, tree: Option<&Tree>) -> Meta {
     let meta = Meta::open_in_memory().expect("open");
     meta.begin_bootstrap().expect("begin");
-    let entries = tree.map(|t| t.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-    meta.load_log_facts(at, entries).expect("load");
+    let facts = tree.map(|t| parse(at, t).expect("facts"));
+    meta.load_log_facts(at, facts).expect("load");
     meta.set_applied_seq(at).expect("position");
     meta.finish_bootstrap().expect("finish");
     meta
@@ -288,7 +309,7 @@ fn an_edited_tree_is_the_tree_of_every_row() {
         }
         if round == 7 {
             for n in 0..=CHANGED_MAX as u64 {
-                a.completed.note((9, 1, n));
+                a.completed.lock().new.note((9, 1, n));
             }
         }
         tree = publish(&a, Some(&tree)).expect("facts");
@@ -334,15 +355,15 @@ fn a_publish_that_did_not_land_is_made_up_for() {
     assert!(b.completed_outcome(rid(2)).expect("read").is_some());
 }
 
-/// Entries that are missing, of another position or format, or damaged say
-/// nothing: the store holds none of them and knows that it does not know.
+/// Entries that are missing, of another position or format, or damaged are an
+/// error, never taken for facts that are empty or that no commit has.
 #[test]
-fn facts_that_cannot_be_read_are_not_known_never_empty() {
+fn facts_that_cannot_be_read_are_an_error() {
     let a = Meta::open_in_memory().expect("open");
     run(&a, 1);
     ship(&a, 1);
     let good = publish(&a, None).expect("facts");
-    assert!(load(1, Some(&good)).log_facts_whole().expect("read"));
+    parse(1, &good).expect("good facts");
 
     let mut headless = good.clone();
     headless.remove(HEADER);
@@ -356,22 +377,145 @@ fn facts_that_cannot_be_read_are_not_known_never_empty() {
     let format = postcard::to_allocvec(&(FACTS_FORMAT + 1, 1u64)).expect("encode");
     newer.insert(HEADER.to_vec(), format);
     for (what, at, tree) in [
-        ("none", 1, None),
-        ("empty", 1, Some(&Tree::new())),
-        ("another position", 2, Some(&good)),
-        ("no header", 1, Some(&headless)),
-        ("a damaged entry", 1, Some(&damaged)),
-        ("a row no commit carries", 1, Some(&strange)),
-        ("an unknown entry", 1, Some(&unknown)),
-        ("another format", 1, Some(&newer)),
+        ("empty", 1, &Tree::new()),
+        ("another position", 2, &good),
+        ("no header", 1, &headless),
+        ("a damaged entry", 1, &damaged),
+        ("a row no commit carries", 1, &strange),
+        ("an unknown entry", 1, &unknown),
+        ("another format", 1, &newer),
     ] {
-        let b = load(at, tree);
-        assert!(!b.log_facts_whole().expect("read"), "{what}");
-        assert_eq!(b.completed_outcome(rid(1)).expect("read"), None, "{what}");
-        // And a commit it publishes says no more than it knows.
-        let next = load(at, publish(&b, None).as_ref());
-        assert!(!next.log_facts_whole().expect("read"), "{what}");
+        assert!(parse(at, tree).is_err(), "{what}");
     }
+    let facts = parse(1, &good).expect("facts");
+    let b = Meta::open_in_memory().expect("open");
+    b.begin_bootstrap().expect("begin");
+    b.load_log_facts(2, Some(facts))
+        .expect_err("a load at another position");
+}
+
+/// A commit from before there were facts: the store knows that it does not
+/// know them, and a commit it publishes says no more.
+#[test]
+fn a_commit_without_facts_leaves_them_unknown() {
+    let b = load(1, None);
+    assert!(!b.log_facts_whole().expect("read"));
+    let next = load(1, publish(&b, None).as_ref());
+    assert!(!next.log_facts_whole().expect("read"));
+}
+
+/// A load that stops half-way leaves a store that never says it knows the
+/// facts, and facts go only into a store that is being loaded.
+#[test]
+fn a_load_that_stops_leaves_the_facts_unknown() {
+    let a = Meta::open_in_memory().expect("open");
+    for block in 0..70 {
+        run(&a, block * BLOCK_LEN);
+    }
+    a.journal_inbox_ack(ack(4, 2), None).expect("ack");
+    ship(&a, 1);
+    let tree = publish(&a, None).expect("facts");
+    for at in 0..3 {
+        let b = Meta::open_in_memory().expect("open");
+        b.begin_bootstrap().expect("begin");
+        FAIL_LOAD_AT.set(Some(at));
+        b.load_log_facts(1, Some(parse(1, &tree).expect("facts")))
+            .expect_err("the load goes on");
+        assert!(!b.log_facts_whole().expect("read"), "{at}");
+        assert_eq!(b.inbox_ack(3, 7).expect("read"), None, "{at}");
+    }
+    assert_eq!(FAIL_LOAD_AT.get(), None, "a load has more steps");
+    let b = Meta::open_in_memory().expect("open");
+    b.load_log_facts(1, Some(parse(1, &tree).expect("facts")))
+        .expect_err("facts for a store in use");
+}
+
+/// What the open read of the log's facts is read again once they are in:
+/// the log after the commit is replayed on the same store.
+#[test]
+fn a_loaded_store_goes_by_its_facts_at_once() {
+    let a = Meta::open_in_memory().expect("open");
+    let gen = (3 << 32) | 1;
+    let dropped = LogRecord::DropHeld {
+        ino: 5,
+        chunks: Vec::new(),
+        rolled_back: vec![((1, 40), None)],
+        fills: vec![(6, 1)],
+        queued: Vec::new(),
+    };
+    let end = LogRecord::DelegateNodeEnded {
+        node: 7,
+        gen,
+        through: 4,
+    };
+    a.apply_segment_rows(1, 2, 9, &[], &[], &[dropped, end], &TouchSet::default())
+        .expect("apply");
+    let b = load(1, publish(&a, None).as_ref());
+    assert!(b.any_retired.load(Ordering::Relaxed));
+    assert!(b.any_stream_fill.load(Ordering::Relaxed));
+    assert_eq!(b.session().void_cut(gen), a.session().void_cut(gen));
+    assert_eq!(b.session().void_cut(gen), Some(4), "setup");
+}
+
+/// A row that does not decode stops no commit. The commit goes without it
+/// and says that its facts are not whole, now and in every edit after it.
+#[test]
+fn a_row_that_does_not_decode_makes_the_facts_not_whole() {
+    let a = Meta::open_in_memory().expect("open");
+    for seq in [1, 300] {
+        run(&a, seq);
+    }
+    ship(&a, 1);
+    let mut tree = publish(&a, None).expect("facts");
+    assert_eq!(a.facts_unreadable(), 0);
+    let mut tx = a.db.write_tx();
+    a.completed.put(&mut tx, rid(2), vec![1, 2]);
+    tx.commit().expect("commit");
+    for (round, base) in [true, true, false].into_iter().enumerate() {
+        run(&a, 600 + round as u64);
+        ship(&a, 2 + round as u64);
+        tree = publish(&a, base.then_some(&tree)).expect("facts");
+        assert_eq!(a.facts_unreadable(), 1, "round {round}");
+        let b = load(2 + round as u64, Some(&tree));
+        assert!(!b.log_facts_whole().expect("read"), "round {round}");
+        assert!(b.completed_outcome(rid(1)).expect("read").is_some());
+        assert_eq!(b.completed_outcome(rid(2)).expect("read"), None);
+        assert!(b.completed_outcome(rid(300)).expect("read").is_some());
+    }
+    let mut tx = a.db.write_tx();
+    a.completed.drop_row(&mut tx, rid(2));
+    tx.commit().expect("commit");
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    assert_eq!(a.facts_unreadable(), 0);
+    assert!(load(4, Some(&tree)).log_facts_whole().expect("read"));
+    // A row of the other kind.
+    a.kv_set("inbox_ack:zz", "x").expect("set");
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    assert_eq!(a.facts_unreadable(), 1);
+    assert!(!load(4, Some(&tree)).log_facts_whole().expect("read"));
+}
+
+/// A cut the log has already is carried while another end of the same
+/// generation waits to ship; the position of the log never goes back.
+#[test]
+fn what_the_log_has_is_kept_over_a_later_row() {
+    let a = Meta::open_in_memory().expect("open");
+    let gen = (3 << 32) | 1;
+    let end = |through| LogRecord::DelegateNodeEnded {
+        node: 7,
+        gen,
+        through,
+    };
+    a.apply_segment_rows(1, 2, 9, &[], &[], &[end(6)], &TouchSet::default())
+        .expect("apply");
+    a.apply_records_journaled(&[end(4)]).expect("journal");
+    let b = load(1, publish(&a, None).as_ref());
+    assert_eq!(b.void_cut(gen).expect("read"), Some(6));
+
+    let pos = |epoch, jseq| crate::session::JournalPos { epoch, jseq };
+    a.ack_shipped(&[], 2, Some(pos(3, 5))).expect("ack");
+    a.ack_shipped(&[], 3, Some(pos(2, 90))).expect("ack");
+    assert_eq!(a.applied_pos(), Some(pos(3, 5)));
 }
 
 /// The claim marker and a `DropHeld` say what the log does not say yet.
@@ -395,8 +539,8 @@ fn a_publish_waits_for_the_marker_and_for_a_drop() {
         assert_eq!(publish(&a, None), None, "{record:?}");
         assert_eq!(a.publish_waits_for_drop(), shown);
         ship(&a, 1);
+        assert!(!a.publish_waits_for_drop(), "it has shipped");
         assert!(publish(&a, None).is_some(), "{record:?}");
-        assert!(!a.publish_waits_for_drop());
     }
 }
 

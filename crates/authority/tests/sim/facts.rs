@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use constellation_authority::NodeId;
-use constellation_meta::{FloorPins, LogFacts, LogRecord, Meta, MetaError};
+use constellation_meta::{FloorPins, LoadedFacts, LogFacts, LogRecord, Meta, MetaError};
 use constellation_store_s3::LogStore;
 
 use super::node::{CommitRecord, NodeEnv};
@@ -78,7 +78,8 @@ pub async fn replica_from_newest_commit(
         }
     }
     meta.begin_bootstrap().expect("begin");
-    let facts = (!without_facts).then_some(commit.facts);
+    let facts = (!without_facts)
+        .then(|| LoadedFacts::parse(commit.applied, commit.facts).expect("the commit's facts"));
     let whole = meta.load_log_facts(commit.applied, facts).expect("facts");
     assert_eq!(whole, !without_facts, "the facts of commit {}", commit.seq);
     meta.set_applied_seq(commit.applied).expect("position");

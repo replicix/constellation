@@ -4197,9 +4197,9 @@ and `cargo test -p constellation-authority --test sim fresh_taker` hold the test
 | `waiting_block_forgotten` | an outcome left out of a commit is not looked at again | `a_row_the_first_commit_after_a_restart_left_out_follows` |
 | `changed_since_read_forgotten` | a change made while a publish ran is taken for that publish's | `a_publish_that_did_not_land_is_made_up_for` |
 | `drop_not_noted` | a pruned outcome stays in the next commit | `an_edited_tree_is_the_tree_of_every_row` |
-| `position_not_checked` | facts of another position are loaded | `a_commit_without_readable_facts_leaves_them_unknown` |
-| `unknown_not_marked` | a load without facts counts as knowing them | `a_commit_without_readable_facts_leaves_them_unknown`, `a_node_that_does_not_know_the_facts_never_publishes_them_as_known` |
-| `mark_not_carried` | a commit does not say that its author does not know the facts | `a_commit_without_readable_facts_leaves_them_unknown`, `a_fresh_node_knows_what_a_tailing_one_knows` |
+| `position_not_checked` | facts of another position are loaded | `a_commit_with_unreadable_facts_is_passed_over` |
+| `unknown_not_marked` | a load without facts counts as knowing them | `a_commit_with_unreadable_facts_is_passed_over`, `a_node_that_does_not_know_the_facts_never_publishes_them_as_known` |
+| `mark_not_carried` | a commit does not say that its author does not know the facts | `a_commit_with_unreadable_facts_is_passed_over`, `a_fresh_node_knows_what_a_tailing_one_knows` |
 | `floors_not_carried` | the requesters' floors are left out | `a_loaded_store_answers_as_the_publisher_does` |
 | `member_not_carried` | the `member_shipped` facts are left out | `every_kind_of_tail_and_stream_row_is_carried` |
 | `applied_pos_not_carried` | the applied journal position and its epoch are left out | `a_fresh_node_fences_the_epoch_before_its_commits` |
@@ -4208,12 +4208,28 @@ and `cargo test -p constellation-authority --test sim fresh_taker` hold the test
 | `rebuild_drops_retired` | a rebuild drops the retired rows | `a_rebuilt_store_takes_over_the_facts` |
 | `rebuild_always_whole` | a rebuild from a commit without facts counts as knowing them | `a_rebuilt_store_takes_over_the_facts` |
 | `bootstrap_keeps_mark` | a bootstrap keeps the store's old mark | `a_load_that_never_names_the_facts_leaves_them_unknown` |
-| `facts_not_loaded` | a bootstrap ignores the commit's facts | `a_commit_without_readable_facts_leaves_them_unknown`, `a_fresh_node_fences_the_epoch_before_its_commits` and 7 more |
+| `facts_not_loaded` | a bootstrap ignores the commit's facts | `a_commit_with_unreadable_facts_is_passed_over`, `a_fresh_node_fences_the_epoch_before_its_commits` and 7 more |
 | `missing_not_confirmed` | a facts tree that S3 fails to deliver is taken for a missing one | `a_commit_whose_facts_cannot_be_fetched_is_not_loaded` |
 | `replay_unfenced` | the replay after a commit applies a superseded epoch | `a_fresh_node_fences_the_epoch_before_its_commits`, `replay_fences_a_superseded_epoch_and_records_the_position` |
 | `replay_namespace_only` | the replay after a commit applies the namespace only | `a_fresh_node_knows_what_a_tailing_one_knows`, `replay_fences_a_superseded_epoch_and_records_the_position` |
 | `facts_base_of_another_commit` | the facts are edited from another commit's tree | `the_facts_are_not_edited_from_a_tree_a_round_has_swept` |
 | `position_apart_from_ack` | the applied position is not written with the ack | `a_fresh_node_fences_the_epoch_before_its_commits`, `a_fresh_node_knows_what_a_tailing_one_knows` |
+| `failed_publish_forgotten` | the changes a publish read that did not land are dropped | `a_publish_that_did_not_land_is_made_up_for` |
+| `later_reading_dropped` | a commit that lands drops what a later publish read | `a_publish_that_did_not_land_is_made_up_for` |
+| `overflow_forgotten` | past the cap the changed blocks are dropped | `an_edited_tree_is_the_tree_of_every_row` |
+| `bad_row_whole` | a commit that leaves out a row it cannot decode says it is whole | `a_row_that_does_not_decode_makes_the_facts_not_whole` |
+| `bad_row_read_once` | such a row is not looked at again | `a_row_that_does_not_decode_makes_the_facts_not_whole` |
+| `cut_past_end_dropped` | a cut the log has is left out while another end waits | `what_the_log_has_is_kept_over_a_later_row` |
+| `position_goes_back` | an ack of an older epoch takes the position back | `what_the_log_has_is_kept_over_a_later_row` |
+| `drop_wait_after_ship` | `status` shows the wait for a drop that has shipped | `a_publish_waits_for_the_marker_and_for_a_drop` |
+| `load_state_not_read` | the replay after a load goes by what the open read | `a_loaded_store_goes_by_its_facts_at_once` |
+| `whole_before_outcomes` | a load says it knows the facts before they are in | `a_load_that_stops_leaves_the_facts_unknown` |
+| `load_into_store_in_use` | facts are put into a store that is not being loaded | `a_load_that_stops_leaves_the_facts_unknown` |
+| `load_of_another_position` | facts of another position are put in | `facts_that_cannot_be_read_are_an_error` |
+| `splice_keeps_edited_facts` | facts edited from a replaced parent are committed | `facts_edited_from_a_parent_that_was_replaced_are_built_anew` |
+| `splice_forgets_packs` | a spliced commit does not name the pack of its facts | `a_spliced_commit_names_the_pack_of_its_facts` |
+| `unreadable_is_unknown` | a commit without facts stands in for one whose facts are unreadable | `a_commit_with_unreadable_facts_is_passed_over` |
+| `no_fallback` | unreadable facts fail the load at once | `a_commit_with_unreadable_facts_is_passed_over` |
 
 ## Host-load campaign: load profiles, invariant checkers, `tools/load-campaign`
 

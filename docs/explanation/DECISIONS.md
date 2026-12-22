@@ -11309,13 +11309,23 @@ A node that had tailed the log was not affected.
   tail applies it, fencing included.
 - **Not known is never taken for never happened.** A store records whether it
   knows the facts whole (`log_facts`): a new store does, one loaded from a
-  commit without facts, with unreadable ones or with those of another position
-  does not, nor does a store from before this change. The record is itself one
-  of the facts, so every commit such a node makes, and every node that starts
-  from one, says the same.
-- A facts tree that S3 fails to deliver stops the bootstrap, which is retried.
-  One that is gone or malformed is logged as an error and leaves the facts
-  unknown.
+  commit without facts does not, nor does a store from before this change. The
+  record is itself one of the facts, so every commit such a node makes, and
+  every node that starts from one, says the same (`held.log_facts_unknown` in
+  `status`). A load writes it last, with the position.
+- **Unreadable is an error, not "unknown".** A facts tree that S3 fails to
+  deliver stops the bootstrap, which is retried. If one that the newest commit
+  names is gone, malformed, of another position or of a newer format, the load
+  goes back to the newest retained commit whose facts can be read and replays
+  the log from there; without one it fails. It does not go back to a commit
+  that names none.
+- A row of the publisher that does not decode stops no commit. The commit goes
+  without it and says that its facts are not whole, until the row is gone
+  (`held.log_facts_unreadable`).
+- A publish edits the facts tree of its parent. If another commit takes the
+  slot, the batch is not spliced onto it, for a garbage collection that starts
+  from that commit may let go of the nodes the two trees share: the next
+  attempt builds the facts whole. Facts built whole are spliced.
 
 **Bounds**: a commit holds the outcomes the publisher's `completed` holds,
 which its prune limits: a row goes once the retention has passed *and* the
@@ -11346,7 +11356,7 @@ bounded by them); relying on the 900 s for which `completed` is kept (nothing
 bounds a late PUT or a stopped requester); shipping the facts as log records.
 
 **Verification**: `crates/engine/src/shipper.rs` (`a_fresh_node_*`,
-`a_rebuilt_node_*`, `a_commit_without_readable_facts_leaves_them_unknown`,
+`a_rebuilt_node_*`, `a_commit_with_unreadable_facts_is_passed_over`,
 `a_node_that_does_not_know_the_facts_never_publishes_them_as_known`),
 `crates/meta/src/store/facts_tests.rs`, and the sim labels `fresh-taker` and
 `fresh-taker-inbox`, whose fresh nodes start from a commit; after every

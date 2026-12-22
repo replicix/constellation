@@ -97,6 +97,8 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
             .collect(),
         drop_sessions_deferred: 0,
         publish_waits_drop: meta.publish_waits_for_drop(),
+        log_facts_unknown: !meta.log_facts_whole().unwrap_or(false),
+        log_facts_unreadable: meta.facts_unreadable(),
         acked_lost_total: summary.acked_lost_total,
         remote,
         awaiting,

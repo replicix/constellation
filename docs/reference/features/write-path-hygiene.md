@@ -126,6 +126,8 @@ nothing while rows are held or deferred does not renew the handoff pause.
 | `inodes[]` | each inode with unrecoverable chunks: `ino`, `path`, `missing_chunks` (hex), `seeds` |
 | `drop_sessions_deferred` | open write sessions (or flushes in flight) naming a lost chunk that `repair drop-held` could not discard since start (the file was busy, or a flush had the session detached); their chunks stay held, nothing is lost: run the drop again |
 | `publish_waits_drop` | the metadata publish waits for a `repair drop-held` whose record has not shipped yet: no new commit is made until it does |
+| `log_facts_unknown` | this node started from a commit of an older version, so it does not know every request the log answered before; its commits say so |
+| `log_facts_unreadable` | rows of what the log said that this node cannot decode; its commits go without them and say that they are not whole |
 | `deferred` | transactions waiting (not held) for a chunk still uploading — this node's, or one another node forwarded as pending |
 | `behind_inbox[]` | per requesting node (`node`), the `transactions` that wait only because an earlier inbox operation of it is held or deferred |
 | `remote[]` | each chunk another node is expected to upload: `ino`, `path`, `node`, `chunk` (hex), `age_s` |

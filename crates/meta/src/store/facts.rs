@@ -33,11 +33,14 @@ use crate::error::MetaError;
 use crate::record::LogRecord;
 use crate::rid::Rid;
 use crate::store::inbox::{InboxAck, ROW_TAG_REFUSED};
-use crate::store::{journal, kv_get_tx, kv_set_tx, local, Meta, Snapshot, KV_APPLIED_POS};
+use crate::store::{
+    journal, kv_get_tx, kv_set_tx, local, Meta, Snapshot, KV_APPLIED_POS, KV_BOOTSTRAPPING,
+};
 use fjall::{Keyspace, Readable, SingleWriterTxKeyspace, SingleWriterWriteTx};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 /// Seqs per outcome entry.
 const BLOCK_LEN: u64 = 256;
@@ -145,14 +148,20 @@ pub(crate) struct Completed {
     changed: Mutex<Changed>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Changed {
-    /// Raised by every note.
-    stamp: u64,
-    /// Every row counts as changed, since this stamp: at the open (the set
-    /// is not kept across a restart) and after an overflow.
-    all: Option<u64>,
-    blocks: BTreeMap<Block, u64>,
+    /// Noted since the last publish read them.
+    new: Blocks,
+    /// Read by a publish, and in no commit that landed yet.
+    read: ChangedOutcomes,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Blocks {
+    /// Every row counts as changed: at the open (the set is not kept across
+    /// a restart) and after an overflow.
+    all: bool,
+    some: BTreeSet<Block>,
 }
 
 impl AsRef<Keyspace> for Completed {
@@ -163,13 +172,11 @@ impl AsRef<Keyspace> for Completed {
 
 impl Completed {
     pub(crate) fn new(ks: SingleWriterTxKeyspace) -> Completed {
+        let mut changed = Changed::default();
+        changed.new.all = true;
         Completed {
             ks,
-            changed: Mutex::new(Changed {
-                stamp: 0,
-                all: Some(0),
-                blocks: BTreeMap::new(),
-            }),
+            changed: Mutex::new(changed),
         }
     }
 
@@ -179,12 +186,12 @@ impl Completed {
     }
 
     pub(crate) fn put(&self, tx: &mut SingleWriterWriteTx, rid: Rid, row: Vec<u8>) {
-        self.note(block_of(rid));
+        self.lock().new.note(block_of(rid));
         tx.insert(&self.ks, rid.to_key(), row);
     }
 
     pub(crate) fn drop_row(&self, tx: &mut SingleWriterWriteTx, rid: Rid) {
-        self.note(block_of(rid));
+        self.lock().new.note(block_of(rid));
         tx.remove(&self.ks, rid.to_key());
     }
 
@@ -192,50 +199,61 @@ impl Completed {
         self.changed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn note(&self, block: Block) {
-        let mut c = self.lock();
-        c.stamp += 1;
-        let stamp = c.stamp;
-        if c.blocks.len() >= CHANGED_MAX && !c.blocks.contains_key(&block) {
-            c.blocks.clear();
-            c.all = Some(stamp);
-        }
-        c.blocks.insert(block, stamp);
-    }
-
+    /// The blocks changed since the last commit that landed. Under the writer
+    /// lock, so it copies none of them, but to join them to those of a publish
+    /// that did not land.
     fn seen(&self) -> ChangedOutcomes {
-        let c = self.lock();
-        ChangedOutcomes {
-            all: c.all,
-            blocks: c.blocks.clone(),
-        }
-    }
-
-    /// A commit with the outcomes of `seen` landed; `waiting` are the
-    /// blocks it left a row of out (its journal row had not shipped).
-    fn landed(&self, seen: &ChangedOutcomes, waiting: &BTreeSet<Block>) {
         let mut c = self.lock();
-        if c.all == seen.all {
-            c.all = None;
-        }
-        for (block, stamp) in &seen.blocks {
-            if !waiting.contains(block) && c.blocks.get(block) == Some(stamp) {
-                c.blocks.remove(block);
+        let c = &mut *c;
+        if c.new.all || !c.new.some.is_empty() {
+            let new = std::mem::take(&mut c.new);
+            c.read.reading += 1;
+            if c.read.blocks.all || !c.read.blocks.some.is_empty() {
+                Arc::make_mut(&mut c.read.blocks).join(new);
+            } else {
+                c.read.blocks = Arc::new(new);
             }
         }
-        drop(c);
-        for block in waiting {
-            self.note(*block);
+        c.read.clone()
+    }
+
+    /// A commit with the outcomes of `seen` landed; `again` is what it left a
+    /// row out of.
+    fn landed(&self, seen: &ChangedOutcomes, again: &Blocks) {
+        let mut c = self.lock();
+        if c.read.reading == seen.reading {
+            c.read.blocks = Arc::default();
+        }
+        c.new.join(again.clone());
+    }
+}
+
+impl Blocks {
+    fn note(&mut self, block: Block) {
+        self.some.insert(block);
+        if self.some.len() > CHANGED_MAX {
+            self.some.clear();
+            self.all = true;
+        }
+    }
+
+    fn join(&mut self, other: Blocks) {
+        self.all |= other.all;
+        self.some.extend(other.some);
+        if self.some.len() > CHANGED_MAX {
+            self.some.clear();
+            self.all = true;
         }
     }
 }
 
 /// The outcome blocks changed since the last commit that landed, as of one
 /// snapshot ([`Meta::read_for_publish`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChangedOutcomes {
-    all: Option<u64>,
-    blocks: BTreeMap<Block, u64>,
+    /// Which reading this is: two that saw the same have the same number.
+    reading: u64,
+    blocks: Arc<Blocks>,
 }
 
 /// What the log says, as tree entries ([`Meta::log_facts_at`]).
@@ -248,7 +266,12 @@ pub struct LogFacts {
     pub outcomes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// `outcomes` holds every entry, not only the changed ones.
     pub whole: bool,
-    waiting: BTreeSet<Block>,
+    /// The rows that do not decode. They are left out, and the facts say that
+    /// they are not whole ([`KV_LOG_FACTS`]).
+    pub unreadable: u64,
+    /// What the next publish has to read again: a row of it has not shipped,
+    /// or does not decode.
+    again: Blocks,
 }
 
 /// What this node's unshipped journal says of the facts, to be left out.
@@ -256,14 +279,14 @@ pub struct LogFacts {
 struct Unshipped {
     /// The lowest inbox position per `(epoch, node)`.
     acks: BTreeMap<(u64, u64), (u64, u32)>,
-    /// The generations it ends.
-    ended: BTreeSet<u64>,
+    /// The generations it ends, and the highest cut it ends each at.
+    ended: BTreeMap<u64, u64>,
     /// The lowest index per generation stream.
     streams: BTreeMap<u64, u64>,
     /// It holds the marker of this node's claim.
     marker: bool,
-    /// It holds a `DropHeld`.
-    drop: bool,
+    /// The journal seq of the last `DropHeld` it holds.
+    drop: Option<u64>,
 }
 
 /// The first byte of the postcard form of the records [`Unshipped`] reads:
@@ -318,7 +341,7 @@ impl Unshipped {
         let read = variants_read()?;
         let from = journal::acked_watermark(r, &meta.local)?.saturating_add(1);
         for guard in r.range(&meta.journal_ks, journal::seq_key(from)..) {
-            let (_, v) = guard.into_inner()?;
+            let (k, v) = guard.into_inner()?;
             if !v.first().is_some_and(|b| read.contains(b)) {
                 continue;
             }
@@ -327,13 +350,14 @@ impl Unshipped {
                     let low = out.acks.entry((epoch, node)).or_insert((n, i));
                     *low = (*low).min((n, i));
                 }
-                LogRecord::DelegateNodeEnded { gen, .. } => {
-                    out.ended.insert(gen);
+                LogRecord::DelegateNodeEnded { gen, through, .. } => {
+                    let cut = out.ended.entry(gen).or_insert(through);
+                    *cut = (*cut).max(through);
                 }
                 LogRecord::TailFollows { .. }
                 | LogRecord::TailFollowsThrough { .. }
                 | LogRecord::GroupAbandoned { .. } => out.marker = true,
-                LogRecord::DropHeld { .. } => out.drop = true,
+                LogRecord::DropHeld { .. } => out.drop = Some(journal::decode_row(&k, &v)?.0),
                 _ => {}
             }
         }
@@ -401,12 +425,12 @@ impl Meta {
     ) -> Result<Option<LogFacts>, MetaError> {
         let unshipped = Unshipped::read(snap, self)?;
         self.publish_waits_drop
-            .store(unshipped.drop, std::sync::atomic::Ordering::Relaxed);
-        if unshipped.marker || unshipped.drop {
+            .store(unshipped.drop.unwrap_or(0), Ordering::Relaxed);
+        if unshipped.marker || unshipped.drop.is_some() {
             return Ok(None);
         }
         let mut out = LogFacts {
-            whole: whole || changed.all.is_some(),
+            whole: whole || changed.blocks.all,
             ..LogFacts::default()
         };
         out.small
@@ -418,8 +442,13 @@ impl Meta {
         for prefix in CARRIED {
             for guard in snap.prefix(&self.local, prefix) {
                 let (k, v) = guard.into_inner()?;
-                if let Some(v) = unshipped.as_logged(&k, &v)? {
-                    out.small.insert(local_key(&k), v);
+                match unshipped.as_logged(&k, &v) {
+                    Ok(Some(v)) => {
+                        out.small.insert(local_key(&k), v);
+                    }
+                    Ok(None) => {}
+                    Err(MetaError::Invalid(why)) => out.skip(&k, &why),
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -427,20 +456,21 @@ impl Meta {
             let mut at: Option<(Block, Outcomes)> = None;
             for guard in snap.iter(&self.completed) {
                 let (k, v) = guard.into_inner()?;
-                let rid =
-                    Rid::from_key(&k).ok_or_else(|| MetaError::Invalid("completed key".into()))?;
+                let Some(rid) = Rid::from_key(&k) else {
+                    out.skip(&k, "no rid");
+                    out.again.all = true;
+                    continue;
+                };
                 let block = block_of(rid);
                 if at.as_ref().is_some_and(|(b, _)| *b != block) {
                     out.push(at.take())?;
                 }
                 let (_, outcomes) = at.get_or_insert_with(|| (block, Outcomes::default()));
-                if !self.add_outcome(snap, outcomes, rid, &v)? {
-                    out.waiting.insert(block);
-                }
+                self.add_outcome(snap, &mut out, outcomes, rid, &v)?;
             }
             out.push(at.take())?;
         } else {
-            for block in changed.blocks.keys() {
+            for block in &changed.blocks.some {
                 let mut outcomes = Outcomes::default();
                 let first = block_start(*block);
                 let last = Rid {
@@ -451,9 +481,7 @@ impl Meta {
                     let (k, v) = guard.into_inner()?;
                     let rid = Rid::from_key(&k)
                         .ok_or_else(|| MetaError::Invalid("completed key".into()))?;
-                    if !self.add_outcome(snap, &mut outcomes, rid, &v)? {
-                        out.waiting.insert(*block);
-                    }
+                    self.add_outcome(snap, &mut out, &mut outcomes, rid, &v)?;
                 }
                 let entry = (!outcomes.is_empty())
                     .then(|| postcard::to_allocvec(&outcomes))
@@ -461,52 +489,62 @@ impl Meta {
                 out.outcomes.push((outcome_key(*block), entry));
             }
         }
+        let facts = local_key(KV_LOG_FACTS.as_bytes());
+        if out.unreadable > 0 && out.small.get(&facts).is_some_and(|v| v == WHOLE.as_bytes()) {
+            let applied = self.applied_seq_at(snap)?;
+            out.small.insert(facts, applied.to_string().into_bytes());
+        }
+        self.facts_unreadable
+            .store(out.unreadable, Ordering::Relaxed);
         Ok(Some(out))
     }
 
-    /// Adds `rid`'s row to its block, unless its journal row has not
-    /// shipped (`false`).
+    /// Adds `rid`'s row to its block, unless its journal row has not shipped
+    /// or it does not decode: then the block is read again.
     fn add_outcome(
         &self,
         r: &impl Readable,
+        facts: &mut LogFacts,
         to: &mut Outcomes,
         rid: Rid,
         row: &[u8],
-    ) -> Result<bool, MetaError> {
-        let bad = || MetaError::Invalid("completed row".into());
-        let field = |at: std::ops::Range<usize>| -> Result<[u8; 8], MetaError> {
-            row.get(at).and_then(|b| b.try_into().ok()).ok_or_else(bad)
+    ) -> Result<(), MetaError> {
+        let Some((position, recorded_at_ms, refused)) = decode_outcome(row) else {
+            facts.skip(&rid.to_key(), "no outcome");
+            facts.again.note(block_of(rid));
+            return Ok(());
         };
-        let position = u64::from_be_bytes(field(0..8)?);
         if position != 0 && r.contains_key(&self.journal_ks, journal::seq_key(position))? {
-            return Ok(false);
+            facts.again.note(block_of(rid));
+            return Ok(());
         }
-        to.recorded_at_ms = to.recorded_at_ms.max(i64::from_be_bytes(field(8..16)?));
+        to.recorded_at_ms = to.recorded_at_ms.max(recorded_at_ms);
         let i = (rid.seq % BLOCK_LEN) as u8;
-        match row.get(16) {
-            Some(&ROW_TAG_REFUSED) => {
-                let code = row
-                    .get(17..19)
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or_else(bad)?;
-                to.refused.push((i, u16::from_be_bytes(code)));
-            }
-            Some(_) => return Err(bad()),
+        match refused {
+            Some(code) => to.refused.push((i, code)),
             None => to.executed[usize::from(i / 64)] |= 1 << (i % 64),
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Whether the last publish tried found a `DropHeld` still to ship, and
-    /// so made no commit.
+    /// Whether the last publish tried found a `DropHeld` still to ship, which
+    /// has not shipped since: no commit is made until it does.
     pub fn publish_waits_for_drop(&self) -> bool {
-        self.publish_waits_drop
-            .load(std::sync::atomic::Ordering::Relaxed)
+        let drop = self.publish_waits_drop.load(Ordering::Relaxed);
+        drop != 0
+            && journal::acked_watermark(&self.db.read_tx(), &self.local)
+                .is_ok_and(|acked| acked < drop)
+    }
+
+    /// The rows the last publish could not decode, and left out of the facts
+    /// of its commit.
+    pub fn facts_unreadable(&self) -> u64 {
+        self.facts_unreadable.load(Ordering::Relaxed)
     }
 
     /// The commit that carries `facts`, read with `changed`, landed.
     pub fn log_facts_landed(&self, changed: &ChangedOutcomes, facts: &LogFacts) {
-        self.completed.landed(changed, &facts.waiting);
+        self.completed.landed(changed, &facts.again);
     }
 
     /// Whether this store knows everything the log said up to its applied
@@ -518,47 +556,40 @@ impl Meta {
         Ok(self.kv_get(KV_LOG_FACTS)?.as_deref() == Some(WHOLE))
     }
 
-    /// Give a replica being loaded from a commit ([`Meta::begin_bootstrap`])
-    /// what the commit says of the log at `applied`: `entries`, its whole
-    /// facts tree. `None`: the commit has none that can be read. Then, and
-    /// when the entries do not decode or are of another position
-    /// (`Ok(false)`), the store holds no facts and says so: "not known" is
+    /// Give a replica being loaded from a commit ([`Meta::begin_bootstrap`],
+    /// its namespace already in) what the commit says of the log at `applied`.
+    /// `None`: the commit is from before commits carried the facts. The store
+    /// then says that it does not know them (`Ok(false)`): "not known" is
     /// never taken for "never happened".
     ///
     /// # Errors
-    /// A store error.
+    /// A store error, a store that is not being loaded, or facts of another
+    /// position.
     pub fn load_log_facts(
         &self,
         applied: u64,
-        entries: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+        facts: Option<LoadedFacts>,
     ) -> Result<bool, MetaError> {
-        let parsed = entries.map(|entries| parse(applied, entries));
-        let facts = match parsed {
-            Some(Ok(facts)) => facts,
-            why => {
-                let why = why.and_then(Result::err).map(|e| e.to_string());
-                tracing::error!(
-                    applied,
-                    why = why.as_deref().unwrap_or("it carries none"),
-                    "the commit does not say which requests the log answered: this replica \
-                     does not know what was answered up to it"
-                );
-                self.kv_set(KV_LOG_FACTS, &applied.to_string())?;
-                return Ok(false);
-            }
-        };
-        let mut tx = self.db.write_tx();
-        tx.remove(&self.local, KV_LOG_FACTS);
-        for (k, v) in facts.local {
-            if k.starts_with(local::DELEG_FILL_PREFIX) {
-                // (Read at the open, before these.)
-                self.any_stream_fill
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            tx.insert(&self.local, k, v);
+        // Until the load is whole, a store that opens again is refused.
+        if self.kv_get(KV_BOOTSTRAPPING)?.is_none() {
+            return Err(MetaError::Invalid("log facts for a store in use".into()));
         }
-        tx.commit()?;
+        let Some(facts) = facts else {
+            tracing::error!(
+                applied,
+                "the commit does not say which requests the log answered: this replica \
+                 does not know what was answered up to it"
+            );
+            self.kv_set(KV_LOG_FACTS, &applied.to_string())?;
+            self.read_log_state()?;
+            return Ok(false);
+        };
+        if facts.applied != applied {
+            return Err(MetaError::Invalid("log facts of another position".into()));
+        }
         for page in facts.outcomes.chunks(64) {
+            #[cfg(test)]
+            tests::fail_load()?;
             let mut tx = self.db.write_tx();
             for (block, outcomes) in page {
                 let first = block_start(*block);
@@ -580,11 +611,45 @@ impl Meta {
             }
             tx.commit()?;
         }
+        // Last: with it the store says that it knows the facts, and where the
+        // log stands.
+        #[cfg(test)]
+        tests::fail_load()?;
+        let mut tx = self.db.write_tx();
+        for (k, v) in facts.local {
+            tx.insert(&self.local, k, v);
+        }
+        tx.commit()?;
+        // What the open read from these rows, before they were here: the
+        // replay of the log after the commit goes by it.
+        self.read_log_state()?;
         Ok(true)
     }
 }
 
+/// `(position, recorded_at_ms, the refusal's wire code)` of a `completed` row.
+fn decode_outcome(row: &[u8]) -> Option<(u64, i64, Option<u16>)> {
+    let position = u64::from_be_bytes(row.get(0..8)?.try_into().ok()?);
+    let recorded = i64::from_be_bytes(row.get(8..16)?.try_into().ok()?);
+    // By length, as `Meta::completed_outcome`: an executed row of 24 bytes and
+    // a refused one of 27 end in their transaction's first journal seq.
+    let refused = match (row.len(), row.get(16)) {
+        (16 | 24, _) => None,
+        (19 | 27, Some(&ROW_TAG_REFUSED)) => {
+            Some(u16::from_be_bytes(row.get(17..19)?.try_into().ok()?))
+        }
+        _ => return None,
+    };
+    Some((position, recorded, refused))
+}
+
 impl LogFacts {
+    fn skip(&mut self, key: &[u8], why: &str) {
+        let key = key.escape_ascii();
+        tracing::error!(%key, why, "a row of what the log said does not decode: the commit goes without it and says so");
+        self.unreadable += 1;
+    }
+
     fn push(&mut self, block: Option<(Block, Outcomes)>) -> Result<(), MetaError> {
         if let Some((block, outcomes)) = block.filter(|(_, o)| !o.is_empty()) {
             let entry = postcard::to_allocvec(&outcomes)?;
@@ -623,56 +688,70 @@ impl Unshipped {
                 return Ok(Some(idx.to_string().into_bytes()));
             }
         }
-        if k.starts_with(local::DELEG_VOID_CUT_PREFIX.as_bytes())
-            && self
-                .ended
-                .contains(&gen_of(k, local::DELEG_VOID_CUT_PREFIX)?)
-        {
-            return Ok(None);
+        if k.starts_with(local::DELEG_VOID_CUT_PREFIX.as_bytes()) {
+            // (A cut past every unshipped end's is one the log raised.)
+            let ended = self.ended.get(&gen_of(k, local::DELEG_VOID_CUT_PREFIX)?);
+            if ended.is_some_and(|through| number(v).is_ok_and(|cut| cut <= *through)) {
+                return Ok(None);
+            }
         }
         Ok(Some(v.to_vec()))
     }
 }
 
-struct Parsed {
+/// What a commit says of the log, read and checked, for
+/// [`Meta::load_log_facts`].
+#[derive(Debug)]
+pub struct LoadedFacts {
+    applied: u64,
     local: Vec<(Vec<u8>, Vec<u8>)>,
     outcomes: Vec<(Block, Outcomes)>,
 }
 
-fn parse(applied: u64, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Parsed, MetaError> {
-    let bad = |what: &str| MetaError::Invalid(format!("log facts: {what}"));
-    let mut out = Parsed {
-        local: Vec::new(),
-        outcomes: Vec::new(),
-    };
-    let mut headed = false;
-    for (k, v) in entries {
-        match k.first() {
-            Some(&OUTCOME) => {
-                let block = block_from_key(&k).ok_or_else(|| bad("an outcome key"))?;
-                out.outcomes
-                    .push((block, crate::record::from_bytes_exact(&v)?));
-            }
-            Some(&LOCAL) => {
-                let key = k[1..].to_vec();
-                if key != KV_APPLIED_POS.as_bytes() && !CARRIED.iter().any(|p| key.starts_with(p)) {
-                    return Err(bad("a row no commit carries"));
+impl LoadedFacts {
+    /// `entries`, the whole facts tree of a commit at `applied`.
+    ///
+    /// # Errors
+    /// They are not the facts of that position, or not of a form this version
+    /// reads. That is never the same as a commit without facts.
+    pub fn parse(applied: u64, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<LoadedFacts, MetaError> {
+        let bad = |what: &str| MetaError::Invalid(format!("log facts: {what}"));
+        let mut out = LoadedFacts {
+            applied,
+            local: Vec::new(),
+            outcomes: Vec::new(),
+        };
+        let mut headed = false;
+        for (k, v) in entries {
+            match k.first() {
+                Some(&OUTCOME) => {
+                    let block = block_from_key(&k).ok_or_else(|| bad("an outcome key"))?;
+                    out.outcomes
+                        .push((block, crate::record::from_bytes_exact(&v)?));
                 }
-                out.local.push((key, v));
-            }
-            _ if k == HEADER => {
-                if v != header(applied)? {
-                    return Err(bad("of another format or log position"));
+                Some(&LOCAL) => {
+                    let key = k[1..].to_vec();
+                    if key != KV_APPLIED_POS.as_bytes()
+                        && !CARRIED.iter().any(|p| key.starts_with(p))
+                    {
+                        return Err(bad("a row no commit carries"));
+                    }
+                    out.local.push((key, v));
                 }
-                headed = true;
+                _ if k == HEADER => {
+                    if v != header(applied)? {
+                        return Err(bad("of another format or log position"));
+                    }
+                    headed = true;
+                }
+                _ => return Err(bad("an unknown entry")),
             }
-            _ => return Err(bad("an unknown entry")),
         }
+        if !headed {
+            return Err(bad("no header"));
+        }
+        Ok(out)
     }
-    if !headed {
-        return Err(bad("no header"));
-    }
-    Ok(out)
 }
 
 /// A namespace rebuilt from `side` adopts the applied position of the log

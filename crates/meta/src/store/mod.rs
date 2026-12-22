@@ -159,7 +159,7 @@ mod trims_tests;
 pub(crate) mod writes;
 
 pub use bootstrap::{BootstrapIndexBuilder, PrimaryRun};
-pub use facts::{ChangedOutcomes, LogFacts};
+pub use facts::{ChangedOutcomes, LoadedFacts, LogFacts};
 pub use local::{DelegateTx, LogPrefixView, PublishBasis};
 pub use snapshot::{parse_quota_record, parse_snapshot_record, quota_record, snapshot_record};
 
@@ -1057,8 +1057,11 @@ pub struct Meta {
     pub(crate) held_copies: std::sync::Mutex<Vec<member::HeldCopy>>,
     /// `held_copies` is not empty (one atomic load per read when it is).
     pub(crate) any_held_copy: std::sync::atomic::AtomicBool,
-    /// [`Meta::publish_waits_for_drop`].
-    pub(crate) publish_waits_drop: std::sync::atomic::AtomicBool,
+    /// [`Meta::publish_waits_for_drop`]: the journal seq of the drop, 0 for
+    /// none.
+    pub(crate) publish_waits_drop: AtomicU64,
+    /// [`Meta::facts_unreadable`].
+    pub(crate) facts_unreadable: AtomicU64,
     /// How long a read of a held key waits before it is refused, ms
     /// ([`Meta::set_read_hold_span`]).
     pub(crate) read_hold_span_ms: AtomicU64,
@@ -1941,7 +1944,8 @@ impl Meta {
             any_stream_fill: std::sync::atomic::AtomicBool::new(false),
             held_copies: std::sync::Mutex::new(Vec::new()),
             any_held_copy: std::sync::atomic::AtomicBool::new(false),
-            publish_waits_drop: std::sync::atomic::AtomicBool::new(false),
+            publish_waits_drop: AtomicU64::new(0),
+            facts_unreadable: AtomicU64::new(0),
             read_hold_span_ms: AtomicU64::new(member::DEFAULT_READ_HOLD_SPAN_MS),
             strict_wait_span_ms: AtomicU64::new(0),
             read_holds_refused: AtomicU64::new(0),
@@ -2018,8 +2022,6 @@ impl Meta {
         meta.init_root_tx_hint()?;
         meta.bootstrap()?;
         meta.refresh_member_copy_flag()?;
-        meta.refresh_retired_flag()?;
-        meta.load_stream_fills()?;
         meta.load_read_holds()?;
         meta.refresh_holder_append_tip()?;
         meta.load_own_cut_flag()?;
@@ -2033,39 +2035,48 @@ impl Meta {
                 Ordering::Relaxed,
             );
         }
+        meta.read_log_state()?;
+        meta.closed.store(false, Ordering::Release);
+        Ok(meta)
+    }
+
+    /// Read into memory what the store's rows say of the log: the
+    /// retirements, the stream fills, the generations and the position.
+    pub(crate) fn read_log_state(&self) -> Result<(), MetaError> {
+        self.refresh_retired_flag()?;
+        self.load_stream_fills()?;
         // The table and the speculatively ended generations, one snapshot
         // (ADR-43, `Meta::speculatively_ended_generations`).
         let (table, speculative) = {
-            let r = meta.db.read_tx();
+            let r = self.db.read_tx();
             (
                 // An unreadable table fails the open: an empty one would
                 // leave the fast path's check off for good.
-                crate::delegation::read_table_tx(&r, &meta).map_err(|error| {
+                crate::delegation::read_table_tx(&r, self).map_err(|error| {
                     MetaError::StoreFault(format!(
                         "the delegation table cannot be read: {error}. {}",
-                        store_fault::advice(&meta.dir)
+                        store_fault::advice(&self.dir)
                     ))
                 })?,
-                meta.speculatively_ended_generations_at(&r)?,
+                self.speculatively_ended_generations_at(&r)?,
             )
         };
-        meta.deleg_any
+        self.deleg_any
             .store(!table.is_empty(), std::sync::atomic::Ordering::Release);
         // (Every read before the first seed: an open that fails leaves no
         // session begun at a part of them.)
-        let applied = (meta.applied_seq()?, meta.applied_pos()?);
+        let applied = (self.applied_seq()?, self.applied_pos()?);
         // Plan 30 §M11: the session state's generations survive a
         // restart (see `SessionState::seed_generations`).
-        let seeds = meta.read_generation_seeds(&table, speculative)?;
-        meta.seed_session_generations(seeds);
+        let seeds = self.read_generation_seeds(&table, speculative)?;
+        self.seed_session_generations(seeds);
         // The applied journal position is volatile too; what this
         // replica holds of the log is not. Without this a watermark
         // naming the holder's journal (a lock grant's floor) stays
         // unreached until the next segment arrives — for good on an idle
         // cluster (EC2 campaign 7 B-2).
-        meta.session.seed_applied(applied.0, applied.1);
-        meta.closed.store(false, Ordering::Release);
-        Ok(meta)
+        self.session.seed_applied(applied.0, applied.1);
+        Ok(())
     }
 
     /// What [`Self::seed_session_generations`] seeds the session with, for

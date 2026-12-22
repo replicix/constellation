@@ -811,6 +811,7 @@ mod tests {
         bootstrap(&boot, &log).await.unwrap();
         let restored = Meta::open(&boot).unwrap();
         assert_eq!(restored.pending_upload_count().unwrap(), 0);
+        assert!(restored.log_facts_whole().unwrap(), "it read the whole log");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1522,68 +1523,102 @@ mod tests {
         }
     }
 
-    /// A commit from before there were facts, and one whose facts are gone
-    /// from the bucket or damaged there, load alike: the namespace is whole
-    /// and the replica knows that it does not know the rest. A bucket that
-    /// does not answer is neither: the bootstrap fails.
+    /// Facts that are gone from the bucket or damaged there are an error, not
+    /// unknown: the load goes back to the newest commit whose facts can be
+    /// read, and the log after that one says the rest. Without such a commit
+    /// it fails. Only a commit from before there were facts loads without.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_commit_without_readable_facts_leaves_them_unknown() {
+    async fn a_commit_with_unreadable_facts_is_passed_over() {
         use crate::mtree_publish::LOG_FACTS;
         use constellation_store_s3::{CommitChain, SHARD0};
+        use object_store::ObjectStoreExt;
         let store = StdArc::new(InMemory::new());
         let backend = store.clone() as StdArc<dyn ObjectStore>;
-        let mut a = node(&store, 1);
-        run_batch(&a.meta, &batch(0, "one"));
-        a.sync().await;
-        a.driver.publish().await.unwrap();
+        let log = LogStore::new(backend.clone());
         let chain = CommitChain::new(backend.clone());
-        let head = chain.discover_head(0).await.unwrap().unwrap();
-        let commit = chain.get(head).await.unwrap().unwrap();
-        let ns = commit.root(SHARD0).unwrap();
-        let facts = commit.root(LOG_FACTS).unwrap();
+        let mut a = node(&store, 1);
+        let mut commits = Vec::new();
+        for (n, value) in [(0, "one"), (1, "two")] {
+            run_batch(&a.meta, &batch(n, value));
+            a.sync().await;
+            a.driver.publish().await.unwrap();
+            let head = chain.discover_head(0).await.unwrap().unwrap();
+            commits.push(chain.get(head).await.unwrap().unwrap());
+        }
+        let [first, second] = &commits[..] else {
+            panic!("two commits");
+        };
+        let ns = second.root(SHARD0).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        // The namespace's root in the place of the facts' is a tree, but not
-        // of facts; a hash no pack holds is a node that is gone.
+        // A hash no pack holds is a node that is gone; the namespace's root
+        // is a tree, but not of facts; the first commit's facts are of
+        // another position.
         let gone = constellation_mtree::NodeHash([9; 32]);
-        // And the facts of a later position are not this commit's.
-        run_batch(&a.meta, &batch(1, "two"));
-        a.sync().await;
-        a.driver.publish().await.unwrap();
-        let head = chain.discover_head(head).await.unwrap().unwrap();
-        let later = chain.get(head).await.unwrap().unwrap();
-        assert!(later.applied > commit.applied, "setup");
-        for (i, (root, whole)) in [
-            (Some(facts), true),
-            (None, false),
-            (Some(gone), false),
-            (Some(ns), false),
-            (later.root(LOG_FACTS), false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mut next = commit.clone();
-            next.seq = head + 1 + i as u64;
+        let replace = |root: Option<constellation_mtree::NodeHash>| {
+            let mut next = second.clone();
             next.roots = [(SHARD0, Some(ns)), (LOG_FACTS, root)]
                 .into_iter()
                 .filter_map(|(shard, root)| Some((shard.to_string(), root?.to_hex())))
                 .collect();
-            chain.create(&next).await.unwrap();
-            let db = dir.path().join(format!("{i}.db"));
-            bootstrap(&db, &LogStore::new(backend.clone()))
-                .await
-                .unwrap();
-            let fresh = Meta::open(&db).unwrap();
-            assert!(fresh.get_xattr(1, "user.v").unwrap().is_some(), "{i}");
-            assert_eq!(fresh.log_facts_whole().unwrap(), whole, "{i}");
-            let first = constellation_meta::Rid {
+            next
+        };
+        let key = |seq| constellation_store_s3::layout::commit(seq);
+        let answered = |meta: &Meta, seq| {
+            let rid = constellation_meta::Rid {
                 node: REQUESTER,
                 incarnation: 1,
-                seq: 1,
+                seq,
             };
-            let outcome = fresh.completed_outcome(first).unwrap();
-            assert_eq!(outcome.is_some(), whole, "{i}");
+            meta.completed_outcome(rid).unwrap().is_some()
+        };
+        for (i, bad) in [gone, ns, first.root(LOG_FACTS).unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            backend.delete(&key(second.seq)).await.unwrap();
+            chain.create(&replace(Some(bad))).await.unwrap();
+            let db = dir.path().join(format!("{i}.db"));
+            bootstrap(&db, &log).await.unwrap();
+            let fresh = Meta::open(&db).unwrap();
+            assert!(fresh.log_facts_whole().unwrap(), "{i}");
+            assert_eq!(fresh.applied_seq().unwrap(), a.meta.applied_seq().unwrap());
+            let mut last = 0;
+            while answered(&a.meta, last + 1) {
+                last += 1;
+                assert!(answered(&fresh, last), "{i}: {last}");
+            }
+            assert!(last > 1, "setup");
+
+            // A commit without facts before it does not say what it could
+            // not say either, nor does no commit at all.
+            let bytes = backend.get(&key(first.seq)).await.unwrap();
+            let bytes = bytes.bytes().await.unwrap();
+            backend.delete(&key(first.seq)).await.unwrap();
+            let mut old = first.clone();
+            old.roots.remove(LOG_FACTS);
+            for without in [Some(&old), None] {
+                if let Some(old) = without {
+                    chain.create(old).await.unwrap();
+                }
+                let db = dir.path().join(format!("{i}-none.db"));
+                let error = bootstrap(&db, &log).await.unwrap_err();
+                assert!(format!("{error:#}").contains("cannot be read"), "{error:#}");
+                assert!(!db.exists(), "a replica without facts stayed");
+                if without.is_some() {
+                    backend.delete(&key(first.seq)).await.unwrap();
+                }
+            }
+            backend.put(&key(first.seq), bytes.into()).await.unwrap();
         }
+
+        backend.delete(&key(second.seq)).await.unwrap();
+        chain.create(&replace(None)).await.unwrap();
+        let db = dir.path().join("old.db");
+        bootstrap(&db, &log).await.unwrap();
+        let fresh = Meta::open(&db).unwrap();
+        assert!(fresh.get_xattr(1, "user.v").unwrap().is_some());
+        assert!(!fresh.log_facts_whole().unwrap());
+        assert!(!answered(&fresh, 1));
     }
 
     /// Facts the bucket has but does not deliver are no unknown facts: the
