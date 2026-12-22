@@ -2822,14 +2822,16 @@ impl Engine {
             }
             // What another node answered, or has a copy of here (no more are
             // taken since the release above), and has not shipped: if it dies
-            // for good, this disk has the last copy. (A successor image has
-            // the same disk.)
+            // for good, this disk has the last copy. And what waits to be run
+            // again (a conflict copy of `drop-held` among it): the core does
+            // that a moment later, and only while it runs. (A successor image
+            // has the same disk and the same queue.)
             if withdraw_holds {
                 let bound = LOG_WAIT.min(shutdown_stall_limit() / 2);
                 let awaited = || {
-                    self.meta
-                        .unshipped()
-                        .map_or(true, |held| held.awaiting_log + held.held_for_others > 0)
+                    self.meta.unshipped().map_or(true, |held| {
+                        held.awaiting_log + held.held_for_others + held.replays > 0
+                    })
                 };
                 wait_for_log(bound, awaited, || self.tail_to_head()).await;
             }
@@ -3099,8 +3101,8 @@ impl Engine {
 }
 
 /// How long an unmount waits for the log to have what other nodes answered
-/// this one for or have a copy of here: they normally ship within a second or
-/// so.
+/// this one for or have a copy of here, and for the operations to run again:
+/// normally a second or so.
 const LOG_WAIT: Duration = Duration::from_secs(10);
 
 /// While something is `awaited`, `tail` the log and look again, for `bound` at
@@ -3119,7 +3121,7 @@ async fn wait_for_log<F: std::future::Future<Output = ()>>(
         }
     };
     if tokio::time::timeout(bound, look).await.is_err() {
-        tracing::warn!("what this disk has a copy of is not in the log after {bound:?}");
+        tracing::warn!("not everything this disk has a copy of is in the log after {bound:?}");
     }
 }
 
@@ -3760,6 +3762,196 @@ mod tests {
         );
         assert_eq!(node.shutdown_error(), Some(said));
         assert_eq!(node.meta().unshipped().unwrap().awaiting_log, 1);
+    }
+
+    /// An operation that waits to be run again is run and shipped by the
+    /// unmount: its next turn comes a moment later, and a node that is gone
+    /// has none.
+    #[test]
+    fn a_shutdown_runs_what_waits_to_be_run_again() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        create_fs(&rt, &backend);
+        let node = Engine::start(
+            config(&rt, &backend, root.path().join("node")),
+            HostServices::native(),
+            offline(),
+        )
+        .expect("Engine::start");
+        let rid = constellation_meta::Rid {
+            node: node.node_id(),
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = constellation_meta::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "again".into(),
+            ino: (7 << 40) | 1,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        node.meta()
+            .queue_replay(rid, &op, &Default::default())
+            .unwrap();
+        node.shutdown().expect("nothing is left");
+        assert!(node.meta().unshipped().unwrap().is_empty());
+        let meta: &dyn constellation_meta::MetaStore = &**node.meta();
+        assert!(meta.lookup(ROOT_INO, "again").unwrap().is_some());
+    }
+
+    /// The conflict copies in the root directory.
+    fn conflict_copies(engine: &Engine) -> Vec<String> {
+        let meta: &dyn constellation_meta::MetaStore = &**engine.meta();
+        let Some(dir) = meta
+            .lookup(ROOT_INO, constellation_meta::reintegrate::CONFLICT_DIR)
+            .unwrap()
+        else {
+            return Vec::new();
+        };
+        let mut copies: Vec<String> = meta
+            .readdir(dir.ino)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        copies.sort();
+        copies
+    }
+
+    /// A successor image has the same disk, so the handover waits for nothing:
+    /// what still has to be run or kept as a conflict copy is in its queue. It
+    /// does each once, whether the entry came before the old image's drain or
+    /// after its core had stopped.
+    #[test]
+    fn a_successor_image_makes_the_conflict_copies_left_to_it() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let rt = runtime();
+        create_fs(&rt, &backend);
+        let start = |rt: &tokio::runtime::Runtime, state: &str| {
+            Engine::start(
+                config(rt, &backend, root.path().join(state)),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start")
+        };
+        let old_rt = runtime();
+        let old = start(&old_rt, "node");
+        let refuse = |name: &str, seq: u64| {
+            let rid = constellation_meta::Rid {
+                node: old.node_id(),
+                incarnation: 1,
+                seq,
+            };
+            let op = constellation_meta::MutateOp::Create {
+                parent: ROOT_INO,
+                name: name.into(),
+                ino: (7 << 40) | seq,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            };
+            let refusal = constellation_meta::Refusal {
+                reason: "a test".into(),
+                ts_unix: 7,
+            };
+            old.meta().queue_refused_replay(rid, &op, refusal).unwrap();
+        };
+        refuse("early", 1);
+        let began = Instant::now();
+        // (An error if the copy was not made yet: the CLI logs it and goes on.)
+        let _ = old.shutdown_for_handover();
+        assert!(began.elapsed() < LOG_WAIT, "{:?}", began.elapsed());
+        refuse("late", 2);
+        drop(old);
+        old_rt.shutdown_timeout(Duration::from_secs(10));
+
+        let node = start(&rt, "node");
+        assert!(node.meta().unshipped().unwrap().replays > 0);
+        node.shutdown().expect("nothing is left");
+        assert_eq!(node.meta().unshipped().unwrap(), Default::default());
+        let copies = conflict_copies(&node);
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        assert!(copies[0].starts_with("early@") && copies[1].starts_with("late@"));
+    }
+
+    /// An entry that cannot run (it needs the lease, whose holder died): the
+    /// unmount waits its bound, ends, and says what is left.
+    #[test]
+    fn a_shutdown_ends_with_an_operation_it_cannot_run() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = format!("file://{}/backend", root.path().display());
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let rt = runtime();
+        create_fs(&rt, &backend);
+        let start = |rt: &tokio::runtime::Runtime, state: &str| {
+            Engine::start(
+                config(rt, &backend, root.path().join(state)),
+                HostServices::native(),
+                offline(),
+            )
+            .expect("Engine::start")
+        };
+        let holder_rt = runtime();
+        let holder = start(&holder_rt, "holder");
+        let caps = FrontendCaps::linux_fuse(holder.locks_cluster());
+        let view = holder
+            .open_view(ViewSpec::new("/"), caps, DeferredEvents::new())
+            .unwrap();
+        let caller = Caller::root();
+        let cx = OpCtx::new(OpKind::Mkdir, &caller);
+        Blocking::run(|r| view.mkdir(&cx, ROOT_INO, Name::new("d"), 0o755, r)).unwrap();
+        // It dies: no shutdown, and its lease stays.
+        drop((view, holder));
+        holder_rt.shutdown_timeout(Duration::from_secs(10));
+
+        let node = start(&rt, "node");
+        let rid = constellation_meta::Rid {
+            node: node.node_id(),
+            incarnation: 1,
+            seq: 1,
+        };
+        let op = constellation_meta::MutateOp::Create {
+            parent: ROOT_INO,
+            name: "again".into(),
+            ino: (7 << 40) | 1,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        };
+        node.meta()
+            .queue_replay(rid, &op, &Default::default())
+            .unwrap();
+        let began = Instant::now();
+        let said = node.shutdown().expect_err("it cannot run").to_string();
+        let took = began.elapsed();
+        assert!(took >= LOG_WAIT && took < 3 * LOG_WAIT, "{took:?}");
+        assert!(
+            said.contains("1 operation(s) to run again")
+                && said.contains("Keep the state directory"),
+            "{said}"
+        );
+        assert_eq!(node.meta().unshipped().unwrap().replays, 1);
     }
 
     /// What is held for other nodes counts, except for a successor image; so

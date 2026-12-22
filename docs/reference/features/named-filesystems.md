@@ -152,6 +152,9 @@ more such copies (the other node then stops counting on it) and waits up to 10
 seconds for what it has to reach S3; without any it does not wait. If some are
 still not there, the unmount is not clean, with the same advice.
 
+Operations that wait to be run again are waited for in the same way: after a
+takeover, or the conflict copy that `repair drop-held` leaves to be made.
+
 - **Ctrl-C** stops the waiting, not the drain: the daemon drains on in
   the background and exits when it is done (`umount` says so and exits
   non-zero).
