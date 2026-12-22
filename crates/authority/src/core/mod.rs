@@ -2847,6 +2847,10 @@ pub struct Stats {
     /// Plan 43 C1-2 (D4): gated answers released with the gate off, whose
     /// rows were re-tagged `Lone` (answered as a lone node would).
     pub acks_downgraded_lone: u64,
+    /// Own ops answered (by a sequencer asked beside the park, or by the
+    /// log at the deadline) while their execution was parked here: the park
+    /// was dropped and the answer left.
+    pub parked_execs_answered: u64,
     /// Plan 43 C2 (§5.3): shadows and hints this node installed for a
     /// definitive answer its sequencer did not say is committed
     /// (`MutateReply.committed` false) by a sequencer that is not

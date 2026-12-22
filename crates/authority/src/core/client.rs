@@ -9848,6 +9848,9 @@ impl Core {
         let Some(c) = self.clients.remove(&rid) else {
             return;
         };
+        // An execution still parked here ends with the op: its mark would
+        // drop the outcomes of the client's next attempt by this rid.
+        self.abort_exec_local_park(rid);
         self.unmap_late_reqs(&c);
         self.inbox.forget_reroute(rid);
         self.inbox.forget_tombstones(rid);
@@ -10241,9 +10244,19 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         // Plan 30 §M11: the execution itself is parked (a recall, `deps`);
-        // the parked continuation finishes it.
+        // the parked continuation finishes it, so the `Busy` that parked it,
+        // like anything else that decides nothing, ends here. An answer does
+        // not: a sequencer asked beside the park, or the log at the deadline,
+        // decided the rid, and what the park waits for may never come (a
+        // sticky generation renewed for ever). The op ends with it and its
+        // unexecuted park goes first, so that nothing runs it afterwards. The
+        // checks below (the row that stands, the emission gate) still decide
+        // whether the answer may leave now.
         if self.dl.pending_exec.contains(&rid) {
-            return;
+            if !is_answer(&outcome) || !self.abort_exec_local_park(rid) {
+                return;
+            }
+            self.stats.parked_execs_answered += 1;
         }
         // ADR-88 (DF2), the S-check at the requester's funnel: a refusal is
         // never delivered to a caller for a rid whose own journal or log

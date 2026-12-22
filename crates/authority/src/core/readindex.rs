@@ -1748,7 +1748,12 @@ impl Core {
         rid: Rid,
         queue_gated: bool,
     ) {
-        self.dl.pending_exec.insert(rid);
+        // One park per rid: an op routed again while parked (its forward
+        // beside the park was answered `Held`) waits for what it needs now.
+        if !self.dl.pending_exec.insert(rid) {
+            self.abort_exec_local_park(rid);
+            self.dl.pending_exec.insert(rid);
+        }
         if let Some(c) = self.clients.get_mut(&rid) {
             c.phase = ClientPhase::Recalling;
         }
@@ -1814,7 +1819,9 @@ impl Core {
 
     /// Phase 2b round 2: a local op parked on a recall (`ExecuteLocal`)
     /// reached its client deadline: the park is dropped (the op never
-    /// ran; the client hears in doubt and retries by rid).
+    /// ran; the client hears in doubt and retries by rid). Also when the op
+    /// ends any other way while parked (`finish`, `finish_in_doubt`): what
+    /// ended is never executed by a park it left.
     pub(crate) fn abort_exec_local_park(&mut self, rid: Rid) -> bool {
         let id = self
             .rd
@@ -1882,7 +1889,10 @@ impl Core {
     /// the durability wait an acknowledgement needs) instead of letting
     /// it wait for the recall — which a delegate that is gone ends only
     /// at its grant's horizon, past the client's deadline: `EIO` for a
-    /// write the log carried (long-delegated seed 79725).
+    /// write the log carried (long-delegated seed 79725). A refusal is an
+    /// outcome too: a settle parked for a sticky holder is refused by that
+    /// holder's row, and the generation it waits on may never end. (A failed
+    /// read wakes nothing: the next append, or the deadline, asks again.)
     pub(crate) fn release_exec_parks_completed(
         &mut self,
         now: Now,
@@ -1896,7 +1906,7 @@ impl Core {
                     .clients
                     .get(&rid)
                     .is_some_and(|c| c.forwarded() || c.attempts > 0);
-                if in_doubt && replica.completed_position(rid).ok().flatten().is_some() {
+                if in_doubt && replica.completed_outcome(rid).ok().flatten().is_some() {
                     p.waiting.clear();
                     p.deps = None;
                     any = true;
