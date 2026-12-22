@@ -311,9 +311,9 @@ pub(crate) fn remote_uploaders_tx(
     let mut out = std::collections::BTreeMap::<Ino, BTreeSet<u64>>::new();
     for guard in r.prefix(&meta.local, REMOTE_PREFIX) {
         let (k, v) = guard.into_inner()?;
-        let Some(mark) = decode_mark(&k, &v) else {
-            continue;
-        };
+        // (Skipped, the node it names could be the one that still uploads.)
+        let mark = decode_mark(&k, &v)
+            .ok_or_else(|| MetaError::Invalid("the remote mark of a chunk".into()))?;
         if r.get(&meta.pending_upload, cr_key(&mark.hash, mark.ino))?
             .is_some()
         {

@@ -331,8 +331,11 @@ fn an_undecodable_value_is_not_an_unset_one() {
     let hash = ChunkHash([9; 32]);
     meta.enroll_remote_chunks(f, &[hash], 2).unwrap();
     assert!(meta.remote_chunk(&hash, f).unwrap().is_some());
+    let uploaders = || super::remote::remote_uploaders_tx(&meta.db.read_tx(), &meta);
+    assert_eq!(uploaders().unwrap()[&f], [2].into());
     meta.damage_remote_mark_for_tests(&hash, f);
     assert!(meta.remote_chunk(&hash, f).is_err());
+    assert!(uploaders().is_err());
     let mut tx = meta.db.write_tx();
     tx.insert(&meta.completed, rid(4).to_key(), b"?");
     tx.commit().unwrap();
