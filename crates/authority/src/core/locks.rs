@@ -7740,11 +7740,13 @@ impl Core {
     /// that lease after it (`lock_final_step`). Its records then keep their
     /// `settled` flag and the ones it had expired become this table's lapsed
     /// memory (a late renewal of one is admitted, until a conflicting grant
-    /// supersedes it). Any other mirror may have missed a later grant the
-    /// old root made after outwaiting a record it lists: its records are
-    /// installed unsettled, its lapsed ones dropped, and a late renewal of
-    /// either is refused. A mirror that arrives after the takeover is
-    /// ignored (the sender is no longer the root).
+    /// supersedes it). That holds for the records the old root alone could
+    /// grant against (generation 0, the inode the root's here); the others
+    /// are installed as from any mirror. Any other mirror may have missed a
+    /// later grant the old root made after outwaiting a record it lists: its
+    /// records are installed unsettled, its lapsed ones dropped, and a late
+    /// renewal of either is refused. A mirror that arrives after the takeover
+    /// is ignored (the sender is no longer the root).
     pub(crate) fn lock_install_mirror(&mut self, now: Now, replica: &dyn Replica) {
         let floor = std::mem::take(&mut self.lk.bk_floor);
         self.lock_note_dir_floor(constellation_fs_core::types::ROOT_INO, &floor);
@@ -7765,6 +7767,20 @@ impl Core {
         let n = grants.len();
         let mut lapsed = Vec::new();
         for g in grants {
+            // The final mirror is the last word only for what the old root
+            // alone could grant. It lives on as the holder of its own
+            // stream (ADR-55) and grants there without asking
+            // `lock_final_blocks`, so a record of a generation, or on an
+            // inode that is not the root's here, proves nothing.
+            let final_word = trusted
+                && g.gen == 0
+                && matches!(
+                    replica.resolve_ownership(&Self::read_keys(g.ino, None)),
+                    constellation_meta::delegation::Ownership::Root
+                );
+            if trusted && g.settled && !final_word {
+                self.stats.lock_mirror_unsettled += 1;
+            }
             // Unconfirmed: the mirror is asynchronous, and the previous
             // holder may have ended a grant it still lists (released, or
             // outwaited, and granted to another node since).
@@ -7773,11 +7789,12 @@ impl Core {
             let grant = Grant {
                 recalled: false,
                 confirmed: Grant::UNCONFIRMED,
-                settled: trusted && g.settled,
+                settled: final_word && g.settled,
                 ..g.into_grant(until)
             };
             if g.lapsed {
                 // An expired record is no grant: nobody is blocked by it.
+                // (`install_lapsed` drops an unsettled one.)
                 if trusted {
                     lapsed.push(grant);
                 }

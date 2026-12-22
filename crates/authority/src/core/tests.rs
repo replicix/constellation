@@ -45297,7 +45297,8 @@ mod locks {
     /// nothing (the final mirror blocks its own table), and after the epoch's
     /// close let that body go (`lease.held == None`, so no key and no block)
     /// a re-hold has no lease to cap a grant by (`lock_cap_ms` is 0). The
-    /// close and the re-hold are the lease keeper's calls, without an epoch.
+    /// close is the lease keeper's call and the holds are a fixture's
+    /// (`adopt_hold_at`), without an epoch.
     #[test]
     fn a_hold_after_a_final_mirror_grants_nothing() {
         let (mut h, ino) = holder_with_file();
@@ -45327,13 +45328,13 @@ mod locks {
                 .any(|(_, _, o)| matches!(o, LockOutcome::Granted { .. }))
         };
         let now = h.clk();
-        h.core.lease.adopt_epoch_hold(now, 2);
+        h.adopt_hold_at(now, 2);
         assert!(h.core.lease.usable(h.clk(), &h.core.cfg));
         assert!(h.core.lock_final_blocks(), "the body spoken for is held");
         assert!(!granted_now(&mut h, 8), "a hold over the spoken body");
         h.core.lease.release_local();
         let now = h.clk();
-        h.core.lease.adopt_epoch_hold(now, 3);
+        h.adopt_hold_at(now, 3);
         assert!(h.core.lease.usable(h.clk(), &h.core.cfg));
         assert!(!h.core.lock_final_blocks(), "no body, no block");
         assert!(!granted_now(&mut h, 9), "a re-hold with no lease held");

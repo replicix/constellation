@@ -2275,6 +2275,10 @@ pub struct Stats {
     /// them (`Core::lock_unsettle_inherited_note`; a re-sent note counts
     /// again).
     pub lock_returned_unsettled: u64,
+    /// Settled entries of a trusted final mirror installed unsettled, or
+    /// (lapsed) dropped: of a generation, or on an inode not the root's here
+    /// (`Core::lock_install_mirror`).
+    pub lock_mirror_unsettled: u64,
     /// Plan 46 M1.2 step 10: grants of a root's handoff a delegate kept for
     /// their subtree's row, their inode not yet the generation's in its
     /// replica (each id once), and re-handed grants it left out because the
