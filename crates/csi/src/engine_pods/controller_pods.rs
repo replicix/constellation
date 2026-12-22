@@ -382,6 +382,10 @@ fn restarts(pod: &Pod) -> i32 {
         .sum()
 }
 
+fn has_node(pod: &Pod) -> bool {
+    pod.spec.as_ref().is_some_and(|s| s.node_name.is_some())
+}
+
 /// No container of `pod` has ever started, so its `emptyDir` is empty.
 fn never_ran(pod: &Pod) -> bool {
     pod.status.as_ref().is_some_and(|status| {
@@ -510,7 +514,17 @@ pub(super) fn judge(answer: &Answer, pod: &Pod, node_gone: bool) -> Verdict {
         Answer::Left => return nothing(true),
         Answer::AwaitingUnlock if restarts(pod) == 0 && !has_served(pod) => return nothing(false),
         // (An engine that answers has run, whatever its status says.)
-        Answer::Silent(_) | Answer::AwaitingUnlock if never_ran(pod) => return nothing(false),
+        // A status may lag behind a start, so it is not believed of a pod
+        // that was sent credentials or labelled. An engine that needs no
+        // unlock serves (and may hold other nodes' copies) before anything
+        // says so: its pod never ran only while it has no node.
+        Answer::Silent(_) | Answer::AwaitingUnlock
+            if never_ran(pod)
+                && !has_served(pod)
+                && (super::awaits_unlock(pod) || !has_node(pod)) =>
+        {
+            return nothing(false)
+        }
         Answer::AwaitingUnlock => "it waits for its credentials after it has run, so what it \
                                    holds is not known"
             .to_string(),
@@ -1510,6 +1524,14 @@ impl EnginePodManager {
         }
     }
 
+    /// Forget kept pod `name`: incarnation `uid` of it is gone.
+    fn drop_blocked(&self, name: &str, uid: Option<&str>) {
+        self.blocked.lock().unwrap().remove(name);
+        if let Some(uid) = uid {
+            self.node_missing.lock().unwrap().remove(uid);
+        }
+    }
+
     /// Retry a retire that kept its pod, until the pod is gone: nothing else
     /// comes back to a pod a delete started.
     fn retry_retire(&self, name: &str) {
@@ -1545,7 +1567,7 @@ impl EnginePodManager {
                         };
                         // The retry is for the pod it was started for.
                         if uid != pod.metadata.uid {
-                            this.blocked.lock().unwrap().remove(&name);
+                            this.drop_blocked(&name, uid.as_deref());
                             return;
                         }
                         if followed && !has_left(&pod) {
@@ -1570,7 +1592,13 @@ impl EnginePodManager {
                         }
                     }
                     Ok(None) => {
-                        this.blocked.lock().unwrap().remove(&name);
+                        let uid = this
+                            .blocked
+                            .lock()
+                            .unwrap()
+                            .get(&name)
+                            .and_then(|b| b.uid.clone());
+                        this.drop_blocked(&name, uid.as_deref());
                         return;
                     }
                     Err(e) => tracing::info!(pod = %name, error = %e, "reading a kept engine pod"),
@@ -1595,7 +1623,7 @@ impl EnginePodManager {
         let pod = fenced.clone();
         let deleted = self.delete_fenced(name, fenced, left).await;
         if matches!(deleted, Ok(true)) {
-            self.blocked.lock().unwrap().remove(name);
+            self.drop_blocked(name, uid.as_deref());
         } else if left {
             // Its engine is out: it must go, and be tried until it has.
             self.mark_left(name, uid).await;
@@ -3575,6 +3603,64 @@ mod tests {
         }
     }
 
+    /// A pending status that lags does not outweigh what else says that the
+    /// engine may have served: credentials sent, a filesystem label, or a
+    /// node under an engine that needs no unlock.
+    #[test]
+    fn a_pending_status_is_not_believed_of_a_pod_that_may_have_served() {
+        let pod = |node: bool, awaits: bool, unlock_sent: bool, labelled: bool| {
+            let store = store_with(&[]);
+            set_phase(&store, "Pending");
+            let mut pod = current(&store);
+            let args: &[&str] = if awaits { &["--await-unlock"] } else { &[] };
+            let spec = serde_json::from_value(serde_json::json!({
+                "containers": [{"name": ENGINE_CONTAINER, "image": "i", "args": args}]
+            }));
+            pod.spec = Some(spec.unwrap());
+            pod.spec.as_mut().unwrap().node_name = node.then(|| "n1".to_string());
+            if unlock_sent {
+                pod.metadata
+                    .annotations
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(ANNOTATION_UNLOCK_SENT.into(), "true".into());
+            }
+            if labelled {
+                pod.metadata
+                    .labels
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(LABEL_FS_UUID.into(), "fs-1".into());
+            }
+            pod
+        };
+        for answer in [Answer::Silent("no".into()), Answer::AwaitingUnlock] {
+            for kept in [
+                pod(true, true, true, false),
+                pod(true, true, false, true),
+                pod(false, true, true, false),
+                pod(true, false, false, false),
+            ] {
+                let verdict = judge(&answer, &kept, false);
+                // (A pod never restarted and never served may go while it
+                // only waits for credentials.)
+                assert!(
+                    matches!(verdict, Verdict::Keep(_))
+                        || (answer == Answer::AwaitingUnlock && !has_served(&kept)),
+                    "{answer:?}: {kept:?}"
+                );
+            }
+            for gone in [
+                pod(true, true, false, false),
+                pod(false, false, false, false),
+            ] {
+                let verdict = judge(&answer, &gone, false);
+                assert!(
+                    matches!(verdict, Verdict::Delete { .. }),
+                    "{answer:?}: {gone:?}"
+                );
+            }
+        }
+    }
+
     /// A missing Node object does not outweigh an engine that answers.
     #[test]
     fn a_missing_node_takes_only_a_pod_whose_engine_is_silent() {
@@ -4120,6 +4206,10 @@ mod tests {
                 assert!(store.lock().unwrap().pod.is_some(), "one look");
                 tokio::time::sleep(RETRY_MIN * 2).await;
             }
+            assert!(
+                r.node_missing.lock().unwrap().is_empty(),
+                "goes with the pod"
+            );
             let s = store.lock().unwrap();
             assert!(s.pod.is_none());
             let said = s.events.last().unwrap();
