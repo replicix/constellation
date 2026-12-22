@@ -276,3 +276,95 @@ fn a_generation_is_not_recalled_for_a_lock_without_need() {
     let out = peer_lock(&mut h, 4, 931, dir);
     assert_eq!(recalls(&out), 0, "with the lease run out: {out:?}");
 }
+
+/// Node 3 behind a dead root, whose observation of the lease has lasted the
+/// ttl: a waiting request may look again.
+fn look_is_due() -> (Harness, Ino) {
+    let (mut h, dir) = delegate_of_a_dead_root();
+    let end = h.now.0 + TTL_MS as i64;
+    let out = lock(&mut h, 950, dir);
+    wait_out(&mut h, out, TTL_MS - 500, |_| root_lease(end));
+    h.advance(1_000);
+    assert!(h.core.lock_lease_look_due(h.clk()));
+    (h, dir)
+}
+
+/// The root itself has no lease to look at, and an acquisition that runs reads
+/// the lease on its own.
+#[test]
+fn a_root_or_a_node_acquiring_does_not_look_at_the_lease() {
+    let (mut h, _) = look_is_due();
+    let observed = h.core.lease.obs.clone();
+    h.hold(2, None);
+    h.core.lease.obs = observed;
+    assert!(!h.core.lock_lease_look_due(h.clk()), "at the root");
+
+    let (mut h, _) = look_is_due();
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        crate::core::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    assert_eq!(h.core.job(), Some(JobKind::Acquire));
+    assert!(!h.core.lock_lease_look_due(h.clk()), "while acquiring");
+}
+
+/// A request that does not block has one look at the lease, then it is
+/// answered: it does not start over.
+#[test]
+fn a_non_blocking_lock_request_looks_at_the_lease_once() {
+    for blocking in [true, false] {
+        let (mut h, dir) = look_is_due();
+        let op = OpId(951);
+        let out = h.step(Event::Control {
+            op,
+            req: Control::Lock {
+                ino: dir,
+                mode: LockMode::Exclusive,
+                blocking,
+                waited_ms: 0,
+            },
+        });
+        let reads = s3_ops(&out);
+        assert!(
+            matches!(reads[..], [(_, S3Op::LeaseGet)]),
+            "its own look: {out:?}"
+        );
+        let now = h.clk();
+        let looked = h.core.lock_reread_holder(now, op, &h.meta, &mut Vec::new());
+        assert_eq!(looked, blocking);
+    }
+}
+
+/// A root that cannot be reached either is not asked instead of the owner: the
+/// request goes on to look at the lease.
+#[test]
+fn an_unreachable_root_is_not_asked_instead_of_the_owner() {
+    let (mut h, _) = delegate_of_a_dead_root();
+    h.core.lease.cached_holder = Some(2);
+    let now = h.clk();
+    assert_eq!(h.core.lock_root_instead_of(now, 1), Some(2));
+    h.core.note_p2p_result(now, 2, false);
+    assert_eq!(h.core.lock_root_instead_of(now, 1), None);
+}
+
+/// A sticky or designated generation is not taken back for a lock request, as
+/// for a file operation.
+#[test]
+fn a_non_stealable_generation_is_not_recalled_for_a_lock() {
+    use crate::core::delegate::DelegKind;
+    for kind in [DelegKind::Sticky, DelegKind::Designated] {
+        let (mut h, dir) = root_behind_a_dead_one(true);
+        let g = h.core.dl.gens.get_mut(&GEN).expect("listed");
+        g.dirs.values_mut().for_each(|k| *k = kind);
+        let mut out = Vec::new();
+        h.core
+            .deleg_recall_for_lock(h.clk(), dir, &h.meta, &mut out);
+        assert_eq!(recalls(&out), 0, "{kind:?}: {out:?}");
+    }
+}

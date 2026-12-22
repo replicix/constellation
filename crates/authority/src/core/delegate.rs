@@ -14406,6 +14406,34 @@ impl Core {
         self.dl_t().grant_in_flight as i64
     }
 
+    /// A lock request for `ino` reached this root, whose table still delegates
+    /// it, in a generation whose window ran out and whose end waits for a
+    /// previous root's word (`deleg_end_waits_for_prev_roots`). That root may
+    /// be gone for good; a delegate that is alive settles it by its answer to
+    /// a recall (`root_progress`), so the request starts one, as a file
+    /// operation under the subtree does (`deleg_recall_plan`). Nothing is
+    /// ended or granted here: a delegate that does not answer leaves the end
+    /// waiting as before (`waiting_for_group` in the status).
+    pub(crate) fn deleg_recall_for_lock(
+        &mut self,
+        now: Now,
+        ino: Ino,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        if !self.cfg.delegation || !self.root_usable(now) {
+            return;
+        }
+        let Ownership::Delegated(d) = replica.resolve_ownership(&Self::read_keys(ino, None)) else {
+            return;
+        };
+        if self.dl.gens.get(&d.gen).is_some_and(|g| {
+            g.prev_blocked && !g.ended && g.recall == RecallPhase::None && !g.non_stealable()
+        }) {
+            self.start_recall(now, d.gen, out);
+        }
+    }
+
     pub(crate) fn start_recall(&mut self, now: Now, gen: u64, out: &mut Vec<Action>) {
         self.start_recall_for(now, gen, RecallCause::Other, out);
     }

@@ -2230,7 +2230,11 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> Served {
-        let (cap_ms, gen) = match self.lock_route_answering(now, ino, replica, from, false) {
+        let route = self.lock_route_answering(now, ino, replica, from, false);
+        if !matches!(route, Route::Me { .. }) {
+            self.deleg_recall_for_lock(now, ino, replica, out);
+        }
+        let (cap_ms, gen) = match route {
             Route::Me { cap_ms, gen } => (cap_ms, gen),
             Route::Node(n, gen) => return Served::Outcome(LockOutcome::NotOwner { owner: n, gen }),
             Route::Unknown if self.lock_owner_resuming(now) => {
@@ -5010,6 +5014,9 @@ impl Core {
                 route = Route::Unknown;
             }
         }
+        if !matches!(route, Route::Me { .. }) {
+            self.deleg_recall_for_lock(now, ino, replica, out);
+        }
         match route {
             Route::Me { .. } => {
                 let me = self.cfg.node_id;
@@ -5041,12 +5048,16 @@ impl Core {
                 }
             }
             Route::Node(n, _) => {
-                if !self.cfg.p2p || !self.reaches(now, n) {
+                let n = if self.cfg.p2p && self.reaches(now, n) {
+                    n
+                } else if let Some(root) = self.lock_root_instead_of(now, n) {
+                    root
+                } else {
                     if !self.lock_reread_holder(now, op, replica, out) {
                         self.lock_op_unreachable(now, op, replica, out);
                     }
                     return;
-                }
+                };
                 let req = self.op_id();
                 let Some(o) = self.lk.ops.get_mut(&op) else {
                     return;
@@ -5143,13 +5154,51 @@ impl Core {
         }
     }
 
+    /// The node the route names (a subtree's delegate, or the root a recall
+    /// handed the subtree back to) cannot be reached, but the root this node
+    /// knows can: it is asked instead. It serves the inode, names the owner,
+    /// or takes the subtree back for the request
+    /// ([`Core::deleg_recall_for_lock`]). A route is a hint: whoever is asked
+    /// grants only from its own authority.
+    pub(super) fn lock_root_instead_of(&mut self, now: Now, n: NodeId) -> Option<NodeId> {
+        let me = self.cfg.node_id;
+        let root = self
+            .lease
+            .cached_holder
+            .filter(|h| *h != 0 && *h != me && *h != n)?;
+        (self.cfg.p2p && self.reaches(now, root)).then_some(root)
+    }
+
+    /// Whether a blocking request that has read the lease once, and still
+    /// cannot reach the owner it named, reads it again: the owner may have
+    /// died since, and with no file operation nobody else would look. Only
+    /// once a read can tell something new: this node's observation of the
+    /// lease has lasted the holder's ttl (`LeaseState::claim_due`), so a live
+    /// holder it cannot reach costs one read per ttl. Not sooner after the
+    /// last read than an operation that waits for an unreachable holder tries
+    /// again, not while an acquisition runs, and not at the root itself.
+    pub(super) fn lock_lease_look_due(&self, now: Now) -> bool {
+        !self.lease.usable(now, &self.cfg)
+            && self.job() != Some(super::jobs::JobKind::Acquire)
+            && self
+                .lk
+                .holder_done
+                .as_ref()
+                .is_none_or(|d| now.wait >= d.at.plus(self.cfg.forward_timeout_ms.max(10)))
+            && self
+                .lease
+                .claim_due(&self.cfg)
+                .is_none_or(|due| now.wait >= due)
+    }
+
     /// The holder this node asked (or would ask) cannot be reached: it
     /// may be stale — it died, and a successor took the lease before
     /// gossip said so (the harness's lock-failover: a non-blocking `flock`
     /// answered `ENOLCK` while the backup already served). Re-read the
     /// lease, once per request, as for an unknown holder, before a
-    /// non-blocking request gives up. `false`: read already (or no P2P).
-    fn lock_reread_holder(
+    /// non-blocking request gives up; a blocking one, which never does, again
+    /// when [`Self::lock_lease_look_due`]. `false`: not now (or no P2P).
+    pub(super) fn lock_reread_holder(
         &mut self,
         now: Now,
         op: OpId,
@@ -5159,7 +5208,13 @@ impl Core {
         if !self.cfg.p2p {
             return false;
         }
-        let Some(o) = self.lk.ops.get_mut(&op).filter(|o| !o.reread) else {
+        let due = self.lock_lease_look_due(now);
+        let Some(o) = self
+            .lk
+            .ops
+            .get_mut(&op)
+            .filter(|o| !o.reread || (o.blocking && due))
+        else {
             return false;
         };
         o.reread = true;
