@@ -2762,7 +2762,6 @@ fn leave_holds_deleg_config() -> SimConfig {
         // (Node 2 may have taken over when it dies: what only it had is the
         // operator's to give up, or no root ends its stream.)
         abandon_after_ms: Some(20_000),
-        abandon_epoch_after_ms: Some(500),
         ..delegated_backup_config()
     }
 }
@@ -2798,7 +2797,6 @@ fn leave_holds_both_gone_config() -> SimConfig {
         ],
         client_plan: vec![(3, 6_000, 12)],
         abandon_after_ms: Some(5_000),
-        abandon_epoch_after_ms: Some(500),
         leave_asks_any: true,
         ..backup_config()
     }
@@ -4442,7 +4440,11 @@ fn backup_reclaim_lost_config() -> SimConfig {
         // those rows are not durable promises, and the strict check would
         // count them.)
         strict_durability: false,
-        abandon_after_ms: Some(8_000),
+        // The operator outwaits node 1's cut, as the documentation advises:
+        // only a node that is really gone is given up, and node 1, which
+        // holds the rows, comes back. (The claim's wait counts across its
+        // attempts, so a shorter patience would run out during the cut.)
+        abandon_after_ms: Some(75_000),
         rtts: vec![((1, 3), 120), ((2, 3), 120)],
         faults: vec![
             ScheduledFault {

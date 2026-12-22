@@ -1090,7 +1090,9 @@ pub(crate) struct BackupState {
     pub(crate) gate_abandoned_through: u64,
     pub(crate) fetched: Vec<super::seal_tail::FetchedTail>,
     pub(crate) group_wait: Option<super::seal_tail::GroupWait>,
-    pub(crate) abandon: Option<Epoch>,
+    /// The lease whose group the operator abandoned: a renewal of it, or a
+    /// later lease of the same epoch, is not meant.
+    pub(crate) abandon: Option<replicix_objcas::lease::RenewalKey>,
     pub(crate) abandoned_claim: Option<Epoch>,
     /// Plan 43 C1-4: the abandoned epoch of the claim whose gate is open
     /// (its strand rolls back that group's committed entries too).

@@ -238,10 +238,7 @@ impl Core {
             }
         }
         sources.retain(|n| *n != me && *n != prev.holder && !prev.retired.contains(n));
-        let abandon = self
-            .bk
-            .abandon
-            .is_some_and(|e| targets.iter().any(|t| t.tenure.1 == e) || e == prev.epoch);
+        let abandon = self.bk.abandon == Some(prev.renewal_key());
         let force = std::mem::take(&mut self.bk.kept_force);
         self.open_group_wait(now, &prev, sources.iter().copied().collect());
         let tenure_epoch = targets[0].tenure.1;

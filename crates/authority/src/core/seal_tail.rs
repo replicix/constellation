@@ -640,7 +640,7 @@ impl Core {
     ) {
         self.open_group_wait(now, &prev, sources.iter().map(|s| s.0).collect());
         // The operator said the group is gone: no wait.
-        if self.bk.abandon == Some(prev.epoch) {
+        if self.bk.abandon == Some(prev.renewal_key()) {
             self.claim_without_tail(now, prev, tag, replica, out);
             return;
         }
@@ -1194,7 +1194,7 @@ impl Core {
             return;
         }
         self.bk.kept_force |= force && kept_epoch == Some(epoch);
-        self.bk.abandon = Some(epoch);
+        self.bk.abandon = self.bk.group_wait.as_ref().map(|w| w.key);
         match self.bk.tf.take() {
             // An attempt is out: its claim goes on at once.
             Some(tf) => {
@@ -1499,7 +1499,8 @@ impl Core {
     }
 
     /// The wait of a claim for `prev`'s group (`status.lease.waiting_for_group`)
-    /// as this attempt sees it: kept across attempts for the same epoch.
+    /// as this attempt sees it: kept across the attempts for the same lease,
+    /// unless nobody tried for so long that it was not reported any more.
     pub(super) fn open_group_wait(&mut self, now: Now, prev: &Lease, sources: Vec<NodeId>) {
         let fresh = || GroupWait {
             epoch: prev.epoch,
@@ -1510,17 +1511,23 @@ impl Core {
             key: prev.renewal_key(),
             kept: None,
         };
+        let stale_after = self.group_wait_stale_after();
         let wait = self.bk.group_wait.get_or_insert_with(fresh);
-        if wait.epoch != prev.epoch {
+        if wait.key != prev.renewal_key() || now.wait.since(wait.last_attempt) > stale_after {
             *wait = fresh();
         }
         wait.last_attempt = now.wait;
         wait.sources = sources;
     }
 
+    /// How long after its last attempt a wait is over, ms.
+    fn group_wait_stale_after(&self) -> i64 {
+        (4 * self.cfg.backup_takeover_ms).max(10_000) as i64
+    }
+
     /// The report of a waiting claim, for `status`.
     pub fn waiting_for_group(&self, now: Now) -> Option<WaitingForGroup> {
-        let stale_after = (4 * self.cfg.backup_takeover_ms).max(10_000) as i64;
+        let stale_after = self.group_wait_stale_after();
         // Waiting means somebody needs the claim: an attempt is out, or an op
         // of this node waits for the lease (or retries for it).
         let needed = self.bk.tf.is_some()
@@ -1544,15 +1551,11 @@ impl Core {
 
     /// A lease read: the wait for a group ends when the lease moved on
     /// (another key than the one the claim was for).
+    /// The operator's abandon was for that lease, and ends with it.
     pub(crate) fn note_group_wait_lease(&mut self, lease: &Lease) {
-        if self
-            .bk
-            .group_wait
-            .as_ref()
-            .is_some_and(|w| w.key != lease.renewal_key())
-        {
-            self.bk.group_wait = None;
-        }
+        let key = lease.renewal_key();
+        self.bk.group_wait.take_if(|w| w.key != key);
+        self.bk.abandon.take_if(|k| *k != key);
     }
 
     /// Count what a stranding pass did to committed work (plan 43 C1-4).

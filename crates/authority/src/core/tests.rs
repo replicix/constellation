@@ -87248,6 +87248,79 @@ mod kept_fetch {
         }
     }
 
+    /// The window of the attempt whose output is `out` ends without an answer.
+    fn attempt_ends(h: &mut Harness, out: Vec<Action>) {
+        let out = win(h, out, &fenced());
+        h.advance(h.core.cfg.backup_takeover_ms);
+        for id in timers(&out, TimerKind::JobRequestTimeout) {
+            h.step(Event::Timer { id });
+        }
+        assert!(h.core.bk.kept.is_none(), "the attempt goes on");
+    }
+
+    /// A claim that waits for kept rows waits across its attempts: the
+    /// operator sees for how long, and an abandon given between two attempts
+    /// is the next one's (before: every attempt began the wait anew and
+    /// dropped the abandon). Only of the lease it was given for.
+    #[test]
+    fn an_abandon_between_two_attempts_of_a_kept_fetch_is_kept() {
+        for moved in [false, true] {
+            let (mut h, out) = start(3, &fenced(), &[1, 2, 3], 1, false);
+            let since = h.core.bk.group_wait.as_ref().expect("it waits").since;
+            attempt_ends(&mut h, out);
+            let out = acquire(&mut h, &fenced());
+            let wait = h.core.bk.group_wait.as_ref().expect("it waits");
+            assert_eq!(wait.since, since, "the wait began anew");
+            attempt_ends(&mut h, out);
+
+            let out = h.step(Event::Control {
+                op: OpId(701),
+                req: Control::Abandon {
+                    target: crate::event::AbandonTarget::Epoch(1),
+                    force: false,
+                },
+            });
+            assert!(
+                out.iter()
+                    .any(|a| matches!(a, Action::ControlDone { result: Ok(_), .. })),
+                "{out:?}"
+            );
+            let mut lease = fenced();
+            lease.holder_wait_ms += i64::from(moved);
+            let out = acquire(&mut h, &lease);
+            let mut all = win(&mut h, out, &lease);
+            h.advance(h.core.cfg.backup_takeover_ms);
+            for id in timers(&all, TimerKind::JobRequestTimeout) {
+                let out = h.step(Event::Timer { id });
+                all.extend(win(&mut h, out, &lease));
+            }
+            assert_eq!(cas(&all).is_some(), !moved, "moved: {moved}");
+            assert_eq!(h.core.stats.kept_abandoned, u64::from(!moved));
+        }
+    }
+
+    /// A wait nobody goes on with ends: whoever claims the same lease again an
+    /// hour later has not waited for an hour (before: `status` said so at
+    /// once). One long attempt is no pause.
+    #[test]
+    fn a_wait_nobody_goes_on_with_begins_anew() {
+        for (idle, during) in [(3_600_000, false), (3_600_000, true), (1_000, false)] {
+            let (mut h, out) = start(3, &fenced(), &[1, 2, 3], 1, false);
+            let since = h.core.bk.group_wait.as_ref().expect("it waits").since;
+            if during {
+                h.advance(idle);
+            }
+            attempt_ends(&mut h, out);
+            if !during {
+                h.advance(idle);
+            }
+            acquire(&mut h, &fenced());
+            let wait = h.core.bk.group_wait.as_ref().expect("it waits");
+            let anew = idle > 1_000 && !during;
+            assert_eq!(wait.since != since, anew, "{idle} {during}");
+        }
+    }
+
     /// S1 (round 2): under an abandon the member that held the prefix of an
     /// epoch is the one that is down. The rows the others kept start past
     /// what the log reaches: the merge does not take the first transaction
@@ -117681,7 +117754,7 @@ mod tail_answer_gaps {
             matches!(answer, Some(Ok(_))),
             "the abandon was refused: {answer:?}"
         );
-        assert_eq!(h.core.bk.abandon, Some(prev.epoch));
+        assert_eq!(h.core.bk.abandon, Some(prev.renewal_key()));
         // The next attempt: it claims without the tail and opens no fetch.
         let attempts = h.core.stats.tail_fetch_attempts;
         let mut out = Vec::new();
@@ -117698,6 +117771,40 @@ mod tail_answer_gaps {
         assert_eq!(h.core.stats.tail_fetch_attempts, attempts);
         assert!(h.core.bk.tf.is_none());
         assert!(h.core.bk.fetched.is_empty());
+    }
+
+    /// An abandon is for the lease the claim waited for. Its holder came back,
+    /// renewed it and may have acknowledged more: the group is asked for those
+    /// rows (before: the epoch alone was compared, and the claim went on
+    /// without them).
+    #[test]
+    fn an_abandon_is_not_applied_to_a_later_renewal() {
+        for renewed in [false, true] {
+            let mut h = Harness::new(2);
+            h.hold(1, None);
+            let mut prev = h.core.lease.held.as_ref().map(|(l, _)| l.clone()).unwrap();
+            let clk = h.clk();
+            h.core.open_group_wait(clk, &prev, vec![3]);
+            h.step(Event::Control {
+                op: OpId(77),
+                req: Control::Abandon {
+                    target: crate::AbandonTarget::Epoch(prev.epoch),
+                    force: false,
+                },
+            });
+            prev.holder_wait_ms += i64::from(renewed);
+            let mut out = Vec::new();
+            h.core.begin_tail_fetch(
+                clk,
+                prev.clone(),
+                tag(),
+                vec![(3, prev.epoch, 1)],
+                &h.meta,
+                &mut out,
+            );
+            assert_eq!(h.core.stats.groups_abandoned, u64::from(!renewed));
+            assert_eq!(h.core.bk.tf.is_some(), renewed, "it asks node 3");
+        }
     }
 
     /// S4 (m12tail round 3): the claimed tail cannot be written (the store

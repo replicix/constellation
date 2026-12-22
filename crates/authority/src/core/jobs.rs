@@ -5096,7 +5096,18 @@ impl Core {
                 return;
             }
         }
-        if !matches!(plan, Plan::FetchTail { .. }) {
+        let waits = match &plan {
+            Plan::FetchTail { .. } => true,
+            // (A claim that asks for the kept rows waits too, across its
+            // attempts, with the operator's abandon: of this very lease, no
+            // later one's rows are given up by it.)
+            Plan::Claim { prev, .. } => {
+                let wait = self.bk.group_wait.as_ref();
+                self.kept_needed(prev) && wait.is_some_and(|w| w.key == prev.renewal_key())
+            }
+            _ => false,
+        };
+        if !waits {
             // Plan 43 C1-3: nothing waits for a group any more.
             self.bk.group_wait = None;
             self.bk.abandon = None;
@@ -6148,6 +6159,10 @@ impl Core {
     ) {
         self.pending_plan = None;
         self.stats.acquire_jobs_finished += 1;
+        if let Some(w) = self.bk.group_wait.as_mut() {
+            // (However long this attempt took, the wait went on.)
+            w.last_attempt = now.wait;
+        }
         self.promise_check_abandon(out);
         if let Some(t) = self.bk.kept.take().and_then(|k| k.timer) {
             self.cancel_timer(t, out);

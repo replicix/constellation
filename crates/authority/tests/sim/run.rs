@@ -1277,11 +1277,6 @@ pub struct SimConfig {
     /// generation whose group is gone for good then ends the run
     /// `waiting_for_group`.
     pub abandon_after_ms: Option<u64>,
-    /// The same operator's patience with a claim's wait for an epoch's group,
-    /// when it is another one than with a generation (`abandon_after_ms`,
-    /// which has to be set). The wait of a claim that collects kept rows
-    /// begins anew with each attempt, about a second.
-    pub abandon_epoch_after_ms: Option<u64>,
     /// Plan 43 C2e: the run is not quiescent while the root has a generation
     /// whose delegate is dead and which has neither ended nor been found
     /// waiting for its group (`delegation.gens[].waiting_for_group`; with an
@@ -1762,7 +1757,6 @@ impl Default for SimConfig {
             plant_claim_root_group_on_lone: false,
             peer_answer_oracles_report_only: false,
             abandon_after_ms: None,
-            abandon_epoch_after_ms: None,
             await_dead_delegates: false,
         }
     }
@@ -7790,7 +7784,6 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // group was not gone: a seed failure.
     let operator_failures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(after_ms) = cfg.abandon_after_ms {
-        let epoch_after_ms = cfg.abandon_epoch_after_ms.unwrap_or(after_ms);
         let (cluster, stop, fault_log) = (cluster.clone(), sampler_stop.clone(), fault_log.clone());
         let operator_abandoned = operator_abandoned.clone();
         let operator_confirmed = operator_confirmed.clone();
@@ -7817,12 +7810,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
                     let now_ms = cluster.env.clock.elapsed_ms();
                     let view = n.view();
                     if let Some(w) = view.ack.waiting_for_group {
-                        // (A wait begun anew: the claim of the last abandon
-                        // did not land.)
-                        if w.waited_ms < epoch_after_ms {
-                            done.remove(&(id, w.epoch));
-                        }
-                        if w.waited_ms >= epoch_after_ms && done.insert((id, w.epoch)) {
+                        if w.waited_ms >= after_ms && done.insert((id, w.epoch)) {
                             fault_log.lock().unwrap().push(format!(
                                 "t={now_ms} node {id}: repair abandon --epoch {}",
                                 w.epoch

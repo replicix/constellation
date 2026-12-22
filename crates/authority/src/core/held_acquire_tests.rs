@@ -181,7 +181,7 @@ fn a_holder_in_its_gate_goes_to_the_gate_without_reading_the_lease() {
 fn acquisitions_of_a_held_lease_end_at_once_and_clear_the_claim_state() {
     let mut h = Harness::new(1);
     h.hold(1, None);
-    h.core.bk.abandon = Some(7);
+    h.core.bk.abandon = Some(Lease::granted("p0", 2, 7, 1_000).renewal_key());
     let mut sizes = Vec::new();
     for _ in 0..8 {
         let out = acquire(&mut h, "fuse-acquire");
