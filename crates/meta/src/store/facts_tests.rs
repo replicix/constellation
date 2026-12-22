@@ -165,6 +165,17 @@ fn an_unshipped_first_position_of_a_batch_leaves_the_batch_before() {
     assert_eq!(b.inbox_ack(3, 7).expect("read"), None);
 }
 
+/// A new store knows what the log said: nothing. One loaded by a caller that
+/// says nothing of the facts does not.
+#[test]
+fn a_load_that_never_names_the_facts_leaves_them_unknown() {
+    let meta = Meta::open_in_memory().expect("open");
+    assert!(meta.log_facts_whole().expect("read"));
+    meta.begin_bootstrap().expect("begin");
+    meta.finish_bootstrap().expect("finish");
+    assert!(!meta.log_facts_whole().expect("read"));
+}
+
 /// The keys are spelled out here: a comparison of two replicas' facts does
 /// not see a row that neither carries.
 #[test]
