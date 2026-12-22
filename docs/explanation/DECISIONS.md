@@ -5258,9 +5258,11 @@ without that row, the answered op was lost.
   not wait.
 - *What gets slower, and when*: the root's own ops in its own sticky subtree,
   while a peer writes in **another** subtree: they wait for the peer's latest
-  append to reach S3, even when the two are unrelated. A peer that
-  forwards ops into the root's subtree and also has a stream of its own waits in
-  the same way. Nothing changes when no peer writes.
+  append to reach S3, even when the two are unrelated. In the simulation (S3 at
+  5 to 40 ms, 60 seeds) 30 % of the own ops waited; p90 went from 0 to 24 ms and
+  p99 from 0 to 49 ms. Nothing changed when no peer wrote, or when the peer only
+  wrote in the root's own subtree. (By the rule, a peer that forwards ops there
+  and also has a stream of its own waits in the same way; not measured.)
 - *When S3 is unreachable* and a peer has written since the last ship, own ops
   wait until S3 is back, a new root takes over, or their deadline passes;
   before, they were answered at once. An op whose deadline passes is refused for
