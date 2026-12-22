@@ -21,6 +21,29 @@ use crate::{authority_driver, epoch, placement, sync};
 /// the epoch from forming in exactly the outage it is for.
 const EPOCH_MEMBER_S3_PROBE: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// The core's answer to a root that seals generation `gen`. `None`, no answer:
+/// the core is gone, as at a stop. The root asks again; "holds nothing" would
+/// end the generation without the rows held here.
+async fn deleg_seal_answer(
+    nudge: &tokio::sync::mpsc::UnboundedSender<sync::SyncRequest>,
+    root: u64,
+    req_id: u64,
+    gen: u64,
+) -> Option<constellation_net::Payload> {
+    let (reply, receive) = tokio::sync::oneshot::channel();
+    nudge
+        .send(sync::SyncRequest::PeerDelegSeal { root, gen, reply })
+        .ok()?;
+    let (sealed, txs, prev_roots) = receive.await.ok()?;
+    Some(constellation_net::Payload::DelegSealed {
+        req_id,
+        gen,
+        sealed,
+        txs: postcard::to_allocvec(&txs).ok()?,
+        prev_roots,
+    })
+}
+
 pub(crate) struct P2pBridge {
     pub(crate) node_id: u64,
     /// Plan 32 Step 0.1: executes a peer's snapshot batch when this node
@@ -279,35 +302,10 @@ impl constellation_net::PeerService for P2pBridge {
         root: u64,
         req_id: u64,
         gen: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>>
-    {
-        Box::pin(async move {
-            let none = constellation_net::Payload::DelegSealed {
-                req_id,
-                gen,
-                sealed: false,
-                txs: Vec::new(),
-                prev_roots: Vec::new(),
-            };
-            let (reply, receive) = tokio::sync::oneshot::channel();
-            if self
-                .nudge
-                .send(sync::SyncRequest::PeerDelegSeal { root, gen, reply })
-                .is_err()
-            {
-                return none;
-            }
-            match receive.await {
-                Ok((sealed, txs, prev_roots)) => constellation_net::Payload::DelegSealed {
-                    req_id,
-                    gen,
-                    sealed,
-                    txs: postcard::to_allocvec(&txs).unwrap_or_default(),
-                    prev_roots,
-                },
-                Err(_) => none,
-            }
-        })
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<constellation_net::Payload>> + Send + '_>,
+    > {
+        Box::pin(deleg_seal_answer(&self.nudge, root, req_id, gen))
     }
 
     fn seal_tail_requested(
@@ -1784,4 +1782,25 @@ pub async fn refresh_peers(
         }
     }
     scan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deleg_seal_answer;
+    use crate::sync::SyncRequest;
+
+    /// A backup whose core goes away before it answered (it stops) says
+    /// nothing: the root took "holds nothing" for the end of the generation.
+    #[tokio::test]
+    async fn a_seal_the_core_never_answers_has_no_answer() {
+        let (nudge, mut core) = tokio::sync::mpsc::unbounded_channel();
+        let stops = async {
+            let asked = core.recv().await;
+            assert!(matches!(asked, Some(SyncRequest::PeerDelegSeal { .. })));
+        };
+        let (answer, ()) = tokio::join!(deleg_seal_answer(&nudge, 1, 5, 7), stops);
+        assert!(answer.is_none(), "{answer:?}");
+        drop(core);
+        assert!(deleg_seal_answer(&nudge, 1, 5, 7).await.is_none());
+    }
 }

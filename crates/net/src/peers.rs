@@ -2493,7 +2493,7 @@ async fn handle_stream<S: PeerService>(
                     .await,
             ),
             Payload::DelegSeal { root, req_id, gen } => {
-                Some(service.deleg_seal_requested(root, req_id, gen).await)
+                service.deleg_seal_requested(root, req_id, gen).await
             }
             Payload::SealTail {
                 claimant,

@@ -1749,23 +1749,16 @@ pub trait PeerService: Send + Sync + 'static {
             }
         })
     }
-    /// Plan 30 §M11 phase 2b: the root's seal request. Default: not a
-    /// backup of it.
+    /// Plan 30 §M11 phase 2b: the root's seal request. `None` (the default):
+    /// no answer. "Holds nothing" ends the generation without the rows only
+    /// this backup has, so only its store may say it.
     fn deleg_seal_requested(
         &self,
         _root: u64,
-        req_id: u64,
-        gen: u64,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
-        Box::pin(async move {
-            Payload::DelegSealed {
-                req_id,
-                gen,
-                sealed: false,
-                txs: Vec::new(),
-                prev_roots: Vec::new(),
-            }
-        })
+        _req_id: u64,
+        _gen: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Payload>> + Send + '_>> {
+        Box::pin(async { None })
     }
     /// Plan 43 C1-3: a claimant of the lease asks this node to seal `epoch`
     /// and send its tail. Default: not a member of that group.

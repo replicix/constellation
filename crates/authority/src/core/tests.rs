@@ -66991,6 +66991,74 @@ mod deleg_windows_tests {
         );
     }
 
+    /// The backup of a dead delegate stops while the root seals the generation,
+    /// so it gives no answer: the root waits, asks again, and has the
+    /// acknowledged row once the backup is back. (Its peer layer said "holds
+    /// nothing" for it, which ends the generation without the row.)
+    #[test]
+    fn a_backup_that_stopped_during_the_seal_still_hands_its_rows_over() {
+        for says_nothing in [false, true] {
+            let mut backup = Harness::new(4);
+            backup.core.cfg.delegation = true;
+            backup.core.cfg.p2p = true;
+            let tx = constellation_meta::DelegateTx {
+                idx: 1,
+                rid: None,
+                records: Vec::new(),
+                deps: constellation_meta::Position::ZERO,
+            };
+            backup.step(Event::Peer {
+                from: 3,
+                msg: PeerMsg::DelegBackupAppend {
+                    req: OpId(12),
+                    gen: 7,
+                    txs: vec![tx],
+                },
+            });
+            let mut root = root_with_delegate_backed_by(4);
+            root.core.dw.set_until_for_tests(7, w(root.now));
+            let mut asked = None;
+            for _ in 0..2 {
+                let mut out = Vec::new();
+                root.core
+                    .on_deleg_expiry(root.clk(), 7, &root.meta, &mut out);
+                let seal = sends(&out).into_iter().find_map(|(to, m)| match m {
+                    PeerMsg::DelegSeal { req, .. } if to == 4 => Some(*req),
+                    _ => None,
+                });
+                asked = Some(seal.unwrap_or_else(|| panic!("no seal: {out:?}")));
+                let window = root.core.cfg.forward_timeout_ms * 2;
+                root.advance(window.max(root.core.cfg.backup_takeover_ms) + 10);
+            }
+            let req = asked.unwrap();
+            assert!(!root.core.dl.gens[&7].ended, "it waits");
+            backup.core = Core::new(backup.core.cfg.clone());
+            let mut out = Vec::new();
+            backup.core.start(backup.clk(), &backup.meta, &mut out);
+            let out = backup.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::DelegSeal { req, gen: 7 },
+            });
+            let mut msg = sends(&out)
+                .into_iter()
+                .find_map(|(to, m)| (to == 1).then(|| m.clone()))
+                .unwrap_or_else(|| panic!("no answer: {out:?}"));
+            if says_nothing {
+                msg = PeerMsg::DelegSealed {
+                    req,
+                    gen: 7,
+                    sealed: false,
+                    txs: Vec::new(),
+                    prev_roots: Vec::new(),
+                };
+            }
+            root.step(Event::Peer { from: 4, msg });
+            let g = &root.core.dl.gens[&7];
+            assert!(g.ended);
+            assert_eq!(g.cursor, u64::from(!says_nothing), "the row is appended");
+        }
+    }
+
     /// Plan 43 C2: a backup asked to seal a generation it holds nothing of
     /// answers so (`sealed: false`, and the root ends the generation at its
     /// cursor) and is sealed all the same: the old delegate's batch that
