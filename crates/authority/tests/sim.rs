@@ -20457,8 +20457,9 @@ fn a_credited_arrival_cap_splits() {
     // Seeds 2723 and 3313 show it as the sweep runs it: the default
     // clock-fault mix and the sleeping lock lane, not the pinned schedule
     // above. (1507 was the pin before the held-lease acquisition moved the
-    // schedules: of 1000..3999 these two fail inside the floor now.)
-    for seed in [7_402, 3_313] {
+    // schedules: of 1000..3999 these two fail inside the floor now, and after a
+    // waiting lock request looks at the lease itself, too.)
+    for seed in [2_723, 3_313] {
         let e = run_clocked_seed(seed, fast_takeover_skewed_successor_credited_config())
             .expect_err("a cap counted from the credit never failed: no control");
         assert!(e.contains("mutual exclusion violated"), "seed {seed}: {e}");
@@ -20921,11 +20922,13 @@ fn a_locker_keeps_its_grant_across_a_seal_and_a_forward_step() {
 /// M1.4 R4 moved 234 to a clean naive run (no control): 76, the next seed of
 /// 0..599 with the control failing and the real run clean, took its place. 20
 /// stays: under the test's own runner (`pinned`, unclocked) it still qualifies;
-/// only the clocked runner shows a `member_copies_drained` on it with the rule).
+/// only the clocked runner shows a `member_copies_drained` on it with the rule;
+/// the lease looks of a waiting lock request moved 87 and 112 to clean naive
+/// runs: 14 and 34 took their places, of 38 such seeds in 0..599).
 #[test]
 fn a_late_renewal_against_a_stale_mirror_is_refused_and_the_naive_successor_violates() {
     use pinned::run_seed;
-    for seed in [20u64, 87, 43, 112, 131, 163, 179, 76] {
+    for seed in [20u64, 14, 43, 34, 131, 163, 179, 76] {
         run_seed(seed, fixed_lane(locks_late_stale_mirror_config()))
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let e = run_seed(seed, fixed_lane(locks_late_stale_mirror_naive_config()))
@@ -21869,7 +21872,7 @@ fn locks_writer_hold_delegated_dense_needs_the_roots_clock() {
         settle_tagged_writes: false,
         ..locks_writer_hold_delegated_dense_config()
     };
-    for seed in [17, 46, 70] {
+    for seed in [17, 46, 36] {
         let e = run_clocked_seed(seed, head_at_own_clock(unsettled()))
             .expect_err("clean on the delegate's own clock: no control");
         assert!(e.contains("held write"), "seed {seed}: {e}");
@@ -21949,10 +21952,11 @@ fn locks_writer_hold_delegated_unsettled_stays_clean_with_the_release_settle() {
 /// (ADR-88's stamps before the first forward moved 31,495, 67,005, 75,112 and
 /// 86,678 off the path (no landing the check would have failed was voided):
 /// 13,059, 42,146 and 55,957 of 12,000..59,999 are the seeds that void one, and
-/// the range 0..11,999 has none.)
+/// the range 0..11,999 has none. The lease looks of a waiting lock request moved
+/// 55,957 off the path: 24,342 took its place.)
 #[test]
 fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() {
-    for seed in [13_059, 42_146, 55_957] {
+    for seed in [13_059, 42_146, 24_342] {
         let r = run_clocked_seed(seed, locks_writer_hold_delegated_unsettled_config())
             .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert!(
@@ -21984,7 +21988,8 @@ fn locks_writer_hold_delegated_unsettled_voids_a_write_past_the_roots_own_end() 
 /// fix moved off the path; 27240, 32199, 45935 and 50220 hold in 3001..60000).
 /// (ADR-88's stamps before the first forward moved 27240 off the path (no
 /// landing was voided): 5188, the pin of the lease-read rounds before, shows it
-/// again.)
+/// again. The lease looks of a waiting lock request moved it off: of
+/// 3,001..19,999 seeds 10101 (the pin now), 13059 and 16545 show it.)
 #[test]
 fn locks_writer_hold_delegated_unsettled_slow_lease_seed_is_a_write_the_log_never_carried() {
     let slow = |cfg: SimConfig| SimConfig {
@@ -21994,16 +21999,16 @@ fn locks_writer_hold_delegated_unsettled_slow_lease_seed_is_a_write_the_log_neve
         },
         ..cfg
     };
-    let r = run_clocked_seed(5188, slow(locks_writer_hold_delegated_unsettled_config()))
-        .unwrap_or_else(|e| panic!("seed 5188: {e}"));
+    let r = run_clocked_seed(10101, slow(locks_writer_hold_delegated_unsettled_config()))
+        .unwrap_or_else(|e| panic!("seed 10101: {e}"));
     assert!(
         r.locks.held_violations_voided >= 1,
-        "seed 5188: no landing that the check would have failed was voided (the run took another \
+        "seed 10101: no landing that the check would have failed was voided (the run took another \
          path): {:?}",
         r.locks
     );
-    run_clocked_seed(5188, slow(locks_writer_hold_delegated_config()))
-        .unwrap_or_else(|e| panic!("seed 5188 is not clean with the settle on: {e}"));
+    run_clocked_seed(10101, slow(locks_writer_hold_delegated_config()))
+        .unwrap_or_else(|e| panic!("seed 10101 is not clean with the settle on: {e}"));
 }
 
 /// Plan 43 C2d: a delegate whose group is not itself (the root near, or a
@@ -23187,6 +23192,8 @@ fn regression_locks_root_own_unlinked_partition_seed_1404() {
 /// `lk1` beside node 1's section (two exclusive holders).
 /// (ADR-87: with main's answers (`main_answers`): the fix moves seed 128 off the grow
 /// path, and no seed of 0..299 reaches it by default.)
+/// (The lease looks of a waiting lock request moved 23152 off the path: of
+/// 0..3,999 only 647 reaches it.)
 #[test]
 fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
     // (s4fence: the simulation's renewal cap of non-stealable generations is
@@ -23197,9 +23204,9 @@ fn regression_locks_root_own_unlinked_partition_idle_seed_128() {
         sticky_idle_ms: Some(1_200),
         ..locks_root_own_unlinked_partition_config(true)
     }));
-    let report = run_seed(23152, config).unwrap_or_else(|e| {
+    let report = run_seed(647, config).unwrap_or_else(|e| {
         panic!(
-            "locks-root-own-unlinked-partition seed 23152: {e}\n  replay with \
+            "locks-root-own-unlinked-partition seed 647: {e}\n  replay with \
              AUTHORITY_SIM_CONFIG=locks-root-own-unlinked-partition \
              AUTHORITY_SIM_STICKY_IDLE_MS=1200"
         )
