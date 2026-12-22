@@ -8596,7 +8596,13 @@ impl Core {
         }
         // The batch is in this node's store: tell the hold owner how far
         // (the group's rule waits for it; step 2).
-        if let (true, Some(through)) = (self.epoch.open, held_through) {
+        //
+        // ADR-99: not while the epoch is merely promised. This node may
+        // still be told that it was never activated, and leave it; a member
+        // that acknowledged a row of it could not. The owner sends the rows
+        // again until they are acknowledged.
+        let member = self.epoch.open && !self.epoch.promised();
+        if let (true, Some(through)) = (member, held_through) {
             // ADR-51 (review SHOULD 1): the ack covers every copy through
             // `through`, and the owner answers on it. A copy this member
             // streamed earlier as speculation (before the hold formed; the

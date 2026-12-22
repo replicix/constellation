@@ -1856,7 +1856,7 @@ mod tests {
 
 #[cfg(test)]
 mod durability_tests {
-    use crate::store::Meta;
+    use crate::store::{EpochEnd, EpochFate, Meta};
     use constellation_types::clock::{BootNow, HonourMs, Ms, Now, WaitMs};
 
     /// M16: every write whose safety rests on being remembered across a
@@ -1910,65 +1910,87 @@ mod durability_tests {
 
     /// ADR-51: an epoch row records the carrier its activation resolved,
     /// keeps it through later state changes, and `epochs_possibly_carrying`
-    /// selects the rows that contain the holder and carry that tenure or
-    /// record none. Fails on the parent: no carrier is recorded.
+    /// selects the rows that contain the holder and carry that tenure.
     #[test]
     fn an_epoch_row_records_its_carrier_and_is_selected_by_it() {
         let meta = Meta::open_in_memory().unwrap();
         let base = std::collections::BTreeMap::new();
-        // Promised: no carrier yet; no evidence for any tenure (S5).
-        meta.persist_epoch("e1", &[1, 2, 3], &base, 7, "promised", None)
-            .unwrap();
-        assert!(meta.epochs_possibly_carrying(1, 5).unwrap().is_empty());
-        // Activated: carries (1, 5).
         meta.persist_epoch("e1", &[1, 2, 3], &base, 7, "active", Some((1, 5)))
             .unwrap();
         // A later state change does not forget the carrier.
-        meta.persist_epoch("e1", &[1, 2, 3], &base, 7, "closed", None)
+        meta.persist_epoch("e1", &[1, 2, 3], &base, 7, "frozen", None)
             .unwrap();
+        meta.end_epoch("e1", EpochEnd::Closed).unwrap();
         assert_eq!(
             meta.epochs_possibly_carrying(1, 5).unwrap(),
             vec![vec![1, 2, 3]]
         );
         assert!(meta.epochs_possibly_carrying(1, 6).unwrap().is_empty());
         assert!(meta.epochs_possibly_carrying(2, 5).unwrap().is_empty());
-        // Another epoch: carries (4, 9) among {3, 4}; and an unrecorded one.
-        meta.persist_epoch("e2", &[4, 3], &base, 8, "active", Some((4, 9)))
+        // Active, carrying no lease: evidence for none.
+        meta.persist_epoch("e2", &[4, 2], &base, 9, "active", None)
             .unwrap();
-        meta.persist_epoch("e3", &[4, 2], &base, 9, "promised", None)
-            .unwrap();
-        assert_eq!(
-            meta.epochs_possibly_carrying(4, 9).unwrap(),
-            vec![vec![3, 4]],
-            "e3 records no carrier: it carried nothing"
-        );
-        assert!(meta.epochs_possibly_carrying(4, 8).unwrap().is_empty());
+        assert!(meta.epochs_possibly_carrying(4, 9).unwrap().is_empty());
     }
 
-    /// ADR-51 (S5): an epoch row with no recorded carrier (promised only, or
-    /// activated carrying nothing) is no evidence for any tenure of its
-    /// holder: it never names a member a kept fetch has to wait for. Fails
-    /// on the parent: such a row counts as possibly carrying any tenure.
+    /// ADR-99: an epoch whose activation this node did not hear may carry any
+    /// tenure of any member; once it left it unresolved, up to the lease
+    /// epoch it left at; once it knows, exactly the one, or none. It used to
+    /// be evidence for nothing, and a claimant took its own row alone for the
+    /// whole record of the epoch.
     #[test]
-    fn a_carrierless_epoch_row_is_no_evidence() {
+    fn an_epoch_not_heard_is_evidence_until_it_is_resolved() {
+        let carrying = |ends: &[EpochEnd]| {
+            let meta = Meta::open_in_memory().unwrap();
+            meta.join_epoch("1-1", &[1, 2, 3], &Default::default(), 7, None)
+                .unwrap();
+            for end in ends {
+                meta.end_epoch("1-1", *end).unwrap();
+            }
+            let sure = |n, e| !meta.epochs_possibly_carrying(n, e).unwrap().is_empty();
+            assert!(!sure(4, 1), "not a member");
+            [sure(1, 4), sure(1, 5), sure(1, 6), sure(2, 5)]
+        };
+        assert_eq!(carrying(&[]), [true; 4]);
+        let left = EpochEnd::Unresolved(5);
+        assert_eq!(carrying(&[left]), [true, true, false, true]);
+        let over = EpochEnd::Over(Some((1, 5)));
+        assert_eq!(carrying(&[over]), [false, true, false, false]);
+        assert_eq!(carrying(&[left, over]), [false, true, false, false]);
+        assert_eq!(carrying(&[EpochEnd::Over(None)]), [false; 4]);
+        assert_eq!(carrying(&[EpochEnd::Void]), [false; 4]);
+        assert_eq!(carrying(&[EpochEnd::Void, left]), [false; 4]);
+    }
+
+    /// ADR-99: an ended epoch is never promised or activated again, nor an id
+    /// used twice; the epoch a promise replaces ends with it; a barred one is
+    /// refused even where it was never seen.
+    #[test]
+    fn an_ended_epoch_stays_ended() {
         let meta = Meta::open_in_memory().unwrap();
         let base = std::collections::BTreeMap::new();
-        meta.persist_epoch("e1", &[1, 2, 3], &base, 7, "promised", None)
-            .unwrap();
-        meta.persist_epoch("e2", &[1, 4], &base, 8, "closed", None)
-            .unwrap();
-        for epoch in 0..8 {
-            assert!(
-                meta.epochs_possibly_carrying(1, epoch).unwrap().is_empty(),
-                "tenure epoch {epoch}"
-            );
-        }
-        meta.persist_epoch("e2", &[1, 4], &base, 8, "active", Some((1, 3)))
-            .unwrap();
-        assert_eq!(
-            meta.epochs_possibly_carrying(1, 3).unwrap(),
-            vec![vec![1, 4]]
-        );
+        let join = |id: &str, members: &[u64], old| meta.join_epoch(id, members, &base, 7, old);
+        join("1-1", &[1, 2], None).unwrap();
+        join("1-1", &[1, 2], None).unwrap();
+        assert!(join("1-1", &[1, 2, 3], None).is_err(), "another member set");
+        join("1-2", &[1, 2], Some(("1-1", EpochEnd::Void))).unwrap();
+        assert_eq!(meta.epoch_fate("1-1").unwrap(), EpochFate::Void);
+        assert_eq!(meta.load_open_epoch().unwrap().unwrap().0, "1-2");
+        assert!(join("1-1", &[1, 2], None).is_err(), "it ended");
+        assert!(meta
+            .persist_epoch("1-1", &[1, 2], &base, 7, "active", None)
+            .is_err());
+        assert_eq!(meta.last_epoch_stamp(1).unwrap(), 2);
+        assert_eq!(meta.last_epoch_stamp(2).unwrap(), 0);
+        let promised = |open, barred| EpochFate::Promised { open, barred };
+        assert_eq!(meta.epoch_fate("1-2").unwrap(), promised(true, false));
+        assert_eq!(meta.bar_epoch("1-2").unwrap(), promised(true, true));
+        meta.end_epoch("1-2", EpochEnd::Unresolved(3)).unwrap();
+        assert_eq!(meta.epoch_fate("1-2").unwrap(), promised(false, true));
+        assert!(meta.load_open_epoch().unwrap().is_none());
+        assert_eq!(meta.epoch_fate("1-3").unwrap(), EpochFate::Unknown);
+        assert_eq!(meta.bar_epoch("1-3").unwrap(), EpochFate::Void);
+        assert!(join("1-3", &[1, 2], None).is_err(), "it was barred");
     }
 
     /// ADR-51 (K4, keyed on the tenure): a sealed tenure is persisted and

@@ -1439,6 +1439,19 @@ impl EngineControl {
                     }
                     .to_string());
                 }
+                // Nor may there be a root while members wait for its word on
+                // an epoch they only promised (ADR-99).
+                if self.epochs.awaits(target) {
+                    let fenced = tokio::task::block_in_place(|| {
+                        self.rt.block_on(leave::fence_awaited(
+                            self.store.clone(),
+                            &self.epochs,
+                            target,
+                            force,
+                        ))
+                    });
+                    return Err(fenced.unwrap_or_else(|e| e).to_string());
+                }
                 // Leave ends grants first (plan 46 M1.2 step 11): the root
                 // ends every delegation of the node, by its release if it
                 // is alive, else at the expiry, before its registry entry

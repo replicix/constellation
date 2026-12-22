@@ -19,6 +19,7 @@ use constellation_authority::{
     SegmentRunFailure, Seq, Stats, UploadResult,
 };
 use constellation_meta::locks::LockTag;
+use constellation_meta::store::EpochEnd;
 use constellation_meta::{Meta, MutateOp, MutateOutcome, PublishBasis, Rid, TouchSet};
 use constellation_store_s3::commits::{CommitChain, CommitPayload};
 use constellation_store_s3::heartbeat::HeartbeatStore;
@@ -136,6 +137,8 @@ pub struct CoreView {
 /// `EpochFlushed` actions move it (the daemon's `EpochManager`).
 #[derive(Debug, Clone, Default)]
 pub struct SimEpoch {
+    /// The epoch's row in the node's meta (ADR-51).
+    pub id: Option<String>,
     pub open: bool,
     pub active: bool,
     pub frozen: bool,
@@ -149,6 +152,7 @@ pub struct SimEpoch {
 impl SimEpoch {
     pub fn control(&self) -> Control {
         Control::Epoch {
+            epoch_id: self.id.clone(),
             open: self.open,
             active: self.active,
             frozen: self.frozen,
@@ -5469,13 +5473,21 @@ impl Driver {
                     }
                     let _ = self.tx.send(Event::DelegStreamSynced { gen, through, ok });
                 }
-                Action::EpochClose | Action::EpochFlushed => {
+                Action::EpochClose { .. } | Action::EpochFlushed => {
                     // `EpochManager::close` / `finish_flushing`.
                     let req = {
                         let mut e = self.shared.epoch.lock().unwrap();
-                        if matches!(action, Action::EpochClose) {
-                            if !e.open {
+                        if let Action::EpochClose {
+                            epoch_id,
+                            unresolved,
+                        } = &action
+                        {
+                            if !e.open || *epoch_id != e.id {
                                 continue;
+                            }
+                            if let Some(id) = epoch_id {
+                                let end = unresolved.map_or(EpochEnd::Closed, EpochEnd::Unresolved);
+                                self.meta.end_epoch(id, end).expect("epoch row");
                             }
                             e.open = false;
                             e.active = false;

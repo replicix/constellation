@@ -2819,6 +2819,22 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unblock": {
+          "description": "ADR-99: what an operator can do about it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "waits_for": {
+          "description": "ADR-99: this node acked an epoch and does not know whether it was\nactivated; it takes no lease over until one of these nodes, or all\nof them if the epoch's proposer was retired, has answered.",
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -2827,6 +2843,7 @@
         "epoch_slack",
         "promise_until_ms",
         "own_s3_outage",
+        "waits_for",
         "proposals",
         "promise_puts",
         "promise_requests_answered",

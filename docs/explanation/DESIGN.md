@@ -1833,7 +1833,8 @@ What an epoch may carry:
 - A member leaves an open epoch for another only if its carrier proposes
   that one and names the open epoch as closed; a proposal handled late
   changes nothing. An acked promise stands until its activation or its own
-  abort
+  abort; a member that hears neither asks the others and waits for an answer
+  ([ADR-99](DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer))
   ([ADR-98](DECISIONS.md#adr-98-an-open-epoch-gives-way-only-to-a-proposal-that-names-it-as-closed)).
 - A member that can still reach S3 declines to join. A node whose own S3
   fails first asks every member to probe S3; if any does reach it, the

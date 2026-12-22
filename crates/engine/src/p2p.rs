@@ -381,7 +381,7 @@ impl constellation_net::PeerService for P2pBridge {
         base: Vec<(String, u64)>,
         proposer: u64,
         epoch_slack: u32,
-        closed: Option<String>,
+        closed: Option<constellation_net::EpochOver>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = constellation_net::Payload> + Send + '_>>
     {
         Box::pin(async move {
@@ -400,9 +400,13 @@ impl constellation_net::PeerService for P2pBridge {
                 proposer,
                 epoch_slack,
                 reaches_s3,
-                closed.as_deref(),
+                closed.as_ref(),
             )
         })
+    }
+
+    fn epoch_queried(&self, epoch_id: &str, retired: bool) -> constellation_net::EpochVerdict {
+        self.epochs.handle_query(epoch_id, retired)
     }
 
     fn epoch_aborted(&self, epoch_id: String, proposer: u64) {

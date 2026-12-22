@@ -453,7 +453,7 @@ fn action_kind(action: &Action) -> &'static str {
         Action::SyncDelegStream { .. } => "SyncDelegStream",
         Action::RoundDone { .. } => "RoundDone",
         Action::RefreshRoster => "RefreshRoster",
-        Action::EpochClose => "EpochClose",
+        Action::EpochClose { .. } => "EpochClose",
         Action::EpochFlushed => "EpochFlushed",
         Action::ControlDone { .. } => "ControlDone",
     }
@@ -1361,7 +1361,7 @@ pub struct Driver {
     barrier_ops: HashSet<OpId>,
     next_control: u64,
     /// Whether this node holds (from the last refresh), for the tickers.
-    last_epoch_reported: Option<EpochState>,
+    last_epoch_reported: Option<(Option<String>, EpochState)>,
     /// Plan 30 §M7, holder side: the subscribers of this node's log
     /// stream, by node.
     subscribers: HashMap<NodeId, SubscriberSink>,
@@ -3889,18 +3889,21 @@ impl Driver {
             flushing: e.is_flushing(),
             base: self
                 .last_epoch_reported
-                .filter(|s| s.open)
-                .map(|s| s.base)
-                .unwrap_or(base),
+                .as_ref()
+                .filter(|(_, s)| s.open)
+                .map_or(base, |(_, s)| s.base),
         };
-        if !force && self.last_epoch_reported == Some(state) {
+        let status = e.status();
+        let now = Some((status.epoch_id.clone(), state));
+        if !force && self.last_epoch_reported == now {
             return;
         }
-        self.last_epoch_reported = Some(state);
-        let members = e.status().members;
+        self.last_epoch_reported = now;
+        let members = status.members;
         let (carrier, stale_below) = e.carrier();
         let _ = self.int_tx.send(Internal::Control {
             req: Control::Epoch {
+                epoch_id: status.epoch_id,
                 open: state.open,
                 active: state.active,
                 frozen: state.frozen,
@@ -5484,8 +5487,13 @@ impl Driver {
                     }
                     self.report_epoch(false);
                 }
-                Action::EpochClose => {
-                    self.deps.epochs.close();
+                Action::EpochClose {
+                    epoch_id,
+                    unresolved,
+                } => {
+                    if let Some(id) = epoch_id {
+                        self.deps.epochs.close(&id, unresolved);
+                    }
                     self.report_epoch(false);
                 }
                 Action::EpochFlushed => {
@@ -9171,7 +9179,7 @@ impl Standalone {
                 | Action::Announce { .. }
                 | Action::RoundDone { .. }
                 | Action::RefreshRoster
-                | Action::EpochClose
+                | Action::EpochClose { .. }
                 | Action::EpochFlushed => {}
             }
         }

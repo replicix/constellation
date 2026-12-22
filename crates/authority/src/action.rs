@@ -175,8 +175,13 @@ pub enum Action {
     RefreshRoster,
     /// S3 is back and this node may ship its continuation-epoch journal:
     /// close the epoch (`EpochManager::close`); the driver reports the
-    /// new state with `Control::Epoch`.
-    EpochClose,
+    /// new state with `Control::Epoch`. Only the epoch `epoch_id`, the one
+    /// this was decided for. `unresolved`: that epoch is merely promised and
+    /// the lease is held outside it, at this lease epoch (ADR-99).
+    EpochClose {
+        epoch_id: Option<String>,
+        unresolved: Option<Epoch>,
+    },
     /// The continuation epoch's journal is fully in S3 and the lease has
     /// been let go: the driver's epoch machine may stop flushing.
     EpochFlushed,

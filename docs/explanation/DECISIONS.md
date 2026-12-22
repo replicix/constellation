@@ -11400,7 +11400,9 @@ which assumes that it knows of every epoch that carried the tenure.
 
 **Decision**:
 
-- A proposal names the epoch its proposer closed last (`EpochPropose.closed`).
+- A proposal names the epoch its proposer closed last (`EpochPropose.closed`),
+  and says what it carried. Only an epoch whose end is on the proposer's disk
+  is named.
   A member replaces an active or frozen epoch only if that is the very epoch
   it is in; the earlier conditions stay (the proposer is its carrier, this
   node does not own the hold). A closed epoch never opens again, so the proof
@@ -11413,8 +11415,13 @@ which assumes that it knows of every epoch that carried the tenure.
   Only a node's own proposal, which nobody else can activate, gives way to one
   with a smaller id; its proposer then tells the members that acked.
 - A node makes a proposal only while it is in no open epoch, checked again
-  after the pings under the machine's lock. A proposal for an epoch this node
-  has closed is refused.
+  after the pings under the machine's lock. A proposal for an epoch that has
+  ended on this node's disk is refused, and an epoch id is used once: a new
+  one is larger than any this node has a row for, whatever its clock says.
+- The row comes first. The promise, together with the end of the epoch it
+  replaces, is one synced transaction before the ack; an activation and an
+  end are synced before the machine moves. A step that cannot be written is
+  not taken.
 - The join gate is taken under the machine's lock, directly before the
   promise. Taken before it, a close in between gave the gate back and left the
   node promised with the gate open.
@@ -11423,14 +11430,11 @@ which assumes that it knows of every epoch that carried the tenure.
 
 **Consequences**: one more round trip to a member that is in an epoch older
 than the proposer's last one. Two nodes that propose at once may both be
-refused, and the epoch then forms at the next attempt. No compatibility with
-the earlier messages.
+refused, and the epoch then forms at the next attempt. The P2P protocol
+version goes up: nodes of different versions do not talk.
 
-**Not closed**: a member that acked and never hears the activation (it and the
-gossip are lost) still closes at its first S3 round and is then outside an
-active epoch, with the consequences above. A member that hears an abort before
-the late proposal it belongs to stays promised to an epoch nobody will
-activate until S3 is back; it refuses writes meanwhile, nothing more.
+A member that hears neither an activation nor an abort is
+[ADR-99](#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer).
 
 **Rejected**: ordering proposals by the time in their ids (a proposer's clock
 may step back); refusing every proposal while an epoch is open (the carrier
@@ -11440,3 +11444,66 @@ See: `crates/net/src/epoch.rs` (`propose`, `persist_promise_proposed`),
 `crates/engine/src/epoch.rs` (`handle_propose_checked`, `maybe_propose`,
 `closed_since`), the sim labels `late-proposal`, `late-proposal-promised` and
 `two-proposers`, each also with `-3`.
+
+## ADR-99: A member leaves a promised epoch only on an answer
+
+**Status**: decided on 2026-12-22 (chunk epochlate). Amends
+[ADR-22](#adr-22-flexible-quorum-continuation-epochs-with-promises) and
+[ADR-51](#adr-51-a-takeover-collects-the-tenures-kept-rows-before-it-serves);
+rests on
+[ADR-98](#adr-98-an-open-epoch-gives-way-only-to-a-proposal-that-names-it-as-closed).
+
+**Context**: a member that acked an epoch and never heard its activation (one
+lost message is enough) closed the epoch at its first S3 round. The epoch may
+be active, with a holder that acknowledges in it past its lease's end. The
+member then took the lease beside it, or promised it to a third node. Its row
+of the epoch said "promised, no carrier", and ADR-51 read that as "carried
+nothing": with three nodes the claimant did not wait for the member that held
+the rows, and ops the holder had answered were lost.
+
+**Decision**:
+
+- A member that is promised and has heard nothing asks the other members, every
+  round (`EpochQuery`). It leaves, or joins, on an answer only:
+  - a member is in the epoch: this node takes the activation from it;
+  - a member was in it and it is over, or its proposer (or a member that was
+    told) says that it was never activated: this node leaves;
+  - the proposer was retired: this node leaves once every member still in the
+    roster has heard nothing. Each of them, and this node before it asks,
+    first bars the epoch on disk: it takes no activation from the proposer any
+    more, so "heard nothing" stays true.
+- Otherwise it waits, S3 back or not, and takes no lease and promises none.
+  `status.epoch.waits_for` names the nodes, `status.epoch.unblock` the
+  command. On such a member `leave --node-id` of a node it waits for fences
+  that node's leases and stops waiting for it, since there may be no root to
+  retire it.
+- The lease object proves nothing: one that has moved or was released may be
+  ahead of a conditional write still under way. One exception: a lease held by
+  a node *outside* the epoch, which no epoch without it can carry. The member
+  then leaves, and its row stays unresolved.
+- An unresolved row (promised, or left like that) is evidence that the epoch
+  carried any tenure of any of its members, up to the lease epoch this node
+  left at. A later answer resolves it.
+- A member acknowledges the hold owner's rows only once the activation is on
+  its disk. So "heard nothing" also means "acknowledged nothing", across
+  restarts. The owner sends the rows again until they are acknowledged.
+- A proposer that restarts before it activated drops its own promise: only it
+  could have activated the epoch.
+- `Action::EpochClose` names the epoch it was decided for, and closes no other.
+
+**Consequences**: a lost activation costs one question at the next round. If
+the proposer dies after the members acked and before any of them heard of the
+activation, the members wait for it or for an operator, also when S3 is back,
+as they do for a lone dead node with unshipped changes. That includes a member
+that holds the S3 lease itself.
+
+**Rejected**: leaving after a time (the holder in the epoch has no time limit);
+a holder that leaves because the object names it (a read does not rule out a
+conditional write under way, and rows of delegates' streams acknowledged in
+the epoch would need their own proof).
+
+See: `crates/net/src/epoch.rs` (`resolve_promise`), `crates/engine/src/epoch.rs`
+(`resolve_promised`, `handle_query`), `crates/meta/src/store/misc.rs`
+(`EpochEnd`, `epochs_possibly_carrying`), `crates/authority/src/core/jobs.rs`
+(`epoch_carrier_checked`), the sim labels `lost-activation`,
+`lost-activation-3` and `lost-activation-4`.

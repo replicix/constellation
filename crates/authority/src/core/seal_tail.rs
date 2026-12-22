@@ -356,10 +356,12 @@ impl Core {
         }
         if self.epoch.open
             && !closed_hold
-            && self
-                .pr
-                .carried
-                .is_some_and(|c| c.node == holder && c.epoch == lease_epoch)
+            // ADR-99: a promised epoch may be active and carry it.
+            && ((self.epoch.promised() && self.pr.epoch_members.contains(&holder))
+                || self
+                    .pr
+                    .carried
+                    .is_some_and(|c| c.node == holder && c.epoch == lease_epoch))
         {
             return KeptSeal::Refused(SealRefusal::EpochOpen);
         }

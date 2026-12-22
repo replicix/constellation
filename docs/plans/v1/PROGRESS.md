@@ -73648,8 +73648,7 @@ acking and activating at once, and does not run the daemon's machine. The new
 labels run it for the member in question, and store the row of a member that
 has not heard the activation as the daemon does (promised, no carrier).
 
-Open: a lost activation (ADR-98, "Not closed"), and running the machine in
-every label that forms epochs.
+Open then: a lost activation (closed below).
 
 Mutations, each turned red by the named tests in `crates/net/src/epoch.rs` and
 `crates/engine/src/epoch.rs`:
@@ -73668,3 +73667,40 @@ Mutations, each turned red by the named tests in `crates/net/src/epoch.rs` and
 
 The join gate under the machine's lock has no test of its own: the race it
 closes needs a close between two adjacent calls.
+
+## epochlate, part 2: a member that never heard the activation (2026-12-22)
+
+Rule and reasons: ADR-99, and the additions to ADR-98 (the row before the
+step, ids used once, only a durably ended epoch is named as closed).
+
+With the authority sampler silent, so that the log alone is judged, failing
+seeds of 60 with the earlier behaviour (an answered op missing or not durable,
+or no quiescence):
+
+| what the member meets | 3 nodes | 4 nodes |
+|---|---|---|
+| a proposal given up, between ack and activation | 23 | |
+| its own proposal, over its ack | 14 | |
+| the activation is lost | 33 | 39 |
+
+`a_member_out_of_its_epoch_loses_no_answered_op` pins four seeds of each with
+three nodes that lost an answered op outright.
+
+The simulator cannot run `EpochManager` (the engine depends on the authority
+crate). It shares the machine, the decision `resolve_promise` and the epoch
+rows with it; a member that is paused when an epoch forms is now promised in
+every label, and asks. The manager itself runs in
+`no_member_is_out_of_an_epoch_its_holder_is_in`: three of them, 400 seeds,
+over messages that are late, repeated, reordered and dropped, with restarts
+and a proposer retired while its messages are still under way.
+
+Open:
+
+- Availability: a node that holds the S3 lease and is promised to an epoch
+  whose proposer died before any member heard the activation waits, although
+  S3 is back, for that node or for an operator. To let it go, its own renewal
+  has to succeed after its ack (a read does not rule out a conditional write
+  under way), and it has to be shown that nothing was acknowledged in the
+  epoch on a delegate's stream that the holder then seals without knowing.
+- Every member always hears the activation in the labels but the
+  `lost-activation` ones and those that pause nodes.

@@ -1387,6 +1387,17 @@ Operational rules:
   retired with `constellation leave --node-id`, which also fences its
   leases. On a member of the frozen epoch the holder carries, the leave
   fences without retiring; run it again on the root that takes over.
+- A member that acked a continuation epoch and heard neither that it became
+  active nor that it was dropped asks the other members, and until one that
+  knows answers it takes no lease over, also when S3 is back.
+  `status.epoch.waits_for` names the nodes it waits for, normally the one
+  that proposed the epoch. Start that node. If it is gone for good, run
+  `constellation leave --node-id` for it (`status.epoch.unblock` gives the
+  command) on a root, or, if there is none, on the waiting member: there it
+  fences the node's leases without retiring it, and the leave is run again on
+  the root that takes over. Unshipped writes that only the lost node held are
+  lost, as at any leave
+  ([ADR-99](../../explanation/DECISIONS.md#adr-99-a-member-leaves-a-promised-epoch-only-on-an-answer)).
 - A node that holds delegations leaves them first. A self-leave releases
   the node's streams and waits until the root holds the release rows; the
   admin form (`leave --node-id`) is run on the node that holds the root

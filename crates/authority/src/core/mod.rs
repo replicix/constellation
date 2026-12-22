@@ -3483,6 +3483,14 @@ pub struct EpochState {
     pub base: Seq,
 }
 
+impl EpochState {
+    /// Acked, and its activation not heard: it may be active at the other
+    /// members (ADR-99).
+    pub fn promised(&self) -> bool {
+        self.open && !self.active && !self.frozen
+    }
+}
+
 /// What an outstanding S3 request was for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum S3For {
@@ -5857,6 +5865,7 @@ impl Core {
                 self.on_lock_test_control(now, op, ino, mode, replica, out)
             }
             Control::Epoch {
+                epoch_id,
                 open,
                 active,
                 frozen,
@@ -5877,6 +5886,7 @@ impl Core {
                     self.lease.note_carried_end(c.epoch, c.expires_unix_ms);
                 }
                 self.pr.epoch_members.clone_from(&members);
+                self.pr.epoch_id = epoch_id;
                 self.on_epoch_state(
                     now,
                     EpochState {

@@ -47,7 +47,7 @@ pub struct WireDoubtFence {
 /// `own_chunks` (chunk close-stall-metered). Nodes of different versions
 /// do not talk P2P (no compatibility shim): a cluster upgrades all its
 /// nodes together.
-pub const ALPN: &[u8] = b"constellation/4";
+pub const ALPN: &[u8] = b"constellation/5";
 
 /// The ALPN of a peer's chunk lanes: connections that carry chunk requests
 /// and pings only. Its own entry in the router and the endpoint, not one of
@@ -221,9 +221,10 @@ pub enum Payload {
         /// Plan 30 §M10: the proposer's `epoch_slack`; `members` is at
         /// least `N − f` of the write-eligible roster (all of it at 0).
         epoch_slack: u32,
-        /// ADR-98: an epoch the proposer has closed. A member may take this
-        /// proposal in place of that very epoch, and of no other.
-        closed: Option<String>,
+        /// ADR-98: an epoch that is over at the proposer, on its disk. A
+        /// member may take this proposal in place of that very epoch, and
+        /// of no other.
+        closed: Option<EpochOver>,
     },
     /// Signed ack of an [`Payload::EpochPropose`]. The ack is only sent
     /// after the promise is durable on the member's local disk.
@@ -239,7 +240,7 @@ pub enum Payload {
         known: u64,
         /// ADR-98: refused because the member is in this open epoch. The
         /// proposer asks again if it has closed it.
-        open: Option<String>,
+        open: Option<EpochOpen>,
     },
     /// All members have acked: the epoch is now the authority root.
     /// Redistributed by the proposer; also gossiped so a late joiner of
@@ -261,6 +262,18 @@ pub enum Payload {
     EpochAbort {
         epoch_id: String,
         proposer: u64,
+    },
+    /// ADR-99: a member that acked `epoch_id` and has heard neither its
+    /// activation nor its abort asks another member. `retired`: its
+    /// proposer has left the roster. Answered with
+    /// [`Payload::EpochVerdict`].
+    EpochQuery {
+        epoch_id: String,
+        retired: bool,
+    },
+    EpochVerdict {
+        epoch_id: String,
+        verdict: EpochVerdict,
     },
     /// Plan 30 §M10: a would-be taker of the expired lease asks for a
     /// promise anchored to the lease key it is about to claim (plan 43 C7b:
@@ -1208,6 +1221,44 @@ pub struct EpochClaim {
     pub epoch: u64,
     pub expires_unix_ms: i64,
     pub may_carry: bool,
+}
+
+/// ADR-98: an epoch that is over at the node that names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochOver {
+    pub epoch_id: String,
+    /// It was activated once, and carried this lease tenure (holder, lease
+    /// epoch). `None`: it was never activated.
+    pub activated: Option<Option<(u64, u64)>>,
+}
+
+/// ADR-98: the open epoch a member declines a proposal for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochOpen {
+    pub epoch_id: String,
+    /// The member has heard its activation.
+    pub active: bool,
+}
+
+/// ADR-99: what a member knows of an epoch it is asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EpochVerdict {
+    /// Activated and still open here: the activation.
+    Active {
+        members: Vec<u64>,
+        base: Vec<(String, u64)>,
+        carrier: Option<EpochCarrier>,
+        stale_below: u64,
+    },
+    /// Activated once and over.
+    Over { carrier: Option<(u64, u64)> },
+    /// Never activated, and it never will be.
+    Never,
+    /// This member has heard no activation. `barred`: and takes none any
+    /// more, only another member's word that the epoch is active.
+    Unheard { barred: bool },
+    /// Its record cannot be read, or its proposer still collects acks.
+    Unknown,
 }
 
 /// Plan 30 §M10: the lease a continuation epoch carries, as its holder

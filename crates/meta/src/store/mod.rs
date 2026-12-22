@@ -161,6 +161,7 @@ pub(crate) mod writes;
 pub use bootstrap::{BootstrapIndexBuilder, PrimaryRun};
 pub use facts::{ChangedOutcomes, LoadedFacts, LogFacts};
 pub use local::{DelegateTx, LogPrefixView, PublishBasis};
+pub use misc::{EpochEnd, EpochFate};
 pub use snapshot::{parse_quota_record, parse_snapshot_record, quota_record, snapshot_record};
 
 use crate::error::MetaError;

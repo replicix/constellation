@@ -4434,6 +4434,7 @@ fn an_epoch_flush_holds_for_a_fast_or_foreign_takeovers_gate_only() {
         h.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: false,
                 active: false,
                 frozen: false,
@@ -4467,6 +4468,7 @@ fn an_epoch_flush_keeps_its_own_reclaimed_tenure_nobody_wants() {
         h.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: false,
                 active: false,
                 frozen: false,
@@ -4527,6 +4529,7 @@ fn an_epoch_flush_keeps_a_sole_writers_lease() {
         h.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: false,
                 active: false,
                 frozen: false,
@@ -4624,6 +4627,7 @@ fn a_journal_read_error_does_not_release_a_flushing_epoch() {
     h.step(Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open: false,
             active: false,
             frozen: false,
@@ -14745,6 +14749,7 @@ mod epoch_rules {
         Event::Control {
             op: OpId(901),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: !frozen,
                 frozen,
@@ -14959,6 +14964,7 @@ mod epoch_rules {
             h.step(Event::Control {
                 op: OpId(902),
                 req: Control::Epoch {
+                    epoch_id: None,
                     open: false,
                     active: false,
                     frozen: false,
@@ -14984,6 +14990,7 @@ mod epoch_rules {
         Event::Control {
             op: OpId(900),
             req: Control::Epoch {
+                epoch_id: None,
                 open,
                 active,
                 frozen: false,
@@ -17806,6 +17813,7 @@ mod m10 {
         h.step(Event::Control {
             op: OpId(900),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen: false,
@@ -17975,6 +17983,7 @@ mod m10 {
         h.step(Event::Control {
             op: OpId(901),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen: false,
@@ -24488,6 +24497,7 @@ mod locks {
         h.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: false,
                 active: false,
                 frozen: false,
@@ -36868,7 +36878,7 @@ mod locks {
                         kind: TimerKind::LockRetry,
                         ..
                     } => next.extend(h.step(Event::Timer { id })),
-                    Action::EpochClose => next.extend(h.step(epoch_report(
+                    Action::EpochClose { .. } => next.extend(h.step(epoch_report(
                         false,
                         false,
                         true,
@@ -36944,6 +36954,7 @@ mod locks {
         Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open,
                 active,
                 frozen: false,
@@ -37339,6 +37350,7 @@ mod locks {
         let out = h.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen: false,
@@ -37396,6 +37408,7 @@ mod locks {
         h.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen: false,
@@ -37440,7 +37453,7 @@ mod locks {
         assert_eq!(h.core.pr.carried, Some(carrier));
         assert!(!h.core.lease.epoch_held() && h.core.lease.held.is_none());
         assert!(
-            !out.iter().any(|a| matches!(a, Action::EpochClose)),
+            !out.iter().any(|a| matches!(a, Action::EpochClose { .. })),
             "{out:?}"
         );
         let writes: Vec<_> = s3_ops(&out)
@@ -39960,7 +39973,7 @@ mod locks {
                         kind: TimerKind::Poll | TimerKind::LockRetry,
                         ..
                     } => next.extend(h.step(Event::Timer { id })),
-                    Action::EpochClose => next.extend(h.step(epoch_report(
+                    Action::EpochClose { .. } => next.extend(h.step(epoch_report(
                         false,
                         false,
                         true,
@@ -45914,6 +45927,7 @@ fn a_frozen_epoch_carrying_no_lease_is_closed_once_s3_is_back() {
     h.step(Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open: true,
             active: true,
             frozen: true,
@@ -45949,9 +45963,93 @@ fn a_frozen_epoch_carrying_no_lease_is_closed_once_s3_is_back() {
         result: UploadResult::Done { held: 0 },
     });
     assert!(
-        out.iter().any(|a| matches!(a, Action::EpochClose)),
+        out.iter().any(|a| matches!(a, Action::EpochClose { .. })),
         "the epoch is not closed: {out:?}"
     );
+}
+
+/// ADR-99: S3 is back at node 1, which is promised to an epoch of nodes 1 and
+/// 2 and does not know whether it was activated. Whatever it reads, it closes
+/// only when a node outside the epoch holds the lease, naming the epoch and
+/// that lease's epoch; not when the lease moved to a member, was released or
+/// is gone, and not when its own probe finds the epoch it asked about
+/// activated or replaced by then. Fails on the parent: it closes in each case.
+#[test]
+fn a_promised_member_closes_for_an_outside_holder_only() {
+    let state = |id: &str, active: bool| Event::Control {
+        op: OpId(1 << 40),
+        req: Control::Epoch {
+            epoch_id: Some(id.into()),
+            open: true,
+            active,
+            frozen: false,
+            flushing: false,
+            base: 0,
+            members: vec![1, 2],
+            carrier: active.then_some(crate::event::Carrier {
+                node: 2,
+                epoch: 7,
+                expires_unix_ms: i64::MAX,
+            }),
+            stale_below: 1,
+        },
+    };
+    let closes = |object: Option<Lease>, meanwhile: Option<Event>| {
+        let mut h = Harness::new(1);
+        h.step(state("2-1", false));
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        let poll = timers(&out, TimerKind::Poll)[0];
+        let out = h.step(Event::Timer { id: poll });
+        let probe = |out: &[Action], what: fn(&S3Op) -> bool| {
+            s3_ops(out)
+                .into_iter()
+                .find(|(_, r)| what(r))
+                .map(|(op, _)| op)
+                .unwrap_or_else(|| panic!("not asked: {out:?}"))
+        };
+        let op = probe(&out, |r| matches!(r, S3Op::SegmentRun { .. }));
+        let result = S3Result::SegmentRun(Ok(Vec::new()));
+        let out = h.step(Event::S3 { op, result });
+        let op = probe(&out, |r| matches!(r, S3Op::LeaseGet));
+        let result = S3Result::LeaseGet(Ok(object.map(|l| (l, tag()))));
+        let out = h.step(Event::S3 { op, result });
+        let upload = out.iter().find_map(|a| match a {
+            Action::UploadDirtyChunks { op, .. } => Some(*op),
+            _ => None,
+        });
+        if let Some(event) = meanwhile {
+            h.step(event);
+        }
+        h.step(Event::UploadsDone {
+            op: upload.expect("its own chunks are uploaded either way"),
+            result: UploadResult::Done { held: 0 },
+        })
+        .into_iter()
+        .find_map(|a| match a {
+            Action::EpochClose {
+                epoch_id,
+                unresolved,
+            } => Some((epoch_id, unresolved)),
+            _ => None,
+        })
+    };
+    let lease = |node| Lease::granted("root", node, 7, 60_000);
+    let left = Some((Some("2-1".to_string()), Some(7)));
+    assert_eq!(closes(Some(lease(3)), None), left);
+    assert_eq!(closes(Some(lease(3)), Some(state("2-1", true))), None);
+    assert_eq!(closes(Some(lease(3)), Some(state("2-2", false))), None);
+    for object in [
+        Some(lease(1)),
+        Some(lease(2)),
+        Some(Lease {
+            released: true,
+            ..lease(3)
+        }),
+        None,
+    ] {
+        assert_eq!(closes(object.clone(), None), None, "{object:?}");
+    }
 }
 
 /// Flex-crash seed 16755: the hold owner closes its epoch with nothing to
@@ -45973,6 +46071,7 @@ fn a_hold_owner_with_nothing_to_flush_reclaims_the_carried_lease_at_the_close() 
     let state = |open: bool, active: bool, flushing: bool| Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open,
             active,
             frozen: false,
@@ -45995,7 +46094,7 @@ fn a_hold_owner_with_nothing_to_flush_reclaims_the_carried_lease_at_the_close() 
         let mut next = Vec::new();
         for action in std::mem::take(&mut out) {
             match action {
-                Action::EpochClose => {
+                Action::EpochClose { .. } => {
                     closed = true;
                     // The driver reports the closed epoch (flushing).
                     next.extend(h.step(state(false, false, true)));
@@ -46068,6 +46167,7 @@ fn an_epoch_carrying_a_lease_being_released_is_closed_and_reclaimed_by_its_carri
     let state = |open: bool, active: bool, frozen: bool, flushing: bool| Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open,
             active,
             frozen,
@@ -46102,7 +46202,7 @@ fn an_epoch_carrying_a_lease_being_released_is_closed_and_reclaimed_by_its_carri
         let mut next = Vec::new();
         for action in std::mem::take(&mut out) {
             match action {
-                Action::EpochClose => {
+                Action::EpochClose { .. } => {
                     closed = true;
                     next.extend(h.step(state(false, false, false, true)));
                 }
@@ -46163,6 +46263,7 @@ fn epoch_report(
     Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open,
             active,
             frozen,
@@ -46251,7 +46352,7 @@ fn epoch_probe_until_close(
         let mut next = Vec::new();
         for action in std::mem::take(&mut out) {
             match action {
-                Action::EpochClose => {
+                Action::EpochClose { .. } => {
                     closed = true;
                     next.extend(h.step(epoch_report(carrier, false, false, false, true)));
                 }
@@ -46755,6 +46856,7 @@ fn a_member_closes_once_the_carried_lease_has_moved_and_uploads_meanwhile() {
             h.step(Event::Control {
                 op: OpId(1 << 40),
                 req: Control::Epoch {
+                    epoch_id: None,
                     open: true,
                     active: true,
                     frozen,
@@ -46813,7 +46915,7 @@ fn a_member_closes_once_the_carried_lease_has_moved_and_uploads_meanwhile() {
             result: UploadResult::Done { held: 0 },
         });
         assert!(
-            !out.iter().any(|a| matches!(a, Action::EpochClose)),
+            !out.iter().any(|a| matches!(a, Action::EpochClose { .. })),
             "closed while the carrier may still hold the epoch: {out:?}"
         );
         assert!(h.core.epoch.open, "the epoch stays open");
@@ -46848,7 +46950,7 @@ fn a_member_closes_once_the_carried_lease_has_moved_and_uploads_meanwhile() {
                 result: UploadResult::Done { held: 0 },
             });
             assert_eq!(
-                out.iter().any(|a| matches!(a, Action::EpochClose)),
+                out.iter().any(|a| matches!(a, Action::EpochClose { .. })),
                 closes,
                 "{object:?}: {out:?}"
             );
@@ -46869,7 +46971,7 @@ fn a_member_closes_once_the_carried_lease_has_moved_and_uploads_meanwhile() {
             result: UploadResult::Done { held: 0 },
         });
         assert!(
-            out.iter().any(|a| matches!(a, Action::EpochClose)),
+            out.iter().any(|a| matches!(a, Action::EpochClose { .. })),
             "the epoch is not closed: {out:?}"
         );
     }
@@ -56800,6 +56902,7 @@ mod honour_clock {
             Event::Control {
                 op: OpId(1),
                 req: Control::Epoch {
+                    epoch_id: None,
                     open,
                     active: open,
                     frozen: false,
@@ -74779,6 +74882,7 @@ mod c2g_settle {
         let out = requester.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen: false,
@@ -74821,6 +74925,7 @@ mod c2g_settle {
         let out = requester.step(Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: false,
                 active: false,
                 frozen: false,
@@ -74881,6 +74986,7 @@ mod c2g_settle {
         Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen,
@@ -80232,7 +80338,7 @@ mod hold_ack {
         });
         assert!(acks(&out).is_empty(), "{out:?}");
         assert_eq!(sub.core.stats.streamed_installed, 1);
-        sub.core.epoch.open = true;
+        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
         // Another epoch's batch (dropped), and one behind a gap: nothing.
         let out = sub.step(Event::Peer {
             from: 1,
@@ -80316,7 +80422,7 @@ mod hold_ack {
                 committed: true,
             };
             sub.core.ship.max_epoch = 1;
-            sub.core.epoch.open = true;
+            (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
             sub.core.bk.ahead_next = Some((1, txs[0].first));
             let acked = |out: &[Action]| -> Option<u64> {
                 sends(out).into_iter().find_map(|(_, m)| match m {
@@ -80413,6 +80519,51 @@ mod hold_ack {
         }
     }
 
+    /// ADR-99: a row of the hold overtakes the epoch's activation at a member
+    /// that is only promised. It is stored and not acknowledged, or the
+    /// member could be told that the epoch was never activated, and leave it,
+    /// with the owner's answer resting on its copy. Once it knows, the same
+    /// batch again is acknowledged. Fails on the parent: acknowledged at once.
+    #[test]
+    fn a_merely_promised_member_acks_no_row() {
+        let (mut owner, mut sub, req) = stream_pair();
+        submit_create(&mut owner, 1, "a");
+        let (p1, through) = holder_ship(&mut owner, 1, 100);
+        sub.step(Event::Peer {
+            from: 1,
+            msg: segment_frame(req, 1, 1, p1),
+        });
+        submit_create(&mut owner, 2, "b");
+        let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
+        sub.core.ship.max_epoch = 1;
+        let mut batch = |state: EpochState| {
+            sub.core.epoch = state;
+            let out = sub.step(Event::Peer {
+                from: 1,
+                msg: PeerMsg::StreamAhead {
+                    epoch: 1,
+                    base: 1,
+                    txs: txs.clone(),
+                    committed: true,
+                },
+            });
+            let held = Replica::streamed_tip(&sub.meta, 1).unwrap();
+            assert_eq!(held, Some(txs[0].last), "in the store");
+            sends(&out)
+                .iter()
+                .filter(|(_, m)| matches!(m, PeerMsg::StreamAheadAck { .. }))
+                .count()
+        };
+        let promised = EpochState {
+            open: true,
+            ..Default::default()
+        };
+        assert_eq!(batch(promised), 0);
+        assert_eq!(batch(promised), 0, "nor when it is sent again");
+        let active = true;
+        assert_eq!(batch(EpochState { active, ..promised }), 1);
+    }
+
     /// ADR-51 (ehr2 review SHOULD 1): rows a member streamed as uncommitted
     /// before the hold formed are not sent again by the hold, but the
     /// member's ack of the hold's committed batch covers them and the owner
@@ -80454,7 +80605,7 @@ mod hold_ack {
         );
         assert_eq!(sub.core.stats.streamed_installed, 2);
         // The hold forms and sends the batch as committed: held already.
-        sub.core.epoch.open = true;
+        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
         let out = sub.step(Event::Peer {
             from: 1,
             msg: batch(true),
@@ -81595,7 +81746,7 @@ mod hold_ack {
         );
         // The member takes it, acknowledges it, and keeps it as committed.
         sub.core.ship.max_epoch = 1;
-        sub.core.epoch.open = true;
+        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
         let batch = sends(&out)
             .into_iter()
             .find_map(|(n, m)| (n == 2).then(|| m.clone()))
@@ -81703,7 +81854,7 @@ mod hold_ack {
         let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
         let last = txs.last().unwrap().last;
         sub.core.ship.max_epoch = 1;
-        sub.core.epoch.open = true;
+        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
         sub.core.bk.ahead_next = None;
         let out = sub.step(Event::Peer {
             from: 1,
@@ -81742,7 +81893,7 @@ mod hold_ack {
         let txs = Replica::journal_txs_from(&owner.meta, through + 1, 100);
         let last = txs.last().unwrap().last;
         sub.core.ship.max_epoch = 1;
-        sub.core.epoch.open = true;
+        (sub.core.epoch.open, sub.core.epoch.active) = (true, true);
         let batch = |txs: Vec<_>| Event::Peer {
             from: 1,
             msg: PeerMsg::StreamAhead {
@@ -85108,6 +85259,22 @@ mod kept_member {
         let (held, got, ..) = answer(&out).expect("answered");
         assert!(held);
         assert_eq!(got.len(), 2);
+    }
+
+    /// ADR-99: merely promised, a member cannot tell which tenure its epoch
+    /// carries: it refuses the seal of any member's, and of no other node's.
+    #[test]
+    fn a_promised_member_refuses_a_kept_seal_of_any_members_tenure() {
+        let txs = owner_rows(2);
+        for (members, refuses) in [(vec![1, 2, 3], true), (vec![2, 3], false)] {
+            let mut h = member_with(&[1, 2, 3], (1, 1), &[(1, 1, &txs)]);
+            h.core.epoch.open = true;
+            h.core.pr.epoch_members = members;
+            let key = lease_of(1, 1, 0).renewal_key();
+            let out = kept_seal(&mut h, 3, 1, (1, 1), key);
+            let (.., refused) = answer(&out).expect("answered");
+            assert_eq!(refused, refuses.then_some(SealRefusal::EpochOpen));
+        }
     }
 
     /// `locks-blips` seed 545 (also `locks-blips-tight-faults` 344, 1248,
@@ -113866,7 +114033,7 @@ mod tail_prefix {
         assert!(
             !out.iter().any(|a| matches!(
                 a,
-                Action::EpochClose | Action::UploadDirtyChunks { .. } | Action::S3 { .. }
+                Action::EpochClose { .. } | Action::UploadDirtyChunks { .. } | Action::S3 { .. }
             )),
             "nothing follows a cut probe: {out:?}"
         );
@@ -114293,6 +114460,7 @@ mod readopt_after_deposition {
         h.step(Event::Control {
             op: OpId(9_677),
             req: Control::Epoch {
+                epoch_id: None,
                 open,
                 active: open,
                 frozen: false,
@@ -114995,6 +115163,7 @@ mod readopt_after_deposition {
         Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open,
                 active: open,
                 frozen: false,
@@ -115114,6 +115283,7 @@ mod readopt_after_deposition {
         let ev = Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open: true,
                 active: true,
                 frozen: false,

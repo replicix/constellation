@@ -3644,7 +3644,11 @@ at one member, answered by the daemon's own `EpochMachine`: one the holder
 had given up, after or before the activation, and the member's own. That
 member then gets S3 back 30 s before the holder. Before ADR-98 every one but
 `late-proposal-3` had two authorities at once
-(`another_proposal_beside_an_epoch_leaves_one_authority`). `locks-blips-tight` (`locks_survive_s3_blips`, 6 s lease) requires
+(`another_proposal_beside_an_epoch_leaves_one_authority`).
+`lost-activation` (two nodes; three and four with `-3` and `-4`, the last with
+two such members) loses the epoch's activation at a member, and for most of
+the outage every answer to its questions (ADR-99,
+`a_lost_activation_leaves_one_authority`). `locks-blips-tight` (`locks_survive_s3_blips`, 6 s lease) requires
 no fenced I/O, at least one replaced epoch and one re-held closed lease
 (`epoch_closed_leases_reheld`); seeds 8, 66 and 568 are pinned
 (`locks_blips_tight_seeds_8_66_and_568_no_grant_lapses`). Sweep-only

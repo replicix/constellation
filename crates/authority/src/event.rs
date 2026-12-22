@@ -522,6 +522,8 @@ pub enum Control {
     /// and its journal must reach S3 before the lease is let go; `base`:
     /// the log position the epoch started from.
     Epoch {
+        /// The open epoch's id: `Action::EpochClose` names it (ADR-99).
+        epoch_id: Option<String>,
         open: bool,
         active: bool,
         frozen: bool,

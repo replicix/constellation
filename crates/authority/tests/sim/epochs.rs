@@ -24,9 +24,14 @@
 //!   continuation-epoch hold coexists with another node's usable S3 lease
 //!   or another hold.
 
+use super::node::{NodeHandle, SimEpoch};
 use super::run::Cluster;
 use constellation_authority::{resolve_epoch_claims, NodeId};
-use constellation_net::{EpochMachine, EpochPromise};
+use constellation_meta::store::{EpochEnd, EpochFate};
+use constellation_net::{
+    proposer_of, resolve_promise, EpochCarrier, EpochMachine, EpochPromise, EpochResolved,
+    EpochVerdict,
+};
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +42,10 @@ thread_local! {
     /// Node-samples whose usable S3 lease was not counted as an authority
     /// because the node's release CAS was out and it was fenced.
     pub static FENCED_RELEASE: Cell<u64> = const { Cell::new(0) };
+    /// The sampler counts but reports nothing: for a test that asks what two
+    /// authorities do to the log, where every run would else end at the
+    /// first sample of them. No label sets it.
+    pub static SAMPLER_SILENT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The fault: see `FaultKind::EpochOutage`.
@@ -146,6 +155,10 @@ pub enum OtherProposal {
     /// The member's own: it acked the holder's while it pinged its peers.
     /// The holder has activated by then and declines it.
     Own,
+    /// None, but it never hears the activation (ADR-99): it asks, and for
+    /// most of the outage no answer comes back. With four nodes, two such
+    /// members.
+    Lost,
 }
 
 /// The fault: see `FaultKind::LateProposal`. What the member does is the
@@ -177,6 +190,16 @@ pub async fn late_proposal(
     for n in &ids {
         cluster.env.bucket.set_cut(*n, true);
     }
+    let unheard: Vec<NodeId> = match other {
+        OtherProposal::LateActive => Vec::new(),
+        OtherProposal::Lost => ids
+            .iter()
+            .copied()
+            .filter(|n| *n != lease.holder)
+            .take((ids.len() / 2).max(1))
+            .collect(),
+        OtherProposal::LatePromised | OtherProposal::Own => vec![slow],
+    };
     let mut elapsed = 0;
     let mut formed = None;
     while elapsed < for_ms {
@@ -185,13 +208,13 @@ pub async fn late_proposal(
         if elapsed < 300 || formed.is_some() {
             continue;
         }
-        if let Formation::Formed(members, _) = try_form(
-            &cluster,
-            &ids,
-            (other != OtherProposal::LateActive).then_some(slow),
-        ) {
+        if let Formation::Formed(members, _) =
+            try_form(&cluster, &ids, &unheard, Some(lease.holder))
+        {
             note(format!("t={} epoch formed: {members:?}", at_ms + elapsed));
-            if members.contains(&slow) && members.contains(&lease.holder) {
+            if other == OtherProposal::Lost {
+                note(format!("nodes {unheard:?} do not hear the activation"));
+            } else if members.contains(&slow) && members.contains(&lease.holder) {
                 other_proposal(&cluster, slow, lease.holder, &members, other, &note);
             }
             formed = Some(members);
@@ -215,7 +238,15 @@ pub async fn late_proposal(
             tokio::time::sleep(FORM_EVERY).await;
             set_frozen(&cluster, members, cut);
         }
-        tokio::time::sleep(Duration::from_millis(third)).await;
+        let mut waited = 0;
+        while waited < third {
+            tokio::time::sleep(FORM_EVERY).await;
+            waited += FORM_EVERY.as_millis() as u64;
+            // The answers get through in the last third.
+            if part == Some(false) {
+                resolve_promised(&cluster, &ids);
+            }
+        }
     }
     cluster.env.bucket.set_cut(lease.holder, false);
     note(format!("t={} healed", at_ms + for_ms + holder_ms));
@@ -235,7 +266,7 @@ fn other_proposal(
     let node = cluster.get(slow);
     let was = node.shared.epoch.lock().unwrap().clone();
     let promise = |id: &str| EpochPromise::new(id, members.to_vec(), Default::default(), 0);
-    let formed = format!("{proposer}-2");
+    let formed = was.id.clone().expect("in the epoch");
     let mut machine = EpochMachine::new();
     machine.persist_promise(promise(&formed)).expect("acked");
     if was.active {
@@ -246,7 +277,7 @@ fn other_proposal(
         machine.propose(own)
     } else {
         machine.persist_promise_proposed(
-            promise(&format!("{proposer}-1")),
+            promise(&format!("{proposer}-0")),
             proposer,
             was.carrier.map(|c| c.node),
             node.view().epoch_held,
@@ -268,13 +299,7 @@ fn other_proposal(
         }
     } else {
         machine.activate(&formed).expect("still promised");
-        let e = shared(proposer);
-        super::node::SimEpoch {
-            active: true,
-            carrier: e.carrier,
-            stale_below: e.stale_below,
-            ..was
-        }
+        record_active(&node, &shared(proposer))
     };
     if !now.open {
         let _ = node.meta.promise_join_end();
@@ -313,7 +338,7 @@ async fn drive_epoch(
             continue;
         }
         if follow.is_none() || continuing {
-            match try_form(cluster, cut, None) {
+            match try_form(cluster, cut, &[], None) {
                 Formation::Formed(members, replaced) => {
                     let how = if replaced {
                         // It met an open epoch, as a continued one did.
@@ -352,6 +377,7 @@ async fn drive_epoch(
         let Some(followed) = follow else {
             continue;
         };
+        resolve_promised(cluster, cut);
         // Liveness: a member that died, or cannot reach another member,
         // freezes the epoch (`EpochMachine::note_live_members`).
         let members = cluster
@@ -384,7 +410,8 @@ fn set_frozen(cluster: &Cluster, members: &[NodeId], frozen: bool) {
         }
         let changed = {
             let mut e = node.shared.epoch.lock().unwrap();
-            if e.open {
+            // (A merely promised epoch has no liveness to watch.)
+            if e.active || e.frozen {
                 e.frozen = frozen;
                 e.active = !frozen;
                 true
@@ -411,6 +438,7 @@ async fn unfreeze_after_heal(cluster: &Arc<Cluster>, cut: &[NodeId]) {
         if open.is_empty() {
             break;
         }
+        resolve_promised(cluster, cut);
         for n in open {
             let node = cluster.get(n);
             if !node.alive() {
@@ -432,6 +460,107 @@ async fn unfreeze_after_heal(cluster: &Arc<Cluster>, cut: &[NodeId]) {
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `node`, promised to `epoch`, takes its activation: the row first
+/// (`EpochManager::activate`).
+fn record_active(node: &NodeHandle, epoch: &SimEpoch) -> SimEpoch {
+    let base = node.shared.epoch.lock().unwrap().base;
+    node.meta
+        .persist_epoch(
+            epoch.id.as_deref().expect("an epoch"),
+            &epoch.members,
+            &Default::default(),
+            0,
+            "active",
+            epoch.carrier.map(|c| (c.node, c.epoch)),
+        )
+        .expect("persist the activation");
+    SimEpoch {
+        open: true,
+        active: true,
+        frozen: false,
+        flushing: false,
+        base,
+        ..epoch.clone()
+    }
+}
+
+/// ADR-99: every member that has not heard its epoch's activation asks the
+/// others (`EpochManager::resolve_promised`; nobody is retired here).
+fn resolve_promised(cluster: &Cluster, ids: &[NodeId]) {
+    for id in ids {
+        let node = cluster.get(*id);
+        let was = node.shared.epoch.lock().unwrap().clone();
+        let promised = was.open && !was.active && !was.frozen;
+        let (Some(epoch), true) = (&was.id, promised && node.alive() && !node.paused()) else {
+            continue;
+        };
+        let answers = was
+            .members
+            .iter()
+            .filter(|m| *m != id)
+            .map(|m| {
+                let other = cluster.get(*m);
+                let up = other.alive() && !other.paused() && cluster.env.bus.linked(*id, *m);
+                (*m, up.then(|| verdict(&other, epoch)))
+            })
+            .collect();
+        let now = match resolve_promise(epoch, false, answers) {
+            EpochResolved::Wait(_) => continue,
+            EpochResolved::Active(a) => {
+                let active = SimEpoch {
+                    carrier: a.carrier.map(|c| constellation_authority::Carrier {
+                        node: c.node,
+                        epoch: c.epoch,
+                        expires_unix_ms: c.expires_unix_ms,
+                    }),
+                    stale_below: a.stale_below,
+                    ..was
+                };
+                record_active(&node, &active)
+            }
+            ended => {
+                let end = match ended {
+                    EpochResolved::Over(carrier) => EpochEnd::Over(carrier),
+                    _ => EpochEnd::Void,
+                };
+                node.meta.end_epoch(epoch, end).expect("epoch row");
+                let _ = node.meta.promise_join_end();
+                SimEpoch { open: false, ..was }
+            }
+        };
+        *node.shared.epoch.lock().unwrap() = now;
+        node.report_epoch();
+    }
+}
+
+/// `node`'s answer about `epoch` (`EpochManager::handle_query`).
+fn verdict(node: &NodeHandle, epoch: &str) -> EpochVerdict {
+    let mine = proposer_of(epoch) == Some(node.id);
+    match node.meta.epoch_fate(epoch).expect("epoch row") {
+        EpochFate::Unknown => EpochVerdict::Unknown,
+        EpochFate::Void => EpochVerdict::Never,
+        EpochFate::Promised { .. } if mine => EpochVerdict::Never,
+        EpochFate::Promised { barred, .. } => EpochVerdict::Unheard { barred },
+        EpochFate::Over { carrier } => EpochVerdict::Over { carrier },
+        EpochFate::Active => {
+            let e = node.shared.epoch.lock().unwrap().clone();
+            if e.id.as_deref() != Some(epoch) {
+                return EpochVerdict::Unknown;
+            }
+            EpochVerdict::Active {
+                members: e.members,
+                base: Vec::new(),
+                carrier: e.carrier.map(|c| EpochCarrier {
+                    node: c.node,
+                    epoch: c.epoch,
+                    expires_unix_ms: c.expires_unix_ms,
+                }),
+                stale_below: e.stale_below,
+            }
+        }
     }
 }
 
@@ -471,7 +600,16 @@ enum Formation {
 ///
 /// `unheard`: a member that acks and has not had the activation yet: it is
 /// promised to the epoch, beside the carrier it knew before.
-fn try_form(cluster: &Cluster, cut: &[NodeId], unheard: Option<NodeId>) -> Formation {
+///
+/// The `unheard` members, and one paused right now, ack it and do not hear
+/// its activation: they stay promised (`resolve_promised`). `by`: its
+/// proposer, else a member that hears it.
+fn try_form(
+    cluster: &Cluster,
+    cut: &[NodeId],
+    unheard: &[NodeId],
+    by: Option<NodeId>,
+) -> Formation {
     let roster = cluster.ids();
     let f = cluster.slack as usize;
     // A paused node answers no ping and acks no proposal (the daemon's
@@ -496,10 +634,12 @@ fn try_form(cluster: &Cluster, cut: &[NodeId], unheard: Option<NodeId>) -> Forma
         .copied()
         .filter(|n| cluster.get(*n).shared.epoch.lock().unwrap().open)
         .collect();
+    let mut by = by;
     if let Some(&node) = open.first() {
         // The daemon's member rule, at every open member: an activated
-        // epoch (the sim's open epochs all are) whose carrier is the
+        // epoch whose carrier is the
         // proposer, a closed member, and whose hold is not its own.
+        // One merely promised takes none.
         let takes = |n: NodeId, proposer: NodeId| {
             let node = cluster.get(n);
             let e = node.shared.epoch.lock().unwrap().clone();
@@ -516,6 +656,7 @@ fn try_form(cluster: &Cluster, cut: &[NodeId], unheard: Option<NodeId>) -> Forma
             .copied()
             .filter(|p| !open.contains(p) && !cluster.get(*p).paused())
             .find(|p| open.iter().all(|n| takes(*n, *p)));
+        by = proposer.or(by);
         if proposer.is_none() {
             let members = cluster
                 .get(node)
@@ -590,36 +731,52 @@ fn try_form(cluster: &Cluster, cut: &[NodeId], unheard: Option<NodeId>) -> Forma
     // ADR-51: the daemon's epoch row (`EpochManager::sync_flags`): the
     // members and, once activated, the carrier the claims resolved. Each
     // member persists it before it acts on the epoch.
-    let epoch_id = format!("sim-{}", cluster.epochs.lock().unwrap().len());
+    let hears = |n: &NodeId| !unheard.contains(n) && !cluster.get(*n).paused();
+    let Some(proposer) = by.or_else(|| members.iter().copied().find(hears)) else {
+        for g in &gated {
+            let _ = g.meta.promise_join_end();
+        }
+        return Formation::Refused;
+    };
+    let epoch_id = format!("{proposer}-{}", cluster.epochs.lock().unwrap().len() + 1);
     for n in &nodes {
-        let heard = unheard != Some(n.id);
+        let old = n.shared.epoch.lock().unwrap().id.clone();
+        let replaced = old
+            .as_deref()
+            .filter(|_| open.contains(&n.id))
+            .map(|id| (id, EpochEnd::Closed));
         n.meta
-            .persist_epoch(
-                &epoch_id,
-                &members,
-                &Default::default(),
-                0,
-                if heard { "active" } else { "promised" },
-                carrier.filter(|_| heard).map(|c| (c.node, c.epoch)),
-            )
+            .join_epoch(&epoch_id, &members, &Default::default(), 0, replaced)
             .expect("persist the epoch row");
     }
+    let formed = SimEpoch {
+        id: Some(epoch_id),
+        open: true,
+        active: true,
+        members: members.clone(),
+        carrier,
+        stale_below,
+        ..Default::default()
+    };
     for n in &nodes {
-        {
-            let mut e = n.shared.epoch.lock().unwrap();
-            if !e.open {
-                // The driver keeps an open epoch's base (`report_epoch`).
-                e.base = n.view().applied_seq;
-            }
-            e.open = true;
-            e.active = unheard != Some(n.id);
-            e.frozen = false;
-            e.flushing = false;
-            e.members = members.clone();
-            if e.active {
-                e.carrier = carrier;
-                e.stale_below = stale_below;
-            }
+        let was = n.shared.epoch.lock().unwrap().clone();
+        // The driver keeps an open epoch's base (`report_epoch`).
+        let base = if was.open {
+            was.base
+        } else {
+            n.view().applied_seq
+        };
+        let promised = SimEpoch {
+            active: false,
+            base,
+            carrier: was.carrier,
+            stale_below: was.stale_below,
+            ..formed.clone()
+        };
+        *n.shared.epoch.lock().unwrap() = promised;
+        if n.id == proposer || hears(&n.id) {
+            let now = record_active(n, &formed);
+            *n.shared.epoch.lock().unwrap() = now;
         }
         n.report_epoch();
     }
@@ -727,7 +884,8 @@ pub async fn sample_authority(cluster: Arc<Cluster>) {
                 }
             }
         }
-        if !holds.is_empty() && holds.len() + leases.len() > 1 {
+        let two = !holds.is_empty() && holds.len() + leases.len() > 1;
+        if two && !SAMPLER_SILENT.with(Cell::get) {
             let what = format!(
                 "t={} epoch holds on {holds:?}, usable S3 leases {leases:?}",
                 cluster.env.clock.elapsed_ms()

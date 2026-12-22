@@ -3105,6 +3105,17 @@ impl Core {
                             ..
                         })
                     );
+                    // ADR-99: what the probe found holds for the epoch it
+                    // read for. An activation or another promise that came
+                    // in since is asked about again next round.
+                    let left = self.pr.epoch_left.take();
+                    let unresolved = left
+                        .as_ref()
+                        .filter(|(id, _)| self.epoch.promised() && *id == self.pr.epoch_id)
+                        .map(|(_, below)| *below);
+                    let probed = probed
+                        && left.is_some() == self.epoch.promised()
+                        && left.is_some() == unresolved.is_some();
                     if self.epoch.open && !probed {
                         // Started before the epoch opened: S3 is not
                         // known to be back. Nothing ships; the next round
@@ -3116,7 +3127,9 @@ impl Core {
                         // S3 is back and this node may ship: close the
                         // epoch; the journal ships under an ordinary S3
                         // lease from here.
-                        if self.lease.epoch_held() {
+                        if unresolved.is_some() {
+                            // Nothing of it is this node's to end.
+                        } else if self.lease.epoch_held() {
                             // And the carried lease is re-claimed, whether
                             // or not anything waits to ship: members close
                             // only once it has moved (`epoch_reclaim_due`).
@@ -3139,7 +3152,10 @@ impl Core {
                                 return;
                             }
                         }
-                        out.push(Action::EpochClose);
+                        out.push(Action::EpochClose {
+                            epoch_id: self.pr.epoch_id.clone(),
+                            unresolved,
+                        });
                         self.skip_ship = false;
                         self.epoch_close_release(now, replica, out);
                         if let Some(Job {
@@ -7191,7 +7207,9 @@ impl Core {
                 // (EC2 follow-up (d): an epoch that carries no lease has no
                 // holder; any member closes it once S3 is back, and the
                 // lease is then CAS's again, as before the epoch.)
-                if !holds && self.pr.carried.is_some() {
+                // ADR-99: a merely promised epoch may be active and carry
+                // any member's lease, whatever this node knows or holds.
+                if self.epoch.promised() || (!holds && self.pr.carried.is_some()) {
                     // The epoch carries another member's lease: it stays
                     // open here until that holder has taken its authority
                     // back to S3. Ask the lease object.
@@ -7483,6 +7501,24 @@ impl Core {
         if let Some(l) = &object {
             self.lease.note_object(l);
         }
+        if self.epoch.promised() {
+            // ADR-99: only the epoch's own members say what became of it
+            // (`EpochManager::resolve_promised`), not the lease object: one
+            // that has moved, or was released, may be ahead of a CAS still
+            // out. Except that an epoch cannot carry the lease of a node
+            // outside it: that holder's needs no word from in there.
+            let outside = object
+                .as_ref()
+                .filter(|l| !l.released && !self.pr.epoch_members.contains(&l.holder))
+                .map(|l| l.epoch);
+            if let Some(below) = outside {
+                self.pr.epoch_left = Some((self.pr.epoch_id.clone(), below));
+                self.epoch_probe_close(out);
+            } else {
+                self.epoch_probe_wait(out);
+            }
+            return;
+        }
         let carried = self.pr.carried;
         let still_carried = match (&object, carried) {
             (Some(l), Some(c)) => {
@@ -7505,6 +7541,11 @@ impl Core {
             return;
         }
         let _ = replica;
+        self.epoch_probe_wait(out);
+    }
+
+    /// The epoch stays open, S3 back.
+    fn epoch_probe_wait(&mut self, out: &mut Vec<Action>) {
         // Still waiting for the holder — but upload this node's own
         // pending chunks now (the round stays unprobed, so
         // `on_uploads_done` closes nothing). A write this member forwarded

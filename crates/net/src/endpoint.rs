@@ -1489,7 +1489,7 @@ pub trait PeerService: Send + Sync + 'static {
         _base: Vec<(String, u64)>,
         _proposer: u64,
         _epoch_slack: u32,
-        _closed: Option<String>,
+        _closed: Option<crate::message::EpochOver>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Payload> + Send + '_>> {
         Box::pin(async move {
             Payload::EpochAck {
@@ -1506,6 +1506,10 @@ pub trait PeerService: Send + Sync + 'static {
     fn epoch_activated(&self, _activation: crate::EpochActivation) {}
     /// Plan 30 §M10: a proposer abandoned `epoch_id`. Default no-op.
     fn epoch_aborted(&self, _epoch_id: String, _proposer: u64) {}
+    /// ADR-99: a member asks what became of an epoch. Default: no answer.
+    fn epoch_queried(&self, _epoch_id: &str, _retired: bool) -> crate::message::EpochVerdict {
+        crate::message::EpochVerdict::Unknown
+    }
     /// Plan 30 §M10: a would-be taker asks for a heartbeat promise.
     /// Default refuses (P2P-disabled / tests).
     fn promise_requested(

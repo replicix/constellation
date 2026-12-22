@@ -63,6 +63,13 @@ pub enum LeaveError {
         node_id: u64,
         partitions: Vec<String>,
     },
+    /// `leave --node-id` on a member that waits for the target's word on an
+    /// epoch (ADR-99): the target's leases are fenced and this node waits for
+    /// it no more, but it is not retired. An error for the same reason.
+    AwaitedFenced {
+        node_id: u64,
+        partitions: Vec<String>,
+    },
     /// The target's leases were fenced, but this node's epoch was no longer
     /// frozen with the target as carrier when the fence landed, so it did
     /// not leave the epoch. Run the leave again.
@@ -115,12 +122,24 @@ impl fmt::Display for LeaveError {
                     partitions.join(", ")
                 }
             ),
+            Self::AwaitedFenced {
+                node_id,
+                partitions,
+            } => write!(
+                f,
+                "this node waited for node {node_id}'s word on a continuation epoch and no longer does; node {node_id}'s leases are fenced ({}): writes that only node {node_id} holds and that never reached S3 are given up, also ones it had acknowledged; it is not retired yet: once a node has taken the lease over, run `leave --node-id {node_id}` on that root",
+                if partitions.is_empty() {
+                    "none were held".to_string()
+                } else {
+                    partitions.join(", ")
+                }
+            ),
             Self::FencedEpochKept {
                 node_id,
                 partitions,
             } => write!(
                 f,
-                "node {node_id}'s leases are fenced ({}), but this node's epoch is no longer frozen; it did not leave it; run the leave again",
+                "node {node_id}'s leases are fenced ({}), but this node's epoch changed meanwhile and it did not leave it; run the leave again",
                 partitions.join(", ")
             ),
             Self::Other(msg) => write!(f, "{msg}"),
@@ -185,6 +204,36 @@ async fn refuse_live_lease(store: Arc<dyn ObjectStore>, target: u64) -> Result<(
         });
     }
     Ok(())
+}
+
+/// Admin form on a member that waits for `target`'s word on an epoch it only
+/// promised (ADR-99): it takes no lease, so there may be no root to retire
+/// the target. Fence its leases and stop waiting for it.
+pub async fn fence_awaited(
+    store: Arc<dyn ObjectStore>,
+    epochs: &EpochManager,
+    target: u64,
+    force: bool,
+) -> Result<LeaveError, LeaveError> {
+    if !force {
+        refuse_live_lease(store.clone(), target).await?;
+    }
+    let partitions = replicix_objcas::fence_retired(store, target)
+        .await
+        .map_err(|e| LeaveError::Other(format!("fencing node {target}'s leases: {e}")))?;
+    let node_id = target;
+    Ok(if epochs.give_up(target) {
+        tracing::warn!(node = target, ?partitions, "no longer waiting for the node");
+        LeaveError::AwaitedFenced {
+            node_id,
+            partitions,
+        }
+    } else {
+        LeaveError::FencedEpochKept {
+            node_id,
+            partitions,
+        }
+    })
 }
 
 /// Admin form on a member of a frozen epoch that `target` carries
@@ -550,6 +599,45 @@ mod tests {
         assert_eq!(ls.get().await.unwrap().unwrap().0.epoch, 4);
     }
 
+    /// On a member that waits for the target's word on an epoch: its leases
+    /// are fenced, the member waits for it no more, and the message says what
+    /// is given up and that it is not retired. A node nobody waits for is not
+    /// given up.
+    #[tokio::test]
+    async fn fence_awaited_gives_up_the_node_the_member_waits_for() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let ls = LeaseStore::new(store.clone(), "p0", LeaseMode::Cas);
+        ls.try_create(&Lease::granted("p0", 2, 3, 60_000))
+            .await
+            .unwrap();
+        let epochs = EpochManager::new(1, open_meta(), Peers::disabled());
+        epochs.set_roster(vec![1, 2]);
+        let ack = epochs.handle_propose("2-1".into(), vec![1, 2], vec![], 2, 0);
+        assert!(matches!(
+            ack,
+            constellation_net::Payload::EpochAck { accepted: true, .. }
+        ));
+        let early = fence_awaited(store.clone(), &epochs, 2, true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(early, LeaveError::FencedEpochKept { .. }),
+            "{early}"
+        );
+        assert_eq!(ls.get().await.unwrap().unwrap().0.epoch, 4, "fenced");
+        epochs.check_liveness().await;
+        assert!(epochs.awaits(2));
+        let done = fence_awaited(store, &epochs, 2, true).await.unwrap();
+        assert!(matches!(done, LeaveError::AwaitedFenced { .. }), "{done}");
+        let msg = done.to_string();
+        assert!(
+            msg.contains("given up") && msg.contains("not retired"),
+            "{msg}"
+        );
+        epochs.check_liveness().await;
+        assert!(!epochs.is_open(), "nobody else is in it");
+    }
+
     /// On a member of a frozen epoch the target carries, the fence lands and
     /// this node leaves the epoch: the error says "fenced, not retired".
     #[tokio::test]
@@ -571,9 +659,10 @@ mod tests {
             known: 1,
             ..Default::default()
         });
-        epochs.handle_propose("e".into(), vec![a, b], vec![], b, 1);
+        let id = format!("{b}-1");
+        epochs.handle_propose(id.clone(), vec![a, b], vec![], b, 1);
         epochs.handle_activate(EpochActivation {
-            epoch_id: "e".into(),
+            epoch_id: id,
             members: vec![a, b],
             base: vec![],
             carrier: Some(EpochCarrier {

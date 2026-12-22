@@ -1811,6 +1811,12 @@ pub struct EpochStatus {
     /// EC2 follow-up 3c: this node's S3 is failing while a live member's
     /// works — its own outage, not the bucket's: it proposes no epoch.
     pub own_s3_outage: bool,
+    /// ADR-99: this node acked an epoch and does not know whether it was
+    /// activated; it takes no lease over until one of these nodes, or all
+    /// of them if the epoch's proposer was retired, has answered.
+    pub waits_for: Vec<u64>,
+    /// ADR-99: what an operator can do about it.
+    pub unblock: Option<String>,
     /// Proposals this node made (sent to its members).
     pub proposals: u64,
     /// Plan 30 §M10 counters (the core's): promises persisted and PUT;

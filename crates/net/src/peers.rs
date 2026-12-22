@@ -2643,6 +2643,10 @@ async fn handle_stream<S: PeerService>(
                     .epoch_proposed(epoch_id, members, base, proposer, epoch_slack, closed)
                     .await,
             ),
+            Payload::EpochQuery { epoch_id, retired } => Some(Payload::EpochVerdict {
+                verdict: service.epoch_queried(&epoch_id, retired),
+                epoch_id,
+            }),
             Payload::EpochAbort { epoch_id, proposer } => {
                 // Only the proposer itself may abort its proposal: a forged
                 // abort would drop a member's promise while the proposer
@@ -2721,6 +2725,7 @@ async fn handle_stream<S: PeerService>(
             | Payload::LeaseHandoff { .. }
             | Payload::EpochHoldOffer { .. }
             | Payload::EpochAck { .. }
+            | Payload::EpochVerdict { .. }
             | Payload::CacheDigest { .. }
             | Payload::CacheDigestDelta { .. }
             | Payload::CacheSummary { .. }

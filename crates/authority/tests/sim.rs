@@ -453,6 +453,9 @@ fn replay_seed() {
         Ok("late-proposal-promised-3") => {
             late_proposal_config(3, sim::epochs::OtherProposal::LatePromised)
         }
+        Ok("lost-activation") => late_proposal_config(2, sim::epochs::OtherProposal::Lost),
+        Ok("lost-activation-3") => late_proposal_config(3, sim::epochs::OtherProposal::Lost),
+        Ok("lost-activation-4") => late_proposal_config(4, sim::epochs::OtherProposal::Lost),
         Ok("two-proposers") => late_proposal_config(2, sim::epochs::OtherProposal::Own),
         Ok("two-proposers-3") => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         Ok("flex-long") => flex_config(),
@@ -8054,6 +8057,41 @@ fn another_proposal_beside_an_epoch_leaves_one_authority() {
     }
 }
 
+/// ADR-99: a member that never hears its epoch's activation waits, S3 back
+/// or not, until a member tells it: one authority, and every answered op in
+/// the log, with one or two such members.
+#[test]
+fn a_lost_activation_leaves_one_authority() {
+    for nodes in [2, 3, 4] {
+        for seed in 0..6 {
+            let config = late_proposal_config(nodes, sim::epochs::OtherProposal::Lost);
+            let report = run_seed(seed, config)
+                .unwrap_or_else(|e| panic!("{nodes} nodes, seed {seed}: {e}"));
+            assert_eq!(report.epochs_formed, 1, "{nodes} nodes, seed {seed}");
+        }
+    }
+}
+
+/// ADR-98, ADR-99: the log alone, the authority sampler silent: every op a
+/// client was told is done is in it, once. Three nodes, so that the rows the
+/// holder answered may be on the third one alone. Before, each of these seeds
+/// lost at least one.
+#[test]
+fn a_member_out_of_its_epoch_loses_no_answered_op() {
+    use sim::epochs::OtherProposal::{LatePromised, Lost, Own};
+    sim::epochs::SAMPLER_SILENT.with(|s| s.set(true));
+    for (other, seeds) in [
+        (LatePromised, [12, 26, 28, 42]),
+        (Own, [12, 26, 28, 42]),
+        (Lost, [1, 21, 28, 42]),
+    ] {
+        for seed in seeds {
+            run_seed(seed, late_proposal_config(3, other))
+                .unwrap_or_else(|e| panic!("{other:?}, seed {seed}: {e}"));
+        }
+    }
+}
+
 /// `f = 0`: a short two-member outage (not a quorum, no epoch forms, the cut
 /// nodes stall and the third takes over), then one of all three while the
 /// clients write (a full epoch forms at slack 0, so the label's answers
@@ -9660,6 +9698,9 @@ fn base_config(label: &str) -> SimConfig {
         "late-proposal-promised-3" => {
             late_proposal_config(3, sim::epochs::OtherProposal::LatePromised)
         }
+        "lost-activation" => late_proposal_config(2, sim::epochs::OtherProposal::Lost),
+        "lost-activation-3" => late_proposal_config(3, sim::epochs::OtherProposal::Lost),
+        "lost-activation-4" => late_proposal_config(4, sim::epochs::OtherProposal::Lost),
         "two-proposers" => late_proposal_config(2, sim::epochs::OtherProposal::Own),
         "two-proposers-3" => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         "metered-shared" => metered_shared_config(),

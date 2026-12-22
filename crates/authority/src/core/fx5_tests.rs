@@ -78,6 +78,7 @@ impl Cluster {
         Event::Control {
             op: OpId(1 << 40),
             req: Control::Epoch {
+                epoch_id: None,
                 open,
                 active,
                 frozen,
@@ -690,6 +691,7 @@ fn a_reoffer_is_declined_by_cause() {
     let ev = Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open: true,
             active: true,
             frozen: false,
@@ -913,7 +915,7 @@ fn drive_until(
                 return closed;
             }
             match action {
-                Action::EpochClose => {
+                Action::EpochClose { .. } => {
                     closed = true;
                     next.extend(h.step(epoch_report(carrier, false, false, false, true)));
                 }
@@ -1611,6 +1613,7 @@ fn a_holder_and_a_non_member_are_not_nudged() {
     let ev = Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open: true,
             active: true,
             frozen: false,
@@ -1753,6 +1756,7 @@ fn the_epoch_ask_rotates_past_a_declining_or_silent_cached_holder() {
     let ev = Event::Control {
         op: OpId(1 << 40),
         req: Control::Epoch {
+            epoch_id: None,
             open: true,
             active: true,
             frozen: false,

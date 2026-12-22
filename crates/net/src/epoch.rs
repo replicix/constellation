@@ -71,6 +71,70 @@ pub struct Machine {
     own: Option<String>,
 }
 
+/// The node an epoch id `<node>-<number>` names as its proposer.
+pub fn proposer_of(epoch_id: &str) -> Option<u64> {
+    epoch_id.split_once('-')?.0.parse().ok()
+}
+
+/// What the answers to a member's [`crate::Payload::EpochQuery`] come to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// The epoch is active at a member: this node is in it too.
+    Active(Activation),
+    /// It was activated once and is over; its carrier.
+    Over(Option<(u64, u64)>),
+    /// It was never activated and never will be.
+    Never,
+    /// It may be active: these nodes have to answer first.
+    Wait(Vec<u64>),
+}
+
+/// ADR-99: when a member may leave an epoch it acked and has not heard the
+/// activation of. `answers`: every other member still in the roster, `None`
+/// for one that did not answer. `retired`: the proposer has left the roster;
+/// then the epoch is over once all of them, and this node before it asked,
+/// have barred an activation none of them heard.
+pub fn resolve_promise(
+    epoch_id: &str,
+    retired: bool,
+    answers: Vec<(u64, Option<crate::EpochVerdict>)>,
+) -> Resolved {
+    use crate::EpochVerdict as V;
+    let proposer = proposer_of(epoch_id);
+    let (mut over, mut never, mut waits) = (None, false, Vec::new());
+    for (node, verdict) in answers {
+        match verdict {
+            Some(V::Active {
+                members,
+                base,
+                carrier,
+                stale_below,
+            }) => {
+                return Resolved::Active(Activation {
+                    epoch_id: epoch_id.to_string(),
+                    members,
+                    base,
+                    carrier,
+                    stale_below,
+                })
+            }
+            Some(V::Over { carrier }) => over = Some(carrier),
+            Some(V::Never) => never = true,
+            Some(V::Unheard { barred: true }) if retired => {}
+            Some(V::Unheard { .. } | V::Unknown) | None => {
+                if retired || Some(node) == proposer {
+                    waits.push(node);
+                }
+            }
+        }
+    }
+    match over {
+        Some(carrier) => Resolved::Over(carrier),
+        None if never || (retired && waits.is_empty()) => Resolved::Never,
+        None => Resolved::Wait(waits),
+    }
+}
+
 impl Machine {
     pub fn new() -> Self {
         Self::default()
@@ -85,6 +149,25 @@ impl Machine {
 
     pub fn current(&self) -> Option<&Promise> {
         self.current.as_ref()
+    }
+
+    /// The epoch this node acked and has not heard the activation of
+    /// (ADR-99): it may be active.
+    pub fn promised(&self) -> Option<&Promise> {
+        self.current
+            .as_ref()
+            .filter(|p| p.state == EpochState::Promised)
+    }
+
+    /// This process collects the acks of its own proposal `epoch_id`.
+    pub fn collects(&self, epoch_id: &str) -> bool {
+        self.own.as_deref() == Some(epoch_id)
+            && self.promised().is_some_and(|p| p.epoch_id == epoch_id)
+    }
+
+    /// This process stops collecting them: it will not activate it.
+    pub fn stop_collecting(&mut self) {
+        self.own = None;
     }
 
     /// This node's own proposal, only while it is in no open epoch. A
@@ -186,9 +269,9 @@ impl Machine {
     ///   usually carries that same lease, and the members again wait for
     ///   it to move.
     ///
-    /// Only an activated epoch: a merely promised one may not have been
-    /// activated here, and the carrier this node knows is then an older
-    /// epoch's.
+    /// A merely promised epoch gives way only to its own proposer, which
+    /// says that it is over (ADR-99): the carrier this node knows is then
+    /// an older epoch's.
     pub fn persist_promise_proposed(
         &mut self,
         p: Promise,
@@ -202,12 +285,14 @@ impl Machine {
             Err(e) => e,
         };
         let succeeds = self.current.as_ref().is_some_and(|cur| {
-            matches!(cur.state, EpochState::Active | EpochState::Frozen)
-                && closed == Some(cur.epoch_id.as_str())
-                && carrier == Some(proposer)
-                && !holds
+            closed == Some(cur.epoch_id.as_str())
                 && cur.members.contains(&proposer)
                 && p.members.contains(&proposer)
+                && match cur.state {
+                    EpochState::Active | EpochState::Frozen => carrier == Some(proposer) && !holds,
+                    EpochState::Promised => proposer_of(&cur.epoch_id) == Some(proposer),
+                    EpochState::Closed => false,
+                }
         });
         if !succeeds {
             return Err(refused);
