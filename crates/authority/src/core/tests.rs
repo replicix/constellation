@@ -94305,6 +94305,88 @@ mod step5_sticky_release {
         );
     }
 
+    /// The attempt to end a stopped stream fails after its mark is durable (the
+    /// sync, or the read of the index): the root gets no answer, the fence is
+    /// lifted and the holder's next write is acknowledged above the mark. It is
+    /// covered whatever comes next: the mark names no position, so the end is
+    /// the index as read by the attempt that answers, and a restart takes the
+    /// stream up for all its rows, whether the root asks again or not. Fails
+    /// when the end or the remnant's release is the index at the mark.
+    #[test]
+    fn a_write_after_a_release_that_failed_behind_its_mark_is_in_the_end() {
+        for read_fails in [false, true] {
+            for (restart, asks) in [(false, true), (true, false), (true, true)] {
+                let what = format!("read {read_fails}, restart {restart}, asks {asks}");
+                let (mut h, dirs) = sticky_holder(&["a"]);
+                create_in(&mut h, dirs[0], 1);
+                let before = Replica::delegate_idx(&h.meta, 7);
+                h.core.dl.mine.get_mut(&7).unwrap().stopped = true;
+                if read_fails {
+                    // (The first read is the one before the fence.)
+                    constellation_meta::fail_reads_on_this_thread_for_tests("delegate_idx", 1, 1);
+                } else {
+                    h.meta.fail_released_whole_syncs_for_tests(1);
+                }
+                let out = recall_request(&mut h, dirs[0]);
+                assert!(note_sent(&out).is_none(), "{what}: {out:?}");
+                assert_eq!(h.core.stats.released_mark_failures, 1, "{what}");
+                assert!(h.meta.released_whole(7).unwrap(), "{what}");
+                let late = MutateOp::Create {
+                    parent: dirs[0],
+                    name: "late".into(),
+                    ino: h.meta.allocate_ino(dirs[0]).unwrap(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                };
+                h.meta
+                    .delegate_execute(
+                        &late,
+                        Some(h.rid(2)),
+                        7,
+                        Default::default(),
+                        &Default::default(),
+                        Now::same(0),
+                    )
+                    .unwrap();
+                let end = before + 1;
+                assert_eq!(Replica::delegate_idx(&h.meta, 7), end, "{what}");
+                if restart {
+                    forget_process_state(&mut h);
+                    let mut out = Vec::new();
+                    h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+                    let d = h.core.dl.mine.get(&7).expect("not taken up");
+                    assert!(d.stopped && d.dirs.is_empty(), "{what}");
+                    assert_eq!(d.release.as_ref().and_then(|r| r.row), Some(end));
+                    out.extend(poke(&mut h));
+                    if asks {
+                        out.extend(recall_request(&mut h, dirs[0]));
+                    }
+                    let sent: BTreeSet<u64> = sends(&out)
+                        .into_iter()
+                        .filter_map(|(to, m)| match m {
+                            PeerMsg::DelegateStream { gen: 7, txs, .. } if to == 1 => Some(txs),
+                            _ => None,
+                        })
+                        .flatten()
+                        .map(|t| t.idx)
+                        .collect();
+                    assert_eq!(sent, (1..=end).collect(), "{what}: {out:?}");
+                } else {
+                    let out = recall_request(&mut h, dirs[0]);
+                    let note = note_sent(&out).expect("the repeat is not answered");
+                    assert_eq!(note.end_at, Some(end), "{what}");
+                }
+                let kept = records(&h);
+                assert!(
+                    kept.iter()
+                        .any(|r| matches!(r, LogRecord::Create { name, .. } if name == "late")),
+                    "{what}: {kept:?}"
+                );
+            }
+        }
+    }
+
     /// WP6.2b (M8, ADR-61): a leave that waits for the end of a stream whose
     /// whole release is marked completes: the end the root's log carries
     /// clears the mark, the table lists no stream of the node, and the

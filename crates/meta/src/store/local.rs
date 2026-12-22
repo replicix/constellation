@@ -4827,6 +4827,58 @@ mod root_substitution_tests {
         );
     }
 
+    /// An end that failed behind its durable mark leaves the stream open: a
+    /// write after it is above the mark, and a reopened store has the mark, the
+    /// row and an index that covers it.
+    #[test]
+    fn a_write_after_an_end_that_failed_survives_a_reopen_above_the_mark() {
+        for read_fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("m.db");
+            let d = (3 << 40) | 900;
+            {
+                let meta = Meta::open(&db).unwrap();
+                meta.apply_records(&[
+                    LogRecord::Mkdir {
+                        parent: constellation_fs_core::types::ROOT_INO,
+                        name: "d".into(),
+                        ino: d,
+                        mode: 0o755,
+                        uid: 0,
+                        gid: 0,
+                        time_ns: 1,
+                    },
+                    LogRecord::delegate_one(1, 5, d, crate::record::SubtreeKind::Sticky),
+                ])
+                .unwrap();
+                if read_fails {
+                    crate::fail_reads_on_this_thread_for_tests("delegate_idx", 0, 1);
+                } else {
+                    meta.fail_released_whole_syncs_for_tests(1);
+                }
+                assert!(meta.end_stream_at_release(5).is_err());
+                let op = MutateOp::Create {
+                    parent: d,
+                    name: "late".into(),
+                    ino: meta.allocate_ino(d).unwrap(),
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                };
+                let tag = crate::locks::LockTag::default();
+                meta.delegate_execute(&op, None, 5, Default::default(), &tag, Now::same(0))
+                    .unwrap();
+                meta.sync().unwrap();
+            }
+            let meta = Meta::open(&db).unwrap();
+            assert!(meta.released_whole(5).unwrap());
+            assert!(meta.lookup(d, "late").unwrap().is_some());
+            let rows = meta.delegate_rows_for_audit(5).unwrap();
+            assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
+            assert_eq!(meta.end_stream_at_release(5).unwrap(), 1);
+        }
+    }
+
     /// WP6.2b (review MUST 1, 2): the mark is cleared where the log's
     /// segment ends the stream, also for an end the root's stream installed
     /// first (its row is skipped by the segment), and never by a journal-time
