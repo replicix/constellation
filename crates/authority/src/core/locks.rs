@@ -5228,14 +5228,18 @@ impl Core {
     /// A lock request of this node's own waits for an inode the root serves:
     /// the grant it gets needs the lease this node holds. One under a subtree
     /// delegated to another node is that node's to serve.
+    ///
+    /// None while this node may mint no grant (`LockState::cover_unwritten`): it
+    /// could not serve its request, and the other nodes would wait behind it.
     pub(crate) fn lock_own_waits_for_root(&self, replica: &dyn Replica) -> bool {
-        self.lk.ops.values().any(|o| {
-            !matches!(
-                replica.resolve_ownership(&Self::read_keys(o.ino, None)),
-                constellation_meta::delegation::Ownership::Delegated(d)
-                    if d.node != self.cfg.node_id
-            )
-        })
+        !self.lk.cover_unwritten
+            && self.lk.ops.values().any(|o| {
+                !matches!(
+                    replica.resolve_ownership(&Self::read_keys(o.ino, None)),
+                    constellation_meta::delegation::Ownership::Delegated(d)
+                        if d.node != self.cfg.node_id
+                )
+            })
     }
 
     /// Whether a blocking request that has read the lease once, and still
