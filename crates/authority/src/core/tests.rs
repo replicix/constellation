@@ -42734,6 +42734,212 @@ mod locks {
         );
     }
 
+    /// What brings node 3's release note back to the root: the stream
+    /// batch's `released` note, with the release row already in the root's
+    /// log or not, or the batch's `leaving` grants.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum NoteWay {
+        Ahead,
+        Behind,
+        Leaving,
+    }
+
+    /// What the successor holds of the grant before the note arrives.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Had {
+        Nothing,
+        /// The old root's trusted final mirror listed it, live.
+        Record,
+        /// The same, expired: a lapsed memory.
+        Memory,
+    }
+
+    /// Node 3 holds sticky generation `gen` over `d` and `e`, and released
+    /// `d` with its client's exclusive grant on `d/f`. Node 1, the root,
+    /// either granted that generation itself or took over from node 2 and
+    /// inherited it. The note arrives (again), then the holder's late
+    /// renewal.
+    fn late_renewal_after_a_release_note(
+        inherited: bool,
+        way: NoteWay,
+        had: Had,
+    ) -> (LockRenewResult, bool) {
+        let mut h = Harness::new(1);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let e = h.meta.allocate_ino(ROOT_INO).unwrap();
+        let f = h.meta.allocate_ino(dir).unwrap();
+        let mkdir = |name: &str, ino| LogRecord::Mkdir {
+            parent: ROOT_INO,
+            name: name.into(),
+            ino,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            time_ns: 1,
+        };
+        let create = LogRecord::Create {
+            parent: dir,
+            name: "f".into(),
+            ino: f,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            time_ns: 2,
+        };
+        let apply = |h: &Harness, seq: u64, records: &[LogRecord]| {
+            crate::replica::Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], records).unwrap();
+        };
+        apply(&h, 1, &[mkdir("d", dir), mkdir("e", e), create]);
+        let released_row = |gen, dir| LogRecord::SubtreeReleased {
+            node: 3,
+            gen,
+            dir,
+            at: 4,
+        };
+        let row = |gen| constellation_meta::DelegateTx {
+            idx: 1,
+            rid: None,
+            records: vec![released_row(gen, dir)],
+            deps: constellation_meta::Position::ZERO,
+        };
+        let gen = if inherited {
+            let grow =
+                |d| LogRecord::delegate_one(3, 7, d, constellation_meta::SubtreeKind::Sticky);
+            apply(&h, 2, &[grow(dir), grow(e)]);
+            // The old root appended the release row and shipped it.
+            if way != NoteWay::Ahead {
+                apply(&h, 3, &[released_row(7, dir)]);
+            }
+            h.hold(2, None);
+            h.core.lease.prev_holder = Some(2);
+            h.set_lease_end(Ms(h.now.0 + 1_000_000));
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            7
+        } else {
+            h.hold(1, None);
+            h.set_lease_end(Ms(h.now.0 + 1_000_000));
+            h.step(Event::Control {
+                op: OpId(1_000),
+                req: Control::Delegate {
+                    dir,
+                    node: 3,
+                    sticky: true,
+                },
+            });
+            let gen = h.meta.delegation_table().get(dir).expect("delegated").gen;
+            // The stream holds `e` too, so it outlives the release of `d`.
+            let grown = LogRecord::delegate_one(3, gen, e, constellation_meta::SubtreeKind::Sticky);
+            apply(&h, 2, &[grown]);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            assert!(h.core.dl.gens[&gen].dirs.contains_key(&e), "not grown");
+            // This root appended the release row, from an earlier batch.
+            if way != NoteWay::Ahead {
+                deliver_stream(&mut h, 3, gen, vec![row(gen)], None);
+            }
+            gen
+        };
+        assert_eq!(h.core.dl.gens[&gen].inherited, inherited);
+        assert!(!h.core.dl.gens[&gen].ended);
+        let id = GrantId { node: 2, seq: 4 };
+        let wire = constellation_meta::locks::GrantWire {
+            id,
+            node: 3,
+            ino: f,
+            mode: X,
+            until_ms: h.now.0,
+            recalled: false,
+            gen: 0,
+            confirmed: constellation_meta::locks::Grant::MINTED,
+            settled: true,
+            lapsed: false,
+        };
+        match had {
+            Had::Nothing => {}
+            Had::Record => h
+                .meta
+                .locks()
+                .install(wire.into_grant(h.clk().wait.plus(5_000))),
+            Had::Memory => h.meta.locks().install_lapsed(wire.into_grant(h.clk().wait)),
+        }
+        let (grants, leaving) = match way {
+            NoteWay::Leaving => (Vec::new(), vec![wire]),
+            _ => (vec![wire], Vec::new()),
+        };
+        let released = (way != NoteWay::Leaving).then(|| constellation_meta::locks::ReleaseNote {
+            dirs: vec![dir],
+            end_at: None,
+            locks: constellation_meta::locks::LockHandback {
+                grants,
+                carry: vec![(id, 0)],
+                ..Default::default()
+            },
+            leaving: false,
+            seal: false,
+            no_stream: false,
+        });
+        // `Ahead`: the batch carries the row with its note.
+        let txs = if way == NoteWay::Ahead {
+            vec![row(gen)]
+        } else {
+            Vec::new()
+        };
+        h.step(Event::Peer {
+            from: 3,
+            msg: PeerMsg::DelegateStream {
+                req: OpId(7_000_000),
+                gen,
+                round: 0,
+                txs,
+                leaving,
+                leaving_barriers: Vec::new(),
+                released,
+                stamp: None,
+            },
+        });
+        let installed = h.meta.locks().get(id).is_some();
+        (renew_from(&mut h, 3, 30, f, id, true), installed)
+    }
+
+    /// A release note re-sent to a successor root (its acknowledgement was
+    /// lost with the old one) must not install a settled record: the old
+    /// root had appended the release row, so it may have outwaited the
+    /// grant, granted the inode and ended that grant, none of which the
+    /// successor saw. A late renewal admitted from the note resumed a
+    /// critical section over another node's completed one.
+    #[test]
+    fn a_release_note_resent_to_a_successor_is_not_settled() {
+        for way in [NoteWay::Ahead, NoteWay::Behind, NoteWay::Leaving] {
+            let (r, installed) = late_renewal_after_a_release_note(true, way, Had::Nothing);
+            assert!(installed, "{way:?}: the grant was not installed");
+            assert_eq!(r, LockRenewResult::Lost, "{way:?}");
+        }
+    }
+
+    /// The tenure that granted the generation saw everything since: its
+    /// delegate's note keeps the grants settled. So does a successor whose
+    /// table already proves the grant (a trusted final mirror).
+    #[test]
+    fn a_release_note_keeps_a_grant_settled_where_the_root_can_vouch_for_it() {
+        for way in [NoteWay::Ahead, NoteWay::Behind, NoteWay::Leaving] {
+            for (inherited, had) in [
+                (false, Had::Nothing),
+                (true, Had::Record),
+                (true, Had::Memory),
+            ] {
+                let (r, installed) = late_renewal_after_a_release_note(inherited, way, had);
+                assert!(installed, "{inherited} {way:?} {had:?}: not installed");
+                assert!(
+                    matches!(r, LockRenewResult::Ok { .. }),
+                    "{inherited} {way:?} {had:?}: {r:?}"
+                );
+            }
+        }
+    }
+
     /// Plan 46 M1.2 step 10 (sim `locks-unlinked-delegated-dcrash-pause`
     /// seed 4016): the root's handoff of a subtree it granted the stream
     /// again reaches the delegate before the row does. The grant waits for
