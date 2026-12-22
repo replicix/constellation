@@ -7,6 +7,7 @@ use constellation_platform::HostServices;
 use constellation_store_s3::{ChunkStore, FsMeta};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -240,6 +241,39 @@ fn a_bucket_that_went_back_is_repaired_by_the_operator() {
     assert_eq!(node, id);
     f.run("state");
     assert_eq!(f.node_id("state"), id);
+}
+
+/// A second leave that comes while the first still flushes, with the gate open,
+/// is refused before it reaches the core: it failed later, at the gate, and
+/// took back that the node leaves, so the node acknowledged other nodes' rows
+/// again while the first leave went on to retire it.
+#[test]
+fn a_second_leave_during_the_first_ones_flush_is_refused() {
+    let f = Fixture::new();
+    f.run("state");
+    let id = f.node_id("state");
+    let engine = f.start(&f.rt, "state").unwrap();
+    // (Both queued at once: the first needs further turns of the driver.)
+    let [first, second] = [(); 2].map(|()| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let leave = crate::sync::SyncRequest::Leave {
+            force: false,
+            reply,
+        };
+        assert!(engine.sync_tx().send(leave).is_ok());
+        answer
+    });
+    type Answer = tokio::sync::oneshot::Receiver<Result<String, String>>;
+    let answered = |answer: Answer| {
+        f.rt.block_on(async { tokio::time::timeout(Duration::from_secs(120), answer).await })
+            .expect("no answer")
+            .expect("the driver is gone")
+    };
+    assert_eq!(answered(second), Err("leave: under way".to_string()));
+    answered(first).unwrap();
+    let record =
+        f.rt.block_on(constellation_store_s3::get_node(f.store(), id));
+    assert!(record.unwrap().unwrap().retired);
 }
 
 /// A process died between sending its node's retirement and hearing of it. The
