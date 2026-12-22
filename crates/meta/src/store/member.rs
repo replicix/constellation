@@ -890,6 +890,14 @@ pub struct MemberOutcome {
     pub abandoned: usize,
 }
 
+impl std::ops::AddAssign for MemberOutcome {
+    fn add_assign(&mut self, other: Self) {
+        self.retired += other.retired;
+        self.dropped += other.dropped;
+        self.abandoned += other.abandoned;
+    }
+}
+
 impl Meta {
     /// Whether this node holds any member copy (one atomic read: the segment
     /// path asks it on every segment).

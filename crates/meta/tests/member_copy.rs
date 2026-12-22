@@ -3465,3 +3465,167 @@ fn a_deposed_roots_generation_copy_is_appended_again_by_exact_index() {
         .count();
     assert_eq!(appended, 1, "appended once");
 }
+
+/// What this node knows of an epoch it is a member of, and what it queued.
+fn judged(meta: &Meta) -> (Vec<(u64, u64)>, Vec<Rid>) {
+    let rows = meta.member_copy_rows(1).unwrap().map_or(vec![], |c| c.1);
+    let queued = meta.pending_replays().unwrap();
+    let kept = rows.iter().map(|r| (r.tx.first, r.tx.last)).collect();
+    (kept, queued.iter().map(|q| q.rid).collect())
+}
+
+/// The position a marker of `epoch` brings the log to.
+fn pos(epoch: u64) -> constellation_meta::JournalPos {
+    constellation_meta::JournalPos { epoch, jseq: 0 }
+}
+
+/// The claimant of epoch 2 ended after its marker landed and before its gate
+/// (`restarts`: its process too). Whoever claims next, another node or itself
+/// (`own` claims in a row, only the last with a gate), it has done to its member
+/// copies, its committed entries and its queue what a node that applied the
+/// markers did.
+#[test]
+fn a_claimant_is_judged_by_its_own_marker_as_every_replica() {
+    let follows = |prev_epoch, through| LogRecord::TailFollowsThrough {
+        prev_epoch,
+        through,
+    };
+    let abandoned = |through_known| LogRecord::GroupAbandoned {
+        epoch: 1,
+        gen: 0,
+        through_known,
+    };
+    let cases = [
+        (vec![follows(1, 0)], 0, 0),
+        (vec![follows(1, 2)], 2, 0),
+        (vec![abandoned(0)], 0, 4),
+        (vec![abandoned(2)], 2, 2),
+        (vec![], 3, 0),
+    ];
+    for (marker, kept, replays) in cases {
+        for (restarts, own) in [(false, 0), (true, 0), (false, 1), (true, 1), (true, 2)] {
+            let at = format!("{marker:?}, restarts {restarts}, own claims {own}");
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("m.db");
+            let mut claimant = Meta::open(&db).unwrap();
+            let replica = Meta::open_in_memory().unwrap();
+            for meta in [&claimant, &replica] {
+                let row = |n: u64, class| {
+                    let records = vec![create(&format!("f{n}"), ino(n), 10), completed(rid(n))];
+                    mtx(n, n, class, records)
+                };
+                let group = RowCommit::ROOT_GROUP;
+                let archive = row(4, RowCommit::ARCHIVE);
+                put(
+                    meta,
+                    &[row(1, group), row(2, group), row(3, group), archive],
+                );
+            }
+            claimant.ack_own_marker(1, pos(2), &marker).unwrap();
+            apply_rows(&replica, 1, 2, 0, &[], &marker);
+            for epoch in 3..3 + own.max(1) {
+                if restarts {
+                    claimant.close().unwrap();
+                    drop(claimant);
+                    claimant = Meta::open(&db).unwrap();
+                }
+                // (It names a tail, so it settles no older epoch.)
+                let next = [follows(epoch - 1, 1)];
+                apply_rows(&replica, epoch - 1, epoch, 0, &[], &next);
+                if own == 0 {
+                    apply_rows(&claimant, epoch - 1, epoch, 0, &[], &next);
+                    continue;
+                }
+                let landed = claimant.ack_own_marker(epoch - 1, pos(epoch), &next);
+                landed.unwrap();
+                if epoch == 2 + own {
+                    takeover_with_marker(&claimant, epoch, &next);
+                }
+            }
+            let (rows, queued) = judged(&replica);
+            assert_eq!((rows.len(), queued.len()), (kept, replays), "premise, {at}");
+            assert_eq!(judged(&claimant), (rows, queued), "{at}");
+            for seq in 1..=1 + own {
+                let key = format!("own_marker:{seq:020}");
+                assert_eq!(claimant.kv_get(&key).unwrap(), None, "judged once, {at}");
+            }
+        }
+    }
+}
+
+/// A gate that ran leaves no marker behind to be judged by again, also if there
+/// was nothing to strand. A marker below the applied epoch is fenced.
+#[test]
+fn a_gate_that_ran_leaves_no_marker_of_its_own() {
+    let meta = Meta::open_in_memory().unwrap();
+    let kept = |seq: u64| {
+        let r = meta.kv_get(&format!("own_marker:{seq:020}"));
+        !matches!(r, Ok(None))
+    };
+    let marker = [LogRecord::TailFollowsThrough {
+        prev_epoch: 1,
+        through: 0,
+    }];
+    meta.ack_own_marker(1, pos(2), &marker).unwrap();
+    assert!(kept(1));
+    takeover_with_marker(&meta, 2, &marker);
+    assert!(!kept(1));
+    apply_rows(&meta, 2, 4, 0, &[], &[]);
+    meta.ack_own_marker(3, pos(3), &marker).unwrap();
+    assert!(!kept(3));
+}
+
+/// Rows of the claimant's own journal, answered to their clients: those past
+/// what the tail of epoch 1 is said to reach were committed all the same, and an
+/// operator's abandon queues them for replay. None may be taken for settled by
+/// the marker before the abandon was judged, whoever judges: the gate, another
+/// node's or its own next claim, a rebuild before that.
+#[test]
+fn rows_of_the_journal_an_own_marker_abandons_are_queued_whoever_judges() {
+    let follows = |prev_epoch, through| LogRecord::TailFollowsThrough {
+        prev_epoch,
+        through,
+    };
+    let abandoned = |through_known| LogRecord::GroupAbandoned {
+        epoch: 1,
+        gen: 0,
+        through_known,
+    };
+    // (The rows are at 1, 3 and 5 of the journal.)
+    let markers = [
+        (vec![follows(1, 2), abandoned(2)], vec![rid(2), rid(3)]),
+        (vec![abandoned(0)], vec![rid(1), rid(2), rid(3)]),
+    ];
+    for (marker, lost) in &markers {
+        for who in ["gate", "another node", "own claim", "rebuild"] {
+            let at = format!("{marker:?}, {who}");
+            let meta = Meta::open_in_memory().unwrap();
+            meta.set_holder_epoch(1);
+            for n in 1..=3 {
+                holder_create(&meta, RowCommit::ROOT_GROUP, &format!("f{n}"), n, n);
+            }
+            meta.set_holder_epoch(0);
+            meta.ack_own_marker(1, pos(2), marker).unwrap();
+            let next = [follows(2, 1)];
+            match who {
+                "gate" => takeover_with_marker(&meta, 2, marker),
+                "own claim" => {
+                    meta.ack_own_marker(2, pos(3), &next).unwrap();
+                    takeover_with_marker(&meta, 3, &next);
+                }
+                _ => {
+                    if who == "rebuild" {
+                        let side = Meta::open_in_memory().unwrap();
+                        apply_rows(&side, 1, 2, 0, &[], marker);
+                        meta.replace_ns_from_rebuilt(&side, &Default::default())
+                            .unwrap();
+                    }
+                    apply_rows(&meta, 2, 3, 0, &[], &next);
+                }
+            }
+            let (kept, queued) = judged(&meta);
+            assert_eq!(&queued, lost, "queued, {at}");
+            assert_eq!(kept.len(), 3 - lost.len(), "kept as copies, {at}");
+        }
+    }
+}

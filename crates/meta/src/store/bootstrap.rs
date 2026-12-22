@@ -620,6 +620,11 @@ impl Meta {
     ) -> Result<(), MetaError> {
         let side_snap = side.db.read_tx();
         let mut tx = self.db.write_tx();
+        // This node's own markers come first, before the rebuilt log settles
+        // what they queue. (The usage is counted anew below, and the generations
+        // they end are read back into the session with the others.)
+        let staged = super::UsageTracker::staging();
+        self.apply_own_markers_tx(&mut tx, &staged, u64::MAX)?;
         let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut named: std::collections::HashSet<Ino> = std::collections::HashSet::new();
         for &ino in keep_open {

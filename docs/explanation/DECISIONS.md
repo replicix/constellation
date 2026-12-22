@@ -3523,6 +3523,27 @@ protected only by `at_least` from the log: the same class as a lost journal.
   either errors (aborting the `backup_append` or strand transaction) or yields
   garbage that matches no identity. Moving the delegate's slots to `1 << 62` and
   stopping the pass and `backup_clear` at the member copies' base fixes it.
+- The log never delivers a claimant's own marker to it, and the takeover gate that
+  acts on it may never run (the node ends first, and the next epoch is another
+  one). A claimant has to be where a node is that applied the marker, so it does the
+  same thing, in the same order, with the same code (`Meta::apply_segment_tx`):
+  strand, note what the log says, orphan and abandon rules, member rules. When the
+  marker lands, only the position moves and the marker is kept
+  (`Meta::ack_own_marker`): what it says is not noted before the strand, which would
+  take a row of the own journal for settled. The kept markers are applied, oldest
+  first, by the first segment of another epoch, by the next gate and by a rebuild,
+  each before its own work (`Meta::apply_own_markers_tx`). An ordinary segment looks
+  for none, and no commit is published while one waits. That wait ends: every claim
+  has a gate, and an own marker that turns up in the log after it is applied before
+  the next publish.
+- The gate does not apply the marker of its own claim this way, but around the tail
+  it re-ships, and differs in what is this node's alone to do as the holder. It
+  drops own rows no archive or client ever had an answer for, instead of keeping a
+  copy. It puts the tail in the place of committed entries, which a replica keeps
+  until the log carries them, and queues a streamed one that the tail does not name:
+  this node may hold the only copy. It queues own rows of a generation the log lists no grant of, which this
+  node would ship ungranted. A generated test compares all a node stores
+  (`own_marker_tests.rs`).
 - The CLI's abandon wait line shows a number as `epoch:n (number)` and the
   daemon's log lines as `epoch:n` (`GenLabel`); `--gen` takes the number, and the
   daemon's control replies print the number alone.

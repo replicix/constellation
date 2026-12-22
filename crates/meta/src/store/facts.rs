@@ -285,7 +285,8 @@ struct Unshipped {
     ended: BTreeMap<u64, u64>,
     /// The lowest index per generation stream.
     streams: BTreeMap<u64, u64>,
-    /// It holds the marker of this node's claim.
+    /// It holds the marker of this node's claim, or that is in the log and this
+    /// replica has not applied it.
     marker: bool,
     /// The journal seq of the last `DropHeld` it holds.
     drop: Option<u64>,
@@ -326,7 +327,10 @@ fn variants_read() -> Result<BTreeSet<u8>, MetaError> {
 
 impl Unshipped {
     fn read(r: &impl Readable, meta: &Meta) -> Result<Unshipped, MetaError> {
-        let mut out = Unshipped::default();
+        let mut out = Unshipped {
+            marker: super::spec::keeps_own_marker(r, meta)?,
+            ..Unshipped::default()
+        };
         for (_, head) in local::read_journal_tx_heads(r, meta)? {
             if head.gen != 0 {
                 let low = out.streams.entry(head.gen).or_insert(u64::MAX);
@@ -402,7 +406,9 @@ impl Meta {
     ///
     /// `None` while this node's claim marker or a `DropHeld` has not shipped:
     /// what the one says of the predecessor's tail, and the stream positions
-    /// the other fills, are in this store already and not in the log. The
+    /// the other fills, are in this store already and not in the log. Nor while
+    /// the marker is in the log and this node's gate has not applied it: then
+    /// this store lacks what the log says at its position. The
     /// marker leads the claim's first segment; a publish that waits for a
     /// `DropHeld` is in `status` ([`Meta::publish_waits_for_drop`]).
     ///

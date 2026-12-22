@@ -190,6 +190,20 @@ impl Meta {
         self.ack_shipped(journal_seqs, applied_seq, None)
     }
 
+    /// The marker of this node's claim, `records`, is in the log at
+    /// `applied_seq`. The log never delivers it to this node, and the gate of its
+    /// epoch may never run, if another epoch follows: it is kept with the
+    /// position, for this replica to apply as every other one did
+    /// (`apply_own_markers_tx`).
+    pub fn ack_own_marker(
+        &self,
+        applied_seq: u64,
+        pos: crate::session::JournalPos,
+        records: &[LogRecord],
+    ) -> Result<(), MetaError> {
+        self.ack_segment(&[], applied_seq, Some(pos), Some(records))
+    }
+
     /// [`Self::ack_journal_rows_at`] for a shipped segment that brings the
     /// log to `pos`. The two positions move together, as at a replica that
     /// applies the segment: a commit read between them would name an epoch
@@ -200,12 +214,25 @@ impl Meta {
         applied_seq: u64,
         pos: Option<crate::session::JournalPos>,
     ) -> Result<(), MetaError> {
+        self.ack_segment(journal_seqs, applied_seq, pos, None)
+    }
+
+    fn ack_segment(
+        &self,
+        journal_seqs: &[u64],
+        applied_seq: u64,
+        pos: Option<crate::session::JournalPos>,
+        own_marker: Option<&[LogRecord]>,
+    ) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         // Under the write lock: a row this transaction does not see is
         // committed after it, and noted after that (`clear_unshipped_since`).
         let gen = self.unshipped_gen();
         self.ack_rows_tx(&mut tx, journal_seqs, applied_seq)?;
         if let Some(pos) = pos {
+            if let Some(records) = own_marker {
+                crate::store::spec::keep_own_marker_tx(&mut tx, self, applied_seq, pos, records)?;
+            }
             crate::store::member::note_epoch_end_tx(&mut tx, self, pos.epoch)?;
             crate::store::note_applied_pos_tx(&mut tx, &self.local, pos)?;
         }

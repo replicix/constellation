@@ -1226,3 +1226,23 @@ fn cost_of_a_ship_with_a_long_tail_unshipped() {
         println!("ship {at}: {:?}", t.elapsed());
     }
 }
+
+/// A marker of this node's own that no strand acted on is looked for by the first
+/// segment of another epoch only: an ordinary segment reads nothing for it.
+/// (An unreadable row tells who read.)
+#[test]
+fn only_the_first_segment_of_an_epoch_looks_for_this_nodes_own_markers() {
+    let meta = Meta::open_in_memory().expect("open");
+    let segment = |seq, epoch| {
+        let pending = TouchSet::default();
+        meta.apply_segment_rows(seq, epoch, 0, &[], &[], &[], &pending)
+    };
+    segment(1, 2).expect("epoch 2 begins");
+    let mut tx = meta.db.write_tx();
+    kv_set_tx(&mut tx, &meta.local, "own_marker:00000000000000000001", "?");
+    tx.commit().expect("commit");
+    for seq in 2..5 {
+        segment(seq, 2).expect("an ordinary segment does not look");
+    }
+    assert!(segment(5, 3).is_err(), "the first of epoch 3 looks");
+}

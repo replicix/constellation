@@ -1180,24 +1180,18 @@ impl Core {
         );
         let seg = segment::decode(payload)?;
         if seg.node == self.cfg.node_id {
-            // (A marker's `TailFollows` is no journal row; nor is its
-            // `GroupAbandoned` of the root group, `gen` 0. A delegation's
-            // `GroupAbandoned { gen }`, `gen` != 0, is: the operator's end
-            // of a generation is journaled with its cut, plan 43 C2e.)
             let rows: Vec<LogRecord> = seg
                 .records
                 .iter()
-                .filter(|r| {
-                    !matches!(
-                        r,
-                        LogRecord::TailFollows { .. }
-                            | LogRecord::TailFollowsThrough { .. }
-                            | LogRecord::GroupAbandoned { gen: 0, .. }
-                    )
-                })
+                .filter(|r| !is_marker_record(r))
                 .cloned()
                 .collect();
+            let marker = rows.is_empty();
             let seqs = match replica.journal_head_matching(&rows)? {
+                Some(_) if marker => {
+                    replica.ack_own_marker(seq, seg.journal_pos(), &seg.records)?;
+                    Vec::new()
+                }
                 Some(seqs) => {
                     let origins = replica.try_journal_origins(&seqs)?;
                     replica.ack_journal(&seqs, &origins, seq, Some(seg.journal_pos()))?;
@@ -1233,14 +1227,7 @@ impl Core {
             );
             // A marker whose PUT landed but whose reply was lost: the gate
             // need not ship another.
-            if seg.records.iter().all(|r| {
-                matches!(
-                    r,
-                    LogRecord::TailFollows { .. }
-                        | LogRecord::TailFollowsThrough { .. }
-                        | LogRecord::GroupAbandoned { gen: 0, .. }
-                )
-            }) {
+            if marker {
                 if let Some(gate) = self.lease.gate.as_mut() {
                     if gate.epoch == seg.epoch && !gate.fence_only {
                         gate.marker_shipped = true;
@@ -1733,6 +1720,7 @@ impl Core {
             && self.ship.shipped_since_publish >= self.cfg.publish_every
             && self.publishing.is_none()
             && !self.skip_ship
+            && self.own_markers_applied(replica)
             && !replica.has_outstanding_speculation()
         {
             let op = self.op_id();
@@ -2239,7 +2227,6 @@ impl Core {
             Some(rows)
         };
         let tail_through = u64::MAX;
-        let mut reshipped = false;
         if gate.takeover {
             // With a predecessor's backup tail to re-apply, this node's
             // own rows as a delegate too: they must follow the tail, not
@@ -2324,7 +2311,6 @@ impl Core {
                     self.reappend_own_delegate_rows(&report);
                     if let Some(args) = tails.first() {
                         self.tail_reshipped(*args, &report, replica);
-                        reshipped = true;
                     }
                     self.lock_note_replay_pins(now, replica);
                     if stranded.any() {
@@ -2367,10 +2353,15 @@ impl Core {
         // goes into its own journal, in journal order — before the replay
         // of anything stranded, so the replay finds it completed. (Done by
         // the strand's transaction above for a takeover; alone for a gate
-        // that is not one.)
-        if let (Some(args), false) = (tails.first(), reshipped) {
+        // that is not one. That one applies the marker of an earlier claim
+        // whose gate did not run, too.)
+        if !gate.takeover {
             match replica.reship_epochs_at_takeover(None, &tails) {
-                Ok(report) => self.tail_reshipped(*args, &report, replica),
+                Ok(report) => {
+                    if let Some(args) = tails.first() {
+                        self.tail_reshipped(*args, &report, replica);
+                    }
+                }
                 Err(e) => return self.reship_failed(now, e),
             }
         }
@@ -2465,16 +2456,14 @@ impl Core {
         };
         let epoch = gate.epoch;
         let through = replica.journal_acked_seq().map_err(|e| e.to_string())?;
+        let gate = *gate;
+        let records = self.gate_marker_records(&gate, replica);
+        let pos = JournalPos {
+            epoch,
+            jseq: through,
+        };
         replica
-            .ack_journal(
-                &[],
-                &[],
-                seq,
-                Some(JournalPos {
-                    epoch,
-                    jseq: through,
-                }),
-            )
+            .ack_own_marker(seq, pos, &records)
             .map_err(|e| e.to_string())?;
         let Some(gate) = self.lease.gate.as_mut().filter(|g| !g.fence_only) else {
             return Ok(());
@@ -2484,8 +2473,6 @@ impl Core {
         self.ship.head_seq = self.ship.head_seq.max(seq);
         self.ship.max_epoch = self.ship.max_epoch.max(epoch);
         self.stats.epoch_markers += 1;
-        let gate = *gate;
-        let records = self.gate_marker_records(&gate, replica);
         let payload = segment::encode(self.cfg.node_id, epoch, through, &[], &[], &records)
             .expect("marker segment");
         self.stream_passed(now, seq, epoch, &payload, out);
@@ -3668,7 +3655,21 @@ impl Core {
         );
     }
 
-    fn round_publish(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
+    /// Whether this node has applied every marker of its own, which a publish
+    /// waits for (`Meta::log_facts_at`). The gate has, but for the one of an
+    /// earlier claim that turned up in the log since: it is applied here, so no
+    /// publish waits for the next claim.
+    fn own_markers_applied(&self, replica: &dyn Replica) -> bool {
+        match replica.reship_epochs_at_takeover(None, &[]) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::error!(node = self.cfg.node_id, %error, "an own marker could not be applied; the publish waits");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn round_publish(&mut self, now: Now, replica: &dyn Replica, out: &mut Vec<Action>) {
         let holder_epoch = self.lease.ship_epoch(now, &self.cfg);
         let cadence_due =
             self.publish_forced || self.ship.shipped_since_publish >= self.cfg.publish_every;
@@ -3687,7 +3688,11 @@ impl Core {
             return;
         }
         match holder_epoch {
-            Some(epoch) if (cadence_due || idle_due) && !replica.has_outstanding_speculation() => {
+            Some(epoch)
+                if (cadence_due || idle_due)
+                    && self.own_markers_applied(replica)
+                    && !replica.has_outstanding_speculation() =>
+            {
                 let op = self.op_id();
                 self.publishing = Some(op);
                 self.publish_forced = false;
@@ -6492,13 +6497,13 @@ impl Core {
             Ok(true) => {}
             Ok(false) => {
                 let holder = self.lease.ship_epoch(now, &self.cfg);
+                let ready = holder.is_some() && self.own_markers_applied(replica);
                 if let Some(Job {
                     what: What::Flush { published, .. },
                     ..
                 }) = self.job.as_mut()
                 {
-                    if !*published && self.cfg.publisher && holder.is_some() && replica.has_dirty()
-                    {
+                    if !*published && self.cfg.publisher && ready && replica.has_dirty() {
                         // A cadence publish still in flight is waited for,
                         // not counted as this flush's: it covers the
                         // replica as of its start, not what shipped since,
@@ -7883,6 +7888,18 @@ impl Core {
             self.finish_acquire(now, false, replica, out);
         }
     }
+}
+
+/// Whether `r` is of a takeover's marker, not a journal row. (`gen` 0 only: a
+/// delegation's `GroupAbandoned`, the operator's end of a generation, is
+/// journaled with its cut, plan 43 C2e.)
+fn is_marker_record(r: &LogRecord) -> bool {
+    matches!(
+        r,
+        LogRecord::TailFollows { .. }
+            | LogRecord::TailFollowsThrough { .. }
+            | LogRecord::GroupAbandoned { gen: 0, .. }
+    )
 }
 
 /// Plan 30 §M9 × §M6: an epoch marker's records — none, or the

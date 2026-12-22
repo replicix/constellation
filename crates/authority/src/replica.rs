@@ -523,6 +523,14 @@ pub trait Replica {
         at: Seq,
         pos: Option<JournalPos>,
     ) -> Result<(), MetaError>;
+    /// The marker of this node's claim, `records`, is segment `at`, which
+    /// brings the log to `pos` (`Meta::ack_own_marker`).
+    fn ack_own_marker(
+        &self,
+        at: Seq,
+        pos: JournalPos,
+        records: &[LogRecord],
+    ) -> Result<(), MetaError>;
     /// Apply a foreign segment: strand what its epoch supersedes, apply,
     /// retire (plan 30 §M9: the streamed transactions `rows` confirm
     /// too), advance the applied position (to `(epoch, through)` too).
@@ -1885,6 +1893,17 @@ impl Replica for Meta {
         // their origins raise `shipped`, now that `applied_seq` covers the
         // segment.
         self.session().note_shipped_batch(origins, &[]);
+        Ok(())
+    }
+
+    fn ack_own_marker(
+        &self,
+        at: Seq,
+        pos: JournalPos,
+        records: &[LogRecord],
+    ) -> Result<(), MetaError> {
+        Meta::ack_own_marker(self, at, pos, records)?;
+        self.session().advance_rows(at, Some(pos), &[]);
         Ok(())
     }
 

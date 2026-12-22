@@ -23620,6 +23620,133 @@ mod locks {
         );
     }
 
+    /// A claimant of epoch 2, delegate of `g`, that ended before the gate of its
+    /// claim ran, knowing that its marker landed (`known`) or not, and that
+    /// another node superseded meanwhile; and a node that applied both markers.
+    fn superseded_before_the_gate(g: u64, known: bool) -> (Harness, Harness) {
+        let mut h = orphan_delegate_of(g);
+        h.hold(2, Some(takeover_gate(false)));
+        let mut out = Vec::new();
+        h.core.issue_marker(h.clk(), 0, &h.meta, &mut out);
+        let records = h.core.gate_marker_records(&takeover_gate(false), &h.meta);
+        if known {
+            h.core.marker_landed(h.clk(), 1, &h.meta, &mut out).unwrap();
+        }
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut out);
+        let own = crate::segment::encode(3, 2, 0, &[], &[], &records).unwrap();
+        let next = [LogRecord::TailFollowsThrough {
+            prev_epoch: 2,
+            through: 0,
+        }];
+        let next = crate::segment::encode(1, 3, 0, &[], &[], &next).unwrap();
+        let mut other = Harness::new(4);
+        for (seq, segment) in [(1, own), (2, next)] {
+            for n in [&mut h, &mut other] {
+                n.core
+                    .apply_incoming(n.clk(), seq, &segment, &n.meta, &mut out)
+                    .unwrap();
+            }
+        }
+        (h, other)
+    }
+
+    /// What a claimant's marker says of the epochs before is in the log, also if
+    /// its own gate never acts on it: the claimant knows it like every node.
+    /// Fails without `Meta::ack_own_marker`.
+    #[test]
+    fn a_claimant_superseded_before_its_gate_knows_what_its_marker_says() {
+        let g = (1u64 << constellation_meta::delegation::GEN_EPOCH_SHIFT) | 1;
+        for known in [false, true] {
+            let (h, other) = superseded_before_the_gate(g, known);
+            for key in [
+                "member_through:1",
+                "member_through:2",
+                "member_settled_below",
+            ] {
+                let there = other.meta.kv_get(key).unwrap();
+                assert!(there.is_some(), "premise: the log says {key}");
+                assert_eq!(h.meta.kv_get(key).unwrap(), there, "{key}, known {known}");
+            }
+        }
+    }
+
+    /// ... and what it proves of a grant the log never carries is acted on: the
+    /// generation ends, its row does not ship ungranted.
+    #[test]
+    fn a_claimant_superseded_before_its_gate_still_runs_the_orphan_rule() {
+        let g = (1u64 << constellation_meta::delegation::GEN_EPOCH_SHIFT) | 1;
+        for known in [false, true] {
+            let (h, _) = superseded_before_the_gate(g, known);
+            assert_eq!(h.meta.void_cut(g).unwrap(), Some(0), "known {known}");
+            assert!(
+                !h.meta.journal_own_gens().unwrap().contains(&g),
+                "known {known}: its row would ship ungranted"
+            );
+        }
+    }
+
+    /// A claimant let its lease go before its gate ran, and claimed it again: that
+    /// gate is no takeover's and strands nothing, but it applies the marker of
+    /// the claim before, which would hold up every publish of this tenure.
+    #[test]
+    fn a_claim_after_a_release_applies_the_marker_of_the_one_before() {
+        let g = (1u64 << constellation_meta::delegation::GEN_EPOCH_SHIFT) | 1;
+        let mut h = orphan_delegate_of(g);
+        h.hold(2, Some(takeover_gate(false)));
+        let mut out = Vec::new();
+        h.core.issue_marker(h.clk(), 0, &h.meta, &mut out);
+        h.core.marker_landed(h.clk(), 1, &h.meta, &mut out).unwrap();
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut out);
+        let released = PendingGate {
+            epoch: 3,
+            takeover: false,
+            marker_shipped: true,
+            ..takeover_gate(false)
+        };
+        h.hold(3, Some(released));
+        let kept = |h: &Harness| h.meta.kv_get("own_marker:00000000000000000001").ok();
+        assert_ne!(kept(&h), Some(None), "premise: the marker waits");
+        h.core.complete_gate(h.clk(), &h.meta, &mut out);
+        assert_eq!(kept(&h), Some(None), "applied");
+        assert_eq!(h.meta.void_cut(g).unwrap(), Some(0), "and acted on");
+    }
+
+    /// An own marker that turns up in the log when no gate is to come any more (a
+    /// PUT of an earlier claim that landed late) does not hold up the publishes
+    /// until the next claim: it is applied before the next one.
+    #[test]
+    fn a_late_own_marker_does_not_hold_up_the_publishes() {
+        let mut h = Harness::new(3);
+        h.hold(3, None);
+        let records = [LogRecord::TailFollowsThrough {
+            prev_epoch: 1,
+            through: 0,
+        }];
+        let late = crate::segment::encode(3, 2, 0, &[], &[], &records).unwrap();
+        let mut out = Vec::new();
+        h.core
+            .apply_incoming(h.clk(), 1, &late, &h.meta, &mut out)
+            .unwrap();
+        let facts = |h: &Harness| {
+            h.meta
+                .read_for_publish(|snap, changed| h.meta.log_facts_at(snap, changed, true))
+                .unwrap()
+        };
+        assert!(facts(&h).is_none(), "premise: a publish would wait");
+        h.core.cfg.publisher = true;
+        h.core.publish_forced = true;
+        h.core.round_publish(h.clk(), &h.meta, &mut out);
+        let published = |a: &Action| matches!(a, Action::Publish { .. });
+        assert!(out.iter().any(published), "{out:?}");
+        assert!(facts(&h).is_some());
+        assert_eq!(
+            h.meta.kv_get("member_through:1").unwrap().as_deref(),
+            Some("0")
+        );
+    }
+
     /// Plan 46 M0.4 MUST-1 at the gate: this node is the delegate of `g`, a
     /// grant of epoch 1 that epoch 2's seal takeover (a tail below the grant)
     /// unlisted, whose client's rid epoch 2 settled `Refused { ABANDONED }`.
@@ -48150,7 +48277,7 @@ mod s3_no_loops {
     fn l3_no_resend_inside_a_gate_and_one_after_it_opens() {
         let (mut h, _dir, gen) = delegated_root();
         let (_, timer) = lost_recall(&mut h, gen);
-        h.core.lease.gate = Some(crate::core::lease::PendingGate {
+        h.core.lease.gate = Some(PendingGate {
             epoch: 1,
             takeover: true,
             marker_shipped: false,

@@ -1161,6 +1161,10 @@ struct StrandPart {
     /// The generations this strand ended at the gate (marked,
     /// [`Meta::deleg_ended_at_gate`]).
     ended: Vec<u64>,
+    /// [`OwnMarkers::last_first`].
+    first_marker: Option<bool>,
+    /// What this node's own earlier markers did to its member copies.
+    member: super::member::MemberOutcome,
 }
 
 /// One of this node's own journal transactions as the delegate of a
@@ -1251,6 +1255,23 @@ impl Stranded {
     }
 }
 
+impl std::ops::AddAssign for Stranded {
+    fn add_assign(&mut self, other: Self) {
+        self.shadows += other.shadows;
+        self.hints += other.hints;
+        self.locals += other.locals;
+        self.member_copied += other.member_copied;
+        self.superseded += other.superseded;
+        self.committed_rolled_back += other.committed_rolled_back;
+        self.gated_queued += other.gated_queued;
+        self.deleg_dropped += other.deleg_dropped;
+        self.deleg_member_copied += other.deleg_member_copied;
+        self.deleg_append_queued += other.deleg_append_queued;
+        self.archive_dropped += other.archive_dropped;
+        self.member_copied_epoch = self.member_copied_epoch.max(other.member_copied_epoch);
+    }
+}
+
 /// ADR-43 (orphan grants): what a takeover's epoch marker proves about the
 /// grants the log will never carry ([`Meta::orphaned_tx`]). `upto`: the
 /// operator abandoned the root group of that epoch (`GroupAbandoned { gen:
@@ -1321,6 +1342,96 @@ impl OrphanProof {
     pub fn covers(&self, e: u64) -> bool {
         e != 0 && (self.upto.is_some_and(|u| e <= u) || self.no_tail == Some(e))
     }
+}
+
+/// `local["own_marker:{seq}"]`: a marker of this node's own, at `seq` of the log,
+/// that this replica has not applied yet ([`Meta::apply_own_markers_tx`]).
+const OWN_MARKER: &str = "own_marker:";
+
+#[derive(Serialize, Deserialize)]
+struct OwnMarker {
+    seq: u64,
+    pos: JournalPos,
+    /// The first segment of its epoch.
+    first: bool,
+    records: Vec<LogRecord>,
+}
+
+/// This node's own marker `records` is segment `seq` of the log, which brings
+/// it to `pos`: keep it until this replica applies it. Before the position moves.
+pub(crate) fn keep_own_marker_tx(
+    tx: &mut SingleWriterWriteTx,
+    meta: &Meta,
+    seq: u64,
+    pos: JournalPos,
+    records: &[LogRecord],
+) -> Result<(), MetaError> {
+    let applied = crate::store::applied_pos_at(&*tx, &meta.local)?.map(|p| p.epoch);
+    let first = applied.is_none_or(|e| e < pos.epoch);
+    // (One of an older epoch is fenced at every replica.)
+    if first || applied == Some(pos.epoch) {
+        let marker = OwnMarker {
+            seq,
+            pos,
+            first,
+            records: records.to_vec(),
+        };
+        let key = format!("{OWN_MARKER}{seq:020}");
+        tx.insert(&meta.local, key, postcard::to_allocvec(&marker)?);
+    }
+    Ok(())
+}
+
+/// Whether a marker of this node's own waits to be applied here.
+pub(super) fn keeps_own_marker(r: &impl Readable, meta: &Meta) -> Result<bool, MetaError> {
+    let first = r.prefix(&meta.local, OWN_MARKER.as_bytes()).next();
+    Ok(first.map(|guard| guard.into_inner()).transpose()?.is_some())
+}
+
+/// A log segment as a replica applies it.
+struct Segment<'a> {
+    seq: u64,
+    epoch: u64,
+    through: u64,
+    rows: &'a [u64],
+    origins: &'a [(u64, u64)],
+    records: &'a [LogRecord],
+    pending: &'a TouchSet,
+    /// The journal position applied before it.
+    prev_applied: Option<JournalPos>,
+    first_of_epoch: bool,
+}
+
+/// What applying segments did, for the caller to tell once it has committed.
+#[derive(Default)]
+pub(crate) struct AppliedPart {
+    done: SegmentApplied,
+    /// The generations a marker ended, each with its cut.
+    orphan_cuts: Vec<(u64, u64)>,
+    /// This node's own rows the segments carried.
+    own_seqs: Vec<u64>,
+}
+
+impl std::ops::AddAssign for AppliedPart {
+    fn add_assign(&mut self, other: Self) {
+        self.done.skipped += other.done.skipped;
+        self.done.stranded += other.done.stranded;
+        self.done.retired += other.done.retired;
+        self.done.member += other.done.member;
+        self.done.inserted_before_local |= other.done.inserted_before_local;
+        self.orphan_cuts.extend(other.orphan_cuts);
+        self.own_seqs.extend(other.own_seqs);
+    }
+}
+
+/// What [`Meta::apply_own_markers_tx`] found and did.
+#[derive(Default)]
+pub(crate) struct OwnMarkers {
+    any: bool,
+    /// Whether the marker it left to the gate is the first segment of its
+    /// epoch (`None`: it left none).
+    last_first: Option<bool>,
+    part: AppliedPart,
 }
 
 /// What [`strand_local_tx`] did with a transaction.
@@ -6573,6 +6684,135 @@ impl Meta {
         records: &[LogRecord],
         pending: &TouchSet,
     ) -> Result<SegmentApplied, MetaError> {
+        let prev_applied = crate::store::applied_pos_at(&self.db.read_tx(), &self.local)?;
+        let first_of_epoch = prev_applied.is_none_or(|pos| pos.epoch < epoch);
+        let mut tx = self.db.write_tx();
+        let staged = UsageTracker::staging();
+        let mut part = if first_of_epoch {
+            self.apply_own_markers_tx(&mut tx, &staged, epoch)?.part
+        } else {
+            AppliedPart::default()
+        };
+        part += self.apply_segment_tx(
+            &mut tx,
+            &staged,
+            Segment {
+                seq,
+                epoch,
+                through,
+                rows,
+                origins,
+                records,
+                pending,
+                prev_applied,
+                first_of_epoch,
+            },
+        )?;
+        let AppliedPart {
+            done,
+            orphan_cuts,
+            own_seqs,
+        } = part;
+        let seg_pos = JournalPos {
+            epoch,
+            jseq: through,
+        };
+        let from = journal_from(&tx, self)?;
+        compact_tx(&mut tx, self, from)?;
+        kv_set_tx(&mut tx, &self.local, KV_APPLIED_SEQ, &seq.to_string());
+        crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
+        let (bytes, files) = staged.raw_delta();
+        adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
+        tx.commit()?;
+        self.after_drop_plan_commit();
+        for (gen, cut) in orphan_cuts {
+            tracing::info!(
+                gen = %crate::delegation::GenLabel::of(gen),
+                cut,
+                "a takeover marker ended a delegation generation whose grant never reached the log"
+            );
+            self.session.void_stream(gen, cut);
+            self.session.note_void_cut(gen, cut);
+        }
+        self.report_rolled_back();
+        staged.drain_into(self.usage_tracker());
+        if !own_seqs.is_empty() {
+            if let Some(&upto) = own_seqs.iter().max() {
+                let _ = self.prune_recent_shipped(upto);
+            }
+        }
+        if done.member != Default::default() || self.has_member_copies() {
+            let _ = self.refresh_member_copy_flag();
+        }
+        Ok(done)
+    }
+
+    /// Apply this node's own markers, which the log never delivers to it, as
+    /// every other replica applied them when it did, oldest first. All but the
+    /// last one of `epoch`: the gate that asks judges that one itself, around the
+    /// tail it re-ships (`reship_epochs_at_takeover`). Asked by the first
+    /// segment of an epoch, by the strand of a claim and by a rebuild.
+    pub(crate) fn apply_own_markers_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        staged: &UsageTracker,
+        epoch: u64,
+    ) -> Result<OwnMarkers, MetaError> {
+        let mut kept = Vec::new();
+        for guard in tx.prefix(&self.local, OWN_MARKER.as_bytes()) {
+            let (k, v) = guard.into_inner()?;
+            kept.push((k, postcard::from_bytes::<OwnMarker>(&v)?));
+        }
+        let mut out = OwnMarkers {
+            any: !kept.is_empty(),
+            ..OwnMarkers::default()
+        };
+        for (k, _) in &kept {
+            tx.remove(&self.local, k.clone());
+        }
+        if let Some((_, last)) = kept.pop_if(|(_, last)| last.pos.epoch == epoch) {
+            out.last_first = Some(last.first);
+        }
+        for (_, marker) in kept {
+            out.part += self.apply_segment_tx(
+                tx,
+                staged,
+                Segment {
+                    seq: marker.seq,
+                    epoch: marker.pos.epoch,
+                    through: marker.pos.jseq,
+                    rows: &[],
+                    origins: &[],
+                    records: &marker.records,
+                    pending: &TouchSet::default(),
+                    // (The end of the epoch before was noted with the position.)
+                    prev_applied: None,
+                    first_of_epoch: marker.first,
+                },
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// What a segment does to this replica but for moving its position, in the
+    /// caller's transaction.
+    fn apply_segment_tx(
+        &self,
+        tx: &mut SingleWriterWriteTx,
+        staged: &UsageTracker,
+        segment: Segment<'_>,
+    ) -> Result<AppliedPart, MetaError> {
+        let Segment {
+            seq,
+            epoch,
+            through,
+            rows,
+            origins,
+            records,
+            pending,
+            prev_applied,
+            first_of_epoch,
+        } = segment;
         // Plan 30 §M11: the generations this segment recalls, from all of
         // its records — a `DelegateNodeEnded` the pre-S3 stream installed here first
         // is among the rows skipped below, and still ends its generation
@@ -6656,22 +6896,18 @@ impl Meta {
                 _ => None,
             })
             .collect();
-        let prev_applied = crate::store::applied_pos_at(&self.db.read_tx(), &self.local)?;
-        let first_of_epoch = prev_applied.is_none_or(|pos| pos.epoch < epoch);
-        let mut tx = self.db.write_tx();
         // Seed 2560: this node's appends, as a root of an earlier tenure, of
         // delegates' rows whose outcomes this segment carries under another
         // identity (`superseded_root_appends_tx`): stranded below, quietly.
         let superseded_appends =
-            superseded_root_appends_tx(&tx, self, epoch, origins, &completes, &refused)?;
+            superseded_root_appends_tx(&*tx, self, epoch, origins, &completes, &refused)?;
         // ADR-59 part B (drop contiguity): this node's own outstanding stream
         // rows (a delegate's, never appended here) at a position a `DropHeld`
         // of the segment fills: the root's drop rolled their appended copy back
         // and the log carries the record there, not the row. Stranded below,
         // quietly (the root's queue owns the replay or the refusal), as a
         // streamed copy the record retires is.
-        let filled_own = filled_own_rows_tx(&tx, self, records)?;
-        let staged = UsageTracker::staging();
+        let filled_own = filled_own_rows_tx(&*tx, self, records)?;
         // ADR-43 (orphan grants): what the table lists before an operator's
         // abandon, or a takeover that carries no tail, strands the
         // speculation no successor re-ships (read only then; see
@@ -6693,7 +6929,7 @@ impl Meta {
         let listed_before: std::collections::BTreeSet<u64> = if proof.is_empty() {
             Default::default()
         } else {
-            self.named_generations_tx(&tx)?
+            self.named_generations_tx(&*tx)?
         };
         // Plan 46 M1.4 step 4 (SHOULD-3): a re-ship of this epoch's own
         // tail (a self-sealed holder re-claiming it) that the log announced
@@ -6701,7 +6937,7 @@ impl Meta {
         // passes may ride a later segment of the same re-ship, so the copy
         // stays until its identity is named or the re-ship is past it.
         let (reship_announced, reship_reached) =
-            super::member::reship_progress_tx(&tx, self, epoch, records)?;
+            super::member::reship_progress_tx(&*tx, self, epoch, records)?;
         let reship_pending = |ident: (u64, u64)| {
             ident.0 == epoch
                 && reship_announced.is_some_and(|t| ident.1 <= t)
@@ -6763,21 +6999,21 @@ impl Meta {
         // none of them outstanding, the other entries decide, and a
         // delegate's own stream rows are read only if the segment needs
         // them (`DelegRows`, below).
-        let holder_locals = counter_get(&tx, &self.local, KV_LOCAL_SPEC_COUNT)?
-            > counter_get(&tx, &self.local, KV_DELEG_SPEC_COUNT)?;
+        let holder_locals = counter_get(&*tx, &self.local, KV_LOCAL_SPEC_COUNT)?
+            > counter_get(&*tx, &self.local, KV_DELEG_SPEC_COUNT)?;
         let stranded = if holder_locals
             || !superseded_appends.is_empty()
             || !filled_own.is_empty()
-            || live_non_local(&tx, self)?
+            || live_non_local(&*tx, self)?
                 .iter()
                 .any(|(_, entry)| strands(entry))
         {
             // (What the holder rolled back is not queued for replay here:
             // its queue owns the replay or the refusal.)
             strand_tx(
-                &mut tx,
+                tx,
                 self,
-                &staged,
+                staged,
                 strands,
                 true,
                 false,
@@ -6793,20 +7029,20 @@ impl Meta {
             Stranded::default()
         };
         if !refused.is_empty() && stranded.shadows > 0 {
-            drop_queued_of_rids_tx(&mut tx, self, &refused)?;
+            drop_queued_of_rids_tx(tx, self, &refused)?;
         }
         // Plan 30 §M11: this node's own delegate transactions the segment
         // carries — their segment rows are skipped below, and the
         // transactions retire after the apply.
-        let own_txs = self.journal_seqs_of_origins(&tx, origins)?;
+        let own_txs = self.journal_seqs_of_origins(&*tx, origins)?;
         for (gen, idx) in origins {
-            local::bump_log_idx_tx(&mut tx, self, *gen, *idx)?;
+            local::bump_log_idx_tx(tx, self, *gen, *idx)?;
         }
         // ADR-59 part B (drop contiguity): a `DropHeld` is the log's no-op
         // row at each stream position it fills. (The dropper meeting its own
         // segment notes them in `own_drop_segment` too: idempotent.)
         for rec in records {
-            self.note_drop_fills_tx(&mut tx, rec.stream_fills())?;
+            self.note_drop_fills_tx(tx, rec.stream_fills())?;
         }
         if origins.iter().any(|o| o.0 != 0) {
             tracing::trace!(
@@ -6828,7 +7064,7 @@ impl Meta {
             for (r, o) in rows.iter().zip(origins.iter()).filter(|(_, o)| o.0 != 0) {
                 for (first, last, spec_seq) in &own_txs {
                     read_faults::check("own row of a segment")?;
-                    if local::get_journal_tx_head(&tx, self, *first)?
+                    if local::get_journal_tx_head(&*tx, self, *first)?
                         .is_some_and(|h| (h.gen, h.idx) == *o && h.last == *last)
                     {
                         own_rows.insert(*r, *spec_seq);
@@ -6844,11 +7080,11 @@ impl Meta {
         // (`live_full`). Nothing else here looks at a `Local` entry.
         let mut live_full = holder_locals;
         let mut live: HashMap<u64, LiveEntry> = if live_full {
-            read_live(&tx, self)?.into_iter().collect()
+            read_live(&*tx, self)?.into_iter().collect()
         } else {
-            live_non_local(&tx, self)?.into_iter().collect()
+            live_non_local(&*tx, self)?.into_iter().collect()
         };
-        let any_local = counter_get(&tx, &self.local, KV_LOCAL_SPEC_COUNT)? > 0;
+        let any_local = counter_get(&*tx, &self.local, KV_LOCAL_SPEC_COUNT)? > 0;
         // The hints this segment ends: the log now holds everything their
         // refusal was read at, or it changes their entry after that (the
         // later change ships only with or after the entry's own row: a
@@ -6876,7 +7112,7 @@ impl Meta {
                     }
                 }
             }
-            if hint_reached(&tx, self, at, seq, Some(seg_pos))? {
+            if hint_reached(&*tx, self, at, seq, Some(seg_pos))? {
                 hints_ending.insert(*spec_seq);
             }
         }
@@ -6988,8 +7224,8 @@ impl Meta {
             // Without a holder's own row, the delegation origins' rows are
             // all there is to look at: read only if one may touch the
             // segment's keys.
-            if !live_full && any_local && deleg_rows_may_overlap(&tx, self, &touch)? {
-                live.extend(read_live(&tx, self)?);
+            if !live_full && any_local && deleg_rows_may_overlap(&*tx, self, &touch)? {
+                live.extend(read_live(&*tx, self)?);
                 live_full = true;
             }
             let holder_first = live
@@ -7012,7 +7248,7 @@ impl Meta {
                     continue;
                 };
                 let row: SpecRow = crate::record::from_bytes_exact(&v)?;
-                if row_touches(&tx, self, &row)?.overlaps(&touch) {
+                if row_touches(&*tx, self, &row)?.overlaps(&touch) {
                     first = Some(spec_seq);
                     break;
                 }
@@ -7034,7 +7270,7 @@ impl Meta {
         // lost the object. A shadow the segment completes and a streamed
         // row it confirms are its own records; the rest are later ops.
         let first_overlap = {
-            let incoming = incoming_touches(&tx, self, records)?;
+            let incoming = incoming_touches(&*tx, self, records)?;
             let mut first: Option<u64> = None;
             for (spec_seq, entry) in &live {
                 let candidate = match entry {
@@ -7057,7 +7293,7 @@ impl Meta {
                     _ => match tx.get(&self.spec, seq_key(*spec_seq))? {
                         Some(v) => {
                             let row: SpecRow = crate::record::from_bytes_exact(&v)?;
-                            row_touches(&tx, self, &row)?.overlaps(&incoming)
+                            row_touches(&*tx, self, &row)?.overlaps(&incoming)
                         }
                         None => false,
                     },
@@ -7125,7 +7361,7 @@ impl Meta {
             // segment's later records moved (epoch seed 64010).
             let own_spec: HashSet<u64> = own_txs.iter().filter_map(|(_, _, s)| *s).collect();
             if !live_full {
-                live.extend(read_live(&tx, self)?);
+                live.extend(read_live(&*tx, self)?);
             }
             let live_after: HashMap<u64, LiveEntry> = live
                 .iter()
@@ -7145,9 +7381,9 @@ impl Meta {
                 .map(|(s, e)| (*s, *e))
                 .collect();
             rewind_tx(
-                &mut tx,
+                tx,
                 self,
-                &staged,
+                staged,
                 &live_after,
                 &HashSet::new(),
                 cutoff,
@@ -7168,12 +7404,12 @@ impl Meta {
                     durable: true,
                     logged: true,
                 };
-                apply_batch_tx(&mut tx, self, cx, records, pending, &row_staged, true)?
+                apply_batch_tx(tx, self, cx, records, pending, &row_staged, true)?
             };
             let usage = row_staged.raw_delta();
             staged.adjust(usage.0, usage.1);
             record_tx(
-                &mut tx,
+                tx,
                 self,
                 SpecKind::Foreign { segment_seq: seq },
                 applied,
@@ -7187,9 +7423,9 @@ impl Meta {
                 durable: true,
                 logged: true,
             };
-            apply_batch_tx(&mut tx, self, cx, records, pending, &staged, false)?.0
+            apply_batch_tx(tx, self, cx, records, pending, staged, false)?.0
         };
-        let mut retired = retire_tx(&mut tx, self, &completes, seq, Some(seg_pos), &superseded)?;
+        let mut retired = retire_tx(tx, self, &completes, seq, Some(seg_pos), &superseded)?;
         // Plan 43 C1-4: the committed streamed transactions this segment
         // re-ships (`TailOf`) are in the log now; their entries retire.
         for (spec_seq, entry) in &live {
@@ -7200,7 +7436,7 @@ impl Meta {
                 && tx.get(&self.spec_live, seq_key(*spec_seq))?.is_some()
             {
                 tx.remove(&self.spec_live, seq_key(*spec_seq));
-                counter_add_tx(&mut tx, &self.local, KV_SPEC_LIVE_COUNT, -1)?;
+                counter_add_tx(tx, &self.local, KV_SPEC_LIVE_COUNT, -1)?;
                 retired += 1;
             }
         }
@@ -7208,11 +7444,11 @@ impl Meta {
             if let Some(v) = tx.get(&self.spec, seq_key(*spec_seq))? {
                 let mut row: SpecRow = crate::record::from_bytes_exact(&v)?;
                 row.kind = SpecKind::Foreign { segment_seq: seq };
-                put_row(&mut tx, &self.spec, *spec_seq, &row)?;
+                put_row(tx, &self.spec, *spec_seq, &row)?;
             }
             if tx.get(&self.spec_live, seq_key(*spec_seq))?.is_some() {
                 tx.remove(&self.spec_live, seq_key(*spec_seq));
-                counter_add_tx(&mut tx, &self.local, KV_SPEC_LIVE_COUNT, -1)?;
+                counter_add_tx(tx, &self.local, KV_SPEC_LIVE_COUNT, -1)?;
                 retired += 1;
             }
         }
@@ -7226,7 +7462,7 @@ impl Meta {
             .collect();
         own_seqs.sort_unstable();
         if !own_seqs.is_empty() {
-            self.ack_rows_tx(&mut tx, &own_seqs, seq)?;
+            self.ack_rows_tx(tx, &own_seqs, seq)?;
             self.ship_holds_stale
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             retired += own_txs.len();
@@ -7241,9 +7477,9 @@ impl Meta {
         // Only raised, as the durable apply of the record does. (From every
         // record of the segment: `records` here is what was not skipped.)
         for (gen, through) in &ends {
-            local::bump_void_cut_tx(&mut tx, &self.local, *gen, *through)?;
-            self.release_ended_gen_tx(&mut tx, *gen)?;
-            local::clear_released_whole_tx(&mut tx, &self.local, *gen)?;
+            local::bump_void_cut_tx(tx, &self.local, *gen, *through)?;
+            self.release_ended_gen_tx(tx, *gen)?;
+            local::clear_released_whole_tx(tx, &self.local, *gen)?;
         }
         // ADR-43: a generation whose grant the segment proves will never be
         // in the log (an abandon, or a takeover that carries no tail) is
@@ -7255,13 +7491,13 @@ impl Meta {
         let orphaned = if proof.is_empty() {
             Vec::new()
         } else {
-            self.orphaned_tx(&tx, &proof, &listed_before, &recalled)?
+            self.orphaned_tx(&*tx, &proof, &listed_before, &recalled)?
         };
         let mut orphan_cuts: Vec<(u64, u64)> = Vec::new();
         for gen in &orphaned {
-            let cut = local::bump_void_cut_at_log_idx_tx(&mut tx, &self.local, *gen)?;
-            self.release_ended_gen_tx(&mut tx, *gen)?;
-            local::clear_released_whole_tx(&mut tx, &self.local, *gen)?;
+            let cut = local::bump_void_cut_at_log_idx_tx(tx, &self.local, *gen)?;
+            self.release_ended_gen_tx(tx, *gen)?;
+            local::clear_released_whole_tx(tx, &self.local, *gen)?;
             orphan_cuts.push((*gen, cut));
         }
         let recalled: HashSet<u64> = recalled.iter().chain(orphaned.iter()).copied().collect();
@@ -7271,9 +7507,9 @@ impl Meta {
         let mut stranded = stranded;
         if !recalled.is_empty() {
             let more = strand_tx(
-                &mut tx,
+                tx,
                 self,
-                &staged,
+                staged,
                 |entry| entry.stranded_by_recall(&recalled),
                 false,
                 true,
@@ -7292,7 +7528,7 @@ impl Meta {
             // installed first is among the rows skipped above, and the
             // streamed install must not clear the mark itself.
             for gen in &recalled {
-                local::clear_deleg_streamed_tx(&mut tx, &self.local, *gen);
+                local::clear_deleg_streamed_tx(tx, &self.local, *gen);
             }
             // Phase 2b: stranding a delegate's own transaction drops its
             // rid's `completed` row (it never reached the log *as that
@@ -7315,7 +7551,7 @@ impl Meta {
                     Some(code) => Meta::encode_refused_row(0, now_ms, code, &self.local),
                     None => Meta::encode_completed_row(0, now_ms, &self.local),
                 };
-                self.completed.put(&mut tx, rid, row);
+                self.completed.put(tx, rid, row);
             }
         }
         // L1 (plan 46 M1.2 step 11): a holder's release is the last row of
@@ -7324,14 +7560,14 @@ impl Meta {
         // well as in `replay::apply_one` (a streamed install of the release
         // is among the rows skipped).
         for gen in &released {
-            local::clear_deleg_streamed_tx(&mut tx, &self.local, *gen);
+            local::clear_deleg_streamed_tx(tx, &self.local, *gen);
         }
         // Plan 43 C1-4: what the log delivered tells the member copies
         // (coverage, `TailFollowsThrough`, an abandon, a newer marker).
-        super::member::note_log_tail_tx(&mut tx, self, epoch, all_records, prev_applied)?;
-        self.retire_and_hole_tx(&mut tx, &rolled)?;
+        super::member::note_log_tail_tx(tx, self, epoch, all_records, prev_applied)?;
+        self.retire_and_hole_tx(tx, &rolled)?;
         let member = super::member::member_rules_tx(
-            &mut tx,
+            tx,
             self,
             &super::member::Facts {
                 epoch,
@@ -7342,39 +7578,16 @@ impl Meta {
                 own: false,
             },
         )?;
-        let from = journal_from(&tx, self)?;
-        compact_tx(&mut tx, self, from)?;
-        kv_set_tx(&mut tx, &self.local, KV_APPLIED_SEQ, &seq.to_string());
-        crate::store::note_applied_pos_tx(&mut tx, &self.local, seg_pos)?;
-        let (bytes, files) = staged.raw_delta();
-        adjust_usage_tx(&mut tx, &self.local, bytes, files)?;
-        tx.commit()?;
-        self.after_drop_plan_commit();
-        for (gen, cut) in orphan_cuts {
-            tracing::info!(
-                gen = %crate::delegation::GenLabel::of(gen),
-                cut,
-                "a takeover marker ended a delegation generation whose grant never reached the log"
-            );
-            self.session.void_stream(gen, cut);
-            self.session.note_void_cut(gen, cut);
-        }
-        self.report_rolled_back();
-        staged.drain_into(self.usage_tracker());
-        if !own_seqs.is_empty() {
-            if let Some(&upto) = own_seqs.iter().max() {
-                let _ = self.prune_recent_shipped(upto);
-            }
-        }
-        if member != Default::default() || self.has_member_copies() {
-            let _ = self.refresh_member_copy_flag();
-        }
-        Ok(SegmentApplied {
-            skipped,
-            stranded,
-            retired,
-            inserted_before_local,
-            member,
+        Ok(AppliedPart {
+            done: SegmentApplied {
+                skipped,
+                stranded,
+                retired,
+                inserted_before_local,
+                member,
+            },
+            orphan_cuts,
+            own_seqs,
         })
     }
 
@@ -7914,6 +8127,11 @@ impl Meta {
         strand: Option<StrandArgs<'_>>,
         tails: &[TailArgs],
     ) -> Result<ReshipReport, MetaError> {
+        // (Asked before every publish: no writer is waited for when no marker is
+        // kept.)
+        if strand.is_none() && tails.is_empty() && !keeps_own_marker(&self.db.read_tx(), self)? {
+            return Ok(ReshipReport::default());
+        }
         let mut tail_txs: Vec<(TailArgs, Vec<crate::BackupTx>)> = Vec::new();
         for t in tails {
             tail_txs.push((*t, self.backup_tail(t.epoch)?));
@@ -7999,8 +8217,15 @@ impl Meta {
         };
         if let Some(args) = strand {
             part = self.strand_part_tx(&mut tx, &staged, args, &tail_idents, &follows)?;
-            report.stranded = part.stranded;
+        } else {
+            // (A claim after a release: an earlier one's gate may not have run.)
+            let own_markers = self.apply_own_markers_tx(&mut tx, &staged, u64::MAX)?;
+            part.work = own_markers.any;
+            part.stranded = own_markers.part.done.stranded;
+            part.member = own_markers.part.done.member;
+            part.orphan_cuts = own_markers.part.orphan_cuts;
         }
+        report.stranded = part.stranded;
         let queued_now: HashSet<Rid> = if own_ungated_past.is_empty() {
             HashSet::new()
         } else {
@@ -8319,12 +8544,13 @@ impl Meta {
         // here, after the strand and the tail, in the same transaction. A
         // copy this strand just made of a row past `through` goes with its
         // hold; none outlives the gate with nothing to release it.
-        let mut member = super::member::MemberOutcome::default();
+        let mut member = part.member;
         let mut facts_noted = false;
-        if let Some(args) = strand.filter(|a| !a.marker.is_empty()) {
+        let judged = |a: &StrandArgs<'_>| !a.marker.is_empty() || part.first_marker == Some(true);
+        if let Some(args) = strand.filter(judged) {
             facts_noted =
                 super::member::note_log_tail_tx(&mut tx, self, args.epoch, args.marker, None)?;
-            member = super::member::member_rules_tx(
+            member += super::member::member_rules_tx(
                 &mut tx,
                 self,
                 &super::member::Facts {
@@ -8332,7 +8558,7 @@ impl Meta {
                     through: 0,
                     rows: &[],
                     records: args.marker,
-                    first_of_epoch: true,
+                    first_of_epoch: part.first_marker != Some(false),
                     own: false,
                 },
             )?;
@@ -8676,16 +8902,24 @@ impl Meta {
             proof,
             ..
         } = args;
-        let listed_before = if proof.is_empty() {
-            Default::default()
-        } else {
-            self.named_generations_tx(&*tx)?
-        };
+        let own_markers = self.apply_own_markers_tx(tx, staged, epoch)?;
+        let applied = own_markers.part;
+        let mut proof = *proof;
+        if own_markers.last_first == Some(false) {
+            // (As at every other replica: `apply_segment_tx`.)
+            proof.no_tail = None;
+        }
+        let proof = &proof;
         // (Plan 46 M0.4 MUST-1, below: the table before the strand.)
         let table_before: std::collections::BTreeSet<u64> =
             crate::delegation::read_table_tx(&*tx, self)?
                 .gens()
                 .collect();
+        let listed_before = if proof.is_empty() {
+            Default::default()
+        } else {
+            self.named_generations_tx(&*tx)?
+        };
         let own = |entry: &LiveEntry| match entry {
             LiveEntry::Local { gen, .. } if *gen != 0 && own_gens.contains(gen) => Some(*gen),
             _ => None,
@@ -8763,6 +8997,7 @@ impl Meta {
             out
         };
         let mut stranded = stranded;
+        stranded += applied.done.stranded;
         if !unlisted_own.is_empty() {
             let more = strand_tx(
                 tx,
@@ -8792,7 +9027,12 @@ impl Meta {
         let own_gens: Vec<u64> = own_gens.iter().chain(&unlisted_own).copied().collect();
         let own_gens = own_gens.as_slice();
         let orphaned = self.orphaned_tx(&*tx, proof, &listed_before, &HashSet::new())?;
-        let mut orphan_cuts: Vec<(u64, u64)> = Vec::new();
+        let mut orphan_cuts = applied.orphan_cuts;
+        let past_orphans: Vec<u64> = orphan_cuts.iter().map(|(gen, _)| *gen).collect();
+        for gen in &past_orphans {
+            // (As below, for the ones this claim's marker ends.)
+            local::mark_deleg_ended_at_gate_tx(tx, &self.local, *gen);
+        }
         for gen in &unlisted_own {
             if orphaned.contains(gen) {
                 continue;
@@ -8836,8 +9076,10 @@ impl Meta {
             return Ok(StrandPart {
                 stranded,
                 orphan_cuts,
-                work: false,
+                work: own_markers.any,
+                first_marker: own_markers.last_first,
                 ended: Vec::new(),
+                member: applied.done.member,
             });
         }
         // Every generation this node holds as the delegate ends here,
@@ -8859,14 +9101,16 @@ impl Meta {
         for gen in own_gens {
             local::mark_deleg_ended_at_gate_tx(tx, &self.local, *gen);
         }
-        ended.extend(orphaned.iter().copied());
+        ended.extend(orphaned.iter().chain(&past_orphans).copied());
         ended.sort_unstable();
         ended.dedup();
         Ok(StrandPart {
             stranded,
             orphan_cuts,
             work: true,
+            first_marker: own_markers.last_first,
             ended,
+            member: applied.done.member,
         })
     }
 
@@ -9577,6 +9821,10 @@ impl Meta {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "own_marker_tests.rs"]
+mod own_marker_tests;
 
 #[cfg(test)]
 mod replay_destination_tests {
