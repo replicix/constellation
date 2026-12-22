@@ -341,6 +341,35 @@ fn a_backup_whose_leave_failed_is_a_backup_again() {
     assert!(tail_rids(&p.backup).contains(&three));
 }
 
+/// A root and its one backup leave at once: each waits for the log, neither
+/// for the other to stay.
+#[test]
+fn a_root_and_its_backup_can_leave_together() {
+    let mut p = Pair::new();
+    p.write(1, "a");
+    let out = release_grants(&mut p.root, 9);
+    p.talk(out);
+    assert_eq!(p.leave(), None, "left with node 1's row");
+    p.run(1_000);
+    // (The root's own row is its engine's to flush before it retires.)
+    assert_eq!(p.root.core.lease.backups(), [2]);
+    assert_eq!(p.leave_after(500), None, "left before the log had the row");
+
+    let mut left = None;
+    for _ in 0..10 {
+        p.ship();
+        p.run(500);
+        let out = leave_tick(&mut p.root, 0);
+        p.talk(out);
+        if p.root.core.lease.backups().is_empty() {
+            left = left.or_else(|| p.dismiss());
+        }
+        left = left.or_else(|| p.leave_after(0));
+    }
+    assert_eq!(p.retired, Some(Ok(())), "the root");
+    assert_eq!(left, Some(Ok(())), "the backup");
+}
+
 /// The root is gone and so is its group: no node can take over, and the leave
 /// of the root names the command that ends the wait, not only the wait.
 #[test]
