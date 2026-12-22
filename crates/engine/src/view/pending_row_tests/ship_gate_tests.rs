@@ -552,6 +552,9 @@ fn an_unreadable_pending_row_keeps_the_segment_back() {
             assert!(driver.acquire().await.unwrap());
             driver
         });
+        // The plan itself fails: it does not count on the gate behind it.
+        fail_reads_on_this_thread_for_tests(read, 0, 1);
+        assert!(e.meta.take_journal_grouped(10_000).is_err(), "{read}");
         fail_reads_on_this_thread_for_tests(read, 0, 1);
         assert!(e.rt.block_on(driver.sync()).is_err(), "{read}");
         assert_eq!(armed_read_faults_for_tests(read), 0, "{read}: met");
