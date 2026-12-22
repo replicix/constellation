@@ -289,7 +289,13 @@ mod tests {
         let begun = ack.begin();
         change(&ack);
         ack.meta.set_holder_epoch(2);
+        // The new tenure's log has everything journaled here, by its own
+        // count: that must not vouch for the row.
+        let tip = ack.meta.journal_tip().unwrap();
+        let session = ack.meta.session();
+        session.set_durable(true, tip, false, RowCommit::ROOT_GROUP, false);
         assert_eq!(ack.wait(ack.since(&begun), "x"), UNKNOWN);
+        assert_eq!(ack.wait(ack.since(&ack.begin()), "x"), Ok(()));
     }
 
     /// The core has stopped: nobody ships the row, and nobody says so.

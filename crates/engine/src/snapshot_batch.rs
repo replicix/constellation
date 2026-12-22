@@ -2291,6 +2291,15 @@ pub(crate) mod tests {
             "the first attempt's results: {results:?}"
         );
         assert_eq!(tip(), all);
+
+        // A batch whose rows are of an epoch that ends unconfirmed: a
+        // takeover may have dropped them, so it is run again by its retry.
+        let third = b.batcher.next_rid();
+        no_answer(third, hold("user:three")).await;
+        let unconfirmed = tip();
+        b.meta.set_holder_epoch(b.meta.holder_epoch() + 1);
+        no_answer(third, hold("user:three")).await;
+        assert!(tip() > unconfirmed, "the retry in a new epoch ran");
     }
 
     /// No holder anywhere: the requester takes the free lease and runs the
