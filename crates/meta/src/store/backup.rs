@@ -287,6 +287,7 @@ impl Meta {
     /// The highest journal seq allocated so far (0: none), for the
     /// holder's "is there anything to stream" check: one counter read.
     pub fn journal_tip(&self) -> Result<u64, MetaError> {
+        super::read_faults::check("journal_tip")?;
         let r = self.db.read_tx();
         journal::peek_next_seq(&r, &self.local).map(|n| n.saturating_sub(1))
     }
@@ -1042,6 +1043,7 @@ impl Meta {
     /// Plan 46 M1.2 step 7 (c3-spec D6): the previous roots the next root of
     /// `gen` still has to seal (node-local, sorted). Empty: none.
     pub fn deleg_prev_roots(&self, gen: u64) -> Result<Vec<u64>, MetaError> {
+        super::read_faults::check("deleg_prev_roots")?;
         let r = self.db.read_tx();
         Ok(kv_get_tx(&r, &self.local, &deleg_prev_roots_key(gen))?
             .map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect())

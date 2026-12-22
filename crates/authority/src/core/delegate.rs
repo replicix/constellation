@@ -3689,7 +3689,7 @@ impl Core {
             // a lower base would let the requester install it on a
             // replica without them (chaos-soak-4 seed 42, `wf293`). The
             // floor covers everything applied so far.
-            self.shipped_floor = self.shipped_floor.max(replica.applied_seq().unwrap_or(0));
+            self.shipped_floor = self.shipped_floor.max(replica.applied_seq_known());
             self.dl.installed_gens.insert(d.gen);
             let restart_q = self
                 .dl
@@ -5589,9 +5589,15 @@ impl Core {
         out: &mut Vec<Action>,
     ) {
         let settle_like = settle || self.refuses_in_stream(from, gen, fence, settle);
+        // Unreadable, the op is neither run nor answered: on a guess an op
+        // already done would run twice, or without its echo bound.
+        let Ok(completed) = replica.completed_outcome(rid) else {
+            return self.delegate_outcome_unreadable(now, gen, from, req, rid, out);
+        };
         let bound = !settle_like
             && self.echo_governs(now, from, gen)
-            && !Self::decided_here(rid, replica)
+            && replica.recent_outcome(rid).is_none()
+            && completed.is_none()
             && Self::echo_exempt(op, &fence).is_none();
         if !bound {
             self.delegate_execute_inner(
@@ -5603,6 +5609,7 @@ impl Core {
                 op,
                 deps,
                 (tag, settle, fence),
+                completed,
                 replica,
                 out,
             );
@@ -5638,11 +5645,51 @@ impl Core {
             op,
             deps,
             (tag, settle, fence),
+            completed,
             replica,
             out,
         );
         if self.fresh_now().honour >= run_by.plus(self.dl_t().base.margin) {
             self.stats.echo_ran_late += 1;
+        }
+    }
+
+    /// A forward (or own op, `from` 0) whose rid's outcome cannot be read:
+    /// not run. A peer hears `Busy` and sends it again; this node's own op is
+    /// held and dispatched again.
+    fn delegate_outcome_unreadable(
+        &mut self,
+        now: Now,
+        gen: u64,
+        from: NodeId,
+        req: Option<OpId>,
+        rid: Rid,
+        out: &mut Vec<Action>,
+    ) {
+        tracing::warn!(
+            node = self.cfg.node_id,
+            ?rid,
+            "the rid's outcome could not be read: the delegate does not run the op"
+        );
+        self.stats.unreadable_held += 1;
+        if from == 0 {
+            self.own_answer_unrecorded(now, rid, out);
+        } else if let Some(req) = req {
+            out.push(Action::Send {
+                to: from,
+                msg: PeerMsg::MutateReply {
+                    req,
+                    outcome: MutateOutcome::Busy,
+                    base: None,
+                    position: Position::ZERO,
+                    gen,
+                    own_chunks: OwnChunks::None,
+                    own_rows: None,
+                    committed: false,
+                    non_stealable: false,
+                    stamp: None,
+                },
+            });
         }
     }
 
@@ -5657,6 +5704,7 @@ impl Core {
         op: &MutateOp,
         deps: Position,
         (tag, settle, fence): (&LockTag, bool, super::holder::Fence),
+        completed: Option<constellation_meta::CompletedOutcome>,
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
@@ -5670,7 +5718,7 @@ impl Core {
         if !settle_like
             && replica.deps_lost(&deps)
             && replica.recent_outcome(rid).is_none()
-            && replica.completed_outcome(rid).ok().flatten().is_none()
+            && completed.is_none()
         {
             if from == 0 {
                 if self.hold_for_lost_deps(now, rid, replica, out) {
@@ -5766,8 +5814,7 @@ impl Core {
         };
         let rule = self.deleg_rule(gen, class_asker);
         let mut class: constellation_meta::RowCommit = rule.into();
-        let dedup = replica.recent_outcome(rid).is_some()
-            || replica.completed_outcome(rid).ok().flatten().is_some();
+        let dedup = replica.recent_outcome(rid).is_some() || completed.is_some();
         if dedup {
             // Plan 43 C2 (D6): an answer from the rid's earlier execution
             // waits for that row's commit as if it had just executed it —
@@ -5787,7 +5834,7 @@ impl Core {
         let outcome = if let Some(records) = replica.recent_outcome(rid) {
             self.stats.forward_dedup_hits += 1;
             MutateOutcome::Accepted { epoch, records }
-        } else if let Some(o) = replica.completed_outcome(rid).ok().flatten() {
+        } else if let Some(o) = completed {
             self.stats.forward_dedup_hits += 1;
             match o {
                 constellation_meta::CompletedOutcome::Executed { .. } => MutateOutcome::Accepted {
@@ -5948,7 +5995,7 @@ impl Core {
             return;
         }
         let position = Position {
-            seq: replica.applied_seq().unwrap_or(0),
+            seq: replica.applied_seq_known(),
             pending: None,
             streams: {
                 let mut s = constellation_meta::Streams::NONE;
@@ -11789,10 +11836,19 @@ impl Core {
         // The stream was released or ended meanwhile (a whole release, a
         // claim, a stop that ended it rowless): the cut's subtrees are inside
         // that, and a row of this cut would sit past the stream's end.
-        if self.release_row_journaled(gen, replica) {
-            drop_cut(self);
-            self.stats.deleg_cut_left_to_claim += 1;
-            return;
+        match self.release_row_journaled_checked(gen, replica) {
+            Ok(false) => {}
+            Ok(true) => {
+                drop_cut(self);
+                self.stats.deleg_cut_left_to_claim += 1;
+                return;
+            }
+            // The cut stays due, as above.
+            Err(error) => {
+                tracing::warn!(%error, "the journal's generations could not be read: the cut stays due");
+                self.stats.unreadable_held += 1;
+                return;
+            }
         }
         // F1 (ADR-25): the index is the end of the stream when the release
         // turns rowless below, so a pinned tagged write is waited for first
@@ -12471,7 +12527,7 @@ impl Core {
         self.stats.deleg_read_index_served += 1;
         Some(crate::event::ReadIndexOutcome::Ok {
             position: Position {
-                seq: replica.applied_seq().unwrap_or(0),
+                seq: replica.applied_seq_known(),
                 pending: None,
                 streams: {
                     let mut s = constellation_meta::Streams::NONE;
@@ -14095,7 +14151,7 @@ impl Core {
     /// answer appended; the generation does not end before
     /// (`end_generation`). The set persists, with whatever an earlier
     /// tenure of this node still owed, until each has answered.
-    fn deleg_inherit_prev_roots(
+    pub(super) fn deleg_inherit_prev_roots(
         &mut self,
         now: Now,
         gen: u64,
@@ -14109,11 +14165,9 @@ impl Core {
         if g.node == me || !g.group.strict().is_empty() {
             return;
         }
-        let mut set: BTreeSet<NodeId> = replica
-            .deleg_prev_roots(gen)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        // (Persisted again below: from "none", what an earlier tenure still
+        // owed would be overwritten, and the generation end without its rows.)
+        let mut set: BTreeSet<NodeId> = replica.deleg_prev_roots_known(gen).into_iter().collect();
         if let Some(prev) = self.lease.prev_holder {
             set.insert(prev);
         }
@@ -16895,9 +16949,10 @@ impl Core {
 
     /// Whether this node's journal holds a `StreamReleased` of its own stream
     /// `gen` already.
+    /// For a caller that cannot try again: unreadable is not "none" (a second
+    /// release row would follow the first).
     fn release_row_journaled(&self, gen: u64, replica: &dyn Replica) -> bool {
-        self.release_row_journaled_checked(gen, replica)
-            .unwrap_or(false)
+        replica.journal_own_gens_known().contains(&gen) && Self::release_row_in_txs(gen, replica)
     }
 
     /// [`Self::release_row_journaled`] with the read error of the journal's
@@ -16907,16 +16962,17 @@ impl Core {
         gen: u64,
         replica: &dyn Replica,
     ) -> Result<bool, constellation_meta::MetaError> {
-        if !replica.journal_own_gens()?.contains(&gen) {
-            return Ok(false);
-        }
+        Ok(replica.journal_own_gens()?.contains(&gen) && Self::release_row_in_txs(gen, replica))
+    }
+
+    fn release_row_in_txs(gen: u64, replica: &dyn Replica) -> bool {
         let from = replica.journal_acked_seq().unwrap_or(0) + 1;
-        Ok(replica
+        replica
             .journal_txs_from(from, usize::MAX)
             .iter()
             .filter(|t| t.origin.0 == gen)
             .flat_map(|t| t.records.iter())
-            .any(|r| matches!(r, LogRecord::StreamReleased { gen: g, .. } if *g == gen)))
+            .any(|r| matches!(r, LogRecord::StreamReleased { gen: g, .. } if *g == gen))
     }
 
     /// Whether stream `gen` is one this node's own tenure granted itself (its
@@ -16928,14 +16984,15 @@ impl Core {
 
     /// ADR-55: remember the journal seq of the record `delegate_dir` just
     /// journaled for the root's own stream `gen`.
-    fn note_own_grant_row(&mut self, gen: u64, replica: &dyn Replica) {
+    pub(super) fn note_own_grant_row(&mut self, gen: u64, replica: &dyn Replica) {
         let record = match constellation_meta::take_last_journaled() {
             Some(row) => row.last,
             // (No row was reported: the record is at or below the journal's
             // tip, which the archive carries only with it. Not `u64::MAX`:
             // that is never covered, so neither the honour nor the liveness
             // bound could end the wait.)
-            None => replica.max_journal_seq().unwrap_or(0),
+            // (0 would read as covered by the archive at once.)
+            None => replica.max_journal_seq_known(),
         };
         let since = self
             .dl
@@ -17443,8 +17500,11 @@ impl Core {
         };
         self.dl.leave_note_seen.remove(&node);
         if self.root_usable(now) && mark.journaled.map(|(r, _)| r) != Some(mark.req) {
-            let found =
-                Self::leave_row(replica, node).is_some_and(|r| r.leaving && r.req == mark.req);
+            // (Unreadable: the row is journaled again, which changes nothing.)
+            let found = matches!(
+                Self::leave_row(replica, node),
+                Ok(Some(r)) if r.leaving && r.req == mark.req
+            );
             mark.journaled = if found {
                 // The log carries it already (a predecessor's row, or this
                 // tenure's earlier one): durable once the journal's tip is
@@ -17465,11 +17525,9 @@ impl Core {
     fn leave_row(
         replica: &dyn Replica,
         node: NodeId,
-    ) -> Option<constellation_meta::delegation::LeaveRow> {
-        replica
-            .deleg_leaves()
-            .ok()
-            .and_then(|rows| rows.get(&node).copied())
+    ) -> Result<Option<constellation_meta::delegation::LeaveRow>, constellation_meta::MetaError>
+    {
+        Ok(replica.deleg_leaves()?.get(&node).copied())
     }
 
     /// WP6.3: journal a `NodeLeaving` row (this node is a usable root). The
@@ -17586,12 +17644,15 @@ impl Core {
 
     /// Whether a leaving note of `req` from `node` is a delayed duplicate
     /// of one a take-back came after (this tenure's, or the log's row).
-    fn leave_note_stale(&self, node: NodeId, req: OpId, replica: &dyn Replica) -> bool {
+    pub(super) fn leave_note_stale(&self, node: NodeId, req: OpId, replica: &dyn Replica) -> bool {
         self.dl
             .leave_taken_back
             .get(&node)
             .is_some_and(|t| req.0 <= *t)
-            || Self::leave_row(replica, node).is_some_and(|r| !r.leaving && req.0 <= r.req)
+            // (Unreadable: stale, as the take-back may be there; the note is
+            // sent again.)
+            || Self::leave_row(replica, node)
+                .map_or(true, |row| row.is_some_and(|r| !r.leaving && req.0 <= r.req))
     }
 
     /// `node` is leaving: this tenure's mark (see [`DelegationState::leaving`])
@@ -17627,7 +17688,12 @@ impl Core {
         }
         let new = u64::from(incarnation) & 0x3f_ffff;
         let older = |req: u64| (req >> 40) < new;
-        let row = Self::leave_row(replica, from).filter(|r| r.leaving);
+        // (Unreadable: the row may be this incarnation's; asked again at the
+        // node's next message.)
+        let Ok(row) = Self::leave_row(replica, from) else {
+            return;
+        };
+        let row = row.filter(|r| r.leaving);
         if (mark.is_some() || row.is_some())
             && mark.is_none_or(|m| older(m.req))
             && row.is_none_or(|r| older(r.req))
@@ -17766,7 +17832,7 @@ impl Core {
                         .retain(|_, at| now.wait.since(*at) < resend);
                     self.dl.leave_row_looked.insert(from, now.wait);
                     self.stats.leave_row_scans += 1;
-                    if !Self::leave_row(replica, from).is_some_and(|r| r.leaving) {
+                    if !matches!(Self::leave_row(replica, from), Ok(Some(r)) if r.leaving) {
                         return;
                     }
                 }

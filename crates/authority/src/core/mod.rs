@@ -1426,6 +1426,9 @@ pub struct Stats {
     /// ADR-88 (DF2): a re-tag the store failed answered a non-final `Held`
     /// (the old `EIO`), at a peer's forward or this node's own op.
     pub held_unrecorded: u64,
+    /// An op held, not sent, or answered `Busy` (or a delegation's cut left
+    /// due) because a store read it rests on failed.
+    pub unreadable_held: u64,
     /// ADR-88 (DF2): a shadow install that failed after the sequencer
     /// accepted the op: the op waits for its row in the log.
     pub shadow_install_waits: u64,

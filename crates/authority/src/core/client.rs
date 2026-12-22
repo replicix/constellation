@@ -952,13 +952,27 @@ pub(crate) fn completed_as_outcome(
     rid: Rid,
     epoch: Epoch,
 ) -> Option<MutateOutcome> {
-    match replica.completed_outcome(rid).ok().flatten()? {
-        CompletedOutcome::Executed { .. } => Some(MutateOutcome::Accepted {
+    // (An unreadable row answers nobody: the op waits, or asks its sequencer,
+    // which reads it again.)
+    try_completed_as_outcome(replica, rid, epoch).unwrap_or_else(|error| {
+        tracing::warn!(?rid, %error, "the rid's outcome could not be read: no answer from it");
+        None
+    })
+}
+
+/// [`completed_as_outcome`] for a caller that would act on "no outcome".
+fn try_completed_as_outcome(
+    replica: &dyn Replica,
+    rid: Rid,
+    epoch: Epoch,
+) -> Result<Option<MutateOutcome>, constellation_meta::MetaError> {
+    Ok(replica.completed_outcome(rid)?.map(|done| match done {
+        CompletedOutcome::Executed { .. } => MutateOutcome::Accepted {
             epoch,
             records: Vec::new(),
-        }),
-        CompletedOutcome::Refused { code } => Some(refused_as_outcome(code)),
-    }
+        },
+        CompletedOutcome::Refused { code } => refused_as_outcome(code),
+    }))
 }
 
 /// Whether this node's unshipped journal holds `rid`'s outcome (its
@@ -1818,8 +1832,13 @@ impl Core {
         // replay would (`live_rows`): the executor waits for them.
         let queued_owed = if replay {
             Streams::NONE
+        } else if let Some(owed) = self.queued_rows_owed(rid, replica) {
+            owed
         } else {
-            self.queued_rows_owed(rid, replica)
+            // What the executor must wait for is unknown: looked at again.
+            self.stats.unreadable_held += 1;
+            self.arm_hold_tick(now, rid, out);
+            return true;
         };
         // A replay's recorded rows (`StrandedOp::deps`) of a generation
         // the log has ended are not waited for either: see below.
@@ -2047,8 +2066,11 @@ impl Core {
         if rid.is_none() && self.replay.in_flight.is_some() {
             return true;
         }
-        let Ok(queue) = replica.pending_replays() else {
-            return self.replay.in_flight.is_some();
+        // (Unreadable: unsettled, as any entry could be ahead.)
+        let Ok(queue) = replica.pending_replays().inspect_err(|error| {
+            tracing::warn!(%error, "the replay queue could not be read: taken as unsettled");
+        }) else {
+            return true;
         };
         let own = rid.and_then(|rid| queue.iter().find(|s| s.rid == rid).map(|s| s.queue_seq));
         // Plan 46 M0.2 review (MUST 1 b): an entry the drain holds behind a
@@ -2097,15 +2119,21 @@ impl Core {
     }
 
     /// The rows of live generations the queue entry of `rid` recorded (its
-    /// `StrandedOp::deps`, `live_rows`); none when the rid is not queued.
-    fn queued_rows_owed(&self, rid: Rid, replica: &dyn Replica) -> Streams {
-        let Ok(queue) = replica.pending_replays() else {
-            return Streams::NONE;
-        };
-        queue
-            .iter()
-            .find(|s| s.rid == rid)
-            .map_or(Streams::NONE, |s| live_rows(&s.deps, replica))
+    /// `StrandedOp::deps`, `live_rows`); none when the rid is not queued,
+    /// `None` when the queue cannot be read.
+    fn queued_rows_owed(&self, rid: Rid, replica: &dyn Replica) -> Option<Streams> {
+        let queue = replica
+            .pending_replays()
+            .inspect_err(|error| {
+                tracing::warn!(?rid, %error, "the replay queue could not be read: the op is held");
+            })
+            .ok()?;
+        Some(
+            queue
+                .iter()
+                .find(|s| s.rid == rid)
+                .map_or(Streams::NONE, |s| live_rows(&s.deps, replica)),
+        )
     }
 
     /// Ops of this node waiting in an S3 inbox with lost `deps`: the root
@@ -5557,9 +5585,18 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) -> Option<MutateOutcome> {
-        if let Some(outcome) =
-            completed_as_outcome(replica, rid, epoch).filter(|o| *o == MutateOutcome::Abandoned)
-        {
+        // An unreadable outcome holds the op: neither run on a guess, nor a
+        // settle's refusal answered as any other row by a second read.
+        let Ok(completed) = try_completed_as_outcome(replica, rid, epoch) else {
+            tracing::warn!(
+                node = self.cfg.node_id,
+                ?rid,
+                "the rid's outcome could not be read: the op is held"
+            );
+            self.stats.unreadable_held += 1;
+            return Some(self.own_answer_unrecorded(now, rid, out));
+        };
+        if let Some(outcome) = completed.clone().filter(|o| *o == MutateOutcome::Abandoned) {
             // The rid's settle refusal (an earlier settle of it here): it
             // is answered once committed, as when it was journaled — never
             // re-tagged `Lone` for this node's own client
@@ -5596,7 +5633,7 @@ impl Core {
             }
             return Some(outcome);
         }
-        if let Some(outcome) = completed_as_outcome(replica, rid, epoch) {
+        if let Some(outcome) = completed {
             // Plan 30 §M9: a completion found in this node's own
             // unshipped journal is not durable yet under a
             // `Backup`/`S3` policy; the answer waits like a fresh
@@ -7271,7 +7308,13 @@ impl Core {
             && c.attempts == 0
             && c.inbox_keys.is_empty()
             && replica.recent_outcome(rid).is_none()
-            && replica.completed_outcome(rid).ok().flatten().is_none()
+            // (Unreadable: not "never ran": settled by its sequencer.)
+            && matches!(
+                replica.completed_outcome(rid).inspect_err(|error| {
+                    tracing::warn!(?rid, %error, "the rid's outcome could not be read: not abandoned here");
+                }),
+                Ok(None)
+            )
             && !journal_carries_outcome(replica, rid)
         {
             // Never sent anywhere, and nothing of it executed here: no copy

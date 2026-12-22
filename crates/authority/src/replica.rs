@@ -653,6 +653,8 @@ pub trait Replica {
     /// assigned the stream indices of, as their delegate
     /// (`Meta::journal_own_gens`).
     fn journal_own_gens(&self) -> Result<Vec<u64>, MetaError>;
+    /// [`Self::journal_own_gens`] where nothing can be refused.
+    fn journal_own_gens_known(&self) -> Vec<u64>;
     /// This node assigned stream indices under `gen`: it is, or was, one of
     /// its generations as their delegate (`Meta::delegate_idx` above 0).
     /// `None`: unreadable.
@@ -718,6 +720,9 @@ pub trait Replica {
     /// The highest journal seq of this node's unshipped journal, 0 for
     /// none (`Meta::max_journal_seq`); `None` when it cannot be read.
     fn max_journal_seq(&self) -> Option<u64>;
+    /// [`Self::max_journal_seq`] where a bound below the tip would read as
+    /// committed and nothing can be refused.
+    fn max_journal_seq_known(&self) -> u64;
     /// Plan 43 C3: this node's unshipped holder appends of generation `gen`,
     /// `(idx, last journal seq)` in index order (`Meta::holder_appends`).
     fn holder_appends(&self, gen: u64) -> Result<Vec<(u64, u64)>, MetaError>;
@@ -750,6 +755,8 @@ pub trait Replica {
     /// Plan 46 M1.2 step 7 (c3-spec D6): the previous roots the next root of
     /// `gen` still has to seal (persisted); `None`: unreadable.
     fn deleg_prev_roots(&self, gen: u64) -> Option<Vec<u64>>;
+    /// [`Self::deleg_prev_roots`] for a caller that writes the set again.
+    fn deleg_prev_roots_known(&self, gen: u64) -> Vec<u64>;
     /// Persist that set (empty removes it); `false`: it could not be.
     fn set_deleg_prev_roots(&self, gen: u64, nodes: &[u64]) -> bool;
     /// The session watermark (what this node's client has observed).
@@ -2041,6 +2048,10 @@ impl Replica for Meta {
         Meta::max_journal_seq(self).ok()
     }
 
+    fn max_journal_seq_known(&self) -> u64 {
+        self.must_read_row("the journal's highest seq", || Meta::max_journal_seq(self))
+    }
+
     fn holder_appends(&self, gen: u64) -> Result<Vec<(u64, u64)>, MetaError> {
         Meta::holder_appends(self, gen)
     }
@@ -2114,6 +2125,12 @@ impl Replica for Meta {
         Meta::deleg_prev_roots(self, gen).ok()
     }
 
+    fn deleg_prev_roots_known(&self, gen: u64) -> Vec<u64> {
+        self.must_read_row("the previous roots to seal", || {
+            Meta::deleg_prev_roots(self, gen)
+        })
+    }
+
     fn set_deleg_prev_roots(&self, gen: u64, nodes: &[u64]) -> bool {
         match Meta::set_deleg_prev_roots(self, gen, nodes) {
             Ok(()) => true,
@@ -2152,6 +2169,12 @@ impl Replica for Meta {
 
     fn journal_own_gens(&self) -> Result<Vec<u64>, MetaError> {
         Meta::journal_own_gens(self)
+    }
+
+    fn journal_own_gens_known(&self) -> Vec<u64> {
+        self.must_read_row("the journal's own generations", || {
+            Meta::journal_own_gens(self)
+        })
     }
 
     fn settle_tagged_writes(&self) -> bool {
@@ -2537,7 +2560,8 @@ impl Replica for Meta {
     }
 
     fn journal_tip(&self) -> u64 {
-        Meta::journal_tip(self).unwrap_or(0)
+        // (0 would read as covered: nothing to wait for.)
+        self.must_read_row("the journal's tip", || Meta::journal_tip(self))
     }
 
     fn backup_append(&self, epoch: Epoch, txs: &[BackupTx]) -> bool {

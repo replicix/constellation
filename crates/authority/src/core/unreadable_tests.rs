@@ -8,6 +8,7 @@ use super::await_retry::{
 };
 use super::*;
 use constellation_meta::locks::{GrantId, LockTag, LockToken};
+use constellation_fs_core::Ino;
 use constellation_meta::InboxAck;
 use constellation_meta::{armed_read_faults_for_tests, fail_reads_on_this_thread_for_tests};
 
@@ -501,4 +502,346 @@ fn an_undecodable_fact_is_not_an_unset_one() {
         let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
         assert!(stopped.is_err(), "{key}: {stopped:?}");
     }
+}
+
+/// An in-doubt op of this node's whose outcome cannot be read is held: not
+/// answered from a second read as some other row. Fails before: a settle's
+/// refusal was answered without its settle rule.
+#[test]
+fn an_own_outcome_that_cannot_be_read_holds_the_op() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let rid = rid_of(1, 1);
+    h.meta
+        .journal_refusal(rid, crate::ABANDONED_CODE, None)
+        .unwrap();
+    let mut out = Vec::new();
+    let now = h.clk();
+    let got = with_fault("completed_outcome", || {
+        h.core.own_completed_answer(now, rid, 1, &h.meta, &mut out)
+    });
+    assert_eq!(got, Some(MutateOutcome::held(0)));
+    assert_eq!(h.core.stats.unreadable_held, 1);
+    // No row of the rid: no answer, nothing held.
+    let other = rid_of(1, 2);
+    let got = h
+        .core
+        .own_completed_answer(now, other, 1, &h.meta, &mut out);
+    assert_eq!(got, None);
+    assert_eq!(h.core.stats.unreadable_held, 1);
+}
+
+/// A replay queue that cannot be read holds an op behind it. Fails before: the
+/// op ran ahead of the node's own replays.
+#[test]
+fn an_unreadable_replay_queue_counts_as_unsettled() {
+    let h = Harness::new(1);
+    let rid = Some(rid_of(1, 9));
+    assert!(!h.core.own_replays_unsettled_ahead_of(&h.meta, rid));
+    let unsettled = with_fault("replay queue", || {
+        h.core.own_replays_unsettled_ahead_of(&h.meta, rid)
+    });
+    assert!(unsettled);
+}
+
+/// The second read of the queue (the rows the op owes) fails: held, not sent
+/// as owing none.
+#[test]
+fn an_op_is_not_sent_without_the_rows_its_queue_entry_owes() {
+    for unreadable in [false, true] {
+        let mut h = Harness::new(2);
+        h.core.cfg.delegation = true;
+        h.core.cfg.p2p = true;
+        h.core.cfg.forwarding = true;
+        h.core.lease.cached_holder = Some(1);
+        let (rid, _) = create_nowait(&mut h, 1, "f");
+        let mut out = Vec::new();
+        let now = h.clk();
+        fail_reads_on_this_thread_for_tests("replay queue", 1, u32::from(unreadable));
+        let held = h.core.hold_for_lost_deps(now, rid, &h.meta, &mut out);
+        assert_eq!(armed_read_faults_for_tests("replay queue"), 0);
+        assert_eq!(held, unreadable);
+    }
+}
+
+/// An op that was never sent and whose outcome cannot be read at its deadline
+/// is not abandoned: the log may carry it. Fails before: `Abandoned` over a
+/// completed row.
+#[test]
+fn a_deadline_does_not_abandon_an_op_on_an_unreadable_outcome() {
+    for unreadable in [false, true] {
+        let mut h = Harness::new(2);
+        let (rid, out) = create_nowait(&mut h, 1, "f");
+        let deadline = timers(&out, TimerKind::ClientDeadline)[0];
+        if unreadable {
+            let done = [LogRecord::Completed { rid }];
+            Replica::apply_segment(&h.meta, 1, 1, 0, &[], &[], &done).unwrap();
+            fail_reads_on_this_thread_for_tests("completed_outcome", 0, 100);
+        }
+        h.advance(120_000);
+        let out = h.step(Event::Timer { id: deadline });
+        fail_reads_on_this_thread_for_tests("completed_outcome", 0, 0);
+        let abandoned = replies(&out).iter().any(|(r, reply)| {
+            *r == rid && matches!(reply, ClientReply::Outcome(MutateOutcome::Abandoned))
+        });
+        assert_eq!(abandoned, !unreadable, "{out:?}");
+        assert_eq!(h.core.stats.settled_local, u64::from(!unreadable));
+    }
+}
+
+/// A delegate (node 3, generation 7) with node 2's create of `/d/a` to run.
+fn delegate_with_a_forward(done: bool) -> (Harness, Ino, Event) {
+    let (h, dir, _, _) = delegate_renewed_once();
+    let rid = Rid {
+        node: 2,
+        incarnation: 1,
+        seq: 1,
+    };
+    let op = MutateOp::Create {
+        parent: dir,
+        name: "a".into(),
+        ino: h.meta.allocate_ino(dir).unwrap(),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    if done {
+        let row = [LogRecord::Completed { rid }];
+        Replica::apply_segment(&h.meta, 2, 1, 0, &[], &[], &row).unwrap();
+    }
+    let event = Event::Peer {
+        from: 2,
+        msg: PeerMsg::MutateRequest {
+            req: OpId(500),
+            rid,
+            op,
+            acked_through: 0,
+            deps: constellation_meta::Position::ZERO,
+            applied: 0,
+            tag: Default::default(),
+            settle: false,
+            routed_gen: 7,
+            touched_gen: 0,
+            inbox_ever: false,
+            echo: None,
+            df: Default::default(),
+        },
+    };
+    (h, dir, event)
+}
+
+fn reply_position(out: &[Action]) -> Option<(MutateOutcome, u64)> {
+    sends(out).into_iter().find_map(|(_, m)| match m {
+        PeerMsg::MutateReply {
+            outcome, position, ..
+        } => Some((outcome.clone(), position.seq)),
+        _ => None,
+    })
+}
+
+/// A delegate that cannot read a rid's outcome, at whichever read, does not
+/// run the op. Fails before: an op the log carried ran again.
+#[test]
+fn a_delegate_does_not_run_an_op_on_an_unreadable_outcome() {
+    let mut busy = 0;
+    for skip in 0.. {
+        let (mut h, dir, event) = delegate_with_a_forward(true);
+        fail_reads_on_this_thread_for_tests("completed_outcome", skip, 100);
+        let out = h.step(event);
+        let met = armed_read_faults_for_tests("completed_outcome") < 100;
+        fail_reads_on_this_thread_for_tests("completed_outcome", 0, 0);
+        assert!(h.meta.lookup(dir, "a").unwrap().is_none(), "ran at {skip}");
+        busy += u32::from(matches!(
+            reply_position(&out),
+            Some((MutateOutcome::Busy, _))
+        ));
+        if !met {
+            break;
+        }
+    }
+    assert!(busy > 0);
+}
+
+/// A delegate's answer and its read index name the applied position even when
+/// a read of it fails. Fails before: 0, below what the answer depends on.
+#[test]
+fn a_delegates_position_is_not_zero_on_an_unreadable_row() {
+    for skip in 0.. {
+        let (mut h, _, event) = delegate_with_a_forward(true);
+        let applied = h.meta.applied_seq().unwrap();
+        assert!(applied > 0);
+        fail_reads_on_this_thread_for_tests("applied_seq", skip, 1);
+        let out = h.step(event);
+        let met = armed_read_faults_for_tests("applied_seq") == 0;
+        fail_reads_on_this_thread_for_tests("applied_seq", 0, 0);
+        let (_, seq) = reply_position(&out).expect("an answer from the row");
+        assert_eq!(seq, applied, "read {skip}");
+        if !met {
+            assert!(skip > 0);
+            break;
+        }
+    }
+    let (mut h, dir, _, _) = delegate_renewed_once();
+    let applied = h.meta.applied_seq().unwrap();
+    let now = h.clk();
+    let got = with_fault("applied_seq", || h.deleg_read_index(now, 2, dir, None));
+    let Some(crate::event::ReadIndexOutcome::Ok { position, .. }) = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(position.seq, applied);
+}
+
+/// Readable, a delegate runs an op with no outcome row and answers one that
+/// has it from the row.
+#[test]
+fn a_delegate_runs_an_op_with_no_outcome_row_and_dedups_one_with_it() {
+    for done in [false, true] {
+        let (mut h, dir, event) = delegate_with_a_forward(done);
+        let out = h.step(event);
+        assert_eq!(h.meta.lookup(dir, "a").unwrap().is_some(), !done);
+        // (A fresh row's answer waits for its group: parked, not refused.)
+        match reply_position(&out) {
+            Some((outcome, _)) => {
+                assert!(matches!(outcome, MutateOutcome::Accepted { .. }), "{out:?}")
+            }
+            None => assert!(!done, "{out:?}"),
+        }
+        assert_eq!(h.core.stats.unreadable_held, 0);
+    }
+}
+
+/// A delegation installed with the applied position unreadable still floors
+/// its reply bases at what is applied.
+#[test]
+fn an_installed_delegations_floor_is_not_zero_on_an_unreadable_row() {
+    let mut h = Harness::new(3);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.core.lease.cached_holder = Some(1);
+    delegated_to_me(&h.meta, 3);
+    let applied = h.meta.applied_seq().unwrap();
+    let now = h.clk();
+    let mut out = Vec::new();
+    with_fault("applied_seq", || {
+        h.core.delegation_sync(now, &h.meta, &mut out)
+    });
+    assert_eq!(h.core.shipped_floor, applied);
+}
+
+/// The record a stream of the root's own waits for is not 0 (covered by the
+/// archive at once) when the journal cannot be read.
+#[test]
+fn an_own_grants_row_is_not_zero_on_an_unreadable_journal() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    h.meta
+        .journal_refusal(rid_of(1, 1), crate::ABANDONED_CODE, None)
+        .unwrap();
+    let tip = h.meta.max_journal_seq().unwrap();
+    assert!(tip > 0);
+    constellation_meta::take_last_journaled();
+    with_fault("max_journal_seq", || h.core.note_own_grant_row(7, &h.meta));
+    assert_eq!(h.core.dl.own_grants[&7].record, tip);
+    // An empty journal is 0, as before.
+    let h = Harness::new(1);
+    assert_eq!(Replica::max_journal_seq_known(&h.meta), 0);
+    assert_eq!(Replica::journal_tip(&h.meta), 0);
+    assert!(Replica::journal_own_gens_known(&h.meta).is_empty());
+    assert!(Replica::deleg_prev_roots_known(&h.meta, 7).is_empty());
+}
+
+/// An unreadable leave row is not "none": a note is not marked over it, nor is
+/// a mark taken back for a new incarnation.
+#[test]
+fn an_unreadable_leave_row_is_not_no_row() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let now = h.clk();
+    assert!(!h.core.leave_note_stale(2, OpId(5), &h.meta));
+    constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 1);
+    assert!(h.core.leave_note_stale(2, OpId(5), &h.meta));
+    // The log's row is the new incarnation's; this root's mark the old one's.
+    let row = |req| LogRecord::NodeLeaving {
+        node: 2,
+        req,
+        leaving: true,
+    };
+    let old = (1 << 40) | 1;
+    Replica::apply_records_journaled(&h.meta, &[row((2 << 40) | 1)], None).unwrap();
+    h.core.dl.leaving.insert(
+        2,
+        crate::core::delegate::LeaveMark {
+            req: old,
+            operator: false,
+            last_note: now.wait,
+            journaled: None,
+            note: None,
+        },
+    );
+    constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 1);
+    h.core.leave_incarnation_back(now, 2, 2, &h.meta);
+    constellation_meta::fail_store_reads_after_on_this_thread_for_tests(0, 0);
+    assert!(
+        h.core.dl.leaving.contains_key(&2),
+        "the mark was taken back"
+    );
+}
+
+/// With no leave row at all, a new incarnation takes the old one's mark back.
+#[test]
+fn a_mark_with_no_row_is_taken_back_for_a_new_incarnation() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let now = h.clk();
+    h.core.dl.leaving.insert(
+        2,
+        crate::core::delegate::LeaveMark {
+            req: (1 << 40) | 1,
+            operator: false,
+            last_note: now.wait,
+            journaled: None,
+            note: None,
+        },
+    );
+    h.core.leave_incarnation_back(now, 2, 2, &h.meta);
+    assert!(!h.core.dl.leaving.contains_key(&2));
+}
+
+/// The roots an earlier tenure still owed are sealed though the set cannot be
+/// read at first.
+#[test]
+fn inherited_previous_roots_survive_an_unreadable_row() {
+    let mut h = Harness::new(1);
+    h.core.cfg.delegation = true;
+    h.core.cfg.p2p = true;
+    h.hold(1, None);
+    delegated_to_me(&h.meta, 2);
+    let now = h.clk();
+    let mut out = Vec::new();
+    h.core.delegation_sync(now, &h.meta, &mut out);
+    h.meta.set_deleg_prev_roots(7, &[5]).unwrap();
+    with_fault("deleg_prev_roots", || {
+        h.core.deleg_inherit_prev_roots(now, 7, &h.meta, &mut out)
+    });
+    let owed = &h.core.dl.gens[&7].prev_roots;
+    assert!(owed.contains(&5), "{owed:?}");
+}
+
+/// The journal's tip, highest seq and own generations are read again rather
+/// than taken as none.
+#[test]
+fn the_journals_bounds_are_not_zero_on_an_unreadable_row() {
+    let h = Harness::new(1);
+    h.meta
+        .journal_refusal(rid_of(1, 1), crate::ABANDONED_CODE, None)
+        .unwrap();
+    let m = &h.meta;
+    let tip = with_fault("journal_tip", || Replica::journal_tip(m));
+    assert!(tip > 0);
+    let max = with_fault("max_journal_seq", || Replica::max_journal_seq_known(m));
+    assert_eq!(max, tip);
+    let (mut h, _, event) = delegate_with_a_forward(false);
+    h.step(event);
+    h.meta.fail_journal_emptiness_reads_for_tests(1);
+    assert_eq!(Replica::journal_own_gens_known(&h.meta), vec![7]);
 }
