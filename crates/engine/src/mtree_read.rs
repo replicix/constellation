@@ -993,18 +993,24 @@ pub(crate) fn read_facts(
         Ok(entries) => Ok(LoadedFacts::parse(applied, entries).map_err(|e| e.to_string())),
         // The cache says "missing" of a read that failed too: a node is
         // missing only if the bucket's pack indices, just listed, name none.
-        Err(MissingNode(node))
-            if {
-                let cache = tree.store();
-                handle.block_on(cache.refresh_catalog())?;
-                cache.location_of(&node).is_some()
-            } =>
-        {
-            bail!("node {node} of what the log answered could not be read")
+        Err(MissingNode(node)) => {
+            let cache = tree.store();
+            handle.block_on(cache.refresh_catalog())?;
+            let Some(at) = cache.location_of(&node) else {
+                return Ok(Err(MissingNode(node).to_string()));
+            };
+            let pack = at.pack.to_hex();
+            match handle.block_on(cache.packs().contains(&at.pack)) {
+                Ok(false) => bail!(
+                    "node {node} of what the log answered could not be read: its pack {pack} \
+                     is gone from the bucket, trying again does not help"
+                ),
+                _ => {
+                    bail!("node {node} of what the log answered could not be read from pack {pack}")
+                }
+            }
         }
-        Err(error @ (Malformed(_) | MissingNode(_) | UnsupportedVersion { .. })) => {
-            Ok(Err(error.to_string()))
-        }
+        Err(error @ (Malformed(_) | UnsupportedVersion { .. })) => Ok(Err(error.to_string())),
         Err(e) => Err(e).context("reading what the log answered from the commit"),
     }
 }

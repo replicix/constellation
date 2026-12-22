@@ -463,8 +463,22 @@ async fn check_metadata_tree_in(
         // none of a commit whose facts it cannot read.
         if let Some(root) = head.root(crate::mtree_publish::LOG_FACTS) {
             let read = crate::mtree_read::read_facts(walker.tree(), &root, head.applied, &handle);
-            // (A store that does not answer says nothing of what it holds.)
-            if let Err(why) = read? {
+            // A store that does not answer says nothing of what it holds: no
+            // finding. With one of the namespace's nodes the check goes on to
+            // report that.
+            let unread = found.iter().any(|issue| issue.class == "mtree_node");
+            let read = match read {
+                Err(error) if unread => {
+                    tracing::warn!(seq = head.seq, error = %format!("{error:#}"), "the head's log facts were not checked");
+                    Ok(())
+                }
+                read => read
+                    .with_context(|| {
+                        format!("checking what commit {} says of the log", head.seq)
+                    })?
+                    .map(drop),
+            };
+            if let Err(why) = read {
                 found.push(FsckIssue {
                     class: "log_facts".into(),
                     key: Some(format!("commits/{:016x}", head.seq)),
@@ -1264,7 +1278,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("what the log answered"),
+            format!("{error:#}").contains(&format!("commit {} ", next.seq))
+                && format!("{error:#}").contains("is gone from the bucket"),
             "{error:#}"
         );
         assert!(issues.is_empty(), "{issues:#?}");
