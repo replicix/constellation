@@ -365,6 +365,15 @@ struct HolderDone {
     again_ms: u64,
 }
 
+/// A lease read that renewals without an owner asked for came back
+/// ([`Core::lock_relearn_owner`]).
+#[derive(Debug, Clone, Copy)]
+struct Relearned {
+    at: HonourMs,
+    /// The next one goes out this long after `at`.
+    again_ms: u64,
+}
+
 /// ADR-86: an own tagged client op submitted while a grant its tag names
 /// has a rotation outstanding: held here (nothing of it sent) until the
 /// rotation is answered, then re-tagged with the grant's current id and
@@ -426,6 +435,8 @@ pub(crate) struct LockState {
     pub(crate) release_unmarked: bool,
     /// A lease read to relearn the owner for renewals is in flight.
     relearning: bool,
+    /// The last such read, while the renewals still find no owner.
+    relearned: Option<Relearned>,
     /// An owner answered a renewal `NotOwner` naming itself (a successor
     /// whose predecessor's lock table is not installed yet: "ask again"):
     /// the renewal tick fires no earlier than this
@@ -6578,7 +6589,9 @@ impl Core {
                 }
             }
         }
-        if relearn {
+        if !relearn {
+            self.lk.relearned = None;
+        } else if !self.lock_relearn_waits(now) {
             self.lock_relearn_owner(out);
         }
         // At most `LOCK_RENEW_MAX_ENTRIES` a request: one that does not fit a
@@ -6670,11 +6683,12 @@ impl Core {
     /// tick re-armed for it sent the renewal back to that owner every
     /// millisecond until its mirror was in.
     fn lock_relearn_floor(&self, now: Now) -> HonourMs {
-        let floor = if self.lk.relearning || self.lock_mirror_pending() {
-            now.honour.plus(self.lock_resume_retry_ms())
-        } else {
-            now.honour
-        };
+        let floor =
+            if self.lk.relearning || self.lock_mirror_pending() || self.lock_relearn_waits(now) {
+                now.honour.plus(self.lock_resume_retry_ms())
+            } else {
+                now.honour
+            };
         self.lk.ask_again_at.map_or(floor, |at| floor.max(at))
     }
 
@@ -6742,6 +6756,15 @@ impl Core {
         carrier.or(seen).filter(|n| *n != 0 && *n != me)
     }
 
+    /// The lease was read a moment ago for renewals that still find no owner:
+    /// not read again yet. (The tick goes on at its cadence and uses an owner
+    /// learned otherwise.)
+    fn lock_relearn_waits(&self, now: Now) -> bool {
+        self.lk
+            .relearned
+            .is_some_and(|r| now.honour < r.at.plus(r.again_ms))
+    }
+
     fn lock_relearn_owner(&mut self, out: &mut Vec<Action>) {
         if self.lk.relearning {
             return;
@@ -6772,7 +6795,17 @@ impl Core {
                 self.lease.name_holder(owner, self.clk.honour);
             }
         }
-        // Renew at once with what was learned.
+        // Renew at once with what was learned. Still no owner then: the next
+        // read waits twice as long as the last, up to a forward's timeout (one
+        // per round trip for the whole outage before).
+        let first = self.lock_resume_retry_ms();
+        let again_ms = self.lk.relearned.map_or(first, |r| {
+            (r.again_ms * 2).min(self.cfg.forward_timeout_ms).max(first)
+        });
+        self.lk.relearned = Some(Relearned {
+            at: now.honour,
+            again_ms,
+        });
         if let Some(t) = self.lk.renew_timer.take() {
             self.cancel_timer(t, out);
         }
