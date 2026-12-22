@@ -5680,11 +5680,11 @@ impl Core {
             _ => None,
         };
         let written = prior_fact.and_then(|prior| {
-            self.gate_fact_write(
-                Some(GateFact {
+            self.gate_fact_claimed(
+                GateFact {
                     epoch: sent.epoch,
                     tail: kept_tail,
-                }),
+                },
                 replica,
             )
             .map(|()| prior)

@@ -80,6 +80,18 @@ pub fn release_record_value(released: Option<(Epoch, i64)>) -> String {
         .unwrap_or_default()
 }
 
+/// The value of `local["takeover_gate_pending"]` (empty: none).
+fn gate_fact_value(fact: Option<GateFact>) -> String {
+    match fact {
+        None => String::new(),
+        Some(GateFact { epoch, tail: None }) => epoch.to_string(),
+        Some(GateFact {
+            epoch,
+            tail: Some(t),
+        }) => format!("{epoch}:{t}"),
+    }
+}
+
 pub trait Replica {
     // ---- executing ops (holder side, local fast path, lease path) ----
 
@@ -1277,6 +1289,8 @@ pub trait Replica {
     /// execute before it does. `Err`: unreadable; callers fail closed.
     fn takeover_gate_pending(&self) -> Result<Option<GateFact>, MetaError>;
     fn persist_takeover_gate_pending(&self, fact: Option<GateFact>) -> Result<(), MetaError>;
+    /// The fact, and `local["lease_released"]` cleared, in one durable write.
+    fn persist_takeover_gate_claimed(&self, fact: GateFact) -> Result<(), MetaError>;
 }
 
 /// `epoch:unix ms`, as [`Replica::persist_epoch_owes_move`] and
@@ -3136,15 +3150,23 @@ impl Replica for Meta {
                 "injected takeover gate fact write fault".into(),
             ));
         }
-        let v = match fact {
-            None => String::new(),
-            Some(GateFact { epoch, tail: None }) => epoch.to_string(),
-            Some(GateFact {
-                epoch,
-                tail: Some(t),
-            }) => format!("{epoch}:{t}"),
-        };
-        Meta::kv_set_durable(self, "takeover_gate_pending", &v)
+        Meta::kv_set_durable(self, "takeover_gate_pending", &gate_fact_value(fact))
+    }
+
+    fn persist_takeover_gate_claimed(&self, fact: GateFact) -> Result<(), MetaError> {
+        #[cfg(test)]
+        if hold_faults::GATE_WRITE.with(std::cell::Cell::get) {
+            return Err(MetaError::Invalid(
+                "injected takeover gate fact write fault".into(),
+            ));
+        }
+        Meta::kv_set_all_durable(
+            self,
+            &[
+                ("takeover_gate_pending", &gate_fact_value(Some(fact))),
+                ("lease_released", &release_record_value(None)),
+            ],
+        )
     }
 }
 

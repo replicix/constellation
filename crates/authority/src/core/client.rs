@@ -5189,14 +5189,10 @@ impl Core {
     fn epoch_carried_given_up(&self) -> bool {
         !self.lease.epoch_held()
             && self.lease.held.is_none()
-            && self.pr.carried.is_some_and(|c| {
-                c.node == self.cfg.node_id
-                    && (self.pr.given_up == Some((c.epoch, c.expires_unix_ms))
-                        || self
-                            .pr
-                            .given_up_renewed
-                            .contains(&(c.epoch, c.expires_unix_ms)))
-            })
+            && self
+                .pr
+                .given_up
+                .is_some_and(|(epoch, _)| self.epoch_carries_mine_of(epoch))
     }
 
     /// `rid` is on the lease path in an epoch that refuses writes.

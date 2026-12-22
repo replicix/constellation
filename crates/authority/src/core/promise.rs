@@ -246,14 +246,15 @@ pub(crate) struct PromiseState {
     /// a restart must not adopt the hold on it either.
     pub owes_move: Option<(Epoch, i64)>,
     /// The lease (epoch, expiry) this node last released, or gave up
-    /// with its release in doubt: an activation carrying exactly it
-    /// (acked before the release began, delivered after it ended) owes
+    /// with its release in doubt: an activation carrying it (acked
+    /// before the release began, delivered after it ended) owes
     /// the move (`owes_move`) instead of adopting a hold on a lease
-    /// anyone may have claimed since without promises. A restart loads
+    /// anyone may have claimed since without promises. The lease epoch
+    /// decides, not the expiry (`epoch_carries_released`). A restart loads
     /// it from the record the release CAS persisted before it went out
     /// (`release_record`): the release may have landed. Cleared when a
-    /// lease is acquired (`release_superseded`): a new lease has a new
-    /// expiry, so no activation carrying the old one matches it.
+    /// lease is acquired (`release_superseded`): this node may hold one
+    /// of the same lease epoch again.
     pub released: Option<(Epoch, i64)>,
     /// `local["lease_released"]` as persisted: the lease whose release
     /// CAS this node issued last (written before the CAS goes out,
@@ -276,13 +277,6 @@ pub(crate) struct PromiseState {
     /// re-read failed too): while the open epoch carries it and nobody
     /// holds the epoch, writes are refused (`epoch_refuses_writes`).
     pub given_up: Option<(Epoch, i64)>,
-    /// The renewals of a release in doubt (`ReleaseRenew`) sent before it
-    /// was given up: each may have landed without its answer, so the object
-    /// then names this node under that expiry. An epoch carrying such a
-    /// lease is carrying a given-up one: nobody holds it, the move is owed
-    /// (`epoch_carries_let_go`, `epoch_carried_given_up`). Cleared with
-    /// `released` and `given_up` when a lease is acquired.
-    pub given_up_renewed: Vec<(Epoch, i64)>,
     /// This node closed its epoch while owning the hold, and its journal
     /// has not all reached the log yet: it is still the epoch's
     /// authority, and promises nothing.
@@ -1119,27 +1113,27 @@ impl Core {
     /// process: the move is owed (`PromiseState::owes_move`), and no
     /// hold is adopted.
     pub(crate) fn epoch_carries_let_go(&self) -> bool {
-        let me = self.cfg.node_id;
         !self.lease.epoch_held()
-            && self.pr.carried.is_some_and(|c| {
-                c.node == me
-                    && ((self.lease.releasing && self.carries_mine())
-                        || self.pr.released == Some((c.epoch, c.expires_unix_ms))
-                        || self
-                            .pr
-                            .given_up_renewed
-                            .contains(&(c.epoch, c.expires_unix_ms)))
-            })
+            && ((self.lease.releasing && self.carries_mine()) || self.epoch_carries_released())
     }
 
-    /// The open epoch carries exactly `lease`, this node's.
-    pub(crate) fn epoch_carries(&self, lease: &Lease) -> bool {
-        self.epoch.open
-            && self.pr.carried.is_some_and(|c| {
-                (c.node, c.epoch, c.expires_unix_ms)
-                    == (self.cfg.node_id, lease.epoch, lease.expires_unix_ms)
-                    && lease.holder == self.cfg.node_id
-            })
+    /// The epoch carries this node's lease of this lease epoch, whatever its
+    /// expiry: the claim is the lease as it was at the ack, and a round under
+    /// way may have renewed it since. A backward step of the wall can make
+    /// the renewed expiry the earlier one, so no order of the two decides.
+    pub(crate) fn epoch_carries_mine_of(&self, epoch: Epoch) -> bool {
+        self.pr
+            .carried
+            .is_some_and(|c| (c.node, c.epoch) == (self.cfg.node_id, epoch))
+    }
+
+    /// The epoch carries the lease this node released (or gave up in doubt)
+    /// and has not acquired again since: anyone may claim it without
+    /// promises, so no hold may stand on it.
+    pub(crate) fn epoch_carries_released(&self) -> bool {
+        self.pr
+            .released
+            .is_some_and(|(epoch, _)| self.epoch_carries_mine_of(epoch))
     }
 
     /// A release given up in doubt (`ReleaseReread`, the re-read failed
@@ -1204,14 +1198,13 @@ impl Core {
 
     /// The persisted release record is moot: its release ended with the
     /// lease kept (this process neither saw it land nor gave it up), or
-    /// `acquired` a lease since (a new expiry: no activation carrying the
-    /// released one matches it). An acquisition clears the in-memory
-    /// `released` and `given_up` too.
+    /// `acquired` a lease since. An acquisition clears the in-memory
+    /// `released` and `given_up` too; the record on disk went with the
+    /// claim's gate fact, unless a write of it was under way (`acquire_won`).
     pub(crate) fn release_superseded(&mut self, acquired: bool, out: &mut Vec<Action>) {
         if acquired {
             self.pr.released = None;
             self.pr.given_up = None;
-            self.pr.given_up_renewed.clear();
         } else if self.lease.releasing || self.pr.released == self.pr.release_record {
             return;
         }
@@ -1491,16 +1484,37 @@ impl Core {
         fact: Option<GateFact>,
         replica: &dyn Replica,
     ) -> Result<(), constellation_meta::MetaError> {
-        match replica.persist_takeover_gate_pending(fact) {
-            Ok(()) => {
-                self.bk.gate_fact_cache = super::backup::GateFactCache::Known(fact);
-                Ok(())
-            }
-            Err(error) => {
-                self.bk.gate_fact_cache = super::backup::GateFactCache::Unknown;
-                Err(error)
-            }
-        }
+        let written = replica.persist_takeover_gate_pending(fact);
+        self.gate_fact_noted(fact, written)
+    }
+
+    fn gate_fact_noted(
+        &mut self,
+        fact: Option<GateFact>,
+        written: Result<(), constellation_meta::MetaError>,
+    ) -> Result<(), constellation_meta::MetaError> {
+        self.bk.gate_fact_cache = match written {
+            Ok(()) => super::backup::GateFactCache::Known(fact),
+            Err(_) => super::backup::GateFactCache::Unknown,
+        };
+        written
+    }
+
+    /// The gate fact of a claim that landed, and in the same write the end of
+    /// the release record: the claim replaced the released lease. A record
+    /// left behind by a crash would keep this node from holding an epoch that
+    /// carries the new lease of the same lease epoch. (A write of the record
+    /// under way may land after this one: `release_superseded` clears it
+    /// behind that write.)
+    pub(crate) fn gate_fact_claimed(
+        &mut self,
+        fact: GateFact,
+        replica: &dyn Replica,
+    ) -> Result<(), constellation_meta::MetaError> {
+        let written = replica.persist_takeover_gate_claimed(fact);
+        self.gate_fact_noted(Some(fact), written)?;
+        self.pr.release_record = None;
+        Ok(())
     }
 
     /// Brehold: the gate completed: the fact goes. A failed clear leaves it

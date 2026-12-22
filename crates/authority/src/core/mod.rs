@@ -6392,15 +6392,12 @@ impl Core {
             // Nor one whose lease this node released (or is releasing,
             // or issued the release CAS for before a restart): that
             // hold's move is owed instead (`owes_move`).
-            let let_go = |c: &crate::event::Carrier| {
-                let it = Some((c.epoch, c.expires_unix_ms));
-                self.pr.owes_move == it || self.pr.released == it
-            };
+            let let_go = self.owes_carried_move() || self.epoch_carries_released();
             let carried = self
                 .pr
                 .carried
                 .filter(|c| c.node == self.cfg.node_id && !ended(c));
-            if carried.is_some_and(|c| let_go(&c)) {
+            if carried.is_some() && let_go {
                 self.owe_epoch_move(replica);
             } else if let Some(c) = carried {
                 tracing::info!(

@@ -73722,3 +73722,43 @@ Open:
   epoch on a delegate's stream that the holder then seals without knowing.
 - Every member always hears the activation in the labels but the
   `lost-activation` ones and those that pause nodes.
+
+## epochlate, part 3: no hold on a lease released after the ack (2026-12-22)
+
+Rule: the last point of the ADR-99 list. A holder acks an epoch with its lease
+as it is then. A round past its upload step could still renew the lease and
+release it before the activation arrived. The holder looked for the exact
+lease (epoch and end) among those it had released, did not find it, and took
+the hold on a lease that another node could claim without promises: two
+authorities. It now compares the lease epoch alone, in the process that
+released the lease and after a restart from the record on disk.
+
+The three labels force the sequence. Failing seeds before the fix, and 0 with
+it on the same seeds:
+
+| label | seeds | before |
+|---|---|---|
+| `let-go` | 0-99 | 66 |
+| `let-go-3` | 0-299 | 203 |
+| `let-go-s3-up` | 0-99 | 21 |
+| `let-go-s3-up` | 300-1099 | 188 |
+
+The other order, a release under way when the activation arrives, takes no
+hold for as long as the release may land; a hold taken before the release
+ends in the step in which the release has landed or is given up. A claim of
+the lease at the same lease epoch ends the release record in the write of its
+gate fact, so a crash after the claim leaves no stale record.
+
+Open:
+
+- A renewal still out when the activation arrives. The holder takes the hold on
+  the lease as acked, and then the renewal lands. The lease object is now past
+  the carried one, so the other members close the epoch as if its lease had
+  moved, and may take the lease over at its end while the hold stands. With
+  that order forced, 1 of 264 runs with three nodes had two authorities
+  (none of 268 with two). Not fixed here. A claim that covers the renewal sent,
+  as the claim for a closed epoch already covers a write in doubt, would cost
+  no availability; refusing to carry the lease would.
+- A release under a promise is not narrowed: a promised holder may still give
+  the lease up, and an epoch that carries it then has no holder until the
+  lease has moved.

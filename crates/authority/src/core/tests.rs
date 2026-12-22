@@ -2391,6 +2391,354 @@ fn an_epoch_activated_while_unresolved_adopts_no_hold_before_or_after_the_renewa
     assert_eq!(h.core.job(), None);
 }
 
+/// A round is past its upload when the node acks an epoch: its renewal lands
+/// after the ack and it idle-releases the lease before the activation, which
+/// carries the lease as acked. A released lease is anyone's without promises,
+/// so no hold may stand on it.
+#[test]
+fn an_epoch_carrying_the_lease_as_before_its_last_renewal_adopts_no_hold_once_released() {
+    for renews in [false, true] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let left = h.core.config().ttl_ms as i64 / if renews { 2 } else { 1 };
+        h.set_lease_end(Ms(h.now.0 + left));
+        let long_ago = WaitMs(h.now.0 - 1_000_000);
+        h.core.lease.wanted = vec![2];
+        h.core.lease.held.as_mut().unwrap().0.wanted_by = vec![2];
+        h.core.lease.wanted_since = Some(long_ago);
+        h.core.lease.held_since = Some(long_ago);
+        h.core.lease.last_write = long_ago;
+        let mut out = poll_round(&mut h, &[]);
+        assert_eq!(h.core.job(), Some(JobKind::Round), "past its upload");
+
+        // The ack: the claim the driver published, then the promise.
+        let (epoch, expires_unix_ms, may_carry) =
+            h.core.epoch_claim_view(h.clk()).claim(&[1, 2]).unwrap();
+        assert!(may_carry);
+        let acked = crate::event::Carrier {
+            node: 1,
+            epoch,
+            expires_unix_ms,
+        };
+        let Event::Control { op, mut req } = epoch_report(acked, true, false, false, false) else {
+            unreachable!()
+        };
+        if let Control::Epoch { carrier, .. } = &mut req {
+            *carrier = None;
+        }
+        h.step(Event::Control { op, req });
+        assert!(h.core.epoch.promised());
+
+        // S3 answers again: the round goes on to its end.
+        let mut released = None;
+        while let Some((op, req)) = s3_ops(&out).first().map(|(o, r)| (*o, (*r).clone())) {
+            let result = match req {
+                S3Op::LeaseSwap { lease, .. } => {
+                    released = Some(lease);
+                    S3Result::LeasePut(Ok(tag()))
+                }
+                S3Op::InboxRun { .. } => S3Result::InboxRun(Ok(Vec::new())),
+                S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+                S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+                other => panic!("unexpected S3 op in the round: {other:?}"),
+            };
+            out = h.step(Event::S3 { op, result });
+        }
+        let released = released.filter(|l| l.released).expect("released");
+        assert_eq!(released.expires_unix_ms > expires_unix_ms, renews);
+        assert!(h.core.lease.held.is_none());
+        let mut taker = Harness::new(3);
+        let clk = taker.clk();
+        assert!(!taker.core.promise_check_needed(clk, &released));
+
+        h.step(epoch_report(acked, true, true, false, false));
+        assert!(
+            !h.core.lease.epoch_held(),
+            "renewed after the ack: {renews}: a hold on a released lease; writes: {:?}",
+            h.core.lease.new_mutation_epoch(h.clk(), h.core.config())
+        );
+    }
+}
+
+/// The holder of a lease it acked an epoch with and renewed since: the carrier
+/// of that epoch, and the lease held now.
+fn renewed_since_its_ack(h: &mut Harness, later_ms: i64) -> (crate::event::Carrier, Lease) {
+    h.hold(1, None);
+    let acked = carrier_of(&h.core.lease.held.as_ref().unwrap().0);
+    h.set_lease_end(Ms(acked.expires_unix_ms + later_ms));
+    (acked, h.core.lease.held.as_ref().unwrap().0.clone())
+}
+
+/// The other order: the release is out, or in doubt, when the activation
+/// arrives. No hold is adopted then, nor by any later report, however the
+/// release ends. The renewed expiry may be the earlier one (the wall stepped
+/// back).
+#[test]
+fn an_epoch_activated_during_the_release_of_a_renewed_lease_adopts_no_hold() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End {
+        Lands,
+        ReadAsLanded,
+        GivenUp,
+    }
+    for later_ms in [5_000, -5_000] {
+        for end in [End::Lands, End::ReadAsLanded, End::GivenUp] {
+            let what = format!("{end:?}, {later_ms} ms later");
+            let mut h = Harness::new(1);
+            let (acked, renewed) = renewed_since_its_ack(&mut h, later_ms);
+            let release = handoff_release_in_flight(&mut h);
+            let report = |h: &mut Harness| {
+                for (active, frozen) in [(true, false), (false, true), (true, false)] {
+                    h.step(epoch_report(acked, true, active, frozen, false));
+                    assert!(!h.core.lease.epoch_held(), "{what}: a hold");
+                }
+            };
+            report(&mut h);
+            let answer = match end {
+                End::Lands => S3Result::LeasePut(Ok(tag())),
+                _ => S3Result::LeasePut(Err(CasFailure::Failed("timed out".into()))),
+            };
+            let out = h.step(Event::S3 {
+                op: release,
+                result: answer,
+            });
+            assert!(!h.core.lease.epoch_held(), "{what}");
+            if end != End::Lands {
+                report(&mut h);
+                let (reread, _) = s3_ops(&out)[0];
+                if end == End::GivenUp {
+                    // Past the lease's end: nothing to wait for.
+                    h.advance(20_000);
+                }
+                h.step(Event::S3 {
+                    op: reread,
+                    result: S3Result::LeaseGet(match end {
+                        End::ReadAsLanded => Ok(Some((renewed.released(), tag()))),
+                        _ => Err(crate::event::S3Failure("timed out".into())),
+                    }),
+                });
+            }
+            assert!(h.core.lease.held.is_none(), "{what}: still held");
+            assert!(!h.core.lease.epoch_held(), "{what}");
+            assert_eq!(h.core.epoch_refuses_writes(), end == End::GivenUp, "{what}");
+            let owed = Some((acked.epoch, acked.expires_unix_ms));
+            if end == End::GivenUp {
+                assert_eq!(h.core.pr.owes_move, owed, "{what}: at the give-up");
+            }
+            report(&mut h);
+            assert_eq!(h.core.pr.owes_move, owed, "{what}");
+        }
+    }
+}
+
+/// A flush runs up to its release CAS, whose op is returned.
+fn flush_to_its_release(h: &mut Harness, mut out: Vec<Action>) -> OpId {
+    for _ in 0..8 {
+        let next = out.iter().find_map(|a| match a {
+            Action::UploadDirtyChunks { op, .. } => Some(Event::UploadsDone {
+                op: *op,
+                result: UploadResult::Done { held: 0 },
+            }),
+            Action::Publish { op, .. } => Some(Event::PublishDone { op: *op, ok: true }),
+            _ => None,
+        });
+        match (next, s3_ops(&out).first()) {
+            (Some(done), _) => out = h.step(done),
+            (None, Some((op, S3Op::LeaseSwap { lease, .. }))) if lease.released => return *op,
+            other => panic!("no release: {other:?}, {out:?}"),
+        }
+    }
+    panic!("no release: {out:?}")
+}
+
+/// A flush is under way when the activation arrives, and the hold is adopted.
+/// Its release closes the hold to new mutations before the CAS goes out, and
+/// the hold ends in the step that hears that the release landed, or may have.
+#[test]
+fn a_hold_adopted_before_the_release_ends_with_it() {
+    for lands in [true, false] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let acked = carrier_of(&h.core.lease.held.as_ref().unwrap().0);
+        let out = h.step(Event::Control {
+            op: OpId(700),
+            req: Control::Flush,
+        });
+        h.step(epoch_report(acked, true, true, false, false));
+        assert!(h.core.lease.epoch_held(), "no hold: nothing is tested");
+        let release = flush_to_its_release(&mut h, out);
+        let clk = h.clk();
+        assert_eq!(
+            h.core.lease.new_mutation_epoch(clk, h.core.config()),
+            None,
+            "a hold open while its lease may go"
+        );
+        if lands {
+            h.step(Event::S3 {
+                op: release,
+                result: S3Result::LeasePut(Ok(tag())),
+            });
+        } else {
+            let out = h.step(Event::S3 {
+                op: release,
+                result: S3Result::LeasePut(Err(CasFailure::Failed("timed out".into()))),
+            });
+            let (reread, _) = s3_ops(&out)[0];
+            h.step(Event::S3 {
+                op: reread,
+                result: S3Result::LeaseGet(Err(crate::event::S3Failure("timed out".into()))),
+            });
+        }
+        assert!(
+            !h.core.lease.epoch_held(),
+            "landed: {lands}: the hold stays"
+        );
+        h.step(epoch_report(acked, true, false, true, false));
+        assert!(!h.core.lease.epoch_held(), "landed: {lands}: a second hold");
+    }
+}
+
+/// `h`'s node starts again on the same disk.
+fn restarted(h: &mut Harness) {
+    let cfg = h.core.config().clone();
+    h.core = Core::new(cfg);
+    let mut out = Vec::new();
+    h.core.start(h.clk(), &h.meta, &mut out);
+}
+
+/// This node, which holds nothing, takes the lease `object` over.
+fn acquires_over(h: &mut Harness, object: &Lease) -> Lease {
+    let mut out = h.step(Event::Control {
+        op: OpId(701),
+        req: Control::Acquire,
+    });
+    for _ in 0..10 {
+        if h.core.lease.held.is_some() {
+            break;
+        }
+        let (op, req) = s3_ops(&out)
+            .first()
+            .map(|(o, r)| (*o, (*r).clone()))
+            .unwrap_or_else(|| panic!("the claim ended: {out:?}"));
+        let result = match req {
+            S3Op::LeaseGet => S3Result::LeaseGet(Ok(Some((object.clone(), tag())))),
+            S3Op::LeaseSwap { .. } => S3Result::LeasePut(Ok(tag())),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            other => panic!("unexpected {other:?} in the claim"),
+        };
+        out = h.step(Event::S3 { op, result });
+    }
+    h.core.lease.held.as_ref().expect("acquired").0.clone()
+}
+
+/// The release of a lease renewed after the ack landed, and the node restarts
+/// into the active epoch: the record on disk names the renewed lease.
+#[test]
+fn a_restart_adopts_no_hold_on_a_lease_released_after_a_renewal() {
+    for later_ms in [5_000, -5_000] {
+        let mut h = Harness::new(1);
+        let (acked, renewed) = renewed_since_its_ack(&mut h, later_ms);
+        handoff_release_in_flight(&mut h);
+        restarted(&mut h);
+        assert_eq!(
+            h.core.pr.released,
+            Some((renewed.epoch, renewed.expires_unix_ms))
+        );
+        h.step(epoch_report(acked, true, true, false, false));
+        assert!(!h.core.lease.epoch_held(), "{later_ms}: a hold");
+        let (closed, reclaimed) = epoch_probe_until_close(&mut h, acked, renewed.released());
+        assert!(closed, "{later_ms}: the epoch never closed");
+        assert!(
+            reclaimed.is_none(),
+            "{later_ms}: a released lease re-claimed"
+        );
+    }
+}
+
+/// The same with the record of a hold on disk: the node held the epoch when a
+/// renewal it had out landed, and crashed with the release of that lease out.
+#[test]
+fn a_restart_restores_no_hold_on_a_lease_released_after_a_renewal() {
+    let mut h = Harness::new(1);
+    let (acked, renewed) = renewed_since_its_ack(&mut h, 0);
+    h.step(epoch_report(acked, true, true, false, false));
+    assert!(h.core.lease.epoch_held());
+    let released = Some((renewed.epoch, renewed.expires_unix_ms + 5_000));
+    h.meta.persist_lease_released(released).unwrap();
+    restarted(&mut h);
+    h.step(epoch_report(acked, true, true, false, false));
+    assert!(!h.core.lease.epoch_held());
+}
+
+/// Another node's lease of the lease epoch this node released is no lease of
+/// its own to move.
+#[test]
+fn an_epoch_carrying_another_nodes_lease_owes_no_move() {
+    let mut h = Harness::new(1);
+    let (acked, _) = renewed_since_its_ack(&mut h, 5_000);
+    let release = handoff_release_in_flight(&mut h);
+    h.step(Event::S3 {
+        op: release,
+        result: S3Result::LeasePut(Ok(tag())),
+    });
+    let other = crate::event::Carrier { node: 2, ..acked };
+    h.step(epoch_report(other, true, true, false, false));
+    assert_eq!(h.core.pr.owes_move, None);
+}
+
+/// A lease whose release was lost is taken again at its lease epoch: it is this node's to
+/// hold an epoch with, also after a crash right after the claim: the release
+/// record goes in the write that records the claim's gate.
+#[test]
+fn a_lease_taken_again_at_the_same_epoch_is_held_in_an_epoch() {
+    for crash in [false, true] {
+        let mut h = Harness::new(1);
+        h.hold(1, None);
+        let old = h.core.lease.held.as_ref().unwrap().0.clone();
+        // The release CAS is lost with the process: the object is as before.
+        handoff_release_in_flight(&mut h);
+        restarted(&mut h);
+        assert!(h.meta.lease_released().is_some());
+        h.advance(1_000);
+        // (No write of the record the claim asks for gets to the disk.)
+        h.manual_release_record = true;
+        let again = acquires_over(&mut h, &old);
+        assert_eq!(again.epoch, old.epoch, "another epoch: nothing is tested");
+        assert_eq!(h.meta.lease_released(), None, "a stale record");
+        assert_eq!(h.core.pr.release_record, None);
+        if crash {
+            restarted(&mut h);
+        }
+        h.step(epoch_report(carrier_of(&again), true, true, false, false));
+        assert!(h.core.lease.epoch_held(), "crash: {crash}: no hold");
+    }
+}
+
+/// A write of the release record is under way when the lease is taken again:
+/// the claim does not clear the record ahead of it, but behind it.
+#[test]
+fn a_claim_clears_the_release_record_behind_a_write_under_way() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    let old = h.core.lease.held.as_ref().unwrap().0.clone();
+    let release = handoff_release_in_flight(&mut h);
+    h.step(Event::S3 {
+        op: release,
+        result: S3Result::LeasePut(Ok(tag())),
+    });
+    h.advance(30_000);
+    h.manual_release_record = true;
+    let record = h.core.pr.release_record;
+    h.core.write_release_record(record, &mut Vec::new());
+    acquires_over(&mut h, &old.released());
+    let out = land_release_record(&mut h, record);
+    assert_eq!(release_record_writes(&out), vec![None], "{out:?}");
+    land_release_record(&mut h, None);
+    assert_eq!(h.meta.lease_released(), None);
+    assert_eq!(h.core.pr.release_record, None);
+}
+
 /// The renewal CAS a kept own re-read makes: no answer keeps the node fenced
 /// and waiting; a conflict (the late PUT landed) reads again and finds the
 /// release landed.

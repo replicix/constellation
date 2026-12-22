@@ -3653,7 +3653,12 @@ member then gets S3 back 30 s before the holder. Before ADR-98 every one but
 `lost-activation` (two nodes; three and four with `-3` and `-4`, the last with
 two such members) loses the epoch's activation at a member, and for most of
 the outage every answer to its questions (ADR-99,
-`a_lost_activation_leaves_one_authority`). Seeds 545 and 652 of the two-node
+`a_lost_activation_leaves_one_authority`). `let-go` (two nodes) and `let-go-3`
+(three) have the holder renew its lease after its ack and release it before it
+hears the activation; it then loses S3 for 3 s. In `let-go-s3-up` it keeps S3.
+Before the fix 66, 66 and 21 of the first 100 seeds failed, with two
+authorities, answered ops missing from the log, or ops run again
+(`a_lease_released_after_the_ack_leaves_one_authority`). Seeds 545 and 652 of the two-node
 labels `lost-activation`, `late-proposal`, `late-proposal-promised` and
 `two-proposers` are expected to fail ("returned before ... but follows it in
 the log") until a lone node's lease carries a mark (ADR-50 covers the lone

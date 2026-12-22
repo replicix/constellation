@@ -159,6 +159,83 @@ pub enum OtherProposal {
     /// most of the outage no answer comes back. With four nodes, two such
     /// members.
     Lost,
+    /// None, but the holder acks with a renewal out, S3 answers it again (a
+    /// daemon whose last round failed acks without asking S3), and it flushes
+    /// and lets the renewed lease go before it hears the activation
+    /// (`let_go`).
+    LetGo,
+}
+
+thread_local! {
+    /// The last run's activation reached a holder that had released the lease
+    /// renewed after its ack (`OtherProposal::LetGo`).
+    pub static LET_GO: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`OtherProposal::LetGo`]: S3 is away from the holder for another
+/// `holder_ms` from the activation on; the others reach it.
+async fn let_go(cluster: Arc<Cluster>, holder_ms: u64, note: &impl Fn(String)) {
+    LET_GO.with(|l| l.set(false));
+    let bucket = &cluster.env.bucket;
+    let ids = cluster.ids();
+    let renewing = || {
+        let id = bucket.peek_lease()?.holder;
+        let view = ids.contains(&id).then(|| cluster.get(id).view())?;
+        let out = view.job_phase.is_some_and(|p| p.starts_with("Renew"));
+        (view.s3_held.is_some() && out).then_some(id)
+    };
+    let mut waited = 0;
+    let holder = loop {
+        if let Some(id) = renewing() {
+            break id;
+        }
+        waited += 1;
+        if waited > 30_000 {
+            return note("let-go: no renewal".into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    let others: Vec<NodeId> = ids.iter().copied().filter(|n| *n != holder).collect();
+    let cut_others = |cut| others.iter().for_each(|n| bucket.set_cut(*n, cut));
+    cut_others(true);
+    let formed = try_form(&cluster, &ids, &[holder], others.first().copied());
+    let carried = cluster.get(others[0]).shared.epoch.lock().unwrap().carrier;
+    let (Formation::Formed(members, _), Some(carried)) = (formed, carried) else {
+        cut_others(false);
+        return note("let-go: no epoch, or none with a lease".into());
+    };
+    let node = cluster.get(holder);
+    drop(node.control(constellation_authority::Control::Flush));
+    for _ in 0..5_000 {
+        if node.view().s3_held.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let object = bucket.peek_lease().expect("a lease");
+    LET_GO.with(|l| {
+        l.set(
+            object.released
+                && (object.holder, object.epoch) == (carried.node, carried.epoch)
+                && object.expires_unix_ms != carried.expires_unix_ms,
+        );
+    });
+    note(format!(
+        "t={} epoch of {members:?} carries {carried:?}; the holder hears it with the lease {} \
+         (epoch {}, expires {}); S3 away from it for {holder_ms}ms",
+        cluster.env.clock.elapsed_ms(),
+        if object.released { "released" } else { "held" },
+        object.epoch,
+        object.expires_unix_ms,
+    ));
+    bucket.set_cut(holder, holder_ms > 0);
+    resolve_promised(&cluster, &ids);
+    // (The holder handles it first.)
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    cut_others(false);
+    tokio::time::sleep(Duration::from_millis(holder_ms)).await;
+    bucket.set_cut(holder, false);
+    unfreeze_after_heal(&cluster, &ids).await;
 }
 
 /// The fault: see `FaultKind::LateProposal`. What the member does is the
@@ -171,6 +248,9 @@ pub async fn late_proposal(
     log: Arc<Mutex<Vec<String>>>,
 ) {
     let note = |s: String| log.lock().unwrap().push(s);
+    if other == OtherProposal::LetGo {
+        return let_go(cluster, holder_ms, &note).await;
+    }
     let Some(lease) = super::node::read_lease(&cluster.env.bucket).await else {
         note(format!("t={at_ms} late-proposal: no lease yet"));
         return;
@@ -191,7 +271,7 @@ pub async fn late_proposal(
         cluster.env.bucket.set_cut(*n, true);
     }
     let unheard: Vec<NodeId> = match other {
-        OtherProposal::LateActive => Vec::new(),
+        OtherProposal::LateActive | OtherProposal::LetGo => Vec::new(),
         OtherProposal::Lost => ids
             .iter()
             .copied()

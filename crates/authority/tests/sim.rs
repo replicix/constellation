@@ -462,6 +462,9 @@ fn replay_seed() {
         Ok("lost-activation") => late_proposal_config(2, sim::epochs::OtherProposal::Lost),
         Ok("lost-activation-3") => late_proposal_config(3, sim::epochs::OtherProposal::Lost),
         Ok("lost-activation-4") => late_proposal_config(4, sim::epochs::OtherProposal::Lost),
+        Ok("let-go") => let_go_config(2, 3_000),
+        Ok("let-go-3") => let_go_config(3, 3_000),
+        Ok("let-go-s3-up") => let_go_config(3, 0),
         Ok("two-proposers") => late_proposal_config(2, sim::epochs::OtherProposal::Own),
         Ok("two-proposers-3") => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         Ok("flex-long") => flex_config(),
@@ -8367,6 +8370,37 @@ fn a_lost_activation_leaves_one_authority() {
     }
 }
 
+/// The holder renews the lease after its ack and releases it before it hears
+/// the activation, which carries the lease as acked. Anyone may take a released
+/// lease, so it holds no epoch with it: else two authorities, and answered ops
+/// missing from the log or run again. The seeds with S3 up failed so.
+fn let_go_config(nodes: u64, holder_ms: u64) -> SimConfig {
+    let mut config = late_proposal_config(nodes, sim::epochs::OtherProposal::LetGo);
+    config.faults[0].kind = FaultKind::LateProposal {
+        other: sim::epochs::OtherProposal::LetGo,
+        for_ms: 0,
+        holder_ms,
+    };
+    config
+}
+
+#[test]
+fn a_lease_released_after_the_ack_leaves_one_authority() {
+    let run = |seed, nodes, holder_ms| {
+        run_seed(seed, let_go_config(nodes, holder_ms))
+            .unwrap_or_else(|e| panic!("{nodes} nodes, {holder_ms} ms, seed {seed}: {e}"));
+        sim::epochs::LET_GO.with(|l| l.get())
+    };
+    for seed in [450, 560, 582, 784, 955, 1046, 1048] {
+        assert!(run(seed, 3, 0), "seed {seed}: the lease was not let go");
+    }
+    let forced = (0..12)
+        .flat_map(|seed| [(seed, 2), (seed, 3)])
+        .filter(|(seed, nodes)| run(*seed, *nodes, 3_000))
+        .count();
+    assert!(forced >= 18, "the lease was let go in {forced} of 24 runs");
+}
+
 /// A member that has not heard its epoch's activation loses the holder and
 /// sees it again. It stays promised (`EpochMachine::note_live_members`):
 /// frozen, it would pass for a member of an activated epoch, take the lease
@@ -10018,6 +10052,9 @@ fn base_config(label: &str) -> SimConfig {
         "lost-activation" => late_proposal_config(2, sim::epochs::OtherProposal::Lost),
         "lost-activation-3" => late_proposal_config(3, sim::epochs::OtherProposal::Lost),
         "lost-activation-4" => late_proposal_config(4, sim::epochs::OtherProposal::Lost),
+        "let-go" => let_go_config(2, 3_000),
+        "let-go-3" => let_go_config(3, 3_000),
+        "let-go-s3-up" => let_go_config(3, 0),
         "two-proposers" => late_proposal_config(2, sim::epochs::OtherProposal::Own),
         "two-proposers-3" => late_proposal_config(3, sim::epochs::OtherProposal::Own),
         "metered-shared" => metered_shared_config(),

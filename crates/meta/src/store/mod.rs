@@ -1785,6 +1785,16 @@ impl Meta {
         self.sync()
     }
 
+    /// [`Self::kv_set_durable`] of several keys, in one transaction.
+    pub fn kv_set_all_durable(&self, pairs: &[(&str, &str)]) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        for (key, value) in pairs {
+            kv_set_tx(&mut tx, &self.local, key, value);
+        }
+        tx.commit()?;
+        self.sync()
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetaError> {
         let path = path.as_ref();
         // A store fault an earlier run recorded: refused while it stands.

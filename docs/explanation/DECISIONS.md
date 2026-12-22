@@ -784,8 +784,8 @@ shutdown, an epoch hold, no honour left) it gives the lease up instead of
 keeping it. A release that failed with a conflict was answered: no late PUT
 is behind it, and its re-read keeps the lease on the read alone. A renewal
 sent before a give-up may have landed without its answer: the give-up covers
-its expiry (`PromiseState::given_up_renewed`), so an epoch carrying it has a
-given-up lease, refuses writes and is owed its move.
+every lease of that lease epoch, so an epoch carrying it has a given-up lease,
+refuses writes and is owed its move.
 
 The bound: the wait ends at the first conclusive read, or when the held
 lease's honour runs out (`honour_left <= expiry_margin`), where the old
@@ -11534,6 +11534,14 @@ the rows, and ops the holder had answered were lost.
   could have activated the epoch.
 - `Action::EpochClose` names the epoch it was decided for, and whether that was
   merely promised then. It closes no other, and none whose state has changed.
+- The activation carries the holder's lease as it was at the ack. A round that
+  was under way may renew it after that, and the lease may then be released
+  before the activation arrives. A released lease can be claimed without
+  promises, so the holder takes no hold on it: it compares the lease *epoch* of
+  the released lease and the carried one, not their ends. The renewed end can
+  even be the earlier one, after a backward step of the clock. This node may
+  take the lease again at the same lease epoch; that ends the release, in
+  memory and, in the write of the claim's gate fact, on disk.
 
 **Consequences**: a lost activation costs one question at the next round. If
 the proposer dies after the members acked and before any of them heard of the

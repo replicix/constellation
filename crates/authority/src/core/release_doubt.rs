@@ -77,10 +77,6 @@ pub(crate) struct ReleaseUnresolved {
     timer: Option<TimerId>,
     /// Outstanding probes: the peer and the honour time the probe was sent.
     probes: BTreeMap<OpId, (NodeId, HonourMs)>,
-    /// The `expires_unix_ms` of every renewal CAS sent: one that landed
-    /// without its answer names this node under that expiry, and a give-up
-    /// must cover it (`PromiseState::given_up_renewed`).
-    renewals: Vec<i64>,
 }
 
 /// A read of the lease object offered to the decision table.
@@ -179,7 +175,7 @@ impl Core {
                     error = %e.0,
                     "lease re-read failed after a release in doubt; giving the lease up"
                 );
-                self.give_up_release_in_doubt(now, &mine, &[], replica, out);
+                self.give_up_release_in_doubt(now, &mine, replica, out);
                 self.release_job_tail(now, kind, replica, out);
             }
             Err(e) => {
@@ -214,7 +210,6 @@ impl Core {
             tries: 0,
             timer: None,
             probes: BTreeMap::new(),
-            renewals: Vec::new(),
         });
         self.send_release_probes(now, out);
         self.arm_release_reread(now, out);
@@ -223,19 +218,12 @@ impl Core {
     /// Drop the unresolved state: its timer, and its probes (a late reply
     /// is then ignored).
     fn end_release_unresolved(&mut self, out: &mut Vec<Action>) {
-        self.end_release_unresolved_taking_renewals(out);
-    }
-
-    /// As [`Core::end_release_unresolved`], returning the expiries of the
-    /// renewals the wait sent (for a give-up that follows).
-    fn end_release_unresolved_taking_renewals(&mut self, out: &mut Vec<Action>) -> Vec<i64> {
         let Some(st) = self.release_unresolved.take() else {
-            return Vec::new();
+            return;
         };
         if let Some(id) = st.timer {
             self.cancel_timer(id, out);
         }
-        st.renewals
     }
 
     fn arm_release_reread(&mut self, now: Now, out: &mut Vec<Action>) {
@@ -294,11 +282,11 @@ impl Core {
             self.end_release_unresolved(out);
             return;
         };
-        let renewed = self.end_release_unresolved_taking_renewals(out);
+        self.end_release_unresolved(out);
         self.stats.release_unresolved_gave_up += 1;
         match self.lease.held.clone() {
             Some((mine, _)) => {
-                self.give_up_release_in_doubt(now, &mine, &renewed, replica, out);
+                self.give_up_release_in_doubt(now, &mine, replica, out);
                 self.release_job_tail(now, kind, replica, out);
             }
             None => {
@@ -338,9 +326,9 @@ impl Core {
                 waited_ms = self.release_unresolved.as_ref().map(|st| now.wait.since(st.since)),
                 "no read resolved a release in doubt before the lease's honour ended; giving the lease up"
             );
-            let renewed = self.end_release_unresolved_taking_renewals(out);
+            self.end_release_unresolved(out);
             self.stats.release_unresolved_gave_up += 1;
-            self.give_up_release_in_doubt(now, &mine, &renewed, replica, out);
+            self.give_up_release_in_doubt(now, &mine, replica, out);
             self.release_job_tail(now, kind, replica, out);
             return;
         }
@@ -491,7 +479,7 @@ impl Core {
                     "a re-read showed the lease standing after a release in doubt, and the node may not wait for a renewal; giving the lease up"
                 );
                 self.stats.release_unresolved_gave_up += 1;
-                self.give_up_release_in_doubt(now, &mine, &[], replica, out);
+                self.give_up_release_in_doubt(now, &mine, replica, out);
                 self.release_job_tail(now, kind, replica, out);
                 return;
             }
@@ -512,9 +500,9 @@ impl Core {
                 ?waited_ms,
                 "a re-read showed the lease standing only after its honour ended; giving the lease up"
             );
-            let renewed = self.end_release_unresolved_taking_renewals(out);
+            self.end_release_unresolved(out);
             self.stats.release_unresolved_gave_up += 1;
-            self.give_up_release_in_doubt(now, &mine, &renewed, replica, out);
+            self.give_up_release_in_doubt(now, &mine, replica, out);
             self.release_job_tail(now, kind, replica, out);
             return;
         }
@@ -552,9 +540,6 @@ impl Core {
         let mut renewed = self.lease.renewed_lease(now, &self.cfg, &cur);
         self.clear_covered_tail(&mut renewed);
         self.stats.release_unresolved_renewals += 1;
-        if let Some(st) = self.release_unresolved.as_mut() {
-            st.renewals.push(renewed.expires_unix_ms);
-        }
         let op = self.issue_s3(
             S3Op::LeaseSwap {
                 lease: renewed.clone(),
@@ -619,25 +604,15 @@ impl Core {
         &mut self,
         now: Now,
         mine: &Lease,
-        renewed: &[i64],
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
-        // A renewal CAS that was sent may have landed without its answer:
-        // the object then names this node under the renewed expiry, and an
-        // epoch carrying that lease has no holder either.
-        let carried_mine = self.epoch_carries(mine)
-            || renewed.iter().any(|&x| {
-                self.epoch_carries(&Lease {
-                    expires_unix_ms: x,
-                    ..mine.clone()
-                })
-            });
+        // (By the lease epoch: a renewal CAS that was sent may have landed
+        // without its answer, and an epoch carrying that lease has no holder
+        // either.)
+        let carried_mine = self.epoch_carries_mine_of(mine.epoch);
         self.pr.released = Some((mine.epoch, mine.expires_unix_ms));
         self.pr.given_up = self.pr.released;
-        self.pr
-            .given_up_renewed
-            .extend(renewed.iter().map(|&x| (mine.epoch, x)));
         self.lease.released();
         self.owe_given_up_move(carried_mine, replica);
         self.drop_unexecuted_parks(now, replica, out);
