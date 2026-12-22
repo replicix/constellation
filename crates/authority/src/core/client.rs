@@ -6020,6 +6020,17 @@ impl Core {
                     // when the stream is this node's own; `submit`'s order:
                     // the stream takes it, the client is answered from there.
                     super::delegate::RecallPlan::Hold(_) => {
+                        // This node is the sequencer the stream would ask. The
+                        // caller found no outcome of the rid here, and if no
+                        // executed answer waits for it either, it has not run:
+                        // `Held { yours }`, as a delegate's forward hears it.
+                        if !self.rid_answer_parked(rid) {
+                            if let Some(c) =
+                                (self.clients.get_mut(&rid)).filter(|c| !c.may_run_here())
+                            {
+                                c.sequencer_says_mine();
+                            }
+                        }
                         if !self.offer_to_own_delegation(now, rid, replica, out) {
                             // The stream does not take it yet (the op was sent
                             // to a sequencer that may have run it, or the stream
