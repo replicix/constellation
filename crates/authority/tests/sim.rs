@@ -342,6 +342,8 @@ fn replay_seed() {
         Ok("barrier-forwarded-b") => barrier_forwarded_b_config(),
         Ok("barrier-forwarded-c") => barrier_forwarded_c_config(),
         Ok("far-root-writes-paused") => far_root_writes_paused_config(),
+        Ok("far-root-own-appends") => far_root_own_appends_config(),
+        Ok("far-root-own-appends-dark") => far_root_own_appends_dark_config(),
         Ok("far-root-writes-shared") => far_root_writes_shared_config(),
         Ok("far-root-writes-shared-designee-runs") => far_root_writes_shared_designee_runs_config(),
         Ok("far-root-writes-cross") => far_root_writes_cross_config(),
@@ -2125,6 +2127,56 @@ fn far_root_writes_paused_config() -> SimConfig {
             },
         ],
         ..far_root_writes_config()
+    }
+}
+
+/// ADR-39/ADR-55: the root's own stream beside appends that never ship. The
+/// root loses S3 alone at 3 s, so its peers go on streaming rows to it, which
+/// it appends and cannot ship, while its own clients write `d1`. A peer takes
+/// the lease; the link between nodes 2 and 3 is down around the takeover, so
+/// the new root has the old root's own stream before the other delegate's
+/// rows. An own-stream op answered on such an append reaches the new root
+/// without its cause (the causal cut).
+fn far_root_own_appends_config() -> SimConfig {
+    SimConfig {
+        ops_per_client: 60,
+        names: 12,
+        faults: vec![
+            ScheduledFault {
+                at_ms: 3_000,
+                kind: FaultKind::CutS3 {
+                    node: 1,
+                    for_ms: 12_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 8_000,
+                kind: FaultKind::Partition {
+                    a: 2,
+                    b: 3,
+                    for_ms: 8_000,
+                },
+            },
+        ],
+        ..far_root_writes_config()
+    }
+}
+
+/// `far-root-own-appends` with S3 gone for every node, for longer than an
+/// op's deadline: nobody can take the lease over, no append ships, and an
+/// own-stream op that waits for one ends at its deadline.
+fn far_root_own_appends_dark_config() -> SimConfig {
+    SimConfig {
+        faults: (1..=3)
+            .map(|node| ScheduledFault {
+                at_ms: 3_000,
+                kind: FaultKind::CutS3 {
+                    node,
+                    for_ms: 25_000,
+                },
+            })
+            .collect(),
+        ..far_root_own_appends_config()
     }
 }
 
@@ -9230,6 +9282,8 @@ fn base_config(label: &str) -> SimConfig {
         "far" | "backup-far" => far_config(),
         "far-root-writes" => far_root_writes_config(),
         "far-root-writes-paused" => far_root_writes_paused_config(),
+        "far-root-own-appends" => far_root_own_appends_config(),
+        "far-root-own-appends-dark" => far_root_own_appends_dark_config(),
         "far-root-writes-shared" => far_root_writes_shared_config(),
         "far-root-writes-shared-designee-runs" => far_root_writes_shared_designee_runs_config(),
         "far-root-writes-cross" => far_root_writes_cross_config(),
