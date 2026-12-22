@@ -5270,8 +5270,12 @@ impl Core {
     }
 
     /// Whether an acquisition for a lock request could take another node's
-    /// lease over (`AuthorityMode::admit_acquire`, `LeaseState::classify`). A
-    /// forward-only node may: it leaves a live holder its lease, not a dead one.
+    /// lease over (`AuthorityMode::admit_acquire`, `LeaseState::classify`).
+    ///
+    /// A forward-only node counts: it is admitted without the right to ask a
+    /// live holder for its lease, so it takes only one that is free or has run
+    /// out. Were it left out, its request behind a dead root would wait for
+    /// ever where no other node comes along to take over.
     fn lock_may_take_over(&self) -> bool {
         !self.mode.suspended
             && !self.cfg.single_writer

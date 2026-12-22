@@ -618,8 +618,44 @@ fn looks_before_the_ttl_is_over_do_not_put_the_next_one_off() {
     assert_eq!(acquired, Some(TTL_MS - 7_500), "lease reads at {reads:?}");
 }
 
-/// A node that may take over no lease does not look at one for that; one that
-/// only prefers to forward may (`mode.rs`: a lease nobody holds), and does.
+/// However long a rule held the takeover back, a lease that comes free is asked
+/// for within one ttl and one retry: one let go, and one of a new holder that
+/// died after a single renewal.
+#[test]
+fn a_lease_that_comes_free_late_is_asked_for_within_a_ttl() {
+    let mut worst = [0; 2];
+    for (new_holder, worst) in worst.iter_mut().enumerate() {
+        for change in (30_000..60_000).step_by(700) {
+            let (mut h, dir) = delegate_of_a_dead_root();
+            let end = h.now.0 + TTL_MS as i64;
+            let out = lock(&mut h, 980, dir);
+            let r = alone(&mut h, out, 100_000, 10, |t| {
+                let mut l = root_lease(end);
+                if t >= change && new_holder == 1 {
+                    l.epoch = 2;
+                    l.expires_unix_ms += change as i64;
+                } else if t >= change {
+                    l.released = true;
+                }
+                Some(l)
+            });
+            // (A read under way at the change still shows the old lease.)
+            let free = change + new_holder as u64 * TTL_MS;
+            assert!(
+                !r.claims.iter().any(|t| (change + 10..free).contains(t)),
+                "asked for a live lease: {r:?}"
+            );
+            let asked = r.claims.iter().find(|t| **t >= free).expect("never asked");
+            *worst = (*worst).max(asked - free);
+        }
+    }
+    assert!(worst.iter().all(|w| *w <= TTL_MS + 500), "{worst:?}");
+}
+
+/// A node that may take over no lease does not look at one for that. A
+/// forward-only node may take one nobody holds any more
+/// (`AuthorityMode::admit_acquire`: admitted, without asking a holder), and if
+/// it did not look, its request would wait for ever behind a dead root.
 #[test]
 fn only_a_node_that_may_claim_looks_at_the_lease() {
     for (who, looks) in [
