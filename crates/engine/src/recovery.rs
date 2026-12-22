@@ -2271,4 +2271,58 @@ mod tests {
         commit(None).unwrap();
         assert_eq!(meta.getattr(ino).unwrap().unwrap().size, 17);
     }
+
+    #[tokio::test]
+    async fn a_deleted_inodes_copy_is_named_after_it() {
+        let mut x = Export::new();
+        let gone: Ino = (5 << 40) | 7;
+        x.op = MutateOp::SetManifest {
+            ino: gone,
+            base_manifest: None,
+            manifest: EXPORT.to_vec(),
+            size: 17,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        assert!(x.run(At::Content, 7).await);
+        let dir = x.meta.lookup(ROOT_INO, CONFLICT_DIR).unwrap().expect("dir");
+        assert_eq!(
+            names_in(&x.meta, dir.ino),
+            vec![conflict_dentry_name(
+                &format!("ino-{gone}"),
+                2,
+                7,
+                x.rid.seq
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_view_root_takes_no_copy() {
+        let x = local_file("setattr");
+        let gone = x.meta.mkdir(ROOT_INO, "gone", 0o755, 0, 0).unwrap().ino;
+        x.meta.rmdir(ROOT_INO, "gone").unwrap();
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        assert!(materialize_remote(
+            &x.meta,
+            &x.core(At::Content),
+            &x.forward,
+            2,
+            x.rid,
+            &x.op,
+            &refusal,
+            &[gone],
+        )
+        .await
+        .unwrap());
+        let d = x.meta.lookup(x.parent, "d").unwrap().unwrap().ino;
+        let dir = x.meta.lookup(d, CONFLICT_DIR).unwrap().expect("beside");
+        assert_eq!(
+            names_in(&x.meta, dir.ino),
+            vec![conflict_dentry_name("f", 2, 7, x.rid.seq)]
+        );
+    }
 }
