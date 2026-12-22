@@ -1586,6 +1586,137 @@ mod tests {
         }
     }
 
+    /// Facts the bucket has but does not deliver are no unknown facts: the
+    /// bootstrap fails, and is tried again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_whose_facts_cannot_be_fetched_is_not_loaded() {
+        use crate::mtree_publish::LOG_FACTS;
+        use constellation_store_s3::{CommitChain, SHARD0};
+        use object_store::ObjectStoreExt;
+        let store = StdArc::new(InMemory::new());
+        let backend = store.clone() as StdArc<dyn ObjectStore>;
+        let mut a = node(&store, 1);
+        let chain = CommitChain::new(backend.clone());
+        let mut commits = Vec::new();
+        for n in 0..2 {
+            run_batch(&a.meta, &batch(n, "v"));
+            a.sync().await;
+            a.driver.publish().await.unwrap();
+            let head = chain.discover_head(0).await.unwrap().unwrap();
+            commits.push(chain.get(head).await.unwrap().unwrap());
+        }
+        // The namespace of the second commit, whose nodes are all in its own
+        // packs, and the facts of the first. Its packs are gone, their
+        // indices are not.
+        let mut next = commits[1].clone();
+        next.seq += 1;
+        next.applied = commits[0].applied;
+        next.roots = [
+            (SHARD0, commits[1].root(SHARD0)),
+            (LOG_FACTS, commits[0].root(LOG_FACTS)),
+        ]
+        .into_iter()
+        .map(|(shard, root)| (shard.to_string(), root.unwrap().to_hex()))
+        .collect();
+        chain.create(&next).await.unwrap();
+        for pack in commits[0].pack_hashes().unwrap() {
+            let key = constellation_store_s3::layout::pack(&pack.to_hex());
+            backend.delete(&key).await.unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fresh.db");
+        let error = bootstrap(&db, &LogStore::new(backend)).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("what the log answered"),
+            "{error:#}"
+        );
+        assert!(!db.exists(), "a half-loaded replica stayed");
+    }
+
+    /// What a publish costs with few and with many requesters, each with the
+    /// same number of outcomes in all. Ignored: a measurement, run by hand in
+    /// release with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn publish_cost_by_requesters() {
+        use constellation_meta::{LogRecord, Rid, TouchSet};
+        const OUTCOMES: u64 = 200_000;
+        const ROUNDS: u32 = 40;
+        for requesters in [4u64, 1_000, 20_000] {
+            let backend: StdArc<dyn ObjectStore> = StdArc::new(InMemory::new());
+            let meta = Arc::new(Meta::open_in_memory().unwrap());
+            meta.set_node_prefix(1).unwrap();
+            let each = OUTCOMES / requesters;
+            let mkdir = |name: String, ino| LogRecord::Mkdir {
+                parent: 1,
+                name,
+                ino,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 1,
+            };
+            let mut records = vec![mkdir("d".into(), 999_999)];
+            for node in 0..requesters {
+                let node = 100 + node;
+                records.extend((1..=each).map(|seq| LogRecord::Completed {
+                    rid: Rid {
+                        node,
+                        incarnation: 1,
+                        seq,
+                    },
+                }));
+                records.push(LogRecord::RequesterFloor {
+                    node,
+                    incarnation: 1,
+                    floor: each / 2,
+                    pins: Vec::new(),
+                });
+                records.push(LogRecord::InboxAck {
+                    epoch: 1,
+                    node,
+                    n: each,
+                    i: 0,
+                });
+            }
+            let apply = |seq: u64, records: &[LogRecord]| {
+                let none = TouchSet::default();
+                meta.apply_segment_rows(seq, 1, seq, &[], &[], records, &none)
+                    .unwrap();
+            };
+            apply(1, &records);
+            let (mut publisher, _nodes) = publisher(&meta, &backend, 1);
+            let t = std::time::Instant::now();
+            assert!(publisher.publish(1).await.unwrap().is_some());
+            let first = t.elapsed();
+            let mut took = Vec::new();
+            for round in 0..ROUNDS {
+                // One directory, and two outcomes of each of ten requesters.
+                let mut records = vec![mkdir(format!("r{round}"), 1_000_000 + u64::from(round))];
+                for i in 0..20u64 {
+                    records.push(LogRecord::Completed {
+                        rid: Rid {
+                            node: 100 + (u64::from(round) * 7 + i / 2) % requesters,
+                            incarnation: 1,
+                            seq: each + 1 + u64::from(round) * 20 + i,
+                        },
+                    });
+                }
+                apply(2 + u64::from(round), &records);
+                let t = std::time::Instant::now();
+                assert!(publisher.publish(1).await.unwrap().is_some());
+                took.push(t.elapsed());
+            }
+            took.sort();
+            eprintln!(
+                "{requesters} requesters, {OUTCOMES} outcomes: first publish {first:?}, \
+                 then p50 {:?}, p90 {:?}",
+                took[took.len() / 2],
+                took[took.len() * 9 / 10]
+            );
+        }
+    }
+
     /// Table-by-table equality of two replicas' shared state, reporting
     /// only the rows that differ (a full dump buries them in manifests).
     fn assert_replicas_equal(got: &Meta, want: &Meta) {
