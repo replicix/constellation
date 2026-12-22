@@ -120,7 +120,6 @@ use crate::credentials::{is_awaiting_unlock, unlock_params};
 use crate::node::{Drift, NodeEngine, NodeEngines, Replacement};
 use async_trait::async_trait;
 use constellation_control::fd::OwnedFd;
-use constellation_control::methods::FsList;
 use constellation_control::proto::types::{
     Ack, CloneParams, DeleteParams as BrowseDeleteParams, DirectoryListing, FileStat,
     FsCreateParams, FsCreated, FsListing, FsUnlockParams, HandoffParams, HandoffReport,
@@ -1485,11 +1484,30 @@ fn incarnation(pod: &Pod) -> String {
     format!("{uid}/{container}")
 }
 
+/// The control client of a relay: the socket one, or a test's in-memory one.
+trait RelayClient: ControlClient {
+    fn is_connected(&self) -> bool;
+}
+
+impl RelayClient for SocketControlClient {
+    fn is_connected(&self) -> bool {
+        SocketControlClient::is_connected(self)
+    }
+}
+
+#[cfg(test)]
+impl RelayClient for crate::control_client::InMemoryControl {
+    fn is_connected(&self) -> bool {
+        true
+    }
+}
+
 /// One live relay into one pod incarnation.
 struct Relay {
     uid: String,
-    client: Arc<SocketControlClient>,
-    process: kube::api::AttachedProcess,
+    client: Arc<dyn RelayClient>,
+    /// The exec behind `client`; a test's relay has none.
+    process: Option<kube::api::AttachedProcess>,
     /// The fingerprint of the credentials this process last unlocked the
     /// incarnation with ([`replicix_csi_common::credentials::fingerprint`]); `None`:
     /// not by this process (it may need none, or another controller
@@ -1499,7 +1517,9 @@ struct Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.process.abort();
+        if let Some(process) = &self.process {
+            process.abort();
+        }
     }
 }
 
@@ -1664,7 +1684,7 @@ impl EnginePodManager {
         Ok(Relay {
             uid,
             client: Arc::new(SocketControlClient::new(client).with_timeout(timeout)),
-            process,
+            process: Some(process),
             unlocked: Mutex::new(None),
         })
     }
@@ -1912,11 +1932,7 @@ impl EnginePodManager {
         let uuid = match labelled {
             Some(uuid) => uuid,
             None => {
-                let listing = relay
-                    .client
-                    .raw()
-                    .call_bounded::<FsList>(Default::default(), Duration::from_secs(30))
-                    .await?;
+                let listing = relay.client.fs_list().await?;
                 // An engine pod's registry is empty: the one entry is the
                 // filesystem the daemon serves.
                 let Some(own) = listing.filesystems.iter().find(|f| f.name.is_none()) else {
@@ -3365,8 +3381,8 @@ struct PoolClient {
 }
 
 impl PoolClient {
-    fn c(&self) -> &SocketControlClient {
-        &self.relay.client
+    fn c(&self) -> &dyn RelayClient {
+        self.relay.client.as_ref()
     }
 }
 

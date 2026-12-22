@@ -2451,6 +2451,13 @@ mod tests {
                     .push(body["message"].as_str().unwrap_or_default().to_string());
                 return json(201, &body);
             }
+            if path.ends_with("/persistentvolumes") {
+                return json(
+                    200,
+                    &serde_json::json!({"apiVersion": "v1", "kind": "PersistentVolumeList",
+                        "metadata": {}, "items": []}),
+                );
+            }
             if let Some((_, node)) = path.split_once("/nodes/") {
                 return match store.nodes.iter().any(|n| n == node) {
                     true => json(
@@ -2941,6 +2948,192 @@ mod tests {
             r.hold(POD, &current(&store)).await.unwrap(),
             Held::Yes(_)
         ));
+    }
+
+    /// The fake API has no exec: what `attach` finds is a relay already
+    /// there, into the pod as it is now, answered by `fs`.
+    fn seed_relay(r: &EnginePodManager, store: &Arc<Mutex<PodStore>>, fs: &Arc<InMemoryControl>) {
+        let relay = Relay {
+            uid: current(store).metadata.uid.unwrap(),
+            client: fs.clone(),
+            process: None,
+            unlocked: Mutex::new(None),
+        };
+        r.relays
+            .lock()
+            .unwrap()
+            .insert(POD.to_string(), Arc::new(relay));
+    }
+
+    /// A running pod of a pool, as far as a reap and a roll look: labelled,
+    /// and made by other settings than the replica's.
+    fn pool_pod() -> Arc<Mutex<PodStore>> {
+        let store = running_pod(&[]);
+        {
+            let mut s = store.lock().unwrap();
+            let mut pod = s.pod.clone().unwrap();
+            pod.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert(LABEL_FS_UUID.into(), "fs-1".into());
+            s.put(pod);
+        }
+        store
+    }
+
+    fn hanging() -> Arc<InMemoryControl> {
+        let fs = Arc::new(InMemoryControl::default());
+        fs.set_unshipped(Some(UnshippedReport::default()));
+        fs.hang_next_leave();
+        fs
+    }
+
+    fn leaves_sent(fs: &InMemoryControl) -> usize {
+        fs.calls()
+            .iter()
+            .filter(|(m, _)| *m == "node.leave")
+            .count()
+    }
+
+    /// The hung leave ends well: the retry this replica started on its own
+    /// deletes the pod, without sending a second one.
+    async fn followed_to_the_end(
+        r: &EnginePodManager,
+        store: &Arc<Mutex<PodStore>>,
+        fs: &Arc<InMemoryControl>,
+    ) {
+        assert!(r.leaving(POD));
+        assert_eq!(store.lock().unwrap().count(&Method::DELETE), 0);
+        assert!(store
+            .lock()
+            .unwrap()
+            .annotation(ANNOTATION_RETIRING)
+            .is_some());
+        fs.finish_hung_leave(true);
+        seed_relay(r, store, fs);
+        tokio::time::sleep(RETRY_MIN * 2).await;
+        assert!(
+            store.lock().unwrap().pod.is_none(),
+            "nothing came back to it"
+        );
+        assert_eq!(leaves_sent(fs), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reap_follows_a_leave_that_is_still_running() {
+        let store = pool_pod();
+        let r = replica(&store, "replica-a");
+        let fs = hanging();
+        seed_relay(&r, &store, &fs);
+        assert!(!r.reap(POD).await.unwrap());
+        followed_to_the_end(&r, &store, &fs).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_roll_follows_a_leave_that_is_still_running() {
+        let store = pool_pod();
+        let r = replica(&store, "replica-a");
+        let fs = hanging();
+        seed_relay(&r, &store, &fs);
+        assert!(!r.roll_if_drifted(POD).await.unwrap());
+        followed_to_the_end(&r, &store, &fs).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_pool_record_follows_a_leave_that_is_still_running() {
+        let store = pool_pod();
+        let r = replica(&store, "replica-a");
+        let fs = hanging();
+        seed_relay(&r, &store, &fs);
+        let since = Instant::now().checked_sub(GIVE_UP_AFTER * 2).unwrap();
+        r.bringup_failures
+            .lock()
+            .unwrap()
+            .insert(POD.into(), (since, GIVE_UP_PASSES));
+        let record = PoolRecord {
+            fs_uuid: "fs-1".into(),
+            shard: 0,
+            parameters: BTreeMap::new(),
+            secret: None,
+        };
+        r.note_bringup_failure(POD, &record, PvWord::Unnamed, "gone")
+            .await;
+        followed_to_the_end(&r, &store, &fs).await;
+    }
+
+    /// A client took the relay between the mark and the retire: the mark is
+    /// lifted, unless a leave may be running.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_in_use_lifts_the_mark_unless_a_leave_may_run() {
+        for leaving in [false, true] {
+            let store = running_pod(&[(
+                ANNOTATION_RETIRING,
+                format!("{} {}", hold_key("replica-a"), now_ms()),
+            )]);
+            let r = replica(&store, "replica-a");
+            if leaving {
+                let fenced = r.renew_mark(POD).await.unwrap().unwrap();
+                let answer = Answer::Leaving("under way".into());
+                assert!(!r.delete_if_allowed(POD, fenced, answer).await.unwrap());
+                // Due again, so only the relay stands in the way.
+                tokio::time::sleep(RETRY_MIN * 2).await;
+            }
+            let fs = Arc::new(InMemoryControl::default());
+            seed_relay(&r, &store, &fs);
+            let _client = r.relays.lock().unwrap().get(POD).cloned();
+            let pod = current(&store);
+            assert!(!r.leave_and_delete(POD, &pod).await.unwrap());
+            assert!(fs.calls().is_empty());
+            let mark = store.lock().unwrap().annotation(ANNOTATION_RETIRING);
+            assert_eq!(mark.is_some(), leaving);
+        }
+    }
+
+    /// What a replica knew of a leave is gone with its process, and its mark
+    /// lapses: the next one asks the engine, sends nothing while the leave
+    /// runs, and keeps the pod, as it does if the engine says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_replica_asks_before_it_deletes_a_leaving_pod() {
+        for reachable in [true, false] {
+            let stale = now_ms() - (RETIRING_TTL + HOLD_SKEW).as_millis() as u64 - 1;
+            let store = running_pod(&[(
+                ANNOTATION_RETIRING,
+                format!("{} {stale}", hold_key("replica-a")),
+            )]);
+            let r = replica(&store, "replica-b");
+            let fs = hanging();
+            fs.node_leave(LeaveParams {
+                node_id: None,
+                force: false,
+            })
+            .await
+            .unwrap_err();
+            if reachable {
+                seed_relay(&r, &store, &fs);
+            }
+            r.retire_started(POD).await.unwrap();
+            let s = store.lock().unwrap();
+            assert_eq!(s.count(&Method::DELETE), 0);
+            assert!(s.pod.is_some());
+            assert_eq!(leaves_sent(&fs), 1, "only the dead replica's");
+        }
+    }
+
+    /// Nor does a new replica delete a pod whose leave was refused: it asks
+    /// again, and is refused again.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_replica_keeps_a_pod_whose_leave_is_refused() {
+        let store = running_pod(&[]);
+        let r = replica(&store, "replica-b");
+        let fs = Arc::new(InMemoryControl::default());
+        fs.set_unshipped(Some(UnshippedReport::default()));
+        fs.refuse_next_leaves(1);
+        seed_relay(&r, &store, &fs);
+        r.retire_started(POD).await.unwrap();
+        assert_eq!(leaves_sent(&fs), 1);
+        let s = store.lock().unwrap();
+        assert_eq!(s.count(&Method::DELETE), 0);
+        assert!(s.pod.is_some());
     }
 
     /// A pod whose engine cannot be asked stays, and says so.
