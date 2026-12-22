@@ -3653,7 +3653,15 @@ member then gets S3 back 30 s before the holder. Before ADR-98 every one but
 `lost-activation` (two nodes; three and four with `-3` and `-4`, the last with
 two such members) loses the epoch's activation at a member, and for most of
 the outage every answer to its questions (ADR-99,
-`a_lost_activation_leaves_one_authority`). `locks-blips-tight` (`locks_survive_s3_blips`, 6 s lease) requires
+`a_lost_activation_leaves_one_authority`). Seeds 545 and 652 of the two-node
+labels `lost-activation`, `late-proposal`, `late-proposal-promised` and
+`two-proposers` are expected to fail ("returned before ... but follows it in
+the log") until a lone node's lease carries a mark (ADR-50 covers the lone
+node). The holder's peer reboots, so the holder answers ops with no backup and
+then loses S3; the peer takes the lease over without them, and they are run
+again when the holder is back. No epoch forms in these two seeds, and the same
+outage without another proposal fails them too. Any other failing seed of
+these labels is a new one. `locks-blips-tight` (`locks_survive_s3_blips`, 6 s lease) requires
 no fenced I/O, at least one replaced epoch and one re-held closed lease
 (`epoch_closed_leases_reheld`); seeds 8, 66 and 568 are pinned
 (`locks_blips_tight_seeds_8_66_and_568_no_grant_lapses`). Sweep-only

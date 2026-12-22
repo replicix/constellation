@@ -685,6 +685,23 @@ mod tests {
         assert!(m.is_active());
     }
 
+    /// Only an activated epoch has a liveness to watch. A merely promised one
+    /// (ADR-99) that froze, or was active once the member is back, would pass
+    /// for an activated one, whose carrier this node does not know; a closed
+    /// one never opens again.
+    #[test]
+    fn a_promised_or_closed_epoch_neither_freezes_nor_thaws() {
+        let mut closed = active(&[1, 2]);
+        closed.close();
+        for mut m in [promised(&[1, 2]), closed] {
+            let before = m.current().cloned();
+            for live in [&[1][..], &[1, 2]] {
+                m.note_live_members(live);
+                assert_eq!(m.current(), before.as_ref(), "{live:?}");
+            }
+        }
+    }
+
     /// Discipline rule 2: open promise forbids S3 takeover, even after
     /// freeze, until close (holders flushed).
     #[test]

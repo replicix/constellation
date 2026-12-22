@@ -8152,6 +8152,18 @@ fn a_lost_activation_leaves_one_authority() {
     }
 }
 
+/// A member that has not heard its epoch's activation loses the holder and
+/// sees it again. It stays promised (`EpochMachine::note_live_members`):
+/// frozen, it would pass for a member of an activated epoch, take the lease
+/// from S3 and stand beside the holder's hold. In seed 901 the member is
+/// also suspended while the epoch forms.
+#[test]
+fn a_promised_member_that_loses_the_holder_stays_promised() {
+    let config = late_proposal_config(2, sim::epochs::OtherProposal::Lost);
+    let report = run_seed(901, config).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(report.epochs_formed, 1);
+}
+
 /// ADR-98, ADR-99: the log alone, the authority sampler silent: every op a
 /// client was told is done is in it, once. Three nodes, so that the rows the
 /// holder answered may be on the third one alone. Before, each of these seeds

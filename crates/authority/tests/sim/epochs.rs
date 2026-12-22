@@ -267,11 +267,7 @@ fn other_proposal(
     let was = node.shared.epoch.lock().unwrap().clone();
     let promise = |id: &str| EpochPromise::new(id, members.to_vec(), Default::default(), 0);
     let formed = was.id.clone().expect("in the epoch");
-    let mut machine = EpochMachine::new();
-    machine.persist_promise(promise(&formed)).expect("acked");
-    if was.active {
-        machine.activate(&formed).expect("activated");
-    }
+    let mut machine = machine_of(&was);
     let took = if other == OtherProposal::Own {
         let own = promise(&format!("{slow}-3"));
         machine.propose(own)
@@ -401,7 +397,30 @@ async fn drive_epoch(
     }
 }
 
-/// Every open member's liveness check: the epoch freezes, or thaws.
+/// The daemon's machine in the state `epoch` is in.
+fn machine_of(epoch: &SimEpoch) -> EpochMachine {
+    let id = epoch.id.as_deref().expect("in an epoch");
+    let mut machine = EpochMachine::new();
+    machine
+        .persist_promise(EpochPromise::new(
+            id,
+            epoch.members.clone(),
+            Default::default(),
+            0,
+        ))
+        .expect("acked");
+    if epoch.active || epoch.frozen {
+        machine.activate(id).expect("activated");
+    }
+    if epoch.frozen {
+        machine.note_live_members(&[]);
+    }
+    machine
+}
+
+/// Every open member's liveness check: the epoch freezes, or thaws. What
+/// becomes of each is the daemon's machine's answer
+/// (`EpochMachine::note_live_members`): a merely promised one stays so.
 fn set_frozen(cluster: &Cluster, members: &[NodeId], frozen: bool) {
     for m in members {
         let node = cluster.get(*m);
@@ -410,14 +429,14 @@ fn set_frozen(cluster: &Cluster, members: &[NodeId], frozen: bool) {
         }
         let changed = {
             let mut e = node.shared.epoch.lock().unwrap();
-            // (A merely promised epoch has no liveness to watch.)
-            if e.active || e.frozen {
-                e.frozen = frozen;
-                e.active = !frozen;
-                true
-            } else {
-                false
+            if e.open {
+                let mut machine = machine_of(&e);
+                let live: &[NodeId] = if frozen { &[] } else { &e.members };
+                machine.note_live_members(live);
+                e.frozen = machine.is_frozen();
+                e.active = machine.is_active();
             }
+            e.open && (e.active || e.frozen)
         };
         if changed {
             node.report_epoch();
