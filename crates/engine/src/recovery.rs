@@ -1133,6 +1133,66 @@ mod tests {
         meta.queue_refused_replay(rid, op, refusal.clone()).unwrap();
     }
 
+    /// A create and the commit of its content, both refused (the name went to
+    /// someone else, the inode never came to be in the log): each has a copy a
+    /// user can list, and the commit's has the content.
+    #[tokio::test]
+    async fn a_refused_commits_copy_shows_its_content() {
+        let meta = Arc::new(Meta::open_in_memory().unwrap());
+        meta.set_node_prefix(2).unwrap();
+        let forward = ForwardState::new(1);
+        let sync_tx = local_core(&meta);
+        meta.create(ROOT_INO, "f1", 0o644, 0, 0).unwrap();
+        let refusal = Refusal {
+            reason: "the name now exists".into(),
+            ts_unix: 7,
+        };
+        let ino = (5 << 40) | 1;
+        let manifest = {
+            use constellation_fs_core::Manifest;
+            use replicix_chunkfmt::ChunkHash;
+            let chunks = [(0u64, ChunkHash::of(b"answered-content"))]
+                .into_iter()
+                .collect();
+            Manifest::from_sparse_chunks(4096, 16, chunks, 64, ChunkHash::of)
+                .0
+                .encode()
+        };
+        let commit = MutateOp::SetManifest {
+            ino,
+            base_manifest: None,
+            manifest: manifest.clone(),
+            size: 16,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        for (seq, op) in [(1, &create_op("f1", ino)), (2, &commit)] {
+            let rid = Rid {
+                node: 2,
+                incarnation: 1,
+                seq,
+            };
+            queue_refused(&meta, rid, op, &refusal);
+            let seq = seq_of(&meta, rid);
+            assert!(
+                materialize_remote(&meta, &sync_tx, &forward, 2, seq, rid, op, &refusal, &[])
+                    .await
+                    .unwrap()
+            );
+        }
+        let dir = meta.lookup(ROOT_INO, CONFLICT_DIR).unwrap().expect("dir");
+        let copies = meta.readdir(dir.ino).unwrap();
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        let with_content = copies
+            .iter()
+            .filter(|c| {
+                meta.getattr(c.ino).unwrap().is_some_and(|a| a.size == 16)
+                    && meta.manifest(c.ino).unwrap() == Some(manifest.clone())
+            })
+            .count();
+        assert_eq!(with_content, 1, "{copies:?}");
+    }
+
     fn forward_rid() -> Rid {
         Rid {
             node: 2,

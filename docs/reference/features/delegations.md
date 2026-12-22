@@ -760,7 +760,13 @@ row (or, for a recall answered rowless for a stream it never installed, in a
 transaction of its own, synced, before the answer) and cleared where the log's
 segment ends the generation (for a root's own stream, at the ack of its shipped
 end): a restart that finds it takes the stream up as the
-remnant of its release and never with a subtree a later grow added. A delegate
+remnant of its release and never with a subtree a later grow added. A root's
+acknowledgement of the release row is its journal's, not the log's: the holder
+keeps the stream (stopped, no subtree) until the log has the row, and streams
+the rows and the release again to a new root, or to the same one if it asks
+again. A holder asked for a stream it has no state for, whose journal holds rows
+of it that the log lacks, answers with the end those rows reach and streams them
+(`deleg_release_rows_restreamed` counts both). A delegate
 that applies the record ends the generation here, and the
 acknowledgements it parked for a row past the cut are aborted (`Busy`: the
 requester retries by rid at the generation's new owner); a park at or below
@@ -1021,7 +1027,9 @@ every grant it holds
 ([ADR-61](../../explanation/DECISIONS.md#adr-61-a-node-leaves-the-roster-only-after-the-log-has-ended-every-grant-it-holds)):
 
 - its own leave releases its streams, and is answered when the root has
-  appended the release rows and journaled the end of each stream. The root's
+  appended the release rows and journaled the end of each stream, and the log
+  has the release rows (a root deposed before it ships them leaves the only copy
+  with the leaving node). The root's
   own leave does the same with its own sticky streams (ADR-55): it appends
   their release rows itself, ends them, and is answered once the rows have
   shipped. Under a

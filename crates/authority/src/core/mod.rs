@@ -1685,6 +1685,10 @@ pub struct Stats {
     /// holds rows of the generation, or held it on another boot), and the
     /// releases of a stream this node restarted after a reboot.
     pub deleg_release_rowless_unseen_sealed: u64,
+    /// A root asked for the release of a stream whose release (or end) this
+    /// node had already given, and whose rows the log still lacks: they were
+    /// streamed again.
+    pub deleg_release_rows_restreamed: u64,
     pub deleg_release_rowless_rebooted: u64,
     pub deleg_release_rowless_lost_dep: u64,
     pub deleg_release_rowless_plain: u64,
