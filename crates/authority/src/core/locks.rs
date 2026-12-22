@@ -8796,6 +8796,17 @@ impl Core {
         self.lock_take_grace_dirs(now, &under, ttl);
     }
 
+    /// Root: release rows of `dirs` were appended without a word on what had
+    /// been granted under them: fenced as in [`Self::lock_fence_unknown`]. A
+    /// row is appended once, so a batch sent again does not repeat it, and a
+    /// subtree granted and released again is fenced again.
+    pub(crate) fn lock_fence_rows(&mut self, now: Now, dirs: &BTreeSet<Ino>) {
+        let dirs: Vec<Ino> = dirs.iter().copied().collect();
+        self.stats.lock_unknown_fences += 1;
+        let ttl = self.lock_ttl_ms().max(0) as u64;
+        self.lock_take_grace_dirs(now, &dirs, ttl);
+    }
+
     /// Delegate: generation `gen`'s first granting renewal carried the
     /// root's remaining grace on the subtree: no new grant there until
     /// it passes (measured from the receipt, which is after the root's

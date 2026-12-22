@@ -94331,6 +94331,129 @@ mod step5_sticky_release {
             .unwrap_or_else(|| format!("no reply: {out:?}"))
     }
 
+    /// Whether root `r` withholds new grants under `dir` now.
+    fn fenced(r: &Harness, dir: constellation_fs_core::Ino) -> bool {
+        let now = r.clk().wait;
+        r.core.lk.grace.iter().any(|(d, u)| *d == dir && *u > now)
+    }
+
+    fn released_row(dir: constellation_fs_core::Ino, idx: u64) -> constellation_meta::DelegateTx {
+        constellation_meta::DelegateTx {
+            idx,
+            rid: None,
+            deps: Position::ZERO,
+            records: vec![LogRecord::SubtreeReleased {
+                node: 3,
+                gen: 7,
+                dir,
+                at: idx - 1,
+            }],
+        }
+    }
+
+    /// Root 2, that knows of stream 7 with the subtrees `a` and `b`.
+    fn root_of_two_subtrees() -> (Harness, Vec<constellation_fs_core::Ino>) {
+        let h = Harness::new(3);
+        let (a, mut grant) = sticky_grant_in_the_log(&h);
+        let (b, rec) = mkdir(&h, "b");
+        grant.push(rec);
+        grant.push(LogRecord::delegate_one(3, 7, b, SubtreeKind::Sticky));
+        let mut r = successor_root(&grant);
+        r.core.cfg.locks = true;
+        assert_eq!(r.core.dl.gens[&7].dir_list().len(), 2);
+        (r, vec![a, b])
+    }
+
+    /// A holder that restarted after it released one of two subtrees sends the
+    /// row with no note. That is not "no locks": the root makes no new grant
+    /// there for a lock's whole time, and only there. A copy of the batch
+    /// lengthens nothing. Fails with a missing note taken as an empty one.
+    #[test]
+    fn a_release_row_without_a_note_fences_its_subtree() {
+        let (mut r, dirs) = root_of_two_subtrees();
+        deliver_stream(&mut r, 3, 7, vec![released_row(dirs[0], 1)], None);
+        assert_eq!(r.core.dl.gens[&7].cursor, 1, "not appended");
+        assert!(fenced(&r, dirs[0]) && !fenced(&r, dirs[1]));
+        let until = r.core.lock_grace_until();
+        assert!(until.since(r.clk().wait) >= r.core.cfg.lock_ttl_ms as i64);
+        r.advance(1_000);
+        deliver_stream(&mut r, 3, 7, vec![released_row(dirs[0], 1)], None);
+        assert_eq!(r.core.lock_grace_until(), until);
+        assert_eq!(r.core.stats.lock_unknown_fences, 1);
+    }
+
+    /// The note of a later release names its own subtree, not the one of the
+    /// row before it; a note that says the locks are unknown names nothing.
+    /// And a note that does name the row's subtree costs no wait.
+    #[test]
+    fn a_note_speaks_only_for_the_subtrees_it_names() {
+        let note = |dirs: &[constellation_fs_core::Ino], unknown| {
+            Some(constellation_meta::locks::ReleaseNote {
+                dirs: dirs.to_vec(),
+                locks_unknown: unknown,
+                ..Default::default()
+            })
+        };
+        let (mut r, dirs) = root_of_two_subtrees();
+        let txs = vec![released_row(dirs[0], 1)];
+        deliver_stream(&mut r, 3, 7, txs, note(&dirs[..1], false));
+        assert!(!fenced(&r, dirs[0]));
+        assert_eq!(r.core.stats.lock_unknown_fences, 0);
+
+        let (mut r, dirs) = root_of_two_subtrees();
+        let txs = vec![released_row(dirs[0], 1), released_row(dirs[1], 2)];
+        deliver_stream(&mut r, 3, 7, txs, note(&dirs[1..], false));
+        assert_eq!(r.core.dl.gens[&7].cursor, 2, "not appended");
+        assert!(fenced(&r, dirs[0]) && !fenced(&r, dirs[1]));
+
+        let (mut r, dirs) = root_of_two_subtrees();
+        let txs = vec![released_row(dirs[0], 1)];
+        deliver_stream(&mut r, 3, 7, txs, note(&dirs[..1], true));
+        assert!(fenced(&r, dirs[0]) && !fenced(&r, dirs[1]));
+    }
+
+    /// The holder's side, with its real messages: it releases one of two
+    /// subtrees, restarts before the root has the row, and streams it.
+    #[test]
+    fn a_partial_release_streamed_after_a_restart_fences_the_subtree_at_the_root() {
+        let (mut h, dirs) = sticky_holder(&["a", "b"]);
+        release(&mut h, 50, vec![dirs[0]], false);
+        assert_eq!(rows(&h).len(), 1);
+        h.advance(2_000);
+        h.core = Core::new(h.core.cfg.clone());
+        let mut out = Vec::new();
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.core.lease.cached_holder = Some(1);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        out.extend(poke(&mut h));
+        let (mut r, at_root) = root_of_two_subtrees();
+        assert_eq!(at_root, dirs, "the root's subtrees are others");
+        for _ in 0..20 {
+            for (to, m) in sends(&out) {
+                if to == 1 && matches!(m, PeerMsg::DelegateStream { gen: 7, .. }) {
+                    r.step(Event::Peer {
+                        from: 3,
+                        msg: m.clone(),
+                    });
+                }
+            }
+            // (A sticky holder's rows leave once its disk has them.)
+            let synced = out
+                .iter()
+                .any(|x| matches!(x, Action::SyncDelegStream { gen: 7, .. }));
+            let next = if synced {
+                flush(&mut h, &out)
+            } else {
+                Vec::new()
+            };
+            h.advance(250);
+            out = next;
+            out.extend(poke(&mut h));
+        }
+        assert_eq!(r.core.dl.gens[&7].cursor, 1, "the row never came");
+        assert!(fenced(&r, dirs[0]) && !fenced(&r, dirs[1]));
+    }
+
     /// Kept for its acknowledged row, the stream is released once more,
     /// rowless, for a subtree a late grow listed, and the root is deposed
     /// before it acknowledges that. The next root gets both rows with one
@@ -94413,6 +94536,14 @@ mod step5_sticky_release {
         let both = first.merge_kept(later, h.clk().wait);
         assert_eq!(both.note.end_at, Some(5));
         assert_eq!(both.note.locks.grants.len(), 1);
+        // Held, it would be neither sent nor probed for.
+        assert!(!both.held && both.holds == 0);
+        for (a, b) in [(true, false), (false, true), (false, false)] {
+            let (mut x, mut y) = (both.clone(), both.clone());
+            (x.note.locks_unknown, y.note.locks_unknown) = (a, b);
+            let joined = x.merge_kept(y, h.clk().wait);
+            assert_eq!(joined.note.locks_unknown, a || b);
+        }
         h.advance(1_000);
         assert_eq!(both.note_at(h.clk().wait).locks.carry[0].1, had - 4_000);
     }
@@ -96437,6 +96568,9 @@ mod step5_sticky_release {
             .any(|r| matches!(r, LogRecord::StreamReleased { .. })));
         assert!(!h.meta.released_whole(7).unwrap());
         assert!(h.core.dl.mine[&7].dirs.contains(&b));
+        // The process that cut the subtree is gone, with what it had granted.
+        let note = &h.core.dl.mine[&7].release.as_ref().expect("no note").note;
+        assert!(note.locks_unknown, "reads as no locks: {note:?}");
         // Nothing executes under the released subtree past its release row.
         let creates = |h: &Harness| {
             records(h)

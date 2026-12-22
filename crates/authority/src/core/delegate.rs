@@ -12082,6 +12082,8 @@ impl Core {
         let note = constellation_meta::locks::ReleaseNote {
             dirs: dirs.iter().copied().collect(),
             leaving: self.dl.leave_self,
+            // (As a remnant's: the process that cut them is gone.)
+            locks_unknown: true,
             ..Default::default()
         };
         let to = self.holder_root().unwrap_or(0);
@@ -16463,11 +16465,14 @@ impl Core {
         // them (each grant once, whichever batch brought it).
         let mut released_rows: Vec<Ino> = Vec::new();
         let mut released_all = false;
+        // (Before the rows: they take the subtrees off the list.)
+        let released_from = g.dir_list();
         let mut cut_seen = false;
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
             self.lock_install_returned(now, gen, note.locks.clone(), &dirs, replica);
-            if note.locks_unknown {
+            // (A note that comes with release rows is judged at them, below.)
+            if note.locks_unknown && note.end_at.is_some() {
                 self.lock_fence_unknown(now, gen, &dirs);
             }
         }
@@ -16571,6 +16576,25 @@ impl Core {
         }
         if let Some(g) = self.dl.gens.get_mut(&gen) {
             g.cursor = cursor;
+        }
+        // A release row says nothing of the locks granted under its subtree
+        // when no note of the batch names it (its holder restarted since, or
+        // a later release took the note's place), or the note says so:
+        // unknown, not none. Before anything that waits on the release runs.
+        // (Also for a row of this node's own stream: another root may have
+        // had the release meanwhile, and a restart forgot the note.)
+        let known = released.as_ref().filter(|n| !n.locks_unknown);
+        let mut unknown: BTreeSet<Ino> = released_rows
+            .iter()
+            .filter(|dir| known.is_none_or(|n| !n.dirs.contains(dir)))
+            .copied()
+            .collect();
+        if released_all && known.is_none() {
+            unknown.extend(released_from);
+            unknown.extend(released.iter().flat_map(|n| n.dirs.iter().copied()));
+        }
+        if !unknown.is_empty() {
+            self.lock_fence_rows(now, &unknown);
         }
         // The delegate's release rows are in this log: the subtrees are
         // sequenced here from now on (the table of this replica forgot them
