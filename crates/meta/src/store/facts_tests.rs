@@ -165,6 +165,63 @@ fn an_unshipped_first_position_of_a_batch_leaves_the_batch_before() {
     assert_eq!(b.inbox_ack(3, 7).expect("read"), None);
 }
 
+/// A delegate's stream reaches as far as the log has it, not as far as the
+/// root has appended it; and a generation is over once the log ends it.
+#[test]
+fn an_unshipped_append_or_end_of_a_stream_is_left_out() {
+    let a = Meta::open_in_memory().expect("open");
+    let gen = (3 << 32) | 1;
+    let append = |idx: u64| {
+        {
+            let position = crate::session::Position::ZERO;
+            let _g = journal::PendingDelegate::set(gen, Some(idx), position);
+            run(&a, idx);
+        }
+        a.note_log_idx(gen, idx).expect("index");
+    };
+    append(1);
+    append(2);
+    ship(&a, 1);
+    append(3);
+    append(4);
+    assert_eq!(a.log_stream_idx(gen).expect("read"), 4, "setup");
+    let b = load(1, publish(&a, None).as_ref());
+    assert_eq!(b.log_stream_idx(gen).expect("read"), 2);
+
+    ship(&a, 2);
+    let end = LogRecord::DelegateNodeEnded {
+        node: 7,
+        gen,
+        through: 4,
+    };
+    a.apply_records_journaled(&[end]).expect("journal");
+    assert_eq!(a.void_cut(gen).expect("read"), Some(4), "setup");
+    let b = load(2, publish(&a, None).as_ref());
+    assert_eq!(b.log_stream_idx(gen).expect("read"), 4);
+    assert_eq!(b.void_cut(gen).expect("read"), None);
+
+    ship(&a, 3);
+    let b = load(3, publish(&a, None).as_ref());
+    assert_eq!(b.void_cut(gen).expect("read"), Some(4));
+}
+
+/// The first commit after a restart is built from every row, and leaves out
+/// one that has not shipped: the next, an edit of it, has it.
+#[test]
+fn a_row_the_first_commit_after_a_restart_left_out_follows() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = dir.path().join("m.db");
+    run(&Meta::open(&db).expect("open"), 1);
+    let a = Meta::open(&db).expect("reopen");
+    let tree = publish(&a, None).expect("facts");
+    let b = load(0, Some(&tree));
+    assert_eq!(b.completed_outcome(rid(1)).expect("read"), None);
+    ship(&a, 1);
+    let tree = publish(&a, Some(&tree)).expect("facts");
+    let b = load(1, Some(&tree));
+    assert!(b.completed_outcome(rid(1)).expect("read").is_some());
+}
+
 /// Edits of the last tree and a tree of every row are the same tree, whatever
 /// ran, shipped and was pruned in between, also past the cap on the changed
 /// blocks.
