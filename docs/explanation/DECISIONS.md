@@ -5443,17 +5443,14 @@ A read of a subtree a holder released is not answered by it (`deleg_read_index`
 serves only subtrees the stream still holds, `my_generation_for`), so a reader that
 routes by the old generation asks the root, which has the writes it made after a
 `Fenced`: read-your-writes across the log round holds.
-ADR-59 part B: a root record (the grant to the requester) is a key-dependent of a
-stream row (the holder's release), so a `DropHeld` that names the held stream rows
-retires the grant too. The apply then runs the root's handover cleanup
-(`handover_after_drop`: drop the request and `hands[D]`, nothing else is pending);
-a requester that installed from the journal copy has to drop its state too. **Not
-covered by a sweep**: the root's cleanup runs only in the unit test
-`a_drop_that_retired_the_release_row_ends_the_handover`. The label named here
-before, `sticky-handover-ping-pong+lost-chunk`, lost no chunk in 500 seeds.
-`+lost-chunk-held` loses one, and the request for the handover meets the held row
-(428 of 500 seeds), but the cleanup runs in none: the holder's stream stops at the
-held row, so its release row does not reach the root before the drop.
+ADR-59 part B: a drop never takes a handover back. A drop rolls back only rows that
+need the lost content (a manifest, a truncation); a release row or a grant that
+depends on such a row is redone in place. And the holder, the root's own stream
+included, journals its release row for a handover only after its held rows: the
+release waits for the drop. The root's cleanup for a retired release row
+(`handover_after_drop`) guarded a case that a drop does not have; it is removed
+(2026-12-22). `+lost-chunk-held` sweeps requests for a handover that meet a held row
+(428 of 500 seeds have one).
 
 **Deferred**: a placed grant moving by handover too (it keeps the 50 % leave
 term and `CONSTELLATION_DELEGATION_LEAVE`); a request for a placed grant is

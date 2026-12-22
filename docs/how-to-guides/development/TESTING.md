@@ -2083,7 +2083,6 @@ chunk prints `SWEEP-FLOOR-MISSED … chunk_lost_seeds`: the label tested nothing
 For `+lost-chunk-held` the floor is on the seeds in which a request for a handover
 met a held row (`handover_over_held_seeds`): 428 of 500 for each of the three. For
 `sticky-handover-root`, `-busy` and `-busy-patient` it is 0, so do not use it there.
-It does not reach ADR-59 part B's cleanup of a handover (ADR-56).
 The rarest labels lose one in about 1 of 80 seeds (`far-placement-release`, 6 and
 7 of 500); fewer seeds are not judged.
 
