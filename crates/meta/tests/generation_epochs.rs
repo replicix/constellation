@@ -1365,6 +1365,10 @@ fn a_dependency_past_an_orphan_cut_of_the_same_claim_halts_the_re_append() {
         meta.install_streamed_committed(1, 3, 1, 1, &[delegate(g)], false, (0, 0))
             .unwrap();
         assert!(meta.delegation_table().has_gen(g));
+        // (The row the op depends on was here when it ran.)
+        if let Some(idx) = deps.streams.get(g) {
+            meta.session().note_stream(g, idx);
+        }
         let op = MutateOp::Create {
             parent: ROOT_INO,
             name: "x".into(),

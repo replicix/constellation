@@ -2260,7 +2260,10 @@ fn holder_appends_from_is_the_full_read_from_the_index_on() {
     let d = (2 << 40) | 1;
     meta.apply_segment(1, 1, &mkdirs(&[("d", d)]), &TouchSet::default())
         .unwrap();
+    let tip = meta.journal_tip().unwrap();
     for i in 1..=3 {
+        // (The root's group holds the appends: they hold no op back.)
+        let _core = constellation_meta::AppendGuardScope::core(tip);
         delegate_create(
             &meta,
             8,
