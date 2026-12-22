@@ -1099,6 +1099,35 @@ mod tests {
         assert!(meta.stream_causes_shipped());
     }
 
+    /// A stored count that is wrong, or was never written, is put right at the
+    /// open: the queue's own entries say what holds an op.
+    #[test]
+    fn a_restart_counts_the_undecided_replays_again() {
+        for stored in [None, Some(0u64), Some(7)] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let meta = Meta::open(dir.path()).unwrap();
+                meta.queue_replay(rid(1, 1), &create(1), &LockTag::NONE)
+                    .unwrap();
+                let key = super::super::KV_UNDECIDED_REPLAY_COUNT;
+                let mut tx = meta.db.write_tx();
+                match stored {
+                    None => tx.remove(&meta.local, key),
+                    Some(n) => super::super::counter_set_tx(&mut tx, &meta.local, key, n),
+                }
+                tx.commit().unwrap();
+            }
+            let meta = Meta::open(dir.path()).unwrap();
+            assert_eq!(meta.undecided_replays().unwrap(), 1, "{stored:?}");
+            assert!(!meta.stream_causes_shipped(), "{stored:?}");
+            let early = run(&meta, &create(2), 2, Position::ZERO);
+            assert!(matches!(early, Err(MetaError::NotAdmitted)), "{early:?}");
+            meta.forget_replay(meta.pending_replays().unwrap()[0].queue_seq)
+                .unwrap();
+            assert_eq!(run(&meta, &create(2), 2, Position::ZERO).unwrap(), 1);
+        }
+    }
+
     /// A strand empties the journal of the append without the log having it:
     /// the gone row is no proof. The op that names it is refused, before and
     /// after the log ends the generation without it.

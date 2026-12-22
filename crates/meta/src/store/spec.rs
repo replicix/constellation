@@ -5220,6 +5220,23 @@ pub(crate) fn read_pending_replays(
     r: &impl Readable,
     meta: &Meta,
 ) -> Result<Vec<StrandedOp>, MetaError> {
+    let queue = read_queue(r, meta)?;
+    // A counter too low lets an op overtake its cause and says nothing: the
+    // tests and the simulation compare it at every read of the queue.
+    #[cfg(any(debug_assertions, test, feature = "test-util"))]
+    assert_eq!(
+        counter_get(r, &meta.local, KV_UNDECIDED_REPLAY_COUNT)?,
+        count_undecided(&queue),
+        "the count of the undecided replays is not the queue's"
+    );
+    Ok(queue)
+}
+
+fn count_undecided(queue: &[StrandedOp]) -> u64 {
+    queue.iter().filter(|e| e.is_undecided_own_change()).count() as u64
+}
+
+fn read_queue(r: &impl Readable, meta: &Meta) -> Result<Vec<StrandedOp>, MetaError> {
     let mut out = Vec::new();
     if counter_get(r, &meta.local, KV_PENDING_REPLAY_COUNT)? == 0 {
         return Ok(out);
@@ -9302,9 +9319,22 @@ impl Meta {
         Ok(stranded)
     }
 
-    /// At open: whether the replay queue holds an undecided own change.
+    /// At open: count the undecided own changes in the replay queue itself. A
+    /// stored count that is too low would let an op overtake its cause without
+    /// a word; a restart puts it right.
     pub(crate) fn init_replays_queued(&self) -> Result<(), MetaError> {
-        let undecided = self.undecided_replays()?;
+        let mut tx = self.db.write_tx();
+        let undecided = count_undecided(&read_queue(&tx, self)?);
+        let stored = counter_get(&tx, &self.local, KV_UNDECIDED_REPLAY_COUNT)?;
+        if stored != undecided {
+            tracing::warn!(
+                stored,
+                undecided,
+                "the count of the undecided replays was wrong"
+            );
+            counter_set_tx(&mut tx, &self.local, KV_UNDECIDED_REPLAY_COUNT, undecided);
+            tx.commit()?;
+        }
         self.replays_queued
             .store(undecided != 0, std::sync::atomic::Ordering::SeqCst);
         Ok(())
