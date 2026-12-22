@@ -14189,7 +14189,7 @@ impl Core {
         k.non_stealable() && !(self.cfg.ttl_reclaims_sticky && k == DelegKind::Sticky)
     }
 
-    fn ttl_exempt(&self, g: &GenState) -> bool {
+    pub(super) fn ttl_exempt(&self, g: &GenState) -> bool {
         g.kind_unknown || (g.non_stealable() && self.ttl_exempt_kind(g.kind()))
     }
 

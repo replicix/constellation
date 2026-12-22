@@ -92657,7 +92657,9 @@ mod step5_sticky_release {
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         constellation_meta::fail_journal_writes_on_this_thread_for_tests(0);
         assert!(!has_release_row(&h), "the write did not fail");
-        assert!(h.core.dl.gens.get(&7).is_some_and(|g| !g.ended));
+        let g = &h.core.dl.gens[&7];
+        assert!(!g.ended);
+        assert!(h.core.ttl_exempt(g), "taken on as a stealable stream");
         for _ in 0..40 {
             h.advance(1_000);
             h.hold(3, None);
@@ -92753,7 +92755,8 @@ mod step5_sticky_release {
         constellation_meta::fail_journal_writes_on_this_thread_for_tests(0);
         let g = &h.core.dl.gens[&7];
         assert!(!g.ended, "the write did not fail");
-        assert!(g.kind_unknown && g.expiry.is_none(), "an expiry is armed");
+        assert!(g.expiry.is_none(), "an expiry is armed");
+        assert!(h.core.ttl_exempt(g), "taken on as a stealable stream");
         assert_eq!(h.core.stats.claim_release_rowless, 1);
         for _ in 0..5 {
             h.advance(1_000);
