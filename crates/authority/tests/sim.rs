@@ -25148,7 +25148,9 @@ fn c2_a_settled_eio_never_lands_late() {
 /// delegate that was up but never sent the rows a new root recalled it for. It
 /// streams them now, so the root waits for none of these; a delegate that is
 /// cut off from the new root is still outwaited, and the partition of nodes 2
-/// and 3 makes it so: 15 and 207 of 0 to 299, with 39, 80 and 293.)
+/// and 3 makes it so: 15 and 207 of 0 to 299, with 39, 80 and 293. With the
+/// hold removed no seed of 0 to 3,999 of that schedule fails either: the core
+/// tests above stay the fail-before.)
 #[test]
 fn a_settle_waiting_for_a_generations_outwait_is_held_and_never_lands_late() {
     for seed in [15, 207] {
@@ -27698,6 +27700,24 @@ fn a_roots_own_leave_does_not_strand_its_sticky_holders_rows() {
     }
 }
 
+/// A stream released to a root that died before it shipped the release: the
+/// holder let go of its state on that root's acknowledgement, its release row
+/// stayed in its journal alone, and nothing sent it to the next root. Seed 1364
+/// of `sticky-leave-root` with the idle release on never came to rest so.
+#[test]
+fn a_leave_of_a_dead_root_does_not_strand_a_released_stream() {
+    let config = SimConfig {
+        sticky_idle_ms: Some(1_200),
+        ..sticky_leave_root_config()
+    };
+    run_seed(1364, config).unwrap_or_else(|e| {
+        panic!(
+            "seed 1364: {e}\n  replay with AUTHORITY_SIM_CONFIG=sticky-leave-root \
+             AUTHORITY_SIM_STICKY_IDLE_MS=1200"
+        )
+    });
+}
+
 /// WP6.9: `handover_inflight` is judged on the node's own wait clock, the one
 /// the core times an op's flight on, for both instants. Seed 1071 of
 /// `sticky-handover-busy` released exactly when the 800 ms flight ended on the
@@ -29242,6 +29262,12 @@ fn avail2_a_commit_wait_holds_the_settle() {
 /// the touched holder when its root is not reached: ADR-77's amendment of
 /// 2026-12-12 moved 5 off the path (no releasing `Held`): 38 of 0 to 120, the
 /// first, takes its place.)
+///
+/// A regression pin of the path, not a fail-before: with the rule removed
+/// (`Core::releasing_holds_settle` always false) no seed of 0 to 3,999 of this
+/// configuration fails, and none sends a releasing `Held`. The fail-before is
+/// the core test
+/// `avail2_b1_a_releasing_root_holds_a_settle`.
 #[test]
 fn avail2_a_releasing_root_holds_the_settle() {
     // (The ADR-90 bound moved seed 38's schedule: of seeds 0..399 the finder (no late
@@ -29276,6 +29302,11 @@ fn avail2_a_releasing_root_holds_the_settle() {
 /// (A new root that is not told of a released stream's locks grants none there
 /// for one lock TTL, which moved 743 of the second label off the path: 175 of 0
 /// to 999, one of 15, takes its place.)
+///
+/// A regression pin of the path, not a fail-before: with the rule removed (the
+/// deadline taken from the settle's cap alone) no seed of 0 to 3,999 of either
+/// configuration fails. The fail-before is the core test
+/// `avail2_d1_an_outwait_never_shortens_the_armed_deadline`.
 #[test]
 fn avail2_a_releasing_hold_keeps_the_settles_deadline() {
     let (mut failed, mut held) = (Vec::new(), 0);
