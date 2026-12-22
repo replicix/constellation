@@ -550,6 +550,8 @@ pub struct Staging {
     damaged: Mutex<BTreeSet<(u64, usize)>>,
     /// This session's damage was logged and counted.
     reported: AtomicBool,
+    /// [`Self::report_loss`] was logged.
+    loss_reported: AtomicBool,
     /// Slots the file has had: it is at most `next_slot` chunks long.
     next_slot: u64,
 }
@@ -702,6 +704,7 @@ impl Staging {
             sums: std::collections::HashMap::new(),
             damaged: Mutex::default(),
             reported: AtomicBool::new(false),
+            loss_reported: AtomicBool::new(false),
             next_slot: 0,
         })
     }
@@ -1076,12 +1079,29 @@ impl Staging {
             tracing::error!(
                 ino = self.ino,
                 %error,
-                "staged bytes of a file cannot be used. If they were written and not yet \
-                 uploaded, its reads, fsync and close answer EIO, nothing of it is uploaded, and \
-                 its last committed content stays. Check the disk of the state directory"
+                "the local disk did not give back staged bytes of a file as they were written. \
+                 Check the disk of the state directory"
             );
         }
         error
+    }
+
+    /// Damaged bytes were the session's own, not a copy of a committed
+    /// chunk: logged once a session, whatever [`Self::note_damaged`] logged.
+    pub fn report_loss(&self) {
+        if !self.loss_reported.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                ino = self.ino,
+                "bytes written to a file and not yet uploaded are lost. Its reads, fsync and \
+                 close answer EIO, nothing of it is uploaded, and its last committed content \
+                 stays"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub fn loss_reported(&self) -> bool {
+        self.loss_reported.load(Ordering::Relaxed)
     }
 
     /// The bytes `[from, to)` were a copy of something still there, and the
@@ -1093,6 +1113,29 @@ impl Staging {
             let end = start + self.block_len(*block) as u64;
             start >= to || end <= from || holds_more(start, end)
         });
+    }
+
+    /// Give up the damaged blocks in `[from, to)` that hold only a copy of
+    /// something still there (`holds_more` as in [`Self::forget_damage`]):
+    /// they count as never written, so a write into one completes it with
+    /// zeros. `true` if there was one.
+    pub fn drop_damaged_copies(
+        &mut self,
+        from: u64,
+        to: u64,
+        holds_more: impl Fn(u64, u64) -> bool,
+    ) -> bool {
+        let before = self.damaged.get_mut().unwrap().clone();
+        self.forget_damage(from, to, holds_more);
+        let after = self.damaged.get_mut().unwrap();
+        let mut dropped = false;
+        for (idx, block) in before.difference(after) {
+            if let Some(sum) = self.sums.get_mut(idx).and_then(|s| s.get_mut(*block)) {
+                *sum = None;
+            }
+            dropped = true;
+        }
+        dropped
     }
 
     /// Whether a read found a damaged block that was not written, cut off
@@ -1395,6 +1438,16 @@ mod tests {
                 s.set_len_sparse(second + 1).unwrap();
                 assert!(s.is_damaged(), "{heal}: a byte of it is left");
                 s.set_len_sparse(second).unwrap();
+                assert!(!s.is_damaged(), "{heal}");
+                s.set_len_sparse(2 * second).unwrap();
+                assert!(
+                    matches!(
+                        s.read_at(second, &mut got),
+                        Err(StagingError::NotWritten { .. })
+                    ),
+                    "cut off, it is not there when the file grows again"
+                );
+                break;
             }
             assert!(!s.is_damaged(), "{heal}");
         }

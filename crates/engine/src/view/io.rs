@@ -467,9 +467,7 @@ impl View {
         for (from, to) in ws.written.overlapping(start, end) {
             gap(at, from, out)?;
             let mut buf = vec![0u8; (to - from) as usize];
-            ws.staging
-                .read_at(from, &mut buf)
-                .map_err(|e| staging_code(&e))?;
+            ws.read_written(from, &mut buf)?;
             out.push(Bytes::from(buf));
             at = to;
         }
@@ -649,14 +647,20 @@ impl View {
             let write_end = write_start + u64::from(slice.len);
             let bytes = &data[consumed..consumed + slice.len as usize];
             let mut staged = ws.staging.write_at(write_start, bytes);
-            // The write completes blocks from what is staged. Where that is
-            // the damaged copy of the base's chunk, it is staged again.
-            if matches!(staged, Err(crate::staging::StagingError::Damaged { .. })) {
-                if let Some(hash) = ws.staged_base.get(&slice.index).map(|copy| copy.hash) {
-                    let chunk = self.fetch_chunk_for_inode(Some(ino), &hash)?;
-                    self.stage_base(ws, slice.index, &hash, &chunk);
-                    staged = ws.staging.write_at(write_start, bytes);
-                }
+            // The write completes the blocks at its two ends from what is
+            // staged. One that is lost and held only the base's bytes is
+            // given up, and the staged base with it: its other bytes are
+            // read from the store, not from staging, from here on.
+            while staged.is_err()
+                && ws
+                    .staging
+                    .drop_damaged_copies(write_start, write_end, |start, end| {
+                        ws.written.overlapping(start, end).next().is_some()
+                    })
+            {
+                ws.staged_base.remove(&slice.index);
+                restaged = None;
+                staged = ws.staging.write_at(write_start, bytes);
             }
             if let Err(error) = staged {
                 // Some of it may have landed, over bytes the chunk's

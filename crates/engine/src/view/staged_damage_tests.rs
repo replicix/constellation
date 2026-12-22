@@ -149,7 +149,7 @@ fn a_damaged_copy_of_the_committed_chunk_is_fetched_again() {
         path(&fs, ino).unwrap_or_else(|code| panic!("{what}: {code:?}"));
         assert!(!fs.writes.is_damaged(ino), "{what}: nothing was lost");
         let copy_kept = fs.writes.lock(ino)[&ino].staged_base.contains_key(&0);
-        assert_eq!(copy_kept, what != "read", "{what}: the damaged copy");
+        assert_eq!(copy_kept, what == "flush", "{what}: the damaged copy");
         if what.starts_with("write") {
             want[gap as usize + 5] = b'x';
         }
@@ -157,6 +157,99 @@ fn a_damaged_copy_of_the_committed_chunk_is_fetched_again() {
         assert_eq!(fs.flush_inode(ino, false), Ok(()), "{what}");
         assert!(read_all(&view(&s, "elsewhere", CHUNK, 1 << 30), ino) == want);
     }
+}
+
+/// A write whose two ends fall into lost blocks of the copy, after a read
+/// met the damage first, and with a disk that refuses to read: it succeeds,
+/// and the rest of both blocks is the committed chunk's.
+#[test]
+fn a_write_over_a_damaged_copy_needs_nothing_of_it() {
+    for refused in [false, true] {
+        let s = shared();
+        let fs = view(&s, "staging", CHUNK, 1 << 30);
+        let (ino, mut want) = committed(&s, &fs, "f");
+        let gap = 100 * BLOCK;
+        fs.do_write(ino, 0, &[1; BLOCK]).unwrap();
+        fs.do_read(ino, gap as u64, 10).unwrap();
+        if refused {
+            crate::staging::FAIL_READS.with(|f| f.set(true));
+        } else {
+            lose_staged_bytes(&s);
+            fs.do_read(ino, gap as u64, 2 * BLOCK as u64).unwrap();
+        }
+        let wrote = fs.do_write(ino, gap as u64 + 5, &[2; BLOCK]);
+        crate::staging::FAIL_READS.with(|f| f.set(false));
+        assert_eq!(wrote, Ok(BLOCK as u32), "refused: {refused}");
+        assert!(!fs.writes.is_damaged(ino), "refused: {refused}");
+        fs.do_write(ino, 0, &[3; BLOCK]).unwrap();
+        want[..BLOCK].fill(3);
+        want[gap + 5..gap + 5 + BLOCK].fill(2);
+        assert!(read_all(&fs, ino) == want, "refused: {refused}: read");
+        assert_eq!(fs.flush_inode(ino, false), Ok(()));
+        assert!(read_all(&view(&s, "elsewhere", CHUNK, 1 << 30), ino) == want);
+    }
+}
+
+/// The same for a sealed chunk the write puts back into staging: the block
+/// given up is not taken for the base's afterwards.
+#[test]
+fn a_restaged_chunk_lost_at_once_is_not_read_as_zeros() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let (ino, mut want) = committed(&s, &fs, "f");
+    let run = vec![1u8; CHUNK as usize];
+    fs.do_write(ino, BLOCK as u64, &run).unwrap();
+    want[BLOCK..BLOCK + run.len()].fill(1);
+    assert!(
+        fs.writes.lock(ino)[&ino].sealed_base.contains_key(&0),
+        "setup: sealed over the base"
+    );
+    crate::staging::FAIL_READS.with(|f| f.set(true));
+    let wrote = fs.do_write(ino, 5, b"x");
+    crate::staging::FAIL_READS.with(|f| f.set(false));
+    assert_eq!(wrote, Ok(1));
+    want[5] = b'x';
+    assert!(read_all(&fs, ino) == want, "read");
+    assert_eq!(fs.flush_inode(ino, false), Ok(()));
+    assert!(read_all(&view(&s, "elsewhere", CHUNK, 1 << 30), ino) == want);
+}
+
+/// The log tells a loss of written bytes also when the damage of a harmless
+/// copy was logged for the file before.
+#[test]
+fn a_loss_after_a_damaged_copy_is_reported() {
+    let s = shared();
+    let fs = view(&s, "staging", CHUNK, 1 << 30);
+    let (ino, _) = committed(&s, &fs, "f");
+    let reported = || fs.writes.lock(ino)[&ino].staging.loss_reported();
+    fs.do_write(ino, 0, &[1; BLOCK]).unwrap();
+    fs.do_read(ino, 100 * BLOCK as u64, 10).unwrap();
+    lose_staged_bytes(&s);
+    fs.do_read(ino, 100 * BLOCK as u64, 10).unwrap();
+    assert_eq!(fs.staging_budget.damaged_files().count, 1);
+    assert!(!reported(), "nothing was lost");
+    assert_eq!(fs.do_read(ino, 0, 10).map(drop), Err(Code::Io));
+    assert!(reported());
+}
+
+/// The last close of a file nobody wrote to does not wait for the inode's
+/// lock (a flush of another view's, or a long read, holds it).
+#[test]
+fn a_close_without_a_write_session_does_not_wait() {
+    let s = shared();
+    let fs = Arc::new(view(&s, "staging", CHUNK, 1 << 30));
+    let (ino, _) = committed(&s, &fs, "f");
+    let (done, is_done) = std::sync::mpsc::channel();
+    let op = fs.inode_ops.lock(ino);
+    let closing = fs.clone();
+    let closer = std::thread::spawn(move || {
+        closing.drop_damaged_if_closed(ino);
+        done.send(()).unwrap();
+    });
+    let answer = is_done.recv_timeout(Duration::from_secs(10));
+    drop(op);
+    closer.join().unwrap();
+    assert_eq!(answer, Ok(()));
 }
 
 /// A flush that is the first to meet the damaged copy commits the store's

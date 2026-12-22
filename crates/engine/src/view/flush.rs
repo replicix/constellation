@@ -498,9 +498,7 @@ impl View {
         };
         for (from, to) in ws.written.overlapping(start, end) {
             let rel = (from - start) as usize;
-            ws.staging
-                .read_at(from, &mut data[rel..rel + (to - from) as usize])
-                .map_err(|e| staging_code(&e))?;
+            ws.read_written(from, &mut data[rel..rel + (to - from) as usize])?;
         }
         Ok(used)
     }
@@ -1245,6 +1243,10 @@ impl View {
     /// and a write of a file opened again meanwhile either joined it (then
     /// the file is open, and it stays) or starts a new one.
     pub(super) fn drop_damaged_if_closed(&self, ino: Ino) {
+        // (Most closes: they wait for no flush of the file.)
+        if !self.writes.has_session(ino) {
+            return;
+        }
         let _op = self.inode_ops.lock(ino);
         if self.opens.lock().unwrap().contains_key(&ino) || !self.writes.is_damaged(ino) {
             return;

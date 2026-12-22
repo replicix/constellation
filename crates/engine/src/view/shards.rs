@@ -240,6 +240,14 @@ pub(super) struct StagedBase {
 }
 
 impl WriteState {
+    /// Bytes this session wrote, from staging. Damaged, they are lost.
+    pub(super) fn read_written(&self, from: u64, buf: &mut [u8]) -> Result<(), Code> {
+        self.staging.read_at(from, buf).map_err(|error| {
+            self.staging.report_loss();
+            staging_code(&error)
+        })
+    }
+
     /// `[from, to)` of a staged base was damaged and taken from the store
     /// instead ([`crate::staging::Staging::forget_damage`]): only blocks the
     /// session wrote nothing into are good for that.

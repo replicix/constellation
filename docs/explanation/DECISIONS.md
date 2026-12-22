@@ -11553,8 +11553,10 @@ the writer's bytes before they go to the file.
   first: the bytes are still not published.
 - Staging also holds copies of committed chunks (a read of a dirty chunk puts
   them there). A damaged copy is taken from the store again, with no error to
-  anyone; only the count and the log tell of the disk.
-- The first mismatch of a session is logged as an error and counted
+  anyone; only the count and the log tell of the disk. With the store out of
+  reach too, it counts as lost: `EIO`, and the last close drops the session.
+- The first mismatch of a session, and the first loss of written bytes, are
+  each logged as an error; a session with a mismatch is counted
   (`cache.staging_damaged_files`); `node.status` names the latest 16 files
   (`cache.staging_damaged_latest`) and says that the disk is suspect.
 
