@@ -4212,9 +4212,8 @@ impl Core {
 
     /// ADR-87 (2.2.3, "Resend target"): the backoff of an op with a fresh
     /// archive wait goes to the node that gave it, ahead of the cached
-    /// holder's rule. For a generation this node's table still lists as
-    /// owning the op's keys, or an older one in its place (a table that trails
-    /// the log), every second send is the probe: the lease
+    /// holder's rule. Every second send is the probe, whatever this node's
+    /// table lists for the op's keys unless a newer generation: the lease
     /// holder, routed 0, which answers finally once the generation is gone
     /// (an abandon), where the holder alone would answer `AwaitingArchive`
     /// for ever. A decided op (`Held { Archive }`) and the epoch owner
@@ -4248,15 +4247,15 @@ impl Core {
                 .get(&rid)
                 .map(|c| super::holder::keys_of_op_in(&c.op, replica));
             match keys.map(|k| replica.resolve_ownership(&k)) {
-                // (An older generation: the table trails the log, as with this
-                // node's S3 down, and would never show that the generation
-                // waited for was abandoned. The lease holder knows.)
-                Some(Ownership::Delegated(d)) if d.gen <= aw.gen => aw.sends % 2 == 1,
                 Some(Ownership::Delegated(d)) if d.gen > aw.gen => {
                     self.drop_archive_wait(rid);
                     return false;
                 }
-                _ => false,
+                // (Also when the table lists an older generation, or none, or
+                // several: it trails the log, as with this node's S3 down, and
+                // would never show that the generation waited for was
+                // abandoned. The lease holder knows.)
+                _ => aw.sends % 2 == 1,
             }
         };
         if let Some(c) = self.clients.get_mut(&rid) {

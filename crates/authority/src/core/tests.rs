@@ -101242,6 +101242,64 @@ mod route_fence_root {
         assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
     }
 
+    /// The root has the holder's row for the rid (streamed, twice, and not
+    /// archived yet): the requester's probe is answered from it once the
+    /// generation ended, by an abandon or by the holder's release, and the op
+    /// is not run a second time.
+    #[test]
+    fn a_probed_rid_is_answered_from_the_holders_row_after_the_end() {
+        for abandoned in [true, false] {
+            let (mut h, d1, gen) = sticky_root();
+            let op = create_in(&h, d1, "f1");
+            let MutateOp::Create { ino, .. } = op else {
+                unreachable!()
+            };
+            let row = constellation_meta::DelegateTx {
+                idx: 1,
+                rid: Some(rid_of(2, 1)),
+                records: vec![
+                    LogRecord::Create {
+                        parent: d1,
+                        name: "f1".into(),
+                        ino,
+                        mode: 0o644,
+                        uid: 0,
+                        gid: 0,
+                        time_ns: 1,
+                    },
+                    LogRecord::Completed { rid: rid_of(2, 1) },
+                ],
+                deps: Position::ZERO,
+            };
+            let rows = |h: &Harness| {
+                Replica::journal_txs_from(&h.meta, 0, usize::MAX)
+                    .iter()
+                    .flat_map(|t| &t.records)
+                    .filter(|r| matches!(r, LogRecord::Create { name, .. } if name == "f1"))
+                    .count()
+            };
+            for _ in 0..2 {
+                deliver_stream(&mut h, 3, gen, vec![row.clone()], None);
+                assert_eq!(rows(&h), 1, "the streamed row");
+            }
+            if abandoned {
+                super::step4_sticky::abandon_node_3(&mut h, 910, gen);
+            } else {
+                release_answer(&mut h, 3, gen, Default::default());
+            }
+            assert!(h.core.dl.gens[&gen].ended, "abandoned {abandoned}");
+            for req in 1..=2 {
+                let mut out = forward(&mut h, 2, req, 1, op.clone(), false, (0, gen));
+                out.extend(h.archive_lands());
+                assert!(
+                    matches!(outcome_to(&out, 2), Some(MutateOutcome::Accepted { .. })),
+                    "abandoned {abandoned}, copy {req}: {out:?}"
+                );
+                assert_eq!(rows(&h), 1, "abandoned {abandoned}: run again");
+            }
+        }
+    }
+
     /// Plan 46 M1.3 step 7 (D-c, ADR-47 rule 2): a rid whose requester sent
     /// it under the placed generation that conversion recalled reaches the
     /// root while the sticky generation covers its keys. The root does not

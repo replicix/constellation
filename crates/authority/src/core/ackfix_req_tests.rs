@@ -1077,6 +1077,47 @@ fn u12c_i_b_a_table_that_lists_an_older_generation_probes_the_root_too() {
     assert!(at <= abandon_at + 4 * retry, "ended at {at}");
 }
 
+/// U12c (i), a stale lease holder: the cached one (node 1) is no root any
+/// more, and names node 4 to the probe. The next probe goes there, and its
+/// final answer after the abandon ends the op. The table lists nothing for
+/// the keys.
+#[test]
+fn u12c_i_c_a_probe_to_a_stale_lease_holder_follows_the_one_it_names() {
+    let mut r = plain_requester();
+    r.step(Event::Peers {
+        registry_complete: true,
+        links: [1, 3, 4]
+            .into_iter()
+            .map(|node| crate::event::PeerLink {
+                node,
+                connected: false,
+                last_seen: None,
+                rtt_ms: None,
+                since: None,
+            })
+            .collect(),
+        lapses: 0,
+    });
+    let op = create_in(&r, ROOT_INO, "f");
+    let mut sim = Sim::submit(&mut r, op, 1, Policy::Client);
+    let hold = awaiting(&r, 7);
+    let mut script = redirect_first(|s: &Sent| match s.to {
+        3 => Some((hold.clone(), 7)),
+        1 => Some((MutateOutcome::NotHolder { holder: 4 }, 0)),
+        4 if s.at < 3_000 => Some((unreachable_root(100), 0)),
+        4 => Some((final_outcome(), 0)),
+        _ => None,
+    });
+    sim.run(&mut r, 8_000, &mut script);
+    let targets = sim.targets_since(0);
+    assert!(targets.contains(&(4, 0)), "{targets:?}");
+    assert!(
+        matches!(sim.told, Some((ClientReply::Outcome(_), at)) if (3_000..4_000).contains(&at)),
+        "told {:?}, {targets:?}",
+        sim.told
+    );
+}
+
 /// U12c (ii) (M25d): the root cannot be probed, but this node applies the
 /// segment carrying `DelegateNodeEnded` of the generation: the wait clears
 /// and the next send is routed afresh (to the root, routed 0), not to the
@@ -1261,9 +1302,9 @@ fn u12f_a_best_effort_op_hears_awaiting_archive_as_an_expiry() {
 
 /// U12h (S-1, M25e): `AwaitingArchive` from H for a generation the table
 /// does not list yet (a fresh grant, this node's table lags): no evidence
-/// that it ended, so the wait stays and every resend goes to `(H, gen)`, and
-/// the void cut of the generation, once applied, clears it. Fails on main:
-/// the resend goes to the root.
+/// that it ended, so the wait stays H's, and the void cut of the generation,
+/// once applied, clears it. The root is probed in turn meanwhile: the table
+/// may trail for good (this node's S3 down) and never show an abandon.
 #[test]
 fn u12h_a_table_that_lags_a_fresh_grant_is_no_evidence() {
     // The requester knows no delegation: node 3's generation 7 is news.
@@ -1285,8 +1326,10 @@ fn u12h_a_table_that_lags_a_fresh_grant_is_no_evidence() {
     let targets = sim.targets_since(after);
     assert!(targets.len() >= 6, "too few sends: {targets:?}");
     assert!(
-        targets.iter().all(|t| *t == (3, 7)),
-        "a send left the holder: {targets:?}"
+        targets
+            .chunks(2)
+            .all(|t| t.contains(&(3, 7)) && (t.len() < 2 || t.contains(&(1, 0)))),
+        "not the holder and the root in turn: {targets:?}"
     );
     assert!(sim.op(&r).archive_wait.is_some_and(|aw| aw.node == 3));
     // The log brings the end of the generation: positive evidence.
