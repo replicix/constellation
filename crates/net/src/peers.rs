@@ -5224,6 +5224,36 @@ mod tests {
         );
     }
 
+    /// A failed exchange takes the link down: one begun before it came up
+    /// again is no sample either.
+    #[tokio::test]
+    async fn a_request_begun_while_the_link_was_down_is_no_rtt_sample() {
+        let service = ChunkServer::new(None, Duration::ZERO);
+        // The asker's dials are held: only this test writes the link state.
+        let (asker, _holder) = lane_pair(service, true, true).await;
+        let note = |started: Instant, ok: bool| asker.note_rtt(1, started, ok, PathKind::Unknown);
+        let rtt = || {
+            asker
+                .snapshot()
+                .into_iter()
+                .find(|p| p.node_id == 1)
+                .expect("setup: the holder is enrolled")
+                .rtt_ms
+        };
+        note(Instant::now(), true);
+        assert_eq!(rtt(), None, "the exchange that brought the link up");
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        note(started, true);
+        let sample = rtt().expect("setup: an exchange on a link already up");
+        note(Instant::now(), false);
+        let while_down = Instant::now();
+        tokio::time::sleep(Duration::from_millis(sample + 40)).await;
+        note(Instant::now(), true);
+        note(while_down, true);
+        assert_eq!(rtt(), Some(sample), "begun while the link was down");
+    }
+
     /// (test 17) A lane closed under a fetch (mid-transfer): the fetch
     /// succeeds on the control connection, bytes intact.
     #[tokio::test]
