@@ -874,6 +874,30 @@ fn an_unvouched_row_taken_over_counts_once_it_shipped() {
     }
 }
 
+/// The log's refusal of a rid stays the log's when the rid is refused again.
+#[test]
+fn a_second_refusal_does_not_hide_the_logs() {
+    let a = Meta::open_in_memory().expect("open");
+    a.set_holder_epoch(3);
+    let code = Code::Exists;
+    a.apply_segment(
+        1,
+        2,
+        &[LogRecord::Refused { rid: rid(1), code }],
+        &TouchSet::default(),
+    )
+    .expect("apply");
+    a.journal_refusal(rid(1), Code::NotFound, None)
+        .expect("refuse");
+    let is = |m: &Meta| {
+        matches!(m.completed_outcome(rid(1)).expect("read"),
+            Some(CompletedOutcome::Refused { code: c }) if c == code)
+    };
+    assert!(is(&load(1, publish(&a, None).as_ref())), "in the commit");
+    a.strand_below_epoch(4).expect("strand");
+    assert!(is(&a), "after the strand");
+}
+
 /// A rebuild adopts the position of the store it is loaded from, so a fact
 /// there that does not decode fails it: the rows that said so do not come
 /// again.

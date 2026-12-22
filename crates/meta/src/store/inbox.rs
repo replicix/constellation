@@ -396,9 +396,12 @@ impl Meta {
         // One outcome per rid, whoever writes the refusal: a rid refused
         // already keeps its first code (apply is last-wins). The row is
         // journaled all the same.
-        let code = match completed_outcome_tx(tx, self, rid)? {
-            Some(CompletedOutcome::Refused { code: first }) => first,
-            Some(CompletedOutcome::Executed { .. }) | None => code,
+        // The row is not the outcome's if the log has that already.
+        let (code, logged) = match completed_outcome_tx(tx, self, rid)? {
+            Some(CompletedOutcome::Refused { code: first }) => {
+                (first, outcome_row_tx(&*tx, self, rid)?.is_none())
+            }
+            Some(CompletedOutcome::Executed { .. }) | None => (code, false),
         };
         let local = self.begin_local(tx)?;
         let position = journal::append_tx(
@@ -408,12 +411,14 @@ impl Meta {
             &self.completed,
             &LogRecord::Refused { rid, code },
         )?;
-        let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
-        self.completed.put(
-            tx,
-            rid,
-            Meta::encode_refused_row(position, now_ms, code, &self.local),
-        );
+        if !logged {
+            let now_ms = constellation_fs_core::types::now_ns() / 1_000_000;
+            self.completed.put(
+                tx,
+                rid,
+                Meta::encode_refused_row(position, now_ms, code, &self.local),
+            );
+        }
         self.finish_local(tx, local)
     }
 
