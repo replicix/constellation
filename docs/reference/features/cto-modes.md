@@ -175,6 +175,11 @@ position is kept across restarts for the same reason.
 The result is read-your-writes and monotonic reads for every client of
 a node, without any cost when the node is idle.
 
+A size set with `ftruncate`, `truncate` or `O_TRUNC` while the file has writes
+on that node which are not published is seen there at once, and elsewhere with
+those writes: after the next close or `fsync`, as close-to-open has it. Without
+such writes it is a change of its own, and seen like a `chmod`.
+
 ### Direct log streams
 
 Followers get the log from the holder over direct QUIC streams

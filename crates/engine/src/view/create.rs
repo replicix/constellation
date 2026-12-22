@@ -168,7 +168,11 @@ impl View {
         // Plan 30 §M14: a truncation is a write (fenced under a lapsed
         // lock grant).
         self.lock_fenced(ino, w)?;
-        self.truncate(ino, size)?;
+        let op = self.lock_for_change(ino, None, w)?;
+        let Some(truncating) = self.begin_truncate(ino, size)? else {
+            return self.truncate(ino, size);
+        };
+        drop(op);
         match self.mutate_op(
             ino,
             constellation_meta::MutateOp::Setattr {
@@ -188,7 +192,8 @@ impl View {
                 .map(|_| ())
                 .map_err(|error| error.code()),
             other => other,
-        }
+        }?;
+        self.end_truncate(truncating, ino, size)
     }
 
     /// The open half of [`Self::create_or_open`]: `Ok(None)` when `name`

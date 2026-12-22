@@ -553,6 +553,127 @@ pub(super) struct FlushFail {
     pub(super) ws: Option<Box<WriteState>>,
 }
 
+/// The files whose truncate the sequencer has not answered yet
+/// ([`View::begin_truncate`]). They have no write session, and get none
+/// before the answer: there is nothing to undo when it is a refusal.
+#[derive(Default)]
+pub(super) struct Truncates {
+    inodes: Mutex<HashSet<Ino>>,
+    /// As many as `inodes` holds: what a write looks at first.
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl Truncates {
+    /// Under the inode's operation lock, which orders it with
+    /// [`Self::running`].
+    fn begin(&self, ino: Ino) -> Truncating<'_> {
+        let new = self.inodes.lock().unwrap().insert(ino);
+        debug_assert!(new, "one truncate of a file at a time");
+        self.count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Truncating { of: self, ino }
+    }
+
+    pub(super) fn running(&self, ino: Ino) -> bool {
+        self.count.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && self.inodes.lock().unwrap().contains(&ino)
+    }
+}
+
+/// A truncate at the sequencer, until this is dropped.
+pub(super) struct Truncating<'a> {
+    of: &'a Truncates,
+    ino: Ino,
+}
+
+impl Drop for Truncating<'_> {
+    fn drop(&mut self) {
+        self.of.inodes.lock().unwrap().remove(&self.ino);
+        self.of
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl View {
+    /// The operation lock of `ino` for a change of its content: once no
+    /// truncate of it is at the sequencer. That wait holds no lock, so
+    /// reads, closes and a lock's release go on; it ends with the caller's
+    /// signal (`EINTR`), and at `deadline` or the default wait of a
+    /// held-back op (`EIO`).
+    pub(super) fn lock_for_change(
+        &self,
+        ino: Ino,
+        deadline: Option<Instant>,
+        w: &mut super::lock_gate::Waiter<'_>,
+    ) -> Result<InodeOpGuard<'_>, Code> {
+        let mut until = deadline;
+        loop {
+            let op = self.inode_ops.lock(ino);
+            if !self.truncates.running(ino) {
+                return Ok(op);
+            }
+            drop(op);
+            let until = *until.get_or_insert_with(super::admission::default_deadline);
+            constellation_vfs::watch::stage("truncate at the sequencer");
+            let waited = w.wait_while(until, || self.truncates.running(ino));
+            constellation_vfs::watch::stage("running");
+            waited?;
+        }
+    }
+
+    /// Start a truncate of `ino` that the sequencer decides, or `None`: the
+    /// file has writes here that are not published, and is cut in their
+    /// session ([`Self::truncate`]); the cut is published with them.
+    ///
+    /// The session must not be cut before the answer, because a refusal
+    /// could not bring the cut bytes back; nor after it, because an answer
+    /// can stay in doubt. So a truncate goes to the sequencer only without
+    /// a session. The caller holds the operation lock
+    /// ([`Self::lock_for_change`]) and lets it go for the wait.
+    pub(super) fn begin_truncate(
+        &self,
+        ino: Ino,
+        size: u64,
+    ) -> Result<Option<Truncating<'_>>, Code> {
+        let unpublished = |ino| {
+            let writes = self.writes.lock(ino);
+            writes.get(&ino).is_some_and(|ws| !ws.changed_nothing())
+        };
+        if unpublished(ino) && !self.writers.lock().unwrap().contains_key(&ino) {
+            // No close will come that publishes the cut (one that could only
+            // read publishes nothing).
+            self.flush_inode(ino, false)?;
+        }
+        if unpublished(ino) {
+            return Ok(None);
+        }
+        // (What a refused first write left holds nothing.)
+        self.drop_writes(ino);
+        self.quota_check(ino, size)?;
+        Ok(Some(self.truncates.begin(ino)))
+    }
+
+    /// The sequencer has made `ino` `size` long. There is nothing left to do
+    /// once this node's manifest says so. Else a session does: until the
+    /// replica has the record, for an unlinked file, and after an extension,
+    /// which only the close's commit puts into the manifest.
+    pub(super) fn end_truncate(
+        &self,
+        truncating: Truncating<'_>,
+        ino: Ino,
+        size: u64,
+    ) -> Result<(), Code> {
+        let _op = self.inode_ops.lock(ino);
+        drop(truncating);
+        let attr = self.meta.getattr(ino).map_err(|e| e.code())?;
+        if attr.is_some_and(|attr| attr.size == size) && self.load_manifest(ino)?.file_len == size {
+            return Ok(());
+        }
+        self.truncate(ino, size)
+    }
+}
+
 /// Per-inode ordering of the operations that read or change a write
 /// session (`read`, `write`, `truncate`, `fallocate`, `lseek`, an mtime
 /// set while one is open, and the flush that publishes it), held across

@@ -270,6 +270,9 @@ impl View {
         };
         self.lock_discard_tainted_for_write(dst, &mut w)
             .map_err(|code| (dst, code))?;
+        let _op = self
+            .lock_for_change(dst, deadline, &mut w)
+            .map_err(|code| (dst, code))?;
         let n = self
             .do_write(dst, pos_out, bytes)
             .map_err(|code| (dst, code))?;

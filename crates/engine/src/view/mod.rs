@@ -172,6 +172,8 @@ mod qos_tests;
 #[cfg(test)]
 mod quota_tests;
 #[cfg(test)]
+mod refused_truncate_tests;
+#[cfg(test)]
 mod size_tests;
 #[cfg(test)]
 mod staged_damage_tests;
@@ -414,6 +416,8 @@ pub struct View {
     writes: WriteShards,
     /// Per-inode ordering of write-session operations (see [`InodeOps`]).
     inode_ops: InodeOps,
+    /// The truncates the sequencer has not answered (see [`Truncates`]).
+    truncates: Truncates,
     /// Open handle counts per inode, for orphan reaping on last close.
     opens: Mutex<HashMap<Ino, u32>>,
     /// Open files whose writes were discarded after the disk had lost bytes
@@ -603,6 +607,7 @@ impl View {
             compression,
             writes: WriteShards::new(),
             inode_ops: InodeOps::new(),
+            truncates: Truncates::default(),
             opens: Mutex::new(HashMap::new()),
             lost_writes: Mutex::default(),
             dead: Mutex::new(DeadInodes::default()),

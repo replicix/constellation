@@ -48,6 +48,11 @@ fn default_wait() -> Duration {
     })
 }
 
+/// The end of the wait of a held-back op that brings none of its own.
+pub(super) fn default_deadline() -> Instant {
+    Instant::now() + default_wait()
+}
+
 /// Ops never held back (see the module doc).
 fn exempt(kind: OpKind) -> bool {
     matches!(
@@ -150,8 +155,7 @@ impl Admission {
     }
 
     fn deadline(cx: &OpCtx<'_>) -> Instant {
-        cx.deadline
-            .unwrap_or_else(|| Instant::now() + default_wait())
+        cx.deadline.unwrap_or_else(default_deadline)
     }
 
     /// Let `cx`'s op in, waiting while the view is full.
@@ -217,7 +221,7 @@ impl Admission {
             return Ok(());
         }
         constellation_vfs::watch::stage("view admission (staging limit)");
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + default_wait());
+        let deadline = deadline.unwrap_or_else(default_deadline);
         if staging.wait_below(bytes, deadline) {
             Ok(())
         } else {

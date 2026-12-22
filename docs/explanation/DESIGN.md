@@ -374,6 +374,27 @@ and would become a conflict copy, `--cto strict` would no longer see
 every completed close, and the node's own reads would need a new kind of
 speculation.
 
+**A truncate** (`ftruncate`, `truncate`, `O_TRUNC`) must not cut anything if
+it fails, and a cut session cannot be mended
+([ADR-108](DECISIONS.md#adr-108-a-truncate-is-decided-before-it-cuts-and-a-close-publishes-only-its-own-bytes)).
+So there are two ways:
+
+- The file has writes here that are not published: it is cut in their session
+  and nobody is asked. Every descriptor on this node sees the new size at
+  once; other nodes see it with those writes, after the next close or `fsync`.
+- It has none: the sequencer cuts it, and there is no session until it has
+  answered. Writes, `fallocate` and other truncates of the file wait for the
+  answer; a signal ends the wait with `EINTR`, 30 s end it with `EIO`. Reads,
+  closes and the release of a lock do not wait. (The kernel holds back the
+  writeback of `mmap` pages of a file during its truncate by itself.) Other
+  nodes see the new size as they see any change of attributes.
+
+A truncate that ends with `EIO` because nobody answered may still have been
+done, or be done a little later (a request that is on its way,
+[ADR-75](DECISIONS.md#adr-75-an-eio-from-a-forwarded-write-may-still-land-a-holder-dark-from-its-commit-past-the-requesters-deadline),
+[ADR-88](DECISIONS.md#adr-88-no-error-is-told-while-a-copy-of-the-write-may-still-take-effect-phase-1-core-fences-and-journaled-refusals)); what this node writes after it
+then stands on the cut file.
+
 **File times.** A write session carries the file's mtime and ctime:
 every data change stamps both, a `utimes`/`futimens` through the open
 file replaces the mtime, `getattr` overlays the session on the committed
@@ -383,8 +404,8 @@ is a `write`, a `truncate` and every successful `fallocate`, as on ext4,
 xfs and tmpfs — also one that changes no byte and no size (an allocation
 inside the file, a `KEEP_SIZE` one, a punch past the end). Such an
 `fallocate` stays metadata-only and lease-free (§12): if no session is
-open it starts one, as a same-size `ftruncate` does, and the close
-commits a manifest that names no new chunk.
+open it starts one, and the close commits a manifest that names no new
+chunk.
 
 An mtime set is ordered against the session's flush by the inode's
 operation lock, which the flush holds from taking the session until

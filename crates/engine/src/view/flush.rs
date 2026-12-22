@@ -513,6 +513,10 @@ impl View {
         manifest: &Manifest,
     ) -> Result<&'a mut WriteState, Code> {
         if let std::collections::hash_map::Entry::Vacant(e) = writes.entry(ino) {
+            debug_assert!(
+                !self.truncates.running(ino),
+                "a change that did not wait for the truncate (`lock_for_change`)"
+            );
             // The inode's size is authoritative: a committed
             // `setattr(size)` (a truncate on this or another node whose
             // manifest commit has not happened, or never will) leaves the

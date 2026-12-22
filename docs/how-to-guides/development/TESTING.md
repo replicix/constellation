@@ -2381,6 +2381,10 @@ relay of its own so requests can be attributed per role):
     stays 0); `SIGKILL` then gets the process reaped within 5 s (the daemon
     sees the pending `SIGKILL` in `/proc/<tid>/status` — the kernel sends no
     second `FUSE_INTERRUPT`); the data still uploads after the heal.
+  - `fsync-truncate-fails`: the lease holder is killed and S3 cut, and
+    another node truncates a file it had `fsync`ed: that fails, and the
+    descriptor, and a fresh node after the close, still read every byte
+    (ADR-108).
   - `fsyncdir-barrier`: under `--fsync-mode s3` with rare sync rounds, an
     `fsync` of a directory after a rename into it returns with
     `spool.journal_backlog` 0; after `kill -9` a fresh node sees every

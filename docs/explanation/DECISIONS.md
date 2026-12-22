@@ -11855,11 +11855,15 @@ and is stored nowhere.
   the file, truncates it, or writes it again from a good copy. Deleting it
   works as for any file; a descriptor still open on it answers `EIO` once its
   lost bytes were met (its `fsync` alone reads nothing back).
-- Committed content is the bytes. A size or a time set with `ftruncate` or
-  `futimens` is committed at once, apart from them, as before: a file grown
-  and then written is, after the last close, of the new size with zeros where
-  the lost bytes were, `O_TRUNC` leaves it empty, and old bytes may carry the
-  new time, which a comparison by size and time (rsync) takes for up to date.
+- Committed content is the bytes, and the size with them: an `ftruncate` or
+  `O_TRUNC` among writes that are not published is published with them
+  ([ADR-108](#adr-108-a-truncate-is-decided-before-it-cuts-and-a-close-publishes-only-its-own-bytes)),
+  so it goes with a dropped session, and the file is its last committed
+  content, size included. One made before the first write is committed at
+  once: a file grown and then written is, after the last close, of the new
+  size with zeros where the lost bytes were. A time set with `futimens` is
+  committed at once as well, so old bytes may carry the new time, which a
+  comparison by size and time (rsync) takes for up to date.
   The program did get `EIO`.
 - A program that only reads keeps the session, and the `EIO`, as long as it
   has the file open, also for writers that come later.
@@ -11910,3 +11914,37 @@ streaming write takes 4.8 % longer (95 %: 1.4 to 8.5; 40 µs per MiB), new
 See: `crates/engine/src/staging.rs` (`read_block_run`, `write_in_chunk`),
 `crates/engine/src/view/staged_damage_tests.rs`,
 `crates/harness/src/scenarios/staginglost.rs`.
+
+## ADR-108: A truncate is decided before it cuts, and a close publishes only its own bytes
+
+**Status**: decided on 2026-12-22 (chunk truncfix).
+
+**Context**: `ftruncate`, `truncate` and `O_TRUNC` cut the file's write
+session first and asked the sequencer afterwards. When that failed, for
+whichever reason, the caller got the error, and the next close published the
+cut file with success: bytes an `fsync` had answered for were gone.
+
+**Decision**:
+
+- A truncate either cuts the session and asks nobody, if there are writes that
+  are not published, or it asks the sequencer and there is no session until the
+  answer. So there is never a cut to take back, and a request whose outcome is
+  unknown leaves nothing here that depends on it.
+- A file with unpublished writes that no open handle can write (what a failed
+  last close left) is published first: no close would publish the cut.
+
+**Consequences**: a truncate among unpublished writes is durable with the next
+`fsync` or close, not by itself, and other nodes see it then: that call commits
+the cut and the writes as one record and answers once it is committed, as any
+`fsync` does. The truncate itself costs no request. Without unpublished writes
+it is one request, as before; one that cuts an idle file leaves no session and no second commit.
+
+**Open**: another node's truncate to a larger size changes no manifest before
+that node closes the file, so a close here meanwhile does not notice it and
+publishes the size it knows. No bytes are wrong, but the extension is lost.
+
+**Rejected**: keeping the cut bytes until the answer comes (a request in doubt
+has none, and every later write would have to work with both outcomes).
+
+See: `crates/engine/src/view/shards.rs` (`begin_truncate`, `lock_for_change`),
+the tests `refused_truncate_tests` and the harness scenario `fsync-truncate-fails`.

@@ -43,6 +43,37 @@ impl<'a> Waiter<'a> {
             begin: Some(begin),
         }
     }
+
+    /// Wait while `pending`: `EINTR` on the op's signal, `EIO` at `until` or
+    /// where the op must not wait (as [`InlineEnd::Refused`] has it).
+    pub(crate) fn wait_while(
+        &mut self,
+        until: Instant,
+        pending: impl Fn() -> bool,
+    ) -> Result<(), Code> {
+        if on_ring_thread() {
+            return Err(Code::Io);
+        }
+        let own = match self.begin.as_mut().map(|begin| begin()) {
+            Some(WaitStart::Refused) => return Err(Code::Io),
+            Some(WaitStart::Held(own)) => own,
+            None => None,
+        };
+        while pending() {
+            if [self.cancel, own.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(CancelToken::is_cancelled)
+            {
+                return Err(Code::Intr);
+            }
+            if Instant::now() >= until {
+                return Err(Code::Io);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
 }
 
 /// Whether this thread is one of a FUSE-over-io_uring session's ring

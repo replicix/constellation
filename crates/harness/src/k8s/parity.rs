@@ -407,6 +407,7 @@ pub const SKIPPED: &[(&str, Skip)] = &[
         Skip::Local(&[S3_FAULTS, "mounts with --fsync-timeout 2s"]),
     ),
     ("fsync-interrupt", Skip::Local(&[S3_FAULTS])),
+    ("fsync-truncate-fails", Skip::Local(&[KILL, S3_FAULTS])),
     (
         "fsyncdir-barrier",
         Skip::Local(&[KILL, "mounts with --fsync-mode s3"]),

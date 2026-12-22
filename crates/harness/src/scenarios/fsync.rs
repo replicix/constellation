@@ -25,6 +25,10 @@
 //!   daemon notices the fatal signal itself and ends the wait — the
 //!   process is reaped within seconds, not left unkillable until S3
 //!   returns — and its data still goes up after the heal.
+//! - `fsync-truncate-fails`: `f` is written and `fsync`ed on a node that does
+//!   not hold the lease; the holder is killed and S3 cut, so nobody can
+//!   commit an `ftruncate`, which fails. The file is then what it was: for
+//!   the descriptor, after the close, and for a fresh node.
 //! - `fsyncdir-barrier`: under `--fsync-mode s3`, `fsync` of a directory
 //!   after a rename into it ships the journal before it returns (the
 //!   classic "fsync the directory" durability pattern); before plan 39 the
@@ -36,7 +40,7 @@ use crate::client::Client;
 use crate::s3env::BUCKET;
 use crate::spawn::TiedSpawn;
 use anyhow::{Context, Result};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -432,4 +436,47 @@ pub(super) fn fsyncdir_barrier(seed: u64) -> Result<()> {
     );
     other.unmount()?;
     result
+}
+
+pub(super) fn fsync_truncate_fails(seed: u64) -> Result<()> {
+    let (env, root, mut clients, _counters) =
+        super::m11::cluster("fsync-truncate-fails", &["a", "b"], &[], 2)?;
+    let proxy = env.existing_s3_proxy();
+    let data = seeded(seed, 10 << 20);
+    let mut file = staged(&clients[1].mnt.join("cut-me"), &data)?;
+    file.sync_all()?;
+    let pending = status_u64(&clients[1], &["writeback", "pending_uploads"])?;
+    anyhow::ensure!(pending == 0, "setup: {pending} pending uploads");
+
+    proxy.cut()?;
+    clients[0].kill9()?;
+    let started = Instant::now();
+    let failed = file.set_len(0);
+    eprintln!("  ftruncate: {failed:?} after {:?}", started.elapsed());
+    anyhow::ensure!(failed.is_err(), "setup: nobody could commit this truncate");
+    proxy.heal()?;
+
+    let mut open = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut open)?;
+    let kept = open == data;
+    drop(file);
+    clients[0].mount()?;
+    read_back_elsewhere(
+        root.path(),
+        &env.endpoint,
+        &clients[1].backend,
+        "cut-me",
+        &data,
+    )
+    .context("a failed ftruncate cut bytes an fsync had answered for")?;
+    anyhow::ensure!(
+        kept,
+        "the descriptor read {} bytes after the failed ftruncate",
+        open.len()
+    );
+    for c in clients.iter_mut() {
+        c.unmount()?;
+    }
+    Ok(())
 }

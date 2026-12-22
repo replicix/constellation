@@ -500,11 +500,12 @@ impl Vfs for View {
         // the upload drain that follows a local commit of a close. With a
         // session it waits as a write to the file would: on a non-owner in
         // write-through that is the close's upload, which precedes the
-        // forwarded commit. A truncate opens a session itself (`self.truncate` re-enters
-        // the lock). Mode, owner and atime need no lock: a manifest commit
+        // forwarded commit. Mode, owner and atime need no lock: a manifest commit
         // carries none of them, and it leaves the file the later of its
         // ctime and the row's (`WriteState::changed`).
-        let _op = (set.mtime.is_some() && (set.size.is_some() || self.writes.has_session(ino)))
+        //
+        // A truncate has a lock of its own, below.
+        let mut op = (set.mtime.is_some() && set.size.is_none() && self.writes.has_session(ino))
             .then(|| self.inode_ops.lock(ino));
         let atime_ns = set.atime.map(time_ns);
         // `TimeSet::Now` read once ordered: the set's time, not a wait's.
@@ -516,6 +517,7 @@ impl Vfs for View {
         if atime_ns.is_some() {
             self.atime.purge(ino);
         }
+        let mut truncating = None;
         if let Some(new_size) = set.size {
             // truncate(2): `EISDIR` for a directory, `EINVAL` for anything
             // else that is not a regular file (the kernel checks this
@@ -554,60 +556,73 @@ impl Vfs for View {
                 r.done(self.ino_err(ino, code));
                 return;
             }
-            if let Err(error) = self.truncate(ino, new_size) {
-                r.done(self.ino_err(ino, error));
-                return;
+            let locked = self.lock_for_change(ino, cx.deadline, &mut waiter!(cx, r));
+            let begun = locked.and_then(|locked| Ok((locked, self.begin_truncate(ino, new_size)?)));
+            match begun {
+                // The sequencer cuts it, with no lock held meanwhile.
+                Ok((_, Some(begun))) => truncating = Some(begun),
+                // Cut here, once the other attributes are set (nothing can
+                // be brought back if that fails); one step for a flush.
+                Ok((locked, None)) => op = Some(locked),
+                Err(error) => {
+                    r.done(self.ino_err(ino, error));
+                    return;
+                }
             }
         }
-        let result = match self.mutate_op(
-            ino,
-            constellation_meta::MutateOp::Setattr {
+        // What the sequencer has to do; a cut in the session is not of it.
+        let size = set.size.filter(|_| truncating.is_some());
+        let nothing_else = [set.mode, set.uid, set.gid].iter().all(Option::is_none)
+            && atime_ns.is_none()
+            && mtime_ns.is_none();
+        let only_cut_here = set.size.is_some() && size.is_none() && nothing_else;
+        let set_here = if only_cut_here {
+            Ok(())
+        } else {
+            match self.mutate_op(
                 ino,
-                mode: set.mode,
-                uid: set.uid,
-                gid: set.gid,
-                size: set.size,
-                atime_ns,
-                mtime_ns,
-            },
-        ) {
-            // `fchmod`/`ftruncate`/... on a descriptor of an unlinked
-            // file: nothing to publish, the orphan's own record changes.
-            Err(Code::NotFound) if self.unlinked(ino) => self
-                .meta
-                .orphan_setattr(
-                    ino, set.mode, set.uid, set.gid, set.size, atime_ns, mtime_ns,
-                )
-                .map_err(|error| error.code())
-                .and_then(|attr| attr.ok_or(Code::NotFound))
-                .map(|mut attr| {
-                    let mut writes = self.writes.lock(ino);
-                    if let (Some(mtime), Some(ws)) = (mtime_ns, writes.get_mut(&ino)) {
-                        ws.times_set(mtime);
-                    }
-                    if let Some(pending) = self.writes.pending(&writes, ino) {
-                        pending.overlay(&mut attr);
-                    }
-                    attr
-                }),
-            Err(error) => Err(error),
-            // A `chmod`/`chown`/`utimes` of a file still being written
-            // reports the session's size, not the committed row's
-            // (`current_attr`: the kernel takes this reply's size). An
-            // mtime set goes into the session too: its flush commits the
-            // session's mtime, which must now be this one. The session is
-            // in its shard here whenever one exists: `_op` keeps every
-            // flush and read that takes it out off this inode.
-            Ok(()) => {
-                if let Some(mtime) = mtime_ns {
-                    if let Some(ws) = self.writes.lock(ino).get_mut(&ino) {
-                        ws.times_set(mtime);
-                    }
-                }
-                self.current_attr(ino)
-                    .and_then(|attr| attr.ok_or(Code::NotFound))
+                constellation_meta::MutateOp::Setattr {
+                    ino,
+                    mode: set.mode,
+                    uid: set.uid,
+                    gid: set.gid,
+                    size,
+                    atime_ns,
+                    mtime_ns,
+                },
+            ) {
+                // `fchmod`/`ftruncate`/... on a descriptor of an unlinked
+                // file: nothing to publish, the orphan's own record changes.
+                Err(Code::NotFound) if self.unlinked(ino) => self
+                    .meta
+                    .orphan_setattr(ino, set.mode, set.uid, set.gid, size, atime_ns, mtime_ns)
+                    .map_err(|error| error.code())
+                    .and_then(|attr| attr.map(|_| ()).ok_or(Code::NotFound)),
+                done => done,
             }
         };
+        let result = set_here.and_then(|()| {
+            // (Against a flush: the session and its times change together.)
+            let _op = op.or_else(|| set.size.map(|_| self.inode_ops.lock(ino)));
+            match (set.size, truncating) {
+                (Some(size), Some(truncating)) => self.end_truncate(truncating, ino, size)?,
+                (Some(size), None) => self.truncate(ino, size)?,
+                (None, _) => {}
+            }
+            // An mtime set goes into the session too: its flush commits the
+            // session's mtime, which must now be this one. The session is
+            // in its shard here whenever one exists: the lock keeps every
+            // flush and read that takes it out off this inode.
+            if let Some(mtime) = mtime_ns {
+                if let Some(ws) = self.writes.lock(ino).get_mut(&ino) {
+                    ws.times_set(mtime);
+                }
+            }
+            // A `chmod`/`chown`/`utimes` of a file still being written
+            // reports the session's size, not the committed row's
+            // (`current_attr`: the kernel takes this reply's size).
+            self.current_attr(ino)?.ok_or(Code::NotFound)
+        });
         match result {
             Ok(attr) => r.done(Ok(self.attr_out(&attr))),
             Err(error) => r.done(self.ino_err(ino, error)),
@@ -1622,7 +1637,9 @@ impl Vfs for View {
             r.done(self.ino_err(ino, code));
             return;
         }
-        let done = self.do_write(ino, off, data.as_slice());
+        let done = self
+            .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
+            .and_then(|_op| self.do_write(ino, off, data.as_slice()));
         // ADR-92 (b): the quarantine changed while the bytes were staged.
         // Staged data merges per file, so the file's other staged writes go
         // with them (counted); a quarantine set after this point taints the
@@ -2267,7 +2284,10 @@ impl Vfs for View {
             r.done(self.ino_err(ino, Code::Invalid));
             return;
         }
-        match self.do_fallocate(ino, off, len, mode) {
+        let done = self
+            .lock_for_change(ino, cx.deadline, &mut waiter!(cx, r))
+            .and_then(|_op| self.do_fallocate(ino, off, len, mode));
+        match done {
             Ok(()) => r.done(Ok(())),
             Err(error) => r.done(self.ino_err(ino, error)),
         }

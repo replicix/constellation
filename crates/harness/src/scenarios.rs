@@ -743,6 +743,13 @@ pub const SCENARIOS: &[Scenario] = &[
         run: fsync::fsync_interrupt,
     },
     Scenario {
+        name: "fsync-truncate-fails",
+        desc: "the lease holder is killed and S3 cut, so another node's ftruncate of a file it had fsynced fails: the descriptor, and a fresh node after its close, still read every byte",
+        requires: &[],
+        caps: &[],
+        run: fsync::fsync_truncate_fails,
+    },
+    Scenario {
         name: "fsyncdir-barrier",
         desc: "plan 39: under --fsync-mode s3, fsync of a directory after a rename into it returns with the journal shipped; after kill -9 a fresh node sees every rename",
         requires: &[],

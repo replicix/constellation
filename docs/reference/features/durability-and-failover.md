@@ -1064,6 +1064,12 @@ These are older, per-mount knobs that combine with the policies above:
   checkpointer's pattern) returned with the chunks only on this node's
   disk. Linux's `fsync(2)` covers "all modified in-core data of the
   file"; now both modes do.
+- A size set by `ftruncate()` or `O_TRUNC` among writes that are not published
+  yet is published with them: the next `fsync()` or close commits both in one
+  record and answers only once that is committed, as for any write. The
+  truncate alone promises nothing after a crash, as on a local file system.
+- A truncate that returns an error can have taken effect: the file then has the
+  new size, as after any request whose answer was lost.
 - **While it waits** (plan 39), `fsync()` behaves like an NFS `hard`
   mount in every mode: see [fsync during an S3 outage](#fsync-during-an-s3-outage).
 - `--write-mode through` (default): `close()` waits for the file's chunk
