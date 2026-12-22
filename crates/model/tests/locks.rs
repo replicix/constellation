@@ -12,7 +12,8 @@
 
 use constellation_model::exhaustive::{assert_exhausted, Caps};
 use constellation_model::locks::{
-    Action, LateProof, LockModel, Mode, MoveStamp, Msg, Op, State, NONE, SAW_LATE_ADMITTED,
+    Action, LateProof, LockModel, Mode, MoveStamp, Msg, Op, ReleasedTable, State, NONE,
+    SAW_LATE_ADMITTED,
 };
 use stateright::{Checker, HasDiscoveries, Model};
 use std::time::{Duration, Instant};
@@ -1823,6 +1824,46 @@ fn re_claiming_its_own_released_lease_marked_leaves_its_sealer_a_grace() {
         "own-reclaim-marked",
         &own_reclaim(true),
         &["double_takeover", "released_takeover", "fast_takeover"],
+    );
+}
+
+/// Root 0 releases its lease with node 1's grant live and claims it again,
+/// at once or after node 2 had it. Node 1 renews late.
+fn release_and_claim_again(released_table: ReleasedTable) -> LockModel {
+    LockModel {
+        released_takeover: true,
+        released_table,
+        late_reclaim: true,
+        lease_ttl: 7,
+        lock_ttl: 3,
+        max_epoch: 2,
+        max_drops: 0,
+        max_renews: 0,
+        max_tick: 5,
+        ..LockModel::design(late_issuers())
+    }
+}
+
+/// The table is served again only if the claim replaced the very body the
+/// node released: nobody held the lease in between.
+#[test]
+#[ignore = "heavy (~45 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_table_kept_for_the_released_body_admits_a_late_renewal() {
+    assert_clean_dfs(
+        "released-table-kept",
+        &release_and_claim_again(ReleasedTable::KeptForItsBody),
+        &["released_takeover", "late_after_release", "late_refused"],
+    );
+}
+
+/// Served again after another node's tenure, it admits node 1 over the grant
+/// that tenure made.
+#[test]
+#[ignore = "heavy (~35 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_table_kept_whatever_the_claim_replaces_violates() {
+    assert_violates_bfs(
+        "released-table-kept-for-any",
+        &release_and_claim_again(ReleasedTable::KeptForAny),
     );
 }
 

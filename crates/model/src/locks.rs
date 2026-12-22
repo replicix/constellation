@@ -548,6 +548,8 @@ pub struct LockModel {
     /// shutdown), and any node take it over at once: the successor's
     /// table is empty and under a grace (`lock_on_released_takeover`).
     pub released_takeover: bool,
+    /// What the releaser does with its table.
+    pub released_table: ReleasedTable,
     /// A delegation carries what is left of the root's grace to its
     /// delegate (`DelegRenewed::lock_grace_ms`); `false`: the grace stays
     /// at the root, and a subtree delegated inside it starts free.
@@ -894,6 +896,7 @@ impl LockModel {
             max_deleg_renews: 1,
             handoff_grace: false,
             released_takeover: false,
+            released_table: ReleasedTable::Dropped,
             grace_follows_delegation: true,
             seq_margin: 1,
             node_margin: 1,
@@ -1219,6 +1222,11 @@ pub struct Node {
     /// (0: none): what it waits out if it re-claims its own released lease
     /// (`lock_quarantine_dropped_tenure`).
     pub dropped: i16,
+    /// `released_table`: the body this node released last, with the table and
+    /// the lapsed memory it had then.
+    pub kept: Option<(Key, Vec<Grant>, Vec<Grant>)>,
+    /// Owner side: the table was served again after a release (ghost).
+    pub from_kept: bool,
     /// Backup side (`beat_cap`): what it heard of one root's beats
     /// `(holder, epoch, lag, named, guard)`: the smallest arrival minus
     /// send, the highest expiry and guard named (0: none).
@@ -1269,6 +1277,20 @@ pub struct Mirrored {
     pub lapsed: Vec<Grant>,
     /// The lease whose last snapshot this is, if it is.
     pub final_for: Option<Key>,
+}
+
+/// What becomes of the lock table of a root that releases its lease with
+/// grants live (`released_takeover`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReleasedTable {
+    /// Dropped: no late renewal is admitted after the release.
+    #[default]
+    Dropped,
+    /// Kept, and served again if the node's next claim replaces exactly the
+    /// body it released: then nobody held the lease in between.
+    KeptForItsBody,
+    /// Naive: served again whatever its next claim replaces.
+    KeptForAny,
 }
 
 /// What proves at a successor that nothing conflicting was granted since a
@@ -1604,6 +1626,8 @@ pub const SAW_LATE_REFUSED: u32 = 1 << 28;
 pub const SAW_LANE_RENEWED: u32 = 1 << 29;
 /// ... while that node's core was stuck.
 pub const SAW_LANE_RENEWED_STALLED: u32 = 1 << 30;
+/// A late renewal admitted by a table kept over the node's own release.
+pub const SAW_LATE_AFTER_RELEASE: u32 = 1 << 31;
 
 /// A beat the backup heard: `(holder, epoch, sent, lag)`.
 pub type BeatLag = (u8, u8, i16, i16);
@@ -2481,6 +2505,8 @@ impl LockModel {
                 mirror_ver: 0,
                 marked: false,
                 dropped: 0,
+                kept: None,
+                from_kept: false,
                 heard: None,
                 lapsed: Vec::new(),
                 final_for: None,
@@ -3016,6 +3042,7 @@ impl LockModel {
                 s.nodes[i].parks.clear();
                 s.nodes[i].lapsed.clear();
                 s.nodes[i].from_final = false;
+                s.nodes[i].from_kept = false;
                 s.nodes[i].floor = None;
                 // The delegation, if any, is inherited as is (M11): the
                 // delegate keeps owning `X` under the new root.
@@ -3141,6 +3168,15 @@ impl LockModel {
                 } else {
                     s.saw |= SAW_TTL_TAKEOVER;
                     s.nodes[i].table.clear();
+                }
+                // (The grace on what was dropped runs as without this.)
+                if let Some((body, table, lapsed)) = s.nodes[i].kept.take() {
+                    let same = (prev.holder, prev.epoch, prev.expires_w) == body;
+                    if same || self.released_table == ReleasedTable::KeptForAny {
+                        s.nodes[i].table = table;
+                        s.nodes[i].lapsed = lapsed;
+                        s.nodes[i].from_kept = true;
+                    }
                 }
                 s.log_takeover(self, i, prev, fast, claim);
                 if let Some((table, lapsed, parks, floor)) = own {
@@ -3520,6 +3556,11 @@ impl LockModel {
                 s.nodes[i].lease = None;
                 s.nodes[i].dgen = None;
                 s.nodes[i].handed.clear();
+                if self.released_table != ReleasedTable::Dropped {
+                    let body = (s.reg.holder, s.reg.epoch, s.reg.expires_w);
+                    let n = &s.nodes[i];
+                    s.nodes[i].kept = Some((body, n.table.clone(), n.lapsed.clone()));
+                }
                 s.depose_owner(i);
             }
             Action::DelegRenewal => {
@@ -3706,6 +3747,9 @@ impl LockModel {
             Property::sometimes("late_io", |_, s: &State| s.saw & SAW_LATE_IO != 0),
             Property::sometimes("late_at_successor", |_, s: &State| {
                 s.saw & SAW_LATE_AT_SUCCESSOR != 0
+            }),
+            Property::sometimes("late_after_release", |_, s: &State| {
+                s.saw & SAW_LATE_AFTER_RELEASE != 0
             }),
             Property::sometimes("late_refused", |_, s: &State| s.saw & SAW_LATE_REFUSED != 0),
             Property::sometimes("lane_renewed_while_stalled", |_, s: &State| {
@@ -4081,6 +4125,9 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                 };
                 if matches!(outcome, RenewOutcome::Ok(..)) && s.nodes[h].from_final {
                     s.saw |= SAW_LATE_AT_SUCCESSOR;
+                }
+                if matches!(outcome, RenewOutcome::Ok(..)) && s.nodes[h].from_kept {
+                    s.saw |= SAW_LATE_AFTER_RELEASE;
                 }
                 s.drop_expired(cfg, h);
                 let ack = Msg::RenewAck {
