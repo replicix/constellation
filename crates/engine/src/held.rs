@@ -84,6 +84,19 @@ pub fn status(meta: &Meta) -> constellation_control::proto::types::HeldStatus {
         acked_lost_total: summary.acked_lost_total,
         remote,
         awaiting,
+        set_aside: meta
+            .replays_set_aside()
+            .unwrap_or_default()
+            .into_iter()
+            .map(
+                |(rid, op, refusal)| constellation_control::proto::types::SetAsideStatus {
+                    rid: format!("{}.{}.{}", rid.node, rid.incarnation, rid.seq),
+                    op: format!("{op:?}"),
+                    reason: refusal.reason,
+                    age_s: (now_ms / 1_000 - refusal.ts_unix).max(0).unsigned_abs(),
+                },
+            )
+            .collect(),
         inodes: inodes
             .into_iter()
             .map(

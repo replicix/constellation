@@ -20,7 +20,7 @@ pub mod snapsched;
 pub mod store;
 
 pub use constellation_mtree::keys::snapshot_id;
-pub use error::MetaError;
+pub use error::{MetaError, OUTCOME_TRIMMED_CODE};
 pub use mutate::{
     execute as execute_mutate, execute_admitted, execute_tagged, HoldKind, MutateOp, MutateOutcome,
     OwnChunks, OwnRows, OwnTx, StaleWhy, OWN_ROWS_CAP,

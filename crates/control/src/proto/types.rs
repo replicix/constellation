@@ -2615,6 +2615,11 @@ pub struct HeldStatus {
     /// abandoned (`ack.await_retry_settled`).
     #[serde(default)]
     pub awaiting: Vec<AwaitingRetryStatus>,
+    /// ADR-88: acknowledged operations of this node that may have run before
+    /// and whose outcome is no longer kept: never run again, kept here whole.
+    /// They hold no other operation back.
+    #[serde(default)]
+    pub set_aside: Vec<SetAsideStatus>,
     /// ADR-59: acknowledged operations `repair drop-held` rolled back for
     /// good on this node since it was created (a seed's own acknowledged
     /// write and the later writes that needed its bytes): the double fault of
@@ -2639,6 +2644,18 @@ pub struct UnconfirmedFileStatus {
     /// Chunks asked about again since a row of the file last left.
     pub chunks: u64,
     /// Seconds since the first of them.
+    pub age_s: u64,
+}
+
+/// One operation kept aside because it may have run before.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SetAsideStatus {
+    /// The op's request id, `node.incarnation.seq`.
+    pub rid: String,
+    /// The operation, as text.
+    pub op: String,
+    pub reason: String,
+    /// Seconds since it was set aside.
     pub age_s: u64,
 }
 

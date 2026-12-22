@@ -578,6 +578,11 @@ pub fn render_metrics(status: &StatusReport, sched: Option<&SnapSchedReport>) ->
         status.held.awaiting.len()
     );
     gauge!(
+        "constellation_held_set_aside",
+        "Acknowledged operations kept aside because they may have run before.",
+        status.held.set_aside.len()
+    );
+    gauge!(
         "constellation_inbox_submitted_ops_total",
         "Mutations this node forwarded through the S3 inbox (plan 30 M13).",
         status.inbox.submitted_ops

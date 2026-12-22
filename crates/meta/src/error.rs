@@ -61,6 +61,13 @@ pub enum MetaError {
     #[error("the fast path's admission ran out before the write")]
     NotAdmitted,
 
+    /// ADR-88: a replay whose rid may have run already: its requester's floor
+    /// killed the rid and its outcome may have been trimmed
+    /// (`Meta::outcome_trimmed`). Nothing ran and nothing was journaled; the
+    /// requester keeps the op aside.
+    #[error("the operation may have run before; its outcome is no longer kept")]
+    OutcomeTrimmed,
+
     /// Plan 46 M1.2 step 5 (c3-spec D3): a record of the predecessor's
     /// sealed tail that does not apply to the state the tail was built on.
     /// The takeover's re-ship is one store transaction (`Meta::
@@ -112,6 +119,11 @@ pub enum MetaError {
     Key(#[from] constellation_mtree::keys::KeyError),
 }
 
+/// What a replay is refused with when its outcome may have been trimmed
+/// ([`MetaError::OutcomeTrimmed`]): `EALREADY`, which no mutation refuses with
+/// otherwise. No application sees it.
+pub const OUTCOME_TRIMMED_CODE: Code = Code::Already;
+
 impl MetaError {
     /// The portable errno a caller answers this error with (plan 31 §7).
     /// The one mapping every refusal site shares: the authority core's
@@ -130,6 +142,7 @@ impl MetaError {
             NoData => Code::NoData,
             Invalid(_) => Code::Invalid,
             Conflict => Code::Again,
+            OutcomeTrimmed => OUTCOME_TRIMMED_CODE,
             LockLapsed
             | NotAdmitted
             | BootstrapInterrupted

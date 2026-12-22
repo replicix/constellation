@@ -152,6 +152,9 @@ pub(crate) mod snapshot;
 pub mod spec;
 pub mod store_fault;
 mod sync_group;
+pub(crate) mod trims;
+#[cfg(test)]
+mod trims_tests;
 pub(crate) mod writes;
 
 pub use bootstrap::{BootstrapIndexBuilder, PrimaryRun};
@@ -855,6 +858,9 @@ pub struct Meta {
     /// incarnation carried here (`store::floor`). Volatile like `recent`:
     /// the logged floors, in `local`, are what survives a restart.
     pub(crate) recent_over_cap: AtomicU64,
+    /// ADR-88: outcomes may have been trimmed that this store does not know
+    /// of (`store::trims`; the durable entry is in `local`).
+    pub(crate) trims_unknown: AtomicBool,
     pub(crate) floors:
         std::sync::Mutex<std::collections::HashMap<(u64, u32), crate::floor::FloorPins>>,
     /// Plan 30 §M3b: the lease epoch this node currently executes under
@@ -1875,6 +1881,7 @@ impl Meta {
             recent: std::sync::Mutex::new(std::collections::HashMap::new()),
             recent_pos: Arc::new(RecentPositions::default()),
             floors: std::sync::Mutex::new(std::collections::HashMap::new()),
+            trims_unknown: AtomicBool::new(true),
             recent_over_cap: AtomicU64::new(0),
             holder_epoch: Arc::new(AtomicU64::new(0)),
             holder_append_tip: AtomicU64::new(0),
@@ -1994,6 +2001,7 @@ impl Meta {
         if let Some(fault) = recorded {
             meta.settle_recorded_fault(fault)?;
         }
+        meta.init_trims()?;
         meta.init_root_tx_hint()?;
         meta.bootstrap()?;
         meta.refresh_member_copy_flag()?;
@@ -2907,6 +2915,7 @@ impl Meta {
             let held_since = std::time::Instant::now();
             let mut removed = 0u64;
             let mut floors = floor::FloorCache::default();
+            let mut trimmed = trims::Trimmed::default();
             for k in batch {
                 let Some(v) = tx.get(&self.completed, k.clone())? else {
                     continue;
@@ -2920,9 +2929,11 @@ impl Meta {
                     &v,
                 )? {
                     tx.remove(&self.completed, k.clone());
+                    trimmed.note(k);
                     removed += 1;
                 }
             }
+            trimmed.write_tx(&mut tx, &self.local)?;
             #[cfg(test)]
             prune_hook::fire(self, prune_hook::At::Commit(removed));
             if removed > 0 {

@@ -810,6 +810,22 @@ impl Pin {
     }
 }
 
+/// ADR-88: the decided rids whose outcome the log has not brought to this
+/// node, from the rows it would replay them from. A published floor pins
+/// them: an outcome may be trimmed once the floor kills its rid, and a replay
+/// of the rid after that would run it a second time.
+///
+/// The rows are read again when a segment was applied since (what retires
+/// them) or when there were none. Until then a floor covers only what was
+/// decided at the read, so a forward does not pay for every row.
+#[derive(Debug, Default)]
+pub(crate) struct ReplayPins {
+    applied: Option<u64>,
+    /// The tracker's floor when `seqs` was read.
+    floor: u64,
+    seqs: Vec<u64>,
+}
+
 impl AckTracker {
     pub fn mark_done(&mut self, seq: u64) {
         self.high = self.high.max(seq);
@@ -10170,7 +10186,7 @@ impl Core {
             incarnation,
             seq: floor,
         };
-        let in_flight: Vec<u64> = self.clients.range(lo..=hi).map(|(r, _)| r.seq).collect();
+        let in_flight = self.clients.range(lo..=hi).map(|(r, _)| r.seq);
         let top = Rid {
             node,
             incarnation,
@@ -10183,13 +10199,33 @@ impl Core {
             .map_or(0, |(r, _)| r.seq)
             .max(self.acked.high());
         let applied = replica.applied_seq().ok();
-        let fp = self.acked.publish(now.wait, in_flight, applied, |seq| {
-            replica.outcome_from_log(Rid {
-                node,
-                incarnation,
-                seq,
+        let known = &mut self.replay_pins;
+        if known.seqs.is_empty() || applied.is_none() || known.applied != applied {
+            match replica.replayable_seqs(node, incarnation) {
+                Ok(seqs) => {
+                    *known = ReplayPins {
+                        applied,
+                        floor,
+                        seqs,
+                    }
+                }
+                // (The last read's floor stands: it covers nothing new.)
+                Err(error) => {
+                    tracing::warn!(node, %error, "the rows to replay could not be read: the floor waits");
+                }
+            }
+        }
+        let pinned = in_flight.chain(known.seqs.iter().copied());
+        let fp = self
+            .acked
+            .publish(now.wait, pinned, applied, |seq| {
+                replica.outcome_from_log(Rid {
+                    node,
+                    incarnation,
+                    seq,
+                })
             })
-        });
+            .held_to(known.floor);
         self.stats.floor_lag = highest.saturating_sub(fp.floor);
         self.stats.floor_pins = fp.pinned_count();
         fp

@@ -115184,6 +115184,9 @@ mod stickyleave;
 #[path = "doubtfence_tests.rs"]
 mod doubtfence;
 
+#[path = "deadrid_tests.rs"]
+mod deadrid;
+
 /// Phase 2 of s4fence (the wire echo), fail-before: holes the interim
 /// renewal fence (ADR-74) leaves open. A non-stealable holder runs a peer's
 /// forward while a renewal the root answered is fresh, but a fresh renewal

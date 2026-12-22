@@ -127,6 +127,9 @@ pub trait Replica {
     /// ADR-87: the writes other sequencers answered this node for whose
     /// outcome the log does not carry yet (`Meta::forwarded_awaiting_log`).
     fn forwarded_awaiting_log(&self) -> Result<Vec<(Rid, FwdKind)>, MetaError>;
+    /// ADR-88: the seqs of `(node, incarnation)` this replica may still
+    /// replay by rid (`Meta::replayable_seqs`).
+    fn replayable_seqs(&self, node: NodeId, incarnation: u32) -> Result<Vec<u64>, MetaError>;
     /// ADR-87: a replay of an acknowledged write settled refused or as a
     /// conflict copy (`Meta::note_fwd_diverged`).
     fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError>;
@@ -428,6 +431,8 @@ pub trait Replica {
     ) -> Result<std::sync::Arc<constellation_meta::QueueSnapshot>, MetaError>;
     fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError>;
     fn mark_replay_refused(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
+    /// ADR-88: keep a queued replay aside (`Meta::set_replay_aside`).
+    fn set_replay_aside(&self, queue_seq: u64, reason: String) -> Result<(), MetaError>;
     /// Plan 30 §M9: a queued replay of an op this node executed but never
     /// acknowledged: refused, it is forgotten, not copied.
     fn mark_replay_unacked(&self, queue_seq: u64) -> Result<(), MetaError>;
@@ -1302,6 +1307,10 @@ impl Replica for Meta {
         Meta::forwarded_awaiting_log(self)
     }
 
+    fn replayable_seqs(&self, node: NodeId, incarnation: u32) -> Result<Vec<u64>, MetaError> {
+        Meta::replayable_seqs(self, node, incarnation)
+    }
+
     fn note_fwd_diverged(&self, rid: Rid, inos: &[Ino]) -> Result<(), MetaError> {
         Meta::note_fwd_diverged(self, rid, inos)
     }
@@ -1674,6 +1683,17 @@ impl Replica for Meta {
 
     fn mark_replay_refused(&self, queue_seq: u64, reason: String) -> Result<(), MetaError> {
         Meta::mark_replay_refused(
+            self,
+            queue_seq,
+            constellation_meta::Refusal {
+                reason,
+                ts_unix: constellation_fs_core::types::now_ns() / 1_000_000_000,
+            },
+        )
+    }
+
+    fn set_replay_aside(&self, queue_seq: u64, reason: String) -> Result<(), MetaError> {
+        Meta::set_replay_aside(
             self,
             queue_seq,
             constellation_meta::Refusal {

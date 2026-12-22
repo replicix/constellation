@@ -869,7 +869,11 @@ fn doubtfence_d11g_a_requester_pins_what_may_still_run_and_flags_replays() {
         position,
     );
     assert_eq!(replies(&out).len(), 1, "decided: {out:?}");
+    let rid = t.rid;
     let r = &mut t.requester;
+    // Its outcome is in the log here: nothing of it can be replayed.
+    let done = [LogRecord::Completed { rid }];
+    crate::replica::Replica::apply_segment(&r.meta, applied + 1, 1, 0, &[], &[], &done).unwrap();
     // The sequencer's stamp is known from here on: forwards carry an echo,
     // so each makes the promise that pins its rid when it is decided.
     let stamp = crate::event::Stamp {

@@ -321,6 +321,7 @@ impl Meta {
     pub fn begin_bootstrap(&self) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         kv_set_tx(&mut tx, &self.local, KV_BOOTSTRAPPING, "1");
+        self.forget_trims_tx(&mut tx);
         tx.commit()?;
         #[cfg(any(test, feature = "test-util"))]
         {
@@ -806,6 +807,7 @@ impl Meta {
         // ADR-88 (DF0): the requesters' logged floors the rebuilt log carries
         // (the rows below the adopted position are not applied here again).
         crate::store::floor::carry_floors_tx(&mut tx, self, &side_snap, side)?;
+        self.carry_trims_tx(&mut tx, &side_snap, side)?;
         if let Some(v) = side_snap.get(&side.local, KV_APPLIED_SEQ.as_bytes())? {
             tx.insert(&self.local, KV_APPLIED_SEQ.as_bytes().to_vec(), v.to_vec());
         }

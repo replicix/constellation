@@ -637,6 +637,9 @@ pub struct Refusal {
     pub ts_unix: i64,
 }
 
+/// The `local` rows of [`Meta::set_replay_aside`].
+const SET_ASIDE_PREFIX: &str = "set_aside:";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct QueuedReplay {
     rid: Rid,
@@ -5411,6 +5414,39 @@ impl Meta {
         Ok(out)
     }
 
+    /// ADR-88: the seqs of `(node, incarnation)` this store may still replay
+    /// by rid, because the log has not brought their outcomes here: the
+    /// shadows and adopted stream rows, the replay queue and the unshipped
+    /// journal. Their requester pins them ([`crate::FloorPins`]). Counter
+    /// reads only when nothing is outstanding.
+    ///
+    /// # Errors
+    /// A read error: the caller must not publish a floor over the rows.
+    pub fn replayable_seqs(&self, node: u64, incarnation: u32) -> Result<Vec<u64>, MetaError> {
+        let mut rids: Vec<Rid> = Vec::new();
+        for (rid, kind) in self.forwarded_awaiting_log()? {
+            // (A hint stands behind a refusal: no op of it is replayed.)
+            if kind != FwdKind::Hint {
+                rids.push(rid);
+            }
+        }
+        let r = self.db.read_tx();
+        rids.extend(read_pending_replays(&r, self)?.into_iter().map(|q| q.rid));
+        let own = counter_get(&r, &self.local, KV_LOCAL_SPEC_COUNT)?
+            + counter_get(&r, &self.local, KV_UNCAPTURED_TX_COUNT)?;
+        if own > 0 {
+            rids.extend(local::read_journal_tx_rids(&r, self)?);
+        }
+        let mut seqs: Vec<u64> = rids
+            .into_iter()
+            .filter(|rid| (rid.node, rid.incarnation) == (node, incarnation))
+            .map(|rid| rid.seq)
+            .collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        Ok(seqs)
+    }
+
     /// ADR-87 (2.4.2): a replay of an acknowledged write settled refused or
     /// as a conflict copy: one record per inode the op mutates (at least
     /// one: `inos` empty records it under inode 0), kept until a barrier
@@ -9272,6 +9308,40 @@ impl Meta {
         );
         tx.commit()?;
         Ok(true)
+    }
+
+    /// ADR-88: take `queue_seq` out of the replay queue and keep it aside: its
+    /// op may have run before, and nothing here can tell. It holds nothing
+    /// back and is never run; `status` lists it.
+    pub fn set_replay_aside(&self, queue_seq: u64, refusal: Refusal) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        let Some(v) = tx.get(&self.pending_replay, seq_key(queue_seq))? else {
+            return Ok(());
+        };
+        let mut row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
+        row.refused = Some(refusal);
+        let key = format!("{SET_ASIDE_PREFIX}{queue_seq:016x}");
+        tx.insert(&self.local, key, postcard::to_allocvec(&row)?);
+        tx.remove(&self.pending_replay, seq_key(queue_seq));
+        counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
+        counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_COUNT, -1)?;
+        tx.commit()?;
+        self.session.notify();
+        Ok(())
+    }
+
+    /// The operations [`Self::set_replay_aside`] keeps, oldest first.
+    pub fn replays_set_aside(&self) -> Result<Vec<(Rid, MutateOp, Refusal)>, MetaError> {
+        let r = self.db.read_tx();
+        let mut out = Vec::new();
+        for guard in r.prefix(&self.local, SET_ASIDE_PREFIX.as_bytes()) {
+            let (_, v) = guard.into_inner()?;
+            let row: QueuedReplay = crate::record::from_bytes_exact(&v)?;
+            if let Some(refusal) = row.refused {
+                out.push((row.rid, row.op, refusal));
+            }
+        }
+        Ok(out)
     }
 
     /// Drop `queue_seq` from the replay queue once it is resolved:

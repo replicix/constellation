@@ -364,7 +364,7 @@ impl Core {
                     }
                     MutateOutcome::Errno(code) => {
                         let reason = format!("refused with {code} (inbox)");
-                        self.refuse_replay(now, head, reason, replica, out);
+                        self.refuse_replay_with(now, head, code, reason, replica, out);
                     }
                     MutateOutcome::Conflict { .. } => {
                         let reason = "stale manifest base (inbox)".to_string();
@@ -1218,6 +1218,50 @@ impl Core {
         self.try_copy(now, queued, reason, replica, out);
     }
 
+    /// [`Self::refuse_replay`] for a refusal with `code`. ADR-88: an op that
+    /// may have run before (`OUTCOME_TRIMMED_CODE`) and carries no content of
+    /// its own has nothing to copy: it is kept aside whole, for `status`, and
+    /// holds no later op back.
+    fn refuse_replay_with(
+        &mut self,
+        now: Now,
+        queued: &StrandedOp,
+        code: Code,
+        reason: String,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let content = matches!(
+            queued.op,
+            MutateOp::SetManifest { .. } | MutateOp::Publish { .. }
+        );
+        if code != constellation_meta::OUTCOME_TRIMMED_CODE || content {
+            self.refuse_replay(now, queued, reason, replica, out);
+            return;
+        }
+        if queued.acked && !self.note_fwd_diverged(queued, replica) {
+            return;
+        }
+        match replica.set_replay_aside(queued.queue_seq, reason) {
+            Ok(()) => {
+                tracing::error!(
+                    node = self.cfg.node_id,
+                    rid = ?queued.rid,
+                    op = ?queued.op,
+                    "a queued operation may have run before and its outcome is no longer \
+                     kept: it is not run, and is kept aside (`status`)"
+                );
+                self.stats.replays_set_aside += 1;
+            }
+            Err(error) => tracing::warn!(
+                node = self.cfg.node_id,
+                rid = ?queued.rid,
+                %error,
+                "could not keep a refused replay aside; retried at the next tick"
+            ),
+        }
+    }
+
     /// Records, per inode the op of the acknowledged replay `queued` touches,
     /// that it settled differently (`Replica::note_fwd_diverged`). `false`:
     /// the record could not be written.
@@ -1477,7 +1521,12 @@ impl Core {
                 self.replay.stuck_since = None;
                 return;
             }
-            Some(MutateOutcome::Errno(code)) => format!("refused with {code}"),
+            Some(MutateOutcome::Errno(code)) => {
+                self.replay.stuck_since = None;
+                let reason = format!("refused with {code}");
+                self.refuse_replay_with(now, &queued, code, reason, replica, out);
+                return;
+            }
             Some(MutateOutcome::Exists { .. }) => "the name now exists".to_string(),
             Some(MutateOutcome::Conflict { .. }) => "stale manifest base".to_string(),
             // Plan 30 §M14 phase 2: the replay carried the fencing token
@@ -1754,7 +1803,7 @@ impl Core {
                 }
                 MutateOutcome::Errno(code) => {
                     let reason = format!("refused with {code} (inbox)");
-                    self.refuse_replay(now, queued, reason, replica, out);
+                    self.refuse_replay_with(now, queued, code, reason, replica, out);
                 }
                 MutateOutcome::LockLapsed => {
                     let reason = "the lock grant it was issued under has ended".to_string();
@@ -1805,7 +1854,7 @@ impl Core {
                     self.stats.stranded_replayed += 1;
                     replica.forget_replay(queued.queue_seq)?;
                 } else {
-                    self.refuse_replay(now, queued, format!("{error}"), replica, out);
+                    self.refuse_replay_with(now, queued, code, error.to_string(), replica, out);
                 }
             }
         }

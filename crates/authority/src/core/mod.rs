@@ -1067,6 +1067,9 @@ pub struct Stats {
     pub local_rolled_back: u64,
     pub stranded_replayed: u64,
     pub replay_conflicts: u64,
+    /// ADR-88: replays kept aside because they may have run before
+    /// (`Meta::set_replay_aside`).
+    pub replays_set_aside: u64,
     pub epoch_markers: u64,
     pub depositions: u64,
     /// The log was found pruned past this replica's cursor and the
@@ -3859,6 +3862,9 @@ pub struct Core {
     /// clock): at most once per settle window per requester, when it changed.
     floor_journaled:
         std::collections::BTreeMap<(NodeId, u32), (constellation_meta::FloorPins, WaitMs)>,
+    /// ADR-88: the own decided rids this node may still replay, as last read
+    /// (`Core::replay_pins`).
+    replay_pins: client::ReplayPins,
     /// ADR-47: the highest own rid evicted from `in_doubt_rids`; an own rid
     /// at or below it is submitted with an unknown send history.
     in_doubt_evicted_max: Option<Rid>,
@@ -4100,6 +4106,7 @@ impl Core {
             track_echo_bounds: false,
             echo_bounds: Vec::new(),
             floor_journaled: std::collections::BTreeMap::new(),
+            replay_pins: client::ReplayPins::default(),
             in_doubt_evicted_max: None,
             in_doubt_batches: std::collections::BTreeMap::new(),
             shipped_touches: std::collections::VecDeque::new(),

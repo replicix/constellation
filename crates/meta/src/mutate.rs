@@ -730,6 +730,12 @@ pub fn execute_tagged(
     if !before_write::fire() {
         return Err(MetaError::NotAdmitted);
     }
+    // (After the caller's dedup: an outcome a prune took since is on the mark.)
+    if let Some(rid) = rid {
+        if !matches!(op, MutateOp::AtimeBatch { .. }) && meta.outcome_trimmed(rid)? {
+            return Err(MetaError::OutcomeTrimmed);
+        }
+    }
     let _tag = crate::store::journal::PendingLockTag::set(tag, now, meta.locks());
     let _pending = crate::store::journal::PendingCompletion::set(rid, &meta.recent_pos);
     // Plan 30 §M3b: the op's own journaled transaction records `(rid, op)`

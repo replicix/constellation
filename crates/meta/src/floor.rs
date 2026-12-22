@@ -86,6 +86,20 @@ impl FloorPins {
         Self { floor, pins }
     }
 
+    /// This publication as if its floor were at most `floor`: it kills a
+    /// part of what `self` kills.
+    #[must_use]
+    pub fn held_to(mut self, floor: u64) -> Self {
+        if floor < self.floor {
+            self.floor = floor;
+            self.pins.retain(|&(first, _)| first <= floor);
+            if let Some((_, last)) = self.pins.last_mut() {
+                *last = floor.min(*last);
+            }
+        }
+        self
+    }
+
     /// The persisted text of this value: `floor:first-last,first-last`.
     pub(crate) fn encode(&self) -> String {
         let pins: Vec<String> = self.pins.iter().map(|(a, b)| format!("{a}-{b}")).collect();

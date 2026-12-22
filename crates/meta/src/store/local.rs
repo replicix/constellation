@@ -420,6 +420,27 @@ pub(crate) struct JournalTxHead {
     pub class: RowCommit,
 }
 
+/// [`JournalTxHead`] through the row's rid.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct JournalTxRid {
+    #[allow(dead_code)]
+    head: JournalTxHead,
+    rid: Option<Rid>,
+}
+
+/// The rids of the rows [`read_journal_tx_heads`] reads.
+pub(crate) fn read_journal_tx_rids(r: &impl Readable, meta: &Meta) -> Result<Vec<Rid>, MetaError> {
+    let from = journal::acked_watermark(r, &meta.local)?.saturating_add(1);
+    let mut out = Vec::new();
+    for guard in r.range(&meta.journal_tx, tx_key(from)..) {
+        let (_, v) = guard.into_inner()?;
+        let row: JournalTxRid = postcard::from_bytes(&v)?;
+        out.extend(row.rid);
+    }
+    meta.note_local_rows_read(out.len());
+    Ok(out)
+}
+
 pub(crate) fn tx_key(first: u64) -> Vec<u8> {
     first.to_be_bytes().to_vec()
 }
