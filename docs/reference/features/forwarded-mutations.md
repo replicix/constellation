@@ -621,8 +621,9 @@ this node executed the mutation itself, so its own replica is already
 authoritative and the rebase reads from there.
 
 Rebasing adopts the longer of the two file lengths, so a peer's concurrent
-extension survives. A flush that *shortened* the file relative to its own
-base is a truncate and keeps its own length instead.
+extension survives. If a peer has cut the file meanwhile, only what this
+session wrote or extended reaches past the cut. A session that *cut* the
+file itself, below its base, is a truncate and keeps its own length instead.
 
 ### Concurrent forwarding, correctly ordered
 

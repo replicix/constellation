@@ -249,15 +249,13 @@ fn a_dirty_chunk_reads_over_the_base_its_flush_commits_on() {
             }
             "truncate" => {
                 // Cut inside chunk 1, through A's write there: A's bytes
-                // survive, the base's past the cut read as zeros, and the
-                // file keeps the length A's session has (the rebase keeps
-                // the longer one; only a truncate of A's own shortens).
+                // survive, and the file reaches to the end of them: as if
+                // the cut had come first.
                 b.truncate(f.ino, 74).unwrap();
                 s.meta
                     .setattr(f.ino, None, None, None, Some(74), None, None)
                     .unwrap();
                 model.truncate(74);
-                model.resize(3 * CHUNK as usize, 0);
             }
             _ => unreachable!(),
         }
@@ -270,8 +268,11 @@ fn a_dirty_chunk_reads_over_the_base_its_flush_commits_on() {
         a.flush_inode(f.ino, false).unwrap();
         let after = read_all(&a, f.ino);
         assert_eq!(after, model, "{shape}: what the flush published");
+        // (An open file keeps its length here until it is published.)
+        let (read, longer) = before.split_at(after.len());
+        assert!(longer.iter().all(|byte| *byte == 0), "{shape}");
         assert_eq!(
-            before, after,
+            read, after,
             "{shape}: the session read what its flush published"
         );
     }
@@ -541,8 +542,9 @@ fn a_failed_truncate_changes_no_byte() {
 /// the model is exact), punches whole chunks and flushes. A's session
 /// reads A's written byte, else zero in a chunk A punched whole, else the
 /// byte committed now, else zero, at A's own length; a flush publishes
-/// that image at the longer of A's length and the base's, and B reads
-/// what A does at the end. (Written for the review of finding 09.)
+/// that image up to the end of A's writes or the base's, whichever is
+/// further, and B reads what A does at the end. (Written for the review of
+/// finding 09.)
 #[test]
 fn sessions_over_a_moving_base_read_back_their_model() {
     const CHUNK: u32 = 16;
@@ -577,6 +579,7 @@ fn sessions_over_a_moving_base_read_back_their_model() {
         let mut a_written: Vec<Option<u8>> = Vec::new();
         let mut a_zeroed: Vec<bool> = Vec::new();
         let mut a_len: Option<usize> = None;
+        let mut a_end = 0;
         let mut log = Vec::new();
         let max = 240u64;
         for step in 0..80 {
@@ -591,6 +594,7 @@ fn sessions_over_a_moving_base_read_back_their_model() {
                     let len = 1 + rng.below(room.min(cap));
                     let byte = b'a' + rng.below(26) as u8;
                     log.push(format!("A write {off}+{len}"));
+                    a_end = a_end.max((off + len) as usize);
                     a.do_write(f.ino, off, &vec![byte; len as usize]).unwrap();
                     let cur = a_len.get_or_insert(base.len());
                     *cur = (*cur).max((off + len) as usize);
@@ -656,13 +660,14 @@ fn sessions_over_a_moving_base_read_back_their_model() {
                     base.resize(size as usize, 0);
                 }
                 9 => {
-                    if let Some(len) = a_len.take() {
+                    if a_len.take().is_some() {
                         log.push("A flush".into());
                         a.flush_inode(f.ino, false).unwrap();
-                        let new_len = len.max(base.len());
+                        let new_len = a_end.max(base.len());
                         base = expect(&a_written, &a_zeroed, &base, new_len);
                         a_written.clear();
                         a_zeroed.clear();
+                        a_end = 0;
                     }
                 }
                 _ => {
@@ -695,9 +700,9 @@ fn sessions_over_a_moving_base_read_back_their_model() {
                 "seed {seed} step {step}: {log:?}"
             );
         }
-        if let Some(len) = a_len.take() {
+        if a_len.is_some() {
             a.flush_inode(f.ino, false).unwrap();
-            base = expect(&a_written, &a_zeroed, &base, len.max(base.len()));
+            base = expect(&a_written, &a_zeroed, &base, a_end.max(base.len()));
         }
         assert_eq!(read_all(&a, f.ino), base, "seed {seed} final, A: {log:?}");
         assert_eq!(read_all(&b, f.ino), base, "seed {seed} final, B: {log:?}");

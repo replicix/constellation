@@ -13,6 +13,15 @@ use super::*;
 pub(super) struct WriteState {
     pub(super) staging: Staging,
     pub(super) file_len: u64,
+    /// How far this session itself makes the file reach: the end of its
+    /// writes and extensions, lowered by its truncates. The rest of
+    /// `file_len` is what it found, and goes when another node cuts the
+    /// file meanwhile ([`View::commit_manifest_with_rebase`]).
+    pub(super) own_end: u64,
+    /// The lowest length this session itself truncated the file to. Not the
+    /// same as `floor`, which can also come from another node's cut that was
+    /// applied while the session was opened.
+    pub(super) own_cut: Option<u64>,
     pub(super) base: Option<Manifest>,
     pub(super) sealed: HashMap<u64, ChunkHash>,
     /// The cache's hold on each sealed chunk: nothing else names it until a

@@ -543,6 +543,8 @@ impl View {
             e.insert(WriteState {
                 staging,
                 file_len: size,
+                own_end: 0,
+                own_cut: None,
                 base: Some(manifest.clone()),
                 sealed: HashMap::new(),
                 sealed_names: HashMap::new(),
@@ -1314,7 +1316,8 @@ impl View {
             ws.staging.discard();
             return Ok(force_through);
         }
-        self.finish_flush(
+        let floor = ws.floor;
+        let mut done = self.finish_flush(
             ino,
             ws,
             base,
@@ -1322,7 +1325,18 @@ impl View {
             dirty_hashes,
             force_through,
             epoch_active,
-        )
+        );
+        // A commit that conflicted dropped a cut from before the session
+        // (`commit_manifest_with_rebase`). The session keeps its old base, so
+        // it needs that cut again. The value cannot be out of date: only this
+        // flush has the session (a truncate waits for the inode's operation
+        // lock, and another node's cut changes the manifest, not a session),
+        // and a commit changes nothing else that belongs to the old base
+        // (`own_cut`, `file_len`).
+        if let Err(FlushFail { ws: Some(ws), .. }) = &mut done {
+            ws.floor = floor;
+        }
+        done
     }
 
     /// Compose the whole-file manifest this flush publishes: `base`'s
@@ -1496,7 +1510,7 @@ impl View {
     pub(super) fn finish_flush(
         &self,
         ino: Ino,
-        ws: WriteState,
+        mut ws: WriteState,
         base: Manifest,
         manifest_bytes: Vec<u8>,
         dirty_hashes: Vec<ChunkHash>,
@@ -1559,7 +1573,7 @@ impl View {
                 keeps_inputs.then(|| (base.clone(), manifest_bytes.clone(), dirty_hashes.clone()));
             constellation_meta::clear_last_journaled();
             let committed =
-                self.commit_manifest_local(ino, &ws, base, manifest_bytes, dirty_hashes);
+                self.commit_manifest_local(ino, &mut ws, base, manifest_bytes, dirty_hashes);
             let target = match (&committed, &self.sync) {
                 (Ok(()), Some(h)) => self.fast_ack_target(h),
                 _ => super::write_gate::FastAck::Now,
@@ -1614,7 +1628,7 @@ impl View {
                     // base check refuses a duplicate and the rebase then
                     // lays this flush over whatever survived.
                     if let Err(errno) =
-                        self.commit_manifest_forwarded(ino, &ws, base, bytes, dirty, false)
+                        self.commit_manifest_forwarded(ino, &mut ws, base, bytes, dirty, false)
                     {
                         return Err(FlushFail {
                             errno,
@@ -1635,7 +1649,7 @@ impl View {
             }
         } else if let Err(errno) = self.commit_manifest_forwarded(
             ino,
-            &ws,
+            &mut ws,
             base,
             manifest_bytes,
             dirty_hashes,
@@ -1673,11 +1687,12 @@ impl View {
     pub(super) fn commit_manifest_local(
         &self,
         ino: Ino,
-        ws: &WriteState,
+        ws: &mut WriteState,
         base: Manifest,
         manifest_bytes: Vec<u8>,
         dirty_hashes: Vec<ChunkHash>,
     ) -> Result<(), Code> {
+        let (mtime_ns, ctime_ns) = (ws.mtime_ns, ws.commit_ctime());
         self.commit_manifest_with_rebase(
             ino,
             ws,
@@ -1700,8 +1715,8 @@ impl View {
                             Some(&base.encode()),
                             manifest_bytes,
                             file_len,
-                            ws.mtime_ns,
-                            ws.commit_ctime(),
+                            mtime_ns,
+                            ctime_ns,
                             dirty_hashes,
                         )
                     })
@@ -1771,12 +1786,13 @@ impl View {
     pub(super) fn commit_manifest_forwarded(
         &self,
         ino: Ino,
-        ws: &WriteState,
+        ws: &mut WriteState,
         base: Manifest,
         manifest_bytes: Vec<u8>,
         dirty_hashes: Vec<ChunkHash>,
         defer_upload: bool,
     ) -> Result<(), Code> {
+        let (mtime_ns, ctime_ns) = (ws.mtime_ns, ws.commit_ctime());
         self.commit_manifest_with_rebase(
             ino,
             ws,
@@ -1831,8 +1847,8 @@ impl View {
                         base_manifest: Some(base.encode()),
                         manifest: manifest_bytes.to_vec(),
                         size: file_len,
-                        mtime_ns: ws.mtime_ns,
-                        ctime_ns: ws.commit_ctime(),
+                        mtime_ns,
+                        ctime_ns,
                     },
                 );
                 if defer_upload {
@@ -1859,18 +1875,23 @@ impl View {
     pub(super) fn commit_manifest_with_rebase(
         &self,
         ino: Ino,
-        ws: &WriteState,
+        ws: &mut WriteState,
         mut base: Manifest,
         mut manifest_bytes: Vec<u8>,
         mut dirty_hashes: Vec<ChunkHash>,
         mut attempt_commit: impl FnMut(&Manifest, &[u8], u64, &[ChunkHash]) -> Result<(), MutateFail>,
     ) -> Result<(), Code> {
-        // A flush that shortened the file relative to its own base is a
+        // A session that cut the file itself, below its base, is a
         // truncate, and must not be silently re-extended by a peer's
         // length. Any other flush adopts the longer of the two so a
-        // concurrent extension survives the rebase.
-        let truncates = ws.base.as_ref().is_some_and(|b| ws.file_len < b.file_len);
+        // concurrent extension survives the rebase, unless that base was
+        // cut meanwhile (a manifest gets shorter in no other way): then
+        // only what this session itself added reaches past the cut. The
+        // length it found would bring the cut part back as zeros.
+        let truncates =
+            ws.own_cut.is_some() && ws.base.as_ref().is_some_and(|b| ws.file_len < b.file_len);
         let mut file_len = ws.file_len;
+        let mut cut_meanwhile = false;
         for attempt in 1..=MANIFEST_COMMIT_ATTEMPTS {
             let current = match attempt_commit(&base, &manifest_bytes, file_len, &dirty_hashes) {
                 Ok(()) => return Ok(()),
@@ -1895,12 +1916,19 @@ impl View {
             };
             // `None` means whichever node executed the mutation was us,
             // so our own replica already holds the authoritative image.
+            let superseded_len = base.file_len;
             base = match current {
                 Some(bytes) => Manifest::decode(&bytes).map_err(|_| Code::Io)?,
                 None => self.load_manifest(ino)?,
             };
+            cut_meanwhile |= base.file_len < superseded_len;
+            // A cut that was newer than the manifest the session was opened
+            // on is in this one, and so is what was written after it.
+            ws.floor = ws.own_cut;
             file_len = if truncates {
                 ws.file_len
+            } else if cut_meanwhile {
+                ws.own_end.max(base.file_len)
             } else {
                 ws.file_len.max(base.file_len)
             };

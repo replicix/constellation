@@ -11922,7 +11922,9 @@ See: `crates/engine/src/staging.rs` (`read_block_run`, `write_in_chunk`),
 **Context**: `ftruncate`, `truncate` and `O_TRUNC` cut the file's write
 session first and asked the sequencer afterwards. When that failed, for
 whichever reason, the caller got the error, and the next close published the
-cut file with success: bytes an `fsync` had answered for were gone.
+cut file with success: bytes an `fsync` had answered for were gone. And a
+session that was open while another node cut the file brought the cut part back
+at its close, as zeros up to the length it had found.
 
 **Decision**:
 
@@ -11932,12 +11934,17 @@ cut file with success: bytes an `fsync` had answered for were gone.
   unknown leaves nothing here that depends on it.
 - A file with unpublished writes that no open handle can write (what a failed
   last close left) is published first: no close would publish the cut.
+- A close brings in the length its session's writes and extensions reach. If
+  another node has cut the file meanwhile, the rest is the manifest's its
+  commit checks, recomposed at each conflict.
 
 **Consequences**: a truncate among unpublished writes is durable with the next
 `fsync` or close, not by itself, and other nodes see it then: that call commits
 the cut and the writes as one record and answers once it is committed, as any
 `fsync` does. The truncate itself costs no request. Without unpublished writes
 it is one request, as before; one that cuts an idle file leaves no session and no second commit.
+After a cut elsewhere, the session's own reads keep their length until the
+close, as they keep other changes of the size.
 
 **Open**: another node's truncate to a larger size changes no manifest before
 that node closes the file, so a close here meanwhile does not notice it and
@@ -11947,4 +11954,5 @@ publishes the size it knows. No bytes are wrong, but the extension is lost.
 has none, and every later write would have to work with both outcomes).
 
 See: `crates/engine/src/view/shards.rs` (`begin_truncate`, `lock_for_change`),
-the tests `refused_truncate_tests` and the harness scenario `fsync-truncate-fails`.
+`crates/engine/src/view/flush.rs` (`commit_manifest_with_rebase`), the tests
+`refused_truncate_tests` and `published_size_tests`, and the harness scenario `fsync-truncate-fails`.

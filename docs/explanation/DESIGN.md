@@ -239,7 +239,12 @@ manifest current at the read. So the writer reads back what its flush
 would publish then, including another node's bytes in the same chunk
 once its replica has them. (A chunk sealed for eager upload is fixed
 at its seal: the flush names it as is, and a rebase does not merge
-another writer's bytes into it.) The staging file holds the written
+another writer's bytes into it.) The length follows the same rule: the
+session's writes and extensions reach as far as they do, and what it found
+beyond them is the manifest's, also when another node has cut the file
+meanwhile
+([ADR-108](DECISIONS.md#adr-108-a-truncate-is-decided-before-it-cuts-and-a-close-publishes-only-its-own-bytes)).
+The staging file holds the written
 bytes, not a copy of the committed chunk: that copy, which a chunk's
 first partial write used to make, staged ~40 MiB per `fsync` for the
 128 KiB an 8 KiB random writer `fsync`ing every 16 writes wrote

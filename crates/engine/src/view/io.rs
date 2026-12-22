@@ -684,6 +684,7 @@ impl View {
             consumed += slice.len as usize;
         }
         ws.file_len = new_file_len;
+        ws.own_end = ws.own_end.max(write_end);
         ws.changed();
         let base = ImageBase {
             chunks: &hashes,
@@ -765,6 +766,7 @@ impl View {
             // staged bytes, its recorded writes — so that a later
             // extension reads zeros there.
             ws.floor = Some(ws.floor.map_or(new_size, |f| f.min(new_size)));
+            ws.own_cut = Some(ws.own_cut.map_or(new_size, |cut| cut.min(new_size)));
             let keep = layout.chunk_count(new_size);
             let old_chunks = layout.chunk_count(ws.file_len);
             // Sealed chunks wholly past the point: dropped.
@@ -794,6 +796,11 @@ impl View {
             });
         }
         ws.changed();
+        ws.own_end = if new_size > ws.file_len {
+            new_size
+        } else {
+            ws.own_end.min(new_size)
+        };
         ws.file_len = new_size;
         Ok(())
     }
@@ -812,9 +819,36 @@ impl View {
             return Err(Code::NotSupported);
         }
         let end = offset.checked_add(length).ok_or(Code::FileTooBig)?;
-        // Held across the truncate and the boundary writes below (the
-        // lock is re-entrant on this thread).
+        // Held across the truncate and the boundary writes (the lock is
+        // re-entrant on this thread).
         let _op = self.inode_ops.lock(ino);
+        let own_end = self.writes.lock(ino).get(&ino).map_or(0, |ws| ws.own_end);
+        let done = self.fallocate_range(ino, offset, end, mode);
+        if let Some(ws) = self.writes.lock(ino).get_mut(&ino) {
+            // Of the size this session gives the file: without `KEEP_SIZE`
+            // it is at least `end`, with it none of the zeros written here
+            // extends the file.
+            if keep_size {
+                ws.own_end = own_end;
+            } else if done.is_ok() {
+                ws.own_end = ws.own_end.max(end);
+            }
+        }
+        done
+    }
+
+    /// [`Self::do_fallocate`] of `offset..end`, under the inode's operation
+    /// lock.
+    fn fallocate_range(
+        &self,
+        ino: Ino,
+        offset: u64,
+        end: u64,
+        mode: FallocateMode,
+    ) -> Result<(), Code> {
+        let keep_size = mode.contains(FallocateMode::KEEP_SIZE);
+        let punch = mode.contains(FallocateMode::PUNCH_HOLE);
+        let zero = mode.contains(FallocateMode::ZERO_RANGE);
         let manifest = self.load_manifest(ino)?;
         let session = self.writes.lock(ino).get(&ino).map(|state| state.file_len);
         let old_size = match session {
