@@ -2610,6 +2610,39 @@ impl Core {
             .is_none_or(|t| t.idx > idx)
     }
 
+    /// How far the log carries this node's own stream `gen` right above
+    /// `cursor`, in rows that left the journal: they shipped in this root's
+    /// segments while it refused its own batches (its lease in doubt), and a
+    /// row that left the journal is in no batch. Never past a row still in the
+    /// journal, one held back from shipping (ADR-60) included, whatever the
+    /// log's index says. A pending release's rows are not counted here: what
+    /// the root does at them is [`Self::own_rows_shipped_unappended`]'s.
+    pub(crate) fn own_rows_in_log_through(
+        &self,
+        gen: u64,
+        cursor: u64,
+        replica: &dyn Replica,
+    ) -> u64 {
+        let logged = replica.log_stream_idx(gen);
+        if logged <= cursor {
+            return cursor;
+        }
+        // (`delegate_txs_from` leaves held rows out. An unreadable journal says
+        // nothing: no row is counted.)
+        let Ok(rows) = replica.stream_rows_from(gen, cursor + 1) else {
+            return cursor;
+        };
+        let journal = rows.first().map_or(u64::MAX, |(idx, _)| idx - 1);
+        let release = self
+            .dl
+            .mine
+            .get(&gen)
+            .and_then(|d| d.release.as_ref())
+            .and_then(|r| r.first_row.or(r.row))
+            .map_or(u64::MAX, |row| row - 1);
+        logged.min(journal).min(release).max(cursor)
+    }
+
     /// ADR-61: the root's own stream `gen` holds rows through its release row
     /// `row` that shipped in this root's segments (they are in the log) before
     /// its own batch appended them: the batch was refused while this root was
@@ -9437,6 +9470,10 @@ impl Core {
             }
             let from = d.streamed_through + 1;
             let mut txs = replica.delegate_txs_from(gen, from, self.cfg.delegation_stream_rows);
+            // The root's own rows that shipped before its batch went are in no
+            // batch: this one goes for them, empty if nothing follows them.
+            let shipped_unappended = root == self.cfg.node_id
+                && self.own_rows_in_log_through(gen, from - 1, replica) >= from;
             self.deleg_note_lost_in(gen, &txs, replica);
             if let Some(l) = self.dl.mine.get(&gen).and_then(|d| d.lost_from) {
                 txs.retain(|t| t.idx < l);
@@ -9503,7 +9540,7 @@ impl Core {
                 }
             }
             let d = self.dl.mine.get(&gen).expect("present");
-            if txs.is_empty() {
+            if txs.is_empty() && !shipped_unappended {
                 if let Some(since) = awaited.get(&gen).copied() {
                     self.deleg_poke_root(now, gen, root, since, out);
                 }
@@ -17019,6 +17056,26 @@ impl Core {
         // (Before the rows: they take the subtrees off the list.)
         let released_from = g.dir_list();
         let mut cut_seen = false;
+        // This root's own rows that shipped while it refused its batches: the
+        // append of them is its bookkeeping (they were in its journal), done
+        // with this batch, which cannot carry them. (A settle that waits for the
+        // recall over a cut row among them is woken by the release row, or
+        // answered at the cut when it is asked again.)
+        if from == self.me() && txs.first().is_none_or(|t| t.idx > cursor + 1) {
+            let through = self.own_rows_in_log_through(gen, cursor, replica);
+            if through > cursor {
+                tracing::info!(
+                    node = self.me(),
+                    gen = %constellation_meta::delegation::GenLabel::of(gen),
+                    cursor,
+                    through,
+                    "the root's own rows shipped before its stream appended them: counted now"
+                );
+                self.stats.root_own_rows_counted += 1;
+                appended += through - cursor;
+                cursor = through;
+            }
+        }
         if let Some(note) = &released {
             let dirs: Vec<Ino> = note.dirs.clone();
             self.lock_install_returned(

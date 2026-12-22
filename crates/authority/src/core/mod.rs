@@ -2211,6 +2211,10 @@ pub struct Stats {
     /// segments before its own batch appended them (a batch refused while
     /// the root was not usable for a moment), appended by the root then.
     pub root_own_rows_caught_up: u64,
+    /// Batches of its own stream with which this root counted rows that had
+    /// shipped in its segments while it refused its batches (no release row
+    /// among them).
+    pub root_own_rows_counted: u64,
     /// Plan 46 M1.3 step 9 (ADR-55): messages this node sent to itself and
     /// the core delivered inline (the root is the holder of its own stream).
     pub self_sends: u64,

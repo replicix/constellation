@@ -6578,7 +6578,16 @@ parked executions). It waits while a row between the cursor and the release
 row is still in the journal (held back from shipping). Nothing is acknowledged earlier than before: the
 release still completes only once its row has shipped (`own_release_progress`),
 the end cuts at the release row, which the log carries, and the leave still
-waits for every own generation to end. A third: a root that held no own stream
+waits for every own generation to end. The same rows with no release pending
+(the lease in doubt in an S3 outage; met by sim
+`far-root-own-appends-dark+lost-chunk` seeds 720 and 817 once the drop they
+wait for first takes effect, and needing no drop) stopped the stream
+for good: each later batch had a gap at the cursor, and a release that waits
+for the drain, or an op that waits for that release, waited for ever. The
+root counts such rows with its next batch, which goes even when it is empty
+(`root_own_rows_counted`): those the log carries, up to the first row still in
+the journal and to a pending release's rows, which stay the rule above's. A
+third: a root that held no own stream
 answered its leave at once, and while it flushed the placement granted it one,
 a live generation of a node retired next (seed 853). A leaving root grants
 itself nothing, as no root grants a leaving node anything: no own grant, no

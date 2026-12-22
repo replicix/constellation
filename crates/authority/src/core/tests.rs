@@ -114428,6 +114428,169 @@ mod root_own_sticky {
         kept
     }
 
+    /// The root is usable again and its stream's tick has passed.
+    fn takes_its_batches_again(h: &mut Harness) {
+        h.core.dl.test_refuse_own_batches = false;
+        for _ in 0..4 {
+            h.advance(500);
+            let out = archive_and_step(h);
+            deliver_to_self(h, out);
+        }
+    }
+
+    /// The root's cursor of its own stream, and what the holder side counts
+    /// as streamed.
+    fn own_cursors(h: &Harness, gen: u64) -> (u64, u64) {
+        (
+            h.core.dl.gens[&gen].cursor,
+            h.core.dl.mine[&gen].streamed_through,
+        )
+    }
+
+    /// Sim `far-root-own-appends-dark+lost-chunk` seeds 720 and 817, once their
+    /// drop takes effect: the
+    /// root refused its own batches while its lease was in doubt, and the rows
+    /// shipped before a batch went again, with no release pending. No batch
+    /// carries a row that left the journal, so the cursor stayed below them for
+    /// good, every later batch had a gap, and a release that waits for the drain
+    /// never came: this node's ops on the subtree hung. With a row behind
+    /// them and without.
+    #[test]
+    fn the_roots_own_rows_shipped_while_it_refused_them_do_not_stop_its_stream() {
+        for later_row in [false, true] {
+            let (mut h, dirs, gen, _id) = own_stream_refused();
+            submit_in(&mut h, 1, dirs[0], "f");
+            let shipped = Replica::delegate_idx(&h.meta, gen);
+            assert!(own_cursors(&h, gen).0 < shipped, "the op ran in no own row");
+            ship_except(&mut h, None);
+            if later_row {
+                submit_in(&mut h, 2, dirs[0], "g");
+            }
+            let end = Replica::delegate_idx(&h.meta, gen);
+            assert_eq!(end > shipped, later_row);
+            let (from, appended) = (own_cursors(&h, gen).0, h.core.stats.deleg_appended_txs);
+            takes_its_batches_again(&mut h);
+            assert_eq!(own_cursors(&h, gen), (end, end), "later_row={later_row}");
+            // (What an append does for those that wait for it runs for them too.)
+            assert_eq!(h.core.stats.deleg_appended_txs - appended, end - from);
+            assert_eq!(h.core.stats.root_own_rows_counted, 1);
+        }
+    }
+
+    /// The guard of the count above: a row held back from shipping stays the
+    /// batch's though the log's index passed it, and the rows behind it are not
+    /// counted before it.
+    #[test]
+    fn the_root_counts_its_shipped_own_rows_only_up_to_a_row_in_its_journal() {
+        let (mut h, dirs, gen, _id) = own_stream_refused();
+        submit_in(&mut h, 1, dirs[0], "f");
+        submit_in(&mut h, 2, dirs[0], "g");
+        let held = Replica::delegate_idx(&h.meta, gen);
+        submit_in(&mut h, 3, dirs[0], "h");
+        let end = Replica::delegate_idx(&h.meta, gen);
+        assert!(end > held);
+        let kept = ship_except(&mut h, Some((gen, held)));
+        assert!(!kept.is_empty(), "the row was not in the journal");
+        assert_eq!(Replica::log_stream_idx(&h.meta, gen), end);
+        let from = own_cursors(&h, gen).0;
+        assert_eq!(
+            h.core.own_rows_in_log_through(gen, from, &h.meta),
+            held - 1,
+            "counted past a row still in the journal"
+        );
+        takes_its_batches_again(&mut h);
+        assert_eq!(own_cursors(&h, gen), (end, end));
+    }
+
+    /// The same for a row that waits for its upload: it is in the journal, though
+    /// the read for a batch leaves it out.
+    #[test]
+    fn the_root_counts_its_shipped_own_rows_only_up_to_one_that_is_uploading() {
+        use constellation_fs_core::{ChunkInfo, Manifest};
+        use replicix_chunkfmt::{ChunkHash, ChunkLayout};
+        let (mut h, dirs, gen, _id) = own_stream_refused();
+        submit_in(&mut h, 1, dirs[0], "f");
+        let file = h.meta.lookup(dirs[0], "f").unwrap().unwrap().ino;
+        let hash = ChunkHash::of(b"uploading");
+        h.meta.add_pending_upload(&hash, file).unwrap();
+        let write = MutateOp::SetManifest {
+            ino: file,
+            base_manifest: None,
+            manifest: Manifest {
+                layout: ChunkLayout::new(4096),
+                file_len: 9,
+                chunks: ChunkInfo::Inline([(0u64, hash)].into_iter().collect()),
+            }
+            .encode(),
+            size: 9,
+            mtime_ns: None,
+            ctime_ns: None,
+        };
+        let tag = constellation_meta::locks::LockTag::NONE;
+        let (rid, deps) = (h.rid(2), Default::default());
+        let (_, uploading) = h
+            .meta
+            .delegate_execute(&write, Some(rid), gen, deps, &tag, h.clk())
+            .unwrap();
+        submit_in(&mut h, 3, dirs[0], "h");
+        let end = Replica::delegate_idx(&h.meta, gen);
+        assert!(end > uploading);
+        // (The ship plan keeps a stream's order; this is the count's own guard.)
+        let seqs: Vec<u64> = (1..=h.meta.journal_tip().unwrap()).collect();
+        let shipped: Vec<u64> = seqs
+            .iter()
+            .zip(Replica::journal_origins(&h.meta, &seqs))
+            .filter(|(_, origin)| origin.0 == gen && origin.1 != uploading)
+            .map(|(seq, _)| *seq)
+            .collect();
+        let origins = Replica::journal_origins(&h.meta, &shipped);
+        Replica::ack_journal(&h.meta, &shipped, &origins, 1, None).unwrap();
+        assert_eq!(Replica::log_stream_idx(&h.meta, gen), end);
+        assert!(Replica::delegate_txs_from(&h.meta, gen, uploading, 10).is_empty());
+        let from = own_cursors(&h, gen).0;
+        assert_eq!(
+            h.core.own_rows_in_log_through(gen, from, &h.meta),
+            uploading - 1,
+            "counted past a row that has not shipped"
+        );
+    }
+
+    /// Only the log says that a row shipped: one that is in neither the journal
+    /// nor the log's index is not counted. (The store lowers the index when a row
+    /// leaves the journal unshipped; set by hand here.)
+    #[test]
+    fn the_root_counts_no_own_row_that_the_log_does_not_cover() {
+        let (mut h, dirs, gen, _id) = own_stream_refused();
+        submit_in(&mut h, 1, dirs[0], "f");
+        let shipped = Replica::delegate_idx(&h.meta, gen);
+        submit_in(&mut h, 2, dirs[0], "g");
+        assert!(Replica::delegate_idx(&h.meta, gen) > shipped);
+        ship_except(&mut h, None);
+        let key = format!("deleg_log_idx:{gen}");
+        h.meta.kv_set(&key, &shipped.to_string()).unwrap();
+        assert_eq!(Replica::log_stream_idx(&h.meta, gen), shipped);
+        let from = own_cursors(&h, gen).0;
+        assert_eq!(h.core.own_rows_in_log_through(gen, from, &h.meta), shipped);
+    }
+
+    /// A release row that shipped too is not counted as a plain row: the
+    /// generation still ends at it, with the rows before it counted first.
+    #[test]
+    fn the_roots_shipped_rows_are_counted_only_to_its_release_row() {
+        let (mut h, dirs, gen, _id) = own_stream_refused();
+        submit_in(&mut h, 1, dirs[0], "f");
+        let row = release_own(&mut h, gen);
+        ship_except(&mut h, None);
+        let from = own_cursors(&h, gen).0;
+        assert_eq!(
+            h.core.own_rows_in_log_through(gen, from, &h.meta),
+            row - 1,
+            "the release row was counted as a plain row"
+        );
+        takes_its_batches_again(&mut h);
+        assert!(h.core.dl.gens[&gen].ended, "the own generation is live");
+    }
+
     /// ADR-61, the second cause of `sticky-leave-root-self` (seeds 8, 140,
     /// 242): the root refused its own batch for a moment, and its rows, the
     /// release row among them, shipped in its segments before the batch went
