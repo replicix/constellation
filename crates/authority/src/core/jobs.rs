@@ -5941,8 +5941,11 @@ impl Core {
         // `fetched`), every fetch answer (a source's hold or a union's tip),
         // and the stored union a re-adoption re-ships. Set at every setup,
         // never carried over from an earlier gate (`tail_reshipped` clears it).
+        // (Both leases, when an ambiguous takeover's predecessor stands in
+        // for the lease that was read: that one names what the claim carried.)
+        let leases = gate_prev.iter().chain(prev.as_ref());
         self.bk.gate_claimed =
-            super::backup::claimed_extents(prev.as_ref(), &self.bk.fetched, &kept_tails);
+            super::backup::claimed_extents(leases, &self.bk.fetched, &kept_tails);
         self.bk.fetched.clear();
         // Plan 43 C1-4: what this gate re-ships reaches `through` (the
         // sealed tail's contiguous hold: its marker says so), and the group
@@ -6914,11 +6917,16 @@ impl Core {
             (Phase::Cas { plan, sent }, S3Result::LeasePut(Ok(tag))) => {
                 self.acquire_won(now, plan, *sent, tag, replica, out)
             }
-            (Phase::Cas { plan, .. }, S3Result::LeasePut(Err(CasFailure::Conflict))) => {
+            (Phase::Cas { plan, sent }, S3Result::LeasePut(Err(CasFailure::Conflict))) => {
                 if self.readopt_conflict_reread(&plan, out) {
                     return;
                 }
                 self.acquire_claim_lost(now, &plan);
+                // The object can be this CAS's own: landed behind a lost
+                // reply, then edited by a waiter's `wanted_by`, it no longer
+                // compares equal to the body sent. An acquisition that finds
+                // it must know the predecessor; no other one looks.
+                self.note_ambiguous_takeover(&plan, &sent);
                 self.finish_acquire(now, false, replica, out)
             }
             (Phase::Cas { plan, sent }, S3Result::LeasePut(Err(CasFailure::Failed(e)))) => {
@@ -7107,6 +7115,14 @@ impl Core {
         if let Plan::Claim { prev, .. } = plan {
             self.epoch_tenure_cas_in_doubt(prev, sent);
         }
+        self.note_ambiguous_takeover(plan, sent);
+    }
+
+    /// The takeover `plan` may have landed although its CAS said otherwise:
+    /// the predecessor for a later acquisition that finds this node's own
+    /// lease at that epoch (`LeaseState::ambiguous_claim`; inert for any
+    /// other).
+    fn note_ambiguous_takeover(&mut self, plan: &Plan, sent: &Lease) {
         if let Plan::Claim {
             prev,
             takeover: true,

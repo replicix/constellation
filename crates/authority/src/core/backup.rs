@@ -856,20 +856,21 @@ pub struct BeyondGapNote {
 }
 
 /// W6: what a claim knows to be committed, per epoch (the highest journal
-/// seq): the inherited tail the lease it read names (a re-adoption's is the
-/// node's own, and survives the loss of `fetched`), every fetch answer (a
+/// seq): the inherited tail each of `leases` names (the lease it read, whose
+/// tail survives the loss of `fetched` when it is the node's own, and the one
+/// an ambiguous takeover of this node replaced), every fetch answer (a
 /// source's hold or a union's tip), and the stored union a re-adoption
 /// re-ships.
-pub(super) fn claimed_extents(
-    prev: Option<&Lease>,
+pub(super) fn claimed_extents<'a>(
+    leases: impl IntoIterator<Item = &'a Lease>,
     fetched: &[super::seal_tail::FetchedTail],
     kept_tails: &[(Epoch, u64)],
 ) -> BTreeMap<Epoch, u64> {
     let mut claimed: BTreeMap<Epoch, u64> = BTreeMap::new();
-    for (e, through) in prev
-        .and_then(|p| p.inherited_tail.as_deref())
-        .map(|t| (t.epoch, t.through))
+    for (e, through) in leases
         .into_iter()
+        .filter_map(|p| p.inherited_tail.as_deref())
+        .map(|t| (t.epoch, t.through))
         .chain(fetched.iter().map(|f| (f.epoch, f.through)))
         .chain(kept_tails.iter().copied())
     {

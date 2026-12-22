@@ -18803,6 +18803,107 @@ fn an_op_whose_claim_lost_its_cas_to_a_registration_retries_at_once() {
     assert_eq!(h.core.stats.acquire_claims_lost_retried, 1);
 }
 
+/// An acquisition with no op waiting for it, driven to its lease CAS over
+/// `found` (`None`: no lease object yet). The CAS and the lease it writes.
+fn claim_to_its_cas(h: &mut Harness, found: Option<Lease>) -> (OpId, Lease) {
+    h.core.cfg.takeover_promise_check = false;
+    let mut out = Vec::new();
+    h.core.enqueue_job(
+        h.clk(),
+        super::jobs::JobReq::Acquire {
+            reason: "test",
+            ask_handoff: false,
+        },
+        &h.meta,
+        &mut out,
+    );
+    for _ in 0..8 {
+        let (op, req) = only_s3(&out);
+        let result = match req {
+            S3Op::LeaseCreate { lease } | S3Op::LeaseSwap { lease, .. } => {
+                return (op, lease.clone())
+            }
+            S3Op::LeaseGet => S3Result::LeaseGet(Ok(found.clone().map(|l| (l, tag())))),
+            S3Op::SegmentRun { .. } => S3Result::SegmentRun(Ok(Vec::new())),
+            S3Op::SegmentGap { .. } => S3Result::SegmentGap(Ok(None)),
+            other => panic!("unexpected on the way to the claim: {other:?}"),
+        };
+        out = h.step(Event::S3 { op, result });
+    }
+    panic!("the claim did not reach its CAS");
+}
+
+/// The refused CAS can be this node's own success: landed behind a lost
+/// reply, then edited by a waiter's `wanted_by`, so that the store's compare
+/// of the bodies no longer knows it. The acquisition that finds the object
+/// is that takeover, with the predecessor it replaced. Fails before: the
+/// predecessor is this node itself.
+#[test]
+fn a_refused_claim_that_had_landed_keeps_its_predecessor() {
+    let mut h = Harness::new(1);
+    let prev = lease_of(3, 1, h.now.0 - 1);
+    let (cas, sent) = claim_to_its_cas(&mut h, Some(prev.clone()));
+    h.step(Event::S3 {
+        op: cas,
+        result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+    });
+    assert!(h.core.lease().held.is_none());
+    assert_eq!(
+        h.core.lease.ambiguous_claim,
+        Some((sent.epoch, prev)),
+        "what the next acquisition must know"
+    );
+    let mut found = sent.clone();
+    found.wanted_by.push(2);
+    let (cas, again) = claim_to_its_cas(&mut h, Some(found));
+    assert_eq!(again.epoch, sent.epoch, "the same tenure");
+    h.step(Event::S3 {
+        op: cas,
+        result: S3Result::LeasePut(Ok(tag())),
+    });
+    assert!(h.core.lease().gate.is_some_and(|g| g.takeover));
+    assert_eq!(h.core.lease.ambiguous_claim, None, "used");
+}
+
+/// The gate of a takeover that landed unseen knows the tail the replaced
+/// lease names to be committed, not only what the lease it found names.
+#[test]
+fn a_takeover_that_landed_unseen_claims_its_predecessors_tail() {
+    let mut h = Harness::new(1);
+    let mut replaced = lease_of(3, 2, h.now.0 - 1);
+    replaced.inherited_tail = Some(Box::new(replicix_objcas::InheritedTail {
+        epoch: 1,
+        config_version: 2,
+        members: vec![3],
+        through: 7,
+        kept: false,
+        holder: 0,
+    }));
+    h.core.lease.ambiguous_claim = Some((3, replaced));
+    let own = lease_of(1, 3, h.now.plus(5_000).0);
+    let (cas, again) = claim_to_its_cas(&mut h, Some(own));
+    assert_eq!(again.epoch, 3, "the same tenure");
+    h.step(Event::S3 {
+        op: cas,
+        result: S3Result::LeasePut(Ok(tag())),
+    });
+    assert_eq!(h.core.bk.gate_claimed.get(&1), Some(&7));
+}
+
+/// A refusal is no doubt about this node's own kept tenure: only a claim
+/// over another node's lease notes a predecessor.
+#[test]
+fn a_refused_claim_of_its_own_lease_notes_no_predecessor() {
+    let mut h = Harness::new(1);
+    let own = lease_of(1, 2, h.now.plus(5_000).0);
+    let (cas, _) = claim_to_its_cas(&mut h, Some(own));
+    h.step(Event::S3 {
+        op: cas,
+        result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+    });
+    assert_eq!(h.core.lease.ambiguous_claim, None);
+}
+
 /// Plan 46 M1.3 step 3 (bucket C), review: a claimant that keeps losing its
 /// claim CAS does not retry at the shortest backoff for ever: only the first
 /// losses in a row do, then the grown backoff applies.
