@@ -208,19 +208,23 @@ impl Meta {
         let keys = TouchSet::from_op_in_names(
             op,
             &|parent, name| {
-                key_read(|| self.child_ino_at(r, parent, name)).unwrap_or_else(|error| {
-                    failed.set(Some(error));
-                    None
-                })
+                super::read_faults::check("op keys")
+                    .and_then(|()| self.child_ino_at(r, parent, name))
+                    .unwrap_or_else(|error| {
+                        failed.set(Some(error));
+                        None
+                    })
             },
             &|ino, limit| {
                 if limit == 0 || ino == ROOT_INO || !self.delegations_any() {
                     return NamePrefix::none();
                 }
-                key_read(|| self.names_prefix_at(r, ino, limit)).unwrap_or_else(|error| {
-                    failed.set(Some(error));
-                    NamePrefix::none()
-                })
+                super::read_faults::check("op keys")
+                    .and_then(|()| self.names_prefix_at(r, ino, limit))
+                    .unwrap_or_else(|error| {
+                        failed.set(Some(error));
+                        NamePrefix::none()
+                    })
             },
         );
         failed.take().map_or(Ok(keys), Err)
@@ -344,13 +348,6 @@ impl Meta {
             Err(MetaError::NotAdmitted)
         }
     }
-}
-
-/// A read of one of an op's keys, which tests can fail.
-fn key_read<T>(read: impl FnOnce() -> Result<T, MetaError>) -> Result<T, MetaError> {
-    #[cfg(any(test, feature = "test-util"))]
-    super::backup::injected_read_fault()?;
-    read()
 }
 
 /// The lowest delegation generation above `after` with a row in the journal.
@@ -605,16 +602,16 @@ mod tests {
         let judge = || meta.stream_premise(OWN, &Position::ZERO, Some(&op), 0);
         assert_eq!(judge().unwrap(), StreamPremise::Holds);
         for read in 0..2 {
-            crate::fail_store_reads_after_on_this_thread_for_tests(read, 1);
+            crate::fail_reads_on_this_thread_for_tests("op keys", read, 1);
             let got = judge();
-            crate::fail_store_reads_after_on_this_thread_for_tests(0, 0);
+            crate::fail_reads_on_this_thread_for_tests("op keys", 0, 0);
             assert!(matches!(got, Err(MetaError::Io(_))), "read {read}: {got:?}");
-            crate::fail_store_reads_after_on_this_thread_for_tests(read, 1);
+            crate::fail_reads_on_this_thread_for_tests("op keys", read, 1);
             let ran = {
                 let _core = AppendGuardScope::core(0);
                 run(&meta, &op, 1, Position::ZERO)
             };
-            crate::fail_store_reads_after_on_this_thread_for_tests(0, 0);
+            crate::fail_reads_on_this_thread_for_tests("op keys", 0, 0);
             assert!(
                 matches!(ran, Err(MetaError::PremiseNotMet(StreamPremise::Absent))),
                 "read {read}: {ran:?}"

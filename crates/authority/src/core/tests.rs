@@ -113961,6 +113961,48 @@ mod root_own_sticky {
         assert!(h.meta.lookup(dirs[0], "forwarded").unwrap().is_none());
     }
 
+    /// The names a forwarded op takes away cannot be read, by the core or, just
+    /// after it, at the write: the op waits, nothing is journaled for it, and
+    /// it runs when they can be read.
+    #[test]
+    fn a_forwarded_op_whose_keys_cannot_be_read_waits() {
+        for skip in [0, 1, 2] {
+            let (mut h, dirs, own, _far) = own_stream_beside_an_unshipped_append();
+            {
+                let _off = constellation_meta::AppendGuardScope::off();
+                let _class =
+                    constellation_meta::PendingClass::set(constellation_meta::RowCommit::FINAL);
+                let made = create_in(&h, dirs[0], "f");
+                let (tag, none) = (Default::default(), constellation_meta::Position::ZERO);
+                let rid = Some(h.rid(1));
+                Replica::delegate_execute(&h.meta, &made, rid, own, none, &tag, h.clk()).unwrap();
+            }
+            let tip = h.meta.journal_tip().unwrap();
+            let op = MutateOp::Unlink {
+                parent: dirs[0],
+                name: "f".into(),
+            };
+            // (All later ones too: a waiting op is judged again in the same step.)
+            constellation_meta::fail_reads_on_this_thread_for_tests("op keys", skip, 1000);
+            let out = h.step(forward(own, op, constellation_meta::Position::ZERO));
+            let left = constellation_meta::armed_read_faults_for_tests("op keys");
+            constellation_meta::fail_reads_on_this_thread_for_tests("op keys", 0, 0);
+            assert!(left < 1000, "{skip}: the read was not met");
+            assert!(replies(&out).is_empty(), "{skip}: answered: {out:?}");
+            assert_eq!(h.core.dl.mine[&own].parked.len(), 1, "{skip}: not parked");
+            assert_eq!(h.meta.journal_tip().unwrap(), tip, "{skip}: journaled");
+            assert!(h.meta.lookup(dirs[0], "f").unwrap().is_some());
+            h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: vec![tip],
+            });
+            assert!(
+                h.meta.lookup(dirs[0], "f").unwrap().is_none(),
+                "{skip}: did not run"
+            );
+        }
+    }
+
     /// An op that ran, its answer in doubt, does not wait for an append that
     /// came later: the wait would end in a refusal of a row the stream
     /// carries.
