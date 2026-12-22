@@ -5232,42 +5232,62 @@ allows the local answer exactly while `singleton_now()` holds, which is the
 condition of the release).
 
 **Amended (2026-12-22, an own-stream op waits for the appends it rests on)**:
-an op of the root's own stream is executed and answered only once every row of
-another node's stream that its session names has left this node's journal for
-the log, or is committed on a group (`Core::unshipped_append_cap`: the cap
-fix 1810 gave a holder without a tenure,
-[ADR-39](#adr-39-a-delegates-group-acknowledgement-waits-for-the-rows-dependencies-on-its-other-generations)).
-Before, a root with its tenure counted a peer's row as reached as soon as it
-had appended it. A deposition takes the append back but keeps the own stream's
-answered row, so the new root met an answered row without its cause: it refused
-the stream until the peer's row arrived, and if the peer's stream ended without
-that row, the answered op was lost.
+no op of a stream runs on another node's row that only this node's journal
+holds. Before, a root with its tenure counted a peer's row as reached as soon
+as it had appended it. A deposition takes the append back but keeps the own
+stream's answered row, so the new root met an answered row without its cause: it
+refused the stream until the peer's row arrived, and if the peer's stream ended
+without that row, the answered op was lost.
 
-- *Where*: the core (`Core::stream_deps_reached`) and the fast path, which
-  leaves such an op to the core (`Meta::appends_shipped`).
+- *In the log* means both: this replica's index of the row's stream has reached
+  the row, **and** no append of the stream up to it is left unshipped in this
+  node's journal. Neither is proof alone: the append itself raises the index,
+  and a strand empties the journal (it lowers the index in the same
+  transaction). An append that the root's group holds, under its own tenure,
+  counts too.
+- *An op waits for* the rows its `deps` name; every append at or below the
+  append tip when it was submitted (a row is readable only once it is applied,
+  so its client can have read those); and any append that touches what it acts
+  on, however new. A newer append does not hold it, so a peer that never stops
+  writing does not either. The mark alone is not enough: it does not see an
+  append that a strand took while the op waited; the `deps` do.
+- *Where*: one rule, `Meta::stream_premise`, judged where the row is journaled
+  (`Meta::begin_local`, under the store's writer lock), whoever executes. The
+  core asks it first and parks the op. The fast path is stricter: any unshipped
+  append sends the op to the core. Refusals, releases and cuts run no op and do
+  not wait.
 - *What gets slower, and when*: the root's own ops in its own sticky subtree,
-  while a peer writes in **another** subtree. A session names every row its
-  node applied, read or not, so the op waits for the peer's latest append to
-  reach S3 even when the two are unrelated. In the simulation (S3 5 to 40 ms)
-  30 % of the own ops waited; p90 went from 0 to 24 ms and p99 from 0 to 55 ms.
-  Nothing changes when no peer writes, or when the peer writes in the root's
-  own subtree (its forwards are rows of the same stream).
+  while a peer writes in **another** subtree: they wait for the peer's latest
+  append to reach S3, even when the two are unrelated. A peer that
+  forwards ops into the root's subtree and also has a stream of its own waits in
+  the same way. Nothing changes when no peer writes.
 - *When S3 is unreachable* and a peer has written since the last ship, own ops
   wait until S3 is back, a new root takes over, or their deadline passes;
-  before, they were answered at once.
+  before, they were answered at once. An op whose deadline passes is refused for
+  good (`EIO`) without having run, and never runs later. Each waiting op holds
+  its caller's thread until then.
 - *Seen in* `status.delegation.deps_waits`.
-- *Already answered ops*: the rule holds from the first op a node runs with it.
-  A row answered earlier on an unshipped append keeps the old exposure until
-  that append ships.
 - *Rejected*: ending the peer's stream by a forced abandon (it cannot be made
-  safe). *Not now*: waiting only for rows the op touched or its node read. A
-  local read leaves no trace today, so "read" cannot be told from "applied".
-- *Known limit, harmless with this rule*: a deposed root asked to seal a
-  peer's stream answers "nothing held" while the append is still in its journal,
-  because the seal reads the copies and the strand has not run
-  (`Core::on_deleg_seal`). The peer was never told the row is committed (that
-  takes the log or a group), so it still has the row and streams it again, and
-  no answered own-stream op rests on the row any more.
+  safe); holding an op while **any** append is unshipped (under a steady peer
+  there always is one). *Not now*: waiting only for rows the op touched or its
+  client read; a local read leaves no trace today.
+
+*What stays exposed*:
+
+- A row answered before the upgrade, on an append that had not shipped, until
+  that append ships.
+- A client that reads a peer's row at the root, and writes only **after** a
+  deposition stranded the row: the strand lowers the session, so nothing orders
+  the write after the row. Every write that takes its `deps` from the session is
+  affected, not only the own stream. The peer still has the row and streams it
+  again, unless its stream has ended without it.
+- Such a read is meant to wait for the row's commit (`Meta::durability_pending`).
+  It does not when its wait runs out of budget (a default read is then served, a
+  strict one fails), or between the loss of the lease and the strand.
+- A deposed root asked to seal a peer's stream answers "nothing held" while the
+  append is still in its journal, because the seal reads the copies and the
+  strand has not run (`Core::on_deleg_seal`). No own-stream op answered under
+  this rule rests on that row; the reads and older rows above can.
 
 **May revert**: yes, by `CONSTELLATION_DELEGATION_ROOT_STICKY=off`.
 

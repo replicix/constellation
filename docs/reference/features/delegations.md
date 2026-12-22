@@ -830,8 +830,9 @@ and node, and evaluates it every tenth of the window:
   are answered `Final` at local speed after one archive wait for the grant
   record (the first op parks for it; `status.ack.classes.final` counts the
   rest), except that an op waits until the rows of other nodes' streams this node
-  has appended have shipped (a peer writing in another subtree makes the root's
-  own ops wait for S3 now and then), and its messages to itself are delivered in the same step. Ops in `/`
+  had appended when it was submitted have shipped (while a peer writes in another
+  subtree, the root's own ops wait for S3; if S3 stays away, they fail with `EIO`
+  at their deadline without having run), and its messages to itself are delivered in the same step. Ops in `/`
   and in other nodes' subtrees still wait for the archive. The root releases
   its own grant only as the holder: after the long dwell below the floor, as soon
   as it is a singleton again, at an
@@ -1637,7 +1638,8 @@ lost and heard from), `kinds`, `backups`, and
 `placement`: the busiest subtrees as `(dir, node, node_ops,
 subtree_ops)`. Counters include `executed`, `fast_path_executed`, `lapsed`,
 `fast_path_routed` (ops the root's fast path sent through the core because
-a live delegation owned their keys), `fast_path_fenced` (ops the delegate's
+a live delegation owned their keys, or because a row it appended for another
+node had not shipped), `fast_path_fenced` (ops the delegate's
 fast path sent through the core because its generation ended at this
 node's takeover gate while the op waited for the store's writer lock),
 `forwarded_to_delegate`, `deps_waits` (ops held for a row they depend on; at a root,

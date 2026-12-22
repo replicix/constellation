@@ -6797,7 +6797,12 @@ still detects that fault.
   deadline, so a waiting op ends at its deadline. Not green either: the same
   19 of 2,000 seeds fail before and after the rule, all by that missing reply.
 
-Tests: `the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46` (sim),
-`an_own_stream_op_that_outwaits_its_deadline_never_ran`, `an_own_stream_op_waits_for_an_unshipped_append_it_depends_on`,
-`a_deposition_takes_back_no_answered_op_of_the_own_stream` (core),
+`SimConfig::ignore_unshipped_appends` takes the rule out (the control). Every run
+also fails if a node holds an own op by the rule that no armed deadline ends.
+
+Tests: `the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46` (with the
+control) and `an_own_op_held_for_an_append_ends_at_its_deadline` (sim);
+`root_own_sticky::*append*` and
+`a_deposition_takes_back_no_answered_op_of_the_own_stream` (core);
+`store::premise` (meta: the rule at the write, a strand, a restart);
 `the_fast_path_leaves_an_op_on_an_unshipped_append_to_the_core` (engine).
