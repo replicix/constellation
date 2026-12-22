@@ -11,7 +11,9 @@
 //! `cargo test -p constellation-model --release --test locks -- --nocapture`
 
 use constellation_model::exhaustive::{assert_exhausted, Caps};
-use constellation_model::locks::{Action, LockModel, Mode, MoveStamp, Msg, Op, State, NONE};
+use constellation_model::locks::{
+    Action, LateProof, LockModel, Mode, MoveStamp, Msg, Op, State, NONE, SAW_LATE_ADMITTED,
+};
 use stateright::{Checker, HasDiscoveries, Model};
 use std::time::{Duration, Instant};
 
@@ -455,7 +457,11 @@ fn fast_takeover_with_beat_cap_is_clean_under_drift() {
 fn step(m: &LockModel, s: &State, a: Action) -> State {
     let mut enabled = Vec::new();
     m.actions(s, &mut enabled);
-    assert!(enabled.contains(&a), "{a:?} is not enabled at t={}", s.t);
+    assert!(
+        enabled.contains(&a),
+        "{a:?} is not enabled at t={}: {enabled:?}",
+        s.t
+    );
     m.next_state(s, a).expect("a state")
 }
 
@@ -2251,5 +2257,2430 @@ fn design_a_lane_after_a_release_is_clean() {
         "lane-release",
         &lane_released_takeover(false, false),
         &["released_takeover"],
+    );
+}
+
+// ---- plan 46 stage 3 (C4): the lock state in the log ----
+//
+// The owner's decisions are rows (`LockModel::in_log`); a successor folds them
+// and admits a late renewal only on the old root's final word (`LateProof`).
+// Every rule has its naive variant, found violating at the size where the rule
+// is clean.
+
+fn ticks(m: &LockModel, s: State, n: usize) -> State {
+    (0..n).fold(s, |s, _| step(m, &s, Action::Tick))
+}
+
+/// Node `i` asks and is granted.
+fn locks(m: &LockModel, s: &State, i: u8) -> State {
+    let s = step(m, s, Action::Start(i));
+    let s = deliver(m, &s, |x| matches!(x, Msg::LockReq { .. }));
+    deliver(m, &s, |x| matches!(x, Msg::LockReply { .. }))
+}
+
+/// Node 1 asks for its lapsed grant back, and does I/O if it is admitted.
+fn late_io(m: &LockModel, s: &State) -> State {
+    let s = step(m, s, Action::LateRenew(1));
+    let s = deliver(m, &s, |x| matches!(x, Msg::Renew { .. }));
+    let s = deliver(m, &s, |x| matches!(x, Msg::RenewAck { .. }));
+    if s.nodes[1].cache.is_none() {
+        return s;
+    }
+    step(m, &s, Action::Start(1))
+}
+
+/// Root 0 holds the stream of its own subtree (ADR-55) and says its final word
+/// while node 1's grant there has just run out; it serves the stream on under
+/// the next root, node 2, waits node 1 out and grants node 2, whose window
+/// ends; the subtree goes back to the root.
+fn own_stream_after_word(today: bool) -> (LockModel, State) {
+    let m = LockModel {
+        late_reclaim: true,
+        replicate: true,
+        backup: 2,
+        own_stream: true,
+        word_lists_own_stream: today,
+        delegate: 0,
+        deleg_ttl: 6,
+        max_moves: 2,
+        lease_ttl: 5,
+        max_drops: 0,
+        handoff_in_flight: false,
+        reinstate_handed: false,
+        resend_handoff: false,
+        ..LockModel::design(late_issuers())
+    };
+    let s = m.init_states().remove(0);
+    let s = locks(&m, &s, 1);
+    let s = step(&m, &s, Action::Delegate(0));
+    let s = ticks(&m, s, 4);
+    let s = step(&m, &s, Action::FinalMirror(0));
+    let s = deliver(&m, &s, |x| {
+        matches!(
+            x,
+            Msg::Mirror {
+                final_for: Some(_),
+                ..
+            }
+        )
+    });
+    let s = step(&m, &s, Action::Takeover(2));
+    let s = step(&m, &s, Action::Expire(0));
+    let s = locks(&m, &s, 2);
+    let s = ticks(&m, s, 2);
+    let s = step(&m, &s, Action::Expire(0));
+    let s = step(&m, &s, Action::RecallDelegation);
+    let s = deliver(&m, &s, |x| matches!(x, Msg::DelegRecall { .. }));
+    let s = deliver(&m, &s, |x| matches!(x, Msg::DelegRecalled { .. }));
+    let s = step(&m, &s, Action::Probe(2));
+    let s = late_io(&m, &s);
+    (m, s)
+}
+
+/// The code at plan 46 stage 3's start: the final mirror vouches for the
+/// stream's grants too.
+#[test]
+fn a_word_for_the_roots_own_stream_violates() {
+    let (_, s) = own_stream_after_word(true);
+    println!("own stream: {:?}, issued {:?}", s.violation, s.issued);
+    assert_eq!(s.violation, Some((1, 1, 2)), "node 1 acted after node 2");
+}
+
+#[test]
+fn a_word_for_generation_0_only_is_refused_after_the_streams_return() {
+    let (_, s) = own_stream_after_word(false);
+    assert!(s.nodes[1].cache.is_none(), "refused");
+    assert!(s.violation.is_none());
+}
+
+// Directed traces: a capped search misses counterexamples this deep. A step
+// that a rule closes is not enabled and is passed over, so one list of steps
+// serves a rule and its naive variants; what it comes to is asserted.
+
+/// A step of a directed trace.
+#[derive(Clone, Copy, Debug)]
+enum T {
+    /// Time passes.
+    Wait(usize),
+    Do(Action1),
+    /// Node `i` asks, and the request arrives.
+    Ask(u8),
+    /// The answer to node `i`'s request arrives.
+    Reply(u8),
+    /// Every message of the kind in flight arrives.
+    Words,
+    Recalls,
+    /// Node `i` renews, and all of the exchange arrives.
+    Renew(u8),
+    /// Node 1 asks for its lapsed grant back, and the exchange arrives.
+    Late,
+}
+
+type Action1 = fn() -> Action;
+
+fn follow(m: &LockModel, steps: &[T]) -> State {
+    let mut s = m.init_states().remove(0);
+    let mut skipped = Vec::new();
+    let act = |s: &mut State, a: Action, skipped: &mut Vec<String>| {
+        let mut enabled = Vec::new();
+        m.actions(s, &mut enabled);
+        if !enabled.contains(&a) {
+            skipped.push(format!("{a:?}@{}", s.t));
+            return;
+        }
+        *s = m.next_state(s, a).expect("a state");
+    };
+    let arrive = |s: &mut State, is: &dyn Fn(&Msg) -> bool, skipped: &mut Vec<String>| {
+        for _ in 0..8 {
+            let Some(k) = s.net.iter().position(is) else {
+                return;
+            };
+            act(s, Action::Deliver(k), skipped);
+            if s.violation.is_some() {
+                return;
+            }
+        }
+    };
+    for t in steps {
+        let sk = &mut skipped;
+        match *t {
+            T::Wait(n) => (0..n).for_each(|_| act(&mut s, Action::Tick, sk)),
+            T::Do(a) => act(&mut s, a(), sk),
+            T::Ask(i) => {
+                act(&mut s, Action::Start(i), sk);
+                act(&mut s, Action::SendLock(i), sk);
+                arrive(
+                    &mut s,
+                    &|x| matches!(x, Msg::LockReq { from, .. } if *from == i),
+                    sk,
+                );
+            }
+            T::Reply(i) => arrive(
+                &mut s,
+                &|x| matches!(x, Msg::LockReply { to, .. } if *to == i),
+                sk,
+            ),
+            T::Words => arrive(&mut s, &|x| matches!(x, Msg::Mirror { .. }), sk),
+            T::Recalls => arrive(
+                &mut s,
+                &|x| matches!(x, Msg::DelegRecall { .. } | Msg::DelegRecalled { .. }),
+                sk,
+            ),
+            T::Renew(i) => {
+                act(&mut s, Action::Renew(i), sk);
+                arrive(&mut s, &|x| matches!(x, Msg::Renew { .. }), sk);
+                arrive(&mut s, &|x| matches!(x, Msg::RenewAck { .. }), sk);
+            }
+            T::Late => {
+                // The owner proves its tenure first, and a row that brings a
+                // lapsed grant back commits before the answer.
+                let root = s.reg.holder;
+                act(&mut s, Action::Probe(root), &mut Vec::new());
+                act(&mut s, Action::LateRenew(1), sk);
+                arrive(&mut s, &|x| matches!(x, Msg::Renew { .. }), sk);
+                act(&mut s, Action::Commit(root), &mut Vec::new());
+                arrive(&mut s, &|x| matches!(x, Msg::RenewAck { .. }), sk);
+            }
+        }
+        if s.violation.is_some() {
+            break;
+        }
+    }
+    println!(
+        "  {:?}, issued {:?}, passed over {skipped:?}",
+        s.violation, s.issued
+    );
+    s
+}
+
+macro_rules! act {
+    ($a:expr) => {
+        T::Do(|| $a)
+    };
+}
+
+fn traced(scripts: Vec<Vec<Op>>, lease: i16) -> LockModel {
+    LockModel {
+        late_reclaim: true,
+        lease_ttl: lease,
+        lock_ttl: 3,
+        deleg_ttl: 6,
+        max_drops: 0,
+        max_tick: 24,
+        max_moves: 2,
+        max_epoch: 3,
+        ..LockModel::in_log(scripts)
+    }
+}
+
+/// Node 0 locks once node 1's grant has gone.
+fn owner_locks() -> Vec<Vec<Op>> {
+    vec![vec![Lock(X)], vec![Lock(X), Io], vec![]]
+}
+
+fn worded(scripts: Vec<Vec<Op>>, lease: i16) -> LockModel {
+    LockModel {
+        late_proof: LateProof::FinalWord,
+        backups: vec![2],
+        listed_start: true,
+        ..traced(scripts, lease)
+    }
+}
+
+/// What a trace comes to: node 1 acts after a conflicting later grant; or its
+/// late renewal is refused; or it is admitted and nothing is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Violates,
+    Refused,
+    Admitted,
+}
+use Outcome::{Admitted, Refused, Violates};
+
+#[track_caller]
+fn comes_to(expect: Outcome, label: &str, m: LockModel, steps: &[T]) {
+    println!("{label}:");
+    let s = follow(&m, steps);
+    let got = if s.violation.is_some() {
+        Violates
+    } else if s.nodes[1].cache.is_some_and(|c| c.until > i16::from(s.t)) {
+        Admitted
+    } else {
+        Refused
+    };
+    assert_eq!(got, expect, "{label}");
+}
+
+/// Node 1 is granted, its row committed on every listed member.
+const X_BY_GROUP: [T; 4] = [
+    T::Ask(1),
+    act!(Action::Append(1)),
+    act!(Action::Append(2)),
+    T::Reply(1),
+];
+/// Node 1 comes back, and acts if it may.
+const IO: [T; 2] = [T::Late, act!(Action::Start(1))];
+
+/// Its window and the root's lease run out; the root says its final word; node 2
+/// takes over.
+const SPOKEN: [T; 4] = [
+    T::Wait(4),
+    act!(Action::FinalMirror(0)),
+    T::Words,
+    act!(Action::Takeover(2)),
+];
+
+fn cat(parts: &[&[T]]) -> Vec<T> {
+    parts.concat()
+}
+
+#[test]
+fn late_admission_from_a_final_word_is_reached() {
+    // The plain use of the word: node 1's grant ran out, nothing follows.
+    comes_to(
+        Admitted,
+        "plain-live",
+        worded(late_issuers(), 5),
+        &cat(&[
+            &X_BY_GROUP,
+            &[
+                T::Wait(4),
+                act!(Action::FinalMirror(0)),
+                T::Words,
+                act!(Action::Takeover(2)),
+            ],
+            &IO,
+        ]),
+    );
+    comes_to(
+        Admitted,
+        "plain-lapsed",
+        worded(late_issuers(), 6),
+        &cat(&[
+            &X_BY_GROUP,
+            &[
+                T::Wait(4),
+                act!(Action::Expire(0)),
+                act!(Action::Append(2)),
+                T::Wait(1),
+                act!(Action::FinalMirror(0)),
+                T::Words,
+                act!(Action::Takeover(2)),
+            ],
+            &IO,
+        ]),
+    );
+}
+
+#[test]
+fn a_word_said_during_a_move_proves_nothing_moved() {
+    // 1. word_during_move
+    let t1 = cat(&[
+        &X_BY_GROUP,
+        &[
+            act!(Action::Delegate(1)),
+            T::Wait(4),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::Takeover(2)),
+            act!(Action::Expire(1)),
+            T::Ask(2),
+            act!(Action::Commit(1)),
+            T::Reply(2),
+            T::Wait(2),
+            act!(Action::Expire(1)),
+            act!(Action::RecallDelegation),
+            T::Recalls,
+        ],
+        &IO,
+    ]);
+    let word = cat(&[&X_BY_GROUP, &SPOKEN, &IO]);
+    let m1 = LockModel {
+        delegate: 1,
+        ..worded(late_issuers(), 5)
+    };
+    comes_to(
+        Violates,
+        "move r3",
+        LockModel {
+            word_lists_moving: true,
+            word_unplaced_is_memory: true,
+            ..m1.clone()
+        },
+        &t1,
+    );
+    comes_to(
+        Refused,
+        "move lists only",
+        LockModel {
+            word_lists_moving: true,
+            ..m1.clone()
+        },
+        &t1,
+    );
+    comes_to(
+        Refused,
+        "move memory only",
+        LockModel {
+            word_unplaced_is_memory: true,
+            ..m1.clone()
+        },
+        &t1,
+    );
+    comes_to(Refused, "move r4", m1.clone(), &t1);
+    comes_to(Admitted, "move r4, no move", m1.clone(), &word);
+}
+
+#[test]
+fn a_delegation_drops_the_lapsed_memory() {
+    // 2. delegate_over_lapsed_memory, at the root and at a successor
+    let t2 = [
+        T::Ask(1),
+        act!(Action::Commit(0)),
+        T::Reply(1),
+        T::Wait(4),
+        act!(Action::Expire(0)),
+        act!(Action::Delegate(1)),
+        T::Ask(2),
+        act!(Action::Commit(1)),
+        T::Reply(2),
+        T::Wait(4),
+        act!(Action::Expire(1)),
+        act!(Action::RecallDelegation),
+        T::Recalls,
+        T::Late,
+        act!(Action::Start(1)),
+    ];
+    let m2 = LockModel {
+        delegate: 1,
+        ..traced(late_issuers(), 20)
+    };
+    comes_to(
+        Violates,
+        "memory r3",
+        LockModel {
+            delegation_keeps_lapsed: true,
+            ..m2.clone()
+        },
+        &t2,
+    );
+    comes_to(Refused, "memory r4", m2.clone(), &t2);
+    let own = [
+        T::Ask(1),
+        act!(Action::Commit(0)),
+        T::Reply(1),
+        T::Wait(4),
+        act!(Action::Expire(0)),
+        T::Late,
+    ];
+    comes_to(Admitted, "memory r4, no delegation", m2.clone(), &own);
+    let t2k = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            act!(Action::Append(2)),
+            T::Wait(1),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::Takeover(2)),
+            act!(Action::Delegate(1)),
+            T::Wait(3),
+            act!(Action::RenewLease(2)),
+            T::Wait(4),
+            act!(Action::FloorPassed(1)),
+            act!(Action::RenewLease(2)),
+            T::Ask(2),
+            act!(Action::Commit(1)),
+            T::Reply(2),
+            T::Wait(4),
+            act!(Action::RenewLease(2)),
+            act!(Action::Expire(1)),
+            act!(Action::RecallDelegation),
+            T::Recalls,
+        ],
+        &IO,
+    ]);
+    let m2k = LockModel {
+        delegate: 1,
+        deleg_ttl: 14,
+        allow_renew: true,
+        ..worded(late_issuers(), 6)
+    };
+    comes_to(
+        Violates,
+        "memory at K r3",
+        LockModel {
+            delegation_keeps_lapsed: true,
+            ..m2k.clone()
+        },
+        &t2k,
+    );
+    comes_to(Refused, "memory at K r4", m2k.clone(), &t2k);
+    let word = cat(&[&X_BY_GROUP, &[T::Wait(1)], &SPOKEN, &IO]);
+    comes_to(
+        Admitted,
+        "memory at K r4, no delegation",
+        m2k.clone(),
+        &word,
+    );
+}
+
+#[test]
+fn a_drained_end_returns_nothing_settled() {
+    // 3. drained_end; and the live branch of an unproven record
+    let head3 = [
+        T::Ask(1),
+        act!(Action::Commit(0)),
+        T::Reply(1),
+        T::Wait(4),
+        act!(Action::Expire(0)),
+        act!(Action::Probe(0)),
+        T::Ask(0),
+        T::Reply(0),
+        act!(Action::Takeover(2)),
+    ];
+    let t3 = cat(&[
+        &head3,
+        &[
+            act!(Action::Delegate(1)),
+            act!(Action::RecallDelegation),
+            T::Recalls,
+        ],
+        &IO,
+    ]);
+    let m3 = LockModel {
+        backup: 2,
+        delegate: 1,
+        rowless_release: true,
+        ..traced(owner_locks(), 9)
+    };
+    comes_to(
+        Violates,
+        "drained end r3",
+        LockModel {
+            drained_end_settles: true,
+            ..m3.clone()
+        },
+        &t3,
+    );
+    comes_to(Refused, "drained end r4", m3.clone(), &t3);
+    let t3l = cat(&[&head3, &IO]);
+    comes_to(
+        Violates,
+        "unproven live, memory only",
+        LockModel {
+            unproven_refuses_memory_only: true,
+            ..m3.clone()
+        },
+        &t3l,
+    );
+    comes_to(Refused, "unproven live", m3.clone(), &t3l);
+}
+
+#[test]
+fn a_hold_after_the_word_adds_no_grant_a_successor_misses() {
+    // 4. HoldAfterWord, R's own hold, then a transfer to node 3
+    let t4 = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(3),
+            act!(Action::EpochPropose),
+            T::Wait(1),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::EpochOpen(0)),
+            act!(Action::Expire(0)),
+            T::Ask(0),
+            act!(Action::Append(1)),
+            T::Reply(0),
+            act!(Action::Crash(0)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    let m4 = LockModel {
+        backups: vec![1, 2],
+        max_holds: 1,
+        max_crashes: 1,
+        ..worded(owner_locks(), 5)
+    };
+    comes_to(
+        Violates,
+        "own hold, both off",
+        LockModel {
+            hold_lifts_block: true,
+            accepted_epoch_ignored: true,
+            ..m4.clone()
+        },
+        &t4,
+    );
+    comes_to(
+        Refused,
+        "own hold, block lifted",
+        LockModel {
+            hold_lifts_block: true,
+            ..m4.clone()
+        },
+        &t4,
+    );
+    comes_to(
+        Admitted,
+        "own hold, K ignores",
+        LockModel {
+            accepted_epoch_ignored: true,
+            ..m4.clone()
+        },
+        &t4,
+    );
+    comes_to(Refused, "own hold r4", m4.clone(), &t4);
+    let word = cat(&[&X_BY_GROUP, &SPOKEN, &IO]);
+    comes_to(Admitted, "own hold r4, no epoch", m4.clone(), &word);
+    let t4m = cat(&[
+        &[
+            T::Ask(1),
+            act!(Action::Append(2)),
+            act!(Action::Append(3)),
+            T::Reply(1),
+            T::Wait(3),
+            act!(Action::EpochPropose),
+            T::Wait(1),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::EpochOpen(3)),
+            T::Wait(6),
+            act!(Action::Expire(3)),
+            act!(Action::FloorPassed(3)),
+            T::Ask(3),
+            act!(Action::Append(0)),
+            T::Reply(3),
+            act!(Action::Crash(3)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    let m4m = LockModel {
+        backups: vec![2, 3],
+        max_holds: 1,
+        max_crashes: 1,
+        hold_by_another: true,
+        ..worded(vec![vec![], vec![Lock(X), Io], vec![], vec![Lock(X)]], 5)
+    };
+    comes_to(
+        Violates,
+        "transfer, both off",
+        LockModel {
+            transferee_names: true,
+            accepted_epoch_ignored: true,
+            ..m4m.clone()
+        },
+        &t4m,
+    );
+    comes_to(
+        Refused,
+        "transfer, M names",
+        LockModel {
+            transferee_names: true,
+            ..m4m.clone()
+        },
+        &t4m,
+    );
+    comes_to(
+        Admitted,
+        "transfer, K ignores",
+        LockModel {
+            accepted_epoch_ignored: true,
+            ..m4m.clone()
+        },
+        &t4m,
+    );
+    comes_to(Refused, "transfer r4", m4m.clone(), &t4m);
+    let word = cat(&[
+        &[
+            T::Ask(1),
+            act!(Action::Append(2)),
+            act!(Action::Append(3)),
+            T::Reply(1),
+        ],
+        &SPOKEN,
+        &IO,
+    ]);
+    comes_to(Admitted, "transfer r4, no epoch", m4m.clone(), &word);
+    // A root speaks after the hold of another.
+    let t4s = cat(&[
+        &[
+            T::Ask(1),
+            act!(Action::Append(2)),
+            act!(Action::Append(3)),
+            T::Reply(1),
+            T::Wait(3),
+            act!(Action::EpochPropose),
+            act!(Action::EpochOpen(3)),
+            T::Wait(6),
+            act!(Action::Expire(3)),
+            act!(Action::FloorPassed(3)),
+            T::Ask(3),
+            act!(Action::Append(0)),
+            T::Reply(3),
+            act!(Action::Crash(3)),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    comes_to(
+        Violates,
+        "speaks after a hold",
+        LockModel {
+            late_proof: LateProof::SpeakAfterHold,
+            transferee_names: true,
+            ..m4m.clone()
+        },
+        &t4s,
+    );
+    comes_to(
+        Refused,
+        "silent after a hold",
+        LockModel {
+            transferee_names: true,
+            accepted_epoch_ignored: true,
+            ..m4m.clone()
+        },
+        &t4s,
+    );
+}
+
+#[test]
+fn a_restart_after_the_word_names_nothing_under_its_body() {
+    // 5. RestartAfterWord
+    let t5 = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::Crash(0)),
+            act!(Action::Resume(0)),
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            T::Ask(0),
+            act!(Action::Append(1)),
+            T::Reply(0),
+            act!(Action::Crash(0)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    // (A crash ends the script of node 0: the grant is node 3's.)
+    let t5: Vec<T> = t5
+        .into_iter()
+        .map(|t| match t {
+            T::Ask(0) => T::Ask(3),
+            T::Reply(0) => T::Reply(3),
+            t => t,
+        })
+        .collect();
+    let m5 = LockModel {
+        backups: vec![1, 2],
+        max_holds: 1,
+        max_crashes: 2,
+        resume_in_hold: true,
+        ..worded(vec![vec![], vec![Lock(X), Io], vec![], vec![Lock(X)]], 5)
+    };
+    comes_to(
+        Violates,
+        "restart, both off",
+        LockModel {
+            resumed_names: true,
+            accepted_epoch_ignored: true,
+            ..m5.clone()
+        },
+        &t5,
+    );
+    comes_to(
+        Refused,
+        "restart, names",
+        LockModel {
+            resumed_names: true,
+            ..m5.clone()
+        },
+        &t5,
+    );
+    comes_to(
+        Admitted,
+        "restart, K ignores",
+        LockModel {
+            accepted_epoch_ignored: true,
+            ..m5.clone()
+        },
+        &t5,
+    );
+    comes_to(Refused, "restart r4", m5.clone(), &t5);
+    let word = cat(&[&X_BY_GROUP, &SPOKEN, &IO]);
+    comes_to(Admitted, "restart r4, no restart", m5.clone(), &word);
+}
+
+#[test]
+fn a_refused_upgrade_leaves_the_old_grant_in_the_fold() {
+    // 6. drop_next_after_upgrade: D is node 1, the holder node 2
+    let t6 = [
+        act!(Action::Delegate(1)),
+        T::Ask(2),
+        act!(Action::Commit(1)),
+        T::Reply(2),
+        T::Wait(1),
+        T::Renew(2),
+        act!(Action::RefuseWait(1)),
+        act!(Action::Commit(1)),
+        act!(Action::Commit(1)),
+        act!(Action::Crash(1)),
+        act!(Action::StreamTakeover(0)),
+        T::Ask(3),
+        act!(Action::Commit(0)),
+        T::Reply(3),
+        act!(Action::Start(2)),
+    ];
+    let m6 = LockModel {
+        rotate: true,
+        wait_bound: true,
+        grace: false,
+        stream_backup: Some(0),
+        max_crashes: 1,
+        delegate: 1,
+        ..traced(vec![vec![], vec![], vec![Lock(X), Io], vec![Lock(X)]], 14)
+    };
+    comes_to(
+        Violates,
+        "upgrade r3",
+        LockModel {
+            grant_row_ends_old: true,
+            ..m6.clone()
+        },
+        &t6,
+    );
+    comes_to(Refused, "upgrade r4", m6.clone(), &t6);
+}
+
+#[test]
+fn a_stream_that_ends_or_is_taken_over_proves_nothing() {
+    // The stream's own end and takeover: D is node 2, with a lock of its own.
+    let headd = [
+        act!(Action::Delegate(2)),
+        T::Ask(1),
+        act!(Action::Commit(2)),
+        T::Reply(1),
+        T::Wait(4),
+        act!(Action::Expire(2)),
+        T::Ask(2),
+        T::Reply(2),
+    ];
+    let md = LockModel {
+        delegate: 2,
+        recall_by_ttl: true,
+        stream_backup: Some(0),
+        ..traced(late_issuers(), 20)
+    };
+    let te = cat(&[&headd, &[T::Wait(3), act!(Action::RecallByTtl)], &IO]);
+    comes_to(
+        Violates,
+        "undrained end settled",
+        LockModel {
+            end_trusts_undrained: true,
+            ..md.clone()
+        },
+        &te,
+    );
+    comes_to(Refused, "undrained end", md.clone(), &te);
+    let ts = cat(&[&headd, &[T::Wait(1), act!(Action::StreamTakeover(0))], &IO]);
+    comes_to(
+        Violates,
+        "stream takeover settled",
+        LockModel {
+            stream_takeover_settles: true,
+            ..md.clone()
+        },
+        &ts,
+    );
+    comes_to(Refused, "stream takeover", md.clone(), &ts);
+}
+
+#[test]
+fn a_note_or_row_resent_to_a_successor_is_not_settled() {
+    // A re-sent release note: today's, and the row's.
+    let tn = [
+        act!(Action::Delegate(1)),
+        T::Ask(1),
+        act!(Action::Commit(1)),
+        T::Reply(1),
+        act!(Action::RecallDelegation),
+        T::Recalls,
+        T::Wait(4),
+        act!(Action::Expire(0)),
+        act!(Action::Probe(0)),
+        T::Ask(0),
+        T::Reply(0),
+        act!(Action::Takeover(2)),
+        act!(Action::ResendNote),
+        T::Late,
+        act!(Action::Start(1)),
+    ];
+    let mn = LockModel {
+        delegate: 1,
+        backup: 2,
+        resend_note_to_successor: true,
+        ..traced(owner_locks(), 9)
+    };
+    let today = LockModel {
+        late_reclaim: true,
+        lock_ttl: 3,
+        lease_ttl: 9,
+        max_drops: 0,
+        max_moves: 2,
+        max_tick: 24,
+        delegate: 1,
+        backup: 2,
+        deleg_ttl: 6,
+        resend_note_to_successor: true,
+        handoff_in_flight: false,
+        reinstate_handed: false,
+        resend_handoff: false,
+        ..LockModel::design(owner_locks())
+    };
+    comes_to(
+        Violates,
+        "note today",
+        LockModel {
+            resent_note_settled: true,
+            ..today.clone()
+        },
+        &tn,
+    );
+    comes_to(Refused, "note unsettled", today.clone(), &tn);
+    comes_to(
+        Violates,
+        "row settled",
+        LockModel {
+            resent_note_settled: true,
+            ..mn.clone()
+        },
+        &tn,
+    );
+    comes_to(Refused, "row", mn.clone(), &tn);
+}
+
+#[test]
+fn late_admission_from_a_tail_violates() {
+    // The naive tail (r2), and the words that are no last word.
+    let tail = |b: Vec<u8>, scripts| LockModel {
+        late_proof: LateProof::Tail,
+        backups: b,
+        max_lists: 1,
+        max_unlists: 1,
+        max_holds: 1,
+        max_crashes: 1,
+        ..worded(scripts, 12)
+    };
+    let same = |m: &LockModel| LockModel {
+        late_proof: LateProof::FinalWord,
+        ..m.clone()
+    };
+    let tb = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            act!(Action::Probe(0)),
+            T::Ask(2),
+            T::Reply(2),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    let mb = LockModel {
+        journal_answers: true,
+        ..tail(vec![2], late_issuers())
+    };
+    comes_to(Violates, "tail: option B", mb.clone(), &tb);
+    comes_to(Refused, "tail: option B, word", same(&mb), &tb);
+    let mb = LockModel {
+        answer_before_commit: true,
+        ..tail(vec![2], late_issuers())
+    };
+    comes_to(Violates, "tail: before commit", mb.clone(), &tb);
+    let tr = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            act!(Action::Unlist(2)),
+            T::Ask(0),
+            T::Reply(0),
+            act!(Action::List(2)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    comes_to(Violates, "tail: relist", tail(vec![2], owner_locks()), &tr);
+    comes_to(
+        Refused,
+        "tail: relist, word",
+        same(&tail(vec![2], owner_locks())),
+        &tr,
+    );
+    let tl = cat(&[
+        &[
+            T::Ask(1),
+            act!(Action::Commit(0)),
+            T::Reply(1),
+            T::Wait(4),
+            act!(Action::Candidate(2)),
+            act!(Action::Expire(0)),
+            T::Ask(0),
+            T::Reply(0),
+            act!(Action::List(2)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    comes_to(
+        Violates,
+        "tail: listing race",
+        LockModel {
+            listed_start: false,
+            ..tail(vec![2], owner_locks())
+        },
+        &tl,
+    );
+    let to = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            act!(Action::Probe(0)),
+            T::Ask(0),
+            act!(Action::Append(1)),
+            T::Reply(0),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    comes_to(
+        Violates,
+        "tail: one ack",
+        LockModel {
+            one_ack_commit: true,
+            ..tail(vec![1, 2], owner_locks())
+        },
+        &to,
+    );
+    let th = cat(&[
+        &X_BY_GROUP,
+        &[
+            act!(Action::Unlist(2)),
+            act!(Action::EpochPropose),
+            act!(Action::EpochOpen(0)),
+            act!(Action::List(2)),
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            T::Ask(0),
+            act!(Action::Append(1)),
+            T::Reply(0),
+            act!(Action::Crash(0)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    comes_to(
+        Violates,
+        "tail: listed in a hold",
+        tail(vec![1, 2], owner_locks()),
+        &th,
+    );
+}
+
+#[test]
+fn a_word_for_another_body_or_with_exits_open_violates() {
+    let ta = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            T::Wait(1),
+            act!(Action::Takeover(0)),
+            T::Ask(0),
+            T::Reply(0),
+            act!(Action::List(2)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    let ma = LockModel {
+        ttl_takeover: true,
+        max_lists: 1,
+        ..worded(owner_locks(), 5)
+    };
+    comes_to(
+        Violates,
+        "any body, any entry",
+        LockModel {
+            late_proof: LateProof::AnyBody,
+            word_unplaced_is_memory: true,
+            ..ma.clone()
+        },
+        &ta,
+    );
+    comes_to(
+        Refused,
+        "any body",
+        LockModel {
+            late_proof: LateProof::AnyBody,
+            ..ma.clone()
+        },
+        &ta,
+    );
+    comes_to(
+        Refused,
+        "this body, any entry",
+        LockModel {
+            word_unplaced_is_memory: true,
+            ..ma.clone()
+        },
+        &ta,
+    );
+    let tw = cat(&[
+        &X_BY_GROUP,
+        &[
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            act!(Action::Probe(0)),
+            T::Ask(0),
+            act!(Action::Append(2)),
+            T::Reply(0),
+            T::Wait(4),
+            act!(Action::Expire(0)),
+            act!(Action::Append(2)),
+            act!(Action::Takeover(2)),
+        ],
+        &IO,
+    ]);
+    comes_to(
+        Violates,
+        "word, then answers",
+        LockModel {
+            late_proof: LateProof::WordThenAnswer,
+            ..worded(owner_locks(), 12)
+        },
+        &tw,
+    );
+}
+
+// ---- plan 46 stage 3: the searches ----
+//
+// Each configuration is exhausted with the rules on, and the same search,
+// within the same cap, finds the violation with one rule off (a clean result
+// no control backs proves little: a capped search missed
+// `own_stream_after_word`). Most start in the middle of a trace
+// (`starts_from`), where the word or the move is about to matter.
+
+const JUDGED: [&str; 4] = [
+    "mutual_exclusion",
+    "table_consistent",
+    "no_uncommitted_id_named",
+    "table_matches_log",
+];
+
+/// What the searches below start with.
+const CAPS: Caps = Caps {
+    states: CAP.0,
+    depth: None,
+    timeout: CAP.1,
+};
+
+fn search(label: &str, m: &LockModel) -> (impl Checker<LockModel>, Instant) {
+    search_within(label, m, CAP)
+}
+
+/// (With more than one thread the time limit does cut a search off, and
+/// `is_done` still says it is done. With one, the default elsewhere in this
+/// file, Stateright 0.31 never looks at the limit.)
+fn search_within(
+    label: &str,
+    m: &LockModel,
+    cap: (usize, Duration),
+) -> (impl Checker<LockModel>, Instant) {
+    let started = Instant::now();
+    let checker = m
+        .clone()
+        .checker()
+        .threads(4)
+        .target_state_count(cap.0)
+        .timeout(cap.1)
+        .spawn_dfs()
+        .join();
+    report(label, &checker, started);
+    (checker, started)
+}
+
+/// Every state is visited, no judged property fails but those in `but`, and
+/// each of `reached` is.
+#[track_caller]
+fn exhausts(label: &str, m: &LockModel, but: &[&'static str], reached: &[&'static str]) {
+    let (c, started) = search(label, m);
+    assert_exhausted(label, &c, started, CAPS);
+    for p in JUDGED.iter().filter(|p| !but.contains(p)) {
+        if let Some(d) = c.discovery(p) {
+            panic!("{label}: `{p}` fails: {:?}", d.into_actions());
+        }
+    }
+    for w in but.iter().chain(reached) {
+        assert!(c.discovery(w).is_some(), "{label}: `{w}` never reached");
+    }
+}
+
+#[track_caller]
+fn fails(label: &str, m: &LockModel, property: &'static str) {
+    let d = search(label, m).0.discovery(property);
+    let d = d.unwrap_or_else(|| panic!("{label}: `{property}` holds"));
+    println!("{label}: {:?}", d.into_actions());
+}
+
+/// A search its time limit cut off calls itself done: `exhausts` must not
+/// take it for a whole one.
+#[test]
+#[should_panic(expected = "not exhaust")]
+fn a_search_cut_off_by_its_time_limit_is_not_exhausted() {
+    let m = word(vec![2], late_issuers(), 6, 7);
+    let timeout = Duration::from_millis(200);
+    let (c, started) = search_within("cut-off", &m, (CAP.0, timeout));
+    assert!(c.is_done(), "`is_done` tells now: the time check can go");
+    assert_exhausted("cut-off", &c, started, Caps { timeout, ..CAPS });
+}
+
+/// `m`, its search starting where `steps` lead.
+fn from(m: &LockModel, steps: &[T]) -> LockModel {
+    LockModel {
+        starts_from: Some(Box::new(follow(m, steps))),
+        ..m.clone()
+    }
+}
+
+/// The lock state in the log, no late proof, short windows.
+fn logged(scripts: Vec<Vec<Op>>, tick: u8) -> LockModel {
+    LockModel {
+        lease_ttl: 6,
+        lock_ttl: 3,
+        max_drops: 0,
+        max_renews: 0,
+        max_tick: tick,
+        ..LockModel::in_log(scripts)
+    }
+}
+
+/// The word, no moves.
+fn word(backups: Vec<u8>, scripts: Vec<Vec<Op>>, lease: i16, tick: u8) -> LockModel {
+    LockModel {
+        max_tick: tick,
+        max_moves: 0,
+        backups,
+        ..worded(scripts, lease)
+    }
+}
+
+fn tail(m: &LockModel) -> LockModel {
+    LockModel {
+        late_proof: LateProof::Tail,
+        ..m.clone()
+    }
+}
+
+/// Node 1 is granted; its window is about to end.
+fn at3() -> Vec<T> {
+    cat(&[&X_BY_GROUP, &[T::Wait(3)]])
+}
+
+const AT_SUCCESSOR: [&str; 3] = ["late_at_successor", "late_admitted", "late_refused"];
+
+// ---- the rules without a late proof ----
+
+#[test]
+fn lock_state_in_log_is_clean() {
+    let ends = vec![vec![], vec![Lock(X), Io], vec![Lock(X), Io]];
+    let ttl = |grace| LockModel {
+        delegate: 2,
+        max_moves: 1,
+        recall_by_ttl: true,
+        deleg_ttl: 2,
+        lock_ttl: 5,
+        lease_ttl: 8,
+        grace,
+        ..logged(
+            vec![vec![Lock(X), Io], vec![Lock(X), Io, Unlock], vec![]],
+            7,
+        )
+    };
+    exhausts(
+        "log-move",
+        &LockModel {
+            delegate: 2,
+            max_moves: 2,
+            ..logged(contend(), 3)
+        },
+        &[],
+        &["all_ops_done", "moved", "waited_for_commit"],
+    );
+    exhausts(
+        "log-handoff",
+        &LockModel {
+            delegate: 2,
+            max_moves: 2,
+            ..logged(ends.clone(), 2)
+        },
+        &[],
+        &["moved", "waited_for_commit"],
+    );
+    exhausts(
+        "log-release",
+        &LockModel {
+            released_takeover: true,
+            delegate: 2,
+            max_moves: 1,
+            ..logged(ends, 3)
+        },
+        &[],
+        &["moved", "released_takeover", "grace_inherited"],
+    );
+    // An outwaited generation: its rows are in the log, so no grace is needed.
+    exhausts(
+        "log-outwait",
+        &ttl(true),
+        &[],
+        &["all_ops_done", "recall_by_ttl", "tail_landed"],
+    );
+    exhausts(
+        "log-outwait-no-grace",
+        &ttl(false),
+        &[],
+        &["all_ops_done", "recall_by_ttl", "tail_landed"],
+    );
+    exhausts(
+        "log-abandon",
+        &LockModel {
+            abandon: true,
+            ..ttl(true)
+        },
+        &[],
+        &["all_ops_done", "abandoned_honoured"],
+    );
+}
+
+#[test]
+#[ignore = "heavy (~30 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn lock_state_in_log_across_a_takeover_needs_the_grace() {
+    let own = vec![vec![Lock(X), Io], vec![Lock(X), Io], vec![]];
+    exhausts(
+        "log-fast",
+        &LockModel {
+            backup: 2,
+            ..logged(contend(), 5)
+        },
+        &[],
+        &["all_ops_done", "fast_takeover", "waited_for_commit"],
+    );
+    // (The root answers itself from its journal: only a grace covers that.)
+    exhausts(
+        "log-fast-own",
+        &LockModel {
+            backup: 2,
+            ..logged(own.clone(), 5)
+        },
+        &[],
+        &["answered_row_lost", "fast_takeover"],
+    );
+    fails(
+        "log-fast-own/no-grace",
+        &LockModel {
+            backup: 2,
+            grace: false,
+            ..logged(own, 5)
+        },
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+fn a_restarted_owner_waits_out_what_it_may_have_granted() {
+    let m = LockModel {
+        max_crashes: 1,
+        crash_node: Some(0),
+        ..logged(late_issuers(), 5)
+    };
+    exhausts("log-restart", &m, &[], &["crashed", "owner_restarted"]);
+    fails(
+        "log-restart/no-horizon",
+        &LockModel {
+            restart_ignores_horizon: true,
+            ..m
+        },
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+fn a_renewal_that_names_an_uncommitted_id_violates() {
+    let m = LockModel {
+        rotate: true,
+        max_renews: 1,
+        ..logged(late_issuers(), 4)
+    };
+    exhausts("rotation", &m, &[], &["rotated", "waited_for_commit"]);
+    exhausts(
+        "rotation-bounded-wait",
+        &LockModel {
+            wait_bound: true,
+            ..m.clone()
+        },
+        &[],
+        &["wait_refused"],
+    );
+    fails(
+        "rotation/names-uncommitted",
+        &LockModel {
+            renewal_names_uncommitted: true,
+            ..m
+        },
+        "no_uncommitted_id_named",
+    );
+}
+
+#[test]
+fn swap_at_mint_lapses_a_live_holder_when_commit_stalls() {
+    let m = LockModel {
+        rotate: true,
+        max_renews: 1,
+        ..logged(late_issuers(), 3)
+    };
+    let lapsed = "lapsed_by_a_stalled_commit";
+    let (c, started) = search("swap-at-commit", &m);
+    assert_exhausted("swap-at-commit", &c, started, CAPS);
+    assert!(c.discovery(lapsed).is_none());
+    exhausts(
+        "swap-at-mint",
+        &LockModel {
+            swap_at_mint: true,
+            ..m.clone()
+        },
+        &[],
+        &[lapsed],
+    );
+    exhausts(
+        "whole-renewal-held",
+        &LockModel {
+            hold_whole_renewal: true,
+            ..m
+        },
+        &[],
+        &[lapsed],
+    );
+}
+
+#[test]
+#[ignore = "heavy (~20 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_request_sent_again_while_its_answer_waits_moves_the_records_end() {
+    let m = LockModel {
+        resend_waiting: true,
+        lease_ttl: 12,
+        ..logged(late_issuers(), 5)
+    };
+    exhausts("rebound", &m, &[], &["rebound", "waited_for_commit"]);
+    fails(
+        "rebound/without-until",
+        &LockModel {
+            rebind_without_until: true,
+            ..m
+        },
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+fn an_answer_whose_grant_ended_does_not_leave() {
+    let m = logged(late_issuers(), 6);
+    exhausts("ended", &m, &[], &["recall_expired", "waited_for_commit"]);
+    fails(
+        "ended/leaves",
+        &LockModel {
+            leave_after_end: true,
+            ..m
+        },
+        "no_uncommitted_id_named",
+    );
+}
+
+#[test]
+#[ignore = "heavy (~55 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_renewal_between_the_measure_and_the_move_violates() {
+    let m = LockModel {
+        split_moves: true,
+        delegate: 0,
+        own_stream: true,
+        max_moves: 1,
+        max_renews: 1,
+        move_stamp: MoveStamp::CarryAll,
+        lock_ttl: 7,
+        lease_ttl: 24,
+        deleg_ttl: 20,
+        ..logged(late_issuers(), 10)
+    };
+    exhausts(
+        "measured",
+        &m,
+        &[],
+        &["carried", "carried_outwaited", "moved"],
+    );
+    fails(
+        "measured/renewed",
+        &LockModel {
+            renew_while_moving: true,
+            ..m
+        },
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+#[ignore = "heavy (~70 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn rows_after_a_generations_end_change_nothing() {
+    let stale = LockModel {
+        delegate: 2,
+        max_moves: 1,
+        recall_by_ttl: true,
+        deleg_ttl: 2,
+        late_reclaim: true,
+        ..logged(vec![vec![Lock(X)], vec![Lock(X), Io], vec![]], 8)
+    };
+    exhausts(
+        "late-rows",
+        &stale,
+        &[],
+        &["recall_by_ttl", "late_admitted"],
+    );
+    fails(
+        "late-rows/apply",
+        &LockModel {
+            late_generation_rows: true,
+            ..stale
+        },
+        "table_matches_log",
+    );
+    let m = LockModel {
+        abandon: true,
+        delegate: 2,
+        max_moves: 1,
+        recall_by_ttl: true,
+        deleg_ttl: 6,
+        late_reclaim: true,
+        lease_ttl: 14,
+        ..logged(late_issuers(), 8)
+    };
+    exhausts("abandoned", &m, &[], &["recall_by_ttl", "late_admitted"]);
+    fails(
+        "abandoned/returns",
+        &LockModel {
+            abandon_returns_grants: true,
+            ..m
+        },
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+fn two_ops_per_node_with_a_move_are_clean() {
+    let ops = vec![Lock(X), Io, Unlock, Lock(X), Io];
+    let m = LockModel {
+        delegate: 2,
+        max_moves: 1,
+        max_renews: 1,
+        ..logged(vec![vec![], ops.clone(), ops], 2)
+    };
+    exhausts("two-ops", &m, &[], &["moved", "waited_for_commit"]);
+    // Node 1 asks again as its window ends, learns the new id from its
+    // renewal's answer, gives it up to node 2, and then gets the reply.
+    fails(
+        "two-ops/installs-released",
+        &LockModel {
+            installs_released_ids: true,
+            ..m
+        },
+        "mutual_exclusion",
+    );
+}
+
+// ---- the final word ----
+
+#[test]
+fn late_admission_from_a_final_word_is_clean() {
+    let m = LockModel {
+        answer_before_commit: true,
+        ..word(vec![2], late_issuers(), 6, 7)
+    };
+    // (An answer before the commit names an uncommitted id, by definition.)
+    exhausts(
+        "word",
+        &from(&m, &at3()),
+        &["no_uncommitted_id_named"],
+        &AT_SUCCESSOR,
+    );
+    fails("word/tail", &from(&tail(&m), &at3()), "mutual_exclusion");
+    let far = LockModel {
+        init_offsets: Some(vec![0, 0, 9]),
+        ..m
+    };
+    exhausts(
+        "word-offsets",
+        &from(&far, &at3()),
+        &["no_uncommitted_id_named"],
+        &AT_SUCCESSOR,
+    );
+    fails(
+        "word-offsets/tail",
+        &from(&tail(&far), &at3()),
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+#[ignore = "heavy (~40 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn late_admission_from_a_final_word_is_clean_in_a_group() {
+    let two = LockModel {
+        answer_before_commit: true,
+        ..word(vec![1, 2], late_issuers(), 6, 7)
+    };
+    exhausts(
+        "word-two",
+        &from(&two, &at3()),
+        &["no_uncommitted_id_named"],
+        &AT_SUCCESSOR,
+    );
+    fails(
+        "word-two/tail",
+        &from(&tail(&two), &at3()),
+        "mutual_exclusion",
+    );
+    let lists = LockModel {
+        max_lists: 1,
+        max_unlists: 1,
+        ..word(vec![2], owner_locks(), 6, 7)
+    };
+    exhausts("word-relist", &from(&lists, &at3()), &[], &AT_SUCCESSOR);
+    fails(
+        "word-relist/tail",
+        &from(&tail(&lists), &at3()),
+        "mutual_exclusion",
+    );
+    // An answered grant the claimant's log lacks, or a live one there that
+    // conflicts with the word: the entry is ignored.
+    let one = LockModel {
+        one_ack_commit: true,
+        ..word(vec![1, 2], owner_locks(), 6, 7)
+    };
+    exhausts(
+        "word-one-ack",
+        &from(&one, &at3()),
+        &[],
+        &["late_at_successor", "late_admitted", "word_conflict"],
+    );
+    fails(
+        "word-one-ack/tail",
+        &from(&tail(&one), &at3()),
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+#[ignore = "heavy (~10 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_root_that_answers_after_its_word_violates() {
+    let m = word(vec![2], late_issuers(), 6, 8);
+    exhausts("word-exits", &from(&m, &at3()), &[], &AT_SUCCESSOR);
+    fails(
+        "word-exits/open",
+        &from(
+            &LockModel {
+                late_proof: LateProof::WordThenAnswer,
+                ..m
+            },
+            &at3(),
+        ),
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+fn an_unproven_live_record_refuses_a_late_renewal() {
+    let m = LockModel {
+        late_proof: LateProof::None,
+        ..word(vec![2], owner_locks(), 6, 7)
+    };
+    let on = from(&m, &at3());
+    exhausts("no-word", &on, &[], &["late_refused", "fast_takeover"]);
+    assert!(search("no-word", &on)
+        .0
+        .discovery("late_at_successor")
+        .is_none());
+    let off = LockModel {
+        unproven_refuses_memory_only: true,
+        own_exempt_under_group: true,
+        ..m
+    };
+    fails(
+        "no-word/memory-only",
+        &from(&off, &at3()),
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+#[ignore = "heavy (~25 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_hold_after_the_word_is_clean() {
+    let m = LockModel {
+        max_holds: 1,
+        max_crashes: 1,
+        crash_node: Some(0),
+        ..word(vec![1, 2], owner_locks(), 5, 5)
+    };
+    exhausts(
+        "hold",
+        &from(&m, &at3()),
+        &[],
+        &["late_at_successor", "late_admitted", "hold_answer"],
+    );
+    let off = LockModel {
+        hold_lifts_block: true,
+        accepted_epoch_ignored: true,
+        ..m
+    };
+    fails("hold/off", &from(&off, &at3()), "mutual_exclusion");
+}
+
+fn node_3_locks() -> Vec<Vec<Op>> {
+    vec![vec![], vec![Lock(X), Io], vec![], vec![Lock(X)]]
+}
+
+/// (The admission at the successor with these rules on is in the directed
+/// traces: the searches start past it.)
+#[test]
+fn another_process_under_the_words_body_is_clean() {
+    let m = LockModel {
+        max_holds: 1,
+        hold_by_another: true,
+        max_crashes: 1,
+        crash_node: Some(3),
+        ..word(vec![2, 3], node_3_locks(), 5, 10)
+    };
+    let given = [
+        T::Ask(1),
+        act!(Action::Append(2)),
+        act!(Action::Append(3)),
+        T::Reply(1),
+        T::Wait(3),
+        act!(Action::EpochPropose),
+        T::Wait(1),
+        act!(Action::FinalMirror(0)),
+        T::Words,
+        act!(Action::EpochOpen(3)),
+        T::Wait(4),
+    ];
+    exhausts(
+        "transfer",
+        &from(&m, &given),
+        &[],
+        &["held_by_another", "late_refused"],
+    );
+    let off = LockModel {
+        transferee_names: true,
+        accepted_epoch_ignored: true,
+        ..m
+    };
+    fails("transfer/off", &from(&off, &given), "mutual_exclusion");
+    let m = LockModel {
+        max_holds: 1,
+        resume_in_hold: true,
+        max_crashes: 2,
+        crash_node: Some(0),
+        ..word(vec![1, 2], node_3_locks(), 5, 8)
+    };
+    let back = cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Wait(4),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+            act!(Action::Crash(0)),
+            act!(Action::Resume(0)),
+            T::Wait(3),
+        ],
+    ]);
+    exhausts(
+        "resumed",
+        &from(&m, &back),
+        &[],
+        &["owner_restarted", "late_refused"],
+    );
+    let off = LockModel {
+        resumed_names: true,
+        accepted_epoch_ignored: true,
+        ..m
+    };
+    fails("resumed/off", &from(&off, &back), "mutual_exclusion");
+}
+
+/// The word is said with the stream out, by `to`.
+fn spoken_during(to: Action1) -> Vec<T> {
+    cat(&[
+        &X_BY_GROUP,
+        &[
+            T::Do(to),
+            T::Wait(4),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+        ],
+    ])
+}
+
+#[test]
+fn a_word_during_a_move_is_clean() {
+    let m = LockModel {
+        delegate: 1,
+        max_moves: 2,
+        ..word(vec![2], late_issuers(), 5, 7)
+    };
+    let start = spoken_during(|| Action::Delegate(1));
+    exhausts(
+        "word-move",
+        &from(&m, &start),
+        &[],
+        &["moved", "late_refused"],
+    );
+    let off = LockModel {
+        word_lists_moving: true,
+        word_unplaced_is_memory: true,
+        ..m.clone()
+    };
+    fails("word-move/off", &from(&off, &start), "mutual_exclusion");
+    let m = LockModel {
+        delegate: 0,
+        own_stream: true,
+        ..m
+    };
+    let start = spoken_during(|| Action::Delegate(0));
+    exhausts(
+        "word-own-stream",
+        &from(&m, &start),
+        &[],
+        &["moved", "late_refused"],
+    );
+    let off = LockModel {
+        word_lists_own_stream: true,
+        word_unplaced_is_memory: true,
+        ..m
+    };
+    fails(
+        "word-own-stream/off",
+        &from(&off, &start),
+        "mutual_exclusion",
+    );
+}
+
+const X_BY_ROOT: [T; 4] = [T::Ask(1), act!(Action::Commit(0)), T::Reply(1), T::Wait(3)];
+
+#[test]
+#[ignore = "heavy (~30 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_generations_start_and_end_carry_no_proof() {
+    let m = LockModel {
+        delegate: 1,
+        max_tick: 8,
+        ..traced(late_issuers(), 20)
+    };
+    exhausts(
+        "memory",
+        &from(&m, &X_BY_ROOT),
+        &[],
+        &["moved", "late_admitted", "late_refused"],
+    );
+    fails(
+        "memory/kept",
+        &from(
+            &LockModel {
+                delegation_keeps_lapsed: true,
+                ..m
+            },
+            &X_BY_ROOT,
+        ),
+        "mutual_exclusion",
+    );
+    let m = LockModel {
+        backup: 2,
+        delegate: 1,
+        max_tick: 5,
+        max_epoch: 1,
+        rowless_release: true,
+        ..traced(owner_locks(), 9)
+    };
+    exhausts(
+        "drained",
+        &from(&m, &X_BY_ROOT),
+        &[],
+        &["moved", "late_admitted", "late_refused"],
+    );
+    fails(
+        "drained/settles",
+        &from(
+            &LockModel {
+                drained_end_settles: true,
+                ..m.clone()
+            },
+            &X_BY_ROOT,
+        ),
+        "mutual_exclusion",
+    );
+    // By its own table the stream is out still.
+    fails(
+        "drained/deposed-serves",
+        &from(
+            &LockModel {
+                deposed_root_serves_returned: true,
+                ..m
+            },
+            &X_BY_ROOT,
+        ),
+        "mutual_exclusion",
+    );
+}
+
+fn upgrading() -> LockModel {
+    LockModel {
+        rotate: true,
+        wait_bound: true,
+        grace: false,
+        own_final: false,
+        stream_backup: Some(0),
+        max_crashes: 1,
+        crash_node: Some(1),
+        delegate: 1,
+        max_moves: 2,
+        max_renews: 1,
+        max_tick: 2,
+        late_reclaim: false,
+        ..traced(vec![vec![], vec![], vec![Lock(X), Io], vec![Lock(X)]], 14)
+    }
+}
+
+const BY_DELEGATE: [T; 5] = [
+    act!(Action::Delegate(1)),
+    T::Ask(2),
+    act!(Action::Commit(1)),
+    T::Reply(2),
+    T::Wait(1),
+];
+
+#[test]
+fn a_replaced_grant_ends_in_a_row_of_its_own() {
+    let m = upgrading();
+    exhausts(
+        "upgrade",
+        &from(&m, &BY_DELEGATE),
+        &[],
+        &["moved", "stream_taken", "wait_refused"],
+    );
+    fails(
+        "upgrade/one-row",
+        &from(
+            &LockModel {
+                grant_row_ends_old: true,
+                ..m.clone()
+            },
+            &BY_DELEGATE,
+        ),
+        "mutual_exclusion",
+    );
+    // The release a commit writes behind itself is in the drain too.
+    fails(
+        "upgrade/one-pass",
+        &from(
+            &LockModel {
+                drain_in_one_pass: true,
+                ..m
+            },
+            &BY_DELEGATE,
+        ),
+        "table_matches_log",
+    );
+}
+
+const RETURNED: [T; 7] = [
+    act!(Action::Delegate(1)),
+    T::Ask(1),
+    act!(Action::Commit(1)),
+    T::Reply(1),
+    act!(Action::RecallDelegation),
+    T::Recalls,
+    T::Wait(3),
+];
+
+fn resent() -> LockModel {
+    LockModel {
+        backup: 2,
+        delegate: 1,
+        max_tick: 6,
+        max_epoch: 2,
+        resend_note_to_successor: true,
+        ..traced(owner_locks(), 9)
+    }
+}
+
+// ---- two events ----
+
+#[test]
+#[ignore = "heavy (~50 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_row_sent_again_is_unsettled_across_a_restart_too() {
+    for (label, crashes) in [("resent", 0), ("resent-restart", 1)] {
+        let m = LockModel {
+            max_crashes: crashes,
+            crash_node: Some(0),
+            ..resent()
+        };
+        exhausts(
+            label,
+            &from(&m, &RETURNED),
+            &[],
+            &["note_resent", "late_admitted", "late_refused"],
+        );
+        fails(
+            label,
+            &from(
+                &LockModel {
+                    resent_note_settled: true,
+                    ..m
+                },
+                &RETURNED,
+            ),
+            "mutual_exclusion",
+        );
+    }
+}
+
+/// The restarted root is back in a hold on its old body, and the row it had
+/// applied is sent again to the successor.
+#[test]
+fn a_row_sent_again_after_a_resumed_hold_is_unsettled() {
+    let m = LockModel {
+        backup: NONE,
+        backups: vec![1, 2],
+        listed_start: true,
+        late_proof: LateProof::FinalWord,
+        max_holds: 1,
+        resume_in_hold: true,
+        max_crashes: 2,
+        crash_node: Some(0),
+        max_tick: 9,
+        lease_ttl: 6,
+        scripts: node_3_locks(),
+        ..resent()
+    };
+    let start = cat(&[
+        &RETURNED[..6],
+        &[
+            T::Wait(4),
+            act!(Action::Crash(0)),
+            act!(Action::Resume(0)),
+            T::Wait(4),
+        ],
+    ]);
+    exhausts(
+        "resent-resume",
+        &from(&m, &start),
+        &[],
+        &["note_resent", "owner_restarted", "late_refused"],
+    );
+    let off = LockModel {
+        resent_note_settled: true,
+        resumed_names: true,
+        accepted_epoch_ignored: true,
+        ..m
+    };
+    fails("resent-resume/off", &from(&off, &start), "mutual_exclusion");
+}
+
+#[test]
+#[ignore = "heavy (~20 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_delegation_and_a_hold_after_the_word_are_clean() {
+    let m = LockModel {
+        delegate: 1,
+        max_moves: 2,
+        max_holds: 1,
+        max_crashes: 1,
+        crash_node: Some(0),
+        ..word(vec![1, 2], owner_locks(), 5, 7)
+    };
+    let start = cat(&[
+        &X_BY_GROUP,
+        &[
+            act!(Action::Delegate(1)),
+            T::Wait(3),
+            act!(Action::EpochPropose),
+            T::Wait(1),
+            act!(Action::FinalMirror(0)),
+            T::Words,
+        ],
+    ]);
+    exhausts(
+        "move-hold",
+        &from(&m, &start),
+        &[],
+        &["moved", "hold_answer", "late_admitted", "late_refused"],
+    );
+    let off = LockModel {
+        word_lists_moving: true,
+        word_unplaced_is_memory: true,
+        accepted_epoch_ignored: true,
+        ..m
+    };
+    fails("move-hold/off", &from(&off, &start), "mutual_exclusion");
+}
+
+#[test]
+fn an_upgrade_and_a_move_are_clean() {
+    let m = LockModel {
+        max_crashes: 0,
+        max_moves: 3,
+        rowless_release: true,
+        late_reclaim: true,
+        max_tick: 3,
+        ..upgrading()
+    };
+    exhausts(
+        "upgrade-move",
+        &from(&m, &BY_DELEGATE),
+        &[],
+        &["moved", "wait_refused", "late_admitted", "late_refused"],
+    );
+    fails(
+        "upgrade-move/off",
+        &from(
+            &LockModel {
+                grant_row_ends_old: true,
+                ..m
+            },
+            &BY_DELEGATE,
+        ),
+        "mutual_exclusion",
+    );
+}
+
+#[test]
+#[ignore = "heavy (~10 s release): cargo test -p constellation-model --release -- --include-ignored"]
+fn a_rotation_refused_before_the_word_is_clean() {
+    let m = LockModel {
+        rotate: true,
+        wait_bound: true,
+        max_renews: 1,
+        ..word(vec![2], late_issuers(), 6, 7)
+    };
+    exhausts(
+        "rotation-word",
+        &from(&m, &at3()),
+        &[],
+        &["late_at_successor", "late_admitted", "wait_refused"],
+    );
+    let off = LockModel {
+        answer_before_commit: true,
+        ..tail(&m)
+    };
+    fails("rotation-word/off", &from(&off, &at3()), "mutual_exclusion");
+}
+
+/// `s` once `a` is enabled, within 120 ticks.
+fn until_enabled(m: &LockModel, mut s: State, a: &Action) -> State {
+    let enabled = |s: &State, a: &Action| {
+        let mut all = Vec::new();
+        m.actions(s, &mut all);
+        all.contains(a)
+    };
+    for _ in 0..120 {
+        if enabled(&s, a) {
+            return s;
+        }
+        s = m.next_state(&s, Action::Tick).expect("a state");
+    }
+    panic!("{a:?} is never enabled: {s:?}");
+}
+
+/// Node 1 (slow by a quarter) is granted X; the root's word lists it; node 2
+/// (fast by a quarter) takes over, admits node 1's late renewal, waits its
+/// record out and grants itself Y. Node 1 then acts if its own clock still lets
+/// it. The margins of holder and owner together are an eighth of the lock's
+/// TTL, `scale` ticks: they pay for the rounding of the two readings alone, and
+/// only from `scale` 2 on do they cover it (the claim's model uses the same
+/// ratio, `tests/lone.rs`).
+fn rated_admission(scale: i16, clock_split: bool) -> State {
+    let m = LockModel {
+        lock_ttl: 8 * scale,
+        node_margin: scale,
+        seq_margin: 0,
+        lease_margin: scale,
+        max_tick: u8::MAX,
+        rate_period: 4,
+        max_rate: 1,
+        init_rates: Some(vec![0, -1, 1]),
+        rate_budget: 1,
+        clock_split,
+        wall_follows_rate: true,
+        ..worded(late_issuers(), 30 * scale)
+    };
+    let then = |s: State, steps: &[T]| {
+        let from = LockModel {
+            starts_from: Some(Box::new(s)),
+            ..m.clone()
+        };
+        follow(&from, steps)
+    };
+    let s = until_enabled(&m, follow(&m, &X_BY_GROUP), &Action::FinalMirror(0));
+    let s = then(s, &[act!(Action::FinalMirror(0)), T::Words]);
+    let s = until_enabled(&m, s, &Action::Takeover(2));
+    let s = then(s, &[act!(Action::Takeover(2))]);
+    // (Lapsed by its own clock, node 1 asks for X back.)
+    let s = then(until_enabled(&m, s, &Action::LateRenew(1)), &[T::Late]);
+    assert!(s.saw & SAW_LATE_ADMITTED != 0, "X is admitted: {s:?}");
+    let s = until_enabled(&m, s, &Action::Expire(2));
+    let s = then(s, &[act!(Action::Expire(2))]);
+    let s = until_enabled(&m, s, &Action::FloorPassed(2));
+    let s = then(
+        s,
+        &[
+            act!(Action::FloorPassed(2)),
+            T::Ask(2),
+            act!(Action::Commit(2)),
+        ],
+    );
+    assert_eq!(s.issued.len(), 2, "Y is granted: {s:?}");
+    then(s, &[act!(Action::Start(1))])
+}
+
+/// The rate budget, each reading on its side, keeps a late admission within the
+/// owner's wait at the largest error it covers; one raw clock per node does not.
+/// (The search below finds no such control: its margins are two thirds of its
+/// TTL.)
+#[test]
+fn an_admitted_grant_is_waited_out_at_the_rate_bound() {
+    for scale in [2, 3] {
+        assert_eq!(rated_admission(scale, true).violation, None, "{scale}");
+        assert!(rated_admission(scale, false).violation.is_some(), "{scale}");
+    }
+}
+
+/// Oscillators within a quarter of their rate, the design's budget. (Its
+/// control is the directed trace above.)
+#[test]
+fn late_admission_from_a_final_word_is_clean_at_the_rate_bound() {
+    let m = LockModel {
+        rate_period: 4,
+        max_rate: 1,
+        init_rates: Some(vec![1, 0, -1]),
+        rate_budget: 1,
+        clock_split: true,
+        ..word(vec![2], late_issuers(), 6, 9)
+    };
+    exhausts(
+        "word-rates",
+        &from(&m, &at3()),
+        &[],
+        &["late_at_successor", "late_admitted"],
+    );
+}
+
+// ---- a refused answer's row (r5) ----
+
+/// Whether property `name` holds in `s`.
+fn holds(m: &LockModel, s: &State, name: &str) -> bool {
+    let p = m.properties().into_iter().find(|p| p.name == name);
+    (p.expect("a property").condition)(m, s)
+}
+
+/// Node 1's grant X has lapsed at the root.
+const LAPSED: [T; 6] = [
+    T::Ask(1),
+    act!(Action::Commit(0)),
+    T::Reply(1),
+    T::Wait(4),
+    act!(Action::Probe(0)),
+    act!(Action::Expire(0)),
+];
+/// X's late admission waits for its commit.
+const LATE_WAITS: [T; 2] = [act!(Action::LateRenew(1)), act!(Action::Deliver(0))];
+/// The first grant of node 2, Y, does.
+const FIRST_WAITS: [T; 2] = [act!(Action::Start(2)), act!(Action::Deliver(0))];
+/// The word refuses it; a hold closes and the root has another body.
+const WORD_THEN_BODY: [T; 5] = [
+    act!(Action::EpochPropose),
+    T::Wait(1),
+    act!(Action::FinalMirror(0)),
+    act!(Action::EpochOpen(0)),
+    act!(Action::EpochClose(0)),
+];
+
+fn refusing() -> LockModel {
+    LockModel {
+        max_holds: 1,
+        max_moves: 0,
+        max_late: 2,
+        ..worded(late_issuers(), 6)
+    }
+}
+
+#[test]
+fn a_refused_answers_grant_ends_in_a_row() {
+    for held in [&LATE_WAITS, &FIRST_WAITS] {
+        for stands in [false, true] {
+            let m = LockModel {
+                refused_rows_stand: stands,
+                ..refusing()
+            };
+            let s = follow(&m, &cat(&[&LAPSED, held, &WORD_THEN_BODY]));
+            assert_eq!(holds(&m, &s, "table_matches_log"), !stands);
+        }
+    }
+}
+
+/// The grant row ships, the release behind it does not (the root dies): the
+/// successor has X live, unproven. Node 1 is refused, and node 2 is granted
+/// once X is waited out.
+#[test]
+fn a_refused_grant_whose_release_is_lost_is_waited_out() {
+    let m = LockModel {
+        max_crashes: 1,
+        crash_node: Some(0),
+        max_tick: 24,
+        ..refusing()
+    };
+    let s = follow(
+        &m,
+        &cat(&[
+            &LAPSED,
+            &LATE_WAITS,
+            &[
+                T::Wait(1),
+                act!(Action::FinalMirror(0)),
+                T::Words,
+                act!(Action::Commit(0)),
+                act!(Action::Crash(0)),
+                act!(Action::Takeover(2)),
+            ],
+        ]),
+    );
+    assert!(
+        s.nodes[2].table.iter().any(|g| g.id == 1 && !g.settled),
+        "X is live at node 2, unproven"
+    );
+    let s = follow(
+        &LockModel {
+            starts_from: Some(Box::new(s)),
+            allow_renew: true,
+            ..m.clone()
+        },
+        &cat(&[
+            &IO,
+            &[
+                T::Wait(4),
+                act!(Action::RenewLease(2)),
+                T::Wait(4),
+                act!(Action::RenewLease(2)),
+                T::Wait(2),
+                act!(Action::Expire(2)),
+                act!(Action::FloorPassed(2)),
+                T::Ask(2),
+                act!(Action::Commit(2)),
+                T::Reply(2),
+            ],
+            &IO,
+        ]),
+    );
+    assert_eq!(s.violation, None);
+    assert!(
+        !s.nodes[1].cache.is_some_and(|c| c.until > i16::from(s.t)),
+        "node 1 was admitted"
+    );
+    assert!(
+        s.issued.iter().any(|(_, n, _)| *n == 2),
+        "node 2 was not granted: {:?}",
+        s.issued
+    );
+}
+
+/// Node 1 asks for X again while the release of it commits.
+#[test]
+fn a_refused_grant_asked_for_again_while_its_release_commits_stays_refused() {
+    for commit_first in [true, false] {
+        let m = refusing();
+        let ship = [act!(Action::Commit(0)), act!(Action::Commit(0))];
+        let answer = [act!(Action::Deliver(0)), act!(Action::Deliver(0))];
+        let race = if commit_first {
+            cat(&[&ship, &answer])
+        } else {
+            cat(&[&answer, &ship])
+        };
+        let s = follow(
+            &m,
+            &cat(&[
+                &LAPSED,
+                &LATE_WAITS,
+                &WORD_THEN_BODY,
+                &[act!(Action::Probe(0)), act!(Action::LateRenew(1))],
+                &race,
+                &[T::Ask(2), act!(Action::Append(2)), T::Reply(2)],
+                &IO,
+            ]),
+        );
+        assert_eq!(s.violation, None);
+        assert!(holds(&m, &s, "table_matches_log") && holds(&m, &s, "table_consistent"));
+        assert!(
+            !s.nodes[1].cache.is_some_and(|c| c.until > i16::from(s.t)),
+            "node 1 was admitted"
+        );
+        assert!(
+            s.issued.iter().any(|(_, n, _)| *n == 2),
+            "node 2 was not granted: {:?}",
+            s.issued
+        );
+    }
+}
+
+#[test]
+fn refused_answers_across_a_hold_and_a_takeover_are_clean() {
+    let m = LockModel {
+        max_tick: 7,
+        scripts: owner_locks(),
+        max_late: 1,
+        ..refusing()
+    };
+    let start = cat(&[&LAPSED, &LATE_WAITS]);
+    exhausts(
+        "refused",
+        &from(&m, &start),
+        &[],
+        &["late_refused", "hold_answer"],
+    );
+    fails(
+        "refused/row-stands",
+        &from(
+            &LockModel {
+                refused_rows_stand: true,
+                ..m
+            },
+            &start,
+        ),
+        "table_consistent",
     );
 }

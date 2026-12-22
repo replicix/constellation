@@ -90,8 +90,15 @@
 //! delivered in the order each of six variants names, so that a late answer
 //! comes before or after the recall, a retry's newer id is installed first
 //! or the recall of the older id is answered while the retry is on its way.
-//! (The refusals of a push or an older id after an unheld release, and the
-//! release of an id of a lineage that is not clean, are the unit tests'.)
+//! Two more end in an unheld release with an answer still on its way to a
+//! *live* request, under another id than the one released: an older id of the
+//! same minter (`late_grant_older_id`), and the id of an owner since replaced,
+//! whose record the successor continued under its own
+//! (`late_grant_across_owners`). `unheld_fence` refuses both; `unheld_floor`
+//! the first as well. No scenario needs the floor alone: an owner's ids only
+//! grow, so an answer to a request sent after the release never names an older
+//! one; `constellation_meta::locks` tests it by itself. (The release of an id
+//! of a lineage that is not clean is the unit tests'.)
 //!
 //! Seeds: `LOCKSPAN_MODEL_SEEDS` (default 20), first `LOCKSPAN_MODEL_START`,
 //! `LOCKSPAN_MODEL_STEPS` (default 600). `LOCKSPAN_MODEL_I4_ONLY=1` checks I4
@@ -2632,11 +2639,14 @@ impl World {
         self.note(format!("node 4 asks for {ino}"));
         sync(&self.hcell, &self.holder);
         let sent = self.holder.clk().honour;
-        self.node4_reqs.insert(OpId(4_000_000 + self.steps), ino);
+        // (A scenario may ask twice in one step.)
+        let asked = u64::try_from(self.node4_reqs.len()).expect("a count");
+        let req = OpId(4_000_000 + asked);
+        self.node4_reqs.insert(req, ino);
         let out = self.holder.step(Event::Peer {
             from: 4,
             msg: PeerMsg::LockRequest {
-                req: OpId(4_000_000 + self.steps),
+                req,
                 ino,
                 mode: LockMode::Exclusive,
                 blocking: true,
@@ -2792,8 +2802,191 @@ impl World {
     fn late_grant(&mut self) {
         // (Nothing is lost inside it: what it checks is the order.)
         let lossy = std::mem::replace(&mut self.lossy, false);
-        self.late_grant_in_order();
+        // (A takeover happens once a run: rarely here, or most of a run
+        // would be the successor's.)
+        match self.rng.below(8) {
+            6 => self.late_grant_older_id(),
+            7 if self.owner == 1 && self.rng.chance(30) => self.late_grant_across_owners(),
+            _ => self.late_grant_in_order(),
+        }
         self.lossy = lossy;
+    }
+
+    /// Node 2 asks for `ino`; its request, taken off the wire.
+    fn node2_asks(&mut self, ino: u64, blocking: bool) -> Option<Msg> {
+        let op = OpId(5_000_000 + self.steps);
+        let out = self.rstep(Event::Control {
+            op,
+            req: Control::Lock {
+                ino,
+                mode: LockMode::Exclusive,
+                blocking,
+                waited_ms: 0,
+            },
+        });
+        self.take_r(out);
+        self.lock_request(ino)
+    }
+
+    fn lock_request(&mut self, ino: u64) -> Option<Msg> {
+        let owner = self.owner;
+        self.take_msgs(move |m| {
+            m.to == owner && matches!(&m.msg, PeerMsg::LockRequest { ino: i, .. } if *i == ino)
+        })
+        .into_iter()
+        .next()
+    }
+
+    /// Node 2's next request for `ino`, once its backoff is over.
+    fn next_lock_request(&mut self, ino: u64) -> Option<Msg> {
+        for _ in 0..120 {
+            if let Some(m) = self.lock_request(ino) {
+                return Some(m);
+            }
+            self.tick(100);
+        }
+        None
+    }
+
+    /// The connection failed under `m`, a request of node 2: delivery
+    /// unknown, the op asks again.
+    fn give_up(&mut self, m: &Msg) {
+        let PeerMsg::LockRequest { req, .. } = &m.msg else {
+            return;
+        };
+        let out = self.rstep(Event::PeerFailed {
+            req: *req,
+            to: m.to,
+            outage: true,
+        });
+        self.take_r(out);
+    }
+
+    /// The owner serves `m`, a request of node 2: the grant it answers with,
+    /// taken off the wire.
+    fn served(&mut self, m: Msg) -> Option<(GrantId, Msg)> {
+        let PeerMsg::LockRequest { req, .. } = m.msg else {
+            return None;
+        };
+        self.deliver_msg(m);
+        self.take_msgs(
+            move |m| matches!(&m.msg, PeerMsg::LockReply { req: r, .. } if m.to == 2 && *r == req),
+        )
+        .into_iter()
+        .find_map(|m| match &m.msg {
+            PeerMsg::LockReply {
+                outcome: crate::event::LockOutcome::Granted { id, .. },
+                ..
+            } => Some((*id, m)),
+            _ => None,
+        })
+    }
+
+    /// Node 4 asks for `ino`; the owner's recall of node 2's grant reaches
+    /// node 2, then the answer that carried it, to a request given up; node
+    /// 2's release reaches the owner. Whether the owner has granted node 4.
+    fn released_unheld(&mut self, ino: u64, answer: Msg) -> bool {
+        self.node4_asks(ino);
+        for m in self.take_msgs(move |m| {
+            m.to == 2 && matches!(&m.msg, PeerMsg::LockRecall { ino: i, .. } if *i == ino)
+        }) {
+            self.deliver_msg(m);
+        }
+        self.deliver_msg(answer);
+        for m in self.take_msgs(
+            move |m| matches!(&m.msg, PeerMsg::LockReleased { ino: i, .. } if m.to != 2 && *i == ino),
+        ) {
+            self.deliver_msg(m);
+        }
+        let grants = self.holder.meta.locks().grants_snapshot();
+        grants.iter().any(|g| g.ino == ino && g.node == 4)
+    }
+
+    /// A given-up request overtaken by its retry: the owner answers the
+    /// retry with A and the late copy of the first with B, which continues A.
+    /// B is recalled and released unheld, the owner grants node 4, and only
+    /// then A's answer reaches the retry, which still waits for it.
+    fn late_grant_older_id(&mut self) {
+        let ino = 100 + self.late_n;
+        self.late_n += 1;
+        self.note(format!("late grant scenario older id on {ino}"));
+        let ready = (|| {
+            let first = self.node2_asks(ino, false)?;
+            self.give_up(&first);
+            let retry = self.next_lock_request(ino)?;
+            let (a, answer_a) = self.served(retry)?;
+            let (b, answer_b) = self.served(first)?;
+            (a.node == b.node && a.seq < b.seq && self.released_unheld(ino, answer_b))
+                .then_some(answer_a)
+        })();
+        let Some(answer_a) = ready else {
+            self.fault("late_grant_older_id_unready");
+            return;
+        };
+        self.fault("late_grant_older_id");
+        self.deliver_msg(answer_a);
+    }
+
+    /// Node 1 pushes A to node 2, whose request waited, and is replaced; the
+    /// push is still in flight. The successor has A's record; it answers node
+    /// 2's next request with C, its own id. That request is given up, C is
+    /// recalled and released unheld, the successor grants node 4, and only
+    /// then node 1's push finds node 2's op, which still waits.
+    fn late_grant_across_owners(&mut self) {
+        let ino = 100 + self.late_n;
+        self.late_n += 1;
+        self.note(format!("late grant scenario across owners on {ino}"));
+        let ready = (|| {
+            self.node4_asks(ino);
+            let first = self.node2_asks(ino, true)?;
+            self.deliver_msg(first);
+            // The owner holds the reply a moment, then says `Waiting`: only
+            // then is the grant a push.
+            self.tick(300);
+            for m in
+                self.take_msgs(move |m| matches!(&m.msg, PeerMsg::LockReply { .. } if m.to == 2))
+            {
+                self.deliver_msg(m);
+            }
+            let grants = self.holder.meta.locks().grants_snapshot();
+            let held = grants.iter().find(|g| g.ino == ino && g.node == 4)?.id;
+            let out = self.holder.step(Event::Peer {
+                from: 4,
+                msg: PeerMsg::LockReleased {
+                    ino,
+                    grant: held,
+                    position: constellation_meta::Position::ZERO,
+                },
+            });
+            self.take_holder(out);
+            let push = self
+                .take_msgs(
+                    move |m| matches!(&m.msg, PeerMsg::LockGranted { ino: i, .. } if m.to == 2 && *i == ino),
+                )
+                .into_iter()
+                .next()?;
+            self.mirror = self.holder.meta.locks().grants_snapshot();
+            self.takeover();
+            let second = self.next_lock_request(ino)?;
+            let copy = second.clone();
+            let (c, answer_c) = self.served(second)?;
+            self.give_up(&copy);
+            self.next_lock_request(ino)?;
+            (c.node == 3 && self.released_unheld(ino, answer_c)).then_some(push)
+        })();
+        let Some(push) = ready else {
+            self.fault("late_grant_across_owners_unready");
+            return;
+        };
+        self.fault("late_grant_across_owners");
+        // (Straight to node 2: the model's wire drops what a replaced owner
+        // sent, a real one may still bring it.)
+        let out = self.rstep(Event::Peer {
+            from: 1,
+            msg: push.msg,
+        });
+        self.take_r(out);
+        self.check_inflight();
     }
 
     fn late_grant_in_order(&mut self) {
@@ -3234,5 +3427,30 @@ fn lockspan_model_random_rotations_keep_the_invariants() {
     );
     for (k, v) in &first {
         eprintln!("LOCKSPAN-MODEL first {k}: {v}");
+    }
+}
+
+/// An answer to a live request is refused once another id of the record it was
+/// made from was released unheld (I8, I9), whichever guard does it: see the
+/// scenarios. (Reached in the random runs too; here in every one.)
+#[test]
+fn an_answer_in_flight_across_an_unheld_release_is_never_installed() {
+    let mut reached: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for seed in 0..8 {
+        for across in [false, true] {
+            let mut w = World::new(seed);
+            w.lossy = false;
+            if across {
+                w.late_grant_across_owners();
+            } else {
+                w.late_grant_older_id();
+            }
+            for (k, v) in &w.faults {
+                *reached.entry(k).or_insert(0) += v;
+            }
+        }
+    }
+    for scenario in ["late_grant_older_id", "late_grant_across_owners"] {
+        assert_eq!(reached.get(scenario), Some(&8), "{scenario}: {reached:?}");
     }
 }

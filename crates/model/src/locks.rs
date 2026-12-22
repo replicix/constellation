@@ -283,6 +283,53 @@
 //! liveness is the tables' atomic primitive (`LockTables::renew_own`).
 //! Witnesses: `lane_renewed_while_stalled`.
 //!
+//! # Plan 46 stage 3 (C4): the lock state in the log (`lock_state_in_log`)
+//!
+//! The owner's decisions are rows ([`Rec`]) of its journal: a grant, a
+//! release, a move. They commit in order, in a segment or on every listed
+//! member of the group ([`Member`]), and a successor's table is the fold of
+//! what committed. Two rules carry it:
+//!
+//! - *No id is named before its row commits* (O2, `no_uncommitted_id_named`):
+//!   the answer waits, and the node's older record lives until the new row
+//!   commits.
+//! - *The table and the fold never differ on an id*, but between a row and its
+//!   commit (O1, `table_matches_log`). So the step that refuses a waiting
+//!   answer, on any path, journals a release of the grant it names (r5).
+//!
+//! The log does not say that nothing else was answered: a renewal, or an
+//! answer the group alone committed, may have left no trace in it. A successor
+//! therefore installs its records unsettled, and admits a late renewal only
+//! for the ids in the old root's final word ([`LateProof::FinalWord`]): what
+//! that root can still vouch for, spoken once it answers no more under this
+//! lease body, and used only by the claim that replaced exactly that body.
+//! Around it, each with its naive variant:
+//!
+//! - The word closes every exit. A hold (a continuation epoch) does not open
+//!   them again; its owner names nothing under a body it did not write, and a
+//!   successor that accepted an epoch of the body ignores the word.
+//! - It leaves out what the log does not place at the root: moved, being
+//!   moved, and the root's own stream, which outlives it.
+//! - A delegation takes the root's memory of the subtree's lapsed grants; what
+//!   a generation's end, a stream's takeover or a re-sent note brings back is
+//!   unsettled.
+//! - A node never installs an id it has released.
+//!
+//! Taken as given: the grace after a hold, the lease's mark
+//! (`Reg::marked`), and that a hold's proposal reaches the members it names.
+//! Not modeled: positions, their barriers and floors; a fold per node (there
+//! is one log, and what each member has of its tail); more than one inode, so
+//! the growth of the table and the size of the word; `continues` (a rotated id
+//! is a new id); an unsettled record named by a word becoming a live one; a
+//! grant refused before it is minted while S3 is away; a renewal during a move
+//! up to the recorded end (`split_moves` freezes the grants instead); a
+//! successor serving between its takeover and a re-sent row; and r5's one
+//! exception, an answer that already left once with the id, whose record and
+//! row both stay.
+//!
+//! The searches in `tests/locks.rs` are exhaustive only within their scripts
+//! and bounds, and most start in the middle of a trace (`starts_from`).
+//!
 //! # The property
 //!
 //! `mutual_exclusion` (always): a node never performs I/O under a grant
@@ -374,6 +421,10 @@
 //! | `carry_of` (`carry` on `Handoff`/`DelegRecalled`) | `lock_take_handoff` and `lock_hand_back` measure what is left of every grant (`DelegRenewed::lock_carry`, `LockHandback::carry`): `MoveStamp::CarryAll`; `MoveStamp::Restamp` is the rule before |
 //! | `stamp_moved` | `lock_install_moved` (`carried_until`; `install_keeping_later` at the root); `restamp` for every other grant |
 //! | `Grant::proven` | not read by the code: it carries every grant (`CarryAll`; `CarryUnproven` is the narrower rule the sim measured, see PROGRESS) |
+//! | `Rec`, `Commit`, `Append` (`lock_state_in_log`) | not built yet (plan 46 stage 3): the lock rows of the segment, the group's appends |
+//! | `State::speak`, `LateProof::FinalWord` | not built yet: the final word that replaces `PeerMsg::LockMirror { final_for }`, spoken by `Core::lock_final_step` |
+//! | `Node::released` | `Inner::released` (`LockTables::tombstone`), looked up first in `install_held_inner` (crates/meta/src/locks.rs); the last 512 ids, where the model keeps all |
+//! | `Node::away` | `lock_route_for`: by the node's own delegation table |
 
 use stateright::{Model, Property};
 
@@ -646,6 +697,179 @@ pub struct LockModel {
     /// never granted is fenced by its first mark CAS, so a counterexample
     /// that rests on a deposed root's late grant needs this.)
     pub marked_start: bool,
+    // ---- plan 46 stage 3 (C4): the lock state in the log ----
+    /// The owner's decisions are rows of its journal, committed in order into
+    /// a log every successor folds ([`LockLog`]); see "Plan 46 stage 3" above.
+    /// The message machinery (`replicate`, `handoff_in_flight`,
+    /// `reinstate_handed`, `resend_handoff`) is off under it: use
+    /// [`LockModel::in_log`].
+    pub lock_state_in_log: bool,
+    /// Naive (r4): the grant row of an answer that is refused stands in the
+    /// journal, and a root that gets another body (a hold's close) serves from
+    /// a table its log contradicts. Else the step that refuses an answer, on
+    /// any path, journals a release of the grant it names (r5).
+    pub refused_rows_stand: bool,
+    /// Naive: a drain (a drained release, a move) ships the rows it finds and
+    /// not the release a grant writes for its predecessor as it commits.
+    pub drain_in_one_pass: bool,
+    /// Naive: a root deposed while the stream was out serves it from its own
+    /// table once the stream has come back to its successor. The code routes by
+    /// the node's own delegation table (`Core::lock_route_for`), and the
+    /// segment that would end the delegation there is of the successor's epoch,
+    /// which deposes a holder that applies it (`Core::apply_incoming`).
+    pub deposed_root_serves_returned: bool,
+    /// Naive: a node installs a grant it has released, from an answer that was
+    /// on its way (it learned the id sooner, by a renewal's answer). The code's
+    /// check is the first of `LockTables::install_held_inner`
+    /// (`g.released.contains(&held.id)`). The model never forgets such an id
+    /// while the process lives; the code keeps the last `RELEASED_KEPT` (512).
+    pub installs_released_ids: bool,
+    /// The search starts here, a state a few steps of this same configuration
+    /// lead to: a deeper search within the same budget, blind to what else
+    /// those steps could have been.
+    pub starts_from: Option<Box<State>>,
+    /// A ship is a step of its own (`Action::Commit`), which may come late or
+    /// never (a stalled commit). `false`: a row ships in the step that writes
+    /// it, if its owner still can.
+    pub commit_lag: bool,
+    /// S3 takes nothing: rows commit on the group alone, or not at all.
+    pub s3_away: bool,
+    /// Nodes the root may list as its backups (`Action::List`): the lease
+    /// names them from then on, and each may seal and take over. A row then
+    /// commits in a segment or on every listed member; while none is listed,
+    /// in a segment only. (`backup` without `backups`: one node may claim fast
+    /// and nobody is ever listed: `ack=s3`.)
+    pub backups: Vec<u8>,
+    /// All of them listed from the start.
+    pub listed_start: bool,
+    pub max_lists: u8,
+    pub max_unlists: u8,
+    /// A row commits on one listed member, whichever: a later version of the
+    /// group may leave out a backup the lease still lists.
+    pub one_ack_commit: bool,
+    /// While nobody is listed the owner answers its own node at once
+    /// (`Final`). `ack=s3` waits for these too.
+    pub own_final: bool,
+    /// Naive: it does so under a group as well.
+    pub own_exempt_under_group: bool,
+    /// Option B of the user decision U1, withdrawn: another node is answered
+    /// from the owner's journal where only S3 commits it. A control.
+    pub journal_answers: bool,
+    /// Epochs in a run (`Action::EpochPropose`, `Action::EpochOpen`): the
+    /// listed members and the root; no segment ships, no lease caps, and a row commits on one member.
+    pub max_holds: u8,
+    /// A listed member may own the hold instead of the lease's holder, which
+    /// has yielded it the lease's body.
+    pub hold_by_another: bool,
+    /// Naive: the member that owns such a hold names grants under the body,
+    /// which it did not write.
+    pub transferee_names: bool,
+    /// Naive: a hold lifts the block its owner's final word put on the body.
+    pub hold_lifts_block: bool,
+    /// Naive: a successor uses the word for a body of an epoch it accepted a
+    /// proposal of.
+    pub accepted_epoch_ignored: bool,
+    /// Naive: the word lists grants whose move to a delegate is journaled.
+    pub word_lists_moving: bool,
+    /// Naive: a successor takes an entry of the word that its log does not
+    /// place at the root (moved, delegated, unknown) for a lapsed grant.
+    pub word_unplaced_is_memory: bool,
+    /// The root may hold a stream of its own (ADR-55), which lives on when the
+    /// root is replaced.
+    pub own_stream: bool,
+    /// Naive (the code at plan 46 stage 3's start): the final word lists that
+    /// stream's grants too, and the successor keeps what it says of them.
+    pub word_lists_own_stream: bool,
+    /// Naive: a delegation leaves the root's lapsed memory of its subtree.
+    pub delegation_keeps_lapsed: bool,
+    /// A crashed holder is back inside its body: it resumes as the owner of an
+    /// epoch's hold that carries it, without a CAS.
+    pub resume_in_hold: bool,
+    /// Naive: it names grants under that body, which an earlier process wrote
+    /// (and may have spoken for).
+    pub resumed_names: bool,
+    /// What lets a successor admit a late renewal.
+    pub late_proof: LateProof,
+    /// Naive: an answer leaves before the row of the id it names commits.
+    pub answer_before_commit: bool,
+    /// Naive (N1): only a fresh grant waits for its commit; a renewal that
+    /// names the id it rotated to leaves at once.
+    pub renewal_names_uncommitted: bool,
+    /// A renewal of a live grant mints a new id over it (ADR-86).
+    pub rotate: bool,
+    /// Naive (N2): the mint of a new id drops the node's old record at once,
+    /// not at the new row's commit.
+    pub swap_at_mint: bool,
+    /// Naive: a rotation holds the whole renewal back, the plain part too.
+    pub hold_whole_renewal: bool,
+    /// A claimant's fold misses what its log had (guard 4: rows it had applied
+    /// were dropped): it installs no record.
+    pub fold_reset: bool,
+    /// Naive: a successor without a proof refuses the late renewals of
+    /// lapsed grants only, not those its fold has live.
+    pub unproven_refuses_memory_only: bool,
+    /// Naive: grants returned by a generation's end keep their continuity,
+    /// though the stream may hold rows the log never got.
+    pub end_trusts_undrained: bool,
+    /// A delegate's silent stream may be taken over by a backup of its own
+    /// (`Action::StreamTakeover`).
+    pub stream_backup: Option<u8>,
+    /// Naive: that backup keeps the continuity its fold claims.
+    pub stream_takeover_settles: bool,
+    /// An outwaited generation is abandoned (ADR-87): the log drops its
+    /// grants, nothing returns to the root.
+    pub abandon: bool,
+    /// Naive: an abandon returns what the log still holds, continuity and
+    /// all.
+    pub abandon_returns_grants: bool,
+    /// Naive: a move row of a generation the log has ended lands and installs
+    /// its grants (`Action::LandStale`).
+    pub late_generation_rows: bool,
+    /// A delegation measures its grants (`Action::Measure`) a while before it
+    /// takes them; they are frozen in between.
+    pub split_moves: bool,
+    /// Naive: they are renewed in between.
+    pub renew_while_moving: bool,
+    /// A requester asks again while its answer waits for the commit; the
+    /// owner binds the waiting answer to the later request.
+    pub resend_waiting: bool,
+    /// Naive: without covering that request in its record.
+    pub rebind_without_until: bool,
+    /// A wait for a commit is bounded: past it the answer is refused and the
+    /// new grant released (`Action::RefuseWait`).
+    pub wait_bound: bool,
+    /// Naive (r3's fold): a grant's row ends the node's older record, though
+    /// its owner keeps that one until the new one commits.
+    pub grant_row_ends_old: bool,
+    /// A drained release names no grants: the root returns what the fold has
+    /// under the generation, unsettled, with no grace.
+    pub rowless_release: bool,
+    /// Naive (r3): settled, since the stream was drained.
+    pub drained_end_settles: bool,
+    /// Naive: a waiting answer leaves though its grant has ended.
+    pub leave_after_end: bool,
+    /// A delegate whose release note was not acknowledged sends it again to
+    /// the root's successor (`Action::ResendNote`). Without the log the note
+    /// carries the grants; with it, the release's move row does, which is new
+    /// to a successor whose predecessor never shipped it.
+    pub resend_note_to_successor: bool,
+    /// The successor installs them with the continuity they claim (the note:
+    /// the code at plan 46 stage 3's start), though its tenure did not grant
+    /// the generation. `false`: unsettled.
+    pub resent_note_settled: bool,
+    /// Crashes in a run (`Crash`), of `crash_node` only when it is set.
+    pub max_crashes: u8,
+    pub crash_node: Option<u8>,
+    /// Naive: a restarted owner grants inside the windows its earlier process
+    /// gave (no durable restart horizon).
+    pub restart_ignores_horizon: bool,
+    /// The initial root starts as the owner of a one-member continuation
+    /// epoch: its authority has no end while it is up, nothing ships, and it
+    /// is replaced only after its crash and retirement, a lease TTL after the claimant saw
+    /// the fence (`ClaimRule::Observed`), or after the epoch's close.
+    pub epoch_of_one: bool,
+    /// Naive: the retired hold's lease is claimed at once.
+    pub retire_without_wait: bool,
 }
 
 impl LockModel {
@@ -722,6 +946,78 @@ impl LockModel {
             lane_ignores_cap: false,
             lane_keeps_cert_after_release: false,
             lane_extends_expired_records: false,
+            lock_state_in_log: false,
+            refused_rows_stand: false,
+            drain_in_one_pass: false,
+            deposed_root_serves_returned: false,
+            installs_released_ids: false,
+            starts_from: None,
+            commit_lag: false,
+            s3_away: false,
+            backups: Vec::new(),
+            listed_start: false,
+            max_lists: 0,
+            max_unlists: 0,
+            one_ack_commit: false,
+            own_final: true,
+            own_exempt_under_group: false,
+            journal_answers: false,
+            max_holds: 0,
+            hold_by_another: false,
+            transferee_names: false,
+            hold_lifts_block: false,
+            accepted_epoch_ignored: false,
+            word_lists_moving: false,
+            word_unplaced_is_memory: false,
+            own_stream: false,
+            word_lists_own_stream: false,
+            delegation_keeps_lapsed: false,
+            resume_in_hold: false,
+            resumed_names: false,
+            late_proof: LateProof::None,
+            answer_before_commit: false,
+            renewal_names_uncommitted: false,
+            rotate: false,
+            swap_at_mint: false,
+            hold_whole_renewal: false,
+            fold_reset: false,
+            unproven_refuses_memory_only: false,
+            end_trusts_undrained: false,
+            stream_backup: None,
+            stream_takeover_settles: false,
+            abandon: false,
+            abandon_returns_grants: false,
+            late_generation_rows: false,
+            split_moves: false,
+            renew_while_moving: false,
+            resend_waiting: false,
+            rebind_without_until: false,
+            wait_bound: false,
+            grant_row_ends_old: false,
+            rowless_release: false,
+            drained_end_settles: false,
+            leave_after_end: false,
+            resend_note_to_successor: false,
+            resent_note_settled: false,
+            max_crashes: 0,
+            crash_node: None,
+            restart_ignores_horizon: false,
+            epoch_of_one: false,
+            retire_without_wait: false,
+        }
+    }
+
+    /// The design with the lock state in the log (plan 46 stage 3): no mirror,
+    /// no handoff message, no copies; a ship is a step of its own.
+    pub fn in_log(scripts: Vec<Vec<Op>>) -> Self {
+        LockModel {
+            lock_state_in_log: true,
+            commit_lag: true,
+            replicate: false,
+            handoff_in_flight: false,
+            reinstate_handed: false,
+            resend_handoff: false,
+            ..LockModel::design(scripts)
         }
     }
 
@@ -886,6 +1182,9 @@ pub struct Node {
     /// re-sent request would recall before *its* reply lands: a livelock
     /// the checker found (see `tests/locks.rs`).
     pub pending_recalls: Vec<u8>,
+    /// `lock_state_in_log`: the ids it released, never installed again. (Only a
+    /// renewal that rotates names an id before the answer that carries it.)
+    pub released: Vec<u8>,
     // ---- owner side (root or delegate) ----
     pub table: Vec<Grant>,
     pub parks: Vec<Park>,
@@ -896,6 +1195,9 @@ pub struct Node {
     pub dtenure: Option<i16>,
     /// Root side: the delegation it granted is live below this.
     pub dgen: Option<i16>,
+    /// Its root tenure ended with the stream out: by its own table the stream
+    /// is out still.
+    pub away: bool,
     /// Delegate side: the generation it serves (from the delegation
     /// record; `None` once it answered a recall or was outwaited).
     pub dmine: Option<u8>,
@@ -969,6 +1271,196 @@ pub struct Mirrored {
     pub final_for: Option<Key>,
 }
 
+/// What proves at a successor that nothing conflicting was granted since a
+/// grant, so that its late renewal is admitted (plan 46 stage 3 §3.6). A
+/// takeover installs its records unsettled; only the replaced root itself can
+/// vouch for them, once it answers no more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LateProof {
+    /// Nothing: no late renewal is admitted after a takeover.
+    #[default]
+    None,
+    /// The old root's final word (`LockFinal`): the ids it can still prove,
+    /// for exactly the lease body the claim replaced.
+    FinalWord,
+    /// Naive (r2): the sealed tail, when it reaches the journal's tip as of
+    /// the first append that named the member (`Member::tip`) and the member
+    /// accepted no epoch (`Member::epoch_seen`).
+    Tail,
+    /// Naive: a word for any body.
+    AnyBody,
+    /// Naive: the word may leave while some exit still answers, and closes
+    /// none.
+    WordThenAnswer,
+    /// Naive: a root speaks for a body that a hold has carried, from records
+    /// it kept through another node's hold.
+    SpeakAfterHold,
+}
+
+impl LateProof {
+    fn speaks(self) -> bool {
+        match self {
+            LateProof::None | LateProof::Tail => false,
+            LateProof::FinalWord
+            | LateProof::AnyBody
+            | LateProof::WordThenAnswer
+            | LateProof::SpeakAfterHold => true,
+        }
+    }
+}
+
+/// What a claimant read (`State::claim_log`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Claim {
+    Unproven,
+    Tail,
+    Word(Vec<Grant>),
+}
+
+/// A row of an owner's journal, and of the log once shipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rec {
+    /// `LockGrant`: a mint, a reclaim in a grace (not settled), or a late
+    /// admission from the lapsed memory (the same id again).
+    Grant(Logged),
+    /// `LockRelease`.
+    Release(u8),
+    /// `LockExpire`.
+    Expire(u8),
+    /// `resend_note_to_successor`: the root applied the row that returned the
+    /// delegate's grants (they are in the fold already).
+    Returned,
+}
+
+/// A grant's identity as the log has it: no window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Logged {
+    pub id: u8,
+    pub node: u8,
+    pub mode: Mode,
+    pub settled: bool,
+}
+
+/// What a fold of the log's rows holds (`LoggedLocks`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Fold {
+    pub live: Vec<Logged>,
+    /// Settled grants that expired, not superseded since.
+    pub lapsed: Vec<Logged>,
+    /// Ids whose last fact is an expiry at the root.
+    pub expired: Vec<u8>,
+    pub returned: bool,
+}
+
+/// A node's own side of the log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OwnLog {
+    /// Its rows not in the log (on its disk: a crash keeps them).
+    pub journal: Vec<Rec>,
+    /// Answers that wait for the commit of the id they name.
+    pub waits: Vec<(u8, Msg)>,
+    /// Crashed and not restarted.
+    pub down: bool,
+    /// Ghost: the last renewal of its live grant was given nothing, because
+    /// the owner waited for a commit.
+    pub starved: bool,
+    /// A root's own view of its lease: it lists a backup.
+    pub lists: bool,
+    /// A lease's holder: an epoch in which another node owns the hold
+    /// carries its body. It answers nothing under that body again.
+    pub yielded: bool,
+    /// `word_lists_moving`: what this root moved to the present generation.
+    pub moved: Vec<Grant>,
+}
+
+/// A backup the lease lists. Rows are counted from the first the log lacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Member {
+    pub node: u8,
+    /// Rows of the root's journal it holds.
+    pub have: u8,
+    /// `LateProof::Tail`: the journal's length when the first append that
+    /// names it a member was built. `None`: no such append yet.
+    pub tip: Option<u8>,
+    /// `LateProof::Tail`: it accepted an epoch in this tenure.
+    pub epoch_seen: bool,
+}
+
+/// Plan 46 stage 3: the log of `X`'s lock rows (`lock_state_in_log`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LockLog {
+    /// The segments, folded.
+    pub fold: Fold,
+    pub nodes: Vec<OwnLog>,
+    /// The backups the lease lists.
+    pub listed: Vec<Member>,
+    /// `LateProof::Tail`: backups the lease does not list (yet, or any more),
+    /// whose candidacy stands with its tip and its tail.
+    pub candidates: Vec<Member>,
+    pub lists: u8,
+    pub unlists: u8,
+    pub holds: u8,
+    /// `wait_bound`: answers refused so far, `MAX_REFUSALS` at most (a refused
+    /// request may be sent again, for a new id each time).
+    pub refusals: u8,
+    /// `split_moves`: what was left of each grant when it was measured.
+    pub measured: Option<Vec<(u8, i16)>>,
+    /// `late_generation_rows`: the move row of an ended generation.
+    pub stale: Vec<Logged>,
+    /// An epoch's hold is open, its owner this node (alive or not).
+    pub hold: Option<u8>,
+    /// The listed members accepted a proposal that carries the register's
+    /// present body; it is not activated yet.
+    pub accepted: bool,
+    pub proposed: bool,
+    /// A hold carried the register's present body.
+    pub body_held: bool,
+    pub crashes: u8,
+    /// Ghost: an answer named an id with no committed row (its commit rule's
+    /// own exceptions apart), or one that has ended.
+    pub leaked: bool,
+    pub saw: u32,
+}
+
+/// Another node was answered from the journal (the withdrawn option B).
+pub const LOG_JOURNAL_ANSWER: u32 = 1;
+/// A takeover or an end lost the row of a grant that had been answered.
+pub const LOG_ANSWERED_ROW_LOST: u32 = 2;
+/// A deposed owner that did not know it answered from its journal.
+pub const LOG_DEPOSED_ANSWER: u32 = 4;
+/// An owner restarted and claimed its lease again.
+pub const LOG_RESTARTED: u32 = 8;
+/// A successor's log had a row whose ship its owner never learned of.
+pub const LOG_TAIL_LANDED: u32 = 16;
+/// A rotation was installed at its holder.
+pub const LOG_ROTATED: u32 = 32;
+/// An answer waited for its commit and then left.
+pub const LOG_WAITED: u32 = 64;
+/// A generation was abandoned while a grant was honoured.
+pub const LOG_ABANDONED_HONOURED: u32 = 128;
+/// The hold's lease was claimed after its owner's retirement.
+pub const LOG_HOLD_CLAIMED: u32 = 256;
+/// A successor used the old root's final word.
+pub const LOG_WORD_USED: u32 = 512;
+/// A word named a grant that conflicts with an installed record.
+pub const LOG_WORD_CONFLICT: u32 = 1024;
+/// An answer left on one member's word, under a hold.
+pub const LOG_HOLD_ANSWER: u32 = 2048;
+/// A waiting answer was bound to a later request.
+pub const LOG_REBOUND: u32 = 4096;
+/// The commit rule changed (a listing, a hold) while an answer waited.
+pub const LOG_RULE_CHANGED_WAITING: u32 = 8192;
+/// See [`LockLog::refusals`].
+const MAX_REFUSALS: u8 = 2;
+/// A word named a grant that the log does not place at the root.
+pub const LOG_WORD_UNPLACED: u32 = 131072;
+/// A wait for a commit passed its bound.
+pub const LOG_REFUSED: u32 = 65536;
+/// A stream was taken over by its backup.
+pub const LOG_STREAM_TAKEN: u32 = 16384;
+/// A hold was open under a node other than the lease's holder.
+pub const LOG_HELD_BY_ANOTHER: u32 = 32768;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Msg {
     LockReq {
@@ -1011,6 +1503,15 @@ pub enum Msg {
         id: u8,
         sent: i16,
         outcome: RenewOutcome,
+    },
+    /// A renewal of `old` answered with the id the owner's record has now
+    /// (ADR-86, ADR-89).
+    Rotated {
+        to: u8,
+        old: u8,
+        id: u8,
+        sent: i16,
+        ttl: i16,
     },
     /// Root → backup: the table as of version `ver`, of the tenure at
     /// `epoch` (the code keys a mirror by the epoch it backs).
@@ -1139,6 +1640,14 @@ pub struct State {
     /// Plan 43 C7b (`ClaimRule::Observed`): each node's first read of the
     /// register's current renewal key (all `None` under `Wall`).
     pub seen: Vec<crate::clk::Seen>,
+    /// Plan 46 stage 3 (`None` without `lock_state_in_log`; boxed so that the
+    /// other configurations' states do not grow).
+    pub log: Option<Box<LockLog>>,
+    /// `resend_note_to_successor`: the note the delegate keeps, and the root
+    /// it sent it to.
+    pub note: Option<Box<(u8, Vec<Grant>)>>,
+    /// Ghost: a re-sent note installed a grant at a successor.
+    pub note_installed: bool,
 }
 
 impl Reg {
@@ -1166,10 +1675,14 @@ impl State {
     }
 
     fn usable_root(&self, cfg: &LockModel, i: usize) -> bool {
+        if self.holds_epoch(i) {
+            return !self.yielded(i);
+        }
         let Some((epoch, expires_h, _)) = self.nodes[i].lease else {
             return false;
         };
         self.honour(cfg, i) < expires_h - cfg.lease_margin
+            && !self.yielded(i)
             && self.reg.holder == i as u8
             && self.reg.epoch == epoch
     }
@@ -1179,10 +1692,18 @@ impl State {
     /// nothing but the lease discipline and the probe fences a deposed
     /// root).
     fn believes_root(&self, cfg: &LockModel, i: usize) -> bool {
+        if self.holds_epoch(i) {
+            return !self.yielded(i);
+        }
         let Some((_, expires_h, _)) = self.nodes[i].lease else {
             return false;
         };
-        self.honour(cfg, i) < expires_h - cfg.lease_margin
+        self.honour(cfg, i) < expires_h - cfg.lease_margin && !self.yielded(i)
+    }
+
+    /// `believes_root`, and by its own table the stream is not out.
+    fn serves_as_root(&self, cfg: &LockModel, i: usize) -> bool {
+        self.believes_root(cfg, i) && !self.nodes[i].away
     }
 
     /// The usable end of node `i`'s authority over `X`'s table, in its
@@ -1197,10 +1718,18 @@ impl State {
     fn owner_until_for(&self, cfg: &LockModel, i: usize, renewal: bool) -> Option<i16> {
         match self.owner {
             Owner::Root => {
-                if !self.believes_root(cfg, i) || self.final_sent(cfg, i) {
+                if !self.serves_as_root(cfg, i) || self.final_blocks(cfg, i) {
                     return None;
                 }
-                if cfg.fast_root(i)
+                // Measured for a move: frozen until it is taken.
+                if self.moving() && !(renewal && cfg.renew_while_moving) {
+                    return None;
+                }
+                if self.holds_epoch(i) {
+                    // No lease caps it (`lock_cap_ms` under `epoch_held`).
+                    return Some(self.honour(cfg, i) + cfg.lock_ttl);
+                }
+                if self.fast_root(cfg, i)
                     && cfg.probe_freshness
                     && (!renewal || cfg.renew_probe_freshness)
                     && self.honour(cfg, i) - self.nodes[i].last_probe >= cfg.takeover_window
@@ -1220,7 +1749,7 @@ impl State {
 
     fn current_owner(&self) -> u8 {
         match self.owner {
-            Owner::Root => self.reg.holder,
+            Owner::Root => self.serving_root(),
             Owner::Delegate(d) => d,
             Owner::Recalling(_) => NONE,
         }
@@ -1231,7 +1760,7 @@ impl State {
     /// any other node reads the register (an S3 GET) and the delegation
     /// table.
     fn owner_for(&self, cfg: &LockModel, i: usize) -> u8 {
-        if self.owner == Owner::Root && self.believes_root(cfg, i) {
+        if self.owner == Owner::Root && self.serves_as_root(cfg, i) {
             return i as u8;
         }
         self.current_owner()
@@ -1241,13 +1770,35 @@ impl State {
     /// `cached_owner` a node that is not the root renews at the owner
     /// that last answered it, while it has one.
     fn renew_target(&self, cfg: &LockModel, i: usize) -> u8 {
-        if self.owner == Owner::Root && self.believes_root(cfg, i) {
+        if self.owner == Owner::Root && self.serves_as_root(cfg, i) {
             return i as u8;
         }
         if cfg.cached_owner && self.nodes[i].cached != NONE {
             return self.nodes[i].cached;
         }
         self.current_owner()
+    }
+
+    /// Node `i`, the register's holder, renews its lease.
+    fn renew_lease(&mut self, cfg: &LockModel, i: usize) {
+        // Three stamps of one instant: the register's (wall), the holder's
+        // own (honour: what it honours the lease until; wait: what its beats
+        // name).
+        self.reg.expires = self.wall(cfg, i) + cfg.lease_ttl;
+        self.reg.expires_w = self.wait(cfg, i) + cfg.lease_ttl;
+        self.nodes[i].lease = Some((
+            self.reg.epoch,
+            self.honour(cfg, i) + cfg.lease_ttl,
+            self.wait(cfg, i) + cfg.lease_ttl,
+        ));
+        self.nodes[i].last_probe = self.honour(cfg, i);
+        // Another body, which no hold has carried.
+        if let Some(l) = self.log.as_mut() {
+            l.body_held = false;
+            l.accepted = false;
+            l.proposed = false;
+            l.nodes[i].yielded = false;
+        }
     }
 
     fn send(&mut self, m: Msg) {
@@ -1281,6 +1832,13 @@ impl State {
         cfg.late_reclaim
             && self.nodes[i].final_for.is_some()
             && self.nodes[i].final_for == self.lease_key(i)
+    }
+
+    /// ... and every exit of it refuses (`lock_final_blocks`).
+    fn final_blocks(&self, cfg: &LockModel, i: usize) -> bool {
+        cfg.late_proof != LateProof::WordThenAnswer
+            && self.final_sent(cfg, i)
+            && !(cfg.hold_lifts_block && self.holds_epoch(i))
     }
 
     fn mirror_push(&mut self, cfg: &LockModel, h: usize) {
@@ -1318,11 +1876,16 @@ impl State {
         let table = std::mem::take(&mut self.nodes[h].table);
         let (live, dead): (Vec<Grant>, Vec<Grant>) = table.into_iter().partition(|g| g.until > now);
         self.nodes[h].table = live;
-        if cfg.late_reclaim {
-            for g in dead {
-                if g.settled {
-                    self.remember(h, g);
-                }
+        for g in dead {
+            self.journal(h, Rec::Expire(g.id));
+            // (Under a newer id of its node the old one is dead, not lapsed.)
+            let replaced = cfg.lock_state_in_log
+                && self.nodes[h]
+                    .table
+                    .iter()
+                    .any(|e| e.node == g.node && e.id > g.id);
+            if cfg.late_reclaim && g.settled && !replaced {
+                self.remember(h, g);
             }
         }
     }
@@ -1354,7 +1917,7 @@ impl State {
     /// view of its lease is already marked answers without a CAS, within
     /// the probe window: the successor's grace covers it.)
     fn root_may_answer(&mut self, cfg: &LockModel, h: usize) -> bool {
-        if self.owner != Owner::Root || !cfg.fast_root(h) || self.nodes[h].marked {
+        if self.owner != Owner::Root || !self.fast_root(cfg, h) || self.nodes[h].marked {
             return true;
         }
         let Some((mine, _, _)) = self.nodes[h].lease else {
@@ -1387,7 +1950,13 @@ impl State {
         // the request's arrival).
         let now = self.wait(cfg, h);
         let id = self.fresh_id();
-        self.nodes[h].table.retain(|g| g.node != node);
+        // Plan 46 stage 3 §3.3: the old record goes when the new one's row
+        // commits (`State::commit`, `State::leave`).
+        if !cfg.lock_state_in_log {
+            self.nodes[h].table.retain(|g| g.node != node);
+        } else if cfg.swap_at_mint {
+            self.end_older(cfg, h, node, id);
+        }
         self.nodes[h].table.push(Grant {
             node,
             mode,
@@ -1402,7 +1971,22 @@ impl State {
         });
         self.nodes[h].table.sort();
         self.supersede(cfg, h, node, mode);
-        self.issued.push((id, node, mode));
+        if cfg.lock_state_in_log {
+            // Issued when its answer leaves (`State::leave`).
+            let settled = cfg.late_reclaim;
+            self.journal_grant(
+                cfg,
+                h,
+                Logged {
+                    id,
+                    node,
+                    mode,
+                    settled,
+                },
+            );
+        } else {
+            self.issued.push((id, node, mode));
+        }
         self.mirror_push(cfg, h);
         id
     }
@@ -1461,12 +2045,13 @@ impl State {
                 return false;
             }
             let id = self.grant(cfg, h, node, mode, ttl, base);
-            self.send(Msg::LockReply {
+            let reply = Msg::LockReply {
                 to: node,
                 from: if cfg.cached_owner { h as u8 } else { NONE },
                 sent,
                 ok: Some((id, mode, ttl)),
-            });
+            };
+            self.answer(cfg, h, id, reply);
             return true;
         }
         for g in conflicting {
@@ -1518,6 +2103,7 @@ impl State {
         let Some(c) = self.nodes[i].cache.take() else {
             return;
         };
+        self.forget_released(cfg, i, c.id);
         let to = self.owner_for(cfg, i);
         if to != NONE {
             self.send(Msg::Released {
@@ -1528,12 +2114,31 @@ impl State {
         }
     }
 
+    /// Node `i` released `id`: no answer still on its way installs it.
+    fn forget_released(&mut self, cfg: &LockModel, i: usize, id: u8) {
+        let ids = &mut self.nodes[i].released;
+        if cfg.lock_state_in_log && !cfg.installs_released_ids && !ids.contains(&id) {
+            ids.push(id);
+            ids.sort_unstable();
+        }
+    }
+
     /// The owner `h` stops being one: its table and parks are gone.
     fn depose_owner(&mut self, h: usize) {
+        if matches!(self.owner, Owner::Delegate(d) | Owner::Recalling(d) if d as usize == h) {
+            // Its table is its own stream's, which outlives its root tenure.
+            return;
+        }
         self.nodes[h].table.clear();
         self.nodes[h].lapsed.clear();
         self.nodes[h].parks.clear();
         self.nodes[h].floor = None;
+        if let Some(l) = self.log.as_mut() {
+            l.nodes[h] = OwnLog::default();
+            if self.reg.holder as usize == h {
+                l.measured = None;
+            }
+        }
     }
 
     /// Root `r`: what is left of its grace, carried to a delegate
@@ -1675,6 +2280,10 @@ impl State {
             self.saw |= saw;
             t.push(g);
         }
+        for g in &t {
+            // (Whatever enters a table supersedes, `LockTables::supersede`.)
+            self.supersede(cfg, h, g.node, g.mode);
+        }
         self.nodes[h].table = t;
     }
 }
@@ -1728,6 +2337,49 @@ pub enum Action {
     /// Plan 41 L2: the renewal lane extends node `i`'s own grant at its own
     /// table, from the certificate its core published.
     LaneRenewOwn(u8),
+    // ---- plan 46 stage 3 ----
+    /// Owner `h` ships its journal, up to and with its first grant row.
+    Commit(u8),
+    /// The lease lists node `k` as a backup.
+    List(u8),
+    /// The lease drops it.
+    Unlist(u8),
+    /// Member `k` takes the next rows of the root's journal, up to and with a
+    /// grant row, and says so. The first after its listing names the journal's
+    /// tip, whether or not all of it comes.
+    Append(u8),
+    /// `LateProof::Tail`: node `k` becomes a candidate, by an append that
+    /// names it a member, before the lease lists it.
+    Candidate(u8),
+    /// The root and its listed members accept an epoch's proposal, which the
+    /// root's claim lets carry its lease's body.
+    EpochPropose,
+    /// It is activated, however late; node `o` owns the hold.
+    EpochOpen(u8),
+    /// The bound of a wait for a commit passes at owner `h`.
+    RefuseWait(u8),
+    /// The crashed holder is back as the owner of an open epoch's hold.
+    Resume(u8),
+    /// A silent delegate's stream is taken over by its backup.
+    StreamTakeover(u8),
+    /// A takeover by node `i` under `ack=s3`: the log has the first `k` rows
+    /// of the old root's journal, which that root never learned.
+    TakeoverTail(u8, u8),
+    /// `RecallByTtl`, with `k` rows of the delegate's journal in the log.
+    RecallByTtlTail(u8),
+    /// `split_moves`: the root measures the grants it is about to move.
+    Measure(u8),
+    /// `late_generation_rows`: the ended generation's move row lands.
+    LandStale,
+    /// Node `i` dies: its grants, its tables and its lease are gone, its
+    /// journal and its restart horizon are on its disk.
+    Crash(u8),
+    /// The crashed holder of the register is back and claims its lease again.
+    Restart(u8),
+    /// The epoch closes: S3 is back, its owner's register renewed.
+    EpochClose(u8),
+    /// The delegate sends its unacknowledged release note to the new root.
+    ResendNote,
 }
 
 impl Model for LockModel {
@@ -1735,6 +2387,9 @@ impl Model for LockModel {
     type Action = Action;
 
     fn init_states(&self) -> Vec<State> {
+        if let Some(s) = &self.starts_from {
+            return vec![State::clone(s)];
+        }
         let n = self.n();
         let off = self.init_offsets.clone().unwrap_or(vec![0; n]);
         crate::clk::initial_rates(n, self.max_rate, self.explore_rates, &self.init_rates)
@@ -1761,6 +2416,43 @@ impl Model for LockModel {
 }
 
 impl LockModel {
+    fn initial_log(&self, h: usize) -> LockLog {
+        let member = |&node: &u8| Member {
+            node,
+            have: 0,
+            tip: Some(0),
+            epoch_seen: false,
+        };
+        LockLog {
+            fold: Fold::default(),
+            nodes: (0..self.n())
+                .map(|i| OwnLog {
+                    lists: self.listed_start && i == h,
+                    ..OwnLog::default()
+                })
+                .collect(),
+            listed: if self.listed_start {
+                self.backups.iter().map(member).collect()
+            } else {
+                Vec::new()
+            },
+            candidates: Vec::new(),
+            lists: 0,
+            unlists: 0,
+            holds: 0,
+            refusals: 0,
+            measured: None,
+            stale: Vec::new(),
+            hold: self.epoch_of_one.then_some(h as u8),
+            accepted: false,
+            proposed: false,
+            body_held: self.epoch_of_one,
+            crashes: 0,
+            leaked: false,
+            saw: 0,
+        }
+    }
+
     fn init_state(&self, off: &[i16], rate: &[i16]) -> State {
         let n = self.n();
         let mut nodes: Vec<Node> = (0..n)
@@ -1773,12 +2465,14 @@ impl LockModel {
                 renews: 0,
                 cached: NONE,
                 pending_recalls: Vec::new(),
+                released: Vec::new(),
                 table: Vec::new(),
                 parks: Vec::new(),
                 floor: None,
                 last_probe: 0,
                 dtenure: None,
                 dgen: None,
+                away: false,
                 dmine: None,
                 handed: Vec::new(),
                 handoff_sent: false,
@@ -1827,6 +2521,11 @@ impl LockModel {
             saw: 0,
             beat_lags: Vec::new(),
             seen: vec![None; n],
+            log: self
+                .lock_state_in_log
+                .then(|| Box::new(self.initial_log(h))),
+            note: None,
+            note_installed: false,
         };
         state.refresh_certs(self, None);
         state
@@ -1834,6 +2533,14 @@ impl LockModel {
 
     fn actions_of(&self, s: &State, actions: &mut Vec<Action>) {
         self.actions_core(s, actions);
+        self.actions_log(s, actions);
+        if s.violation.is_none()
+            && s.note.as_ref().is_some_and(|n| n.0 != s.reg.holder)
+            && s.owner == Owner::Root
+            && s.usable_root(self, s.reg.holder as usize)
+        {
+            actions.push(Action::ResendNote);
+        }
         if s.violation.is_some() || (self.max_stalls == 0 && !self.lane) {
             return;
         }
@@ -1950,13 +2657,14 @@ impl LockModel {
                 if self.allow_renew {
                     actions.push(Action::RenewLease(iu));
                 }
-                if self.fast_root(i) && now_h - node.last_probe >= self.takeover_window {
+                if s.fast_root(self, i) && now_h - node.last_probe >= self.takeover_window {
                     actions.push(Action::Probe(iu));
                 }
                 if self.delegate != NONE
                     && s.owner == Owner::Root
                     && s.moves < self.max_moves
-                    && self.delegate != iu
+                    && (self.delegate != iu || self.own_stream)
+                    && !self.split_moves
                 {
                     actions.push(Action::Delegate(self.delegate));
                 }
@@ -1980,7 +2688,7 @@ impl LockModel {
                 {
                     actions.push(Action::RecallByTtl);
                 }
-            } else if node.lease.is_some() && self.fast_root(i) && s.reg.holder != iu {
+            } else if node.lease.is_some() && s.fast_root(self, i) && s.reg.holder != iu {
                 actions.push(Action::Probe(iu));
             }
             if self.beat_cap && self.backup_for(i) != NONE {
@@ -1991,10 +2699,12 @@ impl LockModel {
                 }
             }
             if self.late_reclaim
-                && self.replicate
-                && self.backup_for(i) != NONE
+                && if self.lock_state_in_log {
+                    s.may_speak(self, i)
+                } else {
+                    self.replicate && self.backup_for(i) != NONE && !s.believes_root(self, i)
+                }
                 && node.lease.is_some()
-                && !s.believes_root(self, i)
                 && !s.final_sent(self, i)
                 && s.reg.holder == iu
                 && s.lease_key(i) == Some((s.reg.holder, s.reg.epoch, s.reg.expires_w))
@@ -2007,10 +2717,14 @@ impl LockModel {
                     // One TTL of this node's own wait reading since its
                     // first read of the register's current key.
                     crate::clk::ClaimRule::Observed => {
-                        s.reg.holder != NONE
-                            && s.seen[i].is_some_and(|(key, since)| {
-                                key == s.reg.key() && now - since >= self.lease_ttl
-                            })
+                        if self.retire_without_wait && s.is_down(s.reg.holder as usize) {
+                            true
+                        } else {
+                            s.reg.holder != NONE
+                                && s.seen[i].is_some_and(|(key, since)| {
+                                    key == s.reg.key() && now - since >= self.lease_ttl
+                                })
+                        }
                     }
                 };
             // A read of the register that shows a key this node has not
@@ -2025,7 +2739,8 @@ impl LockModel {
             {
                 actions.push(Action::Observe(iu));
             }
-            let fast = s.reg.holder != iu && self.backup_for(s.reg.holder as usize) == iu;
+            let fast = s.reg.holder != iu
+                && (self.backup_for(s.reg.holder as usize) == iu || s.is_listed(iu));
             let released = self.released_takeover && s.reg.released;
             if (ttl_claimable || fast || released) && anyone_wants && s.reg.epoch <= self.max_epoch
             {
@@ -2069,7 +2784,8 @@ impl LockModel {
             {
                 let in_flight = s.net.iter().any(|m| {
                     matches!(m, Msg::Renew { from, .. } if *from == iu)
-                        || matches!(m, Msg::RenewAck { to, .. } if *to == iu)
+                        || matches!(m, Msg::RenewAck { to, .. } | Msg::Rotated { to, .. }
+                            if *to == iu)
                 });
                 if !in_flight && renew_ready {
                     actions.push(Action::Renew(iu));
@@ -2085,7 +2801,8 @@ impl LockModel {
             {
                 let in_flight = s.net.iter().any(|m| {
                     matches!(m, Msg::Renew { from, .. } if *from == iu)
-                        || matches!(m, Msg::RenewAck { to, .. } if *to == iu)
+                        || matches!(m, Msg::RenewAck { to, .. } | Msg::Rotated { to, .. }
+                            if *to == iu)
                 });
                 if !in_flight {
                     actions.push(Action::LateRenew(iu));
@@ -2115,7 +2832,10 @@ impl LockModel {
                             matches!(m, Msg::LockReq { from, .. } if *from == iu)
                                 || matches!(m, Msg::LockReply { to, .. } if *to == iu)
                         }) || s.nodes.iter().any(|x| x.parks.iter().any(|p| p.node == iu));
-                    if !in_flight && owner_ready {
+                    let waits = s.answer_waits(iu);
+                    let again = self.resend_waiting
+                        && matches!(node.op, NodeOp::Locking { sent, .. } if now_h > sent);
+                    if !in_flight && (!waits || again) && owner_ready {
                         actions.push(Action::SendLock(iu));
                     }
                 }
@@ -2157,7 +2877,59 @@ impl LockModel {
 
     fn next_state_core(&self, last: &State, action: Action) -> Option<State> {
         let mut s = last.clone();
+        // What the log has of the replaced owner's rows, and whether a
+        // claimant may take that for all of them.
+        let mut claim = Claim::Unproven;
+        let action = match action {
+            Action::Takeover(i) => {
+                claim = s.claim_log(self, i, 0);
+                action
+            }
+            Action::TakeoverTail(i, k) => {
+                claim = s.claim_log(self, i, k);
+                Action::Takeover(i)
+            }
+            Action::RecallByTtlTail(k) => {
+                if let Owner::Delegate(d) | Owner::Recalling(d) = s.owner {
+                    s.land(d as usize, k as usize);
+                    s.saw_log(LOG_TAIL_LANDED);
+                }
+                Action::RecallByTtl
+            }
+            a => a,
+        };
         match action {
+            // (Rewritten above.)
+            Action::TakeoverTail(..) | Action::RecallByTtlTail(_) => return None,
+            Action::Commit(h) => s.commit(self, h as usize, false),
+            Action::List(k) => s.list(self, k),
+            Action::Append(k) => s.append(self, k),
+            Action::Unlist(k) => s.unlist(self, k),
+            Action::Candidate(k) => s.candidate(self, k),
+            Action::EpochPropose => {
+                let l = s.log.as_mut()?;
+                l.proposed = true;
+                l.accepted = true;
+                l.holds += 1;
+            }
+            Action::EpochOpen(o) => s.epoch_open(self, o as usize),
+            Action::RefuseWait(h) => s.refuse_wait(h as usize),
+            Action::Resume(h) => s.resume(self, h as usize),
+            Action::StreamTakeover(k) => s.stream_takeover(self, k as usize),
+            Action::ResendNote => s.resend_note(self),
+            Action::Measure(_) => {
+                let r = s.reg.holder as usize;
+                let now = s.wait(self, r);
+                let left = s.nodes[r].table.iter().map(|g| (g.id, g.until - now));
+                let left = left.collect();
+                s.log.as_mut()?.measured = Some(left);
+            }
+            Action::LandStale => s.land_stale(self),
+            Action::Crash(i) => s.crash(self, i as usize),
+            Action::Restart(i) => s.restart(self, i as usize),
+            Action::EpochClose(h) => {
+                s.epoch_close(self, h as usize);
+            }
             // (Handled by `next_state_of`.)
             Action::Stall(_) | Action::Unstall(_) | Action::LaneRenewOwn(_) => return None,
             Action::Tick => {
@@ -2180,18 +2952,7 @@ impl LockModel {
                 deliver(self, &mut s, m);
             }
             Action::RenewLease(i) => {
-                let i = i as usize;
-                // Three stamps of one instant: the register's (wall), the
-                // holder's own (honour: what it honours the lease until;
-                // wait: what its beats name).
-                s.reg.expires = s.wall(self, i) + self.lease_ttl;
-                s.reg.expires_w = s.wait(self, i) + self.lease_ttl;
-                s.nodes[i].lease = Some((
-                    s.reg.epoch,
-                    s.honour(self, i) + self.lease_ttl,
-                    s.wait(self, i) + self.lease_ttl,
-                ));
-                s.nodes[i].last_probe = s.honour(self, i);
+                s.renew_lease(self, i as usize);
             }
             Action::Takeover(i) => {
                 let i = i as usize;
@@ -2208,8 +2969,8 @@ impl LockModel {
                 // here: a superset of the code's permit, so the backup's
                 // takeovers explore no path without the grace (the code's
                 // floor-less TTL path of a backup is the sim's).
-                let permitted =
-                    prev.holder != i as u8 && self.backup_for(prev.holder as usize) == i as u8;
+                let permitted = prev.holder != i as u8
+                    && (self.backup_for(prev.holder as usize) == i as u8 || s.is_listed(i as u8));
                 // Under `Observed` a claim that is not permitted was proved
                 // expired by the observation: not fast (no grace).
                 let fast = permitted
@@ -2238,6 +2999,20 @@ impl LockModel {
                 };
                 s.nodes[i].lease = Some((epoch, now_h + self.lease_ttl, now + self.lease_ttl));
                 s.nodes[i].last_probe = now_h;
+                // A claimant that is the stream's delegate serves on from its
+                // own records, beside what it installs
+                // (`Core::lock_install_mirror` adds to the table).
+                let own =
+                    matches!(s.owner, Owner::Delegate(d) | Owner::Recalling(d) if d as usize == i)
+                        .then(|| {
+                            let n = &mut s.nodes[i];
+                            (
+                                std::mem::take(&mut n.table),
+                                n.lapsed.clone(),
+                                n.parks.clone(),
+                                n.floor,
+                            )
+                        });
                 s.nodes[i].parks.clear();
                 s.nodes[i].lapsed.clear();
                 s.nodes[i].from_final = false;
@@ -2246,6 +3021,9 @@ impl LockModel {
                 // delegate keeps owning `X` under the new root.
                 s.nodes[i].dgen = s.nodes[prev.holder as usize].dgen;
                 s.nodes[prev.holder as usize].dgen = None;
+                s.nodes[prev.holder as usize].away =
+                    s.owner != Owner::Root && !self.deposed_root_serves_returned;
+                s.nodes[i].away = false;
                 // A root's copies of a handoff die with its tenure (the
                 // code clears them when the lease is gone).
                 s.nodes[i].handed.clear();
@@ -2363,6 +3141,19 @@ impl LockModel {
                 } else {
                     s.saw |= SAW_TTL_TAKEOVER;
                     s.nodes[i].table.clear();
+                }
+                s.log_takeover(self, i, prev, fast, claim);
+                if let Some((table, lapsed, parks, floor)) = own {
+                    let n = &mut s.nodes[i];
+                    let known = |g: &Grant| !table.iter().chain(&lapsed).any(|e| e.id == g.id);
+                    n.table.retain(known);
+                    n.lapsed.retain(known);
+                    n.table.extend(table);
+                    n.table.sort();
+                    n.lapsed.extend(lapsed);
+                    n.lapsed.sort();
+                    n.parks = parks;
+                    n.floor = n.floor.max(floor);
                 }
                 s.nodes[i].marked = s.reg.marked;
                 // The new tenure's backup starts with no mirror of it: what
@@ -2528,6 +3319,10 @@ impl LockModel {
             Action::FinalMirror(h) => {
                 let h = h as usize;
                 let key = s.lease_key(h)?;
+                if self.lock_state_in_log {
+                    s.speak(self, h, key);
+                    return Some(s);
+                }
                 let to = self.backup_for(h);
                 let now = s.wait(self, h);
                 s.nodes[h].final_for = Some(key);
@@ -2535,7 +3330,16 @@ impl LockModel {
                 let ver = s.nodes[h].mirror_ver;
                 let mut table = Vec::new();
                 let mut lapsed = s.nodes[h].lapsed.clone();
-                for g in s.nodes[h].table.iter() {
+                if s.unlisted_stream(self, h) {
+                    lapsed.clear();
+                    let live = s.nodes[h].table.iter().filter(|g| g.until > now);
+                    table.extend(live.map(|g| Grant {
+                        settled: false,
+                        ..*g
+                    }));
+                }
+                let listed = !s.unlisted_stream(self, h);
+                for g in s.nodes[h].table.iter().filter(|_| listed) {
                     if g.until > now {
                         table.push(*g);
                     } else {
@@ -2575,7 +3379,11 @@ impl LockModel {
                     if g.carried {
                         s.saw |= SAW_CARRIED_OUTWAITED;
                     }
-                    if self.late_reclaim && g.settled {
+                    if self.lock_state_in_log {
+                        // All of them at once, each a row: a park served after
+                        // the first may be granted over the others.
+                        s.drop_expired(self, h);
+                    } else if self.late_reclaim && g.settled {
                         s.remember(h, g);
                     }
                     s.grant_done(self, h, g.id);
@@ -2584,10 +3392,21 @@ impl LockModel {
             Action::Delegate(d) => {
                 let d = d as usize;
                 let r = s.reg.holder as usize;
+                // Plan 46 stage 3: the `LockMove` row in the root's
+                // `DelegateNode` transaction, behind every earlier row; the
+                // delegate serves from the applied row. One step here: nobody
+                // serves between the append and the apply.
+                s.commit(self, r, true);
+                s.fold_moved();
                 s.moves += 1;
                 s.saw |= SAW_MOVE;
                 let table = std::mem::take(&mut s.nodes[r].table);
-                s.nodes[r].lapsed.clear();
+                if self.word_lists_moving {
+                    s.log.as_mut()?.nodes[r].moved = table.clone();
+                }
+                if !self.delegation_keeps_lapsed {
+                    s.nodes[r].lapsed.clear();
+                }
                 s.nodes[r].parks.clear();
                 s.nodes[r].dgen = Some(s.wait(self, r) + self.deleg_ttl + self.seq_margin);
                 s.owner = Owner::Delegate(d as u8);
@@ -2628,7 +3447,11 @@ impl LockModel {
                     s.nodes[d].dtenure =
                         Some(s.honour(self, d) + self.deleg_ttl - self.node_margin);
                     if self.move_state {
-                        let carry = s.carry_of(self, r, &table);
+                        let measured = s.log.as_mut().and_then(|l| l.measured.take());
+                        let carry = match measured {
+                            Some(left) => left,
+                            None => s.carry_of(self, r, &table),
+                        };
                         s.install_moved(self, d, table, &carry);
                     } else {
                         s.nodes[d].table = Vec::new();
@@ -2650,6 +3473,7 @@ impl LockModel {
                 };
                 let r = s.reg.holder as usize;
                 s.saw |= SAW_RECALL_BY_TTL;
+                s.log_generation_end(self, d as usize);
                 s.nodes[r].dgen = None;
                 s.nodes[d as usize].dtenure = None;
                 s.nodes[d as usize].dmine = None;
@@ -2660,6 +3484,7 @@ impl LockModel {
                 s.nodes[r].table.clear();
                 s.nodes[r].lapsed.clear();
                 s.reinstate_handed(self, r, &[]);
+                s.install_from_fold(self, r);
                 // The delegate's own grants were capped by its tenure,
                 // but the grants *moved* to it at the delegation carry
                 // the windows this root gave them (up to `lock_ttl` from
@@ -2672,6 +3497,8 @@ impl LockModel {
             }
             Action::Release(i) => {
                 let i = i as usize;
+                // (A release drains the journal first.)
+                s.commit(self, i, true);
                 // Plan 43 C7-F F-a0 (`issue_release`): the release marks
                 // exactly what its tenure leaves behind — a record in the
                 // table (a lapsed one too: a renewal revives it), a grace,
@@ -2727,6 +3554,13 @@ impl LockModel {
                 });
             }
         }
+        if self.lock_state_in_log && !self.commit_lag {
+            for h in 0..s.nodes.len() {
+                if s.can_commit(h) {
+                    s.commit(self, h, true);
+                }
+            }
+        }
         Some(s)
     }
 
@@ -2746,6 +3580,61 @@ impl LockModel {
                             .all(|b| a.node == b.node || !a.mode.conflicts(b.mode))
                     })
                 })
+            }),
+            // Plan 46 stage 3 (O2): every id an answer names is committed and
+            // has not ended. What an owner without a group answers at once is
+            // excepted by class and witnessed below.
+            Property::always("no_uncommitted_id_named", |_, s: &State| {
+                s.log.as_ref().is_none_or(|l| !l.leaked)
+            }),
+            // Plan 46 stage 3 (O1): the owner's records are the fold of the
+            // log plus its journal.
+            Property::always("table_matches_log", |_, s: &State| s.table_matches_log()),
+            // N2: a healthy holder's window ended because its owner waited for
+            // a commit.
+            Property::sometimes("lapsed_by_a_stalled_commit", |m: &LockModel, s: &State| {
+                s.log.as_ref().is_some_and(|l| {
+                    (0..s.nodes.len()).any(|i| {
+                        l.nodes[i].starved
+                            && s.nodes[i].held.is_some()
+                            && s.nodes[i].cache.is_some_and(|c| !c.recalled)
+                            && s.honoured(m, i).is_none()
+                    })
+                })
+            }),
+            Property::sometimes("note_resent", |_, s: &State| s.note_installed),
+            Property::sometimes("crashed", |_, s: &State| {
+                s.log.as_ref().is_some_and(|l| l.crashes > 0)
+            }),
+            Property::sometimes("journal_answer", |_, s: &State| {
+                s.log_saw(LOG_JOURNAL_ANSWER)
+            }),
+            Property::sometimes("answered_row_lost", |_, s: &State| {
+                s.log_saw(LOG_ANSWERED_ROW_LOST)
+            }),
+            Property::sometimes("deposed_journal_answer", |_, s: &State| {
+                s.log_saw(LOG_DEPOSED_ANSWER)
+            }),
+            Property::sometimes("owner_restarted", |_, s: &State| s.log_saw(LOG_RESTARTED)),
+            Property::sometimes("tail_landed", |_, s: &State| s.log_saw(LOG_TAIL_LANDED)),
+            Property::sometimes("rotated", |_, s: &State| s.log_saw(LOG_ROTATED)),
+            Property::sometimes("waited_for_commit", |_, s: &State| s.log_saw(LOG_WAITED)),
+            Property::sometimes("abandoned_honoured", |_, s: &State| {
+                s.log_saw(LOG_ABANDONED_HONOURED)
+            }),
+            Property::sometimes("hold_claimed", |_, s: &State| s.log_saw(LOG_HOLD_CLAIMED)),
+            Property::sometimes("word_used", |_, s: &State| s.log_saw(LOG_WORD_USED)),
+            Property::sometimes("word_unplaced", |_, s: &State| s.log_saw(LOG_WORD_UNPLACED)),
+            Property::sometimes("word_conflict", |_, s: &State| s.log_saw(LOG_WORD_CONFLICT)),
+            Property::sometimes("wait_refused", |_, s: &State| s.log_saw(LOG_REFUSED)),
+            Property::sometimes("stream_taken", |_, s: &State| s.log_saw(LOG_STREAM_TAKEN)),
+            Property::sometimes("held_by_another", |_, s: &State| {
+                s.log_saw(LOG_HELD_BY_ANOTHER)
+            }),
+            Property::sometimes("hold_answer", |_, s: &State| s.log_saw(LOG_HOLD_ANSWER)),
+            Property::sometimes("rebound", |_, s: &State| s.log_saw(LOG_REBOUND)),
+            Property::sometimes("rule_changed_waiting", |_, s: &State| {
+                s.log_saw(LOG_RULE_CHANGED_WAITING)
             }),
             Property::sometimes("all_ops_done", |m: &LockModel, s: &State| {
                 s.nodes
@@ -2835,6 +3724,7 @@ fn msg_to(m: &Msg) -> u8 {
         | Msg::Released { to, .. }
         | Msg::Renew { to, .. }
         | Msg::RenewAck { to, .. }
+        | Msg::Rotated { to, .. }
         | Msg::Mirror { to, .. }
         | Msg::Handoff { to, .. }
         | Msg::DelegRecall { to }
@@ -2858,7 +3748,7 @@ impl State {
             return None;
         }
         let (epoch, expires_h, _) = self.nodes[i].lease?;
-        let fast = cfg.fast_root(i);
+        let fast = self.fast_root(cfg, i);
         if fast && !self.nodes[i].marked {
             return None;
         }
@@ -2986,6 +3876,9 @@ fn send_lock(cfg: &LockModel, s: &mut State, i: usize) {
 }
 
 fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
+    if s.is_down(msg_to(&m) as usize) {
+        return;
+    }
     match m {
         Msg::LockReq {
             from,
@@ -3001,6 +3894,9 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                     sent,
                     ok: None,
                 });
+                return;
+            }
+            if s.rebind(cfg, h, from, mode, sent) {
                 return;
             }
             // A re-sent request of a parked node refreshes its `sent`.
@@ -3033,6 +3929,10 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                 // Not the owner: `SendLock` retries.
                 return;
             };
+            if s.nodes[i].released.contains(&id) {
+                // `SendLock` asks again.
+                return;
+            }
             let recalled = s.nodes[i].pending_recalls.contains(&id);
             s.nodes[i].pending_recalls.clear();
             s.nodes[i].cache = Some(Cache {
@@ -3053,6 +3953,7 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                 Some(c) if c.id == id => {
                     if s.nodes[i].held.is_none() {
                         s.nodes[i].cache = None;
+                        s.forget_released(cfg, i, id);
                         s.send(Msg::Released {
                             to: from,
                             from: to,
@@ -3079,6 +3980,10 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
         Msg::Released { to, id, .. } => {
             let h = to as usize;
             // A release forgets the grant for good, its lapsed memory too.
+            let node = &s.nodes[h];
+            if node.table.iter().chain(&node.lapsed).any(|g| g.id == id) {
+                s.journal(h, Rec::Release(id));
+            }
             s.nodes[h].lapsed.retain(|g| g.id != id);
             if s.nodes[h].table.iter().any(|g| g.id == id) {
                 s.saw |= SAW_RECALL_RELEASED;
@@ -3142,6 +4047,7 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                     g.proven |= cfg.marks();
                     s.nodes[h].table.push(g);
                     s.nodes[h].table.sort();
+                    s.journal(h, Rec::Grant(logged(&g)));
                     s.mirror_push(cfg, h);
                     s.saw |= SAW_LATE_ADMITTED | SAW_LATE_FROM_LAPSED;
                     RenewOutcome::Ok(ttl, waiting)
@@ -3177,16 +4083,20 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                     s.saw |= SAW_LATE_AT_SUCCESSOR;
                 }
                 s.drop_expired(cfg, h);
-                s.send(Msg::RenewAck {
+                let ack = Msg::RenewAck {
                     to: from,
                     from: answering,
                     id,
                     sent,
                     outcome,
-                });
+                };
+                s.answer(cfg, h, id, ack);
                 return;
             }
             s.drop_expired(cfg, h);
+            if s.renew_rotated(cfg, h, from, id, mode, sent, ttl) {
+                return;
+            }
             let known = s.nodes[h]
                 .table
                 .iter()
@@ -3210,6 +4120,10 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
             {
                 // A reclaim during the grace period (not settled: nothing
                 // proves what was granted between the old grant and now).
+                let others = s.nodes[h].table.iter().filter(|g| g.node == from);
+                for other in others.map(|g| g.id).collect::<Vec<u8>>() {
+                    s.journal(h, Rec::Release(other));
+                }
                 s.nodes[h].table.retain(|g| g.node != from);
                 s.supersede(cfg, h, from, mode);
                 s.nodes[h].table.push(Grant {
@@ -3223,6 +4137,15 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                     settled: false,
                 });
                 s.nodes[h].table.sort();
+                s.journal(
+                    h,
+                    Rec::Grant(Logged {
+                        id,
+                        node: from,
+                        mode,
+                        settled: false,
+                    }),
+                );
                 s.mirror_push(cfg, h);
                 s.saw |= SAW_RECLAIM;
                 RenewOutcome::Ok(ttl, false)
@@ -3233,13 +4156,43 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
                 // Nothing to extend with: the node keeps what it has.
                 return;
             }
-            s.send(Msg::RenewAck {
+            let ack = Msg::RenewAck {
                 to: from,
                 from: answering,
                 id,
                 sent,
                 outcome,
+            };
+            s.answer(cfg, h, id, ack);
+        }
+        Msg::Rotated {
+            to,
+            old,
+            id,
+            sent,
+            ttl,
+        } => {
+            let i = to as usize;
+            let Some(c) = s.nodes[i].cache.filter(|c| c.id == old) else {
+                // Released or lost meanwhile: never installed, outwaited.
+                return;
+            };
+            let recalled = s.nodes[i].pending_recalls.contains(&id);
+            s.nodes[i].pending_recalls.clear();
+            s.nodes[i].cache = Some(Cache {
+                id,
+                until: c.until.max(sent + ttl - cfg.node_margin),
+                renew_at: c.renew_at.max(sent + ttl / 2),
+                recalled: c.recalled || recalled,
+                ..c
             });
+            if let Some(l) = s.log.as_mut() {
+                l.nodes[i].starved = false;
+                l.saw |= LOG_ROTATED;
+            }
+            if recalled && s.nodes[i].held.is_none() {
+                s.release_cache(cfg, i);
+            }
         }
         Msg::RenewAck {
             to,
@@ -3257,6 +4210,9 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
             }
             match outcome {
                 RenewOutcome::Ok(ttl, recalled) => {
+                    if let Some(l) = s.log.as_mut() {
+                        l.nodes[i].starved = false;
+                    }
                     s.nodes[i].cached = owner;
                     let lapsed = cfg.late_reclaim && s.honour(cfg, i) >= c.until;
                     s.nodes[i].cache = Some(Cache {
@@ -3352,6 +4308,9 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
         Msg::DelegRecall { to } => {
             let d = to as usize;
             let r = s.reg.holder;
+            // Plan 46 stage 3: the `LockMove` row in the release's own
+            // transaction, behind every row of the stream (drained).
+            s.commit(cfg, d, true);
             s.nodes[d].dmine = None;
             s.nodes[d].moved_seen.clear();
             s.nodes[d].dtenure = None;
@@ -3360,6 +4319,17 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
             s.nodes[d].lapsed.clear();
             let table = if cfg.move_state { table } else { Vec::new() };
             let carry = s.carry_of(cfg, d, &table);
+            if cfg.resend_note_to_successor && !table.is_empty() {
+                s.note = Some(Box::new((r, table.clone())));
+            }
+            if cfg.rowless_release {
+                s.end_drained(cfg, r as usize);
+                return;
+            }
+            if cfg.lock_state_in_log {
+                s.returned_by_row(cfg, r as usize, table, &carry);
+                return;
+            }
             s.send(Msg::DelegRecalled {
                 to: r,
                 table,
@@ -3383,5 +4353,1480 @@ fn deliver(cfg: &LockModel, s: &mut State, m: Msg) {
             s.owner = Owner::Root;
             s.mirror_push(cfg, r);
         }
+    }
+}
+
+// ------------------------------- plan 46 stage 3: the lock state in the log
+
+fn logged(g: &Grant) -> Logged {
+    Logged {
+        id: g.id,
+        node: g.node,
+        mode: g.mode,
+        settled: g.settled,
+    }
+}
+
+impl Fold {
+    fn apply(&mut self, r: Rec) {
+        match r {
+            Rec::Grant(g) => {
+                self.lapsed
+                    .retain(|e| e.node != g.node && !e.mode.conflicts(g.mode));
+                self.live.retain(|e| e.id != g.id);
+                self.expired.retain(|e| *e != g.id);
+                self.live.push(g);
+                self.live.sort();
+            }
+            Rec::Returned => self.returned = true,
+            Rec::Release(id) => {
+                self.live.retain(|e| e.id != id);
+                self.lapsed.retain(|e| e.id != id);
+                self.expired.retain(|e| *e != id);
+            }
+            Rec::Expire(id) => {
+                if let Some(at) = self.live.iter().position(|e| e.id == id) {
+                    let g = self.live.remove(at);
+                    self.expired.push(id);
+                    self.expired.sort_unstable();
+                    if g.settled {
+                        self.lapsed.push(g);
+                        self.lapsed.sort();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nothing proves this fold holds every answer: identities only, no
+    /// continuity, so no late renewal of a live or a lapsed grant.
+    fn unsettle(&mut self) {
+        self.lapsed.clear();
+        for g in self.live.iter_mut() {
+            g.settled = false;
+        }
+    }
+}
+
+impl LockModel {
+    fn actions_log(&self, s: &State, actions: &mut Vec<Action>) {
+        let Some(l) = s.log.as_deref() else {
+            return;
+        };
+        if s.violation.is_some() {
+            return;
+        }
+        let holder = s.reg.holder as usize;
+        let serving = s.serving_root() as usize;
+        let open_hold = l.hold.is_some_and(|o| !l.nodes[o as usize].down);
+        // A dead node claims nothing; a hold is not replaced while its owner
+        // lives, and then by one of its members, not by the holder that
+        // yielded its lease to it.
+        actions.retain(|a| match a {
+            Action::Takeover(i) | Action::Observe(i) => {
+                !l.nodes[*i as usize].down
+                    && !open_hold
+                    && (l.hold.is_none()
+                        || l.listed.is_empty()
+                        || (s.is_listed(*i) && *i as usize != holder))
+            }
+            Action::RenewLease(i) | Action::Probe(i) | Action::Release(i) => {
+                !s.holds_epoch(*i as usize)
+            }
+            _ => true,
+        });
+        let rows = |h: usize| l.nodes[h].journal.len() as u8;
+        let mut more = Vec::new();
+        for a in actions.iter() {
+            match a {
+                Action::Takeover(i) if s.owner == Owner::Root && *i as usize != holder => {
+                    if !s.is_listed(*i) && !s.reg.released && self.backup_for(holder) == *i {
+                        more.extend((1..=rows(holder)).map(|k| Action::TakeoverTail(*i, k)));
+                    }
+                }
+                Action::RecallByTtl => {
+                    if let Owner::Delegate(d) | Owner::Recalling(d) = s.owner {
+                        more.extend((1..=rows(d as usize)).map(Action::RecallByTtlTail));
+                    }
+                }
+                _ => {}
+            }
+        }
+        actions.extend(more);
+        if !l.stale.is_empty() && s.owner == Owner::Root && !l.nodes[holder].down {
+            actions.push(Action::LandStale);
+        }
+        let root_live = s.usable_root(self, serving) && !s.reg.released;
+        if root_live && s.owner == Owner::Root {
+            for m in l.listed.iter().filter(|m| m.node as usize != serving) {
+                if !l.nodes[m.node as usize].down
+                    && (m.have < rows(serving) || (m.tip.is_none() && self.judges_tails()))
+                {
+                    actions.push(Action::Append(m.node));
+                }
+                if !open_hold && l.unlists < self.max_unlists {
+                    actions.push(Action::Unlist(m.node));
+                }
+            }
+            for &k in &self.backups {
+                if !s.is_listed(k)
+                    && !l.nodes[k as usize].down
+                    && l.lists < self.max_lists
+                    && k as usize != holder
+                    && serving == holder
+                {
+                    actions.push(Action::List(k));
+                    if self.judges_tails() && !l.candidates.iter().any(|m| m.node == k) {
+                        actions.push(Action::Candidate(k));
+                    }
+                }
+            }
+        }
+        if matches!(s.owner, Owner::Root | Owner::Delegate(_))
+            && l.hold.is_none()
+            && !s.reg.released
+            && !l.listed.is_empty()
+            && !l.nodes[holder].down
+            && l.listed.iter().all(|m| !l.nodes[m.node as usize].down)
+        {
+            if l.proposed {
+                actions.push(Action::EpochOpen(s.reg.holder));
+                if self.hold_by_another && s.owner == Owner::Root {
+                    actions.extend(l.listed.iter().map(|m| Action::EpochOpen(m.node)));
+                }
+            } else if l.holds < self.max_holds && s.claims_body(self, holder) {
+                actions.push(Action::EpochPropose);
+            }
+        }
+        if let (Owner::Delegate(d), Some(k)) = (s.owner, self.stream_backup) {
+            let silent = l.nodes[d as usize].down || s.owner_until(self, d as usize).is_none();
+            if silent && k != d && s.moves < self.max_moves {
+                actions.push(Action::StreamTakeover(k));
+            }
+        }
+        if root_live && s.owner == Owner::Root && self.split_moves && s.moves < self.max_moves {
+            actions.push(if l.measured.is_some() {
+                Action::Delegate(self.delegate)
+            } else {
+                Action::Measure(self.delegate)
+            });
+        }
+        for i in 0..self.n() {
+            let iu = i as u8;
+            if self.commit_lag && !self.s3_away && !l.nodes[i].journal.is_empty() && s.can_commit(i)
+            {
+                actions.push(Action::Commit(iu));
+            }
+            if self.wait_bound
+                && l.refusals < MAX_REFUSALS
+                && l.nodes[i].waits.iter().any(|(_, m)| names_a_mint(m))
+            {
+                actions.push(Action::RefuseWait(iu));
+            }
+            if l.crashes < self.max_crashes
+                && !l.nodes[i].down
+                && self.crash_node.is_none_or(|c| c == iu)
+            {
+                actions.push(Action::Crash(iu));
+            }
+        }
+        for m in l.listed.iter().filter(|m| m.node as usize != holder) {
+            if l.nodes[m.node as usize].down && l.hold != Some(m.node) {
+                actions.push(Action::Restart(m.node));
+            }
+        }
+        if l.nodes[holder].down
+            && l.hold.is_none_or(|o| o as usize == holder)
+            && !s.reg.released
+            && s.reg.epoch <= self.max_epoch
+        {
+            actions.push(Action::Restart(s.reg.holder));
+        }
+        if self.resume_in_hold
+            && l.nodes[holder].down
+            && l.holds < self.max_holds
+            && l.hold.is_none()
+            && !s.reg.released
+            && s.owner == Owner::Root
+        {
+            actions.push(Action::Resume(s.reg.holder));
+        }
+        if let Some(o) = l.hold.filter(|_| open_hold) {
+            actions.push(Action::EpochClose(o));
+        }
+    }
+
+    fn judges_tails(&self) -> bool {
+        self.late_proof == LateProof::Tail
+    }
+}
+
+impl State {
+    fn log_saw(&self, bit: u32) -> bool {
+        self.log.as_ref().is_some_and(|l| l.saw & bit != 0)
+    }
+
+    fn saw_log(&mut self, bit: u32) {
+        if let Some(l) = self.log.as_mut() {
+            l.saw |= bit;
+        }
+    }
+
+    fn is_down(&self, i: usize) -> bool {
+        self.log.as_ref().is_some_and(|l| l.nodes[i].down)
+    }
+
+    /// Node `i` is the live owner of an epoch's hold.
+    fn holds_epoch(&self, i: usize) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|l| l.hold == Some(i as u8) && !l.nodes[i].down)
+    }
+
+    /// Who serves the root's table: the owner of an epoch's hold, else the
+    /// lease's holder.
+    fn serving_root(&self) -> u8 {
+        self.log
+            .as_ref()
+            .and_then(|l| l.hold)
+            .unwrap_or(self.reg.holder)
+    }
+
+    fn yielded(&self, i: usize) -> bool {
+        self.log.as_ref().is_some_and(|l| l.nodes[i].yielded)
+    }
+
+    /// The lease's holder lets an epoch carry its body: it holds it usably,
+    /// and has not spoken for it.
+    fn claims_body(&self, cfg: &LockModel, h: usize) -> bool {
+        self.lease_key(h) == Some((self.reg.holder, self.reg.epoch, self.reg.expires_w))
+            && !self.yielded(h)
+            && self.believes_root(cfg, h)
+            && !self.final_sent(cfg, h)
+    }
+
+    /// Whether root `i` may say its final word for the body it holds: its
+    /// lease is no longer usable, and no hold ever carried the body.
+    fn may_speak(&self, cfg: &LockModel, i: usize) -> bool {
+        let Some(l) = self.log.as_deref() else {
+            return false;
+        };
+        let closed = !self.believes_root(cfg, i) || cfg.late_proof == LateProof::WordThenAnswer;
+        cfg.late_proof.speaks()
+            && closed
+            && (self.owner == Owner::Root
+                || !l.nodes[i].moved.is_empty()
+                || (cfg.word_lists_own_stream && self.owner == Owner::Delegate(i as u8)))
+            && !self.holds_epoch(i)
+            && !l.nodes[i].down
+            && l.listed.iter().any(|m| m.node as usize != i)
+            && (!l.body_held || cfg.late_proof == LateProof::SpeakAfterHold)
+    }
+
+    /// Generation 0 only: what `h` has is its own stream's, which it may serve
+    /// again under the next root.
+    fn unlisted_stream(&self, cfg: &LockModel, h: usize) -> bool {
+        self.owner == Owner::Delegate(h as u8) && !cfg.word_lists_own_stream
+    }
+
+    /// Owner `h` refuses every answer that waits and drops the grants they name,
+    /// each with a row: table and fold differ on an id only between a row and
+    /// its commit.
+    fn refuse_waits(&mut self, cfg: &LockModel, h: usize) {
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        for (id, _) in std::mem::take(&mut l.nodes[h].waits) {
+            let table = &mut self.nodes[h].table;
+            let Some(at) = table.iter().position(|g| g.id == id) else {
+                continue;
+            };
+            table.remove(at);
+            if !cfg.refused_rows_stand {
+                l.nodes[h].journal.push(Rec::Release(id));
+            }
+        }
+    }
+
+    /// The final word of root `h` for body `key` (`lock_final_step`), one
+    /// step: the exits close, the waiting answers are refused and their grants
+    /// dropped, and what is settled is listed, expired or not.
+    fn speak(&mut self, cfg: &LockModel, h: usize, key: Key) {
+        self.nodes[h].final_for = Some(key);
+        self.saw |= SAW_FINAL_SENT;
+        self.nodes[h].mirror_ver = self.nodes[h].mirror_ver.wrapping_add(1);
+        let ver = self.nodes[h].mirror_ver;
+        if cfg.late_proof != LateProof::WordThenAnswer {
+            self.refuse_waits(cfg, h);
+        }
+        let Some(l) = self.log.as_ref() else {
+            return;
+        };
+        let to: Vec<u8> = l
+            .listed
+            .iter()
+            .map(|m| m.node)
+            .filter(|n| *n as usize != h)
+            .collect();
+        let node = &self.nodes[h];
+        // Ids only: what the receiver makes of them is in its own table.
+        let mut proven: Vec<Grant> = node
+            .table
+            .iter()
+            .chain(&node.lapsed)
+            .chain(&l.nodes[h].moved)
+            .filter(|g| g.settled)
+            .map(|g| stamped(&logged(g), 0))
+            .collect();
+        proven.sort();
+        proven.dedup();
+        for to in to {
+            self.send(Msg::Mirror {
+                to,
+                ver,
+                epoch: key.1,
+                table: proven.clone(),
+                lapsed: Vec::new(),
+                final_for: Some(key),
+            });
+        }
+    }
+
+    fn is_listed(&self, i: u8) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|l| l.listed.iter().any(|m| m.node == i))
+    }
+
+    fn moving(&self) -> bool {
+        self.log.as_ref().is_some_and(|l| l.measured.is_some())
+    }
+
+    /// Whether root `h` may be replaced before its lease ends, as it knows:
+    /// it then answers within a window of a probe, its lease marked.
+    fn fast_root(&self, cfg: &LockModel, h: usize) -> bool {
+        cfg.fast_root(h) || self.log.as_ref().is_some_and(|l| l.nodes[h].lists)
+    }
+
+    /// An answer to node `i` waits at the present owner.
+    fn answer_waits(&self, i: u8) -> bool {
+        let o = self.current_owner();
+        o != NONE
+            && self.log.as_ref().is_some_and(|l| {
+                l.nodes[o as usize]
+                    .waits
+                    .iter()
+                    .any(|(_, m)| matches!(m, Msg::LockReply { to, .. } if *to == i))
+            })
+    }
+
+    fn waits_for(&self, h: usize, id: u8) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|l| l.nodes[h].waits.iter().any(|(w, _)| *w == id))
+    }
+
+    /// Owner `h` journals grant `g`. The node's older record is ended by a row
+    /// of its own, when the owner drops it.
+    fn journal_grant(&mut self, cfg: &LockModel, h: usize, g: Logged) {
+        if cfg.grant_row_ends_old {
+            for id in self.older(h, g.node, g.id) {
+                self.journal(h, Rec::Release(id));
+            }
+        }
+        self.journal(h, Rec::Grant(g));
+    }
+
+    fn older(&self, h: usize, node: u8, id: u8) -> Vec<u8> {
+        let table = self.nodes[h].table.iter();
+        table
+            .filter(|e| e.node == node && e.id < id)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Owner `h` drops the records of `node` that `id` replaces.
+    fn end_older(&mut self, cfg: &LockModel, h: usize, node: u8, id: u8) {
+        for old in self.older(h, node, id) {
+            self.nodes[h].table.retain(|e| e.id != old);
+            if !cfg.grant_row_ends_old {
+                self.journal(h, Rec::Release(old));
+            }
+        }
+    }
+
+    /// Owner `h` writes a row into its journal.
+    fn journal(&mut self, h: usize, r: Rec) {
+        if let Some(l) = self.log.as_mut() {
+            l.nodes[h].journal.push(r);
+        }
+    }
+
+    /// Owner `h` can still ship: the claim of a newer epoch fences a deposed
+    /// root's segment, an ended generation's rows lie past its end, and
+    /// nothing reaches S3 while a hold is open.
+    fn can_commit(&self, h: usize) -> bool {
+        let Some(l) = self.log.as_deref() else {
+            return false;
+        };
+        if l.nodes[h].down || l.hold.is_some() {
+            return false;
+        }
+        match self.owner {
+            Owner::Root => self.holds_register(h),
+            Owner::Delegate(d) | Owner::Recalling(d) => d as usize == h,
+        }
+    }
+
+    /// Root `h` would win a CAS on the register now.
+    fn holds_register(&self, h: usize) -> bool {
+        self.reg.holder as usize == h
+            && !self.reg.released
+            && self.nodes[h]
+                .lease
+                .is_some_and(|(e, ..)| e == self.reg.epoch)
+    }
+
+    /// The first `k` rows of `h`'s journal are in the log.
+    fn land(&mut self, h: usize, k: usize) {
+        let of_root = self.serving_root() as usize == h && self.owner == Owner::Root;
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        for r in l.nodes[h].journal.drain(..k) {
+            l.fold.apply(r);
+        }
+        if of_root {
+            for m in l.listed.iter_mut().chain(l.candidates.iter_mut()) {
+                m.have = m.have.saturating_sub(k as u8);
+                m.tip = m.tip.map(|t| t.saturating_sub(k as u8));
+            }
+        }
+    }
+
+    /// Owner `h` ships its journal, up to and with its first grant row (`all`:
+    /// whole), and learns it. (A slow acknowledgement is an answer slow in
+    /// transit; one never learned is `TakeoverTail`.)
+    fn commit(&mut self, cfg: &LockModel, h: usize, all: bool) {
+        let Some(l) = self.log.as_ref() else {
+            return;
+        };
+        let rows = &l.nodes[h].journal;
+        let n = if all {
+            rows.len()
+        } else {
+            rows.iter()
+                .position(|r| matches!(r, Rec::Grant(_)))
+                .map_or(rows.len(), |at| at + 1)
+        };
+        // A shipped grant replaces the node's older record.
+        let grants: Vec<Logged> = rows[..n]
+            .iter()
+            .filter_map(|r| match r {
+                Rec::Grant(g) => Some(*g),
+                Rec::Release(_) | Rec::Expire(_) | Rec::Returned => None,
+            })
+            .collect();
+        for g in grants {
+            if self.nodes[h].table.iter().any(|e| e.id == g.id) {
+                self.end_older(cfg, h, g.node, g.id);
+            }
+        }
+        self.land(h, n);
+        if all && !cfg.drain_in_one_pass {
+            // The releases those grants wrote behind themselves.
+            let rest = self.log.as_ref().map_or(0, |l| l.nodes[h].journal.len());
+            self.land(h, rest);
+        }
+        self.flush(cfg, h);
+    }
+
+    /// The lease names node `k` a backup.
+    fn list(&mut self, cfg: &LockModel, k: u8) {
+        let h = self.reg.holder as usize;
+        // The write that makes the tenure sealable says what it stands on
+        // (`mark_at_sealable`, L3).
+        let duty = !self.nodes[h].table.is_empty() || self.nodes[h].floor.is_some();
+        if cfg.mark_at_sealable && duty {
+            self.reg.marked = true;
+            self.nodes[h].marked = true;
+        }
+        if let Some(l) = self.log.as_mut() {
+            // (A candidacy keeps its tip and its tail across a delisting.)
+            let known = l.candidates.iter().position(|m| m.node == k);
+            let member = known.map(|at| l.candidates.remove(at));
+            l.listed.push(member.unwrap_or(Member {
+                node: k,
+                have: 0,
+                tip: None,
+                epoch_seen: false,
+            }));
+            l.lists += 1;
+            l.nodes[h].lists = true;
+        }
+        // The CAS is a fresh proof of the tenure.
+        self.nodes[h].last_probe = self.honour(cfg, h);
+        self.rule_changed(cfg, h);
+    }
+
+    fn unlist(&mut self, cfg: &LockModel, k: u8) {
+        let h = self.reg.holder as usize;
+        if let Some(l) = self.log.as_mut() {
+            let at = l.listed.iter().position(|m| m.node == k);
+            if let Some(m) = at.map(|at| l.listed.remove(at)) {
+                if cfg.judges_tails() {
+                    l.candidates.push(m);
+                }
+            }
+            l.unlists += 1;
+            l.nodes[h].lists = !l.listed.is_empty();
+        }
+        self.nodes[h].last_probe = self.honour(cfg, h);
+        self.rule_changed(cfg, h);
+    }
+
+    /// The first append that names node `k` a member, built before the lease
+    /// lists it.
+    fn candidate(&mut self, cfg: &LockModel, k: u8) {
+        let h = self.reg.holder as usize;
+        if let Some(l) = self.log.as_mut() {
+            l.candidates.push(Member {
+                node: k,
+                have: 0,
+                tip: None,
+                epoch_seen: false,
+            });
+            let rows = &l.nodes[h].journal;
+            if let Some(m) = l.candidates.last_mut() {
+                m.take_rows(cfg, rows);
+            }
+        }
+    }
+
+    /// An epoch of the holder and every listed member opens; `o` owns its
+    /// hold. When that is not the holder: the holder has yielded, `o` serves
+    /// from the members' journals, nothing proven, behind a grace. (That an
+    /// epoch's owner and whoever replaces it take that grace is the epoch
+    /// protocol's, taken as given here: the register is marked.)
+    fn epoch_open(&mut self, cfg: &LockModel, o: usize) {
+        let h = self.reg.holder as usize;
+        self.reg.marked = true;
+        self.nodes[o].marked = true;
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        l.hold = Some(o as u8);
+        l.proposed = false;
+        l.body_held = true;
+        if cfg.judges_tails() {
+            for m in l.listed.iter_mut() {
+                m.epoch_seen = true;
+            }
+        }
+        if o == h {
+            self.rule_changed(cfg, h);
+            return;
+        }
+        l.saw |= LOG_HELD_BY_ANOTHER;
+        self.refuse_waits(cfg, h);
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        for r in std::mem::take(&mut l.nodes[h].journal) {
+            l.fold.apply(r);
+        }
+        l.fold.unsettle();
+        l.nodes[h].yielded = true;
+        l.nodes[o] = OwnLog {
+            // One process names grants under a body: the one that wrote it.
+            yielded: !cfg.transferee_names,
+            ..OwnLog::default()
+        };
+        for m in l.listed.iter_mut() {
+            m.have = 0;
+        }
+        l.listed.push(Member {
+            node: h as u8,
+            have: 0,
+            tip: None,
+            epoch_seen: false,
+        });
+        self.nodes[h].parks.clear();
+        if cfg.late_proof != LateProof::SpeakAfterHold {
+            // What it kept proves nothing once another node has granted.
+            self.nodes[h].lapsed.clear();
+            for g in self.nodes[h].table.iter_mut() {
+                g.settled = false;
+            }
+        }
+        self.install_from_fold(cfg, o);
+        let bound = cfg.takeover_window + cfg.lock_ttl + 2 * cfg.seq_margin;
+        self.nodes[o].floor = Some(self.wait(cfg, o) + bound);
+        self.nodes[o].parks.clear();
+    }
+
+    /// The hold ends with S3 back: its owner has a new body, in a tenure of
+    /// its own when it was not the lease's holder.
+    fn epoch_close(&mut self, cfg: &LockModel, o: usize) {
+        let h = self.reg.holder as usize;
+        if let Some(l) = self.log.as_mut() {
+            l.hold = None;
+            if o != h {
+                l.listed.clear();
+                l.candidates.clear();
+                l.nodes[h].lists = false;
+            }
+        }
+        if o != h {
+            self.nodes[h].lease = None;
+            self.nodes[h].table.clear();
+            self.reg.holder = o as u8;
+            self.reg.epoch += 1;
+            self.reg.marked = true;
+        }
+        self.renew_lease(cfg, o);
+        self.flush(cfg, o);
+    }
+
+    fn rule_changed(&mut self, cfg: &LockModel, h: usize) {
+        if let Some(l) = self.log.as_mut() {
+            if !l.nodes[h].waits.is_empty() {
+                l.saw |= LOG_RULE_CHANGED_WAITING;
+            }
+        }
+        self.flush(cfg, h);
+    }
+
+    /// Member `k` takes the next rows and acknowledges them.
+    fn append(&mut self, cfg: &LockModel, k: u8) {
+        let h = self.serving_root() as usize;
+        if let Some(l) = self.log.as_mut() {
+            let rows = &l.nodes[h].journal;
+            for m in l.listed.iter_mut().filter(|m| m.node == k) {
+                m.take_rows(cfg, rows);
+            }
+        }
+        self.flush(cfg, h);
+    }
+
+    /// Whether the row that made `id` is not committed under `h`'s present
+    /// rule: neither in the log, nor on every listed member (under a hold, or
+    /// `one_ack_commit`: on one).
+    fn uncommitted(&self, cfg: &LockModel, h: usize, id: u8) -> bool {
+        let Some(l) = self.log.as_deref() else {
+            return false;
+        };
+        let Some(at) = l.nodes[h]
+            .journal
+            .iter()
+            .rposition(|r| matches!(r, Rec::Grant(g) if g.id == id))
+        else {
+            return false;
+        };
+        let mut has = l
+            .listed
+            .iter()
+            .filter(|m| m.node as usize != h)
+            .map(|m| m.have as usize > at)
+            .peekable();
+        let on_group = self.owner == Owner::Root
+            && self.serving_root() as usize == h
+            && has.peek().is_some()
+            && if l.hold.is_some() || cfg.one_ack_commit {
+                has.any(|b| b)
+            } else {
+                has.all(|b| b)
+            };
+        !on_group
+    }
+
+    /// Under `h`'s present rule an answer to `to` rests on the journal alone.
+    fn answers_from_journal(&self, cfg: &LockModel, h: usize, to: usize) -> bool {
+        if to != h {
+            return cfg.journal_answers;
+        }
+        let lists = self
+            .log
+            .as_ref()
+            .is_some_and(|l| l.nodes[h].lists || (l.hold == Some(h as u8) && !l.listed.is_empty()));
+        cfg.own_final && (!lists || cfg.own_exempt_under_group)
+    }
+
+    /// Owner `h` answers with `m`, which names grant `id`: at once when the
+    /// id's row is committed or its rule needs no commit, else when it is.
+    fn answer(&mut self, cfg: &LockModel, h: usize, id: u8, m: Msg) {
+        let grants = !matches!(
+            m,
+            Msg::RenewAck {
+                outcome: RenewOutcome::Lost | RenewOutcome::NotOwner,
+                ..
+            }
+        );
+        if !grants || !self.uncommitted(cfg, h, id) {
+            self.leave(cfg, h, id, m, grants);
+            return;
+        }
+        if self.answers_from_journal(cfg, h, msg_to(&m) as usize) {
+            self.leave_from_journal(cfg, h, id, m);
+            return;
+        }
+        let naive = cfg.answer_before_commit
+            || (cfg.renewal_names_uncommitted && !matches!(m, Msg::LockReply { .. }));
+        if let Some(l) = self.log.as_mut() {
+            if naive {
+                l.leaked = true;
+            } else {
+                l.nodes[h].waits.push((id, m));
+                return;
+            }
+        }
+        self.leave(cfg, h, id, m, true);
+    }
+
+    fn leave_from_journal(&mut self, cfg: &LockModel, h: usize, id: u8, m: Msg) {
+        if msg_to(&m) as usize != h {
+            self.saw_log(LOG_JOURNAL_ANSWER);
+            if self.owner == Owner::Root && self.reg.holder as usize != h {
+                self.saw_log(LOG_DEPOSED_ANSWER);
+            }
+        }
+        self.leave(cfg, h, id, m, true);
+    }
+
+    /// Something committed at `h`, or its rule changed: the answers that need
+    /// wait no longer leave; those whose grant has ended are dropped.
+    fn flush(&mut self, cfg: &LockModel, h: usize) {
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        for (id, m) in std::mem::take(&mut l.nodes[h].waits) {
+            let ended = !self.nodes[h].table.iter().any(|g| g.id == id);
+            if ended && !cfg.leave_after_end {
+                continue;
+            }
+            if !self.uncommitted(cfg, h, id) {
+                self.saw_log(LOG_WAITED);
+                if self.log.as_ref().is_some_and(|l| l.hold.is_some()) {
+                    self.saw_log(LOG_HOLD_ANSWER);
+                }
+                self.leave(cfg, h, id, m, true);
+            } else if self.answers_from_journal(cfg, h, msg_to(&m) as usize) {
+                self.leave_from_journal(cfg, h, id, m);
+            } else if let Some(l) = self.log.as_mut() {
+                l.nodes[h].waits.push((id, m));
+            }
+        }
+    }
+
+    /// The answer leaves (`grants`: it opens or extends a window): from here on
+    /// its node may act under the grant.
+    fn leave(&mut self, cfg: &LockModel, h: usize, id: u8, m: Msg, grants: bool) {
+        let node = msg_to(&m);
+        if grants && self.log.is_some() {
+            let record = self.nodes[h].table.iter().find(|g| g.id == id).copied();
+            match record {
+                Some(g) => {
+                    // The holder is told of this id: an older one goes.
+                    self.end_older(cfg, h, node, id);
+                    if !matches!(m, Msg::RenewAck { .. })
+                        && !self.issued.iter().any(|(e, ..)| *e == id)
+                    {
+                        self.issued.push((id, node, g.mode));
+                        self.issued.sort_by_key(|e| e.0);
+                    }
+                }
+                // It ended while the answer waited.
+                None => {
+                    if let Some(l) = self.log.as_mut() {
+                        l.leaked = true;
+                    }
+                }
+            }
+        }
+        self.send(m);
+    }
+
+    /// A request of `from` whose answer waits already: that answer is bound to
+    /// it, and the record covers it.
+    fn rebind(&mut self, cfg: &LockModel, h: usize, from: u8, mode: Mode, sent: i16) -> bool {
+        if self.log.is_none() {
+            return false;
+        }
+        let Some(until) = self.owner_until(cfg, h) else {
+            return false;
+        };
+        let ttl = self.ttl_at(cfg, h, until);
+        let covered = self.wait(cfg, h) + ttl + cfg.seq_margin;
+        let Some(l) = self.log.as_mut().filter(|_| ttl > 0) else {
+            return false;
+        };
+        for (id, m) in l.nodes[h].waits.iter_mut() {
+            let Msg::LockReply {
+                to,
+                sent: bound,
+                ok: Some((_, granted, window)),
+                ..
+            } = m
+            else {
+                continue;
+            };
+            let Some(g) = self.nodes[h].table.iter_mut().find(|g| g.id == *id) else {
+                continue;
+            };
+            if *to != from || *granted != mode {
+                continue;
+            }
+            *bound = sent;
+            *window = ttl;
+            if !cfg.rebind_without_until {
+                g.until = g.until.max(covered);
+            }
+            l.saw |= LOG_REBOUND;
+            return true;
+        }
+        false
+    }
+
+    /// A renewal of `id` where the owner's record of the node is, or becomes,
+    /// another id (ADR-86, ADR-89). `false`: a plain renewal.
+    #[allow(clippy::too_many_arguments)] // The renewal's fields, as delivered.
+    fn renew_rotated(
+        &mut self,
+        cfg: &LockModel,
+        h: usize,
+        from: u8,
+        id: u8,
+        mode: Mode,
+        sent: i16,
+        ttl: i16,
+    ) -> bool {
+        if !cfg.lock_state_in_log || ttl <= 0 {
+            return false;
+        }
+        let now = self.wait(cfg, h);
+        let until = now + ttl + cfg.seq_margin;
+        let rotated = |id_now: u8| Msg::Rotated {
+            to: from,
+            old: id,
+            id: id_now,
+            sent,
+            ttl,
+        };
+        let known = self.nodes[h]
+            .table
+            .iter()
+            .position(|g| g.id == id && g.node == from);
+        let Some(at) = known else {
+            // The record goes by a newer id: that one is named.
+            let Some(g) = self.nodes[h]
+                .table
+                .iter_mut()
+                .filter(|g| g.node == from && g.id > id && g.mode.covers(mode))
+                .max_by_key(|g| g.id)
+            else {
+                return false;
+            };
+            g.until = g.until.max(until);
+            let id_now = g.id;
+            self.answer(cfg, h, id_now, rotated(id_now));
+            if self.waits_for(h, id_now) {
+                self.starve(from);
+            }
+            return true;
+        };
+        let g = self.nodes[h].table[at];
+        let newer = self.nodes[h]
+            .table
+            .iter()
+            .any(|e| e.node == from && e.id > id);
+        if !cfg.rotate || g.recalled || newer || self.nodes[h].floor.is_some_and(|f| now < f) {
+            return false;
+        }
+        let until = g.until.max(until);
+        self.nodes[h].table[at].until = until;
+        let new = self.grant(cfg, h, from, g.mode, ttl, now);
+        // (Never sooner than the old record.)
+        for e in self.nodes[h].table.iter_mut().filter(|e| e.id == new) {
+            e.until = until;
+        }
+        self.answer(cfg, h, new, rotated(new));
+        if self.waits_for(h, new) {
+            if cfg.swap_at_mint || cfg.hold_whole_renewal {
+                self.starve(from);
+            } else {
+                // Part 1 of the answer names the id whose row is committed.
+                let from_owner = if cfg.cached_owner { h as u8 } else { NONE };
+                self.answer(
+                    cfg,
+                    h,
+                    id,
+                    Msg::RenewAck {
+                        to: from,
+                        from: from_owner,
+                        id,
+                        sent,
+                        outcome: RenewOutcome::Ok(ttl, false),
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    fn starve(&mut self, node: u8) {
+        if let Some(l) = self.log.as_mut() {
+            l.nodes[node as usize].starved = true;
+        }
+    }
+
+    /// A `LockMove`: the live grants go to the receiver, the lapsed memory
+    /// ends.
+    fn fold_moved(&mut self) {
+        if let Some(l) = self.log.as_mut() {
+            l.fold.lapsed.clear();
+            l.fold.expired.clear();
+        }
+    }
+
+    /// The root applies the row that returned a drained stream's grants.
+    fn returned_by_row(
+        &mut self,
+        cfg: &LockModel,
+        r: usize,
+        table: Vec<Grant>,
+        carry: &[(u8, i16)],
+    ) {
+        self.fold_moved();
+        if cfg.resend_note_to_successor {
+            self.journal(r, Rec::Returned);
+        }
+        self.nodes[r].dgen = None;
+        self.owner = Owner::Root;
+        if self.is_down(r) {
+            // Applied at its restart, restamped then: a wait at least this
+            // long.
+            if !table.is_empty() {
+                let end = self.wait(cfg, r) + cfg.lock_ttl + cfg.seq_margin;
+                self.nodes[r].dropped = self.nodes[r].dropped.max(end);
+            }
+            return;
+        }
+        self.install_moved(cfg, r, table, carry);
+    }
+
+    /// The generation's end, its stream drained and released without a row:
+    /// what the fold has under it returns.
+    fn end_drained(&mut self, cfg: &LockModel, r: usize) {
+        self.fold_moved();
+        if let Some(l) = self.log.as_mut() {
+            l.fold.unsettle();
+        }
+        self.nodes[r].dgen = None;
+        self.owner = Owner::Root;
+        self.install_from_fold(cfg, r);
+        if cfg.drained_end_settles {
+            for g in self.nodes[r].table.iter_mut() {
+                g.settled = true;
+            }
+        }
+    }
+
+    /// The bound of the first waiting answer of `h` that names a new grant
+    /// passes: refused, and that grant released.
+    fn refuse_wait(&mut self, h: usize) {
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        let waits = &mut l.nodes[h].waits;
+        let Some(at) = waits.iter().position(|(_, m)| names_a_mint(m)) else {
+            return;
+        };
+        let (id, _) = waits.remove(at);
+        l.saw |= LOG_REFUSED;
+        l.refusals += 1;
+        if self.nodes[h].table.iter().any(|g| g.id == id) {
+            self.nodes[h].table.retain(|g| g.id != id);
+            self.journal(h, Rec::Release(id));
+        }
+    }
+
+    /// The crashed holder resumes under the body its earlier process wrote,
+    /// the owner of a hold that carries it: it names nothing until a CAS of
+    /// its own (the final word it may have sent was in memory only).
+    fn resume(&mut self, cfg: &LockModel, h: usize) {
+        self.nodes[h].lease = Some((self.reg.epoch, self.reg.expires, self.reg.expires_w));
+        self.nodes[h].final_for = None;
+        let now = self.wait(cfg, h);
+        let end = self.nodes[h].dropped;
+        self.nodes[h].floor = (end > now).then_some(end);
+        self.nodes[h].marked = true;
+        self.reg.marked = true;
+        if let Some(l) = self.log.as_mut() {
+            l.nodes[h].down = false;
+            l.nodes[h].yielded = !cfg.resumed_names;
+            l.accepted = true;
+            l.nodes[h].lists = !l.listed.is_empty();
+            l.hold = Some(h as u8);
+            l.holds += 1;
+            l.body_held = true;
+            l.saw |= LOG_RESTARTED;
+        }
+        // Unproven, from its own journal and the log.
+        self.install_from_fold_and_journal(cfg, h);
+    }
+
+    /// Generation `d` ends without its holder: its rows that are not in the
+    /// log lie past its end.
+    fn log_generation_end(&mut self, cfg: &LockModel, d: usize) {
+        self.note_lost_rows(d);
+        let honoured = (0..self.nodes.len()).any(|i| self.honoured(cfg, i).is_some());
+        let down = self.is_down(d);
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        l.nodes[d] = OwnLog {
+            down,
+            ..OwnLog::default()
+        };
+        if cfg.late_generation_rows {
+            l.stale = self.nodes[d].table.iter().map(logged).collect();
+        }
+        if cfg.abandon {
+            if honoured {
+                l.saw |= LOG_ABANDONED_HONOURED;
+            }
+            if !cfg.abandon_returns_grants {
+                l.fold = Fold::default();
+            }
+        } else if !cfg.end_trusts_undrained {
+            // The stream may have answered from rows the log never got.
+            l.fold.unsettle();
+        }
+        if let Some(l) = self.log.as_mut() {
+            l.fold.expired.clear();
+        }
+    }
+
+    /// The backup of delegate `d`'s silent stream serves on from what the log
+    /// has of it, behind a grace; the stream's own answers may lie past that.
+    fn stream_takeover(&mut self, cfg: &LockModel, k: usize) {
+        let Owner::Delegate(d) = self.owner else {
+            return;
+        };
+        let d = d as usize;
+        self.note_lost_rows(d);
+        let down = self.is_down(d);
+        if let Some(l) = self.log.as_mut() {
+            l.saw |= LOG_STREAM_TAKEN;
+            l.nodes[d] = OwnLog {
+                down,
+                ..OwnLog::default()
+            };
+            if !cfg.stream_takeover_settles {
+                l.fold.unsettle();
+            }
+        }
+        self.moves += 1;
+        self.gen += 1;
+        for i in [d, k] {
+            self.nodes[i].dtenure = None;
+            self.nodes[i].dmine = None;
+            self.nodes[i].table.clear();
+            self.nodes[i].lapsed.clear();
+            self.nodes[i].parks.clear();
+        }
+        self.owner = Owner::Delegate(k as u8);
+        self.install_from_fold(cfg, k);
+        self.nodes[k].dtenure = Some(self.honour(cfg, k) + cfg.deleg_ttl - cfg.node_margin);
+        if cfg.grace {
+            self.nodes[k].floor = Some(self.wait(cfg, k) + cfg.lock_ttl + cfg.seq_margin);
+        }
+        let r = self.reg.holder as usize;
+        self.nodes[r].dgen = Some(self.wait(cfg, r) + cfg.deleg_ttl + cfg.seq_margin);
+    }
+
+    /// `late_generation_rows`: the ended generation's move row is applied as
+    /// if the generation still ran.
+    fn land_stale(&mut self, cfg: &LockModel) {
+        let r = self.reg.holder as usize;
+        let until = self.wait(cfg, r) + cfg.lock_ttl + cfg.seq_margin;
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        for g in std::mem::take(&mut l.stale) {
+            l.fold.live.retain(|e| e.id != g.id);
+            l.fold.live.push(g);
+            l.fold.live.sort();
+            self.nodes[r].table.retain(|e| e.id != g.id);
+            self.nodes[r].table.push(stamped(&g, until));
+            self.nodes[r].table.sort();
+        }
+    }
+
+    /// A successor gets the release note its predecessor never acknowledged.
+    fn resend_note(&mut self, cfg: &LockModel) {
+        let r = self.reg.holder as usize;
+        let until = self.wait(cfg, r) + cfg.lock_ttl + cfg.seq_margin;
+        let Some(note) = self.note.take() else {
+            return;
+        };
+        if let Some(l) = self.log.as_deref() {
+            if l.fold.returned {
+                // At or below its cursor: nothing.
+                return;
+            }
+            // New to it: its fold has the grants under the generation (or
+            // has seen them end), and they come with the row's word.
+            for g in self.nodes[r].table.iter_mut() {
+                if note.1.iter().any(|n| n.id == g.id && n.settled) {
+                    g.settled |= cfg.resent_note_settled;
+                    self.note_installed = true;
+                }
+            }
+            return;
+        }
+        for g in note.1 {
+            // `install_if_consistent`: never beside a live grant.
+            if self.nodes[r]
+                .table
+                .iter()
+                .any(|e| e.node == g.node || e.mode.conflicts(g.mode))
+            {
+                continue;
+            }
+            self.supersede(cfg, r, g.node, g.mode);
+            self.nodes[r].table.push(Grant {
+                until,
+                settled: g.settled && cfg.resent_note_settled,
+                ..g
+            });
+            self.nodes[r].table.sort();
+            self.note_installed = true;
+        }
+    }
+
+    /// Ghost: the journal of an owner that is replaced holds a grant its
+    /// holder was told of.
+    fn note_lost_rows(&mut self, h: usize) {
+        let lost = self.log.as_ref().is_some_and(|l| {
+            l.nodes[h].journal.iter().any(
+                |r| matches!(r, Rec::Grant(g) if self.issued.iter().any(|(id, ..)| *id == g.id)),
+            )
+        });
+        if lost {
+            self.saw_log(LOG_ANSWERED_ROW_LOST);
+        }
+    }
+
+    /// Owner `h`'s table is what its log says, restamped on its clock.
+    fn install_from_fold(&mut self, cfg: &LockModel, h: usize) {
+        let until = self.wait(cfg, h) + cfg.lock_ttl + cfg.seq_margin;
+        let Some(l) = self.log.as_deref() else {
+            return;
+        };
+        let mut table: Vec<Grant> = l.fold.live.iter().map(|g| stamped(g, until)).collect();
+        table.sort();
+        let mut lapsed: Vec<Grant> = l.fold.lapsed.iter().map(|g| stamped(g, until)).collect();
+        lapsed.sort();
+        self.nodes[h].table = table;
+        self.nodes[h].lapsed = lapsed;
+    }
+
+    /// A process back on its disk: its table is the log's and its own rows',
+    /// which are no more shipped than they were.
+    fn install_from_fold_and_journal(&mut self, cfg: &LockModel, h: usize) {
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        l.fold.unsettle();
+        let shipped = l.fold.clone();
+        for at in 0..l.nodes[h].journal.len() {
+            let row = l.nodes[h].journal[at];
+            l.fold.apply(row);
+        }
+        l.fold.unsettle();
+        self.install_from_fold(cfg, h);
+        if let Some(l) = self.log.as_mut() {
+            l.fold = shipped;
+        }
+    }
+
+    /// Node `i` is about to claim the register: the log it reads is the
+    /// segments' tip and, for a listed member, the tail it sealed. Returns
+    /// what proves the late renewals it may admit (`LateProof`).
+    fn claim_log(&mut self, cfg: &LockModel, i: u8, k: u8) -> Claim {
+        let holder = self.reg.holder;
+        let body = Some((holder, self.reg.epoch, self.reg.expires_w));
+        if self.owner != Owner::Root {
+            let word = &self.nodes[i as usize].mirror;
+            if word.final_for == body && cfg.late_proof.speaks() {
+                return Claim::Word(word.table.clone());
+            }
+        }
+        if self.owner != Owner::Root || holder == i || self.reg.released {
+            return Claim::Unproven;
+        }
+        let serving = self.serving_root() as usize;
+        let Some(l) = self.log.as_mut() else {
+            return Claim::Unproven;
+        };
+        let member = l.listed.iter().find(|m| m.node == i).copied();
+        if k > 0 {
+            l.saw |= LOG_TAIL_LANDED;
+        }
+        self.land(serving, member.map_or(k, |m| m.have) as usize);
+        if let Some(l) = self.log.as_mut().filter(|_| cfg.fold_reset) {
+            l.fold = Fold::default();
+        }
+        let Some(m) = member else {
+            return Claim::Unproven;
+        };
+        let accepted = self.log.as_ref().is_some_and(|l| l.accepted);
+        let word = &self.nodes[i as usize].mirror;
+        match cfg.late_proof {
+            LateProof::Tail if m.tip.is_some_and(|t| m.have >= t) && !m.epoch_seen => Claim::Tail,
+            LateProof::None | LateProof::Tail => Claim::Unproven,
+            LateProof::AnyBody if word.final_for.is_some() => Claim::Word(word.table.clone()),
+            LateProof::AnyBody
+            | LateProof::FinalWord
+            | LateProof::WordThenAnswer
+            | LateProof::SpeakAfterHold => {
+                // (The hold of an epoch it accepted may have granted since.)
+                let refused = accepted
+                    && !cfg.accepted_epoch_ignored
+                    && cfg.late_proof != LateProof::SpeakAfterHold;
+                if word.final_for == body && !refused {
+                    Claim::Word(word.table.clone())
+                } else {
+                    Claim::Unproven
+                }
+            }
+        }
+    }
+
+    /// Node `i` took the register over from `prev` (after `Takeover`'s own
+    /// work: the lease, the floor, the mark) with the log of `claim_log`.
+    fn log_takeover(&mut self, cfg: &LockModel, i: usize, prev: Reg, fast: bool, claim: Claim) {
+        let at_root = self.owner == Owner::Root;
+        let served = self
+            .log
+            .as_ref()
+            .and_then(|l| l.hold)
+            .unwrap_or(prev.holder);
+        if self.log.is_some() && at_root {
+            self.note_lost_rows(served as usize);
+        }
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        if l.hold.take().is_some() {
+            l.saw |= LOG_HOLD_CLAIMED;
+        }
+        l.body_held = false;
+        l.accepted = false;
+        l.proposed = false;
+        l.listed.clear();
+        l.candidates.clear();
+        l.measured = None;
+        if !at_root {
+            // The delegate serves on, from its stream.
+            if let Claim::Word(proven) = claim {
+                self.use_word(cfg, i, proven);
+                self.nodes[i].from_final = true;
+            }
+            return;
+        }
+        // (Rows of an older tenure of its own never commit.)
+        l.nodes[i] = OwnLog {
+            starved: l.nodes[i].starved,
+            ..OwnLog::default()
+        };
+        if !fast || prev.released {
+            // The old windows were capped by the lease (or are waited out
+            // under the release's grace): nothing to install.
+            l.fold = Fold::default();
+        } else if claim != Claim::Tail {
+            if cfg.unproven_refuses_memory_only {
+                l.fold.lapsed.clear();
+            } else {
+                l.fold.unsettle();
+            }
+        }
+        self.install_from_fold(cfg, i);
+        self.nodes[i].from_final = claim != Claim::Unproven;
+        if let Claim::Word(proven) = claim {
+            self.use_word(cfg, i, proven);
+        }
+    }
+
+    /// The old root vouches for these: an installed record is settled; one the
+    /// log ends by an expiry at the root becomes a lapsed memory, which is no
+    /// grant and blocks nobody; any other is refused.
+    fn use_word(&mut self, cfg: &LockModel, i: usize, proven: Vec<Grant>) {
+        self.saw |= SAW_FINAL_INSTALLED;
+        self.saw_log(LOG_WORD_USED);
+        let until = self.wait(cfg, i);
+        let at_root = self.owner == Owner::Root;
+        for p in proven {
+            // By the last fact of the id in the log.
+            let expired = at_root
+                && self
+                    .log
+                    .as_ref()
+                    .is_some_and(|l| l.fold.expired.contains(&p.id));
+            let table = &mut self.nodes[i].table;
+            let live = table
+                .iter_mut()
+                .find(|g| g.id == p.id && g.node == p.node && g.mode == p.mode);
+            if let Some(g) = live.filter(|_| at_root) {
+                g.settled = true;
+            } else if table
+                .iter()
+                .any(|g| g.node != p.node && g.mode.conflicts(p.mode))
+            {
+                self.saw_log(LOG_WORD_CONFLICT);
+            } else if expired || cfg.word_unplaced_is_memory {
+                self.remember(i, Grant { until, ..p });
+            } else {
+                self.saw_log(LOG_WORD_UNPLACED);
+            }
+        }
+    }
+
+    fn crash(&mut self, cfg: &LockModel, i: usize) {
+        let node = &mut self.nodes[i];
+        // The horizon is durable before an answer leaves: it covers every
+        // record, and the floor the node itself stood on.
+        let records = node.table.iter().map(|g| g.until).max().unwrap_or(0);
+        node.dropped = node.dropped.max(records).max(node.floor.unwrap_or(0));
+        // (What it installed of a note is forgotten with the process.)
+        if let Some(n) = self.note.as_mut().filter(|n| n.0 as usize == i) {
+            n.0 = NONE;
+        }
+        node.lease = None;
+        node.pc = cfg.scripts[i].len() as u8;
+        node.op = NodeOp::Idle;
+        node.cache = None;
+        node.held = None;
+        node.pending_recalls.clear();
+        node.released.clear();
+        node.table.clear();
+        node.parks.clear();
+        node.lapsed.clear();
+        node.floor = None;
+        node.dtenure = None;
+        node.dmine = None;
+        node.marked = false;
+        if let Some(l) = self.log.as_mut() {
+            l.crashes += 1;
+            l.nodes[i] = OwnLog {
+                journal: std::mem::take(&mut l.nodes[i].journal),
+                down: true,
+                ..OwnLog::default()
+            };
+            if self.reg.holder as usize == i {
+                l.measured = None;
+            }
+        }
+    }
+
+    /// The register's holder (else a listed member) is back: it claims its
+    /// lease again under a new epoch (the node lease makes every restart one), ships what its journal
+    /// holds, and waits out its horizon. Its fold is empty: it admits no late
+    /// renewal of the earlier process's grants.
+    fn restart(&mut self, cfg: &LockModel, i: usize) {
+        if self.reg.holder as usize != i {
+            // A listed member: its tail is on its disk.
+            if let Some(l) = self.log.as_mut() {
+                l.nodes[i].down = false;
+            }
+            return;
+        }
+        let at_root = self.owner == Owner::Root;
+        if at_root {
+            let rows = self.log.as_ref().map_or(0, |l| l.nodes[i].journal.len());
+            self.land(i, rows);
+        }
+        self.reg.epoch += 1;
+        self.renew_lease(cfg, i);
+        let now = self.wait(cfg, i);
+        let end = self.nodes[i].dropped;
+        self.nodes[i].floor = (end > now && !cfg.restart_ignores_horizon).then_some(end);
+        self.reg.marked = self.nodes[i].floor.is_some();
+        self.nodes[i].marked = self.reg.marked;
+        if let Some(l) = self.log.as_mut() {
+            l.nodes[i] = OwnLog::default();
+            l.hold = None;
+            l.listed.clear();
+            l.candidates.clear();
+            l.saw |= LOG_RESTARTED;
+            if at_root {
+                l.fold = Fold::default();
+            }
+        }
+    }
+
+    /// O1: the present owner's records are the fold of its log plus its
+    /// journal. (Not judged while nobody serves: an owner that is down, a
+    /// released register, a root without its lease or past its final word.)
+    fn table_matches_log(&self) -> bool {
+        let Some(l) = self.log.as_deref() else {
+            return true;
+        };
+        let o = self.current_owner();
+        if o == NONE || self.is_down(o as usize) || self.reg.released {
+            return true;
+        }
+        let o = o as usize;
+        if self.owner == Owner::Root
+            && l.hold.is_none()
+            && (self.nodes[o].lease.is_none()
+                || self.nodes[o].final_for.is_some()
+                    && self.nodes[o].final_for == self.lease_key(o))
+        {
+            return true;
+        }
+        let mut fold = l.fold.clone();
+        for r in &l.nodes[o].journal {
+            fold.apply(*r);
+        }
+        let mut ids: Vec<u8> = self.nodes[o].table.iter().map(|g| g.id).collect();
+        ids.sort_unstable();
+        let mut logged: Vec<u8> = fold.live.iter().map(|g| g.id).collect();
+        logged.sort_unstable();
+        ids == logged
+    }
+}
+
+impl Member {
+    /// It takes the next rows of `journal`, up to and with a grant row.
+    fn take_rows(&mut self, cfg: &LockModel, journal: &[Rec]) {
+        if self.tip.is_none() && cfg.judges_tails() {
+            self.tip = Some(journal.len() as u8);
+        }
+        let from = self.have as usize;
+        self.have = journal[from..]
+            .iter()
+            .position(|r| matches!(r, Rec::Grant(_)))
+            .map_or(journal.len(), |at| from + at + 1) as u8;
+    }
+}
+
+/// The answer names a grant its node does not have yet.
+fn names_a_mint(m: &Msg) -> bool {
+    matches!(m, Msg::LockReply { .. } | Msg::Rotated { .. })
+}
+
+/// A logged grant as a record of the owner that installs it.
+fn stamped(g: &Logged, until: i16) -> Grant {
+    Grant {
+        node: g.node,
+        mode: g.mode,
+        until,
+        id: g.id,
+        recalled: false,
+        proven: false,
+        carried: false,
+        settled: g.settled,
     }
 }
