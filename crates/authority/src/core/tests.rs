@@ -42325,12 +42325,27 @@ mod locks {
     /// inside it keeps it. A row that no note names is the same.
     #[test]
     fn a_root_restarted_inside_the_fence_of_unknown_locks_keeps_it() {
-        for why in ["a note", "a stream's row", "a subtree's row"] {
+        for why in [
+            "a note",
+            "a note alone",
+            "a stream's row",
+            "a subtree's row",
+        ] {
             let (mut r, dir, f, _) = recalling_root(5_000);
             r.manual_horizon = true;
             let until = r.clk().wait.plus(5_000);
             let out = if why == "a note" {
                 release_batch(&mut r, 100, Default::default(), true)
+            } else if why == "a note alone" {
+                // (It ends the stream where the root is: no row comes.)
+                let g = &r.core.dl.gens[&7];
+                let note = constellation_meta::locks::ReleaseNote {
+                    dirs: g.dirs.keys().copied().collect(),
+                    end_at: Some(g.cursor),
+                    locks_unknown: true,
+                    ..Default::default()
+                };
+                deliver_stream(&mut r, 3, 7, Vec::new(), Some(note))
             } else {
                 let cursor = r.core.dl.gens[&7].cursor;
                 let released = if why == "a subtree's row" {
