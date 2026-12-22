@@ -44,6 +44,8 @@ const UPSTREAM_SYNC_ERROR: &str = "Unable to sync data";
 
 struct Disk {
     root: PathBuf,
+    /// Where `object_store` keeps each object.
+    files: LocalFileSystem,
     sync: Box<SyncFn>,
     failed: AtomicBool,
 }
@@ -88,35 +90,40 @@ impl Disk {
     }
 
     /// Sync every directory from the one holding `location` up to the
-    /// root. One that is gone held nothing any more.
-    fn sync_dirs(&self, location: &Path) -> object_store::Result<()> {
-        let path = self.file(location);
+    /// root: `false` when one of them is gone (it held nothing any more).
+    fn sync_dirs(&self, location: &Path) -> object_store::Result<bool> {
+        let path = self.files.path_to_filesystem(location)?;
+        let mut all = true;
         for dir in path.ancestors().skip(1) {
-            self.sync_one(dir)?;
+            all &= self.sync_one(dir)?;
             if dir == self.root {
                 break;
             }
         }
         // A failure another request met while these ran may have taken
         // the report of a lost write from them.
-        self.check()
+        self.check()?;
+        Ok(all)
     }
 
     /// Make the object at `location` durable: `false` when there is none.
     fn persist(&self, location: &Path) -> object_store::Result<bool> {
         self.check()?;
-        if !self.sync_one(&self.file(location))? {
+        if !self.sync_one(&self.files.path_to_filesystem(location)?)? {
             return Ok(false);
         }
-        self.sync_dirs(location)?;
-        Ok(true)
+        self.sync_dirs(location)
     }
+}
 
-    fn file(&self, location: &Path) -> PathBuf {
-        let mut path = self.root.clone();
-        path.extend(location.parts().map(|p| p.as_ref().to_string()));
-        path
-    }
+/// Whether a `GET` of `location` may be taken for "it is stored": a node
+/// that reads its own log segment back retires the journal rows in it. The
+/// content-addressed data is asked for with a `HEAD` or a create.
+fn read_claims(location: &Path) -> bool {
+    !location
+        .parts()
+        .next()
+        .is_some_and(|p| matches!(p.as_ref(), "chunks" | "packs" | "blobs"))
 }
 
 fn error(message: impl Into<String>) -> object_store::Error {
@@ -150,8 +157,14 @@ async fn written<T>(
     r: object_store::Result<T>,
 ) -> object_store::Result<T> {
     match disk.note(r) {
-        // Gone again since: deleted by somebody, after this write.
-        Ok(done) => persist(disk, location).await.map(|_| done),
+        // An object gone since is not stored, whoever removed it.
+        Ok(done) => {
+            if persist(disk, location).await? {
+                Ok(done)
+            } else {
+                Err(error(format!("{location} was removed while being written")))
+            }
+        }
         Err(e @ object_store::Error::AlreadyExists { .. }) => {
             if persist(disk, location).await? {
                 Err(e)
@@ -199,15 +212,17 @@ impl LocalDirStore {
                 Err(e) => return Err(io(e)),
             }
         }
+        let inner = LocalFileSystem::new_with_prefix(&root)?
+            .with_automatic_cleanup(true)
+            .with_fsync(true);
         Ok(Self {
-            inner: LocalFileSystem::new_with_prefix(&root)?
-                .with_automatic_cleanup(true)
-                .with_fsync(true),
             disk: Arc::new(Disk {
+                files: inner.clone(),
                 root,
                 sync,
                 failed: AtomicBool::new(false),
             }),
+            inner,
         })
     }
 }
@@ -288,9 +303,9 @@ impl ObjectStore for LocalDirStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         // A `HEAD` is how an upload learns that it may skip the bytes.
-        let head = options.head;
+        let claims = options.head || read_claims(location);
         let found = self.inner.get_opts(location, options).await?;
-        if head && !persist(&self.disk, location).await? {
+        if claims && !persist(&self.disk, location).await? {
             return Err(object_store::Error::NotFound {
                 path: location.to_string(),
                 source: "removed while being looked at".into(),

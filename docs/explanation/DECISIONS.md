@@ -10726,7 +10726,9 @@ repeated its inos:
   and opening the bucket syncs the names leading to it, within its file
   system. After a failed `fsync` the process refuses every further write and
   `HEAD` until it is started again, because the kernel reports a lost write
-  once. `GET` and `LIST` claim nothing about the disk. All prefixes, no
+  once. A `GET` syncs too, except of the content-addressed data (`chunks/`,
+  `packs/`, `blobs/`): a node that reads its own log segment back retires the
+  journal rows in it. `LIST` claims nothing about the disk. All prefixes, no
   option to turn it off. A mount record's nonce is still confirmed only by a
   write of this mount that returned, never by a read.
 - **Upgrade note.** The binary that preceded the nonce (never deployed) wrote

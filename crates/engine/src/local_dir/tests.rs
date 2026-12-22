@@ -17,6 +17,8 @@ struct Platter {
     dirs: BTreeMap<PathBuf, BTreeSet<(String, u64)>>,
     /// Fail the next sync, once.
     fail: bool,
+    /// Remove the next file asked to be synced, once.
+    vanish: bool,
 }
 
 impl Platter {
@@ -25,6 +27,10 @@ impl Platter {
             return Err(io::Error::other("injected fsync failure"));
         }
         let meta = std::fs::metadata(path)?;
+        if meta.is_file() && std::mem::take(&mut self.vanish) {
+            std::fs::remove_file(path)?;
+            return Err(io::ErrorKind::NotFound.into());
+        }
         if meta.is_dir() {
             let mut entries = BTreeSet::new();
             for entry in std::fs::read_dir(path)? {
@@ -179,7 +185,9 @@ async fn an_object_reported_there_survives_a_power_cut() {
     b.plant("chunks/ab/cd/created", BODY);
     b.plant("chunks/ef/01/headed", BODY);
     b.plant("copies/there", BODY);
-    b.plant("log/p0/unasked", BODY);
+    b.plant("copies/source", BODY);
+    b.plant("log/p0/read", BODY);
+    b.plant("chunks/99/00/unasked", BODY);
     let r = b
         .store
         .put_opts(&"chunks/ab/cd/created".into(), BODY.into(), create())
@@ -191,18 +199,23 @@ async fn an_object_reported_there_survives_a_power_cut() {
     b.store.head(&"chunks/ef/01/headed".into()).await.unwrap();
     let r = b
         .store
-        .copy_if_not_exists(&"log/p0/unasked".into(), &"copies/there".into())
+        .copy_if_not_exists(&"copies/source".into(), &"copies/there".into())
         .await;
     assert!(
         matches!(r, Err(object_store::Error::AlreadyExists { .. })),
         "{r:?}"
     );
+    // A node that reads its own segment back retires the rows in it.
+    b.store.get(&"log/p0/read".into()).await.unwrap();
+    // Reading data claims nothing.
+    b.store.get(&"chunks/99/00/unasked".into()).await.unwrap();
     b.power_cut();
+    assert_eq!(b.read("log/p0/read").as_deref(), Some(BODY));
     assert_eq!(b.read("chunks/ab/cd/created").as_deref(), Some(BODY));
     assert_eq!(b.read("chunks/ef/01/headed").as_deref(), Some(BODY));
     assert_eq!(b.read("copies/there").as_deref(), Some(BODY));
     // The model does lose what nobody synced.
-    assert_eq!(b.read("log/p0/unasked"), None);
+    assert_eq!(b.read("chunks/99/00/unasked"), None);
 }
 
 #[tokio::test]
@@ -222,6 +235,50 @@ async fn a_delete_survives_a_power_cut() {
     assert!(!named("holds/1"), "holds/1 comes back");
     assert!(!named("gc"), "gc/a/b comes back");
     assert!(named("holds/2"));
+}
+
+/// Names `object_store` could map to a file in its own way: the file this
+/// store syncs is the one it wrote.
+#[tokio::test]
+async fn every_name_is_synced_where_it_was_written() {
+    let b = Bucket::new();
+    let names = [
+        "exports/a%b c#d",
+        "exports/100%/..hidden",
+        "inbox/node 1/x?y=1&z",
+        "snaps/é%2F/{a}|b^c~d",
+        "snaps/a:b*c\"d<e>f",
+    ];
+    let keys: Vec<Path> = names
+        .iter()
+        .map(|n| Path::from(*n))
+        .chain(["exports/a%20b", "exports/%2e%2e/x y"].map(|n| Path::parse(n).unwrap()))
+        .collect();
+    for key in &keys {
+        b.store.put(key, BODY.into()).await.unwrap();
+        b.store.head(key).await.unwrap();
+    }
+    b.power_cut();
+    for key in &keys {
+        let got = b.store.get(key).await.unwrap().bytes().await.unwrap();
+        assert_eq!(&got[..], BODY, "{key}");
+    }
+}
+
+/// An object removed before it could be synced was not stored.
+#[tokio::test]
+async fn a_write_that_is_gone_before_its_sync_is_an_error() {
+    let b = Bucket::new();
+    for (key, opts) in [
+        ("chunks/aa/bb/x", create()),
+        ("holds/1", PutOptions::default()),
+    ] {
+        b.platter.lock().unwrap().vanish = true;
+        let r = b.store.put_opts(&key.into(), BODY.into(), opts).await;
+        assert!(r.is_err(), "{key}: {r:?}");
+    }
+    // Not a failed sync: the store goes on.
+    b.store.put(&"holds/2".into(), BODY.into()).await.unwrap();
 }
 
 /// A sync that failed is an error, and the next one answering does not make
@@ -252,8 +309,9 @@ async fn a_failed_sync_is_never_taken_back() {
         .is_err());
     assert!(b.store.put_multipart(&"blobs/big".into()).await.is_err());
     assert!(b.store.delete(&"holds/1".into()).await.is_err());
-    // Reading claims nothing about the disk.
-    assert!(b.store.get(&"holds/1".into()).await.is_ok());
+    // A segment read back would retire rows; data read claims nothing.
+    assert!(b.store.get(&"holds/1".into()).await.is_err());
+    assert!(b.read("holds/1").is_some());
 }
 
 /// A sync that fails under a `HEAD` or a delete is an error too.
