@@ -5245,17 +5245,25 @@ without that row, the answered op was lost.
   and a strand empties the journal (it lowers the index in the same
   transaction). An append that the root's group holds, under its own tenure,
   counts too.
-- *An op waits for* the rows its `deps` name; every append at or below the
-  append tip when it was submitted (a row is readable only once it is applied,
-  so its client can have read those); and any append that touches what it acts
-  on, however new. A newer append does not hold it, so a peer that never stops
-  writing does not either. The mark alone is not enough: it does not see an
-  append that a strand took while the op waited; the `deps` do.
+- *An op waits for* the rows its `deps` name, and for any append that touches
+  what it acts on, however new. The `deps` of this node's own op name, beside
+  what the session names, every append of another node's stream that the store
+  holds unshipped when the op is submitted (a row is readable only once it is
+  applied, so the op's client can have read those). They count against the cap of
+  the `deps` as any stream does ([ADR-69](#adr-69-an-op-whose-causal-past-overflows-the-stream-table-is-held-at-its-requester) holds an op past it). A newer
+  append does not hold the op, so a peer that never stops writing does not either.
+- *If a strand takes such a row back*, the op waits until the row returns. If the
+  log ends the row's stream without it, the op is refused for good at once
+  (`EIO`, journaled), and does not run on `deps` taken afresh. (A peer's op is
+  sent back, as any executor does: its requester replays its own rows first.)
+- *An op that already has an outcome* is answered with it and waits for nothing.
 - *Where*: one rule, `Meta::stream_premise`, judged where the row is journaled
   (`Meta::begin_local`, under the store's writer lock), whoever executes. The
   core asks it first and parks the op. The fast path is stricter: any unshipped
   append sends the op to the core. Refusals, releases and cuts run no op and do
-  not wait.
+  not wait; any other row of the stream that comes without its op is refused. A
+  peer's op waits at most as long as any parked forward may and is then sent back
+  to its requester, which asks again until its own deadline.
 - *What gets slower, and when*: the root's own ops in its own sticky subtree,
   while a peer writes in **another** subtree: they wait for the peer's latest
   append to reach S3, even when the two are unrelated. In the simulation (S3 at
@@ -5264,7 +5272,7 @@ without that row, the answered op was lost.
   wrote in the root's own subtree. (By the rule, a peer that forwards ops there
   and also has a stream of its own waits in the same way; not measured.)
 - *When S3 is unreachable* and a peer has written since the last ship, own ops
-  wait until S3 is back, a new root takes over, or their deadline passes;
+  wait until S3 is back, their premise is settled by a new root, or their deadline passes;
   before, they were answered at once. An op whose deadline passes is refused for
   good (`EIO`) without having run, and never runs later. Each waiting op holds
   its caller's thread until then.
@@ -5279,13 +5287,17 @@ without that row, the answered op was lost.
 - A row answered before the upgrade, on an append that had not shipped, until
   that append ships.
 - A client that reads a peer's row at the root, and writes only **after** a
-  deposition stranded the row: the strand lowers the session, so nothing orders
-  the write after the row. Every write that takes its `deps` from the session is
+  deposition stranded the row, or the log ended the row's stream without it: that
+  lowers the session, so nothing orders the write after the row. Every write that takes its `deps` from the session is
   affected, not only the own stream. The peer still has the row and streams it
   again, unless its stream has ended without it.
 - Such a read is meant to wait for the row's commit (`Meta::durability_pending`).
   It does not when its wait runs out of budget (a default read is then served, a
   strict one fails), or between the loss of the lease and the strand.
+- An op that was waiting elsewhere (sent to a root that is gone, or held for the
+  cap of its `deps`) when a row it names was lost, and comes to the own stream
+  after that: it takes its `deps` afresh, as in any other stream
+  (`Core::hold_for_lost_deps`).
 - A deposed root asked to seal a peer's stream answers "nothing held" while the
   append is still in its journal, because the seal reads the copies and the
   strand has not run (`Core::on_deleg_seal`). No own-stream op answered under
