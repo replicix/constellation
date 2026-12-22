@@ -157,7 +157,25 @@ mod tests {
 
     #[tokio::test]
     async fn protected_objects_are_only_ever_created() {
-        let store = guarded(Arc::new(InMemory::new()));
+        only_ever_creates(guarded(Arc::new(InMemory::new()))).await;
+    }
+
+    /// The store a `file://` bucket opens has the guard too, and what it
+    /// refused left the files as they were.
+    #[tokio::test]
+    async fn a_local_bucket_only_ever_creates_protected_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket = dir.path().join("bucket");
+        let url = format!("file://{}", bucket.display());
+        let store = crate::backend::open_backend(&url).await.unwrap();
+        only_ever_creates(store).await;
+        for prefix in ["chunks", "blobs", "packs", "snaps", "log", "commits"] {
+            let body = std::fs::read(bucket.join(prefix).join("x")).unwrap();
+            assert_eq!(body, b"first", "{prefix}");
+        }
+    }
+
+    async fn only_ever_creates(store: Arc<dyn ObjectStore>) {
         let before = refused_writes();
         for prefix in ["chunks", "blobs", "packs", "snaps", "log", "commits"] {
             let key = Path::from(format!("{prefix}/x"));
