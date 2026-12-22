@@ -1072,17 +1072,27 @@ impl NodeHandle {
             let root_lane = env.deleg_root_lane;
             env.bus.set_tap(
                 id,
-                Arc::new(move |from: NodeId, msg: &PeerMsg| {
+                Arc::new(move |from: NodeId, msg: &mut PeerMsg| {
                     let Some(bus) = bus.upgrade() else {
                         return;
                     };
                     match msg {
                         PeerMsg::DelegRenewed {
-                            gen, round, ttl_ms, ..
+                            gen,
+                            round,
+                            ttl_ms,
+                            arrived,
+                            ..
                         }
                         | PeerMsg::DelegRenewedOffCore {
-                            gen, round, ttl_ms, ..
+                            gen,
+                            round,
+                            ttl_ms,
+                            arrived,
+                            ..
                         } => {
+                            // As the daemon's P2P service does.
+                            *arrived = Some(clock.now().honour);
                             if *ttl_ms > 0 {
                                 shared
                                     .granted_ttl
@@ -2336,6 +2346,7 @@ fn answer_deleg_renewal(
                     gen,
                     round,
                     ttl_ms,
+                    arrived: None,
                 },
             );
         }

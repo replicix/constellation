@@ -1200,6 +1200,8 @@ pub enum PeerMsg {
         gen: u64,
         round: u64,
         ttl_ms: u64,
+        /// As [`PeerMsg::DelegRenewed::arrived`].
+        arrived: Option<HonourMs>,
     },
     DelegRenewed {
         req: OpId,
@@ -1248,6 +1250,12 @@ pub enum PeerMsg {
         /// it gives only because it cannot grant now (no lease, a window
         /// closed). A non-stealable stream stops on the first only.
         ends: bool,
+        /// When this answer reached the node, on its honour clock: stamped by
+        /// the P2P service, not sent. It may wait for a core stuck in a step,
+        /// and what the delegate's window says of the time before it is judged
+        /// by its arrival (`Core::deleg_answer_arrived`), nothing else is.
+        /// `None`: not known.
+        arrived: Option<HonourMs>,
     },
     /// Plan 46 M1.2 step 10: the root asks the holder of stream `gen` to
     /// release the subtrees `dirs` (every one of the stream's: a recall of

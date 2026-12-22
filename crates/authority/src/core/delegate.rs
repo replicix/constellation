@@ -1177,6 +1177,9 @@ pub(crate) struct DelegateState {
     /// ([`Core::deleg_loss_due`]); `last_renew_sent` also moves with the
     /// lane's unanswered registrations, which postpone only the lane.
     pub answered_sent: HonourMs,
+    /// The arrival of the last renewal answer judged
+    /// ([`Core::deleg_answer_arrived`]).
+    pub answer_judged: HonourMs,
     /// The period the core renews at (`on_deleg_renewed` arms its next
     /// timer so: a quarter of the ttl while the generation has lock
     /// grants out, else half); `0` before the first answer, when the
@@ -3983,6 +3986,7 @@ impl Core {
                     read_until: HonourMs(0),
                     last_renew_sent: HonourMs(0),
                     answered_sent: HonourMs(0),
+                    answer_judged: HonourMs(0),
                     renew_period_ms: 0,
                     lapse_timer: None,
                     lapsed: false,
@@ -5424,7 +5428,7 @@ impl Core {
     }
 
     /// Whether nobody can have been granted a lock over this node's grants
-    /// under `d` up to `now`: the root (or one it lost the end of the
+    /// under `d` up to `at`: the root (or one it lost the end of the
     /// generation with) may end the stream and grant its locks to others
     /// without a word to this node, but not within this span of the last
     /// renewal it answered. Counted from that renewal's send, on this node's
@@ -5434,12 +5438,12 @@ impl Core {
     /// root's answer; `until` is two margins before that. A non-stealable one
     /// can be abandoned at any time, but its locks are granted again only
     /// `lock_ttl + margin` after the end ([`Self::lock_on_generation_outwaited`]).
-    fn deleg_locks_vouched(&self, d: &DelegateState, now: Now) -> bool {
+    fn deleg_locks_vouched(&self, d: &DelegateState, at: HonourMs) -> bool {
         if d.non_stealable {
             let span = (self.lock_ttl_ms() - self.lock_margin_ms()).max(0) as u64;
-            d.answered_sent >= d.installed && now.honour < d.answered_sent.plus(span)
+            d.answered_sent >= d.installed && at < d.answered_sent.plus(span)
         } else {
-            now.honour < d.until
+            at < d.until
         }
     }
 
@@ -5448,7 +5452,7 @@ impl Core {
     /// (ADR-55) needs no answers while its lease lasts: nobody else can end it.
     pub(crate) fn deleg_locks_proven(&self, now: Now, gen: u64) -> bool {
         self.dl.mine.get(&gen).is_some_and(|d| {
-            self.deleg_locks_vouched(d, now)
+            self.deleg_locks_vouched(d, now.honour)
                 || (d.non_stealable && self.lease.usable(now, &self.cfg))
         })
     }
@@ -5461,12 +5465,45 @@ impl Core {
         }
     }
 
+    /// Up to when the answer now processed says that the root had `gen`: its
+    /// arrival, as the root gave it before that. The core may process it much
+    /// later (it was stuck in a step, and the answers its lane got meanwhile
+    /// waited for it), when the window it was to extend is over. Without a
+    /// stamp, or if the answers come out of order, the time of processing:
+    /// processing is never earlier than arrival, so a window still open then
+    /// proves that there was no gap.
+    fn deleg_answer_arrived(&mut self, now: Now, arrived: Option<HonourMs>, gen: u64) -> HonourMs {
+        let Some(d) = self.dl.mine.get_mut(&gen) else {
+            return now.honour;
+        };
+        let at = arrived
+            .filter(|at| *at >= d.answer_judged)
+            .unwrap_or(now.honour);
+        d.answer_judged = at;
+        at
+    }
+
     /// The answer to the renewal sent at `sent` is about to open `gen`'s window
-    /// again. If it ran out before, the locks start over as a new stream's do:
+    /// again. If it ran out before the answer came
+    /// ([`Self::deleg_answer_arrived`]), the locks start over as a new stream's do:
     /// nothing is vouched for, and no lock is granted before the root's core
     /// has said (in this answer, if it is the core's) what may still be out.
-    fn deleg_reopen_locks(&mut self, now: Now, gen: u64, sent: HonourMs, replica: &dyn Replica) {
-        if self.deleg_locks_proven(now, gen) {
+    fn deleg_reopen_locks(
+        &mut self,
+        now: Now,
+        arrived: Option<HonourMs>,
+        gen: u64,
+        sent: HonourMs,
+        replica: &dyn Replica,
+    ) {
+        let at = self.deleg_answer_arrived(now, arrived, gen);
+        if self.deleg_locks_proven(now, gen)
+            || self
+                .dl
+                .mine
+                .get(&gen)
+                .is_some_and(|d| self.deleg_locks_vouched(d, at))
+        {
             return;
         }
         self.lock_unsettle_generation(gen, replica);
@@ -5495,7 +5532,7 @@ impl Core {
             .dl
             .mine
             .iter()
-            .filter(|(_, d)| !self.deleg_locks_vouched(d, now))
+            .filter(|(_, d)| !self.deleg_locks_vouched(d, now.honour))
             .map(|(gen, _)| *gen)
             .collect();
         for gen in over {
@@ -10331,6 +10368,7 @@ impl Core {
             lock_carry,
             sent_at: now.wall.0,
             ends: ends && ttl_ms == 0,
+            arrived: None,
         };
         self.deleg_answer_renewal(now, from, hold.filter(|_| ttl_ms > 0), msg, out);
     }
@@ -11087,6 +11125,7 @@ impl Core {
     pub(crate) fn on_deleg_renewed(
         &mut self,
         now: Now,
+        arrived: Option<HonourMs>,
         from: NodeId,
         req: OpId,
         gen: u64,
@@ -11159,7 +11198,7 @@ impl Core {
                 }
                 return true;
             }
-            self.deleg_late_renewed(now, req, gen, ttl_ms, replica, out);
+            self.deleg_late_renewed(now, arrived, req, gen, ttl_ms, replica, out);
             return true;
         }
         let Some((g, ReqKind::Renew)) = self.dl.by_req.remove(&req) else {
@@ -11188,7 +11227,7 @@ impl Core {
             self.deleg_renewal_refused(now, gen, ends, replica, out);
             return true;
         }
-        self.deleg_granted(now, gen, sent, ttl_ms, replica, out);
+        self.deleg_granted(now, arrived, gen, sent, ttl_ms, replica, out);
         true
     }
 
@@ -11256,9 +11295,11 @@ impl Core {
     /// (a quarter with lock grants out), re-arm the lapse watch. The root's
     /// core's answer, or its P2P service's off-core one
     /// ([`Core::on_deleg_renewed_off_core`]).
+    #[allow(clippy::too_many_arguments)]
     fn deleg_granted(
         &mut self,
         now: Now,
+        arrived: Option<HonourMs>,
         gen: u64,
         sent: HonourMs,
         ttl_ms: u64,
@@ -11268,7 +11309,7 @@ impl Core {
         if !self.deleg_note_held_here(now, gen, replica) {
             return;
         }
-        self.deleg_reopen_locks(now, gen, sent, replica);
+        self.deleg_reopen_locks(now, arrived, gen, sent, replica);
         let d = self.dl.mine.get_mut(&gen).expect("present");
         // Measured from the send (M8's discipline): honoured until
         // `sent + ttl − margin` on this clock.
@@ -11387,6 +11428,7 @@ impl Core {
     pub(crate) fn on_deleg_renewed_off_core(
         &mut self,
         now: Now,
+        arrived: Option<HonourMs>,
         from: NodeId,
         req: OpId,
         gen: u64,
@@ -11427,7 +11469,7 @@ impl Core {
             // A lane's request, or one the core gave up waiting for: a late
             // answer, extension only; its full answer, if it comes, is
             // counted as late too.
-            self.deleg_extend_late(now, gen, sent, ttl_ms, replica, out);
+            self.deleg_extend_late(now, arrived, gen, sent, ttl_ms, replica, out);
             return;
         }
         // The core's own request in flight: complete for the schedule, its
@@ -11448,7 +11490,7 @@ impl Core {
                 off_core: true,
             },
         );
-        self.deleg_granted(now, gen, sent, ttl_ms, replica, out);
+        self.deleg_granted(now, arrived, gen, sent, ttl_ms, replica, out);
     }
 
     /// The answer to a renewal [`Core::deleg_expire_inflight`] stopped
@@ -11456,9 +11498,11 @@ impl Core {
     /// renewal's send, as an answer in time would have been (the root
     /// counts from its receipt, which is later). A refusal is left to the
     /// renewal in flight, or the next: the log ends a generation.
+    #[allow(clippy::too_many_arguments)]
     fn deleg_late_renewed(
         &mut self,
         now: Now,
+        arrived: Option<HonourMs>,
         req: OpId,
         gen: u64,
         ttl_ms: u64,
@@ -11475,15 +11519,17 @@ impl Core {
         if let Some(d) = self.dl.mine.get_mut(&gen) {
             d.core_answer_sent = Some(late.sent);
         }
-        self.deleg_extend_late(now, gen, late.sent, ttl_ms, replica, out);
+        self.deleg_extend_late(now, arrived, gen, late.sent, ttl_ms, replica, out);
     }
 
     /// A granted renewal sent at `sent` that did not count in time (a late
     /// answer, the lane's, an off-core one): the grant is honoured from that
     /// send, as an answer in time would have been. Extension only.
+    #[allow(clippy::too_many_arguments)]
     fn deleg_extend_late(
         &mut self,
         now: Now,
+        arrived: Option<HonourMs>,
         gen: u64,
         sent: HonourMs,
         ttl_ms: u64,
@@ -11497,7 +11543,7 @@ impl Core {
         if d.stopped {
             return;
         }
-        self.deleg_reopen_locks(now, gen, sent, replica);
+        self.deleg_reopen_locks(now, arrived, gen, sent, replica);
         let Some(d) = self.dl.mine.get_mut(&gen) else {
             return;
         };
@@ -14651,6 +14697,11 @@ impl Core {
     /// releasing the lease of a root that had just recalled `d1`), and the
     /// handed-back grants' renewals were refused until they lapsed under
     /// their holders' I/O.
+    ///
+    /// Nor is it only that: a lease under which the root granted no lock
+    /// itself tells its next holder so, and the delegate, which gave its
+    /// grants back, may be the next holder. It granted the lock again under
+    /// their holder's I/O (sim `locks-release-in-recall`).
     ///
     /// So a release waits for every generation whose recall is in flight
     /// to end here: drained, or outwaited by its expiry. The wait ids for

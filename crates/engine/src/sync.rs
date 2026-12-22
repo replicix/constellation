@@ -517,6 +517,8 @@ pub enum SyncRequest {
         gen: u64,
         round: u64,
         ttl_ms: u64,
+        /// Its receipt here, on the honour clock.
+        arrived: constellation_authority::HonourMs,
     },
     /// Plan 41 R2, root: this node's P2P service extended delegate `from`'s
     /// window of `gen` off the core by `ttl_ms` ([`Event::DelegRenewAnsweredOffCore`]).
@@ -561,6 +563,8 @@ pub enum SyncRequest {
         lock_carry: Vec<(constellation_meta::locks::GrantId, u64)>,
         sent_at: i64,
         ends: bool,
+        /// Its receipt here, on the honour clock.
+        arrived: constellation_authority::HonourMs,
     },
     /// Plan 46 M1.2 step 10: the root asks this node to release subtrees of
     /// a stream it holds; the delegate answers in its stream.

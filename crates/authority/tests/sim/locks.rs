@@ -74,6 +74,9 @@ pub struct LockCounters {
     /// Of those, refused by the owner fence alone (the lock file's own
     /// fence had lifted: a new grant arrived after the lapse).
     pub owner_fenced_ios: u64,
+    /// Of those, the ones after which a client of another node did its I/O
+    /// under a lock that conflicts with the lost one: it was free again.
+    pub fenced_then_free: u64,
     /// `local_set` found another local owner in the way.
     pub local_conflicts: u64,
     /// `Control::Lock` answers.
@@ -286,6 +289,9 @@ struct GhostInner {
     /// `(node, mode, simulated ms)`: what a parked client that resumes is
     /// checked against (`check_resume`).
     grants_seen: BTreeMap<u64, Vec<(NodeId, LockMode, u64)>>,
+    /// Locks lost under a client `(inode, node, mode)`, until another node is
+    /// seen to have it ([`LockCounters::fenced_then_free`]).
+    lost: Vec<(u64, NodeId, LockMode)>,
 }
 
 /// The mutual-exclusion ghost and the lock clients' counters.
@@ -503,6 +509,11 @@ impl LockGhost {
         self.with(|g| g.counters)
     }
 
+    /// The critical sections: when each began and ended (`None`: not left).
+    pub fn sections(&self) -> Vec<(u64, Option<u64>)> {
+        self.with(|g| g.io_history.iter().map(|e| (e.4, e.5)).collect())
+    }
+
     pub fn violations(&self) -> Vec<String> {
         self.with(|g| g.violations.clone())
     }
@@ -703,8 +714,17 @@ impl LockGhost {
                 since_ms: at_ms,
             });
             g.violations.extend(found);
+            let lost = g.lost.len();
+            g.lost
+                .retain(|(i, n, m)| *i != ino || *n == node || !m.conflicts(mode));
+            g.counters.fenced_then_free += (lost - g.lost.len()) as u64;
             g.io_history.push((ino, node, thread, mode, at_ms, None));
         });
+    }
+
+    /// A client of `node` lost its lock in `mode` on `ino`: its I/O is fenced.
+    pub fn lost(&self, ino: u64, node: NodeId, mode: LockMode) {
+        self.with(|g| g.lost.push((ino, node, mode)));
     }
 
     /// A client of `node` was told it holds a grant in `mode` on `ino`.
@@ -1455,6 +1475,7 @@ pub async fn client_lock(
                     c.owner_fenced_ios += 1;
                 }
             });
+            ghost.lost(ino, node, step.mode);
             if entered {
                 ghost.leave(ino, node, thread, clock.elapsed_ms(), "fenced");
             } else {

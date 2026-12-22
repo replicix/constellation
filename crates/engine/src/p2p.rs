@@ -907,6 +907,8 @@ impl constellation_net::PeerService for P2pBridge {
         sent_at: i64,
         ends: bool,
     ) {
+        // Before anything that can wait: a stuck core takes it much later.
+        let arrived = constellation_platform::clock::protocol().honour();
         if crate::fault::p2p_denied(from) {
             return;
         }
@@ -934,6 +936,7 @@ impl constellation_net::PeerService for P2pBridge {
             lock_carry: crate::locks::carry_of(&lock_carry),
             sent_at,
             ends,
+            arrived,
         });
     }
 

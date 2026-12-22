@@ -56,6 +56,9 @@ pub enum FaultKind {
     /// journal after `restart_ms`. The next holder takes over a released,
     /// unexpired lease: a lock grace on the whole namespace.
     ShutdownHolder { restart_ms: u64 },
+    /// The current lease holder flushes and releases the lease, and runs on
+    /// (`Control::Flush`: what it does before its host suspends).
+    FlushHolder,
     /// Plan 30 §M14: delegate directory `dir` (by name under the root)
     /// to the lowest live node that is not the lease holder, through the
     /// holder, retrying until it answers (up to `within_ms`). `sticky`:
@@ -995,6 +998,10 @@ pub struct SimConfig {
     /// the delegate's request timeout (`stress-ng-fs-nodes`). `(0, 0)`:
     /// none.
     pub deleg_answer_delay: (u64, u64),
+    /// A delegate's answer to the root's request to release its subtrees (the
+    /// batch that hands the lock grants back) takes this much longer: a recall
+    /// is in flight for at least that long. 0: none.
+    pub release_answer_delay_ms: u64,
     /// The seal gap's witness: every `SealTail` a claimant sends is held
     /// back this long, so a renewal of the holder that lands after the
     /// claimant's lease read lands before the seal. (Test only; the
@@ -1686,6 +1693,7 @@ impl Default for SimConfig {
             lock_writes: false,
             lock_data_dir: None,
             deleg_answer_delay: (0, 0),
+            release_answer_delay_ms: 0,
             seal_after_read_ms: 0,
             request_delay_to: None,
             tag_check_at_write: true,
@@ -1948,6 +1956,9 @@ pub struct Report {
     pub trunc_files_checked: usize,
     /// Plan 30 §M14: what the lock clients saw.
     pub locks: super::locks::LockCounters,
+    /// Every lock section done, in the order they began: when, and until when
+    /// (`None`: never left).
+    pub lock_sections: Vec<(u64, Option<u64>)>,
     /// Fix "capture under an epoch hold": the chunk model's counters
     /// (`chunks.rs`): writes, chunks uploaded, remote rows enrolled and
     /// acked, ship plans seen deferring, transactions dropped by the
@@ -4628,6 +4639,28 @@ async fn run_fault(cluster: Arc<Cluster>, fault: ScheduledFault, log: Arc<Mutex<
             cluster.host_resumed(holder).await;
             cluster.restart(holder, Some(meta));
         }
+        FaultKind::FlushHolder => {
+            let holder = read_lease(&cluster.env.bucket)
+                .await
+                .map(|l| l.holder)
+                .filter(|h| *h != 0 && cluster.ids().contains(h) && cluster.get(*h).alive());
+            let Some(holder) = holder else {
+                note(format!("t={} flush-holder: no live holder", fault.at_ms));
+                return;
+            };
+            let done = cluster
+                .get(holder)
+                .control(constellation_authority::Control::Flush);
+            let flushed = matches!(
+                tokio::time::timeout(Duration::from_secs(10), done).await,
+                Ok(Ok(Ok(_)))
+            );
+            note(format!(
+                "t={} holder {holder} flushed ({flushed}), asked at t={}",
+                cluster.env.clock.elapsed_ms(),
+                fault.at_ms
+            ));
+        }
         FaultKind::DelegateDir {
             dir,
             within_ms,
@@ -7290,6 +7323,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     bus.set_mirror_drop(cfg.lock_mirror_drop, cfg.lock_mirror_drop_from_ms);
     bus.set_hold_answer_loss(cfg.epoch_hold_answer_lost);
     bus.set_deleg_answer_delay(cfg.deleg_answer_delay);
+    bus.set_release_answer_delay_ms(cfg.release_answer_delay_ms);
     bus.set_seal_tail_delay_ms(match cfg.seal_after_read_ms {
         0 => std::env::var("AUTHORITY_SIM_SEAL_AFTER_READ_MS")
             .ok()
@@ -8326,6 +8360,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     }
     // Plan 30 §M14: mutual exclusion.
     report.locks = cluster.locks.counters();
+    report.lock_sections = cluster.locks.sections();
     // F1: no held write landed inside another node's critical section,
     // nor over another node's newer acknowledged turn (unless rolled back
     // since).

@@ -600,6 +600,8 @@ fn replay_seed() {
         }
         Ok("locks-delegated-partition") => locks_delegated_partition_config(),
         Ok("locks-release-note-successor") => locks_release_note_successor_config(),
+        Ok("locks-outwaited-end-lost") => locks_outwaited_end_lost_config(),
+        Ok("locks-release-in-recall") => locks_release_in_recall_config(),
         Ok("locks-released-writes") => with_lock_writes(locks_released_delegated_config(), "d2"),
         Ok("locks-failover-backup-writes") => with_lock_writes(locks_failover_backup_config(), ""),
         Ok("locks-writes") => with_lock_writes(locks_config(), ""),
@@ -9874,6 +9876,8 @@ fn base_config(label: &str) -> SimConfig {
         }
         "locks-delegated-partition" => locks_delegated_partition_config(),
         "locks-release-note-successor" => locks_release_note_successor_config(),
+        "locks-outwaited-end-lost" => locks_outwaited_end_lost_config(),
+        "locks-release-in-recall" => locks_release_in_recall_config(),
         "locks-released-delegated" => locks_released_delegated_config(),
         "locks-writes" => with_lock_writes(locks_config(), ""),
         "locks-delegated-writes" => with_lock_writes(locks_delegated_config(), "d2"),
@@ -22906,6 +22910,76 @@ fn locks_release_note_successor_config() -> SimConfig {
     }
 }
 
+/// A root ends a generation it has waited out and grants its locks again, and
+/// the end is lost with it: its log uploads fail from before the end until it
+/// dies. The next root inherits the generation as live and renews the delegate,
+/// node 2, whose own client went silent inside a critical section and comes
+/// back late.
+fn locks_outwaited_end_lost_config() -> SimConfig {
+    let cut = |a, b| ScheduledFault {
+        at_ms: 2_000,
+        kind: FaultKind::Partition {
+            a,
+            b,
+            for_ms: 20_000,
+        },
+    };
+    SimConfig {
+        dirs: vec!["d1".into(), "d2".into()],
+        delegations: vec![("d1".into(), 2)],
+        cross_ratio: 0.0,
+        lock_files: 1,
+        lock_ratio: 0.9,
+        lock_dir: Some("d1".into()),
+        lock_ios: (15, 30),
+        lock_io_ms: (80, 200),
+        ops_per_client: 3,
+        faults: vec![
+            cut(1, 2),
+            cut(2, 3),
+            ScheduledFault {
+                at_ms: 2_500,
+                kind: FaultKind::S3RuleFor {
+                    rule: Rule::new(
+                        Some(1),
+                        OpKind::Put,
+                        "log/",
+                        When::From(1),
+                        Fault::Status(500),
+                    ),
+                    for_ms: 60_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: 20_000,
+                kind: FaultKind::CrashNode {
+                    node: 1,
+                    restart_ms: None,
+                    keep_journal: false,
+                },
+            },
+        ],
+        ..delegated_config()
+    }
+}
+
+/// Node 2 resumed its critical section after a late renewal its delegate
+/// admitted, although the first root had granted the lock since. Non-vacuous:
+/// in each seed a late renewal is refused.
+#[test]
+fn regression_locks_outwaited_end_lost() {
+    for seed in [4, 21, 33, 38, 39] {
+        let report = run_seed(seed, locks_outwaited_end_lost_config()).unwrap_or_else(|e| {
+            panic!(
+                "locks-outwaited-end-lost seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=locks-outwaited-end-lost"
+            )
+        });
+        let refused: u64 = report.stats.values().map(|s| s.lock_late_refused).sum();
+        assert!(refused > 0, "seed {seed}: no late renewal was refused");
+    }
+}
+
 /// Seed 1339: an exclusive grant beside a shared holder in its I/O, on the
 /// code before the release rows carried their locks' word (the restarted root
 /// knew nothing of the grant it had been handed). The schedule moved since:
@@ -23034,35 +23108,20 @@ fn regression_locks_unlinked_delegated_blips_seed_230() {
 /// the handed-back grants come back into the root's table, and the root
 /// (an epoch's flush there) decides again with them: it keeps the lease,
 /// and the renewals are honoured.
-/// (ADR-88's stamps before the first forward moved `locks-blips-tight-
-/// delegated` 4212 off the path (no release waited for a recall): 8879 of 0 to
-/// 9,999 takes its place.)
 #[test]
 fn regression_a_grant_handed_back_during_a_release_is_renewed() {
-    for (label, seed, cfg) in [
-        // (Plan 43 C2 moved the trajectories of 4196, 7730 and 4550 to no
-        // grant handed back during a release; 1043 and 2764 of
-        // `locks-unlinked-delegated-blips` and 1351 of
-        // `locks-blips-tight-delegated` hand one back now. Plan 46 M1.1
-        // moved 2764's and 1351's to none; 1586 is one of the six of seeds 0
-        // to 4 000 of the first that do, 649 one of the seven of the second.
-        // ADR-58 moved 624's trajectory to none: 1586, which handed one back
-        // too (one release waited, one grant returned, none lost or fenced),
-        // replaced it; the follow-up's settle rule moved 1586's and 1191's to
-        // none, and 1936 of `locks-blips-tight-delegated` is the one of seeds
-        // 0 to 1,999 that hands one back now beside 1043; plan 46 M1.4 R4 moved
-        // 1936 to none: 1191 is the one of seeds 0 to 1,999 that does.)
-        (
-            "locks-unlinked-delegated-blips",
-            1936,
-            locks_unlinked_blips_config(),
-        ),
-        (
-            "locks-blips-tight-delegated",
-            8879,
-            locks_blips_tight_delegated_config(),
-        ),
-    ] {
+    // (Seeds of `locks-unlinked-delegated-blips` and `locks-blips-tight-
+    // delegated` were pinned here too; each change of the protocol moved them
+    // off the path. The last two, 1936 and 8879, hand a grant back past a window
+    // the delegate cannot prove, which loses it by design:
+    // `regression_a_grant_handed_back_past_an_unproven_window_is_lost`. The
+    // seeds of 0 to 2,999 that still hand one back in time pass without the wait
+    // too, so the schedule is scripted. Without the wait seed 3 loses the grant,
+    // and in 6 and 12 a second client is granted the lock while the first is in
+    // its I/O.)
+    for seed in [3, 6, 12] {
+        let label = "locks-release-in-recall";
+        let cfg = locks_release_in_recall_config();
         let report = run_seed(seed, fixed_lane(cfg)).unwrap_or_else(|e| {
             panic!("{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
         });
@@ -23089,7 +23148,88 @@ fn regression_a_grant_handed_back_during_a_release_is_renewed() {
             t.clients.fenced_ios, 0,
             "{label} seed {seed}: I/O fenced: {t:?}"
         );
+        // Two grants' lengths after the release and more: the one handed
+        // back was renewed since.
+        let end = RELEASE_IN_RECALL_MS + 1_000 + 2 * 1_500;
+        assert!(
+            report.lock_sections.iter().any(|(from, until)| {
+                *from < RELEASE_IN_RECALL_MS && until.is_some_and(|u| u > end)
+            }),
+            "{label} seed {seed}: no lock was held across the release: {:?}",
+            report.lock_sections
+        );
     }
+}
+
+/// When the root of [`locks_release_in_recall_config`] recalls its delegation.
+const RELEASE_IN_RECALL_MS: u64 = 3_000;
+
+/// The root recalls `d1` from node 2 and flushes, which releases the lease,
+/// before the answer is in: it hands back the grant of a client inside a long
+/// critical section. The lease goes to whoever wants it.
+fn locks_release_in_recall_config() -> SimConfig {
+    SimConfig {
+        dirs: vec!["d1".into(), "d2".into()],
+        delegations: vec![("d1".into(), 2)],
+        cross_ratio: 0.0,
+        lock_files: 1,
+        lock_ratio: 0.9,
+        lock_dir: Some("d1".into()),
+        // (Past the test's bound wherever in the time before the recall it began.)
+        lock_ios: (50, 50),
+        lock_io_ms: (150, 150),
+        // (One each: a client waits for all the others at most once.)
+        ops_per_client: 1,
+        // (A root suspended before the recall would be another schedule.)
+        clock_faults: false,
+        release_answer_delay_ms: 300,
+        faults: vec![
+            ScheduledFault {
+                at_ms: RELEASE_IN_RECALL_MS,
+                kind: FaultKind::UndelegateDir {
+                    dir: "d1".into(),
+                    within_ms: 5_000,
+                },
+            },
+            ScheduledFault {
+                at_ms: RELEASE_IN_RECALL_MS + 20,
+                kind: FaultKind::FlushHolder,
+            },
+        ],
+        ..delegated_config()
+    }
+}
+
+/// A delegate that hands a grant back during a release is suspended first and
+/// its clock steps ahead by minutes: it cannot tell how long it was away, so it
+/// cannot say that nobody else was granted the lock meanwhile (a root that had
+/// outwaited it may have lost the end of the generation with its journal). The
+/// holder does not get its lock back: its I/O is fenced, and the lock is free
+/// for the others. (Seed 1936 was pinned above when the root took such a grant
+/// back on trust.)
+#[test]
+fn regression_a_grant_handed_back_past_an_unproven_window_is_lost() {
+    let report = run_seed(1936, fixed_lane(locks_unlinked_blips_config())).unwrap_or_else(|e| {
+        panic!(
+            "locks-unlinked-delegated-blips seed 1936: {e}\n  replay with \
+             AUTHORITY_SIM_CONFIG=locks-unlinked-delegated-blips"
+        )
+    });
+    let sum =
+        |f: fn(&constellation_authority::Stats) -> u64| -> u64 { report.stats.values().map(f).sum() };
+    assert!(
+        sum(|s| s.lock_returned_in_release) > 0,
+        "no grant was handed back during a release"
+    );
+    assert_eq!(sum(|s| s.lock_late_refused), 1, "refused renewals");
+    let mut t = M14Totals::default();
+    t.add(&report);
+    assert_eq!(t.lost, 1, "exactly the one grant is lost: {t:?}");
+    assert_eq!(report.locks.fenced_ios, 1, "its client gets EIO: {t:?}");
+    assert_eq!(
+        report.locks.fenced_then_free, 1,
+        "another node gets the lock after that: {t:?}"
+    );
 }
 
 /// Re-pin helper for `regression_a_grant_handed_back_during_a_release_is_renewed`:

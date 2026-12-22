@@ -828,7 +828,10 @@ under it, or a write made under it that may not be published yet — is
   the root's core has answered with what is left of its grace. A sticky stream
   is never waited out but can be abandoned: its window for this is a lock TTL
   less a margin from the send of the last renewal answered, and none is needed
-  while its holder is the root itself. A grant handed back past the window is
+  while its holder is the root itself. An answer counts from when the P2P
+  service received it, not from when the core took it: a core stuck in a step
+  while its off-core lane renews has no gap. The window it opens still runs
+  from the send and is checked again at each use. A grant handed back past the window is
   not settled either. The cost: a client whose lock lapsed because its
   delegate was cut off from the root gets `EIO` after the heal, as it cannot be
   told from one whose lock another node has had.

@@ -2728,6 +2728,7 @@ impl OffCore {
         if ttl_ms == 0 {
             return;
         }
+        let arrived = constellation_platform::clock::protocol().honour();
         self.note_granted_ttl(from, gen, round, ttl_ms);
         if let Some(tx) = self.urgent.lock().unwrap().as_ref() {
             let _ = tx.send(SyncRequest::PeerDelegRenewedOffCore {
@@ -2736,6 +2737,7 @@ impl OffCore {
                 gen,
                 round,
                 ttl_ms,
+                arrived,
             });
         }
     }
@@ -4341,6 +4343,7 @@ impl Driver {
                 gen,
                 round,
                 ttl_ms,
+                arrived,
             } => Some(Internal::Event(Event::Peer {
                 from,
                 msg: PeerMsg::DelegRenewedOffCore {
@@ -4348,6 +4351,7 @@ impl Driver {
                     gen,
                     round,
                     ttl_ms,
+                    arrived: Some(arrived),
                 },
             })),
             SyncRequest::LaneOwn { renewed } => Some(Internal::Event(Event::LaneOwn { renewed })),
@@ -4399,6 +4403,7 @@ impl Driver {
                 lock_carry,
                 sent_at,
                 ends,
+                arrived,
             } => Some(Internal::Event(Event::Peer {
                 from,
                 msg: PeerMsg::DelegRenewed {
@@ -4415,6 +4420,7 @@ impl Driver {
                     lock_carry,
                     sent_at,
                     ends,
+                    arrived: Some(arrived),
                 },
             })),
             SyncRequest::PeerReleaseRequest {
@@ -5658,6 +5664,7 @@ impl Driver {
                 lock_carry,
                 sent_at,
                 ends,
+                arrived: _,
             } => {
                 let payload = Payload::DelegRenewed {
                     from: self.node_id,
@@ -10804,6 +10811,7 @@ mod tests {
                 gen,
                 round,
                 ttl_ms,
+                arrived: _,
             }) => assert_eq!((from, req_id, gen, round, ttl_ms), (1, 77, 7, 3, 4_000)),
             _ => panic!("not the off-core reply"),
         }

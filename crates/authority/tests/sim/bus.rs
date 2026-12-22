@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// A node's tap on the messages it receives (see [`Bus::taps`]).
-pub type Tap = Arc<dyn Fn(NodeId, &PeerMsg) + Send + Sync>;
+pub type Tap = Arc<dyn Fn(NodeId, &mut PeerMsg) + Send + Sync>;
 
 /// What a beat of the holder's off-core heartbeat carries (plan 43 C7-H1):
 /// the holder's wait clock reading when it sent it (`sent`) and its id
@@ -71,6 +71,8 @@ pub struct Bus {
     reply_delay: Mutex<HashMap<NodeId, u64>>,
     /// `SimConfig::deleg_answer_delay`.
     deleg_answer_delay: Mutex<(u64, u64)>,
+    /// `SimConfig::release_answer_delay_ms`.
+    release_answer_delay_ms: Mutex<u64>,
     /// `SimConfig::seal_after_read_ms`.
     seal_tail_delay_ms: Mutex<u64>,
     /// Q-STALE-ROOT-ANSWER (`FaultKind::CutWhenGateSettled`): every
@@ -203,6 +205,7 @@ impl Bus {
             taps: Mutex::new(BTreeMap::new()),
             reply_delay: Mutex::new(HashMap::new()),
             deleg_answer_delay: Mutex::new((0, 0)),
+            release_answer_delay_ms: Mutex::new(0),
             seal_tail_delay_ms: Mutex::new(0),
             sealed_tail_lost_from: Mutex::new(None),
             request_delay_to: Mutex::new(None),
@@ -358,6 +361,10 @@ impl Bus {
         *self.sealed_tail_lost_from.lock().unwrap() = node;
     }
 
+    pub fn set_release_answer_delay_ms(&self, ms: u64) {
+        *self.release_answer_delay_ms.lock().unwrap() = ms;
+    }
+
     pub fn set_seal_tail_delay_ms(&self, ms: u64) {
         *self.seal_tail_delay_ms.lock().unwrap() = ms;
     }
@@ -458,6 +465,15 @@ impl Bus {
                 let extra = self.rng.lock().unwrap().random_range(lo..=hi);
                 delay += Duration::from_millis(extra);
             }
+        }
+        if matches!(
+            msg,
+            PeerMsg::DelegateStream {
+                released: Some(_),
+                ..
+            }
+        ) {
+            delay += Duration::from_millis(*self.release_answer_delay_ms.lock().unwrap());
         }
         if matches!(msg, PeerMsg::SealTail { .. }) {
             delay += Duration::from_millis(*self.seal_tail_delay_ms.lock().unwrap());
@@ -570,7 +586,7 @@ impl Bus {
         self: &Arc<Self>,
         from: NodeId,
         to: NodeId,
-        msg: PeerMsg,
+        mut msg: PeerMsg,
         delay: Duration,
         deliverable: bool,
     ) {
@@ -587,7 +603,7 @@ impl Bus {
                 if let Some(tx) = tx {
                     let tap = bus.taps.lock().unwrap().get(&to).cloned();
                     if let Some(tap) = tap {
-                        tap(from, &msg);
+                        tap(from, &mut msg);
                     }
                     if matches!(msg, PeerMsg::MutateReply { .. }) {
                         bus.note_forward(from, to, &msg);

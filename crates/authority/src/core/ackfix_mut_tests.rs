@@ -165,6 +165,7 @@ fn m2_a_retry_of_an_unshipped_sticky_row_is_labelled_archive() {
         unconfirmed_launder: false,
         cold_horizon: false,
         auto_echo: true,
+        arrived: Stamp::Now,
     };
     let mut out = Vec::new();
     h.core.start(h.clk(), &h.meta, &mut out);

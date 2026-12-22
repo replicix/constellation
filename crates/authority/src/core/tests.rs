@@ -112,6 +112,16 @@ struct Harness {
     /// forwards at a non-stealable holder and are not about the echo; the
     /// tests of the echo turn it off ([`Self::echo_off`]).
     auto_echo: bool,
+    /// When the next renewal answer handed to `step` reached the node.
+    arrived: Stamp,
+}
+
+/// The P2P service's stamp on a renewal answer (`DelegRenewed::arrived`).
+#[derive(Clone, Copy, Debug)]
+enum Stamp {
+    Now,
+    At(HonourMs),
+    Missing,
 }
 
 impl Harness {
@@ -194,6 +204,7 @@ impl Harness {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         }
     }
 
@@ -252,6 +263,19 @@ impl Harness {
     }
 
     fn step(&mut self, mut event: Event) -> Vec<Action> {
+        // An answer is taken as it arrives, unless the test says otherwise.
+        if let Event::Peer {
+            msg:
+                PeerMsg::DelegRenewed { arrived, .. } | PeerMsg::DelegRenewedOffCore { arrived, .. },
+            ..
+        } = &mut event
+        {
+            *arrived = match self.arrived {
+                Stamp::Now => Some(self.honour()),
+                Stamp::At(at) => Some(at),
+                Stamp::Missing => None,
+            };
+        }
         if self.auto_echo {
             let budget = self.core.dl_t().settle_window;
             let minted = self.echo_now(budget);
@@ -13380,6 +13404,7 @@ mod cto {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         h.hold(1, None);
         let out = forward(&mut h, 3, 9, 1, setattr(ino));
@@ -21404,6 +21429,7 @@ mod backup_crash {
                 unconfirmed_launder: false,
                 cold_horizon: false,
                 auto_echo: true,
+                arrived: Stamp::Now,
             };
             let mut out = Vec::new();
             core.start(h.clk(), &h.meta, &mut out);
@@ -21891,6 +21917,7 @@ mod locks {
                 lock_carry: Vec::new(),
                 sent_at: 0,
                 ends: false,
+                arrived: None,
             },
         }
     }
@@ -27200,6 +27227,7 @@ mod locks {
                 unconfirmed_launder: false,
                 cold_horizon: false,
                 auto_echo: true,
+                arrived: Stamp::Now,
             };
             h.hold(2, None);
             h
@@ -27301,6 +27329,7 @@ mod locks {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         h.hold(2, None);
         let out = request(&mut h, 3, 30, ino, X, false);
@@ -27363,6 +27392,7 @@ mod locks {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         h.step_wall(3_600_000);
         h.core.start(h.clk(), &h.meta, &mut Vec::new());
@@ -29197,6 +29227,7 @@ mod locks {
                 lock_carry: Vec::new(),
                 sent_at: 0,
                 ends: true,
+                arrived: None,
             },
         };
         let mut cut = Position::ZERO;
@@ -41295,6 +41326,7 @@ mod locks {
                 lock_carry,
                 sent_at: 0,
                 ends: true,
+                arrived: None,
             },
         });
     }
@@ -41829,6 +41861,7 @@ mod locks {
                     lock_carry: if moved { back.carry } else { Vec::new() },
                     sent_at: 0,
                     ends: true,
+                    arrived: None,
                 },
             })
         };
@@ -42147,6 +42180,7 @@ mod locks {
                 lock_carry: back.carry,
                 sent_at: 0,
                 ends: true,
+                arrived: None,
             },
         });
         let out = horizon_lands(&mut d, &out, false);
@@ -42219,6 +42253,7 @@ mod locks {
                 lock_carry: Vec::new(),
                 sent_at: 0,
                 ends: true,
+                arrived: None,
             },
         });
         d.now = Ms(until.0 - 1);
@@ -43319,6 +43354,104 @@ mod locks {
         }
     }
 
+    /// A core stuck in a step takes the answers of its renewals late: whether
+    /// the window broke is a matter of when they arrived. What they open is
+    /// counted from the send, and judged when it is used: a core stuck (or a
+    /// node suspended) past that end too vouches for nothing. An arrival that
+    /// is not known for certain is no earlier than its processing.
+    #[test]
+    fn a_stuck_core_judges_its_window_by_when_the_answers_arrived() {
+        #[derive(Debug)]
+        struct Case {
+            /// The answers taken in one go when the core runs again: (sent,
+            /// arrival, ttl), in ms after the start.
+            answers: &'static [(u64, Option<u64>, u64)],
+            taken: u64,
+            /// A forward step of the clock (or a suspend) just before that.
+            step: i64,
+            admitted: bool,
+        }
+        let case = |answers, taken, step, admitted| Case {
+            answers,
+            taken,
+            step,
+            admitted,
+        };
+        // The window ends at 4,000; an answer opens one of its ttl less the
+        // margin (1,000) from its send.
+        for c in [
+            // Stuck past the old window, inside the new one.
+            case(&[(2_500, Some(2_510), 10_000)], 6_000, 0, true),
+            case(&[(2_500, Some(3_999), 10_000)], 6_000, 0, true),
+            // It arrived too late.
+            case(&[(2_500, Some(4_000), 10_000)], 6_000, 0, false),
+            // Stuck past the new one as well.
+            case(&[(2_500, Some(2_510), 10_000)], 11_500, 0, false),
+            // Each arrived inside the window of the one before, or not.
+            case(
+                &[(2_500, Some(2_510), 5_000), (5_000, Some(6_499), 10_000)],
+                7_000,
+                0,
+                true,
+            ),
+            case(
+                &[(2_500, Some(2_510), 5_000), (5_000, Some(6_500), 10_000)],
+                7_000,
+                0,
+                false,
+            ),
+            // Suspended between the arrival and the core's step.
+            case(&[(2_500, Some(2_510), 10_000)], 3_000, 3_000, true),
+            case(&[(2_500, Some(2_510), 10_000)], 3_000, 8_500, false),
+            // No stamp, one ahead of the clock, one older than the last.
+            case(&[(2_500, None, 10_000)], 6_000, 0, false),
+            case(&[(2_500, Some(9_000), 10_000)], 6_000, 0, false),
+            case(
+                &[(2_500, Some(3_000), 5_000), (2_600, Some(2_999), 60_000)],
+                6_500,
+                0,
+                false,
+            ),
+            case(
+                &[(2_500, Some(3_000), 5_000), (2_600, Some(3_000), 60_000)],
+                6_500,
+                0,
+                true,
+            ),
+        ] {
+            let (mut d, _, f, req) = carry_delegate(3_000);
+            handoff_to(&mut d, req, Vec::new(), Vec::new());
+            let out = request(&mut d, 2, 7, f, X, false);
+            let (g2, _) = granted(&lock_replies(&out)[0].2);
+            delegation_left(&mut d, 4_000);
+            let start = d.honour();
+            d.advance(c.taken);
+            d.step_wall(c.step);
+            // (The lane sent them; the core hears of both now.)
+            for (n, (sent, arrival, ttl_ms)) in (1u64..).zip(c.answers) {
+                d.step(super::lane_sent(&d, n, start.plus(*sent)));
+                d.arrived = arrival.map_or(Stamp::Missing, |at| Stamp::At(start.plus(at)));
+                d.step(super::lane_answer(&d, n, *ttl_ms));
+            }
+            d.arrived = Stamp::Now;
+            let late = renew_from(&mut d, 2, 20, f, g2, true);
+            assert_eq!(
+                matches!(late, LockRenewResult::Ok { .. }),
+                c.admitted,
+                "{c:?}: {late:?}"
+            );
+            if !c.admitted {
+                // Nor does a renewal answered since bring it back.
+                renewal_answered(&mut d, 1, 1);
+                let late = renew_from(&mut d, 2, 21, f, g2, true);
+                assert!(
+                    !matches!(late, LockRenewResult::Ok { .. }),
+                    "{c:?}: {late:?}"
+                );
+            }
+        }
+    }
+
     /// Between a window that ran out and the word of the root's core on what may
     /// be out, a delegate grants nothing: an answer of its off-core lane opens
     /// the window, and says nothing of the root's grace. A window that never
@@ -43349,6 +43482,7 @@ mod locks {
                         gen: 7,
                         round,
                         ttl_ms: 60_000,
+                        arrived: None,
                     },
                 });
                 assert!(d.core.dl.mine[&7].until > d.honour(), "no window");
@@ -43375,6 +43509,7 @@ mod locks {
                         lock_carry: Vec::new(),
                         sent_at: 0,
                         ends: true,
+                        arrived: None,
                     },
                 });
                 let out = request(&mut d, 2, 8, f, X, false);
@@ -51203,6 +51338,7 @@ fn renewed(h: &Harness, req: OpId, gen: u64, ttl_ms: u64) -> Event {
             lock_carry: Vec::new(),
             sent_at: 0,
             ends: true,
+            arrived: None,
         },
     }
 }
@@ -51308,6 +51444,7 @@ fn a_restarted_delegate_readopts_its_delegation_at_start() {
         unconfirmed_launder: false,
         cold_horizon: false,
         auto_echo: true,
+        arrived: Stamp::Now,
     };
     h.advance(2);
     h.step(renewed(&h, req, 7, 5_000));
@@ -53481,6 +53618,7 @@ fn a_root_change_mid_stream_drops_the_old_rounds_answers() {
             lock_carry: Vec::new(),
             sent_at: 0,
             ends: true,
+            arrived: None,
         },
     });
     assert_eq!(
@@ -53546,6 +53684,7 @@ fn renewed_by(from: NodeId, req: OpId, gen: u64, round: u64, ttl_ms: u64) -> Eve
             lock_carry: Vec::new(),
             sent_at: 0,
             ends: true,
+            arrived: None,
         },
     }
 }
@@ -54433,6 +54572,7 @@ fn a_late_answer_for_an_ended_generation_leaves_the_cut() {
             lock_carry: Vec::new(),
             sent_at: 0,
             ends: true,
+            arrived: None,
         },
     });
     let (root, at, _) = h.core.lk.cut.expect("the cut is gone");
@@ -54479,6 +54619,7 @@ fn an_answer_to_a_previous_incarnation_does_not_count() {
             lock_carry: Vec::new(),
             sent_at: 0,
             ends: true,
+            arrived: None,
         },
     });
     assert_eq!(
@@ -58781,6 +58922,7 @@ mod persisted_floor {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -61133,6 +61275,7 @@ mod deleg_group {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         r.core.lease.cached_holder = Some(1);
         let mut now = r.clk();
@@ -65100,6 +65243,7 @@ mod c1_counted {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -67149,6 +67293,7 @@ mod deleg_windows_tests {
                 gen,
                 round: round_of(h, gen),
                 ttl_ms,
+                arrived: None,
             },
         }
     }
@@ -67228,6 +67373,7 @@ mod deleg_windows_tests {
                 gen: 7,
                 round: round_of(&h, 7),
                 ttl_ms: 5_000,
+                arrived: None,
             },
         });
         // Another round (a previous incarnation's).
@@ -67238,6 +67384,7 @@ mod deleg_windows_tests {
                 gen: 7,
                 round: round_of(&h, 7) + 1,
                 ttl_ms: 5_000,
+                arrived: None,
             },
         });
         // A request this node never sent.
@@ -67779,6 +67926,7 @@ mod c1_tail_fetch {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         constellation_meta::fail_deleg_backup_reads_on_this_thread_for_tests(1);
         let mut out = Vec::new();
@@ -68822,6 +68970,7 @@ mod c1_tail_fetch {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         let mut out = Vec::new();
         h.core.start(h.clk(), &h.meta, &mut out);
@@ -78454,6 +78603,7 @@ mod await_retry {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         let mut out = Vec::new();
         r.core.start(r.clk(), &r.meta, &mut out);
@@ -92730,6 +92880,7 @@ mod step9_one_stream_per_node {
                     lock_carry,
                     sent_at: 1_234,
                     ends: true,
+                    arrived: None,
                 },
             },
             _ => unreachable!(),
@@ -117277,6 +117428,7 @@ mod released_stream_end {
             unconfirmed_launder: false,
             cold_horizon: false,
             auto_echo: true,
+            arrived: Stamp::Now,
         };
         let mut out = Vec::new();
         r.core.start(r.clk(), &r.meta, &mut out);

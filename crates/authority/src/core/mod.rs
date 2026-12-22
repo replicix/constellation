@@ -5280,7 +5280,10 @@ impl Core {
                 gen,
                 round,
                 ttl_ms,
-            } => self.on_deleg_renewed_off_core(now, from, req, gen, round, ttl_ms, replica, out),
+                arrived,
+            } => self.on_deleg_renewed_off_core(
+                now, arrived, from, req, gen, round, ttl_ms, replica, out,
+            ),
             PeerMsg::DelegRenewed {
                 req,
                 gen,
@@ -5295,6 +5298,7 @@ impl Core {
                 lock_carry,
                 sent_at,
                 ends,
+                arrived,
             } => {
                 // The renewal installs the generation's window first; the
                 // handoff is tagged with the generation itself. A grace
@@ -5304,7 +5308,9 @@ impl Core {
                 // nothing (its cut would replace the current root's).
                 let serving = self.deleg_mine_until(gen).is_some();
                 let req_sent = self.deleg_renew_sent(gen, req);
-                if !self.on_deleg_renewed(now, from, req, gen, round, ttl_ms, ends, replica, out) {
+                if !self.on_deleg_renewed(
+                    now, arrived, from, req, gen, round, ttl_ms, ends, replica, out,
+                ) {
                     return;
                 }
                 self.deleg_note_root_answer(gen, from, sent_at);
