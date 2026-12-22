@@ -113428,6 +113428,120 @@ mod root_own_sticky {
         out
     }
 
+    /// The root holds its honoured own stream on `dirs[0]`, node 2 a stream on
+    /// `dirs[1]`, and a row of node 2's stream is appended here and not
+    /// shipped. Returns the own generation and node 2's.
+    fn own_stream_beside_an_unshipped_append() -> (Harness, Vec<Ino>, u64, u64) {
+        let (mut h, dirs) = root_with_peer(Some(500));
+        root_dominates(&mut h, dirs[0]);
+        let own = own_grant_of(&h, dirs[0]).expect("granted").gen;
+        archive_and_step(&mut h);
+        let far = own + 1;
+        let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+        let grant = LogRecord::delegate_one(2, far, dirs[1], SubtreeKind::Sticky);
+        Replica::apply_segment(&h.meta, seq, 1, 0, &[], &[], &[grant]).unwrap();
+        let mut out = Vec::new();
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        let rid = Rid {
+            node: 2,
+            incarnation: 1,
+            seq: 1,
+        };
+        let row = constellation_meta::DelegateTx {
+            idx: 1,
+            rid: Some(rid),
+            records: vec![
+                LogRecord::Create {
+                    parent: dirs[1],
+                    name: "data".into(),
+                    ino: (2 << 40) | 1,
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                    time_ns: 5,
+                },
+                LogRecord::Completed { rid },
+            ],
+            deps: constellation_meta::Position::ZERO,
+        };
+        deliver_stream(&mut h, 2, far, vec![row], None);
+        assert_eq!(h.core.dl.gens[&far].cursor, 1, "premise: appended");
+        assert!(
+            h.core.unshipped_append_cap(far, &h.meta) < 1,
+            "premise: the append is not shipped"
+        );
+        (h, dirs, own, far)
+    }
+
+    /// An op of the root's own stream that rests on another delegate's row is
+    /// not answered while that row is only in this root's journal: a
+    /// deposition strands the row. It is answered once the row has shipped.
+    /// (`locks-root-own-successor-mirror` seed 767: answered at once, the
+    /// next root then refused the row for lacking its dependency.)
+    #[test]
+    fn an_own_stream_op_waits_for_an_unshipped_append_it_depends_on() {
+        let (mut h, dirs, _own, far) = own_stream_beside_an_unshipped_append();
+        let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+        assert_eq!(
+            h.meta.session().deps().unwrap().streams.get(far),
+            Some(1),
+            "premise: the op depends on the append"
+        );
+        assert!(
+            !accepted(&out, rid),
+            "answered on a row only this root's journal holds"
+        );
+        let tip = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, tip).unwrap();
+        let mut out = archive_and_step(&mut h);
+        h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+        out.extend(archive_and_step(&mut h));
+        assert!(accepted(&out, rid), "still parked after the ship: {out:?}");
+    }
+
+    /// The loss itself: the root is deposed before the append ships and node
+    /// 2's generation ends without the row. No op answered in the own stream
+    /// may then be taken back: neither stopped before nor queued for replay.
+    #[test]
+    fn a_deposition_takes_back_no_answered_op_of_the_own_stream() {
+        let (mut h, dirs, own, far) = own_stream_beside_an_unshipped_append();
+        let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+        let answered = accepted(&out, rid);
+        depose_to_node_2(&mut h);
+        let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+        let ends = |node, gen| LogRecord::DelegateNodeEnded {
+            node,
+            gen,
+            through: 0,
+        };
+        Replica::apply_segment(&h.meta, seq, 2, 0, &[], &[], &[ends(2, far)]).unwrap();
+        for _ in 0..4 {
+            h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+            h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: Vec::new(),
+            });
+            if let Some(id) = h.core.dl.stream_timer {
+                h.step(Event::Timer { id });
+            }
+        }
+        let stopped = h.core.dl.mine.get(&own).and_then(|d| d.lost_from);
+        // The new root ends the stopped stream at what its log holds.
+        Replica::apply_segment(&h.meta, seq + 1, 2, 0, &[], &[], &[ends(1, own)]).unwrap();
+        let replayed = h
+            .meta
+            .pending_replays()
+            .unwrap()
+            .iter()
+            .any(|q| q.rid == rid);
+        assert!(
+            !answered || (stopped.is_none() && !replayed),
+            "an answered op was taken back: stopped before {stopped:?}, replayed {replayed}"
+        );
+    }
+
     /// Test 7 (breakdown Q4): a deposed root that is alive keeps its grant:
     /// its stream rows are holder rows, neither stranded nor member-copied
     /// by the deposition, and it streams them to the next root; its own ops
