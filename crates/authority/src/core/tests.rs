@@ -42692,6 +42692,89 @@ mod locks {
         }
     }
 
+    /// A release note made for a root that has died since. That root took node
+    /// 2's grant back, outwaited it, granted the lock to node 4 and saw it
+    /// released. The delegate heard nothing of it and sends the same note to
+    /// the next root, which knows of none of this: node 2, stalled all along,
+    /// does not go on in its critical section over node 4's.
+    #[test]
+    fn a_note_made_for_a_dead_root_admits_no_late_renewal_over_another_holder() {
+        let batch = |out: &[Action], to: NodeId| {
+            sends(out)
+                .into_iter()
+                .find_map(|(n, m)| match m {
+                    PeerMsg::DelegateStream {
+                        released: Some(_), ..
+                    } if n == to => Some(m.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no release for node {to}: {out:?}"))
+        };
+        let (mut d, dir, f, req) = carry_delegate(5_000);
+        handoff_to(&mut d, req, Vec::new(), Vec::new());
+        let out = request(&mut d, 2, 7, f, X, false);
+        let (g2, _) = granted(&lock_replies(&out)[0].2);
+        let (mut r, _, rf, recall) = recalling_root(5_000);
+        assert_eq!(rf, f);
+        r.set_lease_end(r.now.plus(3_600_000));
+        let out = d.step(Event::Peer {
+            from: 1,
+            msg: PeerMsg::ReleaseRequest {
+                why: ReleaseWhy::Recall,
+                req: recall,
+                gen: 7,
+                dirs: vec![dir],
+            },
+        });
+        r.now = d.now;
+        r.step(Event::Peer {
+            from: 3,
+            msg: batch(&out, 1),
+        });
+        assert!(r.meta.locks().get(g2).is_some_and(|g| g.settled));
+        // (Its acknowledgement is lost.) Node 4 waits for node 2's grant to run
+        // out, has the lock, and is done with it.
+        let out = request(&mut r, 4, 8, f, X, true);
+        let expiry = timer_of(&out, TimerKind::LockGrantExpiry);
+        r.now = r.core.timer_ms(expiry).expect("armed");
+        let out = r.step(Event::Timer { id: expiry });
+        let gs = grants_to(&out);
+        let [(4, g4)] = gs.as_slice() else {
+            panic!("node 4 is not served: {out:?}")
+        };
+        release_of(&mut r, 4, f, *g4);
+
+        // The root dies before any of that is uploaded; node 5 takes over.
+        let mut n = Harness::new(5);
+        n.meta.set_node_prefix(1).unwrap();
+        n.core.cfg.delegation = true;
+        n.core.cfg.p2p = true;
+        n.core.cfg.lock_ttl_ms = 5_000;
+        n.now = r.now.plus(20_000);
+        assert_eq!(delegated_file(&n.meta).1, f);
+        n.hold(2, None);
+        n.core.lease.prev_holder = Some(1);
+        n.set_lease_end(n.now.plus(3_600_000));
+        let mut out = Vec::new();
+        n.core.delegation_sync(n.clk(), &n.meta, &mut out);
+        assert!(n.core.dl.gens.get(&7).is_some_and(|g| !g.ended));
+
+        d.now = n.now;
+        d.core.lease.cached_holder = Some(5);
+        let out = poke(&mut d);
+        n.step(Event::Peer {
+            from: 3,
+            msg: batch(&out, 5),
+        });
+        let back = n.meta.locks().get(g2);
+        assert!(back.is_some(), "the note brought no grant back");
+        let late = renew_from(&mut n, 2, 20, f, g2, true);
+        assert!(
+            !matches!(late, LockRenewResult::Ok { .. }),
+            "node 2 goes on after node 4 had the lock: {late:?}, from {back:?}"
+        );
+    }
+
     /// Plan 46 M1.2 step 10, review M1: the first release's note is re-sent
     /// (its acknowledgement was lost) after the root granted the subtree to
     /// the stream again, the grant with it. The copy repeats the first
