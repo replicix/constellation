@@ -194,6 +194,14 @@ operation the client was already told `OK` for (under a policy that
 acknowledges before the effect is durable) is not excused by the drop: it
 is the ordinary rolled-back acknowledgement.
 
+**Stop the programs that use the file first.** Until the drop, programs on this
+node could read the dropped change. The file system cannot know what a program
+remembers. A program that read the change and writes something based on it after
+the drop is not stopped: its write is kept, and the change it was based on is
+gone. So stop the programs that work with the file, run the command, and start
+them again. An operation that was already waiting when the drop ran is refused
+with `EIO` if it may rest on the dropped change.
+
 The dropped op's outcome is journaled as a refusal (`Refused`, `EIO`)
 and ships with the log: a node that still holds the write as
 speculation — its requester's shadow, or a copy streamed ahead of the

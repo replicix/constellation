@@ -11701,6 +11701,21 @@ hold for what a program saw: one that saw `/a` and then wrote in the subtree has
 ordered the two, whatever their keys. ADR-55's honour rule keeps its scope by
 keys, because it decides whether the stream may run at all.
 
+**A change that was taken back** comes again by its request id, or the log refuses
+it. An own op waits until that is decided. It runs if the change is back. It is
+refused if the change was refused and the op was submitted before the refusal:
+its program could have read the change. The op is judged by the journal position
+it named at its submission (`ClientOp::rests_on`), also when it waited and takes
+its `deps` afresh; a peer's op carries that position with it. A refusal whose
+place in the journal of the tenure is not known counts as later than every op.
+
+**Known limit**: a position is one node's, not one program's. An op submitted after
+the refusal runs, also if its program read the change before. The log then holds
+the op without the change it was based on. In a running tenure only
+`repair drop-held` does this, and it says so in its documentation. A file system
+does not learn what a program remembers. To refuse every op until the tenure ends
+does not help: the same op of the same program runs in the next tenure.
+
 **With nothing pending** the rule costs an own op one atomic load and a comparison
 with zero (`Meta::causes_pending`): no lock, no read of the journal. The mark is
 raised when such a row is journaled, and taken back by the first look that finds
