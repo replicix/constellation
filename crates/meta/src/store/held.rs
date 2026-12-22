@@ -4592,6 +4592,7 @@ mod tests {
                     .ino
             })
             .collect();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
         let gen = (1u64 << 32) | 3;
         let rid = |seq: u64| crate::rid::Rid {
             node: 2,
@@ -4934,6 +4935,7 @@ mod tests {
                     .ino
             })
             .collect();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
         let gen = (1u64 << 32) | 1;
         let rid = |seq: u64| crate::rid::Rid {
             node: 1,
@@ -5097,6 +5099,7 @@ mod tests {
                     .ino
             })
             .collect();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
         let gen = (1u64 << 32) | 1;
         let chmod = MutateOp::Setattr {
             ino: files[0],
@@ -5206,6 +5209,7 @@ mod tests {
                     .ino
             })
             .collect();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
         let gen = (1u64 << 32) | 1;
         let chmod = MutateOp::Setattr {
             ino: files[0],
@@ -5295,6 +5299,7 @@ mod tests {
                     .ino
             })
             .collect();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
         let gen = (1u64 << 32) | 1;
         let chmod = |ino: Ino| MutateOp::Setattr {
             ino,
@@ -5372,6 +5377,7 @@ mod tests {
                     .ino
             })
             .collect();
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
         let gen = (1u64 << 32) | 1;
         let chmod = |ino: Ino| MutateOp::Setattr {
             ino,

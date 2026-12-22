@@ -16,7 +16,7 @@ use crate::error::MetaError;
 use crate::mutate::MutateOp;
 use crate::replay::{NamePrefix, TouchSet};
 use crate::rid::Rid;
-use crate::session::Position;
+use crate::session::{JournalPos, Position};
 use constellation_fs_core::types::ROOT_INO;
 use fjall::Readable;
 
@@ -39,6 +39,13 @@ enum Cause<'a> {
     Append,
     /// A transaction of the root's own journal, outside every stream.
     Root(&'a [(u64, crate::LogRecord)]),
+}
+
+/// A transaction of this root's own journal: its first seq and its tenure.
+#[derive(Clone, Copy)]
+struct RootRow {
+    first: u64,
+    epoch: u64,
 }
 
 /// The oldest unshipped row ops of a held stream may wait for
@@ -149,7 +156,9 @@ impl Meta {
     /// - an append `op` touches, however new: a subtree that came back from
     ///   another stream, its last rows not shipped;
     /// - this root's own rows outside every stream through `deps.pending`: a
-    ///   deposition takes them back as it does an append.
+    ///   deposition takes them back as it does an append. Those of a tenure
+    ///   that is over, whatever the op names: no more are added to them, and
+    ///   until the strand has run they are as visible as before.
     ///
     /// A newer append it neither names nor touches does not hold it, so a
     /// peer that never stops writing does not either.
@@ -195,10 +204,12 @@ impl Meta {
         if nothing_pending {
             return Ok(StreamPremise::Holds);
         }
-        let proven = journal::acked_watermark(&r, &self.local)?.max(group_through);
-        let epoch = self.holder_epoch();
-        if let Some(at) = deps.pending.filter(|at| epoch != 0 && at.epoch == epoch) {
-            if self.unshipped_root_change(&r, proven, at.jseq)? {
+        let acked = journal::acked_watermark(&r, &self.local)?;
+        let proven = acked.max(group_through);
+        if let Some(row) = self.oldest_root_change(&r, acked, group_through)? {
+            let epoch = self.holder_epoch();
+            let named = (deps.pending).is_some_and(|at| at.epoch == epoch && row.first <= at.jseq);
+            if named || row.epoch != epoch {
                 return Ok(StreamPremise::Unproven);
             }
         }
@@ -243,28 +254,35 @@ impl Meta {
         Ok(StreamPremise::Holds)
     }
 
-    /// Whether a row of the root's own journal, outside every stream, that
-    /// changed a name or an inode is left in it above `proven` and through
-    /// `upto`. (The others, a refusal or a record of the lease's, show no client
-    /// anything.)
-    fn unshipped_root_change(
+    /// The oldest row of the root's own journal, outside every stream, that
+    /// changed a name or an inode and that neither the log (`acked`) nor the
+    /// root's group (`group_through`) has. (The others, a refusal or a record of
+    /// the lease's, show no client anything.)
+    fn oldest_root_change(
         &self,
         r: &impl Readable,
-        proven: u64,
-        upto: u64,
-    ) -> Result<bool, MetaError> {
+        acked: u64,
+        group_through: u64,
+    ) -> Result<Option<RootRow>, MetaError> {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.journal_root_bound() <= proven || self.root_change_rule_off() {
-            return Ok(false);
+        if self.journal_root_bound() <= acked.max(group_through) || self.root_change_rule_off() {
+            return Ok(None);
         }
         // What an earlier look found free of such rows stays free: a committed
-        // seq is not used twice. (`upto` may name one that is not committed.)
-        let upto = upto.min(journal::max_seq(r, &self.journal_ks, &self.local)?);
-        let from = proven.max(self.root_changes_clear.load(Relaxed));
-        if from >= upto {
-            return Ok(false);
+        // seq is not used twice. What only the group holds was not looked at,
+        // and counts again once the group's proof is gone.
+        let clear = acked.max(self.root_changes_clear.load(Relaxed));
+        let from = clear.max(group_through);
+        let remember = |through: u64| {
+            if from == clear {
+                self.root_changes_clear.fetch_max(through, Relaxed);
+            }
+        };
+        let tip = journal::max_seq(r, &self.journal_ks, &self.local)?;
+        if from >= tip {
+            return Ok(None);
         }
-        for guard in r.range(&self.journal_tx, tx_key(from + 1)..=tx_key(upto)) {
+        for guard in r.range(&self.journal_tx, tx_key(from + 1)..=tx_key(tip)) {
             let (key, row) = guard.into_inner()?;
             let head: JournalTxHead = postcard::from_bytes(&row)?;
             if head.gen != 0 {
@@ -273,12 +291,104 @@ impl Meta {
             let first = decode_tx_key(&key)?;
             let rows = journal_records(r, self, first, head.last.max(first))?;
             if may_have_been_seen(Cause::Root(&rows)) {
-                self.root_changes_clear.fetch_max(first - 1, Relaxed);
-                return Ok(true);
+                remember(first - 1);
+                let epoch = head.epoch;
+                return Ok(Some(RootRow { first, epoch }));
             }
         }
-        self.root_changes_clear.fetch_max(upto, Relaxed);
-        Ok(false)
+        remember(tip);
+        Ok(None)
+    }
+
+    /// The journal position an op submitted outside a tenure rests on: this
+    /// node's last tenure left rows of its own that are not in the log and are
+    /// still visible. `None`: it left none. (One load while nothing is pending.)
+    ///
+    /// # Errors
+    /// A store read that failed.
+    pub fn past_tenure_position(&self) -> Result<Option<JournalPos>, MetaError> {
+        if !self.causes_pending() {
+            return Ok(None);
+        }
+        let r = self.db.read_tx();
+        let acked = journal::acked_watermark(&r, &self.local)?;
+        let jseq = journal::max_seq(&r, &self.journal_ks, &self.local)?;
+        let row = self.oldest_root_change(&r, acked, 0)?;
+        Ok(row.map(|row| JournalPos {
+            epoch: row.epoch,
+            jseq,
+        }))
+    }
+
+    /// Whether a change of this node's own journal that a strand took back has
+    /// not returned yet, ahead of the op `rid` if that is one itself. It was
+    /// visible before the strand, so whoever submits an op here may have seen it,
+    /// on whatever keys. It waits in one of two places, both on disk:
+    /// - the replay queue, until it has an outcome (not an entry a live stream
+    ///   brings again, nor a refused one, nor the placeholder of another node's
+    ///   row an operator dropped);
+    /// - the member copy, if its answer was to wait for a commit: until it is back
+    ///   as for a read of its keys ([`Self::member_copy_touches`]).
+    ///
+    /// Two loads while there is none.
+    ///
+    /// # Errors
+    /// A store read that failed.
+    pub fn taken_back_ahead(&self, rid: Option<Rid>) -> Result<bool, MetaError> {
+        Ok(self.oldest_taken_back(rid)?.is_some())
+    }
+
+    fn oldest_taken_back(&self, rid: Option<Rid>) -> Result<Option<CauseRow>, MetaError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.root_change_rule_off() {
+            return Ok(None);
+        }
+        if let Some((seq, rid, inos)) = self.root_row_held(rid) {
+            return Ok(Some(CauseRow { seq, rid, inos }));
+        }
+        if !self.replays_queued.load(SeqCst) {
+            return Ok(None);
+        }
+        #[cfg(any(test, feature = "test-util"))]
+        self.queue_looks.fetch_add(1, SeqCst);
+        self.undecided_replay(rid)
+    }
+
+    fn undecided_replay(&self, rid: Option<Rid>) -> Result<Option<CauseRow>, MetaError> {
+        let snap = self.queue_snapshot()?;
+        let own = rid.and_then(|rid| snap.entries.iter().position(|e| e.rid == rid));
+        for (i, e) in snap
+            .entries
+            .iter()
+            .enumerate()
+            .take(own.unwrap_or(usize::MAX))
+        {
+            if e.gen != 0 || e.refused.is_some() || e.is_await_retry() {
+                continue;
+            }
+            let keys = snap.keys_of(i, &|_, _| None);
+            let shows_nothing = keys.dentries.is_empty() && keys.inos.is_empty();
+            if !shows_nothing && self.completed_outcome(e.rid)?.is_none() {
+                let mut inos: Vec<u64> = keys.inos.iter().copied().collect();
+                inos.sort_unstable();
+                return Ok(Some(CauseRow {
+                    seq: e.queue_seq,
+                    rid: Some(e.rid),
+                    inos,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The queue is empty again: the next look is one load. Called with the
+    /// writer lock held, so no entry is on its way into it.
+    fn forget_empty_queue(&self) -> Result<(), MetaError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.replays_queued.load(SeqCst) && self.queue_snapshot()?.is_empty() {
+            self.replays_queued.store(false, SeqCst);
+        }
+        Ok(())
     }
 
     /// A strand took back this node's row `rid` at journal seq `first`, outside
@@ -344,11 +454,13 @@ impl Meta {
     /// stream held here could rest on: the appends, and the root's own changes.
     /// While it has not (or that cannot be read), such an op is not for the fast
     /// path: the core orders it ([`Self::stream_premise`]). An early look; the
-    /// store judges again under its writer lock.
+    /// store judges again under its writer lock. A change a strand took back
+    /// counts until it is back ([`Self::taken_back_ahead`]).
     ///
-    /// With nothing pending it costs one load and one comparison.
+    /// With nothing pending it costs three loads.
     pub fn stream_causes_shipped(&self) -> bool {
-        !self.causes_pending() || self.look_for_causes().is_ok_and(|left| !left)
+        (!self.causes_pending() || self.look_for_causes().is_ok_and(|left| !left))
+            && self.taken_back_ahead(None).is_ok_and(|left| !left)
     }
 
     /// The oldest row that keeps [`Self::stream_causes_shipped`] false (`None`:
@@ -357,6 +469,9 @@ impl Meta {
     /// # Errors
     /// A store read that failed.
     pub fn oldest_cause(&self) -> Result<Option<CauseRow>, MetaError> {
+        if let Some(row) = self.oldest_taken_back(None)? {
+            return Ok(Some(row));
+        }
         if !self.causes_pending() {
             return Ok(None);
         }
@@ -412,18 +527,16 @@ impl Meta {
         let tip = self.causes_tip.load(SeqCst);
         let r = self.db.read_tx();
         let proven = journal::acked_watermark(&r, &self.local)?;
-        let roots = self.unshipped_root_change(&r, proven, u64::MAX)?;
+        // (Also between two tenures: the rows of the last one are still visible.)
         if self.holder_append_tip() > proven && may_have_been_seen(Cause::Append)
-            || roots && self.holder_epoch() != 0
+            || self.oldest_root_change(&r, proven, 0)?.is_some()
         {
             return Ok(true);
         }
         // Only if the snapshot has the row the tip was raised for (or its
         // strand): one between its raise and its commit is not in it. A later
         // raise is a higher seq, and the exchange fails.
-        // (Nor while a root's row is left that a tenure taken up again would find
-        // here: a restarted root's own.)
-        if !roots && journal::peek_next_seq(&r, &self.local)? > tip {
+        if journal::peek_next_seq(&r, &self.local)? > tip {
             let _ = self.causes_tip.compare_exchange(tip, 0, SeqCst, SeqCst);
         }
         Ok(false)
@@ -565,6 +678,7 @@ impl Meta {
         deps: &Position,
         op: Option<&MutateOp>,
     ) -> Result<(), MetaError> {
+        self.forget_empty_queue()?;
         // No scope: nobody vouched for the op's `deps`, the strict rule.
         let guard = GUARD.with(|c| c.get()).unwrap_or(AppendGuard::Any);
         let Some(op) = op else {

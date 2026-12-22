@@ -5469,7 +5469,11 @@ mod root_substitution_tests {
             assert_eq!(meta.delegate_idx(5).unwrap(), 0);
             assert!(meta.lookup(ROOT_INO, "f4").unwrap().is_none());
         }
-        // A generation this node still delegates is not fenced.
+        // A generation this node still delegates is not fenced (once the stranded
+        // rows are replayed: ADR-101).
+        for row in meta.pending_replays().unwrap() {
+            meta.forget_replay(row.queue_seq).unwrap();
+        }
         meta.delegate_execute(
             &create("f4", 4),
             Some(rid(4)),

@@ -774,6 +774,12 @@ pub trait Replica {
         gen: u64,
         deps: &Position,
     ) -> Result<constellation_meta::StreamPremise, MetaError>;
+    /// ADR-101: whether a change of this node's own that a strand took back,
+    /// ahead of the op `rid`, has not returned (`Meta::taken_back_ahead`).
+    fn taken_back_ahead(&self, rid: Rid) -> Result<bool, MetaError>;
+    /// ADR-101: what an op submitted outside a tenure rests on in this node's
+    /// journal (`Meta::past_tenure_position`).
+    fn past_tenure_position(&self) -> Result<Option<JournalPos>, MetaError>;
     /// ADR-55: the unshipped appends an op submitted now depends on
     /// (`Meta::unshipped_append_tips`).
     fn unshipped_append_tips(
@@ -2177,6 +2183,14 @@ impl Replica for Meta {
         deps: &Position,
     ) -> Result<constellation_meta::StreamPremise, MetaError> {
         Meta::stranded_causes(self, gen, deps)
+    }
+
+    fn taken_back_ahead(&self, rid: Rid) -> Result<bool, MetaError> {
+        Meta::taken_back_ahead(self, Some(rid))
+    }
+
+    fn past_tenure_position(&self) -> Result<Option<JournalPos>, MetaError> {
+        Meta::past_tenure_position(self)
     }
 
     fn stream_premise(

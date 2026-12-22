@@ -5267,6 +5267,16 @@ without that row, the answered op was lost.
   waits until the log has it, and is refused if the log refused it. (A peer's op is sent back, as any executor does: its requester
   replays its own rows first. A replay is not refused, for this node may have
   acknowledged it: it takes its `deps` afresh, as a replay anywhere does.)
+- *When the tenure ends*, the root's own rows stay visible until the strand runs,
+  and nothing closes the own stream. So those of a tenure that is over hold every
+  own-stream op, whatever its `deps` name (no more are added to them). After the
+  strand they are in the replay queue or in the member copy (ADR-57): an own op
+  waits, on the fast path too, until each is back (`Meta::taken_back_ahead`), for
+  its client can have read one before. Both are on disk, so this holds after a
+  restart. A
+  replay itself does not wait: the queue runs in the journal's order. What
+  only the root's group vouches for is not remembered as shipped: with the
+  group's proof gone, the row counts again.
 - *An op that already has an outcome* is answered with it and waits for nothing.
 - *At the ship*: a row that waits for its chunks (ADR-94) keeps back every
   journaled row of another stream whose `deps` name it, as it already keeps back
@@ -5305,7 +5315,7 @@ without that row, the answered op was lost.
 
 - A row answered before the upgrade, on an append that had not shipped, until
   that append ships.
-- A client that reads a peer's row at the root, and writes only **after** a
+- A client that reads a row in a **peer's stream** at the root, and writes only **after** a
   deposition stranded the row, or the log ended the row's stream without it: that
   lowers the session, so nothing orders the write after the row. Every write that takes its `deps` from the session is
   affected, not only the own stream. The peer still has the row and streams it
@@ -5317,6 +5327,9 @@ without that row, the answered op was lost.
   It ships ahead of a row that waits for its chunks, also when its client had
   read that row at the root. (To record them would keep every later op of the
   root's back behind one chunk that does not come: ADR-59 lets them pass.)
+- An op submitted after a strand whose cause, read before it, is refused at the
+  replay (a conflict copy keeps the content): it runs then, for nothing says that
+  its client read that row. (One submitted before the strand is refused.)
 - A replay in the own stream names the rows recorded when it first ran. One that
   first ran outside every stream recorded none, and waits for none.
 - **Open defect**, in every stream and not only the own one: an op that was

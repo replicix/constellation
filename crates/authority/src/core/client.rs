@@ -1752,15 +1752,21 @@ impl Core {
         }
         // The root's own journal (its local executions, the streams it
         // appended) is ahead of what it shipped: a delegate orders after
-        // all of it.
-        if let Some(epoch) = self.lease.ship_epoch(now, &self.cfg) {
-            if let Some(jp) = replica.journal_position(epoch) {
-                if Some(jp) > deps.pending {
-                    deps.pending = Some(jp);
-                    if let Some(w) = wide.as_mut() {
-                        w.pending = deps.pending;
-                    }
-                }
+        // all of it. (Its tenure over, what it left there is still visible, so
+        // the op's client can have read it: ADR-101.)
+        let here = match self.lease.ship_epoch(now, &self.cfg) {
+            Some(epoch) => replica.journal_position(epoch),
+            None if !self.cfg.delegation => None,
+            None => replica.past_tenure_position().unwrap_or_else(|error| {
+                // (The op's own premise reads the same rows, and waits.)
+                tracing::warn!(node = self.cfg.node_id, %error, "cannot read the last tenure's rows");
+                None
+            }),
+        };
+        if here > deps.pending {
+            deps.pending = here;
+            if let Some(w) = wide.as_mut() {
+                w.pending = here;
             }
         }
         (deps, wide)

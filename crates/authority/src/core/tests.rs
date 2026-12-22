@@ -114180,6 +114180,45 @@ mod root_own_sticky {
         }
     }
 
+    /// The log refuses the row a strand took back: an op submitted before the
+    /// strand rests on it, also one submitted when the tenure was over, and is
+    /// refused.
+    #[test]
+    fn an_own_stream_op_is_refused_when_the_replay_of_its_cause_is() {
+        for between in [false, true] {
+            let (mut h, dirs, _own, _far) = own_stream_beside_an_unshipped_append();
+            let append = h.meta.journal_tip().unwrap();
+            constellation_meta::MetaStore::ack_journal(&h.meta, append).unwrap();
+            lone_mkdir(&h, "cause");
+            let mut all = Vec::new();
+            if between {
+                all.extend(tenure_ends(&mut h));
+            }
+            let (rid, out) = submit_in(&mut h, 1, dirs[0], "marker");
+            all.extend(out);
+            if !between {
+                all.extend(tenure_ends(&mut h));
+            }
+            all.extend(strand_after_the_tenure(&mut h));
+            let cause = h.meta.pending_replays().unwrap()[0].rid;
+            let refused = LogRecord::Refused {
+                rid: cause,
+                code: Code::Exists,
+            };
+            let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+            Replica::apply_segment(&h.meta, seq, 2, 1_000, &[], &[], &[refused]).unwrap();
+            for _ in 0..20 {
+                all.extend(some_ticks(&mut h));
+            }
+            assert!(!accepted(&all, rid), "{between}: ran without its cause");
+            assert!(
+                replies(&all).iter().any(|(r, _)| *r == rid),
+                "{between}: it hangs"
+            );
+            assert!(h.meta.lookup(dirs[0], "marker").unwrap().is_none());
+        }
+    }
+
     /// After a restart the replays run in the order of the journal they were
     /// stranded from, one at a time: the second is not sent before the first is
     /// in the log, though it takes its `deps` afresh.

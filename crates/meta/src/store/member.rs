@@ -1097,6 +1097,33 @@ impl Meta {
         cands.iter().any(|c| !back.contains(&(c.0, c.1)))
     }
 
+    /// The oldest of the root's own rows (not a delegate's) that a strand kept
+    /// as a member copy and that is not back, ahead of the row of `rid` if that
+    /// is one: its place, its rid and the inodes it changed.
+    pub(crate) fn root_row_held(&self, rid: Option<Rid>) -> Option<(u64, Option<Rid>, Vec<u64>)> {
+        if !self.any_held() {
+            return None;
+        }
+        let mut cands: Vec<HoldRef> = {
+            let held = self.held_copies.lock().unwrap();
+            held.iter()
+                .filter(|h| super::backup::gen_of_deleg_slot(h.slot).is_none())
+                .map(|h| (h.slot, h.first, h.rid))
+                .collect()
+        };
+        cands.sort_unstable();
+        if let Some(own) = rid.and_then(|rid| cands.iter().position(|c| c.2 == Some(rid))) {
+            cands.truncate(own);
+        }
+        let back = self.holds_back(&cands);
+        let (slot, first, rid) = *cands.iter().find(|c| !back.contains(&(c.0, c.1)))?;
+        let held = self.held_copies.lock().unwrap();
+        let row = held.iter().find(|h| (h.slot, h.first) == (slot, first))?;
+        let mut inos = row.keys.inos.to_vec();
+        inos.sort_unstable();
+        Some((first, rid, inos))
+    }
+
     /// Which of `cands` are back: the row a hold is for is back when its
     /// rid is completed here, by the log (a re-ship under any identity, or
     /// the client's retry run by the successor) or by this node running it

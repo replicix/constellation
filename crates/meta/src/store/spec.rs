@@ -2136,6 +2136,8 @@ fn enqueue_replay_as_tx(
     acked: bool,
 ) -> Result<(), MetaError> {
     let truncate_base = truncate_pre_manifest(tx, meta, &op, before)?;
+    meta.replays_queued
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let row = QueuedReplay {
         rid,
         op,
@@ -9249,6 +9251,14 @@ impl Meta {
         self.report_rolled_back();
         staged.drain_into(self.usage_tracker());
         Ok(stranded)
+    }
+
+    /// At open: whether the replay queue has entries.
+    pub(crate) fn init_replays_queued(&self) -> Result<(), MetaError> {
+        let queued = counter_get(&self.db.read_tx(), &self.local, KV_PENDING_REPLAY_COUNT)?;
+        self.replays_queued
+            .store(queued != 0, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// The replay queue as a [`QueueSnapshot`], decoded once per

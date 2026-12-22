@@ -1113,6 +1113,9 @@ pub struct Meta {
         std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, crate::rid::Rid>>,
     >,
     pub(crate) root_changes_were_stranded: AtomicBool,
+    /// Whether the replay queue may hold an entry (`Meta::taken_back_ahead`):
+    /// raised before the entry's commit, and at the open.
+    pub(crate) replays_queued: AtomicBool,
     /// How many times a ship plan, a retirement or an ack took a held-set
     /// path (plan 30 §M4 round 2). Only ever moves while something is
     /// poisoned or held; the cost tests in `store::local` pin that it stays
@@ -2007,6 +2010,7 @@ impl Meta {
             root_changes_clear: AtomicU64::new(0),
             root_changes_stranded: std::sync::Mutex::default(),
             root_changes_were_stranded: AtomicBool::new(false),
+            replays_queued: AtomicBool::new(false),
             held_work: AtomicU64::new(0),
             blame_cache: Default::default(),
             session: crate::session::SessionState::default(),
@@ -2074,6 +2078,7 @@ impl Meta {
         }
         meta.init_trims()?;
         meta.init_root_tx_hint()?;
+        meta.init_replays_queued()?;
         meta.bootstrap()?;
         meta.refresh_member_copy_flag()?;
         meta.load_read_holds()?;

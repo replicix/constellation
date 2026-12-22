@@ -440,6 +440,7 @@ fn the_ports_persisted_facts_are_not_forgotten() {
 fn a_streams_rows_do_not_vanish() {
     let h = Harness::new(3);
     let dir = h.meta.mkdir(ROOT_INO, "a", 0o755, 0, 0).unwrap().ino;
+    constellation_meta::MetaStore::ack_journal(&h.meta, h.meta.journal_tip().unwrap()).unwrap();
     let grant = [LogRecord::DelegateNode {
         node: 3,
         gen: 7,

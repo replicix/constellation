@@ -706,6 +706,7 @@ fn a_fenced_streams_end_counts_the_row_the_gate_keeps_back() {
         txs.iter().map(|tx| tx.idx).collect()
     };
     let (other, _) = uploaded_file(&e, "other", 3);
+    (e.meta.ack_journal(e.meta.journal_tip().unwrap())).unwrap();
     write(source, 1).unwrap();
     assert_eq!(sent(), [1], "setup: fresh proofs");
     time_passes(&e, 8 * DAY);

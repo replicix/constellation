@@ -2934,9 +2934,30 @@ impl Core {
         deps: &Position,
         replica: &dyn Replica,
     ) -> StreamTurn {
+        let replay = || {
+            self.clients
+                .get(&rid)
+                .is_some_and(|c| matches!(c.origin, super::client::Origin::Replay { .. }))
+        };
         let mut turn = self.judge_stream_op(gen, from, deps, Some(op), replica);
-        let held_by_rule =
-            turn == StreamTurn::Unproven || (turn != StreamTurn::Run && self.is_own_stream(gen));
+        // ADR-101: an op's client may have read a change of this node's own that
+        // a strand took back since, also before a restart: the op waits until the
+        // change is back, in any stream held here. (A restarted node that is not
+        // the root does not know which was its own.) A peer's does if it names a
+        // root's journal. The replays themselves keep the queue's order.
+        let taken_back = turn == StreamTurn::Run
+            && if from == 0 {
+                !replay()
+            } else {
+                deps.pending.is_some()
+            }
+            && replica.taken_back_ahead(rid).unwrap_or(true);
+        if taken_back {
+            turn = StreamTurn::Absent;
+        }
+        let held_by_rule = taken_back
+            || turn == StreamTurn::Unproven
+            || (turn != StreamTurn::Run && self.is_own_stream(gen));
         // (Unlike `decided_here`, an outcome that cannot be read releases
         // nothing.)
         let decided = || {
@@ -2948,11 +2969,6 @@ impl Core {
         }
         // A replay is an op this node may have acknowledged: not refused. The
         // execution takes its `deps` afresh, after the replays ahead of it.
-        let replay = || {
-            self.clients
-                .get(&rid)
-                .is_some_and(|c| matches!(c.origin, super::client::Origin::Replay { .. }))
-        };
         if turn == StreamTurn::Refuse && from == 0 && replay() {
             turn = StreamTurn::Run;
         }
