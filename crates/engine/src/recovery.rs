@@ -27,7 +27,18 @@ use constellation_fs_core::{Ino, InodeKind};
 use constellation_meta::reintegrate::{conflict_dentry_name, CONFLICT_DIR};
 use constellation_meta::{Meta, MetaStore, MutateOp, MutateOutcome, Refusal, Rid};
 use constellation_types::Code;
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
+
+/// The longest file name (`vfs`'s name policy).
+const NAME_MAX: usize = 255;
+
+/// How many numbered names a copy, or a conflict directory, tries: what an
+/// attempt walks stays bounded.
+const SUFFIX_CAP: u32 = 64;
+
+/// The longest suffix a copy's name takes: `~x` and an inode in hex.
+const FALLBACK_SUFFIX_MAX: usize = 18;
 
 /// [`MutateOp::SetXattr::mode`]: refuse a name that is there.
 const XATTR_CREATE: u8 = 1;
@@ -381,14 +392,14 @@ fn copy_op(meta: &Meta, copy: &ConflictCopy, dir: Ino, dest: &str) -> anyhow::Re
 /// owner (the volume's owner for a subtree view's root; `root` for the
 /// filesystem root), so a copy is reachable by whoever owns the place
 /// it was put in and by nobody else.
-fn conflict_dir_op(meta: &Meta, parent: Ino) -> anyhow::Result<MutateOp> {
+fn conflict_dir_op(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<MutateOp> {
     let (uid, gid) = meta
         .getattr(parent)?
         .map(|a| (a.uid, a.gid))
         .unwrap_or((0, 0));
     Ok(MutateOp::Mkdir {
         parent,
-        name: CONFLICT_DIR.to_string(),
+        name: name.to_string(),
         ino: meta.allocate_ino(parent)?,
         mode: 0o700,
         uid,
@@ -396,19 +407,51 @@ fn conflict_dir_op(meta: &Meta, parent: Ino) -> anyhow::Result<MutateOp> {
     })
 }
 
+/// The conflict directory's name under `parent`: `CONFLICT_DIR`, or, where
+/// that is something other than a directory, the first of `CONFLICT_DIR~1`,
+/// `~2`, ... that is a directory or free.
+fn conflict_dir_name(meta: &Meta, parent: Ino) -> anyhow::Result<String> {
+    for n in 0..=SUFFIX_CAP {
+        let name = suffixed(CONFLICT_DIR, n);
+        match meta.lookup(parent, &name)? {
+            Some(a) if a.kind != InodeKind::Dir => {}
+            _ => return Ok(name),
+        }
+    }
+    anyhow::bail!("every name for a conflict directory under {parent} is taken")
+}
+
+fn suffixed(base: &str, n: u32) -> String {
+    match n {
+        0 => base.to_string(),
+        n => format!("{base}~{n}"),
+    }
+}
+
+/// A copy's name before any suffix, `name` cut short so that the longest
+/// suffix still fits in `NAME_MAX`.
+fn copy_base_name(name: &str, node_id: u64, ts_unix: i64, rid_seq: u64) -> String {
+    let added = conflict_dentry_name("", node_id, ts_unix, rid_seq).len() + FALLBACK_SUFFIX_MAX;
+    let mut keep = name.len().min(NAME_MAX.saturating_sub(added));
+    while !name.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    conflict_dentry_name(&name[..keep], node_id, ts_unix, rid_seq)
+}
+
 fn lookup_ino(meta: &Meta, parent: Ino, name: &str) -> anyhow::Result<Option<Ino>> {
     Ok(meta.lookup(parent, name)?.map(|a| a.ino))
 }
 
-/// The time the refusal of `rid` was recorded, which names its copy: the
-/// same on every attempt, across restarts ([`Refusal`]). An error when the
-/// queue has none: the attempt's own clock would name another file each time.
-fn refused_at(meta: &Meta, rid: Rid) -> anyhow::Result<i64> {
+/// The queued row of `rid`'s refused replay, and the time the refusal was
+/// recorded, which names its copy: the same on every attempt, across
+/// restarts ([`Refusal`]). An error when the queue has none: the attempt's
+/// own clock would name another file each time.
+fn refused_entry(meta: &Meta, rid: Rid) -> anyhow::Result<(u64, i64)> {
     meta.pending_replays()?
         .into_iter()
         .filter(|q| q.rid == rid)
-        .find_map(|q| q.refused)
-        .map(|r| r.ts_unix)
+        .find_map(|q| q.refused.map(|r| (q.queue_seq, r.ts_unix)))
         .ok_or_else(|| anyhow::anyhow!("no recorded refusal of {rid:?}"))
 }
 
@@ -536,8 +579,28 @@ async fn export(
     let Some(copy) = conflict_copy(meta, op)? else {
         return Ok(true);
     };
-    let copy = under_view_root(meta, copy, roots)?;
-    let ts_unix = refused_at(meta, rid)?;
+    let (queue_seq, ts_unix) = refused_entry(meta, rid)?;
+    // Chosen by the first attempt, before its first step; none kept: chosen
+    // now.
+    let copy = match meta.replay_destination(queue_seq)? {
+        Some((parent, name)) => {
+            let parent = if meta.getattr(parent)?.is_some() {
+                parent
+            } else {
+                ROOT_INO
+            };
+            ConflictCopy {
+                parent,
+                name,
+                ..copy
+            }
+        }
+        None => {
+            let copy = under_view_root(meta, copy, roots)?;
+            meta.set_replay_destination(queue_seq, copy.parent, &copy.name)?;
+            copy
+        }
+    };
     // Each step is a system-generated op with its own rid: an entry that
     // already exists (an earlier interrupted attempt, or another node's
     // conflict directory) is inspected like any other.
@@ -555,18 +618,37 @@ async fn export(
             other => Err(other),
         }
     };
-    if lookup_ino(meta, copy.parent, CONFLICT_DIR)?.is_none() {
-        if let Err(outcome) = create(conflict_dir_op(meta, copy.parent)?).await {
+    let dir_name = conflict_dir_name(meta, copy.parent)?;
+    if lookup_ino(meta, copy.parent, &dir_name)?.is_none() {
+        if let Err(outcome) = create(conflict_dir_op(meta, copy.parent, &dir_name)?).await {
             return not_yet(outcome);
         }
     }
-    let Some(dir) = lookup_ino(meta, copy.parent, CONFLICT_DIR)? else {
+    // Checked again: the name may have gone to something else meanwhile.
+    let Some(dir) = meta
+        .lookup(copy.parent, &dir_name)?
+        .filter(|a| a.kind == InodeKind::Dir)
+    else {
         return Ok(false);
     };
-    let base = conflict_dentry_name(&copy.name, node_id, ts_unix, rid.seq);
-    let mut dest = base.clone();
-    let mut other = 0u64;
-    loop {
+    let dir = dir.ino;
+    let base = copy_base_name(&copy.name, node_id, ts_unix, rid.seq);
+    // `base`, `base~1`, ... `base~SUFFIX_CAP`; then the names of that kind an
+    // earlier attempt made, then new ones no one else can have taken.
+    let fallback = format!("{base}~x");
+    let mut names: VecDeque<String> = (0..=SUFFIX_CAP).map(|n| suffixed(&base, n)).collect();
+    let mut listed = false;
+    let dest = loop {
+        let dest = match names.pop_front() {
+            Some(name) => name,
+            None if !listed => {
+                listed = true;
+                let entries = meta.readdir(dir)?.into_iter().map(|e| e.name);
+                names = entries.filter(|n| n.starts_with(&fallback)).collect();
+                continue;
+            }
+            None => format!("{fallback}{:x}", meta.allocate_ino(dir)?),
+        };
         let made = lookup_ino(meta, dir, &dest)?.is_none();
         if made {
             if let Err(outcome) = create(copy_op(meta, &copy, dir, &dest)?).await {
@@ -619,7 +701,7 @@ async fn export(
             }
         }
         match found {
-            Found::Done => break,
+            Found::Done => break dest,
             Found::Taken => {}
             Found::Unwritten(manifest, size) => {
                 // The empty base is no file's manifest: the holder takes
@@ -637,26 +719,24 @@ async fn export(
                 // Done on `Accepted`, or once the export is seen there; no
                 // refusal says it is.
                 match send(set).await {
-                    Some(MutateOutcome::Accepted { .. }) => break,
+                    Some(MutateOutcome::Accepted { .. }) => break dest,
                     Some(MutateOutcome::Conflict { manifest: current }) => {
                         if current.as_deref() == Some(manifest) {
-                            break;
+                            break dest;
                         }
                     }
                     outcome => {
                         if matches!(inspect(meta, &copy, ino, made)?, Found::Done) {
-                            break;
+                            break dest;
                         }
                         return not_yet(outcome);
                     }
                 }
             }
         }
-        other += 1;
-        dest = format!("{base}~{other}");
-    }
+    };
     tracing::error!(
-        path = %format!("{CONFLICT_DIR}/{dest}"),
+        path = %format!("{dir_name}/{dest}"),
         reason = %refusal.reason,
         "stranded op materialized as a conflict copy"
     );
@@ -1967,5 +2047,145 @@ mod tests {
         });
         assert!(run_on(&x, core).await);
         assert_eq!(mine(&x), some(b"mine"));
+    }
+
+    fn names_in(meta: &Meta, dir: Ino) -> Vec<String> {
+        let mut all: Vec<String> = meta
+            .readdir(dir)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// The name and view root a first attempt chose hold for later ones,
+    /// whatever became of the source and the views; forgetting the entry
+    /// drops them.
+    #[tokio::test]
+    async fn a_later_attempt_goes_where_the_first_did() {
+        let x = local_file("setattr");
+        let refusal = Refusal {
+            reason: "refused".into(),
+            ts_unix: 7,
+        };
+        let roots = [x.parent];
+        assert!(!materialize_remote(
+            &x.meta,
+            &x.core(At::Crash),
+            &x.forward,
+            2,
+            x.rid,
+            &x.op,
+            &refusal,
+            &roots,
+        )
+        .await
+        .unwrap());
+        let d = x.meta.lookup(x.parent, "d").unwrap().unwrap().ino;
+        x.meta.rename(d, "f", x.parent, "moved").unwrap();
+        for roots in [&roots[..], &[]] {
+            assert!(materialize_remote(
+                &x.meta,
+                &x.core(At::Content),
+                &x.forward,
+                2,
+                x.rid,
+                &x.op,
+                &refusal,
+                roots,
+            )
+            .await
+            .unwrap());
+            let name = conflict_dentry_name("d%2Ff", 2, 7, x.rid.seq);
+            assert_eq!(x.copies(), vec![(name, some(EXPORT))]);
+        }
+        assert!(x.meta.lookup(ROOT_INO, CONFLICT_DIR).unwrap().is_none());
+        let seq = x.meta.pending_replays().unwrap()[0].queue_seq;
+        assert!(x.meta.replay_destination(seq).unwrap().is_some());
+        x.meta.forget_replay(seq).unwrap();
+        assert_eq!(x.meta.replay_destination(seq).unwrap(), None);
+    }
+
+    /// Past the numbered names a copy takes one of its own, and later
+    /// attempts find it again.
+    #[tokio::test]
+    async fn a_full_run_of_names_ends_in_one_of_its_own() {
+        let x = Export::new();
+        let dir = x.meta.mkdir(x.parent, CONFLICT_DIR, 0o700, 1000, 1000);
+        let dir = dir.unwrap().ino;
+        let base = conflict_dentry_name("f", 2, 7, x.rid.seq);
+        for n in 0..=SUFFIX_CAP {
+            x.meta
+                .mkdir(dir, &suffixed(&base, n), 0o700, 1000, 1000)
+                .unwrap();
+        }
+        assert!(!x.run(At::Crash, 7).await);
+        for ts in [8, 9] {
+            assert!(x.run(At::Content, ts).await);
+        }
+        let made: Vec<String> = names_in(&x.meta, dir)
+            .into_iter()
+            .filter(|n| n.starts_with(&format!("{base}~x")))
+            .collect();
+        assert_eq!(names_in(&x.meta, dir).len(), SUFFIX_CAP as usize + 2);
+        assert_eq!(made.len(), 1, "{made:?}");
+        let ino = x.meta.lookup(dir, &made[0]).unwrap().unwrap().ino;
+        assert_eq!(x.meta.manifest(ino).unwrap(), some(EXPORT));
+        // Taken too: one more, and only one.
+        write(&x.meta, ino, USER);
+        for ts in [10, 11] {
+            assert!(x.run(At::Content, ts).await);
+        }
+        assert_eq!(names_in(&x.meta, dir).len(), SUFFIX_CAP as usize + 3);
+    }
+
+    #[tokio::test]
+    async fn a_long_name_is_cut_to_fit() {
+        // 1 + 127 * 2 bytes: the cut falls inside a character.
+        let long = format!("a{}", "\u{e9}".repeat(127));
+        let mut x = Export::new();
+        let MutateOp::Publish { name, .. } = &mut x.op else {
+            unreachable!("the export is a publish");
+        };
+        *name = long;
+        for round in 1..=2 {
+            assert!(x.run(At::Content, 7).await);
+            let names = names_in(&x.meta, x.dir());
+            assert_eq!(names.len(), round, "{names:?}");
+            for name in &names {
+                // Room for the longest suffix.
+                let room = NAME_MAX - FALLBACK_SUFFIX_MAX;
+                assert!(name.len() <= room + 2 && name.len() > room - 4, "{name}");
+                assert!(name.contains("@2-7-11"), "{name}");
+            }
+            let ino = x.meta.lookup(x.dir(), &names[0]).unwrap().unwrap().ino;
+            write(&x.meta, ino, USER);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_named_as_the_conflict_directory_is_left_alone() {
+        for kind in ["file", "symlink"] {
+            let x = Export::new();
+            let taken = match kind {
+                "file" => x.meta.create(x.parent, CONFLICT_DIR, 0o600, 1000, 1000),
+                _ => x.meta.symlink(x.parent, CONFLICT_DIR, "/tmp", 1000, 1000),
+            }
+            .unwrap();
+            for ts in [7, 8] {
+                assert!(x.run(At::Content, ts).await, "{kind}");
+            }
+            let after = x.meta.lookup(x.parent, CONFLICT_DIR).unwrap().unwrap();
+            assert_eq!((after.ino, after.kind), (taken.ino, taken.kind));
+            let other = x.meta.lookup(x.parent, &suffixed(CONFLICT_DIR, 1)).unwrap();
+            let other = other.expect("the other directory");
+            assert_eq!(other.kind, InodeKind::Dir);
+            assert_eq!(
+                names_in(&x.meta, other.ino),
+                vec![conflict_dentry_name("f", 2, 7, x.rid.seq)]
+            );
+        }
     }
 }

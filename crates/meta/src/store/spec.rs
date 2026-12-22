@@ -5038,6 +5038,11 @@ pub(crate) fn strip_retired_tail_of_tx(
     Ok(())
 }
 
+/// The `local` key of [`Meta::replay_destination`].
+fn replay_dest_key(queue_seq: u64) -> Vec<u8> {
+    format!("replay_dest/{queue_seq}").into_bytes()
+}
+
 /// Replace the queued replay at `key` with `op`, already refused for
 /// `refusal`: the drain then materializes `op`'s conflict copy instead of
 /// replaying it (`cli::recovery`). Used by `repair drop-held`, whose
@@ -5089,6 +5094,7 @@ pub(crate) fn drop_queued_of_rids_tx(
     for queued in read_pending_replays(&*tx, meta)? {
         if rids.contains(&queued.rid) {
             tx.remove(&meta.pending_replay, seq_key(queued.queue_seq));
+            tx.remove(&meta.local, replay_dest_key(queued.queue_seq));
             counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_GEN, 1)?;
             counter_add_tx(tx, &meta.local, KV_PENDING_REPLAY_COUNT, -1)?;
             dropped += 1;
@@ -9186,12 +9192,46 @@ impl Meta {
         Ok(())
     }
 
+    /// Where `queue_seq`'s conflict copy goes (the directory holding its
+    /// conflict directory, and the name it is copied under), once an attempt
+    /// has chosen: a later one must not look elsewhere because the source was
+    /// renamed or a view unmounted.
+    pub fn replay_destination(&self, queue_seq: u64) -> Result<Option<(u64, String)>, MetaError> {
+        let r = self.db.read_tx();
+        let Some(v) = r.get(&self.local, replay_dest_key(queue_seq))? else {
+            return Ok(None);
+        };
+        std::str::from_utf8(&v)
+            .ok()
+            .and_then(|v| v.split_once('/'))
+            .and_then(|(parent, name)| Some((parent.parse().ok()?, name.to_string())))
+            .map(Some)
+            .ok_or_else(|| MetaError::Invalid(format!("replay destination of {queue_seq}")))
+    }
+
+    pub fn set_replay_destination(
+        &self,
+        queue_seq: u64,
+        parent: u64,
+        name: &str,
+    ) -> Result<(), MetaError> {
+        let mut tx = self.db.write_tx();
+        tx.insert(
+            &self.local,
+            replay_dest_key(queue_seq),
+            format!("{parent}/{name}").into_bytes(),
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Drop `queue_seq` from the replay queue once it is resolved:
     /// accepted, found already completed, or refused and materialized.
     pub fn forget_replay(&self, queue_seq: u64) -> Result<(), MetaError> {
         let mut tx = self.db.write_tx();
         if tx.get(&self.pending_replay, seq_key(queue_seq))?.is_some() {
             tx.remove(&self.pending_replay, seq_key(queue_seq));
+            tx.remove(&self.local, replay_dest_key(queue_seq));
             counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_GEN, 1)?;
             counter_add_tx(&mut tx, &self.local, KV_PENDING_REPLAY_COUNT, -1)?;
         }
