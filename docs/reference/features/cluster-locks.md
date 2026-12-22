@@ -1868,9 +1868,11 @@ owner has replaced it.
   exactly the body it released, nobody held the lease in between, and the
   grants it had made as the root are in its table again. A holder whose window
   ended meanwhile is admitted late, as at any live owner. New grants wait all
-  the same until the old ones have run out. Any other body, or another taker:
-  the grants are gone, and a late renewal is refused. So are those of the
-  node's own stream, where it may have granted others in the meantime.
+  the same until the old ones have run out. Any other body, another taker, or a
+  hold of a continuation epoch in between (which writes no body): the grants
+  are gone, and a late renewal is refused. So are those of the
+  node's own stream, where it may have granted others in the meantime, those on
+  files that a stream serves by now, and those whose holder unlocked in between.
   Requests parked at the close are told to ask again. Renewals keep
   going to the holder. Fencing tokens go on too: a kept grant keeps its
   id, so an operation tagged with it before the close passes at the

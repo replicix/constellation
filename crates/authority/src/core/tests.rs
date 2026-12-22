@@ -34830,6 +34830,153 @@ mod locks {
         }
     }
 
+    /// The claim after the release lands without this node knowing, and node 3
+    /// takes that lease over, grants, and releases. The next claim replaces node
+    /// 3's body, not the one released first.
+    #[test]
+    fn a_claim_in_doubt_after_the_release_does_not_bring_the_grants_back() {
+        let (mut h, ino) = holder_with_file();
+        let (grant, released) = released_with_a_live_grant(&mut h, ino);
+        let (cas, in_doubt) = super::claim_to_its_cas(&mut h, Some(released));
+        h.step(Event::S3 {
+            op: cas,
+            result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+        });
+        assert!(h.core.lease().held.is_none());
+        let mut of_node_3 = in_doubt;
+        (of_node_3.holder, of_node_3.epoch) = (3, of_node_3.epoch + 1);
+        claim_over(&mut h, &of_node_3.released_granting(true), false);
+        assert!(h.meta.locks().get(grant).is_none());
+    }
+
+    /// The claim after the release lands, but is not adopted, and the next one
+    /// finds it. Only the body a claim replaced counts, not the one an earlier
+    /// claim did, whether or not that is noted (`LeaseState::ambiguous_claim`;
+    /// it is not for this node's own lease).
+    #[test]
+    fn a_claim_of_the_nodes_own_unadopted_one_does_not_bring_the_grants_back() {
+        for noted in [false, true] {
+            let (mut h, ino) = holder_with_file();
+            let (grant, released) = released_with_a_live_grant(&mut h, ino);
+            let (cas, unadopted) = super::claim_to_its_cas(&mut h, Some(released.clone()));
+            h.step(Event::S3 {
+                op: cas,
+                result: S3Result::LeasePut(Err(CasFailure::Conflict)),
+            });
+            assert_eq!(h.core.lease.ambiguous_claim, None, "its own lease");
+            if noted {
+                h.core.lease.ambiguous_claim = Some((unadopted.epoch, released));
+            }
+            let claimed = claim_over(&mut h, &unadopted, false);
+            assert_eq!(claimed.epoch, unadopted.epoch, "the same tenure");
+            assert!(h.meta.locks().get(grant).is_none(), "noted: {noted}");
+        }
+    }
+
+    /// In a continuation epoch this node, and whom it gives the hold to, can
+    /// grant without a new lease body.
+    #[test]
+    fn an_epoch_hold_after_the_release_does_not_bring_the_grants_back() {
+        let (mut h, ino) = holder_with_file();
+        let (grant, released) = released_with_a_live_grant(&mut h, ino);
+        assert!(h.core.adopt_epoch_hold_in_memory(h.clk(), 1, &h.meta));
+        h.core.lease.released();
+        claim_over(&mut h, &released, false);
+        assert!(h.meta.locks().get(grant).is_none());
+    }
+
+    /// A holder unlocks while nobody holds the lease: the lock is not blocked by
+    /// its old grant when the releaser takes the lease back.
+    #[test]
+    fn a_grant_released_while_nobody_holds_the_lease_does_not_come_back() {
+        let (mut h, ino) = holder_with_file();
+        let (grant, released) = released_with_a_live_grant(&mut h, ino);
+        h.step(Event::Peer {
+            from: 2,
+            msg: PeerMsg::LockReleased {
+                ino,
+                grant,
+                position: Position::ZERO,
+            },
+        });
+        claim_over(&mut h, &released, false);
+        assert!(h.meta.locks().get(grant).is_none());
+    }
+
+    /// Of several grants kept over the release, one's record has run out: both
+    /// holders are admitted late, as at an owner that never let go.
+    #[test]
+    fn grants_kept_over_the_release_are_admitted_late_after_their_records_end() {
+        let (mut h, a) = holder_with_file();
+        let op = h.create("g");
+        let MutateOp::Create { ino: b, .. } = op else {
+            unreachable!()
+        };
+        constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        let out = request(&mut h, 2, 7, a, X, true);
+        let (first, ttl) = granted(&lock_replies(&out)[0].2);
+        h.advance(ttl / 2);
+        let out = request(&mut h, 3, 8, b, X, true);
+        let (second, _) = granted(&lock_replies(&out)[0].2);
+        let released = release_lands(&mut h);
+        h.advance(ttl / 2 + h.core.lock_margin_ms() as u64 + 1);
+        claim_over(&mut h, &released, false);
+        h.core.lease.gate = None;
+        for (node, req, ino, grant) in [(2, 20, a, first), (3, 21, b, second)] {
+            let late = renew_from(&mut h, node, req, ino, grant, true);
+            assert!(
+                matches!(late, LockRenewResult::Ok { .. }),
+                "{node}: {late:?}"
+            );
+        }
+    }
+
+    /// The file is a delegate's by the time this node takes the lease back: its
+    /// grants are the delegate's to make, and the root's table stays without one.
+    #[test]
+    fn a_grant_on_a_file_a_stream_serves_now_does_not_come_back() {
+        let (mut h, ino) = holder_with_file();
+        let (grant, released) = released_with_a_live_grant(&mut h, ino);
+        h.core.cfg.delegation = true;
+        let dir = h.meta.allocate_ino(ROOT_INO).unwrap();
+        for op in [
+            MutateOp::Mkdir {
+                parent: ROOT_INO,
+                name: "d".into(),
+                ino: dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            },
+            MutateOp::Rename {
+                parent: ROOT_INO,
+                name: "f".into(),
+                new_parent: dir,
+                new_name: "f".into(),
+                noreplace: false,
+            },
+        ] {
+            constellation_meta::execute_mutate(&h.meta, &op, None).unwrap();
+        }
+        crate::replica::Replica::apply_segment(
+            &h.meta,
+            1,
+            1,
+            0,
+            &[],
+            &[],
+            &[LogRecord::delegate_one(
+                3,
+                7,
+                dir,
+                constellation_meta::SubtreeKind::Placed,
+            )],
+        )
+        .unwrap();
+        claim_over(&mut h, &released, false);
+        assert!(h.meta.locks().get(grant).is_none());
+    }
+
     /// The grants of its own stream are not the lease's: it can grant and end
     /// others there while nobody holds the lease, so a copy from before the
     /// release proves nothing.

@@ -4186,6 +4186,7 @@ impl Core {
         // a new one (no queue position to keep; `LockState::served`).
         self.lk.served.remove(&(from, ino));
         self.lock_peer_heard(from, false);
+        self.lock_released_aside(grant);
         if replica
             .locks()
             .get(grant)
@@ -7934,6 +7935,7 @@ impl Core {
             }
             Route::Unknown => {
                 // The owner (whoever it is) outwaits it.
+                self.lock_released_aside(grant);
             }
         }
     }
@@ -9887,13 +9889,25 @@ impl Core {
         self.lk.released_table = (!grants.is_empty()).then_some((released, grants));
     }
 
+    /// `grant` was released while the released table is aside: it stays out.
+    fn lock_released_aside(&mut self, grant: GrantId) {
+        if let Some((_, grants)) = &mut self.lk.released_table {
+            grants.retain(|g| g.id != grant);
+        }
+    }
+
+    /// A continuation epoch grants without writing the lease, so the body says
+    /// nothing about what this node, or a node it gives the hold to, grants in it.
+    pub(crate) fn lock_forget_released_table(&mut self) {
+        self.lk.released_table = None;
+    }
+
     /// This node's claim replaced `prev`. If that is the very body it released,
     /// nobody held the lease in between and nothing was granted: the grants of
     /// then are known again, and a holder that renews late keeps its lock. New
     /// grants wait as long as without them (`lock_quarantine_dropped_tenure`).
-    /// (Nor was it held in a continuation epoch, which writes no body: one that
-    /// carries a lease its holder has released is held by nobody, see
-    /// `PromiseState::owes_move`.)
+    /// (Nor was it held in a continuation epoch: the first hold of an epoch that
+    /// carries this lease is this node's, `lock_forget_released_table`.)
     pub(crate) fn lock_restore_released_table(
         &mut self,
         now: Now,
@@ -9912,7 +9926,12 @@ impl Core {
             "claimed the lease this node released: its lock grants stand"
         );
         for g in grants {
-            if replica.locks().install_if_consistent(g, now.wait) {
+            // (A stream may serve the inode now: then this table must not.)
+            let here = matches!(
+                replica.resolve_ownership(&Self::read_keys(g.ino, None)),
+                constellation_meta::delegation::Ownership::Root
+            );
+            if here && replica.locks().install_if_consistent(g, now.wait) {
                 self.stats.lock_kept_over_release += 1;
             }
         }

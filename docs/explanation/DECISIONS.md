@@ -1429,7 +1429,8 @@ each violating mutual exclusion), the simulator and the harness
 grant inside a grace (the old owner may have outwaited it and granted
 another node the successor never heard of). A node that releases its lease
 with grants live and claims that very body again also proves it, by the table it
-had at the release: nobody can have held the lease in between (`released_table`
+had at the release: nobody can have held the lease in between (a hold it takes
+in a continuation epoch, which writes no body, ends that; `released_table`
 in the model; the naive variant that does not compare the body violates).
 Plan 43 C4 moves grants into the log and replaces the final mirror with it. See
 [Cluster locks](../reference/features/cluster-locks.md); PROGRESS, "a stale

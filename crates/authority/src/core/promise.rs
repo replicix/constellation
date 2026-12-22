@@ -1427,6 +1427,7 @@ impl Core {
             .carried
             .map(|c| (c.node, c.epoch, c.expires_unix_ms));
         self.epoch_tenure_resumed(carried, true, replica);
+        self.lock_forget_released_table();
         self.settle_owed_move(replica);
         self.lease.adopt_epoch_hold(now, epoch);
         // Brehold: a hold of a lease whose takeover gate is still owed comes
