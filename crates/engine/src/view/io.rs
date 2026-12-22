@@ -939,7 +939,7 @@ impl View {
 
 /// Where the next data or hole at or after `offset` is, in a file of
 /// `file_len` bytes that has `chunks`: a chunk is data, anything else a hole.
-fn sparse_position(
+pub(super) fn sparse_position(
     chunks: &constellation_fs_core::manifest::SparseChunks,
     chunk_size: u64,
     file_len: u64,

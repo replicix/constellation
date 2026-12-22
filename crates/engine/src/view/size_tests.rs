@@ -729,6 +729,56 @@ fn a_lost_chunk_of_a_snapshot_is_an_error_and_a_hole_is_zeros() {
     );
 }
 
+/// A chunk with fewer bytes than its snapshot's manifest says is damage, not
+/// a hole: its missing end is not read as zeros.
+#[test]
+fn a_chunk_of_a_snapshot_that_is_too_short_is_an_error() {
+    let mount = Mount::new();
+    let file = mount
+        .meta
+        .create(ROOT_INO, "f1", 0o644, 1000, 1000)
+        .unwrap();
+    let short = [7; 100];
+    let hash = ChunkHash::of(&short);
+    mount
+        .view
+        .cache
+        .insert(&hash, &short, ChunkState::Pinned)
+        .unwrap();
+    let manifest = Manifest {
+        file_len: 200,
+        chunks: ChunkInfo::Inline(SparseChunks::from_iter([(0, hash)])),
+        ..Manifest::empty(CS as u32)
+    };
+    mount
+        .meta
+        .set_manifest(file.ino, &manifest.encode(), 200)
+        .unwrap();
+    let (mount, dir, _nodes) = snapshot(mount);
+    let (ino, attr) = mount.view.lookup_synthetic(dir, "f1").unwrap().unwrap();
+    assert_eq!(attr.size, 200);
+    let read = |at, len| {
+        let data = mount.view.read_frozen(ino, None, at, len);
+        data.map(|d| d.contiguous().unwrap().into_owned())
+    };
+    assert_eq!(read(0, 100).unwrap(), short, "what it has");
+    assert_eq!(read(0, 200), Err(Code::Io));
+    assert_eq!(read(150, 10), Err(Code::Io), "wholly past what it has");
+}
+
+/// A chunk that lies past the end of its file is no data.
+#[test]
+fn a_seek_for_data_stops_at_the_end_of_the_file() {
+    let hash = ChunkHash::of(b"x");
+    let chunks = SparseChunks::from_iter([(0, hash), (3, hash)]);
+    let data = |file_len, offset| {
+        super::io::sparse_position(&chunks, CS, file_len, offset, SeekWhence::Data)
+    };
+    assert_eq!(data(3 * CS + 1, CS), Ok(3 * CS as i64));
+    assert_eq!(data(3 * CS, CS), Err(Code::NoDeviceOrAddress));
+    assert_eq!(data(2 * CS, CS), Err(Code::NoDeviceOrAddress));
+}
+
 /// A copy that asks where the data is must find all of it.
 #[test]
 fn a_file_of_a_snapshot_seeks_like_a_local_one() {
@@ -821,7 +871,8 @@ type Mutation<'a> = Box<dyn Fn() -> VfsResult<()> + 'a>;
 
 /// Every call that would change a file or a directory of a snapshot fails as
 /// on a read-only mount, and changes no row, no journal entry and no write
-/// session.
+/// session. (For `mkdir`, `mknod`, `symlink`, `create`, `unlink` and `rmdir`
+/// `mutate_op_rebasable` refuses an inode of a snapshot too, a second layer.)
 #[test]
 fn no_call_changes_a_snapshot_or_the_live_tree_through_one() {
     let (mount, files, _nodes) = snapshot_of_truncated_files();
