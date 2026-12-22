@@ -92463,6 +92463,10 @@ mod step5_sticky_release {
                 "restart {restart}: no state streams the answered rows to the next root"
             );
             assert!(
+                h.core.dl.mine[&7].dirs.is_empty(),
+                "restart {restart}: a cut subtree is honoured again"
+            );
+            assert!(
                 h.meta.pending_replays().unwrap().is_empty(),
                 "restart {restart}: an answered row was queued for replay"
             );
@@ -92472,6 +92476,60 @@ mod step5_sticky_release {
                 (1..=cut_idx + 1).collect::<Vec<_>>(),
                 "restart {restart}"
             );
+        }
+    }
+
+    /// The operator abandons the stream of such a claimant before a row of it
+    /// reached the root: the log's end is below the row the holder answered.
+    /// The row is rolled back at the holder and queued for replay under its
+    /// own rid, not dropped, whether the process state was kept or lost.
+    #[test]
+    fn an_abandon_of_a_deposed_claimants_cut_stream_queues_its_answered_row_for_replay() {
+        for restart in [false, true] {
+            let (mut h, dirs) = sticky_holder(&["a"]);
+            h.core.cfg.read_delegations = true;
+            let out = create_in(&mut h, dirs[0], 1);
+            drain_stream(&mut h, out);
+            let answered: Vec<Rid> = rows(&h).iter().filter_map(|t| t.rid).collect();
+            assert_eq!(answered.len(), 1, "one answered row");
+            let until = h.clk().wait.plus(5_000);
+            h.meta.read_delegations().grant(2, dirs[0], until);
+            release(&mut h, 50, Vec::new(), false);
+            h.meta.set_holder_epoch(3);
+            h.hold(3, None);
+            let mut out = Vec::new();
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            h.core.deposed(h.clk(), 1, 4, 3, &h.meta, &mut out);
+            h.meta.strand_deposed(4).unwrap();
+            h.meta.set_holder_epoch(0);
+            h.core.lease.clear_lost();
+            h.core.lease.held = None;
+            h.core.lease.last_seen = None;
+            h.core.lease.cached_holder = Some(1);
+            if restart {
+                forget_process_state(&mut h);
+            }
+            h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+            let end = LogRecord::DelegateNodeEnded {
+                node: 3,
+                gen: 7,
+                through: 0,
+            };
+            let payload = crate::segment::encode(1, 4, 0, &[], &[], &[end]).unwrap();
+            let seq = h.core.ship.next_seq;
+            h.core
+                .apply_incoming(h.clk(), seq, &payload, &h.meta, &mut out)
+                .unwrap();
+            assert!(rows(&h).is_empty(), "restart {restart}");
+            let queued: Vec<Rid> = h
+                .meta
+                .pending_replays()
+                .unwrap()
+                .iter()
+                .filter(|r| r.refused.is_none())
+                .map(|r| r.rid)
+                .collect();
+            assert_eq!(queued, answered, "restart {restart}");
         }
     }
 

@@ -30983,3 +30983,39 @@ fn a_restored_state_dir_is_refused_or_mounted_as_its_label_says() {
     }
     assert!(mounted_plain >= 6, "{mounted_plain} mounted");
 }
+
+/// `sticky-abandon-root-failover-slow` seed 215 with the idle release on: the
+/// holder (node 2) cut its whole sticky stream (ADR-64, a read delegation was
+/// out), then claims the lease with the release row still to come. Here its S3
+/// is cut as the claim opens, so another node deposes it before the stream's
+/// end ships. The claim journals the stream's release row and the run's oracles
+/// hold. (The stream of this seed holds the cut row alone; the core test
+/// `a_claimant_of_a_cut_stream_deposed_before_the_end_ships_keeps_its_rows` has
+/// an answered row below the cut.)
+#[test]
+fn a_claimant_of_a_cut_sticky_stream_deposed_before_the_end_ships_loses_nothing() {
+    let mut config = sticky_abandon_root_failover_config(8_000);
+    config.sticky_idle_ms = Some(1_200);
+    let plain = run_seed(215, config.clone()).unwrap_or_else(|e| {
+        panic!(
+            "seed 215: {e}\n  replay with AUTHORITY_SIM_CONFIG=sticky-abandon-root-failover-slow \
+             AUTHORITY_SIM_STICKY_IDLE_MS=1200"
+        )
+    });
+    let released: u64 = plain.stats.values().map(|s| s.claim_released).sum();
+    assert!(released >= 1, "the claim journaled no release row");
+    config.faults.push(ScheduledFault {
+        at_ms: 13_600,
+        kind: FaultKind::CutS3 {
+            node: 2,
+            for_ms: 12_000,
+        },
+    });
+    let cut = run_seed(215, config).unwrap_or_else(|e| panic!("seed 215, S3 cut: {e}"));
+    assert!(
+        cut.stats
+            .values()
+            .any(|s| s.claim_released >= 1 && s.depositions >= 1),
+        "the claimant that released the cut stream was not deposed"
+    );
+}
