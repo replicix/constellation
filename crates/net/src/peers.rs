@@ -74,6 +74,9 @@ pub struct Peer {
     /// Last successful round trip, for status output.
     pub rtt_ms: Option<u64>,
     pub connected: bool,
+    /// Since when the link has been up without a failed exchange: only an
+    /// exchange begun since then gives a round trip.
+    up_since: Option<Instant>,
     /// How the last successful QUIC path reached this peer.
     pub path: PathKind,
     /// When we last observed this peer live (gossip neighbor or RPC).
@@ -513,6 +516,7 @@ impl Peers {
                         addr,
                         rtt_ms: prev.as_ref().and_then(|p| p.rtt_ms),
                         connected: prev.as_ref().map(|p| p.connected).unwrap_or(false),
+                        up_since: prev.as_ref().and_then(|p| p.up_since),
                         path: prev.as_ref().map(|p| p.path).unwrap_or(PathKind::Unknown),
                         last_seen: prev.and_then(|p| p.last_seen),
                         hostname: rec.hostname,
@@ -793,7 +797,7 @@ impl Peers {
         let id = addr.id;
         let result = inner.p2p.open_log_stream(addr, &payload).await;
         let path = inner.p2p.path_kind(id).await;
-        self.note_rtt(node_id, started.elapsed(), result.is_ok(), path);
+        self.note_rtt(node_id, started, result.is_ok(), path);
         result
     }
 
@@ -851,7 +855,7 @@ impl Peers {
             match reply {
                 Ok(Ok(body)) => {
                     let path = inner.p2p.path_kind(peer.addr.id).await;
-                    self.note_rtt(peer.node_id, started.elapsed(), true, path);
+                    self.note_rtt(peer.node_id, started, true, path);
                     if crate::interpret_reply(part, &body) == crate::RequestOutcome::ClaimNow {
                         tracing::info!(
                             part,
@@ -868,31 +872,36 @@ impl Peers {
                 }
                 Ok(Err(e)) => {
                     tracing::debug!(error = %e, peer = peer.node_id, part, "lease request failed");
-                    self.note_rtt(peer.node_id, started.elapsed(), false, PathKind::Unknown);
+                    self.note_rtt(peer.node_id, started, false, PathKind::Unknown);
                 }
                 Err(_) => {
                     tracing::debug!(peer = peer.node_id, part, "lease request timed out");
-                    self.note_rtt(peer.node_id, started.elapsed(), false, PathKind::Unknown);
+                    self.note_rtt(peer.node_id, started, false, PathKind::Unknown);
                 }
             }
         }
         None
     }
 
-    fn note_rtt(&self, node_id: u64, took: Duration, ok: bool, path: PathKind) {
+    fn note_rtt(&self, node_id: u64, started: Instant, ok: bool, path: PathKind) {
         let Some(inner) = self.inner.as_ref() else {
             return;
         };
         if let Some(p) = inner.peers.lock().unwrap().get_mut(&node_id) {
-            let was_up = std::mem::replace(&mut p.connected, ok);
-            if was_up != ok {
+            if std::mem::replace(&mut p.connected, ok) != ok {
                 inner.links_changed();
             }
-            if ok {
-                // The first exchange after the link was down (or never
+            if !ok {
+                p.up_since = None;
+            } else {
+                // An exchange begun while the link was down (or never
                 // measured) includes dialling the connection: it is not
-                // the link's round trip.
-                if !took.is_zero() && was_up {
+                // the link's round trip. That is every such exchange, not
+                // only the one that finishes first: requests made side by
+                // side wait out the same dial.
+                let up_since = *p.up_since.get_or_insert_with(Instant::now);
+                let took = started.elapsed();
+                if !took.is_zero() && started >= up_since {
                     p.rtt_ms = Some(took.as_millis() as u64);
                 }
                 if path != PathKind::Unknown {
@@ -1076,19 +1085,19 @@ impl Peers {
             Ok(Ok(reply)) => {
                 if let Some(id) = node_id {
                     let path = inner.p2p.path_kind(addr.id).await;
-                    self.note_rtt(id, started.elapsed(), true, path);
+                    self.note_rtt(id, started, true, path);
                 }
                 Ok(reply)
             }
             Ok(Err(e)) => {
                 if let Some(id) = node_id {
-                    self.note_rtt(id, started.elapsed(), false, PathKind::Unknown);
+                    self.note_rtt(id, started, false, PathKind::Unknown);
                 }
                 Err(e)
             }
             Err(_) => {
                 if let Some(id) = node_id {
-                    self.note_rtt(id, started.elapsed(), false, PathKind::Unknown);
+                    self.note_rtt(id, started, false, PathKind::Unknown);
                 }
                 anyhow::bail!("request timed out")
             }
@@ -5185,6 +5194,33 @@ mod tests {
         assert!(
             lanes.iter().all(|c| c.close_reason().is_none()),
             "the holder closed a live lane"
+        );
+    }
+
+    /// Two requests that wait out one dial: neither is a round trip of the
+    /// link, the one that finishes second included.
+    #[tokio::test]
+    async fn a_request_that_waited_out_the_dial_is_no_rtt_sample() {
+        let service = ChunkServer::new(None, Duration::ZERO);
+        let (asker, _holder) = lane_pair(service, true, true).await;
+        const HELD: Duration = Duration::from_millis(400);
+        let ((a, b), ()) = tokio::join!(
+            async { tokio::join!(asker.ping_node(1), asker.ping_node(1)) },
+            async {
+                tokio::time::sleep(HELD).await;
+                asker.inner.as_ref().unwrap().p2p.release_dials(16);
+            }
+        );
+        assert!(a && b, "setup: both pings are answered");
+        let rtt = asker
+            .snapshot()
+            .into_iter()
+            .find(|p| p.node_id == 1)
+            .expect("setup: the holder is enrolled")
+            .rtt_ms;
+        assert!(
+            rtt.is_none_or(|ms| u128::from(ms) < HELD.as_millis()),
+            "the dial was taken for the round trip: {rtt:?} ms"
         );
     }
 
