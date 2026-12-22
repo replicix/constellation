@@ -2238,6 +2238,13 @@ mod tests {
         answer(&loser.meta, 1, da);
         loser.publisher.publish(1).await.unwrap().unwrap();
 
+        // (Recorded in another millisecond, or the two facts are the same tree,
+        // which any commit after either may share.)
+        let ms = || constellation_fs_core::types::now_ns() / 1_000_000;
+        let answered_at = ms();
+        while ms() == answered_at {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         answer(&winner.meta, 1, da);
         winner
             .meta
