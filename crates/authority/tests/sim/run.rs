@@ -7554,6 +7554,21 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
     // a deferred transaction while it holds the lease with S3 up — the
     // log must not stall on one absent member's chunk.
     let sampler_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // `AUTHORITY_SIM_TRIM_MS`: every store trims, that often, each outcome
+    // ADR-88 lets it trim, with no retention left to hide a late replay.
+    let trim_ms = std::env::var("AUTHORITY_SIM_TRIM_MS");
+    if let Some(every) = trim_ms.ok().and_then(|ms| ms.parse().ok()) {
+        let (cluster, stop) = (cluster.clone(), sampler_stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(every)).await;
+                for id in cluster.ids() {
+                    let meta = cluster.get(id).meta.clone();
+                    let _ = meta.prune_completed(i64::MAX / 2, 0);
+                }
+            }
+        });
+    }
     let stall_violations: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     // Plan 43 C1-3: the operator who abandons a group a claim has waited
     // for too long.

@@ -373,12 +373,83 @@ fn an_inbox_replay_of_a_trimmed_rid_is_refused_in_the_log() {
     );
 }
 
+/// A node's own queue, run by itself as the holder: content is copied, any
+/// other op is kept aside.
+#[test]
+fn an_own_trimmed_replay_becomes_a_copy_or_is_kept_aside() {
+    let mut h = Harness::new(1);
+    h.hold(1, None);
+    h.meta.begin_bootstrap().unwrap();
+    h.meta.finish_bootstrap().unwrap();
+    let floor = constellation_meta::FloorPins {
+        floor: 9,
+        pins: Vec::new(),
+    };
+    h.meta.journal_requester_floor(1, 1, &floor).unwrap();
+    let content = MutateOp::SetManifest {
+        ino: ROOT_INO + 1_000,
+        base_manifest: None,
+        manifest: vec![1],
+        size: 1,
+        mtime_ns: None,
+        ctime_ns: None,
+    };
+    let (with, without) = (h.rid(3), h.rid(4));
+    let tag = Default::default();
+    h.meta.queue_replay(with, &content, &tag).unwrap();
+    h.meta.queue_replay(without, &set("one"), &tag).unwrap();
+    let mut copied = Vec::new();
+    for _ in 0..40 {
+        h.advance(250);
+        h.hold(1, None);
+        let clk = h.clk();
+        let due: Vec<_> = h
+            .core
+            .timers
+            .iter()
+            .filter(|(_, (_, at))| match at {
+                TimerAt::Wait(at) => at.since(clk.wait) <= 0,
+                TimerAt::Honour(at) => at.since(clk.honour) <= 0,
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            for action in h.step(Event::Timer { id }) {
+                if let Action::ConflictCopy { rid, queue_seq, .. } = action {
+                    copied.push(rid);
+                    h.step(Event::ConflictCopyDone {
+                        queue_seq,
+                        ok: true,
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(copied, [with]);
+    let aside = h.meta.replays_set_aside().unwrap();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(aside[0].0, without);
+    assert!(h.meta.pending_replays().unwrap().is_empty());
+    assert!(h.meta.get_xattr(ROOT_INO, "user.v").unwrap().is_none());
+}
+
+/// What the next holder knows of a requester whose op was lost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    /// It applied the log from the start.
+    Tailed,
+    /// It loaded a commit; the log has the floor that pins the op.
+    LoadedWithPin,
+    /// It loaded a commit; the floor with the pin was lost as the op was, and
+    /// the log has an older one.
+    LoadedOlderFloor,
+}
+
 /// The other side: a holder dies before it shipped an op it had answered.
 /// The requester's floor passed the rid with the answer, and a later op of
 /// another file brings that floor to the next holder ahead of the replay.
 /// The op ran in no log that survived, so its replay has to run.
-#[test]
-fn an_answered_op_lost_with_its_holder_runs_at_the_next_holder() {
+fn lost_with_its_holder(next: Next) {
     let (mut dead, mut requester) = pair();
     let op = requester.create("a");
     write(&mut dead, &mut requester, 1, op, 0);
@@ -386,11 +457,26 @@ fn an_answered_op_lost_with_its_holder_runs_at_the_next_holder() {
     let rid = requester.rid(2);
 
     let (mut holder, _) = pair();
-    assert!(holder.meta.completed_outcome(rid).unwrap().is_none());
     // The next tenure's first segment strands the answers of the old one.
     crate::replica::Replica::apply_segment(&requester.meta, 1, 2, 0, &[], &[], &[]).unwrap();
     let queued = requester.meta.pending_replays().unwrap();
     assert!(queued.iter().any(|q| q.rid == rid), "setup: {queued:?}");
+
+    if next != Next::Tailed {
+        holder.meta.begin_bootstrap().unwrap();
+        holder.meta.finish_bootstrap().unwrap();
+        let mut floor = requester
+            .core
+            .publish_floor(requester.clk(), &requester.meta);
+        assert_eq!((floor.floor, floor.pinned(2)), (2, true), "setup");
+        if next == Next::LoadedOlderFloor {
+            floor = constellation_meta::FloorPins {
+                floor: 1,
+                pins: Vec::new(),
+            };
+        }
+        holder.meta.journal_requester_floor(2, 1, &floor).unwrap();
+    }
 
     let later = requester.rid(3);
     // (Another file's: an op on the same keys waits behind the replay.)
@@ -421,4 +507,87 @@ fn an_answered_op_lost_with_its_holder_runs_at_the_next_holder() {
     }
     assert!(sent.contains(&rid), "setup: the replay went out: {sent:?}");
     assert_eq!(value(&holder), "one", "an acknowledged write is gone");
+}
+
+#[test]
+fn an_answered_op_lost_with_its_holder_runs_at_the_next_holder() {
+    lost_with_its_holder(Next::Tailed);
+}
+
+#[test]
+fn an_answered_op_lost_with_its_holder_runs_at_a_holder_loaded_from_a_commit() {
+    lost_with_its_holder(Next::LoadedWithPin);
+    lost_with_its_holder(Next::LoadedOlderFloor);
+}
+
+/// What the pins and the trim check cost: the floor a forward carries, with
+/// ops outstanding, and an execution at a store that knows no trims.
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn floor_and_execute_cost() {
+    let report = |what: &str, mut times: Vec<std::time::Duration>| {
+        times.sort();
+        let (n, p90) = (times.len(), times[times.len() * 9 / 10]);
+        eprintln!("COST {what}: n={n} p50={:?} p90={p90:?}", times[n / 2]);
+    };
+    for (own, rows) in [
+        (false, 0),
+        (false, 100),
+        (false, 4_000),
+        (true, 100),
+        (true, 4_000),
+    ] {
+        for applies in [false, true] {
+            let mut r = Harness::new(2);
+            for seq in 1..=rows {
+                let rid = r.rid(seq);
+                if own {
+                    constellation_meta::execute_mutate(&r.meta, &set("x"), Some(rid)).unwrap();
+                } else {
+                    r.meta
+                        .queue_replay(rid, &set("x"), &Default::default())
+                        .unwrap();
+                }
+                r.core.acked.mark_done(seq);
+            }
+            let mut times = Vec::new();
+            for i in 0..500 {
+                if applies {
+                    r.meta.set_applied_seq(i + 1).unwrap();
+                }
+                let now = r.clk();
+                let t = std::time::Instant::now();
+                let _ = r.core.publish_floor(now, &r.meta);
+                times.push(t.elapsed());
+            }
+            report(
+                &format!("floor own={own} rows={rows} applies={applies}"),
+                times,
+            );
+        }
+    }
+    for loaded in [false, true] {
+        let h = Harness::new(1);
+        if loaded {
+            h.meta.begin_bootstrap().unwrap();
+            h.meta.finish_bootstrap().unwrap();
+        }
+        let floor = constellation_meta::FloorPins {
+            floor: 5,
+            pins: Vec::new(),
+        };
+        h.meta.journal_requester_floor(2, 1, &floor).unwrap();
+        let mut times = Vec::new();
+        for seq in 10..5_010 {
+            let rid = Rid {
+                node: 2,
+                incarnation: 1,
+                seq,
+            };
+            let t = std::time::Instant::now();
+            constellation_meta::execute_mutate(&h.meta, &set("x"), Some(rid)).unwrap();
+            times.push(t.elapsed());
+        }
+        report(&format!("execute loaded={loaded}"), times);
+    }
 }

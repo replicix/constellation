@@ -2271,6 +2271,13 @@ impl ArchiveIndex {
                     )
                 })
             })
+            // (Its requester pinned the rid: the exception is for floors of
+            // older versions, and the simulation has none.)
+            .chain(g.outcomes.iter().filter_map(|(rid, (seq, _, code))| {
+                (*code == Some(constellation_meta::OUTCOME_TRIMMED_CODE)).then(|| {
+                    format!("O7 replay_refused_as_trimmed: rid {rid:?} in segment {seq}")
+                })
+            }))
             .collect()
     }
 

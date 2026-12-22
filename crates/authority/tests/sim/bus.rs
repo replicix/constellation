@@ -525,7 +525,8 @@ impl Bus {
     }
 
     /// O7: a journal replay forward is noted by its request; an executor's
-    /// answer to it of `Fenced { gen: 0 }` is the violation. (A delegate's
+    /// answer to it of `Fenced { gen: 0 }`, or that its outcome may have been
+    /// trimmed (its requester pins it), is the violation. (A delegate's
     /// route fence answers `Fenced` with its own non-zero generation, which
     /// is not this.)
     fn note_journal_replay(&self, from: NodeId, to: NodeId, msg: &PeerMsg) {
@@ -544,13 +545,15 @@ impl Bus {
             }
             PeerMsg::MutateReply {
                 req,
-                outcome: constellation_meta::MutateOutcome::Fenced { gen: 0 },
+                outcome:
+                    constellation_meta::MutateOutcome::Fenced { gen: 0 }
+                    | constellation_meta::MutateOutcome::Errno(constellation_meta::OUTCOME_TRIMMED_CODE),
                 ..
             } => {
                 if let Some(rid) = self.journal_replays.lock().unwrap().get(&(to, *req)) {
                     self.o7.lock().unwrap().push(format!(
                         "O7 journal_replay_fenced: node {from} answered the journal replay of rid {rid:?} \
-                         (sent by node {to}) Fenced: a replay of a row that executed is never fenced"
+                         (sent by node {to}) Fenced or as trimmed: a replay of a row that executed is never fenced"
                     ));
                 }
             }
@@ -859,5 +862,11 @@ mod o7_tests {
         );
         bus.note_journal_replay(1, 2, &fenced(0));
         assert_eq!(bus.o7_violations().len(), 1, "{:?}", bus.o7_violations());
+        let mut trimmed = fenced(0);
+        if let PeerMsg::MutateReply { outcome, .. } = &mut trimmed {
+            *outcome = MutateOutcome::Errno(constellation_meta::OUTCOME_TRIMMED_CODE);
+        }
+        bus.note_journal_replay(1, 2, &trimmed);
+        assert_eq!(bus.o7_violations().len(), 2, "{:?}", bus.o7_violations());
     }
 }

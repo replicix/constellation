@@ -849,6 +849,46 @@ fn forward_df(out: &[Action]) -> (u64, DoubtFence) {
         .expect("a forward was sent")
 }
 
+/// D11g2: an answered op whose outcome the log has not brought to the
+/// requester is pinned: the requester would replay it if its holder died, so
+/// no store may trim the outcome.
+#[test]
+fn doubtfence_d11g2_an_answered_op_stays_pinned_until_its_outcome_is_in_the_log() {
+    let mut t = super::stale_base_rename(true);
+    let applied = t.requester.meta.applied_seq().unwrap();
+    let position = constellation_meta::Position {
+        seq: 1,
+        ..constellation_meta::Position::ZERO
+    };
+    let records = t.rename.clone();
+    let accepted = MutateOutcome::Accepted { epoch: 1, records };
+    let out = super::stale_base_reply(&mut t, accepted, Some(applied), position);
+    assert_eq!(replies(&out).len(), 1, "decided: {out:?}");
+    let rid = t.rid;
+    let r = &mut t.requester;
+    let next = |r: &mut Harness, seq: u64| {
+        let rid = r.rid(seq);
+        let op = r.create(&format!("n{seq}"));
+        let out = r.step(Event::Submit {
+            policy: Policy::Client,
+            rid,
+            op,
+            tag: Default::default(),
+        });
+        forward_df(&out)
+    };
+    let (acked, df) = next(r, 2);
+    assert_eq!((acked, df.pins), (1, vec![(1, 1)]));
+    // (No time ends it.)
+    r.advance(10 * window(r));
+    let (acked, df) = next(r, 3);
+    assert_eq!((acked, df.pins), (1, vec![(1, 1)]));
+    let done = [LogRecord::Completed { rid }];
+    crate::replica::Replica::apply_segment(&r.meta, applied + 1, 1, 0, &[], &[], &done).unwrap();
+    let (acked, df) = next(r, 4);
+    assert_eq!((acked, df.pins), (1, Vec::new()));
+}
+
 /// D11g: what a requester publishes. A decided rid stays pinned until the
 /// echo budget of its last forward has passed; the floor passes it at once.
 /// A journal replay's forwards say so (`from_journal`), a client op's do not.

@@ -6556,6 +6556,7 @@ on both and pin a rule the fix must keep.
 | D11d | a client settle below the floor with no row is `Held` (`settle_below_floor`), nothing journaled |
 | D11e | guard: reported seqs advance the published floor |
 | D11f (meta) | `recent`'s cap evicts only dead outcomes; pinned ones survive and the overflow is counted |
+| D11g2 | an answered op stays pinned, however long, until the log brings its outcome to its requester |
 | D9k A | guard: a journal replay below the floor runs |
 | D11b3 | guard: a journal replay in an inbox batch (`InboxOp::from_journal`, of an earlier incarnation) and a best-effort atime batch are not skipped as dead |
 | D11b4 | an own replay of the batch's own incarnation (a node deposed in a live process) is flagged by its requester and runs below the floor at the drain; the replay pins its decided rid again, which the executor's kept floor does not learn |
@@ -6573,6 +6574,17 @@ batch position of one (`InboxOp::from_journal`) is never acknowledged in the
 log without an outcome of its rid (the drain skipped it). Sim pins:
 `sticky-leave+settle` and `sticky-s4-leave+settle` seed 438 (`I4
 unjournaled_then_landed` on main).
+
+O7 also counts a replay refused because its outcome may have been trimmed
+(`OUTCOME_TRIMMED_CODE`): with pinned floors the rule never applies.
+
+Trimmed outcomes, `crates/authority/src/core/deadrid_tests.rs`: a requester that
+slept, or was cut off, for longer than the retention, with an answered op or a
+queued one, against a holder that stayed, one that tailed the log and one loaded
+from a commit; an answered op lost with its holder, which must run; the inbox
+path; an own replay. `crates/meta/src/store/trims_tests.rs` has the marks.
+`AUTHORITY_SIM_TRIM_MS=<ms>` makes every simulated store trim, that often, each
+outcome ADR-88 lets it trim, without a retention; no label trims otherwise.
 
 Counters (`Stats`): `final_refusals_journaled`, `unjournaled_final_refusals`,
 `answer_row_mismatch` and `requester_answer_mismatch_log` (ceiling 0 each),
