@@ -224,6 +224,8 @@ pub struct FaultyStore {
     inner: Arc<InMemory>,
     rules: Mutex<Vec<Rule>>,
     calls: Mutex<HashMap<(OpKind, String), usize>>,
+    /// [`FaultyStore::land_before`].
+    overtaking: Mutex<Option<(OpKind, Path, PutPayload)>>,
 }
 
 impl std::fmt::Debug for FaultyStore {
@@ -244,6 +246,7 @@ impl FaultyStore {
             inner: Arc::new(InMemory::new()),
             rules: Mutex::new(Vec::new()),
             calls: Mutex::new(HashMap::new()),
+            overtaking: Mutex::new(None),
         })
     }
 
@@ -263,6 +266,26 @@ impl FaultyStore {
             fault,
             seen: 0,
         });
+    }
+
+    /// Another writer's `body` lands at `path` right before the next `op`
+    /// (a `Put` or a `Head`) there reaches the store: after whatever that
+    /// call's caller read before.
+    pub fn land_before(&self, op: OpKind, path: Path, body: PutPayload) {
+        *self.overtaking.lock().unwrap() = Some((op, path, body));
+    }
+
+    async fn overtake(&self, op: OpKind, location: &Path) -> object_store::Result<()> {
+        let first = {
+            let mut overtaking = self.overtaking.lock().unwrap();
+            overtaking.take_if(|(kind, path, _)| *kind == op && path == location)
+        };
+        if let Some((_, path, body)) = first {
+            self.inner
+                .put_opts(&path, body, PutOptions::default())
+                .await?;
+        }
+        Ok(())
     }
 
     /// Drop every rule.
@@ -313,6 +336,7 @@ impl ObjectStore for FaultyStore {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         let mode = opts.mode.clone();
+        self.overtake(OpKind::Put, location).await?;
         match self.fault_for(OpKind::Put, location) {
             None | Some(Fault::Truncated(_)) => self.inner.put_opts(location, payload, opts).await,
             Some(Fault::IgnoreCondition) => {
@@ -353,6 +377,7 @@ impl ObjectStore for FaultyStore {
         } else {
             OpKind::Get
         };
+        self.overtake(kind, location).await?;
         match self.fault_for(kind, location) {
             None
             | Some(Fault::AppliedThen(_))

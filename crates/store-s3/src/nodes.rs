@@ -8,11 +8,11 @@
 //! write, so IAM stays the trust root) and `p2p_addr` (how peers dial
 //! it). Both are refreshed by [`publish_p2p`] at mount and periodically.
 //!
-//! Refreshing is a plain overwrite PUT rather than a CAS swap: a node id
-//! is owned by exactly one live state dir (that is the invariant the
-//! CAS-create establishes), so the node itself is the only writer of its
-//! own record and there is nothing to race with. The CAS on *create* is
-//! what matters and is unchanged.
+//! Every change of a record is written over exactly the version that was
+//! read (`replace_record`). A node id is owned by one live state dir, but the
+//! node is not the only writer of its record: an operator retires it from
+//! another node, and its own retirement may be on its way while it
+//! refreshes. A tombstone is never written over.
 //!
 //! # Leave / retirement (phase 4c)
 //!
@@ -26,7 +26,7 @@
 
 use crate::error::StoreError;
 use futures::TryStreamExt;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -280,6 +280,18 @@ async fn replace_record(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Write `next` where no record is. `false`: there is one now.
+async fn create_record(
+    store: &dyn ObjectStore,
+    key: &object_store::path::Path,
+    next: &NodeInfo,
+) -> Result<bool, StoreError> {
+    use replicix_objcas::cas::{put_conditional, CasPut, Verify};
+    let body = serde_json::to_vec(next)?.into();
+    let put = put_conditional(store, key, body, PutMode::Create, Verify::Body).await?;
+    Ok(matches!(put, CasPut::Won(_)))
 }
 
 fn tombstone(existing: NodeInfo) -> NodeInfo {
@@ -545,13 +557,10 @@ pub async fn list_nodes(store: Arc<dyn ObjectStore>) -> Result<Vec<NodeInfo>, St
 
 /// Refresh this node's P2P identity in its own registry record.
 ///
-/// Plain overwrite PUT: see the module doc — a node id belongs to one
-/// live state dir, so this node is the only writer of this key. The
-/// record is re-read first so a concurrent schema addition by a newer
-/// binary is not clobbered by an older one's narrower view... which it
-/// would be anyway, so instead we preserve the immutable identity fields
-/// (`created_unix`, `hostname`) and only rewrite the P2P ones plus
-/// [`NodeInfo::version`].
+/// Written over exactly the version read ([`replace_record`]), as every
+/// change of a record is: an operator's or this node's own retirement may land
+/// in between, and is never written over. Only the P2P fields and
+/// [`NodeInfo::version`] change.
 ///
 /// Refuses if the record is retired or missing: a departed / admin-
 /// removed node must not silently reappear as live.
@@ -563,83 +572,88 @@ pub async fn publish_p2p(
     version: &str,
 ) -> Result<(), StoreError> {
     let key = node_key(node_id);
-    let Some((existing, _)) = read_record(store.as_ref(), &key).await? else {
-        return Err(StoreError::Registry(format!(
-            "node {node_id} has no registry record; remount with a fresh \
-             state dir (or --rejoin) rather than reclaiming a deleted id"
-        )));
-    };
-    if existing.retired {
-        return Err(StoreError::Registry(format!(
-            "node {node_id} is retired; cannot publish P2P identity for a left member"
-        )));
+    loop {
+        let Some((existing, meta)) = read_record(store.as_ref(), &key).await? else {
+            return Err(StoreError::Registry(format!(
+                "node {node_id} has no registry record; remount with a fresh \
+                 state dir (or --rejoin) rather than reclaiming a deleted id"
+            )));
+        };
+        if existing.retired {
+            return Err(StoreError::Registry(format!(
+                "node {node_id} is retired; cannot publish P2P identity for a left member"
+            )));
+        }
+        let info = NodeInfo {
+            pubkey: Some(pubkey_hex.to_string()),
+            p2p_addr: Some(addr.clone()),
+            p2p_updated_unix: Some(now_unix()),
+            version: Some(version.to_string()),
+            ..existing
+        };
+        if replace_record(store.as_ref(), &key, &meta, &info).await? {
+            return Ok(());
+        }
     }
-    let info = NodeInfo {
-        node_id,
-        hostname: existing.hostname,
-        created_unix: existing.created_unix,
-        pubkey: Some(pubkey_hex.to_string()),
-        p2p_addr: Some(addr),
-        p2p_updated_unix: Some(now_unix()),
-        version: Some(version.to_string()),
-        ro: existing.ro,
-        retired: false,
-        retired_unix: None,
-        settled: existing.settled,
-        claim: existing.claim,
-    };
-    store
-        .put(&key, PutPayload::from(serde_json::to_vec(&info)?))
-        .await?;
-    Ok(())
 }
 
-/// Mark this node read-only in the registry (or clear the flag).
-/// Same overwrite-PUT rule as [`publish_p2p`]: the node id is owned by
-/// one live state dir, so this node is the only writer of this key.
+/// Mark this node read-only in the registry (or clear the flag), over the
+/// version read, as [`publish_p2p`].
 pub async fn publish_ro(
     store: Arc<dyn ObjectStore>,
     node_id: u64,
     ro: bool,
 ) -> Result<(), StoreError> {
     let key = node_key(node_id);
-    // A torn read is re-read (`crate::control`): taking it for "no
-    // record" would rewrite ours without its P2P identity and claim. A
-    // record that stays unparseable is replaced, as before.
-    let existing: Option<NodeInfo> = match read_record(store.as_ref(), &key).await {
-        Ok(found) => found.map(|(info, _)| info),
-        Err(StoreError::Json(_)) => None,
-        Err(e) => return Err(e),
-    };
-    if existing.as_ref().is_some_and(|i| i.retired) {
-        return Err(StoreError::Registry(format!(
-            "node {node_id} is retired; cannot change membership flags"
-        )));
+    loop {
+        // A torn read is re-read (`crate::control`). A record that is missing
+        // or stays unparseable is replaced by a new one, as long as there is
+        // still none, or that one.
+        let (existing, over) = match read_record(store.as_ref(), &key).await {
+            Ok(Some((info, meta))) => (Some(info), Some(meta)),
+            Ok(None) => (None, None),
+            // (Read again under the version it is replaced over: what landed
+            // since the first read may be a tombstone.)
+            Err(StoreError::Json(_)) => {
+                let meta = store.head(&key).await?;
+                match read_record(store.as_ref(), &key).await {
+                    Err(StoreError::Json(_)) => (None, Some(meta)),
+                    Err(e) => return Err(e),
+                    Ok(_) => continue,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if existing.as_ref().is_some_and(|i| i.retired) {
+            return Err(StoreError::Registry(format!(
+                "node {node_id} is retired; cannot change membership flags"
+            )));
+        }
+        let info = NodeInfo {
+            ro,
+            ..existing.unwrap_or_else(|| NodeInfo {
+                node_id,
+                hostname: hostname(),
+                created_unix: now_unix(),
+                pubkey: None,
+                p2p_addr: None,
+                p2p_updated_unix: None,
+                version: None,
+                ro,
+                retired: false,
+                retired_unix: None,
+                claim: None,
+                settled: None,
+            })
+        };
+        let written = match &over {
+            Some(meta) => replace_record(store.as_ref(), &key, meta, &info).await?,
+            None => create_record(store.as_ref(), &key, &info).await?,
+        };
+        if written {
+            return Ok(());
+        }
     }
-    let info = NodeInfo {
-        node_id,
-        hostname: existing
-            .as_ref()
-            .map(|i| i.hostname.clone())
-            .unwrap_or_else(hostname),
-        created_unix: existing
-            .as_ref()
-            .map(|i| i.created_unix)
-            .unwrap_or_else(now_unix),
-        pubkey: existing.as_ref().and_then(|i| i.pubkey.clone()),
-        p2p_addr: existing.as_ref().and_then(|i| i.p2p_addr.clone()),
-        p2p_updated_unix: existing.as_ref().and_then(|i| i.p2p_updated_unix),
-        version: existing.as_ref().and_then(|i| i.version.clone()),
-        ro,
-        retired: false,
-        retired_unix: None,
-        claim: existing.as_ref().and_then(|i| i.claim.clone()),
-        settled: existing.as_ref().and_then(|i| i.settled.clone()),
-    };
-    store
-        .put(&key, PutPayload::from(serde_json::to_vec(&info)?))
-        .await?;
-    Ok(())
 }
 
 /// This host's name for the node record (`uname -n`, from the host's
@@ -655,6 +669,7 @@ fn hostname() -> String {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+    use object_store::PutPayload;
 
     /// Plan 30 §M4 item 1: the registry claim under each error code. A
     /// 409 retries the same id; a claim that landed behind a 412 is ours
@@ -1047,6 +1062,67 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, StoreError::Registry(_)), "{err}");
+    }
+
+    /// A record that doesn't parse is replaced, but not a tombstone that lands
+    /// after it was read.
+    #[tokio::test]
+    async fn an_unparseable_record_is_replaced_and_a_tombstone_after_it_is_not() {
+        use crate::faulty::{FaultyStore, OpKind};
+        for retired in [false, true] {
+            let faulty = FaultyStore::new();
+            let store: Arc<dyn ObjectStore> = faulty.clone();
+            let id = claim_node_id(store.clone()).await.unwrap();
+            let gone = tombstone(get_node(store.clone(), id).await.unwrap().unwrap());
+            let torn = PutPayload::from_static(b"{");
+            faulty.inner().put(&node_key(id), torn).await.unwrap();
+            if retired {
+                let body = serde_json::to_vec(&gone).unwrap();
+                faulty.land_before(OpKind::Head, node_key(id), body.into());
+            }
+            let done = publish_ro(store.clone(), id, true).await;
+            assert_eq!(done.is_err(), retired, "{done:?}");
+            let now = get_node(store, id).await.unwrap().unwrap();
+            assert_eq!((now.retired, now.ro), (retired, !retired));
+        }
+    }
+
+    /// The record changes between a refresh's read and its write. A tombstone
+    /// ends the refresh, and stays; another change is kept, with the refresh
+    /// on top.
+    #[tokio::test]
+    async fn a_refresh_never_writes_over_what_it_did_not_read() {
+        use crate::faulty::{FaultyStore, OpKind};
+        for flags in [false, true] {
+            for retired in [true, false] {
+                let faulty = FaultyStore::new();
+                let store: Arc<dyn ObjectStore> = faulty.clone();
+                let id = claim_node_id(store.clone()).await.unwrap();
+                let read = get_node(store.clone(), id).await.unwrap().unwrap();
+                let landing = if retired {
+                    tombstone(read)
+                } else {
+                    NodeInfo {
+                        settled: Some("other".into()),
+                        ..read
+                    }
+                };
+                let body = serde_json::to_vec(&landing).unwrap();
+                faulty.land_before(OpKind::Put, node_key(id), body.into());
+                let done = if flags {
+                    publish_ro(store.clone(), id, true).await
+                } else {
+                    publish_p2p(store.clone(), id, "aa", serde_json::json!({}), "t").await
+                };
+                let now = get_node(store, id).await.unwrap().unwrap();
+                assert_eq!(now.retired, retired, "flags {flags}: {done:?}");
+                assert_eq!(done.is_err(), retired, "flags {flags}: {done:?}");
+                if !retired {
+                    assert_eq!(now.settled.as_deref(), Some("other"));
+                    assert_eq!((now.ro, now.pubkey.is_some()), (flags, !flags));
+                }
+            }
+        }
     }
 
     /// A retirement whose answer was lost is settled for good: found landed,
