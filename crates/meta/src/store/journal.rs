@@ -63,6 +63,32 @@ pub(crate) fn peek_next_seq(
 }
 
 thread_local! {
+    static TX_FIRST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The `journal_tx` key of the local-write bracket open on this thread
+/// (`Meta::begin_local`), for the `completed` rows written inside it: each
+/// records it, so its transaction's head is a point read
+/// (`store::local::completed_tx_head`). Held by the bracket's `LocalTx`.
+pub(crate) struct TxFirstGuard(Option<u64>);
+
+impl TxFirstGuard {
+    pub(crate) fn set(first: u64) -> Self {
+        TxFirstGuard(TX_FIRST.with(|c| c.replace(Some(first))))
+    }
+
+    pub(crate) fn current() -> Option<u64> {
+        TX_FIRST.with(|c| c.get())
+    }
+}
+
+impl Drop for TxFirstGuard {
+    fn drop(&mut self) {
+        TX_FIRST.with(|c| c.set(self.0));
+    }
+}
+
+thread_local! {
     static PENDING_COMPLETION: std::cell::Cell<Option<Rid>> = const { std::cell::Cell::new(None) };
     /// Where the armed completion's position is noted (`RecentPositions`).
     static PENDING_POSITIONS: std::cell::RefCell<Option<std::sync::Arc<crate::store::RecentPositions>>> =

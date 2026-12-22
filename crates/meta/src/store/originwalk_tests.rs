@@ -1,19 +1,23 @@
 //! `Meta::outcome_row`, `outcome_row_tx`, `holder_appends_from` and
 //! `deleg_gens_awaiting_end` against the reads they replaced, over random
-//! journals (holes, shipped and stranded rows, epoch changes, dropped
-//! transactions), and their cost against the shipped history's length.
+//! journals (holes, whole and partial acks, strands, epoch changes, dropped
+//! transactions), where their reads start, and readers parked inside them.
 
 use crate::mutate::{execute, MutateOp};
 use crate::record::LogRecord;
 use crate::rid::Rid;
 use crate::session::Position;
-use crate::store::local::{self, JournalTxHead};
+use crate::store::inbox::InboxAck;
+use crate::store::local::{self, probe, JournalTxHead};
 use crate::store::{journal, Meta};
+use crate::MetaStore;
 use constellation_fs_core::types::ROOT_INO;
 use constellation_types::Code;
 use fjall::Readable;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
 
 const GENS: [u64; 3] = [3, 7, 9];
 
@@ -63,6 +67,49 @@ fn ship(meta: &Meta, txs: &[(u64, u64)], seg: &mut u64) {
     let seqs: Vec<u64> = txs.iter().flat_map(|(a, b)| *a..=*b).collect();
     *seg += 1;
     meta.ack_journal_rows_at(&seqs, *seg).expect("ack");
+}
+
+/// A delegate transaction of `records` alone, no op.
+fn append_records(meta: &Meta, gen: u64, idx: u64, rid: Option<Rid>, records: &[LogRecord]) {
+    meta.apply_delegate_tx(records, rid, gen, idx, Position::ZERO)
+        .expect("append");
+}
+
+fn atime(n: u64) -> LogRecord {
+    LogRecord::Atime {
+        ino: (2 << 40) | n,
+        atime_ns: 7,
+        time_ns: 7,
+    }
+}
+
+fn inbox_ack(n: u64) -> InboxAck {
+    InboxAck {
+        epoch: 1,
+        node: 7,
+        n,
+        i: 0,
+    }
+}
+
+/// Every journal seq of the outstanding transactions.
+fn seqs(meta: &Meta) -> Vec<u64> {
+    let r = meta.db.read_tx();
+    r.iter(&meta.journal_ks)
+        .map(|g| u64::from_be_bytes(g.key().expect("row")[..].try_into().expect("seq")))
+        .collect()
+}
+
+/// The `completed` rows of `rids` that sit at a journal position, and those
+/// of them that carry their transaction's first seq.
+fn positioned(meta: &Meta, rids: u64) -> (u64, u64) {
+    let r = meta.db.read_tx();
+    (1..=rids)
+        .filter_map(|n| r.get(&meta.completed, rid(n).to_key()).expect("row"))
+        .filter(|v| v[..8] != [0; 8])
+        .fold((0, 0), |(all, first), v| {
+            (all + 1, first + u64::from(matches!(v.len(), 24 | 27)))
+        })
 }
 
 /// The head lookup as it was: the reverse seek alone.
@@ -119,7 +166,7 @@ fn old_awaiting(r: &impl Readable, meta: &Meta, live: &BTreeSet<u64>) -> Vec<u64
     gens.into_iter()
         .filter(|g| !live.contains(g))
         .filter(|g| {
-            r.get(&meta.local, format!("deleg_void_cut:{g:016x}"))
+            r.get(&meta.local, local::deleg_void_cut_key(*g))
                 .expect("cut")
                 .is_none()
         })
@@ -128,6 +175,7 @@ fn old_awaiting(r: &impl Readable, meta: &Meta, live: &BTreeSet<u64>) -> Vec<u64
 
 #[derive(Default)]
 struct Seen {
+    cut: u64,
     rows: u64,
     no_rows: u64,
     appends: u64,
@@ -209,8 +257,8 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
         let (mut n, mut seg, mut epoch) = (0u64, 0u64, 1u64);
         let mut next_idx = [1u64; 3];
         meta.set_holder_epoch(epoch);
-        for step in 0..60 {
-            match rng.below(16) {
+        for step in 0..80 {
+            match rng.below(22) {
                 0 | 1 => {
                     n += 1;
                     root_create(&meta, n);
@@ -274,7 +322,67 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
                     for (first, h) in heads(&meta) {
                         local::remove_journal_origin(&mut tx, &meta, h.gen, h.idx, first);
                     }
-                    local::raise_origin_floors(&tx, &meta).expect("raise");
+                    drop(tx);
+                    meta.raise_origin_floors();
+                }
+                // A partial ack: any of the journal's rows.
+                15 => {
+                    let some: Vec<u64> = seqs(&meta)
+                        .into_iter()
+                        .filter(|_| rng.below(3) == 0)
+                        .collect();
+                    meta.ack_journal_rows_at(&some, seg + 1).expect("ack");
+                    seg += 1;
+                }
+                // The watermark moves, mid-transaction or not.
+                16 => {
+                    let all = seqs(&meta);
+                    if !all.is_empty() {
+                        let upto = all[rng.below(all.len() as u64) as usize];
+                        meta.ack_journal(upto).expect("ack");
+                        meta.report_rolled_back();
+                    }
+                }
+                // Transactions of atime rows only, of an inbox ack only, and
+                // with several completions.
+                17 => {
+                    n += 1;
+                    let g = rng.below(3) as usize;
+                    let records = match rng.below(3) {
+                        0 => vec![atime(n)],
+                        1 => vec![inbox_ack(n).record()],
+                        _ => vec![
+                            LogRecord::Completed { rid: rid(n) },
+                            atime(n),
+                            LogRecord::Completed { rid: rid(n + 1) },
+                            inbox_ack(n).record(),
+                        ],
+                    };
+                    let with = (records.len() > 1).then(|| rid(n));
+                    append_records(&meta, GENS[g], next_idx[g], with, &records);
+                    next_idx[g] += 1;
+                    n += 1;
+                }
+                18 => {
+                    n += 1;
+                    meta.journal_inbox_ack(inbox_ack(n)).expect("inbox ack");
+                    let mut tx = meta.db.write_tx();
+                    meta.journal_refusal_tx(&mut tx, rid(n), Code::from_wire(2))
+                        .expect("refusal");
+                    tx.commit().expect("commit");
+                }
+                // A generation ends.
+                19 => {
+                    let g = GENS[rng.below(3) as usize];
+                    let mut tx = meta.db.write_tx();
+                    local::bump_void_cut_tx(&mut tx, &meta.local, g, 1).expect("cut");
+                    tx.commit().expect("commit");
+                    seen.cut += 1;
+                }
+                // A put in a dropped transaction.
+                20 => {
+                    let mut tx = meta.db.write_tx();
+                    local::put_journal_origin(&mut tx, &meta, 11, 4, 1 << 40);
                 }
                 _ => {
                     drop(meta);
@@ -286,7 +394,11 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
         }
     }
     assert!(
-        seen.rows > 1000 && seen.no_rows > 1000 && seen.appends > 1000 && seen.awaiting > 100,
+        seen.rows > 1000
+            && seen.no_rows > 1000
+            && seen.appends > 1000
+            && seen.awaiting > 100
+            && seen.cut > 20,
         "the journals were too thin: {} rows, {} without, {} appends, {} awaiting",
         seen.rows,
         seen.no_rows,
@@ -295,141 +407,255 @@ fn the_bounded_reads_answer_what_the_walks_answered() {
     );
 }
 
-/// A floor raised in a transaction that also appended keeps the new row.
+/// A partial ack that takes the completion's own row, or its neighbour, and
+/// leaves the head: the answer stays "wait for that transaction".
 #[test]
-fn a_raise_keeps_the_rows_its_own_transaction_put() {
+fn a_partial_ack_keeps_the_answer() {
+    for (take_completion, upto) in [(true, false), (false, false), (true, true)] {
+        let meta = Meta::open_in_memory().expect("open");
+        root_create(&meta, 1);
+        meta.journal_inbox_ack(inbox_ack(1)).expect("ack row");
+        let all = heads(&meta);
+        let (first, head) = (all[0].0, all[0].1.last);
+        let position = meta.completed_position(rid(1)).expect("row").expect("run");
+        assert!(first < position && position <= head);
+        if upto {
+            // (The inbox-ack transaction stays above; the head at `first`
+            // goes only if the whole of it shipped.)
+            meta.ack_journal(position - 1).expect("ack");
+        } else if take_completion {
+            meta.ack_journal_rows_at(&[position], 1).expect("ack");
+        } else {
+            meta.ack_journal_rows_at(&[first + 1], 1).expect("ack");
+        }
+        let kept = heads_at(&meta, first);
+        let row = meta.outcome_row(rid(1)).expect("read");
+        assert_eq!(
+            row.map(|o| o.jseq),
+            kept.then_some(first),
+            "{take_completion} {upto}"
+        );
+    }
+}
+
+fn heads_at(meta: &Meta, first: u64) -> bool {
+    meta.db
+        .read_tx()
+        .get(&meta.journal_tx, local::tx_key(first))
+        .expect("head")
+        .is_some()
+}
+
+/// Every production writer of a positioned row records its transaction.
+#[test]
+fn a_journaled_completion_names_its_transaction() {
+    let meta = Meta::open_in_memory().expect("open");
+    root_create(&meta, 1);
+    append(&meta, 7, 1, 2);
+    let mut tx = meta.db.write_tx();
+    meta.journal_refusal_tx(&mut tx, rid(3), Code::from_wire(2))
+        .expect("refusal");
+    tx.commit().expect("commit");
+    append_records(
+        &meta,
+        7,
+        2,
+        Some(rid(4)),
+        &[
+            LogRecord::Completed { rid: rid(4) },
+            LogRecord::Completed { rid: rid(5) },
+            LogRecord::Refused {
+                rid: rid(6),
+                code: Code::from_wire(2),
+            },
+        ],
+    );
+    assert_eq!(positioned(&meta, 6), (6, 6));
+    assert_eq!(
+        meta.refused_code(rid(6)).expect("code"),
+        Some(Code::from_wire(2))
+    );
+    assert_eq!(meta.refused_code(rid(1)).expect("code"), None);
+}
+
+/// Rows with their transaction's seq are answered by a point read, shipped
+/// or held.
+#[test]
+fn outcome_row_seeks_for_no_head() {
     let meta = Meta::open_in_memory().expect("open");
     let mut seg = 0;
-    append(&meta, 7, 5, 1);
+    for n in 1..=20 {
+        root_create(&meta, n);
+    }
     let all = heads(&meta);
-    ship(&meta, &[(all[0].0, all[0].1.last)], &mut seg);
-    let mut tx = meta.db.write_tx();
-    local::put_journal_origin(&mut tx, &meta, 7, 6, 1000);
-    local::raise_origin_floors(&tx, &meta).expect("raise");
-    tx.commit().expect("commit");
+    let txs: Vec<(u64, u64)> = all[1..].iter().map(|(f, h)| (*f, h.last)).collect();
+    ship(&meta, &txs, &mut seg);
+    probe::HEAD_SEEKS.with(|c| c.set(0));
+    assert!(meta.outcome_row(rid(1)).expect("held").is_some());
+    for n in 2..=20 {
+        assert_eq!(meta.outcome_row(rid(n)).expect("shipped"), None);
+    }
+    assert_eq!(probe::HEAD_SEEKS.with(|c| c.get()), 0);
+}
+
+fn floor_of(meta: &Meta, gen: u64) -> Option<u64> {
+    meta.origin_floors
+        .lock()
+        .expect("floors")
+        .get(&gen)
+        .map(|f| f.floor)
+}
+
+fn walks() -> Vec<(u64, u64)> {
+    probe::WALKS.with(|w| std::mem::take(&mut *w.borrow_mut()))
+}
+
+/// The walks start at the lowest live key as soon as the ack has committed.
+#[test]
+fn the_origin_reads_start_at_the_lowest_live_key() {
+    let meta = Meta::open_in_memory().expect("open");
+    let mut seg = 0;
+    for idx in 1..=20 {
+        append(&meta, 7, idx, idx);
+    }
+    let all = heads(&meta);
+    let txs: Vec<(u64, u64)> = all[..19].iter().map(|(f, h)| (*f, h.last)).collect();
+    ship(&meta, &txs, &mut seg);
+    assert_eq!(floor_of(&meta, 7), Some(20));
+    walks();
+    assert_eq!(meta.holder_appends(7).expect("appends").len(), 1);
     assert_eq!(
         meta.deleg_gens_awaiting_end(&BTreeSet::new())
             .expect("awaiting"),
         vec![7]
     );
+    assert_eq!(walks(), vec![(7, 20), (7, 20)]);
+    let last = &all[19];
+    ship(&meta, &[(last.0, last.1.last)], &mut seg);
+    assert_eq!(floor_of(&meta, 7), None);
 }
 
-/// Rows per ship, and the ships before each of the two measurements: 500
-/// shipped rows, then 20,500.
-const BATCH: u64 = 100;
-const EARLY: u64 = 5;
-const LATE: u64 = 200;
-
-fn median(mut f: impl FnMut()) -> Duration {
-    let mut t: Vec<Duration> = (0..31)
-        .map(|_| {
-            let at = Instant::now();
-            f();
-            at.elapsed()
-        })
-        .collect();
-    t.sort_unstable();
-    t[t.len() / 2]
-}
-
-fn assert_flat(what: &str, early: Duration, late: Duration) {
-    assert!(
-        late <= early * 4 + Duration::from_micros(300),
-        "{what} grew with the shipped history: {early:?} after 500, {late:?} after 20,500"
-    );
-}
-
-/// One held transaction at the bottom of the journal; everything above it
-/// ships. The lookup of a shipped rid walked every retired head down to the
-/// held one.
+/// A strand with no later ack leaves no floor behind.
 #[test]
-fn outcome_row_costs_the_transaction_not_the_retired_heads_above_a_held_one() {
+fn a_strand_raises_the_floors() {
     let meta = Meta::open_in_memory().expect("open");
-    let (mut n, mut seg) = (1, 0);
-    root_create(&meta, n);
-    // Shipped in batches: with a held row the ack itself walks what is
-    // above it.
-    let churn = |batches: u64, n: &mut u64, seg: &mut u64| {
-        for _ in 0..batches {
-            for _ in 0..BATCH {
-                *n += 1;
-                root_create(&meta, *n);
-            }
-            let all = heads(&meta);
-            let txs: Vec<(u64, u64)> = all[1..].iter().map(|(f, h)| (*f, h.last)).collect();
-            ship(&meta, &txs, seg);
-        }
-    };
-    let cost = |n: u64| {
-        assert!(meta.completed_position(rid(n)).expect("row") > Some(0));
-        assert_eq!(meta.outcome_row(rid(n)).expect("shipped"), None);
-        median(|| {
-            meta.outcome_row(rid(n)).expect("read");
-        })
-    };
-    churn(EARLY, &mut n, &mut seg);
-    let early = cost(n);
-    churn(LATE, &mut n, &mut seg);
-    let late = cost(n);
-    assert!(meta.outcome_row(rid(1)).expect("held").is_some());
-    assert_flat("outcome_row", early, late);
+    meta.set_holder_epoch(1);
+    for idx in 1..=5 {
+        append(&meta, 7, idx, idx);
+    }
+    meta.strand_deposed(2).expect("strand");
+    assert!(heads(&meta).is_empty(), "the strand took the rows");
+    assert_eq!(floor_of(&meta, 7), None);
 }
 
-/// A delegate's stream shipped in order: both walks stepped over every
-/// shipped row's deleted key.
+/// A generation whose only put was dropped goes with the next raise.
 #[test]
-fn the_origin_reads_cost_the_live_rows_not_the_shipped_stream() {
-    let meta = Meta::open_in_memory().expect("open");
-    let (mut n, mut seg) = (0, 0);
-    let churn = |batches: u64, n: &mut u64, seg: &mut u64| {
-        for _ in 0..batches {
-            for _ in 0..BATCH {
-                *n += 1;
-                append(&meta, 7, *n, *n);
-            }
-            let all = heads(&meta);
-            let txs: Vec<(u64, u64)> = all.iter().map(|(f, h)| (*f, h.last)).collect();
-            ship(&meta, &txs, seg);
-        }
-    };
-    let cost = || {
-        assert!(meta.holder_appends(7).expect("appends").is_empty());
-        assert!(meta
-            .deleg_gens_awaiting_end(&BTreeSet::new())
-            .expect("awaiting")
-            .is_empty());
-        (
-            median(|| {
-                meta.holder_appends(7).expect("read");
-            }),
-            median(|| {
-                meta.deleg_gens_awaiting_end(&BTreeSet::new())
-                    .expect("read");
-            }),
-        )
-    };
-    churn(EARLY, &mut n, &mut seg);
-    let early = cost();
-    churn(LATE, &mut n, &mut seg);
-    let late = cost();
-    assert_flat("holder_appends", early.0, late.0);
-    assert_flat("deleg_gens_awaiting_end", early.1, late.1);
-}
-
-/// A refused row is read like any other.
-#[test]
-fn a_refused_row_is_found_while_it_is_journaled() {
+fn a_dropped_put_leaves_no_entry() {
     let meta = Meta::open_in_memory().expect("open");
     let mut tx = meta.db.write_tx();
-    meta.journal_refusal_tx(&mut tx, rid(1), Code::from_wire(2))
-        .expect("refusal");
-    tx.commit().expect("commit");
-    let mut seg = 0;
-    let mut seen = Seen::default();
-    check(&meta, 1, &mut seen, "refused");
-    assert_eq!(seen.rows, 1);
-    let all = heads(&meta);
-    ship(&meta, &[(all[0].0, all[0].1.last)], &mut seg);
-    check(&meta, 1, &mut seen, "refused, shipped");
-    assert_eq!(seen.no_rows, 1);
+    local::put_journal_origin(&mut tx, &meta, 11, 4, 100);
+    drop(tx);
+    assert_eq!(floor_of(&meta, 11), Some(4));
+    meta.raise_origin_floors();
+    assert_eq!(floor_of(&meta, 11), None);
+}
+
+/// The open reads one key per generation.
+#[test]
+fn the_open_seeks_once_per_generation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let meta = Meta::open(dir.path()).expect("open");
+    for (n, gen) in GENS.iter().enumerate() {
+        for idx in 1..=30 {
+            append(&meta, *gen, idx, n as u64 * 100 + idx);
+        }
+    }
+    drop(meta);
+    probe::LOAD_SEEKS.with(|c| c.set(0));
+    let meta = Meta::open(dir.path()).expect("reopen");
+    assert_eq!(probe::LOAD_SEEKS.with(|c| c.get()), 4);
+    assert!(GENS.iter().all(|g| floor_of(&meta, *g) == Some(1)));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "has keys and no floor")]
+fn a_missing_floor_is_caught_in_debug() {
+    let meta = Meta::open_in_memory().expect("open");
+    append(&meta, 7, 1, 1);
+    meta.origin_floors.lock().expect("floors").clear();
+    let _ = meta.holder_appends(7);
+}
+
+/// Runs `writer` while `holder_appends(7)` is parked between its snapshot
+/// and its floor read (the writer blocks on the floors mutex, or, were the
+/// two not under one lock, finishes), and returns what the reader saw.
+fn parked_read(meta: &Arc<Meta>, writer: impl FnOnce(&Meta) + Send + 'static) -> Vec<u64> {
+    let (parked_tx, parked_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let reader = {
+        let meta = meta.clone();
+        std::thread::spawn(move || {
+            probe::SNAPSHOT_GAP.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    parked_tx.send(()).expect("parked");
+                    go_rx.recv_timeout(Duration::from_secs(20)).expect("go");
+                }))
+            });
+            meta.holder_appends(7).expect("appends")
+        })
+    };
+    parked_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the reader parks");
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = {
+        let meta = meta.clone();
+        std::thread::spawn(move || {
+            writer(&meta);
+            done_tx.send(()).expect("done");
+        })
+    };
+    let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    go_tx.send(()).expect("go");
+    let seen = reader.join().expect("reader");
+    writer.join().expect("writer");
+    seen.into_iter().map(|(idx, _)| idx).collect()
+}
+
+fn ship_idx(meta: &Meta, idx: u64, seg: u64) {
+    let (first, head) = heads(meta)
+        .into_iter()
+        .find(|(_, h)| h.idx == idx)
+        .expect("the transaction");
+    let seqs: Vec<u64> = (first..=head.last).collect();
+    meta.ack_journal_rows_at(&seqs, seg).expect("ack");
+}
+
+/// A floor raised past a row the reader's snapshot holds.
+#[test]
+fn a_parked_reader_keeps_the_rows_of_its_snapshot_over_two_acks() {
+    let meta = Arc::new(Meta::open_in_memory().expect("open"));
+    for idx in [5, 9] {
+        append(&meta, 7, idx, idx);
+    }
+    let seen = parked_read(&meta, |meta| {
+        ship_idx(meta, 5, 1);
+        ship_idx(meta, 9, 2);
+    });
+    assert_eq!(seen, vec![5, 9]);
+}
+
+/// A floor read before a lower key was put, with a snapshot that holds it.
+#[test]
+fn a_parked_reader_never_mixes_an_old_floor_with_a_new_snapshot() {
+    let meta = Arc::new(Meta::open_in_memory().expect("open"));
+    for idx in [5, 9] {
+        append(&meta, 7, idx, idx);
+    }
+    let seen = parked_read(&meta, |meta| {
+        append(meta, 7, 3, 3);
+        ship_idx(meta, 9, 1);
+    });
+    assert_eq!(seen, vec![5, 9]);
 }

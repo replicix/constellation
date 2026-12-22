@@ -45,7 +45,7 @@ use fjall::{Readable, SingleWriterWriteTx};
 pub struct InboxAckArmed(#[allow(dead_code)] PendingInboxAckGuard);
 
 /// Outcome tag byte at offset 16 of a `completed` row: a refusal. An
-/// executed row is exactly 16 bytes and carries no tag.
+/// executed row carries no tag (16 or 24 bytes; a refused one is 19 or 27).
 pub const ROW_TAG_REFUSED: u8 = 1;
 
 /// The `(epoch, node, n, i)` position of one op in one inbox batch.
@@ -105,7 +105,8 @@ fn decode_outcome(v: &[u8]) -> Result<CompletedOutcome, MetaError> {
             .and_then(|s| s.try_into().ok())
             .ok_or_else(|| MetaError::Invalid("completed row".into()))?,
     );
-    match v.get(16) {
+    // (The length too: byte 16 of an executed row is its `first`'s.)
+    match v.get(16).filter(|_| matches!(v.len(), 19 | 27)) {
         Some(&ROW_TAG_REFUSED) => {
             let wire = u16::from_be_bytes(
                 v.get(17..19)
@@ -190,7 +191,7 @@ pub(crate) fn outcome_row_tx(
     if position == 0 {
         return Ok(None);
     }
-    Ok(super::local::journal_tx_head_holding(r, meta, position)?
+    Ok(super::local::completed_tx_head(r, meta, &v, position)?
         .map(|(first, head)| (first, head.epoch, head.last)))
 }
 
@@ -264,7 +265,7 @@ impl Meta {
             return Ok(None);
         }
         Ok(
-            super::local::journal_tx_head_holding(&r, self, position)?.map(|(jseq, head)| {
+            super::local::completed_tx_head(&r, self, &v, position)?.map(|(jseq, head)| {
                 OutcomeRow {
                     jseq,
                     gen: head.gen,

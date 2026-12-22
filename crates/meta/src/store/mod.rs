@@ -1364,6 +1364,8 @@ impl Meta {
     }
 
     pub(crate) fn report_rolled_back(&self) {
+        // Past the delegation-origin keys the pass removed.
+        self.raise_origin_floors();
         // The holds of the copy rows this thread's transaction took out,
         // now that it committed.
         self.flush_held_releases();
@@ -2555,25 +2557,43 @@ impl Meta {
     /// atime's skew guard) — retention only needs a rough age, not a
     /// linearizable one.
     pub(crate) fn encode_completed_row(position: u64, recorded_at_ms: i64) -> Vec<u8> {
-        let mut v = Vec::with_capacity(16);
+        let mut v = Self::completed_row_base(position, recorded_at_ms);
+        Self::push_tx_first(&mut v, position);
+        v
+    }
+
+    fn completed_row_base(position: u64, recorded_at_ms: i64) -> Vec<u8> {
+        let mut v = Vec::with_capacity(27);
         v.extend_from_slice(&position.to_be_bytes());
         v.extend_from_slice(&recorded_at_ms.to_be_bytes());
         v
     }
 
+    /// A row of this node's own journal written inside a local-write bracket
+    /// ends in the bracket's `journal_tx` key.
+    fn push_tx_first(v: &mut Vec<u8>, position: u64) {
+        if let Some(first) = journal::TxFirstGuard::current() {
+            if position != 0 && first <= position {
+                v.extend_from_slice(&first.to_be_bytes());
+            }
+        }
+    }
+
     /// Plan 30 §M13: a `completed` row for a rid the log *refused*:
-    /// the executed row's 16 bytes (so retention reads the same
+    /// the executed row's first 16 bytes (so retention reads the same
     /// `recorded_at`), then an outcome tag `1` and the refusal's portable
-    /// [`constellation_types::Code`] wire number (plan 31 §7). An executed
-    /// row is exactly 16 bytes; anything longer with tag `1` is a refusal.
+    /// [`constellation_types::Code`] wire number (plan 31 §7). Either row
+    /// may end in its transaction's first journal seq: an executed row is 16
+    /// or 24 bytes, a refused one 19 or 27.
     pub(crate) fn encode_refused_row(
         position: u64,
         recorded_at_ms: i64,
         code: constellation_types::Code,
     ) -> Vec<u8> {
-        let mut v = Self::encode_completed_row(position, recorded_at_ms);
+        let mut v = Self::completed_row_base(position, recorded_at_ms);
         v.push(inbox::ROW_TAG_REFUSED);
         v.extend_from_slice(&code.to_wire().to_be_bytes());
+        Self::push_tx_first(&mut v, position);
         v
     }
 
