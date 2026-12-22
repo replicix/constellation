@@ -2989,6 +2989,17 @@ impl Meta {
         how: Journaled,
     ) -> Result<JournaledTx, MetaError> {
         let adopted = matches!(how, Journaled::Adopted | Journaled::Tail);
+        // A `Refused` is noted with its journal row
+        // (`Meta::note_refusal_journaled_tx`), and this one would get none.
+        if how == Journaled::Plain
+            && records
+                .iter()
+                .any(|r| matches!(r, LogRecord::Refused { .. }))
+        {
+            return Err(MetaError::Invalid(
+                "a refusal applied without a journal row".into(),
+            ));
+        }
         if how == Journaled::Adopted {
             // An adopted transaction decides one rid, the one this node's
             // journal re-stamps (`completed` at its own seq). Applying the

@@ -1095,6 +1095,42 @@ fn a_shipped_refusal_outlives_a_second_one() {
     }
 }
 
+/// As [`one_of_two_refusals_that_ships_counts`], when the journal is
+/// acknowledged up to a row.
+#[test]
+fn a_refusal_acknowledged_by_position_outlives_a_second_one() {
+    let a = Meta::open_in_memory().expect("open");
+    a.set_holder_epoch(3);
+    for _ in 0..2 {
+        a.journal_refusal(rid(1), Code::Exists, None)
+            .expect("refuse");
+    }
+    let first = a.take_journal(usize::MAX).expect("journal")[0].0;
+    a.ack_journal(first).expect("ack");
+    a.strand_below_epoch(4).expect("strand");
+    assert!(a.journal_is_empty().expect("read"), "setup");
+    assert_eq!(a.refused_code(rid(1)).expect("read"), Some(Code::Exists));
+}
+
+/// A refusal is never applied without a row that brings it to the log: the
+/// rid would be refused nowhere, or here only.
+#[test]
+fn a_refusal_without_a_journal_row_is_an_error() {
+    let a = Meta::open_in_memory().expect("open");
+    let refusal = LogRecord::Refused {
+        rid: rid(1),
+        code: Code::Exists,
+    };
+    let applied = a.apply_records_journaled(std::slice::from_ref(&refusal));
+    assert!(matches!(applied, Err(MetaError::Invalid(_))));
+    assert_eq!(a.refused_code(rid(1)).expect("read"), None);
+    assert!(a.journal_is_empty().expect("read"));
+    // Adopted, it has a row.
+    a.apply_adopted_records(&[refusal], None).expect("adopt");
+    assert_eq!(a.refused_code(rid(1)).expect("read"), Some(Code::Exists));
+    assert!(!a.journal_is_empty().expect("read"));
+}
+
 /// The root refused a rid, and then the rid's holder in its stream: the
 /// stream's row is journaled too, alone or with others, so that no commit says
 /// the log has its index before the row ships. What shipped last is the log's

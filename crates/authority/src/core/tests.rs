@@ -48974,7 +48974,7 @@ mod portable_codes {
             assert_eq!(bytes.last(), Some(&(code.to_wire() as u8)), "{record:?}");
             let decoded = LogRecord::from_postcard(&bytes).unwrap();
             assert_eq!(&decoded, record);
-            follower.apply_records_journaled(&[decoded]).unwrap();
+            follower.apply_records(&[decoded]).unwrap();
             assert_eq!(follower.refused_code(*rid).unwrap(), Some(*code));
         }
     }

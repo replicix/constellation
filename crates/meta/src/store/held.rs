@@ -4598,6 +4598,32 @@ mod tests {
         (meta, file, own, holders)
     }
 
+    /// The mark of a decided drop whose record has not shipped goes with the
+    /// segment that carries the record, met as the reader of the log, and
+    /// with the drop when it is cancelled.
+    #[test]
+    fn the_mark_of_an_unshipped_drop_goes_with_its_segment_or_its_drop() {
+        for cancelled in [false, true] {
+            let (meta, file, own, _) = a_root_with_two_drops();
+            let marked = || {
+                let r = meta.db.read_tx();
+                r.contains_key(&meta.local, drop_unshipped_key(own))
+                    .unwrap()
+            };
+            assert!(marked(), "setup");
+            if cancelled {
+                meta.drop_held_cancel(file).unwrap();
+                assert!(meta.drop_plan(file).unwrap().is_none());
+            } else {
+                let rows = local::journal_records(&meta.db.read_tx(), &meta, own, own).unwrap();
+                let rows: Vec<LogRecord> = rows.into_iter().map(|(_, r)| r).collect();
+                assert!(meta.own_drop_segment(&rows, &[own]).unwrap());
+                assert!(meta.drop_plan(file).unwrap().expect("a plan").shipped);
+            }
+            assert!(!marked(), "cancelled {cancelled}");
+        }
+    }
+
     /// A member's copy that missed the drop of the root's own row reaches the
     /// next root, which knows of the log what this one's store said between
     /// the ship of the record and its apply: the row is not taken back.
