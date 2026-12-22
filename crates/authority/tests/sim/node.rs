@@ -669,6 +669,8 @@ pub struct NodeEnv {
     pub plant_release_admits: bool,
     /// See `SimConfig::skip_deleg_dep_wait`.
     pub skip_deleg_dep_wait: bool,
+    /// See `SimConfig::ignore_unshipped_appends`.
+    pub ignore_unshipped_appends: bool,
     /// See `SimConfig::deps_cap`.
     pub deps_cap: usize,
     /// See `SimConfig::skip_deps_overflow_hold`.
@@ -1150,6 +1152,9 @@ impl NodeHandle {
             );
         }
         env.world.register(id, meta.clone());
+        if env.ignore_unshipped_appends {
+            meta.set_append_rule_off_for_tests();
+        }
         let mut cfg = (env.config)(id, incarnation);
         cfg.skip_deleg_dep_wait = env.skip_deleg_dep_wait;
         cfg.skip_deps_overflow_hold = env.skip_deps_overflow_hold;

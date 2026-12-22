@@ -27833,9 +27833,10 @@ fn the_root_takes_its_own_grants_and_keeps_them_across_a_deposition() {
 /// ADR-55 amended: the root's own stream answers no op that rests on another
 /// stream's row before that row has shipped. On these seeds of
 /// `far-root-own-appends` it did, and the next root refused the stream for
-/// lacking the row (the causal cut).
+/// lacking the row (the causal cut); with the rule taken out they still do.
 #[test]
 fn the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46() {
+    let mut held = 0;
     for seed in [23, 27, 40, 46] {
         let r = run_seed(seed, far_root_own_appends_config()).unwrap_or_else(|e| {
             panic!("seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG=far-root-own-appends")
@@ -27844,7 +27845,32 @@ fn the_own_stream_rests_on_no_unshipped_append_seeds_23_27_40_46() {
             r.root_own_core[1] > 0,
             "seed {seed}: the root answered nothing in its own stream"
         );
+        held += r.stats.values().map(|st| st.deps_capped).sum::<u64>();
+        let without = SimConfig {
+            ignore_unshipped_appends: true,
+            ..far_root_own_appends_config()
+        };
+        let e = run_seed(seed, without).expect_err("the control passes");
+        assert!(e.contains("causal cut:"), "seed {seed}, the control: {e}");
     }
+    assert!(held > 0, "the rule never held an op");
+}
+
+/// S3 gone for longer than an op's deadline: the held ops end, each at its
+/// deadline (the run's own checks), and the rule did hold some.
+#[test]
+fn an_own_op_held_for_an_append_ends_at_its_deadline() {
+    let mut held = 0;
+    for seed in 0..10 {
+        let r = run_seed(seed, far_root_own_appends_dark_config()).unwrap_or_else(|e| {
+            panic!(
+                "seed {seed}: {e}\n  replay with \
+                 AUTHORITY_SIM_CONFIG=far-root-own-appends-dark"
+            )
+        });
+        held += r.stats.values().map(|st| st.deps_capped).sum::<u64>();
+    }
+    assert!(held > 0, "the rule never held an op");
 }
 
 /// Plan 46 M1.3 step 9, the negative controls (test 19): each fault fails the

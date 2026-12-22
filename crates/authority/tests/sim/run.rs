@@ -1260,6 +1260,9 @@ pub struct SimConfig {
     /// an op's deps (`Config::skip_deleg_dep_wait`), so one executes ahead
     /// of its cause and the root that is current refuses its batch.
     pub skip_deleg_dep_wait: bool,
+    /// Negative control for ADR-55's append rule: a stream op runs on a row
+    /// its node only appended (`Meta::set_append_rule_off_for_tests`).
+    pub ignore_unshipped_appends: bool,
     /// ADR-69: the number of delegation streams past which a position's
     /// table overflows (`constellation_meta::set_deps_cap_for_sim`; 8, the
     /// production cap, unless a sim lowers it so its two or three
@@ -1752,6 +1755,7 @@ impl Default for SimConfig {
             plant_ungated_fast_path: false,
             plant_release_admits: false,
             skip_deleg_dep_wait: false,
+            ignore_unshipped_appends: false,
             deps_cap: constellation_meta::STREAMS_CAP,
             skip_deps_overflow_hold: false,
             plant_claim_root_group_on_lone: false,
@@ -7481,6 +7485,7 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         plant_ungated_fast_path: cfg.plant_ungated_fast_path,
         plant_release_admits: cfg.plant_release_admits,
         skip_deleg_dep_wait: cfg.skip_deleg_dep_wait,
+        ignore_unshipped_appends: cfg.ignore_unshipped_appends,
         deps_cap: cfg.deps_cap,
         skip_deps_overflow_hold: cfg.skip_deps_overflow_hold,
         ttl_reclaims_sticky: cfg.ttl_reclaims_sticky,
@@ -9620,6 +9625,17 @@ async fn run_inner(seed: u64, cfg: SimConfig) -> Result<Report, String> {
         |rid| oracle.completed.contains_key(&rid) || oracle.refused_at.contains_key(&rid),
         cfg.abandon_after_ms.is_some(),
     )?;
+    // ADR-55's append rule: an own op it holds has a deadline that ends it.
+    if let Some((node, st)) = report
+        .stats
+        .iter()
+        .find(|(_, st)| st.deps_cap_undated > 0)
+    {
+        return Err(format!(
+            "append rule: node {node} held an op of its own past its deadline, {} time(s)",
+            st.deps_cap_undated
+        ));
+    }
     // The causal cut: a refusal for lacking deps at the current root (see
     // `Oracles::note_deps_refused`; a deposed root's refusal is no
     // violation, `long-delegated-late-answers` seed 4947).
