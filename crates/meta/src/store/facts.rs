@@ -281,8 +281,6 @@ pub struct LogFacts {
 /// What this node's unshipped journal says of the facts, to be left out.
 #[derive(Default)]
 struct Unshipped {
-    /// The lowest inbox position per `(epoch, node)`.
-    acks: BTreeMap<(u64, u64), (u64, u32)>,
     /// The generations it ends, and the highest cut it ends each at.
     ended: BTreeMap<u64, u64>,
     /// The lowest index per generation stream.
@@ -299,13 +297,6 @@ struct Unshipped {
 /// the others (a manifest is the bulk of a backlog) are not decoded.
 fn variants_read() -> Result<BTreeSet<u8>, MetaError> {
     let samples = [
-        InboxAck {
-            epoch: 0,
-            node: 0,
-            n: 0,
-            i: 0,
-        }
-        .record(),
         LogRecord::DelegateNodeEnded {
             gen: 0,
             node: 0,
@@ -355,10 +346,6 @@ impl Unshipped {
                 continue;
             }
             match LogRecord::from_postcard(&v)? {
-                LogRecord::InboxAck { epoch, node, n, i } => {
-                    let low = out.acks.entry((epoch, node)).or_insert((n, i));
-                    *low = (*low).min((n, i));
-                }
                 LogRecord::DelegateNodeEnded { gen, through, .. } => {
                     let cut = out.ended.entry(gen).or_insert(through);
                     *cut = (*cut).max(through);
@@ -682,22 +669,8 @@ impl Unshipped {
     /// says nothing of it yet.
     fn as_logged(&self, k: &[u8], v: &[u8]) -> Result<Option<Vec<u8>>, MetaError> {
         if k.starts_with(b"inbox_ack:") {
-            let ack = InboxAck::from_row(k, v)?;
-            let Some(&(n, i)) = self.acks.get(&(ack.epoch, ack.node)) else {
-                return Ok(Some(v.to_vec()));
-            };
-            // The position before the first unshipped one. A requester's
-            // batches land one after the other and a holder reads them in
-            // that order, without a hole: once `(n, 0)` is answered, batch
-            // `n - 1` is too, or it was withdrawn (a tombstone, which runs
-            // nothing and has no ack).
-            let before = match (n, i) {
-                (0, 0) => return Ok(None),
-                (n, 0) => (n - 1, u32::MAX),
-                (n, i) => (n, i - 1),
-            };
-            let (n, i) = before.min((ack.n, ack.i));
-            return Ok(Some(InboxAck { n, i, ..ack }.value().into_bytes()));
+            // (Only the log moves it: as it is, if it is one.)
+            InboxAck::from_row(k, v)?;
         }
         if k.starts_with(trims::UNVOUCHED_PREFIX.as_bytes()) {
             return Ok((!self.unvouched.contains(k)).then(|| trims::LOGGED.into()));
