@@ -23566,6 +23566,37 @@ fn regression_a_stale_release_note_costs_the_next_holder_no_lock() {
     }
 }
 
+/// A root's flush releases the lease with grants live, and the same node takes
+/// it back about a second later, when their holders' windows are over. In each
+/// of these seeds that cost healthy holders their locks. (In seed 0 of the label
+/// another node takes the lease: its holder still loses one.)
+#[test]
+fn regression_a_root_that_takes_its_lease_back_costs_no_lock() {
+    for seed in [42, 72, 123, 126, 133, 146, 167, 196] {
+        let label = "locks-release-in-recall";
+        let cfg = fixed_lane(locks_release_in_recall_config());
+        let report = run_seed(seed, cfg).unwrap_or_else(|e| {
+            panic!("{label} seed {seed}: {e}\n  replay with AUTHORITY_SIM_CONFIG={label}")
+        });
+        let mut t = M14Totals::default();
+        t.add(&report);
+        let kept: u64 = report
+            .stats
+            .values()
+            .map(|s| s.lock_kept_over_release)
+            .sum();
+        assert!(
+            kept > 0,
+            "{label} seed {seed}: no lease was taken back: {t:?}"
+        );
+        assert_eq!(
+            (t.lost, t.clients.fenced_ios),
+            (0, 0),
+            "{label} seed {seed}: {t:?}"
+        );
+    }
+}
+
 /// Seed 1339: an exclusive grant beside a shared holder in its I/O, on the
 /// code before the release rows carried their locks' word (the restarted root
 /// knew nothing of the grant it had been handed). The schedule moved since:
