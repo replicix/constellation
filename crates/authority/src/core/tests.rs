@@ -92421,6 +92421,8 @@ mod step5_sticky_release {
         let mut out = Vec::new();
         h.core.delegation_sync(h.clk(), &h.meta, &mut out);
         assert_eq!(h.core.stats.claim_released, 0);
+        // (Not even asked for one: counted for a non-stealable stream only.)
+        assert_eq!(h.core.stats.claim_release_rowless, 0);
         assert!(!has_release_row(&h));
     }
 
