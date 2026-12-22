@@ -1730,7 +1730,9 @@ owner has replaced it.
   holder asks for the grant back and is refused: the new holder has no
   table that could prove nothing was granted since, and there is no final
   mirror of a lease that was never given up). There is nothing to
-  reclaim.
+  reclaim. So a lock granted by a sequencer that dies for good without a
+  backup is lost, and the program holding it gets `EIO` at its next read
+  or write of the file; run with a backup to avoid that.
 - **Fast takeover** (a sealed backup, or `ack=s3`; see [Durability and
   failover](durability-and-failover.md)): the new holder waits out a
   grace period before it grants anything new, and accepts renewals of
@@ -1993,7 +1995,13 @@ would make SQLite unusable and would fence I/O whenever S3 is slow. So:
 
 - with P2P off, the mode is `local`;
 - with P2P on but the owning sequencer unreachable, a blocking lock keeps
-  retrying until the sequencer is reachable again, and a non-blocking
+  retrying until the sequencer is reachable again or another node has its
+  lease. The waiting request is enough for that, no file operation is
+  needed: once this node has seen the lease unrenewed for its TTL, it reads
+  it again and takes it over if it may. While a rule holds the takeover
+  back, the reads come ever further apart, up to a quarter of the TTL (15 s
+  at the defaults), which is also about the longest such a lock waits on
+  after the lease has come free. A non-blocking
   lock waits too, up to `lock_owner_wait_max_ms` (112.5 s at the
   defaults; [Waiting for a grace](#waiting-for-a-grace)), where it used
   to fail `ENOLCK` after the forward retries. The node re-reads the lease
