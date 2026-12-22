@@ -771,11 +771,10 @@ mod tests {
         assert_eq!(looks(), 0, "nothing was ever pending");
         meta.mkdir(ROOT_INO, "cause", 0o755, 0, 0).unwrap();
         assert!(!meta.stream_causes_shipped(), "premise: it is pending");
-        // Between two tenures nothing waits for it, and it is not forgotten.
-        meta.set_holder_epoch(0);
-        assert!(meta.stream_causes_shipped());
-        meta.set_holder_epoch(3);
-        assert!(!meta.stream_causes_shipped(), "forgotten between tenures");
+        for epoch in [0, 3] {
+            meta.set_holder_epoch(epoch);
+            assert!(!meta.stream_causes_shipped(), "forgotten at epoch {epoch}");
+        }
         let tip = meta.journal_tip().unwrap();
         crate::MetaStore::ack_journal(&meta, tip).unwrap();
         assert!(meta.stream_causes_shipped());
@@ -821,6 +820,87 @@ mod tests {
         meta.ack_journal(tip).unwrap();
         assert_eq!(premise(&named), StreamPremise::Holds, "shipped");
         assert_eq!(run(&meta, &create(3), 3, named).unwrap(), 3);
+    }
+
+    /// What only the group vouches for is not remembered as shipped: with the
+    /// group's proof gone (its backup dropped, a new lease), the row counts again.
+    #[test]
+    fn a_row_only_the_group_holds_counts_again_without_the_group() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(3);
+        meta.mkdir(ROOT_INO, "cause", 0o755, 0, 0).unwrap();
+        let cause = meta.journal_tip().unwrap();
+        meta.journal_refusal(rid(2, 1), Code::TimedOut, None)
+            .unwrap();
+        let named = Position {
+            pending: meta.journal_position(3),
+            ..Position::ZERO
+        };
+        let premise = |group| meta.stream_premise(OWN, &named, None, group).unwrap();
+        assert_eq!(premise(cause), StreamPremise::Holds, "the group has it");
+        assert_eq!(premise(0), StreamPremise::Unproven, "the proof is gone");
+        assert!(!meta.stream_causes_shipped());
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
+        assert_eq!(premise(0), StreamPremise::Holds, "shipped");
+    }
+
+    /// A row an earlier tenure of this node journaled is as visible, and as
+    /// uncertain, once that tenure is over: between two tenures and in a later
+    /// one it holds every op, also one that names no journal position.
+    #[test]
+    fn a_root_row_of_a_tenure_that_is_over_holds_every_op() {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_holder_epoch(3);
+        meta.mkdir(ROOT_INO, "cause", 0o755, 0, 0).unwrap();
+        let named = Position {
+            pending: meta.journal_position(3),
+            ..Position::ZERO
+        };
+        for epoch in [0, 4] {
+            meta.set_holder_epoch(epoch);
+            for deps in [Position::ZERO, named] {
+                assert_eq!(
+                    meta.stream_premise(OWN, &deps, None, 0).unwrap(),
+                    StreamPremise::Unproven,
+                    "epoch {epoch}, {deps:?}"
+                );
+            }
+            let early = run(&meta, &create(1), 1, Position::ZERO);
+            assert!(matches!(early, Err(MetaError::NotAdmitted)), "{early:?}");
+        }
+        meta.ack_journal(meta.journal_tip().unwrap()).unwrap();
+        assert_eq!(run(&meta, &create(1), 1, Position::ZERO).unwrap(), 1);
+    }
+
+    /// A row a strand took back waits in the replay queue. Until it has its
+    /// outcome the fast path runs nothing in the stream, also after a restart.
+    #[test]
+    fn a_stranded_root_row_holds_the_fast_path_until_its_replay_is_decided() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let meta = Meta::open(dir.path()).unwrap();
+            meta.set_holder_epoch(1);
+            meta.mkdir(ROOT_INO, "cause", 0o755, 0, 0).unwrap();
+            meta.set_holder_epoch(0);
+            meta.strand_below_epoch(2).unwrap();
+            assert!(meta.lookup(ROOT_INO, "cause").unwrap().is_none());
+            assert!(!meta.stream_causes_shipped(), "taken back, not replayed");
+            let early = run(&meta, &create(1), 1, Position::ZERO);
+            assert!(matches!(early, Err(MetaError::NotAdmitted)), "{early:?}");
+        }
+        let meta = Meta::open(dir.path()).unwrap();
+        assert!(!meta.stream_causes_shipped(), "forgotten in the restart");
+        let queued = meta.pending_replays().unwrap();
+        assert_eq!(queued.len(), 1, "premise");
+        meta.forget_replay(queued[0].queue_seq).unwrap();
+        assert_eq!(run(&meta, &create(1), 1, Position::ZERO).unwrap(), 1);
+        let looks = meta.queue_looks.load(std::sync::atomic::Ordering::SeqCst);
+        for seq in 2..5 {
+            assert!(meta.stream_causes_shipped());
+            run(&meta, &create(seq), seq, Position::ZERO).unwrap();
+        }
+        let after = meta.queue_looks.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(after, looks, "an empty queue costs a look");
     }
 
     /// A strand empties the journal of the append without the log having it:

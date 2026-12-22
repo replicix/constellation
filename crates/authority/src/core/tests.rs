@@ -114031,6 +114031,187 @@ mod root_own_sticky {
         assert!(h.meta.lookup(dirs[0], "marker").unwrap().is_none());
     }
 
+    /// The first half of [`depose_to_node_2`]: the tenure is over, its journal
+    /// not stranded yet.
+    fn tenure_ends(h: &mut Harness) -> Vec<Action> {
+        let mut out = Vec::new();
+        h.core.deposed(h.clk(), 2, 2, 1, &h.meta, &mut out);
+        assert_eq!(h.meta.holder_epoch(), 0, "premise");
+        out
+    }
+
+    fn strand_after_the_tenure(h: &mut Harness) -> Vec<Action> {
+        let mut out = Vec::new();
+        h.meta.strand_below_epoch(2).unwrap();
+        h.core.lease.clear_lost();
+        h.core.lease.held = None;
+        h.core.lease.cached_holder = Some(2);
+        h.core.delegation_sync(h.clk(), &h.meta, &mut out);
+        out
+    }
+
+    fn some_ticks(h: &mut Harness) -> Vec<Action> {
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            h.advance(h.core.cfg.delegation_stream_tick_ms + 1);
+            out.extend(h.step(Event::Activity {
+                last_write: WaitMs(0),
+                acked_seqs: Vec::new(),
+            }));
+            out.extend(fire_due_waits(h));
+        }
+        out
+    }
+
+    /// A row of the root's own that its client heard at once: a strand queues it.
+    fn lone_mkdir(h: &Harness, name: &str) {
+        let _class = constellation_meta::PendingClass::set(constellation_meta::RowCommit::LONE);
+        constellation_meta::MetaStore::mkdir(&h.meta, ROOT_INO, name, 0o755, 0, 0).unwrap();
+    }
+
+    /// The new root's log brings the queued op `rid`, a mkdir of `name`.
+    fn log_brings(h: &mut Harness, rid: Rid, name: &str) {
+        let seq = Replica::applied_seq(&h.meta).unwrap_or(0) + 1;
+        let records = [
+            LogRecord::Mkdir {
+                parent: ROOT_INO,
+                name: name.into(),
+                ino: (1 << 40) | (0x7000 + seq),
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                time_ns: 9,
+            },
+            LogRecord::Completed { rid },
+        ];
+        Replica::apply_segment(&h.meta, seq, 2, 1_000, &[], &[], &records).unwrap();
+        // (The answer to the replay's forward.)
+        h.core.clients.remove(&rid);
+        h.core.replay.in_flight = None;
+    }
+
+    /// The end of the tenure does not make the root's own unshipped row certain.
+    /// An own-stream op waits for it whether it was submitted before the end,
+    /// between the end and the strand, after the strand, or to a new process:
+    /// by the core and on the fast path. It runs once the log has the row.
+    #[test]
+    fn an_own_stream_op_waits_for_a_root_row_across_the_end_of_the_tenure() {
+        let cases = ["before", "between", "after", "restarted"];
+        // (The cause by a client's op waits for its commit and is kept as a member
+        // copy, the other is queued for replay.)
+        for (submitted, by_client) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+            let (mut h, dirs, _own, _far) = own_stream_beside_an_unshipped_append();
+            let append = h.meta.journal_tip().unwrap();
+            constellation_meta::MetaStore::ack_journal(&h.meta, append).unwrap();
+            let cause = if by_client {
+                let (cause, out) = submit_in(&mut h, 9, ROOT_INO, "cause");
+                assert!(replies(&out).is_empty(), "premise: it waits: {out:?}");
+                Some(cause)
+            } else {
+                lone_mkdir(&h, "cause");
+                None
+            };
+            let mut all = Vec::new();
+            let mut rid = None;
+            let mut submit = |h: &mut Harness, all: &mut Vec<Action>, now: &str| {
+                if submitted == now {
+                    let (r, out) = submit_in(h, 1, dirs[0], "marker");
+                    all.extend(out);
+                    rid = Some(r);
+                }
+            };
+            submit(&mut h, &mut all, "before");
+            all.extend(tenure_ends(&mut h));
+            assert!(
+                h.meta.lookup(ROOT_INO, "cause").unwrap().is_some(),
+                "premise: still visible"
+            );
+            assert!(!h.meta.stream_causes_shipped(), "fast path, not stranded");
+            submit(&mut h, &mut all, "between");
+            all.extend(some_ticks(&mut h));
+            all.extend(strand_after_the_tenure(&mut h));
+            assert!(
+                h.meta.lookup(ROOT_INO, "cause").unwrap().is_none(),
+                "premise: stranded"
+            );
+            assert!(!h.meta.stream_causes_shipped(), "fast path, stranded");
+            submit(&mut h, &mut all, "after");
+            if submitted == "restarted" {
+                h.core = Core::new(h.core.cfg.clone());
+                h.core.start(h.clk(), &h.meta, &mut all);
+                h.core.lease.cached_holder = Some(2);
+                h.core.delegation_sync(h.clk(), &h.meta, &mut all);
+                assert!(
+                    (h.core.dl.mine.values()).any(|d| !d.stopped),
+                    "premise: the stream goes on"
+                );
+            }
+            submit(&mut h, &mut all, "restarted");
+            all.extend(some_ticks(&mut h));
+            let rid = rid.expect("submitted");
+            assert!(
+                !accepted(&all, rid),
+                "{submitted} {by_client}: before its cause"
+            );
+            assert!(
+                h.meta.lookup(dirs[0], "marker").unwrap().is_none(),
+                "{submitted} {by_client}: ran before its cause"
+            );
+            let queued = h.meta.pending_replays().unwrap();
+            assert_eq!(
+                queued.len(),
+                usize::from(!by_client),
+                "{submitted} {by_client}: premise"
+            );
+            let cause = cause.unwrap_or_else(|| queued[0].rid);
+            log_brings(&mut h, cause, "cause");
+            let mut out = Vec::new();
+            for _ in 0..20 {
+                out.extend(some_ticks(&mut h));
+            }
+            assert!(
+                accepted(&out, rid),
+                "{submitted} {by_client}: still held: {out:?}"
+            );
+            assert!(
+                h.meta.stream_causes_shipped(),
+                "{submitted} {by_client}: fast path"
+            );
+        }
+    }
+
+    /// After a restart the replays run in the order of the journal they were
+    /// stranded from, one at a time: the second is not sent before the first is
+    /// in the log, though it takes its `deps` afresh.
+    #[test]
+    fn a_replay_after_a_restart_is_not_sent_before_the_row_ahead_of_it() {
+        let (mut h, _dirs, _own, _far) = own_stream_beside_an_unshipped_append();
+        let append = h.meta.journal_tip().unwrap();
+        constellation_meta::MetaStore::ack_journal(&h.meta, append).unwrap();
+        for name in ["cause", "effect"] {
+            lone_mkdir(&h, name);
+        }
+        let mut out = depose_to_node_2(&mut h);
+        h.core = Core::new(h.core.cfg.clone());
+        h.core.start(h.clk(), &h.meta, &mut out);
+        h.core.lease.cached_holder = Some(2);
+        let queued: Vec<Rid> = (h.meta.pending_replays().unwrap().iter())
+            .map(|s| s.rid)
+            .collect();
+        assert_eq!(queued.len(), 2, "premise");
+        let submitted =
+            |h: &Harness| [0, 1].map(|i: usize| h.core.clients.contains_key(&queued[i]));
+        for _ in 0..4 {
+            some_ticks(&mut h);
+        }
+        assert_eq!(submitted(&h), [true, false], "not one at a time");
+        log_brings(&mut h, queued[0], "cause");
+        for _ in 0..40 {
+            some_ticks(&mut h);
+        }
+        assert_eq!(submitted(&h), [false, true], "the second is stuck");
+    }
+
     /// A replay is an op this node may have acknowledged. One that waits in the
     /// own stream when the log ends the stream of a row it names is not refused
     /// for good: it takes its `deps` afresh and runs, as a replay anywhere does.

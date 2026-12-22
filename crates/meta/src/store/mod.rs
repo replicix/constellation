@@ -1101,6 +1101,9 @@ pub struct Meta {
     /// How many looks the journal took for such a row (the cost tests).
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) cause_looks: AtomicU64,
+    /// How many looks the replay queue took for one.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) queue_looks: AtomicU64,
     /// Through this journal seq no row that is not a delegate-stream row and
     /// changed a name is left unshipped (`Meta::unshipped_root_change`'s memo).
     pub(crate) root_changes_clear: AtomicU64,
@@ -1997,6 +2000,8 @@ impl Meta {
             ship_unjustified: AtomicU64::new(0),
             root_tx_hint: AtomicU64::new(0),
             causes_tip: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            queue_looks: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             cause_looks: AtomicU64::new(0),
             root_changes_clear: AtomicU64::new(0),
