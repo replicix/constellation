@@ -73609,3 +73609,12 @@ A dead holder's lease looks live to them until its `expires_unix_ms`, and a hold
 4. `fsck` does not report the stale lease, and `--repair --force-release` leaves it.
 
 Related, open only until the node lease's seal at mount lands (a restart then takes a new lease epoch, which every member sees as moved): a member still in an older continuation epoch, whose holder restarts from a newer epoch that carries no lease, compares with an end the restarted holder's record no longer names, so after a backward clock step it may keep its epoch open until the clock passes that end.
+
+## Fix: a rebuild lost an open file unlinked in the part of the log it missed
+
+`log-retention-gap-open-orphan` failed now and then with `ESTALE`. A rebuild carried only the open files that were orphans on this replica already. A file unlinked in the pruned part of the log still had its name here, was in neither the rebuilt namespace nor the kept set, and its handle answered `ESTALE` for good. The scenario met it by chance: its wait took any node's hold for B's, so B was sometimes frozen before it had applied the unlink.
+
+- `Holds::open_orphans` gives every inode a view has open; `Meta::replace_ns_from_rebuilt` keeps those the rebuilt namespace does not name, and makes the orphan record the missed unlink would have left (manifest, xattrs, `nlink` 0; a removed directory's or special file's the same way). A read that fails there fails the rebuild: nothing is swapped.
+- Not kept as an orphan: an inode an outstanding transaction here created (`spec::unsettled_creates_tx`). The log did not unlink it, it may not have it yet, and as an orphan its writes would be dropped at the last close. Its handle answers as before until the replay creates it again.
+- Tests: meta `a_rebuild_keeps_an_open_file_that_was_unlinked_in_the_part_it_missed`; engine `a_rebuild_keeps_an_open_file_unlinked_in_the_gap`; harness `log-retention-gap-unlinked-in-gap` (B frozen before the unlink). `log-retention-gap-open-orphan` waits for the hold that names its file.
+- Left: a file opened while the swap runs, after the open files were listed, and unlinked in the gap is still lost to that handle.

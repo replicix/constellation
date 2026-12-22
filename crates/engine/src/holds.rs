@@ -304,20 +304,14 @@ impl Holds {
         &self.sources
     }
 
-    /// The orphans some view has open right now, without reaping the
-    /// rest: what a namespace rebuild must carry across
-    /// (`authority_driver::rebuild_replica`). Orphans before opens, as
-    /// in [`Self::held_orphans`].
+    /// The inodes some view has open right now: what a namespace rebuild
+    /// must carry across as orphans if the rebuilt namespace no longer
+    /// names them (`authority_driver::rebuild_replica`). Not only the
+    /// orphans of this replica: a rebuild is what a replica gets that
+    /// missed part of the log, so a file it has open may be unlinked there
+    /// and still have its name here.
     pub fn open_orphans(&self) -> Result<HashSet<Ino>> {
-        let orphans = self.meta.orphans().context("listing orphans")?;
-        if orphans.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let open = self.sources.open_inos();
-        Ok(orphans
-            .into_iter()
-            .filter(|ino| open.contains(ino))
-            .collect())
+        Ok(self.sources.open_inos())
     }
 
     /// The periodic loop, until `stop`.

@@ -596,33 +596,64 @@ impl Meta {
     /// derived `chunk_ref`/`xattr_by_name` indexes and the usage counters
     /// from the new `ns`, and adopt `side`'s `applied_seq`.
     ///
-    /// `keep_orphans`: inodes some view of this node has open as orphans
-    /// (`cli::holds::Holds::open_orphans`). Their records — manifest
-    /// included, the node-local state a handle reads through — survive
-    /// the swap; every other orphan is `side`'s to decide (a rebuilt
-    /// replica reaps them all). A kept inode that `side`'s namespace
-    /// still names is not an orphan there (the unlink was this node's
-    /// own, unshipped, and the rebuild rolled it back): the namespace
-    /// record wins and the orphan copy is dropped.
+    /// `keep_open`: the inodes some view of this node has open
+    /// (`cli::holds::Holds::open_orphans`). Those the rebuilt namespace does
+    /// not name survive the swap as orphans, manifest and xattrs included
+    /// (the node-local state a handle reads through): one that is an orphan
+    /// here already, and one that still has a name here, whose unlink lies
+    /// in the part of the log this replica never applied. Every other
+    /// orphan is `side`'s to decide (a rebuilt replica reaps them all). A
+    /// kept inode that `side`'s namespace still names is not an orphan
+    /// there (the unlink was this node's own, unshipped, and the rebuild
+    /// rolled it back): the namespace record wins and the orphan copy is
+    /// dropped. Nor is one that an outstanding transaction here created:
+    /// the log did not unlink it, it may not have it yet, and as an orphan
+    /// its writes would be dropped at the last close.
     pub fn replace_ns_from_rebuilt(
         &self,
         side: &Meta,
-        keep_orphans: &std::collections::HashSet<Ino>,
+        keep_open: &std::collections::HashSet<Ino>,
     ) -> Result<(), MetaError> {
         let side_snap = side.db.read_tx();
         let mut tx = self.db.write_tx();
         let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for &ino in keep_orphans {
+        let mut named: std::collections::HashSet<Ino> = std::collections::HashSet::new();
+        for &ino in keep_open {
             if side_snap.get(&side.ns, keys::inode(ino))?.is_some() {
                 continue;
             }
+            super::read_faults::check("open inode to keep")?;
             if let Some(v) = tx.get(&self.orphans, ino.to_be_bytes())? {
                 kept.push((ino.to_be_bytes().to_vec(), v.to_vec()));
                 // Its xattrs with it (`ns::orphan_xattr_key`).
                 for (name, value) in ns::orphan_xattrs(&tx, &self.orphans, ino)? {
                     kept.push((ns::orphan_xattr_key(ino, name.as_bytes()), value));
                 }
+            } else {
+                named.insert(ino);
             }
+        }
+        // Unlinked in the part of the log this replica missed: what applying
+        // the unlink would have left (`ns::orphan_inode`).
+        if !named.is_empty() {
+            super::read_faults::check("open inode to keep")?;
+            for ino in crate::store::spec::unsettled_creates_tx(&tx, self, &named)? {
+                named.remove(&ino);
+            }
+        }
+        for ino in named {
+            super::read_faults::check("open inode to keep")?;
+            let Some(mut rec) = ns::get_inode_record(&tx, &self.ns, ino)? else {
+                continue;
+            };
+            for (name, value) in ns::all_xattrs(&tx, &self.ns, &self.blobs, &rec, ino)? {
+                kept.push((ns::orphan_xattr_key(ino, name.as_bytes()), value));
+            }
+            rec.xattrs.clear();
+            rec.xattrs_spilled = false;
+            rec.attrs.nlink = 0;
+            rec.attrs.ctime_ns = rec.attrs.ctime_ns.max(crate::hlc::now_ns());
+            kept.push((ino.to_be_bytes().to_vec(), rec.encode()));
         }
         // The namespace is replaced wholesale, so every key that was live
         // before or is live after has to be treated as changed for the

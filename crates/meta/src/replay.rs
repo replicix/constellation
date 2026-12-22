@@ -841,7 +841,8 @@ pub(crate) fn creates_existing_ino(
     }
 }
 
-fn primary_ino(rec: &LogRecord) -> Option<Ino> {
+/// The inode `rec` creates, if it creates one.
+pub(crate) fn primary_ino(rec: &LogRecord) -> Option<Ino> {
     match rec {
         LogRecord::Mkdir { ino, .. }
         | LogRecord::Create { ino, .. }

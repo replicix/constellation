@@ -72,6 +72,133 @@ fn a_rebuild_keeps_the_orphans_that_are_held_open_and_drops_the_rest() {
     assert!(meta.getattr(open.ino).unwrap().is_none());
 }
 
+/// A replica rebuilt because the log was pruned past it never applied the
+/// unlinks in the part it missed: a file open here that the rebuilt
+/// namespace no longer names is still a named file in this replica. It is
+/// kept as the orphan the unlink would have left. Fails before: only what
+/// was an orphan here already was kept, and the open file was gone.
+#[test]
+fn a_rebuild_keeps_an_open_file_that_was_unlinked_in_the_part_it_missed() {
+    let holder = Meta::open_in_memory().unwrap();
+    holder.set_node_prefix(1).unwrap();
+    let open = holder.create(ROOT_INO, "open", 0o644, 0, 0).unwrap();
+    holder.set_manifest(open.ino, &[0xab; 64], 4096).unwrap();
+    holder
+        .set_xattr(open.ino, "user.big", &[7; 2000], SetXattrMode::Set)
+        .unwrap();
+    let closed = holder.create(ROOT_INO, "closed", 0o644, 0, 0).unwrap();
+    let records: Vec<_> = holder
+        .peek_journal_after(0)
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    // This replica tailed the log up to here, then fell behind.
+    let meta = Meta::open_in_memory().unwrap();
+    meta.set_node_prefix(2).unwrap();
+    meta.apply_segment(1, 1, &records, &Default::default())
+        .unwrap();
+    // Its own files, still open and not in the log yet: one journaled
+    // without before-images, one captured with them.
+    let own = meta.create(ROOT_INO, "own", 0o644, 0, 0).unwrap();
+    assert_eq!(meta.speculation_counts().unwrap().local, 0);
+    meta.set_holder_epoch(1);
+    let captured = meta.create(ROOT_INO, "captured", 0o644, 0, 0).unwrap();
+    assert_eq!(meta.speculation_counts().unwrap().local, 1);
+    assert!(meta.orphans().unwrap().is_empty());
+    assert_eq!(meta.getattr(open.ino).unwrap().unwrap().nlink, 1);
+
+    // The log's view: both files unlinked meanwhile, its own never seen.
+    let side = Meta::open_in_memory().unwrap();
+    let keep: HashSet<_> = [open.ino, own.ino, captured.ino].into_iter().collect();
+    meta.replace_ns_from_rebuilt(&side, &keep).unwrap();
+
+    assert!(meta.lookup(ROOT_INO, "open").unwrap().is_none());
+    assert_eq!(meta.orphans().unwrap(), vec![open.ino]);
+    let attr = meta.getattr(open.ino).unwrap().unwrap();
+    assert_eq!((attr.nlink, attr.size), (0, 4096));
+    assert_eq!(meta.manifest(open.ino).unwrap(), Some(vec![0xab; 64]));
+    assert_eq!(meta.list_xattrs(open.ino).unwrap(), ["user.big"]);
+    assert_eq!(
+        meta.get_xattr(open.ino, "user.big").unwrap(),
+        Some(vec![7; 2000])
+    );
+    // Nobody had it open.
+    assert!(meta.getattr(closed.ino).unwrap().is_none());
+    // Not unlinked, only not shipped: their replay creates them again, and
+    // as orphans their writes would be dropped at the close.
+    assert!(meta.getattr(own.ino).unwrap().is_none());
+    assert!(meta.getattr(captured.ino).unwrap().is_none());
+    meta.reap_orphan(open.ino).unwrap();
+    assert!(meta.getattr(open.ino).unwrap().is_none());
+}
+
+/// What the rebuild keeps of an inode removed in the part it missed is what
+/// applying the removal leaves, whatever its kind — a directory that still
+/// has an entry here included — and it is reaped the same way.
+#[test]
+fn a_kept_inode_is_the_orphan_that_applying_its_removal_leaves() {
+    let holder = Meta::open_in_memory().unwrap();
+    holder.set_node_prefix(1).unwrap();
+    let file = holder.create(ROOT_INO, "file", 0o640, 1, 2).unwrap().ino;
+    holder.set_manifest(file, &[0xab; 64], 4096).unwrap();
+    let dir = holder.mkdir(ROOT_INO, "dir", 0o750, 1, 2).unwrap().ino;
+    let link = holder.symlink(ROOT_INO, "link", "to", 1, 2).unwrap().ino;
+    let inos = [file, dir, link];
+    for ino in inos {
+        holder
+            .set_xattr(ino, "user.x", b"x", SetXattrMode::Set)
+            .unwrap();
+    }
+    holder.create(dir, "child", 0o644, 0, 0).unwrap();
+    let journal = |after| -> (Vec<_>, u64) {
+        let rows = holder.peek_journal_after(after).unwrap();
+        let last = rows.last().unwrap().0;
+        (rows.into_iter().map(|(_, r)| r).collect(), last)
+    };
+    let (made, last) = journal(0);
+    holder.unlink(dir, "child").unwrap();
+    holder.rmdir(ROOT_INO, "dir").unwrap();
+    for name in ["file", "link"] {
+        holder.unlink(ROOT_INO, name).unwrap();
+    }
+    let (removed, _) = journal(last);
+
+    let replica = || {
+        let meta = Meta::open_in_memory().unwrap();
+        meta.set_node_prefix(2).unwrap();
+        meta.apply_segment(1, 1, &made, &Default::default())
+            .unwrap();
+        meta
+    };
+    let applied = replica();
+    applied
+        .apply_segment(2, 1, &removed, &Default::default())
+        .unwrap();
+    let rebuilt = replica();
+    rebuilt
+        .replace_ns_from_rebuilt(&Meta::open_in_memory().unwrap(), &inos.into())
+        .unwrap();
+
+    for ino in inos {
+        let left = |meta: &Meta| {
+            let a = meta.getattr(ino).unwrap().unwrap();
+            assert_eq!(a.nlink, 0);
+            (
+                (a.kind, a.mode, a.uid, a.gid, a.size, a.nlink),
+                meta.manifest(ino).unwrap(),
+                meta.readlink(ino).unwrap(),
+                meta.get_xattr(ino, "user.x").unwrap(),
+            )
+        };
+        assert_eq!(left(&rebuilt), left(&applied));
+        rebuilt.reap_orphan(ino).unwrap();
+        assert!(rebuilt.getattr(ino).unwrap().is_none());
+        assert!(rebuilt.list_xattrs(ino).unwrap_or_default().is_empty());
+    }
+    assert!(rebuilt.orphans().unwrap().is_empty());
+}
+
 /// ADR-88 (review confirm (ii)): a rebuild adopts the rebuilt log's applied
 /// position, so a `RequesterFloor` row below it is never applied to this
 /// store; the floor the rebuilt replica holds is merged into this one's

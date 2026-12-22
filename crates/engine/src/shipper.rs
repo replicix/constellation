@@ -573,24 +573,39 @@ mod tests {
     /// rebuild like any other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rebuild_keeps_the_orphans_a_view_has_open() {
-        assert!(!rebuild_with_an_open_orphan(None).await);
+        rebuild_with_an_open_file(true, None).await;
     }
 
-    /// The same with each read of the orphan table failing in turn, the one
-    /// that asks which orphans are open included: the rebuild fails, the
-    /// replica is not swapped.
-    /// Fails before: swapped with none kept, the open file was lost.
+    /// The same with the unlink in the part of the log B misses: the open
+    /// file still has its name here when the rebuild starts. So does a
+    /// directory removed there.
+    /// Fails before: the rebuild asked for open orphans only, and the file
+    /// was lost to its handle (`ESTALE`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rebuild_keeps_an_open_file_unlinked_in_the_gap() {
+        rebuild_with_an_open_file(false, None).await;
+    }
+
+    /// Both with each read of what the rebuild keeps for the open files
+    /// failing in turn (an orphan's record, the outstanding creates, a named
+    /// file's record): the rebuild fails, the replica is not swapped without
+    /// them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_rebuild_that_cannot_list_the_open_orphans_keeps_them() {
-        let mut met = 0;
-        while rebuild_with_an_open_orphan(Some(met)).await {
-            met += 1;
+        // Two open inodes: a read each for the orphan's record, and in the
+        // gap one more each for the named record and one of the creates.
+        for (applied, reads) in [(true, 2), (false, 5)] {
+            let mut met = 0;
+            while rebuild_with_an_open_file(applied, Some(met)).await {
+                met += 1;
+            }
+            assert_eq!(met, reads, "reads met, unlink applied: {applied}");
         }
-        assert!(met > 1, "the listing of open orphans was not met ({met})");
     }
 
-    /// Whether the fault armed after `skip` reads was met.
-    async fn rebuild_with_an_open_orphan(skip: Option<u32>) -> bool {
+    /// `applied`: B applies A's unlink before it falls behind. Returns
+    /// whether the fault armed after `skip` reads was met.
+    async fn rebuild_with_an_open_file(applied: bool, skip: Option<u32>) -> bool {
         use constellation_fs_core::manifest::{ChunkInfo, Manifest};
         use constellation_store_s3::ChunkStore;
         use object_store::ObjectStoreExt;
@@ -627,18 +642,24 @@ mod tests {
             .set_manifest(open.ino, &manifest, content.len() as u64)
             .unwrap();
         let closed = a.meta.create(1, "closed", 0o644, 0, 0).unwrap();
+        let dir = a.meta.mkdir(1, "dir", 0o755, 0, 0).unwrap();
+        let kept = vec![open.ino, dir.ino];
         a.sync().await;
         b.driver.tail_to_head().await.unwrap();
         // A unlinks both (nothing open on A) and ships; B applies with
         // `open` held open by a view.
         a.meta.unlink(1, "open").unwrap();
         a.meta.unlink(1, "closed").unwrap();
+        a.meta.rmdir(1, "dir").unwrap();
+        a.meta.reap_orphan(dir.ino).unwrap();
         a.meta.reap_orphan(open.ino).unwrap();
         a.meta.reap_orphan(closed.ino).unwrap();
         a.sync().await;
-        b.driver.tail_to_head().await.unwrap();
-        assert_eq!(b.meta.orphans().unwrap().len(), 2);
-        let view = StdArc::new(Opens(Mutex::new(vec![open.ino])));
+        if applied {
+            b.driver.tail_to_head().await.unwrap();
+        }
+        assert_eq!(b.meta.orphans().unwrap().len(), if applied { 3 } else { 0 });
+        let view = StdArc::new(Opens(Mutex::new(kept.clone())));
         let sources = Arc::new(crate::holds::HoldSources::default());
         sources.register(
             1,
@@ -657,11 +678,12 @@ mod tests {
         );
         holds.refresh_once().await.unwrap();
         b.driver.set_holds(holds.clone());
-        assert_eq!(
-            b.meta.orphans().unwrap(),
-            vec![open.ino],
-            "the closed one reaped"
-        );
+        let orphans = b.meta.orphans().unwrap();
+        if applied {
+            assert_eq!(orphans, kept, "the closed one reaped");
+        } else {
+            assert!(orphans.is_empty(), "the unlink was applied: {orphans:?}");
+        }
 
         // The log moves on and is pruned past B.
         for i in 0..8 {
@@ -692,14 +714,17 @@ mod tests {
                 .unwrap();
         }
         if let Some(skip) = skip {
-            constellation_meta::fail_reads_on_this_thread_for_tests("orphans", skip, 1);
-            let failed = b.driver.tail_to_head().await;
-            let met = constellation_meta::armed_read_faults_for_tests("orphans") == 0;
-            constellation_meta::fail_reads_on_this_thread_for_tests("orphans", 0, 0);
-            assert!(
-                b.meta.orphans().unwrap().contains(&open.ino),
-                "the open orphan was dropped at read {skip} ({failed:?})"
-            );
+            const READ: &str = "open inode to keep";
+            constellation_meta::fail_reads_on_this_thread_for_tests(READ, skip, 1);
+            let result = b.driver.tail_to_head().await;
+            let met = constellation_meta::armed_read_faults_for_tests(READ) == 0;
+            constellation_meta::fail_reads_on_this_thread_for_tests(READ, 0, 0);
+            for ino in kept {
+                assert!(
+                    b.meta.getattr(ino).unwrap().is_some(),
+                    "open inode {ino} was dropped at read {skip} ({result:?})"
+                );
+            }
             return met;
         }
         b.driver.tail_to_head().await.unwrap();
@@ -707,7 +732,8 @@ mod tests {
 
         // The open orphan came through the rebuild; the hold still names
         // its chunk; the last close reaps it and withdraws the hold.
-        assert_eq!(b.meta.orphans().unwrap(), vec![open.ino]);
+        assert_eq!(b.meta.orphans().unwrap(), kept);
+        assert_eq!(b.meta.getattr(dir.ino).unwrap().unwrap().nlink, 0);
         assert_eq!(b.meta.manifest(open.ino).unwrap(), Some(manifest));
         assert_eq!(b.meta.getattr(open.ino).unwrap().unwrap().nlink, 0);
         holds.refresh_once().await.unwrap();

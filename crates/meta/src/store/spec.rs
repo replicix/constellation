@@ -4619,6 +4619,41 @@ pub(crate) fn local_before_images_from(
     Ok(Some(view))
 }
 
+/// Of `inos`, those an outstanding transaction here created: an entry the
+/// log may not carry (this node's own unshipped one, an accepted or streamed
+/// one). A log-built replica that lacks such an inode says nothing about it:
+/// the log may never have had it.
+pub(crate) fn unsettled_creates_tx(
+    r: &impl Readable,
+    meta: &Meta,
+    inos: &HashSet<Ino>,
+) -> Result<HashSet<Ino>, MetaError> {
+    let mut out = HashSet::new();
+    for (seq, _) in read_live(r, meta)? {
+        let Some(v) = r.get(&meta.spec, seq_key(seq))? else {
+            // No before-images to tell by: nothing is known to be settled.
+            return Ok(inos.clone());
+        };
+        let row = crate::record::from_bytes_exact::<SpecRow>(&v)?;
+        for (key, before) in &row.before {
+            if let (Ok(keys::Key::Inode { ino }), None) = (keys::Key::parse(key), before) {
+                if inos.contains(&ino) {
+                    out.insert(ino);
+                }
+            }
+        }
+    }
+    for (first, row) in local::read_journal_txs(r, meta)? {
+        if row.spec_seq.is_some() {
+            continue;
+        }
+        for (_, rec) in local::journal_records(r, meta, first, row.last)? {
+            out.extend(crate::replay::primary_ino(&rec).filter(|ino| inos.contains(ino)));
+        }
+    }
+    Ok(out)
+}
+
 /// The namespace is about to be replaced wholesale from a side replica
 /// built from the shared log (a deposed holder's fallback rebuild, plan
 /// 30 §M3b): every before-image here is meaningless against it. Queue the
