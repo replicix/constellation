@@ -6787,12 +6787,13 @@ still detects that fault.
   reach each other around the takeover, so the new root has the old root's own
   stream before a peer's rows. An own-stream op answered on an unshipped append
   fails as a causal cut: 275 of 2,000 seeds before the rule, 0 with it. The
-  label is not green: 45 seeds still end "a client op was never answered"
-  (before the rule, 41), from two other, open defects. In 44 the holder of a
+  label is not green: 44 seeds still end "a client op was never answered"
+  (before the rule, 41), from two other, open defects. In 43 the holder of a
   stream it is releasing drops it while its last rows have not shipped, and the
   subtree stays blocked. In one (1860) the log holds the op's outcome and the
-  client never gets the reply. Until they are fixed, judge this label by failure
-  class.
+  client never gets the reply. (Each failing seed attributed by its trace; the
+  schedules move with every change of the rule, and a few seeds with them.) Until
+  they are fixed, judge this label by failure class.
 - `far-root-own-appends-dark`: S3 is gone for every node for longer than an op's
   deadline, so a waiting op ends at its deadline. Not green either: the same
   19 of 2,000 seeds fail before and after the rule, all by that missing reply.

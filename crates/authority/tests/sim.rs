@@ -27956,9 +27956,10 @@ fn the_root_own_controls_fail_the_oracles() {
         // (ADR-88's stamps before the first forward: no seed of 0..250 fails the
         // deposed control any more, with the knob too; 507 is the first of
         // 250..4,000 that does. A stranded sticky holder's lease read moved the
-        // schedules again: 131 is the first of 0..4,000 that does.)
+        // schedules again: 131 was the first of 0..4,000 that did; with own ops
+        // that wait for the root's unshipped appends, 56 is.)
         let seeds = if name == "deposed_root_strands_own_stream" {
-            131..132
+            56..57
         } else {
             0..250
         };
