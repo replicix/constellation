@@ -75997,6 +75997,38 @@ mod await_retry {
         assert!(queue(&h).iter().all(|(n, _, _)| *n != 2), "{:?}", queue(&h));
     }
 
+    /// Flex-crash seed 1111: the operator's drop tells a peer whose parked
+    /// answer it takes back `Held`, the hold ended, and not `Busy`: a
+    /// settle's final ask answered so gets one more window
+    /// (`a_final_ask_answered_held_without_a_lost_chunk_waits_one_window_once`:
+    /// once, under the settle's cap, then the unsettled `EIO`), while a
+    /// `Busy` left it to run out just before the refusal. Fails before:
+    /// `Busy`.
+    #[test]
+    fn a_drops_apply_answers_the_parked_peer_held() {
+        let (mut h, broken) = holder_with_a_seed();
+        let p = rid_of(2, 1);
+        let out = forward_raw(&mut h, 2, 60, p, &rename_in_root("broken", "moved"));
+        assert_eq!(reply_to(&out, 60), None, "waits for the archive: {out:?}");
+        assert_eq!(h.core.parked_durable_count(), 1);
+        let out = drop_held_via_core(&mut h, broken);
+        assert_eq!(h.core.stats.drops_applied, 1, "{out:?}");
+        assert_eq!(
+            reply_to(&out, 60),
+            Some(MutateOutcome::Held {
+                retry_ms: 1,
+                outwait_ms: None,
+                lost_chunk: false,
+                releasing: false,
+                yours: false,
+                kind: constellation_meta::HoldKind::Plain,
+            }),
+            "{out:?}"
+        );
+        assert_eq!(h.core.parked_durable_count(), 0);
+        assert_eq!(h.core.stats.acks_row_gone, 1);
+    }
+
     /// A holder backed by node 3 (`group_has`: the journal seq the backup
     /// holds; 0, every answer waits for it) with a seed, as
     /// `holder_with_a_seed`.
@@ -77394,8 +77426,8 @@ mod await_retry {
         );
         assert_eq!(
             reply_to(&out, 60),
-            Some(MutateOutcome::Busy),
-            "the parked answer is aborted in the drop's own step: {out:?}"
+            Some(MutateOutcome::held(1)),
+            "the parked answer is taken back in the drop's own step: {out:?}"
         );
         assert_eq!(h.core.parked_durable_count(), 0);
         assert!(out.iter().any(|a| matches!(
@@ -77553,7 +77585,7 @@ mod await_retry {
         let _ = parked_rename_of_node_two(&mut h, p, 60);
         let out = drop_held_via_core(&mut h, broken);
         assert_eq!(h.core.stats.drops_applied, 1, "{out:?}");
-        assert_eq!(reply_to(&out, 60), Some(MutateOutcome::Busy), "{out:?}");
+        assert_eq!(reply_to(&out, 60), Some(MutateOutcome::held(1)), "{out:?}");
         assert!(queue(&h).contains(&(2, 1, true)), "{:?}", queue(&h));
         let resolved = h.core.stats.await_retry_resolved;
         settle_after_the_drop(&mut h, p, 70);

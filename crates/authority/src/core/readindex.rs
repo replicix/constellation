@@ -1202,6 +1202,19 @@ impl Core {
         replica: &dyn Replica,
         out: &mut Vec<Action>,
     ) {
+        self.abort_park(now, id, MutateOutcome::Busy, replica, out);
+    }
+
+    /// [`Self::abort_park_busy`] with `reply` as what a peer's parked answer
+    /// is told (every other park ignores it).
+    fn abort_park(
+        &mut self,
+        now: Now,
+        id: u64,
+        reply: MutateOutcome,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
         let Some(p) = self.rd.parked.remove(&id) else {
             return;
         };
@@ -1222,7 +1235,7 @@ impl Core {
                         to,
                         msg: PeerMsg::MutateReply {
                             req,
-                            outcome: MutateOutcome::Busy,
+                            outcome: reply,
                             base: None,
                             position: Position::ZERO,
                             gen: 0,
@@ -1330,6 +1343,26 @@ impl Core {
         self.abort_park_busy(now, id, replica, out);
     }
 
+    /// [`Self::abort_parked_answer_of`] as the drop's own apply does it: the
+    /// peer is told `Held`, not `Busy`. It is true (this
+    /// node is alive, the hold has ended, ask again for the outcome), and a
+    /// settle's final ask is given one more window by it, never past the
+    /// settle's cap; a `Busy` left that ask to run out just before the
+    /// refusal reached it.
+    fn answer_dropped_park(
+        &mut self,
+        now: Now,
+        rid: Rid,
+        replica: &dyn Replica,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(id) = self.answer_parked(rid) else {
+            return;
+        };
+        self.stats.acks_row_gone += 1;
+        self.abort_park(now, id, MutateOutcome::held(1), replica, out);
+    }
+
     /// Whether `rid`'s executed answer is parked here (waiting for
     /// durability or recalls): the root ran it (ADR-54/55: it then says
     /// `yours` for no one).
@@ -1420,7 +1453,7 @@ impl Core {
                     .copied()
                     .collect::<Vec<_>>()
                 {
-                    self.abort_parked_answer_of(now, rid, replica, out);
+                    self.answer_dropped_park(now, rid, replica, out);
                 }
                 if let Some(op) = op {
                     out.push(Action::ControlDone {
